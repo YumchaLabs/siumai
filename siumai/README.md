@@ -29,6 +29,11 @@ any of these calls when you need explicit provider configuration. See
 [`all_modalities`](examples/all_modalities.rs) for an OpenAI and Cohere example that uses
 only the `openai` and `cohere` features. Transcription accepts inline audio bytes or a
 `MediaPart`. With `transport` enabled, it can also load audio from public HTTPS and `data:` URLs.
+For `data:` URLs, a concrete declared MIME type must match the supplied audio MIME type.
+Calls use the supplied MIME type when the source omits it or declares `application/octet-stream`.
+
+The fluent image, speech, transcription, and rerank timeouts start when the call first executes.
+That budget includes selector resolution, request preparation, and any transcription download.
 
 ### 2. Typed Provider Hubs (`Siumai::builder()`)
 

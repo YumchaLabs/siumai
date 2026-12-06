@@ -72,7 +72,7 @@ macro_rules! local_preset {
                     endpoint_for_url(base_url)?,
                     OpenAiCompatibleApiMode::ChatCompletions,
                 )?
-                .with_tool_suppression(true);
+                .with_tool_suppression(base_url == DEFAULT_BASE_URL);
                 let credential = self.api_key.as_ref().map_or_else(
                     OpenAiCompatibleCredential::unauthenticated,
                     |key| OpenAiCompatibleCredential::api_key(key.expose_secret()),

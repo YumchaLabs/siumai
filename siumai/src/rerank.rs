@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use crate::call::{
-    CallState, FluentCall, define_call_wrapper, impl_fluent_call, impl_model_sources,
+    CallState, FluentCall, check_deadline, define_call_wrapper, impl_fluent_call,
+    impl_model_sources,
 };
 use crate::{
     CallOptions, Error, ErrorKind, RerankCandidate, RerankModel, RerankRequest, RerankResponse,
@@ -41,6 +42,7 @@ where
                 .with_source(source)
             })
             .map_err(|error| self.state.contextualize_error(error))?;
+        check_deadline(&options).map_err(|error| self.state.contextualize_error(error))?;
         Ok(options)
     }
 
@@ -132,6 +134,7 @@ impl RerankDocumentsCall {
     }
 
     async fn execute(self) -> Result<RerankResponse, Error> {
+        let call = self.call.anchor_deadline();
         let candidates = self
             .documents
             .into_iter()
@@ -142,7 +145,7 @@ impl RerankDocumentsCall {
             request = request.with_top_n(top_n)?;
         }
 
-        let (model, options) = self.call.resolve()?;
+        let (model, options) = call.resolve()?;
         let state = CallState::with_base_options(model.as_ref(), request, options);
         RerankCall { state }.rerank().await
     }

@@ -418,11 +418,49 @@ fn facade_language_client_forwards_tool_suppression() {
     assert!(client.supports_tool_suppression());
 }
 
+#[test]
+fn facade_language_client_forwards_guardrail_cache_policy() {
+    use siumai::testing::MockLanguageModel;
+    use siumai::{
+        GuardrailDecision, GuardrailMiddleware, LanguageModel, LanguageModelProvider, ModelId,
+        ModelLookupError, Provider, ProviderId, Siumai, WrappedLanguageModel, wrap_language_model,
+    };
+
+    struct GuardedProvider(ProviderId);
+
+    impl Provider for GuardedProvider {
+        fn provider_id(&self) -> &ProviderId {
+            &self.0
+        }
+    }
+
+    impl LanguageModelProvider for GuardedProvider {
+        type Model = WrappedLanguageModel;
+
+        fn language_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+            let inner = MockLanguageModel::new()
+                .with_provider_id(&self.0)
+                .with_model_id(model);
+            let guardrail = GuardrailMiddleware::builder()
+                .before_request(|_, _| GuardrailDecision::Allow)
+                .build();
+            Ok(wrap_language_model(inner).layer(guardrail))
+        }
+    }
+
+    let hub = Siumai::from_provider(GuardedProvider(ProviderId::new("mock").unwrap()));
+    let client = hub.language("guarded-model").unwrap();
+    assert!(client.requires_uncached_response());
+}
+
 mod fluent_modalities {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use siumai::prelude::*;
+    use siumai::testing::{
+        MockImageModel, MockRerankModel, MockSpeechModel, MockTranscriptionModel,
+    };
     use siumai::{
         ErrorKind, ImageArtifact, ImageLimits, ImageModelProvider, ModelLookupError,
         RerankModelProvider, RerankResult, SpeechModelProvider, TranscriptionModelProvider,
@@ -663,23 +701,181 @@ mod fluent_modalities {
     #[tokio::test]
     async fn transcribe_materializes_audio_urls_inside_the_call() {
         let client = hub().transcription("transcription-model").unwrap();
-        let url = "data:audio/wav;base64,Zml4dHVyZS1hdWRpbw==";
-        let response = transcribe(client.clone())
-            .audio_url("audio/wav", url)
-            .language("en")
-            .prompt("Coastal radio")
-            .await
-            .unwrap();
-        assert_eq!(response.text, "Hello from the coast");
+        for url in [
+            "data:AuDiO/WaV;name=fixture;base64,Zml4dHVyZS1hdWRpbw==",
+            "data:Application/Octet-Stream;base64,Zml4dHVyZS1hdWRpbw==",
+        ] {
+            let response = transcribe(client.clone())
+                .audio_url("audio/wav", url)
+                .language("en")
+                .prompt("Coastal radio")
+                .await
+                .unwrap();
+            assert_eq!(response.text, "Hello from the coast");
+        }
 
         let cancellation = Cancellation::new();
         cancellation.cancel();
         let error = transcribe(client)
-            .audio_url("audio/wav", url)
+            .audio_url("audio/wav", "data:audio/wav,fixture-audio")
             .cancellation(cancellation)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
+    }
+
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn transcribe_validates_request_fields_before_starting_a_download() {
+        let server = wiremock::MockServer::start().await;
+        let url = format!("{}/audio", server.uri());
+        let model = MockTranscriptionModel::new();
+        let valid = || transcribe(model.clone()).audio_url("audio/wav", &url);
+
+        // The field error must win even when the public downloader would reject the URL.
+        for (call, message) in [
+            (
+                transcribe(model.clone()).audio_url("not-a-mime-type", &url),
+                "transcription media type must be a valid MIME type",
+            ),
+            (
+                valid().language("  "),
+                "transcription language must not be empty",
+            ),
+            (
+                valid().prompt("  "),
+                "transcription prompt must not be empty",
+            ),
+        ] {
+            let error = call.await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(error.message(), message);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(model.call_count(), 0);
+    }
+
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn transcribe_rejects_mismatched_data_url_mime_before_model_execution() {
+        let model = MockTranscriptionModel::new();
+        let error = transcribe(model.clone())
+            .audio_url("audio/wav", "data:audio/mpeg,fixture-audio")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(model.call_count(), 0);
+    }
+
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn transcribe_checks_the_model_limit_against_downloaded_audio() {
+        let model = MockTranscriptionModel::new().with_limits(siumai::TranscriptionLimits {
+            max_audio_bytes: Some(5),
+            ..Default::default()
+        });
+        let error = transcribe(model.clone())
+            .audio_url("audio/wav", "data:audio/wav,fixture-audio")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+        assert_eq!(model.call_count(), 0);
+    }
+
+    #[cfg(all(feature = "registry", feature = "transport"))]
+    #[tokio::test]
+    async fn transcribe_url_preflight_errors_preserve_registry_context() {
+        use siumai::core::ProviderScope;
+        use siumai::registry::ProviderRegistration;
+
+        let hub = hub();
+        let mismatched_options = CallOptions::default()
+            .with_provider_options_for(
+                &hub.image("image-model").unwrap(),
+                &ImageOptions { quality: "high" },
+            )
+            .unwrap();
+        let registration = ProviderRegistration::from_transcription(
+            ProviderScope::new(hub.provider().provider_id().clone()),
+            Arc::new(move |model| Ok(Arc::new(hub.provider().transcription_model(model)?))),
+        );
+        let mut registry = Registry::builder();
+        registry
+            .register_named("primary-transcription", registration)
+            .unwrap()
+            .alias_named("transcripts", "primary-transcription")
+            .unwrap();
+        let model = registry
+            .build()
+            .unwrap()
+            .transcription_model("transcripts:transcription-model")
+            .unwrap();
+
+        let byte_error = transcribe(model.clone())
+            .audio_bytes("audio/wav", b"fixture-audio".as_slice())
+            .language("  ")
+            .await
+            .unwrap_err();
+        let context = byte_error.context();
+        assert_eq!(
+            context.route.as_ref().map(RouteId::as_str),
+            Some("primary-transcription")
+        );
+        assert_eq!(
+            context.provider.as_ref().map(ProviderId::as_str),
+            Some("mock")
+        );
+        assert_eq!(
+            context.model.as_ref().map(ModelId::as_str),
+            Some("transcription-model")
+        );
+
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let url_call =
+            || transcribe(model.clone()).audio_url("audio/wav", "data:audio/wav,fixture-audio");
+        for (call, kind) in [
+            (url_call().language("  "), ErrorKind::InvalidInput),
+            (
+                url_call().call_options(mismatched_options),
+                ErrorKind::InvalidInput,
+            ),
+            (
+                url_call().call_options(CallOptions::default().with_deadline(Instant::now())),
+                ErrorKind::Timeout,
+            ),
+            (url_call().cancellation(cancellation), ErrorKind::Cancelled),
+            (
+                transcribe(model.clone()).audio_url("audio/wav", "data:audio/wav;base64,!"),
+                ErrorKind::InvalidInput,
+            ),
+        ] {
+            let error = call.await.unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.context(), context);
+        }
+    }
+
+    #[cfg(not(feature = "transport"))]
+    #[tokio::test]
+    async fn transcribe_url_without_transport_fails_before_model_resolution() {
+        struct UnconfiguredSelector;
+
+        impl TranscriptionModelSource for UnconfiguredSelector {
+            fn resolve_transcription_model(self) -> Result<Arc<dyn TranscriptionModel>, Error> {
+                Err(Error::configuration("missing fixture provider settings"))
+            }
+        }
+
+        let error = transcribe(UnconfiguredSelector)
+            .audio_url("audio/wav", "data:audio/wav,fixture-audio")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            error.message(),
+            "transcription URL input requires the transport feature"
+        );
     }
 
     #[tokio::test]
@@ -693,6 +889,77 @@ mod fluent_modalities {
             .await
             .unwrap();
         assert_eq!(response.results[0].index(), 1);
+    }
+
+    #[tokio::test]
+    async fn fluent_calls_reject_expired_deadlines_before_model_execution() {
+        let options = CallOptions::default()
+            .with_deadline(Instant::now())
+            .with_timeout(Duration::from_secs(1))
+            .unwrap();
+        let image = MockImageModel::new();
+        let speech = MockSpeechModel::new();
+        let transcription = MockTranscriptionModel::new();
+        let reranker = MockRerankModel::new();
+
+        let errors = [
+            generate_image(image.clone())
+                .prompt("A lighthouse")
+                .call_options(options.clone())
+                .await
+                .unwrap_err(),
+            generate_speech(speech.clone())
+                .text("Hello")
+                .call_options(options.clone())
+                .await
+                .unwrap_err(),
+            transcribe(transcription.clone())
+                .audio_bytes("audio/wav", b"fixture-audio".as_slice())
+                .call_options(options.clone())
+                .await
+                .unwrap_err(),
+            rerank(reranker.clone())
+                .query("lighthouse")
+                .document("Lighthouses")
+                .call_options(options)
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(error.kind(), ErrorKind::Timeout);
+        }
+
+        let error = generate_image(image.clone())
+            .prompt("A lighthouse")
+            .timeout(Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(image.call_count(), 0);
+        assert_eq!(speech.call_count(), 0);
+        assert_eq!(transcription.call_count(), 0);
+        assert_eq!(reranker.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn image_timeout_includes_lazy_model_resolution() {
+        struct SlowImageSource(MockImageModel);
+
+        impl ImageModelSource for SlowImageSource {
+            fn resolve_image_model(self) -> Result<Arc<dyn ImageModel>, Error> {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(Arc::new(self.0))
+            }
+        }
+
+        let model = MockImageModel::new();
+        let error = generate_image(SlowImageSource(model.clone()))
+            .prompt("A lighthouse")
+            .timeout(Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout);
+        assert_eq!(model.call_count(), 0);
     }
 
     #[tokio::test]

@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use crate::call::{
-    CallState, FluentCall, define_call_wrapper, impl_fluent_call, impl_model_sources,
+    CallState, FluentCall, check_deadline, define_call_wrapper, impl_fluent_call,
+    impl_model_sources,
 };
 use crate::{CallOptions, Error, ErrorKind, SpeechModel, SpeechRequest, SpeechResponse};
 
@@ -39,6 +40,7 @@ where
                 .with_source(source)
             })
             .map_err(|error| self.state.contextualize_error(error))?;
+        check_deadline(&options).map_err(|error| self.state.contextualize_error(error))?;
         Ok(options)
     }
 
@@ -127,6 +129,7 @@ impl GenerateSpeechCall {
     }
 
     async fn execute(self) -> Result<SpeechResponse, Error> {
+        let call = self.call.anchor_deadline();
         let mut request = SpeechRequest::new(self.text)?;
         if let Some(voice) = self.voice {
             request = request.with_voice(voice)?;
@@ -138,7 +141,7 @@ impl GenerateSpeechCall {
             request = request.with_speed(speed)?;
         }
 
-        let (model, options) = self.call.resolve()?;
+        let (model, options) = call.resolve()?;
         let state = CallState::with_base_options(model.as_ref(), request, options);
         SpeechCall { state }.synthesize().await
     }

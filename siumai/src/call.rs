@@ -1,10 +1,10 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use siumai_core::{
-    CallOptions, CallOptionsError, Cancellation, Error, Model, ProviderOptionError,
+    CallOptions, CallOptionsError, Cancellation, Error, ErrorKind, Model, ProviderOptionError,
     ProviderOptionPatch, TypedProviderOptions,
 };
 
@@ -93,11 +93,29 @@ where
     }
 }
 
-fn contextualize_error<M: Model + ?Sized>(model: &M, error: Error) -> Error {
-    match model.route_id() {
-        Some(route) => error.with_route(route.clone()),
-        None => error,
+pub(crate) fn contextualize_error<M: Model + ?Sized>(model: &M, error: Error) -> Error {
+    let Some(route) = model.route_id() else {
+        return error;
+    };
+    let mut context = error.context().clone();
+    context.route = Some(route.clone());
+    context
+        .provider
+        .get_or_insert_with(|| model.provider_id().clone());
+    context
+        .model
+        .get_or_insert_with(|| model.model_id().clone());
+    error.with_context(context)
+}
+
+pub(crate) fn check_deadline(options: &CallOptions) -> Result<(), Error> {
+    if options
+        .deadline()
+        .is_some_and(|deadline| deadline <= Instant::now())
+    {
+        return Err(Error::new(ErrorKind::Timeout, "call deadline elapsed"));
     }
+    Ok(())
 }
 
 /// Define the mechanical portion shared by the six public family call
@@ -239,6 +257,10 @@ impl<M: Model + ?Sized> FluentCall<M> {
 
     pub(crate) fn with_cancellation(self, cancellation: Cancellation) -> Self {
         self.with_options(|options| Ok(options.with_cancellation(cancellation)))
+    }
+
+    pub(crate) fn anchor_deadline(self) -> Self {
+        self.with_options(|options| options.resolve_deadline().map_err(Error::from))
     }
 
     pub(crate) fn resolve(self) -> Result<(Arc<M>, CallOptions), Error> {

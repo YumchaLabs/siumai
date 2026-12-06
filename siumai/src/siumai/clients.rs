@@ -291,6 +291,10 @@ where
     fn supports_tool_suppression(&self) -> bool {
         LanguageModel::supports_tool_suppression(self.model())
     }
+
+    fn requires_uncached_response(&self) -> bool {
+        LanguageModel::requires_uncached_response(self.model())
+    }
 }
 
 #[async_trait]

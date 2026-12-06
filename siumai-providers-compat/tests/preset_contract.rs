@@ -48,13 +48,22 @@ async fn generate(model: OpenAiCompatibleLanguageModel) {
 async fn ollama_sends_no_authorization_header_by_default() {
     use siumai_providers_compat::OllamaProvider;
 
+    let local = OllamaProvider::local().unwrap();
+    assert!(
+        local
+            .language_model("future-model")
+            .unwrap()
+            .supports_tool_suppression()
+    );
     let server = MockServer::start().await;
     chat_completion("/v1/chat/completions").mount(&server).await;
     let provider = OllamaProvider::builder()
         .with_base_url(format!("{}/v1", server.uri()))
         .build()
         .unwrap();
-    generate(provider.language_model("future-model").unwrap()).await;
+    let model = provider.language_model("future-model").unwrap();
+    assert!(!model.supports_tool_suppression());
+    generate(model).await;
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     assert!(!requests[0].headers.contains_key("authorization"));
@@ -506,21 +515,51 @@ async fn perplexity_uses_the_documented_sonar_target() {
 ))]
 mod popular_presets {
     use super::*;
-    use siumai_core::Model;
+    use siumai_core::{ErrorKind, Model};
+    use siumai_transport::{ProviderHttpTransportSettings, TransportLimits};
 
     const KEY: &str = "preset-api-key-canary";
     const ENDPOINT_MARKER: &str = "endpoint-canary";
 
-    fn check_model(model: &OpenAiCompatibleLanguageModel, provider: &str) {
+    fn check_model(
+        model: &OpenAiCompatibleLanguageModel,
+        provider: &str,
+        supports_tool_suppression: bool,
+    ) {
         assert_eq!(model.provider_id().as_str(), provider);
         assert_eq!(model.model_id().as_str(), "future-model");
-        assert!(model.supports_tool_suppression());
+        assert_eq!(model.supports_tool_suppression(), supports_tool_suppression);
     }
 
     fn check_redacted(value: &impl std::fmt::Debug) {
         let debug = format!("{value:?}");
         assert!(!debug.contains(KEY));
         assert!(!debug.contains(ENDPOINT_MARKER));
+    }
+
+    fn small_request_limit() -> ProviderHttpTransportSettings {
+        ProviderHttpTransportSettings::strict_direct()
+            .with_limits(TransportLimits {
+                max_request_bytes: 1,
+                ..TransportLimits::default()
+            })
+            .unwrap()
+    }
+
+    async fn check_request_limit(model: OpenAiCompatibleLanguageModel, server: &MockServer) {
+        let error = model
+            .generate(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.message(),
+            "Chat Completions request violates the transport contract"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[cfg(any(feature = "deepinfra", feature = "siliconflow", feature = "nvidia"))]
@@ -533,22 +572,34 @@ mod popular_presets {
                 assert_eq!($provider::DEFAULT_BASE_URL, $url);
                 assert_eq!($provider::ENV_API_KEY, $key_env);
                 let default = $provider::with_api_key(KEY).unwrap();
-                check_model(&default.language_model("future-model").unwrap(), $id);
+                check_model(&default.language_model("future-model").unwrap(), $id, true);
 
                 let server = MockServer::start().await;
                 let default_url = url::Url::parse($provider::DEFAULT_BASE_URL).unwrap();
                 let prefix = format!("/{ENDPOINT_MARKER}{}", default_url.path());
+                let base_url = format!("{}{prefix}", server.uri());
+                let builder = || {
+                    $provider::builder()
+                        .with_base_url(&base_url)
+                        .with_api_key(KEY)
+                };
+                let limited = builder()
+                    .with_http_transport_settings(small_request_limit())
+                    .build()
+                    .unwrap()
+                    .language_model("future-model")
+                    .unwrap();
+                check_request_limit(limited, &server).await;
+
                 chat_completion(&format!("{prefix}/chat/completions"))
                     .mount(&server)
                     .await;
-                let builder = $provider::builder()
-                    .with_base_url(format!("{}{prefix}", server.uri()))
-                    .with_api_key(KEY);
+                let builder = builder();
                 check_redacted(&builder);
                 let provider = builder.build().unwrap();
                 check_redacted(&provider);
                 let model = provider.language_model("future-model").unwrap();
-                check_model(&model, $id);
+                check_model(&model, $id, false);
                 generate(model).await;
                 let requests = server.received_requests().await.unwrap();
                 assert_eq!(
@@ -590,7 +641,6 @@ mod popular_presets {
             #[tokio::test]
             async fn $test() {
                 use siumai_providers_compat::$provider;
-                use siumai_transport::{ProviderHttpTransportSettings, TransportLimits};
 
                 assert_eq!($provider::DEFAULT_BASE_URL, $url);
                 assert_eq!($provider::ENV_BASE_URL, $base_env);
@@ -599,34 +649,20 @@ mod popular_presets {
                     .unwrap()
                     .language_model("future-model")
                     .unwrap();
-                check_model(&local, $id);
+                check_model(&local, $id, true);
                 assert_eq!(local.descriptor().platform(), Some("local"));
 
                 let server = MockServer::start().await;
                 let prefix = format!("/{ENDPOINT_MARKER}/v1");
                 let base_url = format!("{}{prefix}", server.uri());
-                let settings = ProviderHttpTransportSettings::strict_direct()
-                    .with_limits(TransportLimits {
-                        max_request_bytes: 1,
-                        ..TransportLimits::default()
-                    })
-                    .unwrap();
                 let limited = $provider::builder()
                     .with_base_url(&base_url)
-                    .with_http_transport_settings(settings)
+                    .with_http_transport_settings(small_request_limit())
                     .build()
                     .unwrap()
                     .language_model("future-model")
                     .unwrap();
-                let error = limited
-                    .generate(
-                        LanguageRequest::new(vec![Message::user("hi")]),
-                        CallOptions::default(),
-                    )
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.kind(), siumai_core::ErrorKind::InvalidInput);
-                assert!(server.received_requests().await.unwrap().is_empty());
+                check_request_limit(limited, &server).await;
 
                 for key in [None, Some(KEY)] {
                     server.reset().await;
@@ -642,7 +678,7 @@ mod popular_presets {
                     let provider = builder.build().unwrap();
                     check_redacted(&provider);
                     let model = provider.language_model("future-model").unwrap();
-                    check_model(&model, $id);
+                    check_model(&model, $id, false);
                     generate(model).await;
                     let requests = server.received_requests().await.unwrap();
                     let authorization = requests[0]
@@ -707,7 +743,7 @@ mod popular_presets {
                     .zip(["deepinfra", "siliconflow", "nvidia"])
             {
                 if mode == "configured" {
-                    check_model(&model.unwrap(), id);
+                    check_model(&model.unwrap(), id, true);
                 } else {
                     assert!(
                         matches!(model, Err(PresetConfigError::MissingSetting(name)) if name == key)
@@ -723,8 +759,8 @@ mod popular_presets {
                 .unwrap()
                 .language_model("future-model")
                 .unwrap();
-            check_model(&lmstudio, "lmstudio");
-            check_model(&vllm, "vllm");
+            check_model(&lmstudio, "lmstudio", mode == "missing");
+            check_model(&vllm, "vllm", mode == "missing");
             if mode == "configured" {
                 generate(lmstudio).await;
                 generate(vllm).await;

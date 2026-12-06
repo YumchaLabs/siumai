@@ -40,10 +40,13 @@ defaults to `api-version=2024-10-21` and honors an explicit `api-version` query 
 [Azure OpenAI API reference](https://learn.microsoft.com/en-us/azure/foundry/openai/reference)
 [Azure OpenAI embedding limits](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/embeddings)
 
-The Azure OpenAI, OpenRouter, Ollama, LM Studio, and vLLM builders accept
-`with_http_transport_settings` before `build()`. The same method is available on a builder loaded with `from_env()`. Use
-`ProviderHttpTransportSettings::strict_direct()` for direct routing or set an explicit trusted
-CONNECT route for a public HTTPS endpoint.
+All preset builders accept `with_http_transport_settings` before `build()`, including builders
+loaded with `from_env()`. Use `ProviderHttpTransportSettings::strict_direct()` for direct routing
+or set an explicit trusted CONNECT route for a public HTTPS endpoint.
+
+Mistral, Together, Fireworks, Cerebras, DeepInfra, SiliconFlow, NVIDIA, Ollama, LM Studio, and vLLM
+report tool suppression support at their exact default base URL. A different URL supplied by a
+builder or environment variable disables that capability.
 
 | Feature | Environment key | Chat endpoint or base URL | Official source |
 | --- | --- | --- | --- |

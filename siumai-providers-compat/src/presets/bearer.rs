@@ -1,5 +1,7 @@
 macro_rules! bearer_preset {
     ($(#[$doc:meta])* $provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal $(, $chat_target:literal)?) => {
+        use siumai_transport::ProviderHttpTransportSettings;
+
         use crate::openai_compatible::{endpoint_for_url, instance_profile};
         use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleProvider};
         use super::{PresetConfigError, optional_env};
@@ -26,6 +28,7 @@ macro_rules! bearer_preset {
         pub struct $builder {
             base_url: Option<secrecy::SecretString>,
             api_key: Option<secrecy::SecretString>,
+            http_transport_settings: ProviderHttpTransportSettings,
         }
 
         impl $builder {
@@ -47,6 +50,12 @@ macro_rules! bearer_preset {
                 self
             }
 
+            /// Apply settings to the provider's shared HTTP transport.
+            pub fn with_http_transport_settings(mut self, settings: ProviderHttpTransportSettings) -> Self {
+                self.http_transport_settings = settings;
+                self
+            }
+
             /// Validate the credential and construct the provider without a network call.
             pub fn build(self) -> Result<$provider, PresetConfigError> {
                 use secrecy::ExposeSecret;
@@ -60,9 +69,10 @@ macro_rules! bearer_preset {
                     endpoint_for_url(base_url)?,
                     OpenAiCompatibleApiMode::ChatCompletions,
                 )?
-                .with_tool_suppression($tool_suppression);
+                .with_tool_suppression($tool_suppression && base_url == DEFAULT_BASE_URL);
                 let credential = OpenAiCompatibleCredential::api_key(api_key.expose_secret());
-                let builder = OpenAiCompatibleProvider::builder(profile, credential);
+                let builder = OpenAiCompatibleProvider::builder(profile, credential)
+                    .with_http_transport_settings(self.http_transport_settings);
                 $(let builder = builder.with_chat_target($chat_target);)?
                 Ok($provider(builder.build()?))
             }

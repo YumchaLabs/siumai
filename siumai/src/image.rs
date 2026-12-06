@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use crate::call::{
-    CallState, FluentCall, define_call_wrapper, impl_fluent_call, impl_model_sources,
+    CallState, FluentCall, check_deadline, define_call_wrapper, impl_fluent_call,
+    impl_model_sources,
 };
 use crate::{CallOptions, Error, ErrorKind, ImageModel, ImageRequest, ImageResponse, ImageSize};
 
@@ -39,6 +40,7 @@ where
                 .with_source(source)
             })
             .map_err(|error| self.state.contextualize_error(error))?;
+        check_deadline(&options).map_err(|error| self.state.contextualize_error(error))?;
         Ok(options)
     }
 
@@ -119,12 +121,13 @@ impl GenerateImageCall {
     }
 
     async fn execute(self) -> Result<ImageResponse, Error> {
+        let call = self.call.anchor_deadline();
         let mut request = ImageRequest::new(self.prompt)?.with_count(self.count)?;
         if let Some(size) = self.size {
             request = request.with_size(size.width(), size.height())?;
         }
 
-        let (model, options) = self.call.resolve()?;
+        let (model, options) = call.resolve()?;
         let state = CallState::with_base_options(model.as_ref(), request, options);
         ImageCall { state }.generate().await
     }
