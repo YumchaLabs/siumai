@@ -31,7 +31,6 @@ impl PredictModel {
         &self,
         request: &(impl Serialize + Sync),
         options: CallOptions,
-        replay_safety: ReplaySafety,
     ) -> Result<(Vec<P>, ResponseMetadata), Error> {
         let provider_options = options.provider_options_for(self).map_err(|source| {
             Error::invalid_input("invalid provider options for Vertex predict").with_source(source)
@@ -48,7 +47,8 @@ impl PredictModel {
         let plan = RequestPlan::new(Method::POST, target)
             .with_headers(headers)
             .with_body(RequestBody::json(request).map_err(request_build_error)?)
-            .with_replay_safety(replay_safety)
+            // A submitted prediction may have completed even if no response arrived.
+            .with_replay_safety(ReplaySafety::Never)
             .map_err(request_build_error)?;
         let response = self.transport.execute(plan, options).await?;
         if !response.status().is_success() {

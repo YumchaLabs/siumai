@@ -2,12 +2,14 @@ use std::env::{self, VarError};
 use std::fmt;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use rand::{TryRng, rngs::SysRng};
 use secrecy::SecretString;
 use siumai_core::{
-    EmbeddingModelProvider, ImageModelProvider, InvalidId, LanguageModelProvider, ModelDescriptor,
-    ModelFamily, ModelId, ModelLookupError, Provider, ProviderId, ProviderInstanceId,
-    ProviderProfile, ProviderRegistration, ProviderScope, ReplayDomain, ReplayDomainId,
+    EmbeddingModelProvider, Error as CallError, ErrorKind, ImageModelProvider, InvalidId,
+    LanguageModelProvider, ModelDescriptor, ModelFamily, ModelId, ModelLookupError, Provider,
+    ProviderId, ProviderInstanceId, ProviderProfile, ProviderRegistration, ProviderScope,
+    ReplayDomain, ReplayDomainId,
 };
 use siumai_transport::{
     AuthApplier, EndpointConfig, ProviderHttpTransportSettings, ProviderTransport,
@@ -16,7 +18,10 @@ use siumai_transport::{
 use thiserror::Error;
 
 use super::VertexGeminiLanguageModel;
-use super::auth::{VertexGeminiCredential, VertexGeminiCredentialError, VertexGeminiTokenSource};
+use super::auth::{
+    VertexGeminiAccessToken, VertexGeminiCredential, VertexGeminiCredentialError,
+    VertexGeminiTokenSource,
+};
 use super::embedding::VertexGeminiEmbeddingModel;
 use super::endpoint::{
     VertexGeminiEndpointError, express_endpoint, standard_endpoint, validate_model_id,
@@ -53,6 +58,7 @@ impl VertexGeminiProvider {
     }
 
     /// Load configuration from the environment and build without network I/O.
+    /// Standard mode reads the current `GOOGLE_VERTEX_ACCESS_TOKEN` when authenticating each call.
     /// See [`VertexGeminiProviderBuilder::from_env`] for variable precedence.
     pub fn from_env() -> Result<Self, VertexGeminiConfigError> {
         VertexGeminiProviderBuilder::from_env()?.build()
@@ -67,6 +73,7 @@ impl VertexGeminiProvider {
     }
 
     /// Acquire a text embedding model for the Vertex `predict` contract.
+    /// Calls for Gemini Embedding 2 return `Unsupported` because it requires `embedContent`.
     pub fn embedding(
         &self,
         model: impl Into<String>,
@@ -252,12 +259,17 @@ impl EndpointSelection {
             _ if custom_replay.is_some() => {
                 return Err(VertexGeminiConfigError::ReplayAudienceMismatch);
             }
-            Self::Standard { project, location } => (
-                standard_endpoint(&project, &location)?,
-                EndpointMode::Standard,
-                VERTEX_GEMINI_PROVIDER_ID,
-                ReplayDomainId::new(format!("{project}.{location}"))?,
-            ),
+            Self::Standard { project, location } => {
+                let endpoint = standard_endpoint(&project, &location)?;
+                // Valid project IDs exclude underscores, and locations exclude dots.
+                let project = project.replace(':', "_");
+                (
+                    endpoint,
+                    EndpointMode::Standard,
+                    VERTEX_GEMINI_PROVIDER_ID,
+                    ReplayDomainId::new(format!("{project}.{location}"))?,
+                )
+            }
             Self::Express => (
                 express_endpoint()?,
                 EndpointMode::Express,
@@ -361,7 +373,8 @@ impl VertexGeminiProviderBuilder {
     /// Load `GOOGLE_VERTEX_API_KEY` for Express Mode when present. Otherwise use
     /// `GOOGLE_VERTEX_ACCESS_TOKEN` with `GOOGLE_VERTEX_PROJECT` (falling back to
     /// `GOOGLE_CLOUD_PROJECT`) and `GOOGLE_VERTEX_LOCATION` (falling back to
-    /// `GOOGLE_CLOUD_LOCATION`, then `global`). Call [`Self::build`] to validate the values.
+    /// `GOOGLE_CLOUD_LOCATION`, then `global`). Standard mode validates the initial
+    /// token here and reads its current value when authenticating each request.
     pub fn from_env() -> Result<Self, VertexGeminiConfigError> {
         let builder = Self::new();
         if let Some(key) = read_env(EXPRESS_API_KEY)? {
@@ -371,10 +384,10 @@ impl VertexGeminiProviderBuilder {
             .ok_or(VertexGeminiConfigError::MissingProject)?;
         let location = read_env_with_fallback(VERTEX_LOCATION, CLOUD_LOCATION)?
             .unwrap_or_else(|| "global".to_owned());
-        let token = read_env(ACCESS_TOKEN)?.ok_or(VertexGeminiConfigError::MissingAccessToken)?;
+        let credential = env_access_token_credential(|| read_env(ACCESS_TOKEN))?;
         Ok(builder
             .with_project_location(project, location)
-            .with_bearer_token(token))
+            .with_credential(credential))
     }
 
     /// Validate settings and create the shared runtime without DNS or credential I/O.
@@ -409,6 +422,45 @@ impl fmt::Debug for VertexGeminiProviderBuilder {
             .field("has_auth", &self.auth.is_some())
             .field("has_endpoint", &self.endpoint.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+pub(super) fn env_access_token_credential(
+    read_access_token: impl Fn() -> Result<Option<String>, VertexGeminiConfigError>
+    + Send
+    + Sync
+    + 'static,
+) -> Result<VertexGeminiCredential, VertexGeminiConfigError> {
+    let source = EnvBearerTokenSource(read_access_token);
+    source.read_token()?;
+    Ok(VertexGeminiCredential::dynamic(Arc::new(source)))
+}
+
+struct EnvBearerTokenSource<F>(F);
+
+impl<F> EnvBearerTokenSource<F>
+where
+    F: Fn() -> Result<Option<String>, VertexGeminiConfigError>,
+{
+    fn read_token(&self) -> Result<VertexGeminiAccessToken, VertexGeminiConfigError> {
+        let token = (self.0)()?.ok_or(VertexGeminiConfigError::MissingAccessToken)?;
+        Ok(VertexGeminiAccessToken::new(token)?)
+    }
+}
+
+#[async_trait]
+impl<F> VertexGeminiTokenSource for EnvBearerTokenSource<F>
+where
+    F: Fn() -> Result<Option<String>, VertexGeminiConfigError> + Send + Sync,
+{
+    async fn token(&self) -> Result<VertexGeminiAccessToken, CallError> {
+        self.read_token().map_err(|source| {
+            CallError::new(
+                ErrorKind::Authentication,
+                "could not read GOOGLE_VERTEX_ACCESS_TOKEN",
+            )
+            .with_source(source)
+        })
     }
 }
 

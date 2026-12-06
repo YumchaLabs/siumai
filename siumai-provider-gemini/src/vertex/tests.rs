@@ -1,8 +1,9 @@
 #[cfg(any(unix, windows))]
 use std::ffi::OsString;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -13,10 +14,14 @@ use siumai_core::{
     ImageModel, ImageRequest, LanguageCompletionReason, LanguageModel, LanguageRequest,
     LanguageStreamEvent, LanguageTermination, MediaData, Message, Model, ModelFamily, ModelId,
     ModelLookupError, Provider, ReasoningEffort, ReplayDomain, ReplayDomainId, ResourceKind,
-    StreamTerminal, StructuredOutputSpec, ToolChoice, ToolSpec, UsageValue, VerifiedFidelity,
+    StreamTerminal, StructuredOutputSpec, ToolChoice, ToolSpec, TypedProviderOptions,
+    UpstreamSupportStatus, UsageValue, VerifiedFidelity,
 };
-use siumai_transport::{EndpointConfig, NoAuth};
+use siumai_transport::{EndpointConfig, NoAuth, ProviderHttpTransportSettings, RetryPolicy};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 
+use super::provider::env_access_token_credential;
 use super::*;
 
 const PROJECT: &str = "test-project";
@@ -42,14 +47,45 @@ fn local_provider(
     publisher: &str,
     credential: VertexGeminiCredential,
 ) -> VertexGeminiProvider {
-    VertexGeminiProvider::builder()
-        .with_endpoint(
-            EndpointConfig::local_explicit(format!("{}{publisher}", server.url())).unwrap(),
-        )
-        .with_auth(credential.into_auth().unwrap())
-        .with_replay_domain(custom_replay("vertex-test-audience"))
+    local_provider_builder(format!("{}{publisher}", server.url()), credential)
         .build()
         .unwrap()
+}
+
+fn local_provider_builder(
+    base_url: String,
+    credential: VertexGeminiCredential,
+) -> VertexGeminiProviderBuilder {
+    VertexGeminiProvider::builder()
+        .with_endpoint(EndpointConfig::local_explicit(base_url).unwrap())
+        .with_auth(credential.into_auth().unwrap())
+        .with_replay_domain(custom_replay("vertex-test-audience"))
+}
+
+async fn read_http_request(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
+    let mut head = String::new();
+    loop {
+        let offset = head.len();
+        assert!(reader.read_line(&mut head).await.unwrap() > 0);
+        if &head[offset..] == "\r\n" {
+            break;
+        }
+    }
+    let length: usize = request_header(&head, "content-length")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(length < 4096);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await.unwrap();
+    (head, body)
+}
+
+fn request_header<'a>(head: &'a str, key: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case(key).then(|| value.trim())
+    })
 }
 
 #[test]
@@ -79,6 +115,14 @@ fn official_endpoints_and_profiles_follow_vertex_addressing() {
                 .iter()
                 .all(|claim| claim.fidelity() == VerifiedFidelity::Native)
         );
+        for claim in claims {
+            let status = if claim.scope().family() == ModelFamily::Image {
+                UpstreamSupportStatus::Retired
+            } else {
+                UpstreamSupportStatus::Active
+            };
+            assert_eq!(claim.evidence().upstream().support_status(), Some(status));
+        }
     }
     let express = VertexGeminiProvider::builder()
         .with_express_api_key(KEY)
@@ -110,6 +154,43 @@ fn official_endpoints_and_profiles_follow_vertex_addressing() {
 }
 
 #[test]
+fn project_ids_are_path_segments_and_distinct_replay_callers() {
+    for (project, segment) in [
+        ("my-project-123", "my-project-123"),
+        ("123456789012", "123456789012"),
+        ("example.com:my-project", "example.com%3Amy-project"),
+        (
+            "cloud.example.com:my-project",
+            "cloud.example.com%3Amy-project",
+        ),
+    ] {
+        let provider = standard(project, REGION).build().unwrap();
+        assert_eq!(
+            provider.endpoint().expose_base_url().path(),
+            format!("/v1/projects/{segment}/locations/{REGION}/publishers/google")
+        );
+    }
+    let model = |project, region| {
+        standard(project, region)
+            .build()
+            .unwrap()
+            .language(FUTURE_MODEL)
+            .unwrap()
+    };
+    let scoped = model("example.com:my-project", REGION);
+    let scope = scoped.descriptor().scope();
+    let same = model("example.com:my-project", REGION);
+    assert!(scope.shares_replay_domain(same.descriptor().scope()));
+    for distinct in [
+        model("example.org:my-project", REGION),
+        model("example.com:my-project", "global"),
+        model("my-project", REGION),
+    ] {
+        assert!(!scope.shares_replay_domain(distinct.descriptor().scope()));
+    }
+}
+
+#[test]
 fn unsafe_endpoint_and_model_segments_fail_during_local_construction() {
     for project in [
         "",
@@ -120,6 +201,24 @@ fn unsafe_endpoint_and_model_segments_fail_during_local_construction() {
         "a%2fb",
         "a?b",
         "a#b",
+        " my-project",
+        "my-project\r",
+        "-my-project",
+        "example..com:my-project",
+        ".example.com:my-project",
+        "example.com.:my-project",
+        "example.-com:my-project",
+        "example.com:-my-project",
+        "example.com:my-project-",
+        "example.com:my/project",
+        r"example.com:my\project",
+        "example.com:my%2fproject",
+        "example.com:my?project",
+        "example.com:my#project",
+        "example.com:my project",
+        "example.com:my\0project",
+        "example.com:my:project",
+        "example.com_my-project",
         "项目",
         &"p".repeat(64),
     ] {
@@ -399,6 +498,12 @@ fn environment_runs_in_subprocesses() {
                 VertexGeminiProvider::from_env(),
                 Err(VertexGeminiConfigError::MissingAccessToken)
             )),
+            "invalid-token" => assert!(matches!(
+                VertexGeminiProvider::from_env(),
+                Err(VertexGeminiConfigError::Credential(
+                    VertexGeminiCredentialError::InvalidAccessToken
+                ))
+            )),
             "non-unicode" => assert!(matches!(
                 VertexGeminiProviderBuilder::from_env(),
                 Err(VertexGeminiConfigError::InvalidEnvironmentVariable(
@@ -461,6 +566,13 @@ fn environment_runs_in_subprocesses() {
         ),
         ("missing-project", &[]),
         ("missing-token", &[("GOOGLE_CLOUD_PROJECT", PROJECT)]),
+        (
+            "invalid-token",
+            &[
+                ("GOOGLE_VERTEX_PROJECT", PROJECT),
+                ("GOOGLE_VERTEX_ACCESS_TOKEN", ""),
+            ],
+        ),
     ];
     for &(case, variables) in cases {
         assert_child(case, child(case).envs(variables.iter().copied()));
@@ -493,6 +605,68 @@ fn invalid_unicode() -> OsString {
 fn invalid_unicode() -> OsString {
     use std::os::unix::ffi::OsStringExt;
     OsString::from_vec(vec![0xff])
+}
+
+#[tokio::test]
+async fn environment_token_source_rotates_on_the_same_http_connection() {
+    let current_token = Arc::new(Mutex::new(Some(TOKEN.to_owned())));
+    // Read from a fixture instead of mutating process-wide environment variables.
+    let credential = env_access_token_credential({
+        let current_token = current_token.clone();
+        move || Ok(current_token.lock().unwrap().clone())
+    })
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}{PUBLISHER}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let body = generated_response(json!([{"text": "ok"}])).to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        for token in [TOKEN, "rotated-vertex-token"] {
+            let (head, _) = read_http_request(&mut reader).await;
+            assert!(head.starts_with(&format!(
+                "POST {PUBLISHER}/models/{FUTURE_MODEL}:generateContent HTTP/1.1"
+            )));
+            assert_eq!(
+                request_header(&head, "authorization"),
+                Some(format!("Bearer {token}").as_str())
+            );
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let provider = local_provider_builder(base_url, credential)
+        .with_http_transport_settings(
+            ProviderHttpTransportSettings::default()
+                .with_call_timeout(Duration::from_secs(5))
+                .unwrap(),
+        )
+        .build()
+        .unwrap();
+    let model = provider.language(FUTURE_MODEL).unwrap();
+    let request = LanguageRequest::new(vec![Message::user("hello")]);
+    for token in [TOKEN, "rotated-vertex-token"] {
+        *current_token.lock().unwrap() = Some(token.to_owned());
+        let response = model
+            .generate(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
+    }
+    server.await.unwrap();
+    *current_token.lock().unwrap() = None;
+    let error = model
+        .generate(request, CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Authentication);
 }
 
 #[test]
@@ -643,7 +817,6 @@ async fn generate_uses_vertex_publisher_wire_for_media_and_function_tools() {
             ]}],
             "tools": [{"functionDeclarations": [{
                 "name": "lookup",
-                "description": "Find an item by key",
                 "parametersJsonSchema": tool_schema(),
             }]}],
             "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup"]}}
@@ -670,7 +843,7 @@ async fn generate_uses_vertex_publisher_wire_for_media_and_function_tools() {
         ])
         .unwrap(),
     ])
-    .with_tools([lookup_tool()])
+    .with_tools([ToolSpec::new("lookup", None, tool_schema()).unwrap()])
     .with_tool_choice(ToolChoice::Named {
         name: "lookup".to_owned(),
     });
@@ -813,6 +986,94 @@ async fn xhigh_thinking_uses_the_vertex_wire_and_preserves_conflict_validation()
     mock.assert_async().await;
 }
 
+#[test]
+fn thinking_budget_range_and_exclusivity_are_checked_in_options_and_wire_encoding() {
+    use siumai_protocol_gemini::generate_content::GenerateContentLanguageConfig;
+
+    let model = standard(PROJECT, REGION)
+        .build()
+        .unwrap()
+        .language(FUTURE_MODEL)
+        .unwrap();
+    let encode = |thinking: GeminiGenerateContentThinking| {
+        encode_vertex_language_request(
+            LanguageRequest::new(vec![Message::user("hello")]),
+            model.model_id(),
+            model.descriptor().scope(),
+            &GenerateContentLanguageConfig::new().with_thinking(thinking.protocol_config()),
+        )
+    };
+    for budget in [-1, 0, 100] {
+        let thinking = GeminiGenerateContentThinking::new().with_budget(budget);
+        assert!(
+            VertexGeminiGenerateContentOptions::new()
+                .with_thinking(thinking)
+                .validate()
+                .is_ok()
+        );
+        assert_eq!(
+            encode(thinking).unwrap()["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget": budget})
+        );
+    }
+    for (thinking, reason) in [
+        (
+            GeminiGenerateContentThinking::new().with_budget(-2),
+            "at least -1",
+        ),
+        (
+            GeminiGenerateContentThinking::new()
+                .with_budget(-1)
+                .with_level(GeminiGenerateContentThinkingLevel::Low),
+            "mutually exclusive",
+        ),
+    ] {
+        let settings = VertexGeminiGenerateContentOptions::new().with_thinking(thinking);
+        let typed = settings.validate().unwrap_err();
+        assert!(typed.to_string().contains(reason));
+        assert!(
+            CallOptions::default()
+                .with_provider_options_for(&model, &settings)
+                .is_err()
+        );
+        assert_eq!(
+            decode_language_options(serde_json::to_value(settings).unwrap()).unwrap_err(),
+            typed
+        );
+        let wire = encode(thinking).unwrap_err();
+        assert_eq!(wire.kind(), ErrorKind::Configuration);
+        assert!(wire.message().contains(reason));
+    }
+}
+
+#[test]
+fn vertex_function_names_keep_their_wire_constraints_without_descriptions() {
+    use siumai_protocol_gemini::generate_content::GenerateContentLanguageConfig;
+
+    let model = standard(PROJECT, REGION)
+        .build()
+        .unwrap()
+        .language(FUTURE_MODEL)
+        .unwrap();
+    let encode = |name: &str| {
+        encode_vertex_language_request(
+            LanguageRequest::new(vec![Message::user("hello")]).with_tools([ToolSpec::new(
+                name,
+                None,
+                tool_schema(),
+            )
+            .unwrap()]),
+            model.model_id(),
+            model.descriptor().scope(),
+            &GenerateContentLanguageConfig::new(),
+        )
+    };
+    assert!(encode("_lookup").is_ok());
+    for name in ["0lookup", "-lookup", &"a".repeat(65)] {
+        assert_eq!(encode(name).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+}
+
 struct CountingTokenSource(AtomicUsize);
 
 #[async_trait]
@@ -862,9 +1123,11 @@ async fn streaming_resolves_dynamic_auth_and_settles_after_trailing_usage() {
         .match_query("alt=sse")
         .match_header("accept", "text/event-stream")
         .match_header("authorization", "Bearer dynamic-token-1")
-        .match_body(Matcher::PartialJson(
-            json!({"tools": [{"functionDeclarations": [{"name": "lookup"}]}]}),
-        ))
+        .match_body(Matcher::Json(json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "tools": [{"functionDeclarations": [{"name": "lookup", "parametersJsonSchema": tool_schema()}]}],
+            "generationConfig": {"thinkingConfig": {"includeThoughts": true}},
+        })))
         .with_status(200)
         .with_header("content-type", "text/event-stream")
         .with_body(
@@ -875,7 +1138,12 @@ async fn streaming_resolves_dynamic_auth_and_settles_after_trailing_usage() {
         )
         .create_async()
         .await;
-    let request = LanguageRequest::new(vec![Message::user("hello")]).with_tools([lookup_tool()]);
+    let request = LanguageRequest::new(vec![Message::user("hello")]).with_tools([ToolSpec::new(
+        "lookup",
+        Some(String::new()),
+        tool_schema(),
+    )
+    .unwrap()]);
     let settings = VertexGeminiGenerateContentOptions::new()
         .with_thinking(GeminiGenerateContentThinking::new().with_include_thoughts(true));
     let call = CallOptions::default()
@@ -1140,16 +1408,156 @@ async fn vertex_text_embedding_uses_predict_and_preserves_input_usage() {
         assert_eq!(response.usage.input_tokens, usage);
         mock.assert_async().await;
     }
-    let known = provider.embedding(crate::GEMINI_EMBEDDING_001).unwrap();
-    assert_eq!(known.limits().max_inputs, Some(1));
-    assert_eq!(
-        known
-            .embed(request, CallOptions::default())
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::LimitExceeded
+}
+
+#[tokio::test]
+async fn vertex_predict_rejects_gemini_embedding_2_before_authentication() {
+    let server = Server::new_async().await;
+    let source = Arc::new(CountingTokenSource(AtomicUsize::new(0)));
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::dynamic(source.clone()),
     );
+    for id in [crate::GEMINI_EMBEDDING_2, "gemini-embedding-2-preview"] {
+        let model = provider.embedding(id).unwrap();
+        let error = model
+            .embed(
+                EmbeddingRequest::single("hello").unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(error.message().contains("embedContent"));
+    }
+    assert_eq!(source.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn vertex_predict_enforces_advertised_batch_limits_and_known_dimensions() {
+    let mut server = Server::new_async().await;
+    let source = Arc::new(CountingTokenSource(AtomicUsize::new(0)));
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::dynamic(source.clone()),
+    );
+    let single = EmbeddingRequest::single("hello").unwrap();
+    for invalid_dim in [-1, 0] {
+        assert!(
+            serde_json::from_value::<EmbeddingRequest>(
+                json!({"inputs": ["hello"], "dimensions": invalid_dim})
+            )
+            .is_err()
+        );
+    }
+
+    let cases = [
+        (crate::GEMINI_EMBEDDING_001, 1, 3072),
+        ("text-embedding-005", 250, 768),
+        ("gemini-embedding-2-future", 250, i32::MAX as u32),
+    ];
+    for (id, batch_limit, dimension_limit) in cases {
+        let model = provider.embedding(id).unwrap();
+        assert_eq!(model.limits().max_inputs, Some(batch_limit));
+        let too_many = EmbeddingRequest::new(vec!["hello"; batch_limit + 1]).unwrap();
+        assert_eq!(
+            model.limits().validate(&too_many).unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            model
+                .embed(too_many, CallOptions::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            model
+                .embed(
+                    single.clone().with_dimensions(dimension_limit + 1).unwrap(),
+                    CallOptions::default()
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput,
+        );
+    }
+    assert_eq!(source.0.load(Ordering::SeqCst), 0);
+
+    for (id, batch_size, dimensions) in [
+        (crate::GEMINI_EMBEDDING_001, 1, 3072),
+        ("text-embedding-005", 1, 768),
+        ("text-embedding-005", 250, 1),
+        ("gemini-embedding-2-future", 1, 769),
+    ] {
+        let model = provider.embedding(id).unwrap();
+        let request = EmbeddingRequest::new(vec!["hello"; batch_size])
+            .unwrap()
+            .with_dimensions(dimensions)
+            .unwrap();
+        model.limits().validate(&request).unwrap();
+        let mock = server.mock("POST", format!("{PUBLISHER}/models/{id}:predict").as_str())
+            .match_body(Matcher::Json(json!({
+                "instances": vec![json!({"content": "hello"}); batch_size],
+                "parameters": {"autoTruncate": false, "outputDimensionality": dimensions},
+            })))
+            .with_header("content-type", "application/json")
+            .with_body(json!({"predictions": vec![json!({"embeddings": {"values": vec![0.25; dimensions as usize]}}); batch_size]}).to_string())
+            .create_async().await;
+        let response = model.embed(request, CallOptions::default()).await.unwrap();
+        assert_eq!(response.embeddings.len(), batch_size);
+        assert_eq!(response.embeddings[0].len(), dimensions as usize);
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn vertex_predict_does_not_resubmit_after_the_server_reads_the_body_and_disconnects() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}{PUBLISHER}", listener.local_addr().unwrap());
+    let source = Arc::new(CountingTokenSource(AtomicUsize::new(0)));
+    let provider =
+        local_provider_builder(base_url, VertexGeminiCredential::dynamic(source.clone()))
+            .with_http_transport_settings(
+                ProviderHttpTransportSettings::default()
+                    .with_call_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .with_retry_policy(
+                        RetryPolicy::new(3)
+                            .unwrap()
+                            .with_backoff(Duration::ZERO, Duration::ZERO),
+                    ),
+            )
+            .build()
+            .unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        read_http_request(&mut BufReader::new(socket)).await
+    });
+    let model = provider.embedding(crate::GEMINI_EMBEDDING_001).unwrap();
+    let error = model
+        .embed(
+            EmbeddingRequest::single("hello").unwrap(),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    let (head, body) = server.await.unwrap();
+    assert!(head.starts_with(&format!(
+        "POST {PUBLISHER}/models/gemini-embedding-001:predict HTTP/1.1"
+    )));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({
+            "instances": [{"content": "hello"}], "parameters": {"autoTruncate": false}
+        })
+    );
+    assert_eq!(error.kind(), ErrorKind::Transport);
+    assert_eq!(source.0.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

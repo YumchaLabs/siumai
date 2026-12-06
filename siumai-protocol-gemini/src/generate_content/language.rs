@@ -119,6 +119,21 @@ impl GenerateContentThinkingConfig {
     pub const fn level(&self) -> Option<GenerateContentThinkingLevel> {
         self.level
     }
+
+    /// Check the budget range and exclusivity of Generate Content thinking controls.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.budget.is_some_and(|budget| budget < -1) {
+            return Err(Error::configuration(
+                "Gemini thinking budget must be at least -1",
+            ));
+        }
+        if self.budget.is_some() && self.level.is_some() {
+            return Err(Error::configuration(
+                "Gemini thinking budget and thinking level are mutually exclusive",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Checked protocol-level settings for one portable Generate Content request.
@@ -393,11 +408,7 @@ fn encode_generation_config(
             }
         };
     }
-    if thinking.budget.is_some() && thinking.level.is_some() {
-        return Err(Error::configuration(
-            "Gemini thinking budget and thinking level are mutually exclusive",
-        ));
-    }
+    thinking.validate()?;
     let mut value = Map::new();
     if let Some(include) = thinking.include_thoughts {
         value.insert("includeThoughts".to_string(), Value::Bool(include));
@@ -438,12 +449,15 @@ fn encode_messages(
 ) -> Result<(Option<Vec<Value>>, Vec<Value>), Error> {
     let mut system_parts = Vec::new();
     let mut contents = Vec::new();
-    let mut ordinary_turn_seen = false;
+    let mut preceding_calls = None;
 
-    for message in messages {
+    for turn in messages.chunk_by(|left, right| {
+        left.role() == MessageRole::Tool && right.role() == MessageRole::Tool
+    }) {
+        let message = &turn[0];
         match message.role() {
             MessageRole::System | MessageRole::Developer => {
-                if ordinary_turn_seen {
+                if !contents.is_empty() {
                     return Err(Error::new(
                         ErrorKind::Unsupported,
                         "Gemini cannot preserve a system or developer instruction after conversation content",
@@ -460,7 +474,7 @@ fn encode_messages(
                 }
             }
             MessageRole::User => {
-                ordinary_turn_seen = true;
+                preceding_calls = None;
                 let parts = message
                     .content()
                     .iter()
@@ -476,24 +490,21 @@ fn encode_messages(
                 push_content(&mut contents, "user", parts)?;
             }
             MessageRole::Assistant => {
-                ordinary_turn_seen = true;
-                let parts = encode_assistant_message(message, scope, model)?;
-                push_content(&mut contents, "model", parts)?;
+                let assistant = encode_assistant_message(message, scope, model)?;
+                push_content(&mut contents, "model", assistant.parts)?;
+                preceding_calls = Some(assistant.calls);
             }
             MessageRole::Tool => {
-                ordinary_turn_seen = true;
-                let parts = message
-                    .content()
-                    .iter()
-                    .map(|part| match part.content() {
-                        ContentPart::ToolResult(result) => encode_tool_result(result),
-                        _ => Err(Error::new(
-                            ErrorKind::InvalidInput,
-                            "Gemini tool message contains an unsupported part",
-                        )),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                push_content(&mut contents, "user", parts)?;
+                if let Some(calls) = preceding_calls.take() {
+                    let parts = encode_tool_turn(turn, &calls)?;
+                    push_content(&mut contents, "user", parts)?;
+                } else {
+                    let calls = BTreeMap::new();
+                    for message in turn {
+                        let parts = encode_tool_turn(std::slice::from_ref(message), &calls)?;
+                        push_content(&mut contents, "user", parts)?;
+                    }
+                }
             }
             _ => {
                 return Err(Error::new(
@@ -524,11 +535,35 @@ fn push_content(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) -> Res
     Ok(())
 }
 
-fn encode_assistant_message(
-    message: &Message,
+#[derive(Default)]
+struct AssistantTurn<'a> {
+    parts: Vec<Value>,
+    calls: BTreeMap<&'a str, ReplayedCall<'a>>,
+}
+
+struct ReplayedCall<'a> {
+    name: &'a str,
+    native_id: Option<&'a str>,
+    position: usize,
+}
+
+impl<'a> AssistantTurn<'a> {
+    fn record_call(&mut self, local_id: &'a str, call: ReplayedCall<'a>) -> Result<(), Error> {
+        if self.calls.insert(local_id, call).is_some() {
+            return Err(Error::invalid_input(
+                "Gemini assistant history has duplicate function-call identities in one turn",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn encode_assistant_message<'a>(
+    message: &'a Message,
     scope: &ProviderScope,
     model: &ModelId,
-) -> Result<Vec<Value>, Error> {
+) -> Result<AssistantTurn<'a>, Error> {
+    let mut assistant = AssistantTurn::default();
     let mut suppressed = BTreeSet::new();
     for (opaque_index, part) in message.content().iter().enumerate() {
         let ContentPart::ProviderOpaque(opaque) = part.content() else {
@@ -545,31 +580,47 @@ fn encode_assistant_message(
                     "Gemini replay function-call arguments must be a JSON object",
                 ));
             }
-            let caller_id = opaque
+            let native_id = call.get("id").and_then(Value::as_str);
+            let local_id = opaque
                 .relations()
                 .iter()
                 .find(|relation| relation.kind() == "call")
                 .map(ProviderItemRelation::target_id)
-                .or_else(|| call.get("id").and_then(Value::as_str));
-            if let Some(caller_id) = caller_id
-                && let Some((index, sibling)) = message
+                .or(native_id);
+            if let Some(local_id) = local_id {
+                assistant.record_call(local_id, ReplayedCall {
+                    name,
+                    native_id,
+                    position: opaque_index,
+                })?;
+                if let Some((index, sibling)) = message
                     .content()
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, candidate)| match candidate.content() {
-                        ContentPart::ToolCall(call) if call.id() == caller_id => {
+                    .find_map(|(index, candidate)| match candidate.content() {
+                        ContentPart::ToolCall(call) if call.id() == local_id => {
                             Some((index, call))
                         }
                         _ => None,
                     })
-                    .next()
-            {
-                if sibling.name() != name || sibling.arguments() != &arguments {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        "Gemini native function-call replay disagrees with its portable sibling",
-                    ));
+                {
+                    if sibling.name() != name || sibling.arguments() != &arguments {
+                        return Err(Error::invalid_input(
+                            "Gemini native function-call replay disagrees with its portable sibling",
+                        ));
+                    }
+                    suppressed.insert(index);
                 }
+            }
+        } else if raw.get("thoughtSignature").is_some()
+            && (raw.get("inlineData").is_some() || raw.get("fileData").is_some())
+        {
+            // Projection places the matching media immediately before its native part.
+            // Pair by position so a separate attachment with the same data is preserved.
+            if let Some(index) = opaque_index.checked_sub(1)
+                && let ContentPart::Media(media) = message.content()[index].content()
+                && media == &decode_media(raw)?
+            {
                 suppressed.insert(index);
             }
         } else if raw.get("thought").and_then(Value::as_bool) == Some(true)
@@ -598,17 +649,14 @@ fn encode_assistant_message(
         }
     }
 
-    let mut parts = Vec::new();
     for (index, part) in message.content().iter().enumerate() {
         if suppressed.contains(&index) {
             continue;
         }
-        match part.content() {
-            ContentPart::Text { text } => parts.push(json!({"text": text})),
-            ContentPart::Reasoning { text } => {
-                parts.push(json!({"text": text, "thought": true}));
-            }
-            ContentPart::Media(media) => parts.push(encode_media(media)?),
+        let wire = match part.content() {
+            ContentPart::Text { text } => json!({"text": text}),
+            ContentPart::Reasoning { text } => json!({"text": text, "thought": true}),
+            ContentPart::Media(media) => encode_media(media)?,
             ContentPart::ToolCall(call) => {
                 if !call.arguments().is_object() {
                     return Err(Error::new(
@@ -616,24 +664,32 @@ fn encode_assistant_message(
                         "Gemini function-call arguments must be a JSON object",
                     ));
                 }
-                parts.push(json!({
+                assistant.record_call(
+                    call.id(),
+                    ReplayedCall {
+                        name: call.name(),
+                        native_id: None,
+                        position: index,
+                    },
+                )?;
+                json!({
                     "functionCall": {
-                        "id": call.id(),
                         "name": call.name(),
                         "args": call.arguments(),
                     }
-                }));
+                })
             }
-            ContentPart::ProviderOpaque(opaque) => parts.push(opaque.data().clone()),
+            ContentPart::ProviderOpaque(opaque) => opaque.data().clone(),
             _ => {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     "Gemini assistant history contains an unsupported content part",
                 ));
             }
-        }
+        };
+        assistant.parts.push(wire);
     }
-    Ok(parts)
+    Ok(assistant)
 }
 
 fn validate_replay_item(
@@ -708,7 +764,56 @@ fn encode_media(media: &MediaPart) -> Result<Value, Error> {
     }
 }
 
-fn encode_tool_result(result: &ToolResult) -> Result<Value, Error> {
+fn encode_tool_turn(
+    messages: &[Message],
+    calls: &BTreeMap<&str, ReplayedCall<'_>>,
+) -> Result<Vec<Value>, Error> {
+    let mut responses = BTreeMap::new();
+    for message in messages {
+        if message.content().is_empty() {
+            return Err(Error::invalid_input(
+                "Gemini content turns must not be empty",
+            ));
+        }
+        for part in message.content() {
+            let ContentPart::ToolResult(result) = part.content() else {
+                return Err(Error::invalid_input(
+                    "Gemini tool message contains an unsupported part",
+                ));
+            };
+            if responses.len() >= MAX_PARTS_PER_CONTENT {
+                return Err(Error::new(
+                    ErrorKind::LimitExceeded,
+                    "Gemini content turn exceeded the part limit",
+                ));
+            }
+            let (position, native_id) = if calls.is_empty() {
+                (responses.len(), None)
+            } else {
+                let call = calls.get(result.call_id.as_str()).ok_or_else(|| {
+                    Error::invalid_input(
+                        "Gemini tool result does not match a call in the preceding model turn",
+                    )
+                })?;
+                if call.name != result.name || responses.contains_key(&call.position) {
+                    return Err(Error::invalid_input(
+                        "Gemini tool result has a mismatched name or duplicates a call in this turn",
+                    ));
+                }
+                (call.position, call.native_id)
+            };
+            responses.insert(position, encode_tool_result(result, native_id)?);
+        }
+    }
+    if !calls.is_empty() && responses.len() != calls.len() {
+        return Err(Error::invalid_input(
+            "Gemini requires a result for every function call in the preceding model turn",
+        ));
+    }
+    Ok(responses.into_values().collect())
+}
+
+fn encode_tool_result(result: &ToolResult, native_id: Option<&str>) -> Result<Value, Error> {
     if !valid_bounded_text(&result.call_id, MAX_METADATA_TEXT_BYTES)
         || !valid_bounded_text(&result.name, 128)
     {
@@ -752,13 +857,13 @@ fn encode_tool_result(result: &ToolResult) -> Result<Value, Error> {
         MAX_PROVIDER_METADATA_BYTES,
         "Gemini tool result exceeded the protocol value limit",
     )?;
-    Ok(json!({
-        "functionResponse": {
-            "id": result.call_id,
-            "name": result.name,
-            "response": response,
-        }
-    }))
+    let mut function_response = Map::new();
+    function_response.insert("name".to_string(), Value::from(result.name.as_str()));
+    function_response.insert("response".to_string(), response);
+    if let Some(id) = native_id {
+        function_response.insert("id".to_string(), Value::from(id));
+    }
+    Ok(json!({"functionResponse": function_response}))
 }
 
 fn encode_tools(request: &LanguageRequest) -> Result<Value, Error> {
@@ -772,17 +877,13 @@ fn encode_tools(request: &LanguageRequest) -> Result<Value, Error> {
                     "Gemini function declarations require an object schema",
                 ));
             }
-            let description = tool.description().ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "Gemini function declarations require a description",
-                )
-            })?;
-            Ok(json!({
-                "name": tool.name(),
-                "description": description,
-                "parameters": tool.input_schema(),
-            }))
+            let mut declaration = Map::new();
+            declaration.insert("name".to_string(), Value::from(tool.name()));
+            if let Some(description) = tool.description().filter(|text| !text.trim().is_empty()) {
+                declaration.insert("description".to_string(), Value::from(description));
+            }
+            declaration.insert("parameters".to_string(), tool.input_schema().clone());
+            Ok(Value::Object(declaration))
         })
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(json!([{"functionDeclarations": declarations}]))
@@ -1081,6 +1182,11 @@ pub(crate) fn project_response_part(
     }
     if part.get("inlineData").is_some() || part.get("fileData").is_some() {
         content.push(ContentPart::Media(decode_media(part)?));
+        if part.get("thoughtSignature").is_some() {
+            content.push(ContentPart::ProviderOpaque(opaque_part(
+                part, scope, model, None, None,
+            )?));
+        }
         return Ok(());
     }
     if let Some(call) = part.get("functionCall") {
@@ -1855,6 +1961,137 @@ mod tests {
     }
 
     #[test]
+    fn parallel_tool_results_follow_call_order_and_preserve_optional_native_ids() {
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        for native_ids in [
+            [None, None],
+            [Some("native-first"), Some("native-second")],
+            [None, Some("native-second")],
+        ] {
+            let mut calls = [
+                json!({"functionCall": {"name": "lookup", "args": {"key": "first"}}, "thoughtSignature": "c2ln"}),
+                json!({"functionCall": {"name": "lookup", "args": {"key": "second"}}}),
+            ];
+            for (part, id) in calls.iter_mut().zip(native_ids) {
+                if let Some(id) = id {
+                    part["functionCall"]["id"] = json!(id);
+                }
+            }
+            let native = json!({
+                "responseId": "parallel-calls",
+                "candidates": [{
+                    "content": {"role": "model", "parts": calls},
+                    "finishReason": "STOP"
+                }]
+            });
+            let response =
+                decode_language_response(native.to_string().as_bytes(), &scope(), &model)
+                    .unwrap()
+                    .into_result()
+                    .unwrap();
+            let calls_in_response = response
+                .content()
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::ToolCall(call) => Some(call),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(calls_in_response.len(), 2);
+            assert_ne!(calls_in_response[0].id(), calls_in_response[1].id());
+
+            let mut turns = vec![
+                Message::user("look up both keys"),
+                response.project_assistant_history().into_message().unwrap(),
+            ];
+            turns.extend(calls_in_response.iter().rev().map(|call| {
+                Message::tool_result(ToolResult {
+                    call_id: call.id().to_owned(),
+                    name: call.name().to_owned(),
+                    outcome: ToolOutcome::Success {
+                        value: call.arguments().clone(),
+                    },
+                })
+            }));
+            turns.push(Message::user("summarize"));
+            let encoded = encode_language_request(
+                &LanguageRequest::new(turns),
+                &model,
+                &scope(),
+                &GenerateContentLanguageConfig::new(),
+            )
+            .unwrap();
+            let contents = encoded["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 4);
+            assert_eq!(contents[1], native["candidates"][0]["content"]);
+            assert_eq!(contents[2]["role"], "user");
+            let responses = contents[2]["parts"].as_array().unwrap();
+            assert_eq!(responses.len(), 2);
+            for ((part, key), native_id) in
+                responses.iter().zip(["first", "second"]).zip(native_ids)
+            {
+                let mut expected = json!({"name": "lookup", "response": {"key": key}});
+                if let Some(id) = native_id {
+                    expected["id"] = json!(id);
+                }
+                assert_eq!(part["functionResponse"], expected);
+            }
+            assert_eq!(contents[3]["parts"], json!([{"text": "summarize"}]));
+        }
+    }
+
+    #[test]
+    fn portable_tool_call_ids_are_local_and_results_must_match_the_call() {
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        let assistant = Message::assistant_parts([ContentPart::ToolCall(
+            ToolCall::local("local-id", "lookup", json!({})).unwrap(),
+        )])
+        .unwrap();
+        let result = |id: &str, name: &str| {
+            Message::tool_result(ToolResult {
+                call_id: id.to_owned(),
+                name: name.to_owned(),
+                outcome: ToolOutcome::Success { value: json!(42) },
+            })
+        };
+        let encode = |messages| {
+            encode_language_request(
+                &LanguageRequest::new(messages),
+                &model,
+                &scope(),
+                &GenerateContentLanguageConfig::new(),
+            )
+        };
+        let body = encode(vec![assistant.clone(), result("local-id", "lookup")]).unwrap();
+        assert!(
+            body["contents"][0]["parts"][0]["functionCall"]
+                .get("id")
+                .is_none()
+        );
+        assert!(
+            body["contents"][1]["parts"][0]["functionResponse"]
+                .get("id")
+                .is_none()
+        );
+        for invalid in [result("unmatched", "lookup"), result("local-id", "other")] {
+            assert_eq!(
+                encode(vec![assistant.clone(), invalid]).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            encode(vec![
+                assistant,
+                result("local-id", "lookup"),
+                result("local-id", "lookup")
+            ])
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
     fn signed_gemini_parts_are_never_merged_with_adjacent_parts() {
         let parts = normalize_response_parts(vec![
             json!({"text": "signed", "thoughtSignature": "sig-1"}),
@@ -1896,9 +2133,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            body["contents"][0]["parts"][0]["functionResponse"]["response"],
-            json!({"output": 42})
+            body["contents"][0]["parts"][0]["functionResponse"],
+            json!({"name": "lookup", "response": {"output": 42}})
         );
+    }
+
+    #[test]
+    fn descriptions_are_optional_and_parameter_schemas_must_be_objects() {
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        let schema = json!({"type": "object", "properties": {"key": {"type": "string"}}});
+        let encode = |tool| {
+            encode_language_request(
+                &LanguageRequest::new(vec![Message::user("lookup x")]).with_tools([tool]),
+                &model,
+                &scope(),
+                &GenerateContentLanguageConfig::new(),
+            )
+        };
+        for description in [None, Some(String::new()), Some("  ".to_owned())] {
+            let tool = ToolSpec::new("lookup", description, schema.clone()).unwrap();
+            assert_eq!(
+                encode(tool).unwrap()["tools"],
+                json!([{
+                    "functionDeclarations": [{"name": "lookup", "parameters": schema}]
+                }])
+            );
+        }
+        assert!(ToolSpec::new("invalid name", None, schema).is_err());
+        let invalid = ToolSpec::new("lookup", None, json!(true)).unwrap();
+        assert_eq!(encode(invalid).unwrap_err().kind(), ErrorKind::Unsupported);
     }
 
     #[test]

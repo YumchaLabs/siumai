@@ -8,30 +8,54 @@ use siumai_core::{
     CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
     Model, ModelDescriptor, ModelOperation, Usage, UsageValue,
 };
-use siumai_transport::ReplaySafety;
 
-use crate::GEMINI_EMBEDDING_001;
+use crate::{GEMINI_EMBEDDING_001, GEMINI_EMBEDDING_2};
 
 use super::predict::{PredictModel, PredictRequest};
 
 /// Lightweight text embedding handle for the Vertex AI `predict` API.
+///
+/// Gemini Embedding 2 uses the separate Vertex `embedContent` API.
 #[derive(Clone)]
 pub struct VertexGeminiEmbeddingModel(pub(super) PredictModel);
 
 impl VertexGeminiEmbeddingModel {
+    fn predict_limits(&self) -> Option<PredictLimits> {
+        let (max_inputs, max_input_tokens, max_dimensions) = match self.model_id().as_str() {
+            GEMINI_EMBEDDING_2 | "gemini-embedding-2-preview" => return None,
+            GEMINI_EMBEDDING_001 => (1, Some(2048), 3072),
+            "text-embedding-004" | "text-embedding-005" | "text-multilingual-embedding-002" => {
+                (250, Some(2048), 768)
+            }
+            _ => (250, None, i32::MAX as u32),
+        };
+        Some(PredictLimits {
+            portable: EmbeddingLimits {
+                max_inputs: Some(max_inputs),
+                max_input_tokens,
+            },
+            max_dimensions,
+        })
+    }
+
     async fn embed_text(
         &self,
         request: EmbeddingRequest,
         options: CallOptions,
     ) -> Result<EmbeddingResponse, Error> {
         let options = options.resolve_deadline()?;
-        self.limits().validate(&request)?;
+        let limits = self.predict_limits().ok_or_else(|| {
+            Error::unsupported(
+                "Gemini Embedding 2 requires Vertex embedContent, which this predict handle does not support",
+            )
+        })?;
+        limits.portable.validate(&request)?;
         if request
             .dimensions()
-            .is_some_and(|dimensions| dimensions.get() > i32::MAX as u32)
+            .is_some_and(|dimensions| dimensions.get() > limits.max_dimensions)
         {
             return Err(Error::invalid_input(
-                "Vertex embedding dimensions exceed the prediction integer range",
+                "Vertex embedding output dimensions exceed the supported maximum",
             ));
         }
         let body = PredictRequest {
@@ -47,7 +71,7 @@ impl VertexGeminiEmbeddingModel {
         };
         let (predictions, metadata) = self
             .0
-            .predict::<EmbeddingPrediction>(&body, options, ReplaySafety::SemanticallyIdempotent)
+            .predict::<EmbeddingPrediction>(&body, options)
             .await?;
         let mut inputs = UsageValue::Known(0);
         let embeddings = predictions
@@ -97,13 +121,8 @@ impl Model for VertexGeminiEmbeddingModel {
 #[async_trait]
 impl EmbeddingModel for VertexGeminiEmbeddingModel {
     fn limits(&self) -> EmbeddingLimits {
-        if self.model_id().as_str() == GEMINI_EMBEDDING_001 {
-            return EmbeddingLimits {
-                max_inputs: Some(1),
-                max_input_tokens: Some(2048),
-            };
-        }
-        EmbeddingLimits::default()
+        self.predict_limits()
+            .map_or_else(EmbeddingLimits::default, |limits| limits.portable)
     }
 
     async fn embed(
@@ -115,6 +134,11 @@ impl EmbeddingModel for VertexGeminiEmbeddingModel {
             .await
             .map_err(|error| self.0.contextualize(ModelOperation::Embed, error))
     }
+}
+
+struct PredictLimits {
+    portable: EmbeddingLimits,
+    max_dimensions: u32,
 }
 
 #[derive(Serialize)]

@@ -21,8 +21,8 @@ const PREDICT_PROTOCOL_ID: &str = "vertex-predict";
 const LANGUAGE_SOURCE: &str = "https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/generateContent";
 const EXPRESS_SOURCE: &str = "https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/express-mode/api-reference";
 const EMBEDDING_SOURCE: &str = "https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/text-embeddings-api";
-const IMAGE_SOURCE: &str =
-    "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/image/generate-images";
+const IMAGE_LIFECYCLE_SOURCE: &str =
+    "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EndpointMode {
@@ -106,7 +106,7 @@ impl VertexGeminiProfile {
                     PREDICT_PROTOCOL_ID,
                     "imagen-predict",
                     "vertex-imagen-predict-v1",
-                    IMAGE_SOURCE,
+                    IMAGE_LIFECYCLE_SOURCE,
                 )?,
             })
         };
@@ -131,6 +131,11 @@ impl VertexGeminiProfile {
             let claims = scopes
                 .into_iter()
                 .map(|(scope, contract, source)| {
+                    let status = if scope.family() == ModelFamily::Image {
+                        UpstreamSupportStatus::Retired
+                    } else {
+                        UpstreamSupportStatus::Active
+                    };
                     let evidence = VerificationEvidence::new(
                         OfficialSource::new(source)?,
                         verified_at,
@@ -138,7 +143,7 @@ impl VertexGeminiProfile {
                     )
                     .with_upstream(UpstreamLifecycle::new(
                         Some(maturity),
-                        Some(UpstreamSupportStatus::Active),
+                        Some(status),
                         Some("v1".to_owned()),
                     ));
                     Ok(VerifiedSupportClaim::new(

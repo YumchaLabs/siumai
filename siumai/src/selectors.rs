@@ -1,9 +1,10 @@
 //! Process-shared lazy model selectors (`openai("gpt-5")`, `anthropic(...)`, `ollama(...)`, etc.).
 //!
-//! Each selector reads credentials from the process environment once on first resolution and
-//! caches the constructed provider instance in a retryable slot so HTTP connection pools and
-//! transport admission semaphores are shared across calls. Missing credentials return a typed
-//! configuration error without poisoning the cache.
+//! Each selector initializes its provider from the process environment on first resolution and
+//! caches it in a retryable slot. Calls share the provider's HTTP connection pool and transport
+//! admission semaphores. Standard Vertex Gemini reads the current `GOOGLE_VERTEX_ACCESS_TOKEN`
+//! when authenticating each request. Missing initial credentials return a typed configuration error
+//! without poisoning the cache.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -190,6 +191,7 @@ pub fn gemini(model: impl Into<String>) -> ModelSelector {
 
 define_env_selector!(
     /// Select a Google Vertex AI Gemini language model using Vertex environment variables.
+    /// Standard mode reads the current `GOOGLE_VERTEX_ACCESS_TOKEN` for each request.
     "google-vertex-gemini",
     vertex_gemini,
     "google-vertex-gemini",

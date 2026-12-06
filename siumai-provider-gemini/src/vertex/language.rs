@@ -49,6 +49,18 @@ impl TypedProviderOptions for VertexGeminiGenerateContentOptions {
     const NAMESPACE: &'static str = VERTEX_GEMINI_PROVIDER_ID;
     const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
     const API_MODE: Option<&'static str> = Some(GEMINI_GENERATE_CONTENT_API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        if let Some(thinking) = self.thinking {
+            thinking.protocol_config().validate().map_err(|error| {
+                ProviderOptionError::Rejected {
+                    path: "thinking".to_owned(),
+                    reason: error.message().to_owned(),
+                }
+            })?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn decode_language_options(
@@ -59,6 +71,7 @@ pub(crate) fn decode_language_options(
             path: VERTEX_GEMINI_PROVIDER_ID.to_owned(),
             reason: "options do not match the Vertex Generate Content language schema".to_owned(),
         })?;
+    options.validate()?;
     Ok(GeminiGenerateContentOptions {
         top_k: options.top_k,
         thinking: options.thinking,
@@ -86,6 +99,17 @@ pub(crate) fn encode_vertex_language_request(
     scope: &ProviderScope,
     config: &GenerateContentLanguageConfig,
 ) -> Result<Value, Error> {
+    if request.tools.iter().any(|tool| {
+        let name = tool.name().as_bytes();
+        name.len() > 64
+            || !name
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+    }) {
+        return Err(Error::invalid_input(
+            "Vertex function names must start with a letter or underscore and be at most 64 characters",
+        ));
+    }
     let xhigh = request.generation.reasoning == Some(ReasoningEffort::XHigh);
     if xhigh {
         request.generation.reasoning = Some(ReasoningEffort::High);

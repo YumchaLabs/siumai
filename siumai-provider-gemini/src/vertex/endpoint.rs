@@ -14,7 +14,7 @@ pub(super) fn standard_endpoint(
     project: &str,
     location: &str,
 ) -> Result<EndpointConfig, VertexGeminiEndpointError> {
-    if !is_lowercase_label(project, MAX_PROJECT_BYTES) {
+    if !is_project_id(project) {
         return Err(VertexGeminiEndpointError::InvalidProject);
     }
     if !is_lowercase_label(location, MAX_LOCATION_BYTES) {
@@ -27,6 +27,7 @@ pub(super) fn standard_endpoint(
         _ => format!("{location}{REGIONAL_HOST_SUFFIX}.googleapis.com"),
     };
     let origin = format!("https://{host}");
+    let project = urlencoding::encode(project);
     let base = format!("{origin}/v1/projects/{project}/locations/{location}/publishers/google");
     Ok(EndpointConfig::official(
         base,
@@ -40,6 +41,20 @@ pub(super) fn express_endpoint() -> Result<EndpointConfig, VertexGeminiEndpointE
         format!("{origin}/v1/publishers/google"),
         OfficialOrigin::new(origin)?,
     )?)
+}
+
+fn is_project_id(project: &str) -> bool {
+    if project.len() > MAX_PROJECT_BYTES {
+        return false;
+    }
+    match project.split_once(':') {
+        Some((domain, id)) => {
+            domain.contains('.')
+                && domain.split('.').all(|label| is_lowercase_label(label, 63))
+                && is_lowercase_label(id, MAX_PROJECT_BYTES)
+        }
+        None => is_lowercase_label(project, MAX_PROJECT_BYTES),
+    }
 }
 
 fn is_lowercase_label(value: &str, max_bytes: usize) -> bool {
@@ -80,7 +95,7 @@ pub(super) fn model_target(
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum VertexGeminiEndpointError {
-    #[error("Google Cloud project must be one bounded lowercase path segment")]
+    #[error("Google Cloud project must be a bounded project number, ID, or domain-scoped ID")]
     InvalidProject,
     #[error("Vertex location must form a bounded lowercase DNS label")]
     InvalidLocation,

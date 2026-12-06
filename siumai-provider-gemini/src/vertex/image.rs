@@ -1,5 +1,6 @@
 use std::fmt;
 
+use super::predict::{PredictModel, PredictRequest};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -7,9 +8,6 @@ use siumai_core::{
     CallOptions, Error, ImageArtifact, ImageLimits, ImageModel, ImageRequest, ImageResponse,
     MediaData, Model, ModelDescriptor, ModelOperation, Usage,
 };
-use siumai_transport::ReplaySafety;
-
-use super::predict::{PredictModel, PredictRequest};
 
 /// Lightweight image generation handle for Imagen on the Vertex AI `predict` API.
 #[derive(Clone)]
@@ -38,10 +36,7 @@ impl VertexGeminiImageModel {
                 output_options: mime_type.map(|mime_type| OutputOptions { mime_type }),
             },
         };
-        let (predictions, metadata) = self
-            .0
-            .predict::<ImagePrediction>(&body, options, ReplaySafety::Never)
-            .await?;
+        let (predictions, metadata) = self.0.predict::<ImagePrediction>(&body, options).await?;
         let mut images = Vec::new();
         for prediction in predictions {
             if let Some(image) = prediction.into_artifact(mime_type)? {

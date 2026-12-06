@@ -72,6 +72,20 @@ impl GeminiGenerateContentThinking {
         self.level = Some(level);
         self
     }
+
+    pub(crate) fn protocol_config(self) -> GenerateContentThinkingConfig {
+        let mut config = GenerateContentThinkingConfig::new();
+        if let Some(include) = self.include_thoughts {
+            config = config.with_include_thoughts(include);
+        }
+        if let Some(budget) = self.budget {
+            config = config.with_budget(budget);
+        }
+        if let Some(level) = self.level {
+            config = config.with_level(level);
+        }
+        config
+    }
 }
 
 /// Provider-owned options for the explicit Generate Content language mode.
@@ -388,17 +402,7 @@ fn protocol_config(options: &GeminiGenerateContentOptions) -> GenerateContentLan
         config = config.with_top_k(top_k);
     }
     if let Some(thinking) = options.thinking {
-        let mut value = GenerateContentThinkingConfig::new();
-        if let Some(include) = thinking.include_thoughts {
-            value = value.with_include_thoughts(include);
-        }
-        if let Some(budget) = thinking.budget {
-            value = value.with_budget(budget);
-        }
-        if let Some(level) = thinking.level {
-            value = value.with_level(level);
-        }
-        config = config.with_thinking(value);
+        config = config.with_thinking(thinking.protocol_config());
     }
     config
 }
@@ -485,6 +489,89 @@ mod tests {
             ))
             .build()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn generate_and_stream_replay_each_image_with_its_original_signature() {
+        use serde_json::json;
+
+        let mut server = mockito::Server::new_async().await;
+        let model = provider(server.url())
+            .generate_content("gemini-3.6-flash")
+            .unwrap();
+        let media = json!({"mimeType": "image/png", "data": "aW1hZ2U="});
+        let signed = json!({"inlineData": media, "thoughtSignature": "c2ln"});
+        let model_turn = json!({"role": "model", "parts": [
+            {"inlineData": media}, signed,
+        ]});
+        let native = json!({
+            "candidates": [{"content": model_turn, "finishReason": "STOP"}]
+        });
+        let user_turn = json!({"role": "user", "parts": [{"text": "draw"}]});
+        let direct = server
+            .mock("POST", "/v1/models/gemini-3.6-flash:generateContent")
+            .match_body(mockito::Matcher::Json(json!({"contents": [user_turn]})))
+            .with_header("content-type", "application/json")
+            .with_body(native.to_string())
+            .create_async()
+            .await;
+        let stream = server
+            .mock("POST", "/v1/models/gemini-3.6-flash:streamGenerateContent")
+            .match_query("alt=sse")
+            .match_body(mockito::Matcher::Json(json!({"contents": [user_turn]})))
+            .with_header("content-type", "text/event-stream")
+            .with_body(format!("data: {native}\n\n"))
+            .create_async()
+            .await;
+        let replay = server
+            .mock("POST", "/v1/models/gemini-3.6-flash:generateContent")
+            .match_body(mockito::Matcher::Json(json!({
+                "contents": [user_turn, model_turn, {"role": "user", "parts": [{"text": "continue"}]}]
+            })))
+            .with_header("content-type", "application/json")
+            .with_body(json!({"candidates": [{
+                "content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"
+            }]}).to_string())
+            .expect(2)
+            .create_async().await;
+
+        let request = LanguageRequest::new(vec![Message::user("draw")]);
+        let generated = model
+            .generate(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        let events = model
+            .stream(request, CallOptions::default())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let Some(StreamTerminal::Completed { response: streamed }) =
+            events.last().and_then(LanguageStreamEvent::terminal)
+        else {
+            panic!("expected a completed Generate Content stream");
+        };
+        for response in [&generated, streamed] {
+            assert!(matches!(response.content(), [
+                ContentPart::Media(first), ContentPart::Media(second), ContentPart::ProviderOpaque(item)
+            ] if first == second && item.data() == &signed
+                && item.provenance().matches_replay_target(model.descriptor().scope())));
+            let history = response.project_assistant_history().into_message().unwrap();
+            model
+                .generate(
+                    LanguageRequest::new(vec![
+                        Message::user("draw"),
+                        history,
+                        Message::user("continue"),
+                    ]),
+                    CallOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+        direct.assert_async().await;
+        stream.assert_async().await;
+        replay.assert_async().await;
     }
 
     #[tokio::test]
