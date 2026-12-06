@@ -66,6 +66,7 @@ pub(crate) fn profile(
     };
 
     Ok(profile
+        .with_tool_suppression(true)
         .with_chat_codec_policy(Arc::new(XaiChatCodecPolicy))
         .with_responses_codec_policy(Arc::new(XaiResponsesCodecPolicy))
         .with_responses_wire_dialect(ResponsesWireDialect::compatible()))

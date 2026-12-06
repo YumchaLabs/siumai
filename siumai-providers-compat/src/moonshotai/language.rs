@@ -80,7 +80,9 @@ pub(crate) fn profile(
         )?
     };
 
-    Ok(profile.with_chat_codec_policy(Arc::new(KimiChatCodecPolicy { reasoning })))
+    Ok(profile
+        .with_tool_suppression(true)
+        .with_chat_codec_policy(Arc::new(KimiChatCodecPolicy { reasoning })))
 }
 
 fn verified_profile() -> Result<ProviderProfile, MoonshotConfigError> {

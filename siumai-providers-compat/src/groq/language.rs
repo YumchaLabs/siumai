@@ -64,6 +64,7 @@ pub(crate) fn profile(
         )?
     };
     Ok(profile
+        .with_tool_suppression(true)
         .with_chat_codec_policy(Arc::new(GroqChatCodecPolicy))
         .with_responses_codec_policy(Arc::new(GroqResponsesCodecPolicy))
         .with_responses_wire_dialect(ResponsesWireDialect::compatible()))

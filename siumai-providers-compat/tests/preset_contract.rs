@@ -87,6 +87,65 @@ async fn openrouter_sends_attribution_headers_and_redacts_settings() {
     assert_eq!(headers["x-title"], "attribution-canary-title");
 }
 
+#[cfg(feature = "openrouter")]
+#[tokio::test]
+async fn openrouter_suppresses_search_options_and_refuses_online_models() {
+    use siumai_core::ErrorKind;
+    use siumai_providers_compat::OpenRouterProvider;
+
+    let server = MockServer::start().await;
+    let provider = OpenRouterProvider::builder()
+        .with_base_url(format!("{}/api/v1", server.uri()))
+        .with_api_key("offline-test-key")
+        .build()
+        .unwrap();
+    let online = provider.language_model("future-model:online").unwrap();
+    assert!(!online.supports_tool_suppression());
+    let request = LanguageRequest::new(vec![Message::user("hi")]);
+    let disabled = CallOptions::default().with_tools_disabled(true);
+    let error = online
+        .generate(request.clone(), disabled.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_eq!(
+        error.message(),
+        "OpenRouter :online models cannot disable server-side web search"
+    );
+    let Err(error) = online.stream(request.clone(), disabled.clone()).await else {
+        panic!("OpenRouter accepted a tools-disabled stream for an :online model");
+    };
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_eq!(
+        error.message(),
+        "OpenRouter :online models cannot disable server-side web search"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let model = provider.language_model("future-model").unwrap();
+    assert!(model.supports_tool_suppression());
+    chat_completion("/api/v1/chat/completions")
+        .mount(&server)
+        .await;
+    let options = disabled
+        .with_raw_provider_options_for(
+            &model,
+            json!({
+                "plugins": [{"id": "web"}],
+                "web_search_options": {"search_context_size": "low"},
+                "store": false,
+            }),
+        )
+        .unwrap();
+    model.generate(request, options).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(body.get("plugins").is_none());
+    assert!(body.get("web_search_options").is_none());
+    assert_eq!(body["store"], false);
+}
+
 #[cfg(feature = "azure-openai")]
 #[tokio::test]
 async fn azure_uses_api_key_header_on_v1_and_deployment_paths() {
@@ -99,6 +158,11 @@ async fn azure_uses_api_key_header_on_v1_and_deployment_paths() {
         (
             "/openai/deployments/future-model",
             "/openai/deployments/future-model/chat/completions",
+            Some("api-version=2024-10-21"),
+        ),
+        (
+            "/openai/deployments/future%2Dmodel",
+            "/openai/deployments/future%2Dmodel/chat/completions",
             Some("api-version=2024-10-21"),
         ),
         (
@@ -136,11 +200,11 @@ fn azure_legacy_deployment_is_checked_by_direct_and_registration_factories() {
             .build()
             .unwrap()
     };
-    let provider = build("/openai/deployments/chosen");
+    let provider = build("/openai/deployments/embed%2Dprod");
     let registration = provider.registration();
     let mode = OpenAiCompatibleApiMode::ChatCompletions;
     let other = ModelId::new("other").unwrap();
-    let chosen = ModelId::new("chosen").unwrap();
+    let chosen = ModelId::new("embed-prod").unwrap();
     let assert_mismatch = |error| {
         let ModelLookupError::Construction { source } = error else {
             panic!("expected a deployment mismatch, got {error:?}");
@@ -157,7 +221,14 @@ fn azure_legacy_deployment_is_checked_by_direct_and_registration_factories() {
     assert_mismatch(provider.embedding_model("other").unwrap_err());
     assert_mismatch(registration.language_model(other.clone()).err().unwrap());
     assert_mismatch(registration.embedding_model(other.clone()).err().unwrap());
-    assert!(provider.language_model("chosen").is_ok());
+    assert!(provider.language_model("embed-prod").is_ok());
+    assert!(
+        provider
+            .language_model_with_mode(mode, "embed-prod")
+            .is_ok()
+    );
+    assert!(provider.embedding_model("embed-prod").is_ok());
+    assert_mismatch(provider.embedding_model("embed%2Dprod").unwrap_err());
     assert!(registration.language_model(chosen.clone()).is_ok());
     assert!(registration.embedding_model(chosen).is_ok());
 
@@ -169,6 +240,40 @@ fn azure_legacy_deployment_is_checked_by_direct_and_registration_factories() {
 }
 
 #[cfg(feature = "azure-openai")]
+#[test]
+fn azure_rejects_malformed_or_unsafe_encoded_deployment_names() {
+    use siumai_providers_compat::{AzureOpenAiProvider, PresetConfigError};
+
+    for deployment in [
+        "bad%2Fseg",
+        "bad%5Cseg",
+        "bad%00seg",
+        "bad%FFseg",
+        "bad%2",
+        "bad%XZ",
+    ] {
+        let error = AzureOpenAiProvider::builder()
+            .with_endpoint(format!(
+                "https://resource.openai.azure.com/openai/deployments/{deployment}"
+            ))
+            .with_api_key("offline-test-key")
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(error, PresetConfigError::InvalidAzureEndpoint),
+            "{deployment}"
+        );
+    }
+    let provider = AzureOpenAiProvider::builder()
+        .with_endpoint("https://resource.openai.azure.com/openai/deployments/embed%252Dprod")
+        .with_api_key("offline-test-key")
+        .build()
+        .unwrap();
+    assert!(provider.language_model("embed%2Dprod").is_ok());
+    assert!(provider.language_model("embed-prod").is_err());
+}
+
+#[cfg(feature = "azure-openai")]
 #[tokio::test]
 async fn azure_embeddings_use_the_same_deployment_endpoint_and_auth() {
     use siumai_core::{EmbeddingModel, EmbeddingRequest};
@@ -177,7 +282,7 @@ async fn azure_embeddings_use_the_same_deployment_endpoint_and_auth() {
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/openai/deployments/embed-deployment/embeddings"))
+        .and(path("/openai/deployments/embed%2Dprod/embeddings"))
         .and(query_param("api-version", "2024-10-21"))
         .and(header("api-key", "offline-test-key"))
         .and(body_partial_json(
@@ -191,15 +296,12 @@ async fn azure_embeddings_use_the_same_deployment_endpoint_and_auth() {
         .mount(&server)
         .await;
     let provider = AzureOpenAiProvider::builder()
-        .with_endpoint(format!(
-            "{}/openai/deployments/embed-deployment",
-            server.uri()
-        ))
+        .with_endpoint(format!("{}/openai/deployments/embed%2Dprod", server.uri()))
         .with_api_key("offline-test-key")
         .build()
         .unwrap();
     let response = provider
-        .embedding_model("embed-deployment")
+        .embedding_model("embed-prod")
         .unwrap()
         .embed(
             EmbeddingRequest::new(["hello"]).unwrap(),
@@ -210,19 +312,58 @@ async fn azure_embeddings_use_the_same_deployment_endpoint_and_auth() {
     assert_eq!(response.embeddings, [vec![1.0, 2.0]]);
 }
 
+#[cfg(feature = "azure-openai")]
+#[tokio::test]
+async fn azure_rejects_an_oversized_embedding_batch_before_http() {
+    use siumai_core::{
+        EmbeddingLimits, EmbeddingModel, EmbeddingRequest, ErrorDetail, ErrorKind, ResourceKind,
+    };
+    use siumai_providers_compat::AzureOpenAiProvider;
+
+    let server = MockServer::start().await;
+    let provider = AzureOpenAiProvider::builder()
+        .with_endpoint(server.uri())
+        .with_api_key("offline-test-key")
+        .build()
+        .unwrap();
+    let model = provider.embedding_model("embed-prod").unwrap();
+    assert_eq!(
+        model.limits(),
+        EmbeddingLimits {
+            max_inputs: Some(2048),
+            max_input_tokens: None
+        }
+    );
+    let boundary = EmbeddingRequest::new(std::iter::repeat_n("hello", 2048)).unwrap();
+    model.limits().validate(&boundary).unwrap();
+    let request = EmbeddingRequest::new(std::iter::repeat_n("hello", 2049)).unwrap();
+    let error = model
+        .embed(request, CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(
+        error.detail(),
+        Some(&ErrorDetail::LimitExceeded {
+            resource: ResourceKind::EmbeddingInputs,
+            actual: 2049,
+            maximum: 2048,
+        })
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 #[cfg(all(feature = "azure-openai", feature = "ollama", feature = "openrouter"))]
-#[test]
-fn presets_forward_direct_and_trusted_connect_settings() {
+#[tokio::test]
+async fn presets_forward_direct_and_trusted_connect_settings() {
+    use siumai_core::ErrorKind;
     use siumai_providers_compat::{
         AzureOpenAiProvider, OllamaProvider, OpenAiCompatibleConfigError, OpenRouterProvider,
         PresetConfigError,
     };
     use siumai_transport::{
         HttpTransportRoute, ProviderHttpTransportSettings, ProxyEndpoint, TransportConfigError,
-    };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        TransportLimits,
     };
 
     let azure = |endpoint| {
@@ -236,29 +377,49 @@ fn presets_forward_direct_and_trusted_connect_settings() {
             .with_api_key("offline-test-key")
     };
     let ollama = |url| OllamaProvider::builder().with_base_url(url);
-    let installations = Arc::new(AtomicUsize::new(0));
+    let server = MockServer::start().await;
+    let base_url = server.uri();
     let direct = ProviderHttpTransportSettings::strict_direct()
-        .with_client_customizer({
-            let installations = installations.clone();
-            move |builder| {
-                installations.fetch_add(1, Ordering::Relaxed);
-                builder
-            }
+        .with_limits(TransportLimits {
+            max_request_bytes: 1,
+            ..TransportLimits::default()
         })
         .unwrap();
-    azure("http://127.0.0.2:11434/openai/v1")
-        .with_http_transport_settings(direct.clone())
-        .build()
-        .unwrap();
-    router("http://127.0.0.2:11434/v1")
-        .with_http_transport_settings(direct.clone())
-        .build()
-        .unwrap();
-    ollama("http://127.0.0.2:11434/v1")
-        .with_http_transport_settings(direct)
-        .build()
-        .unwrap();
-    assert_eq!(installations.load(Ordering::Relaxed), 3);
+    let models = [
+        azure(base_url.as_str())
+            .with_http_transport_settings(direct.clone())
+            .build()
+            .unwrap()
+            .language_model("future-model")
+            .unwrap(),
+        router(base_url.as_str())
+            .with_http_transport_settings(direct.clone())
+            .build()
+            .unwrap()
+            .language_model("future-model")
+            .unwrap(),
+        ollama(base_url.as_str())
+            .with_http_transport_settings(direct)
+            .build()
+            .unwrap()
+            .language_model("future-model")
+            .unwrap(),
+    ];
+    for model in models {
+        let error = model
+            .generate(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.message(),
+            "Chat Completions request violates the transport contract"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 
     let proxy = ProxyEndpoint::local_explicit("http://127.0.0.1:3128").unwrap();
     let trusted = ProviderHttpTransportSettings::default()
@@ -312,7 +473,18 @@ async fn perplexity_uses_the_documented_sonar_target() {
         .with_api_key("perplexity-canary-key")
         .build()
         .unwrap();
-    generate(provider.language_model("future-model").unwrap()).await;
+    let model = provider.language_model("future-model").unwrap();
+    assert!(!model.supports_tool_suppression());
+    let error = model
+        .generate(
+            LanguageRequest::new(vec![Message::user("hi")]),
+            CallOptions::default().with_tools_disabled(true),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), siumai_core::ErrorKind::Unsupported);
+    assert!(server.received_requests().await.unwrap().is_empty());
+    generate(model).await;
     let requests = server.received_requests().await.unwrap();
     assert_eq!(
         requests[0].headers["authorization"],

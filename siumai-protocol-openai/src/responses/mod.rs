@@ -10,6 +10,8 @@ mod response;
 mod stream;
 mod wire;
 
+#[doc(hidden)]
+pub use request::validate_tools_disabled_input;
 pub use request::{
     FunctionToolCaller, FunctionToolEncodingOptions, RequestEncodingOptions, ResponsesMediaDialect,
     TEXT_VERBOSITY_OPTION, encode_request, encode_request_with_options,

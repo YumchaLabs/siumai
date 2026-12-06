@@ -8,7 +8,7 @@ use siumai_core::{
     ModelId, ModelOperation, ProviderOptionError, ProviderScope, StreamTerminal, Warning,
 };
 use siumai_protocol_openai::chat_completions::ChatCompletionsDialect;
-use siumai_protocol_openai::responses::RESPONSES_TARGET;
+use siumai_protocol_openai::responses::{RESPONSES_TARGET, validate_tools_disabled_input};
 use siumai_transport::{RequestHeaders, RequestTarget};
 
 use super::codec_policy::{
@@ -151,6 +151,9 @@ impl OpenAiCompatibleLanguageModel {
             .map_err(|source| option_error(self.api_mode(), source))?;
         if tools_disabled && let Some(body) = body.as_object_mut() {
             body.retain(|field, _| !is_tool_option(field));
+            if let Some(input) = body.get("input").and_then(serde_json::Value::as_array) {
+                validate_tools_disabled_input(input)?;
+            }
         }
         Ok(EncodedCall {
             target: RequestTarget::new(RESPONSES_TARGET)
@@ -177,6 +180,18 @@ impl OpenAiCompatibleLanguageModel {
     fn execution_context(&self, operation: ModelOperation) -> ExecutionContext {
         execution_context(self.api_mode(), self.error_context(operation))
     }
+
+    fn suppress_request_tools(
+        &self,
+        request: &mut LanguageRequest,
+        operation: ModelOperation,
+    ) -> Result<(), Error> {
+        if let Some(message) = self.runtime.profile.tool_suppression_error(self.model_id()) {
+            return Err(self.contextualize(operation, Error::unsupported(message)));
+        }
+        suppress_tools(request);
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for OpenAiCompatibleLanguageModel {
@@ -198,7 +213,10 @@ impl Model for OpenAiCompatibleLanguageModel {
 #[async_trait]
 impl LanguageModel for OpenAiCompatibleLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
-        true
+        self.runtime
+            .profile
+            .tool_suppression_error(self.model_id())
+            .is_none()
     }
 
     async fn generate(
@@ -211,15 +229,15 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
+        let tools_disabled = options.tools_disabled();
+        if tools_disabled {
+            self.suppress_request_tools(&mut request, operation)?;
+        }
         let mode = self.api_mode();
         let CompatibleCallOptions { typed, raw } =
             self.runtime
                 .options_for(self, mode, &options)
                 .map_err(|source| self.contextualize(operation, option_error(mode, source)))?;
-        let tools_disabled = options.tools_disabled();
-        if tools_disabled {
-            suppress_tools(&mut request);
-        }
         let context = self.execution_context(operation);
         let call = match &self.mode {
             LanguageModeProfile::ChatCompletions {
@@ -291,15 +309,15 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
+        let tools_disabled = options.tools_disabled();
+        if tools_disabled {
+            self.suppress_request_tools(&mut request, operation)?;
+        }
         let mode = self.api_mode();
         let CompatibleCallOptions { typed, raw } =
             self.runtime
                 .options_for(self, mode, &options)
                 .map_err(|source| self.contextualize(operation, option_error(mode, source)))?;
-        let tools_disabled = options.tools_disabled();
-        if tools_disabled {
-            suppress_tools(&mut request);
-        }
         let context = self.execution_context(operation);
         let call = match &self.mode {
             LanguageModeProfile::ChatCompletions {

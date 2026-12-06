@@ -527,7 +527,7 @@ impl Model for XaiLanguageModel {
 #[async_trait]
 impl LanguageModel for XaiLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
-        true
+        self.0.supports_tool_suppression()
     }
 
     async fn generate(

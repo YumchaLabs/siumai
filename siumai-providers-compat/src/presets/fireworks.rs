@@ -6,5 +6,6 @@ bearer_preset!(
     FireworksProviderBuilder,
     "fireworks",
     "https://api.fireworks.ai/inference/v1",
-    "FIREWORKS_API_KEY"
+    "FIREWORKS_API_KEY",
+    true
 );

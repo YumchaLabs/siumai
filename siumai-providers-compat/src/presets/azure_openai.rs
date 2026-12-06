@@ -224,7 +224,8 @@ impl AzureOpenAiProviderBuilder {
             "azure-openai",
             endpoint_for_url(url.as_str())?,
             OpenAiCompatibleApiMode::ChatCompletions,
-        )?;
+        )?
+        .with_tool_suppression(true);
         let embedding_scope = Arc::new(
             profile
                 .recommended_scope()
@@ -258,8 +259,8 @@ fn azure_base_url(endpoint: &str) -> Result<(Url, Option<String>), PresetConfigE
             let deployment = path
                 .strip_prefix("/openai/deployments/")
                 .filter(|deployment| !deployment.is_empty() && !deployment.contains('/'))
-                .ok_or(PresetConfigError::InvalidAzureEndpoint)?
-                .to_owned();
+                .and_then(decode_deployment_segment)
+                .ok_or(PresetConfigError::InvalidAzureEndpoint)?;
             if !url.query_pairs().any(|(name, _)| name == "api-version") {
                 url.query_pairs_mut()
                     .append_pair("api-version", LEGACY_API_VERSION);
@@ -268,6 +269,26 @@ fn azure_base_url(endpoint: &str) -> Result<(Url, Option<String>), PresetConfigE
         }
     };
     Ok((url, deployment))
+}
+
+fn decode_deployment_segment(segment: &str) -> Option<String> {
+    let mut bytes = segment.bytes();
+    let mut decoded = Vec::with_capacity(segment.len());
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)? as u8;
+            let low = char::from(bytes.next()?).to_digit(16)? as u8;
+            (high << 4) | low
+        } else {
+            byte
+        };
+        decoded.push(byte);
+    }
+    let deployment = String::from_utf8(decoded).ok()?;
+    (!deployment
+        .chars()
+        .any(|ch| matches!(ch, '/' | '\\') || ch.is_control()))
+    .then_some(deployment)
 }
 
 struct AzureApiKeyAuth(CredentialPatch);

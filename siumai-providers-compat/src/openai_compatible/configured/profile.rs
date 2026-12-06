@@ -2,8 +2,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use siumai_core::{
-    ApiModeId, ApiStability, GenericSupportClaim, ModelFamily, PlatformId, ProfileId, ProtocolId,
-    ProviderId, ProviderProfile, ProviderScope, ReplayDomain, ReplayDomainId, SupportScope,
+    ApiModeId, ApiStability, GenericSupportClaim, ModelFamily, ModelId, PlatformId, ProfileId,
+    ProtocolId, ProviderId, ProviderProfile, ProviderScope, ReplayDomain, ReplayDomainId,
+    SupportScope,
 };
 use siumai_protocol_openai::chat_completions::{
     API_MODE_ID as CHAT_API_MODE_ID, ChatCompletionsDialect, PROTOCOL_ID as CHAT_PROTOCOL_ID,
@@ -18,6 +19,9 @@ use super::codec_policy::{
 };
 use super::mode::OpenAiCompatibleApiMode;
 use super::provider::OpenAiCompatibleConfigError;
+
+const UNVERIFIED_SUPPRESSION: fn(&ModelId) -> Option<&'static str> =
+    |_| Some("this OpenAI-compatible profile cannot guarantee tool suppression");
 
 #[derive(Clone)]
 pub(crate) struct ChatModeProfile {
@@ -75,6 +79,7 @@ pub struct OpenAiCompatibleProfile {
     responses: Option<ResponsesModeProfile>,
     recommended_mode: OpenAiCompatibleApiMode,
     recommended_scope: Arc<ProviderScope>,
+    tool_suppression_error: fn(&ModelId) -> Option<&'static str>,
 }
 
 impl OpenAiCompatibleProfile {
@@ -141,6 +146,7 @@ impl OpenAiCompatibleProfile {
             chat_scope.zip(chat_dialect),
             responses_scope,
         )?
+        .with_tool_suppression(true)
         .with_replay_domain(ReplayDomain::official(ReplayDomainId::new("official")?))
     }
 
@@ -361,7 +367,30 @@ impl OpenAiCompatibleProfile {
             responses,
             recommended_mode,
             recommended_scope,
+            tool_suppression_error: UNVERIFIED_SUPPRESSION,
         })
+    }
+
+    pub(crate) fn with_tool_suppression(mut self, supported: bool) -> Self {
+        self.tool_suppression_error = if supported {
+            |_| None
+        } else {
+            UNVERIFIED_SUPPRESSION
+        };
+        self
+    }
+
+    #[cfg(feature = "openrouter")]
+    pub(crate) fn with_tool_suppression_check(
+        mut self,
+        error: fn(&ModelId) -> Option<&'static str>,
+    ) -> Self {
+        self.tool_suppression_error = error;
+        self
+    }
+
+    pub(crate) fn tool_suppression_error(&self, model: &ModelId) -> Option<&'static str> {
+        (self.tool_suppression_error)(model)
     }
 
     #[doc(hidden)]

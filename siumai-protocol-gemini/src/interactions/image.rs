@@ -8,6 +8,8 @@ use siumai_core::{
     ResponseMetadata, Usage, Warning,
 };
 
+use super::language::{InteractionUsageWire, ModalityTokensWire};
+
 /// Stable Gemini Interactions create target relative to the official API origin.
 pub const STABLE_V1_CREATE_TARGET: &str = "v1/interactions";
 
@@ -419,36 +421,6 @@ impl InteractionStatus {
     }
 }
 
-#[derive(Deserialize)]
-struct InteractionUsageWire {
-    #[serde(default)]
-    total_input_tokens: Option<u64>,
-    #[serde(default)]
-    total_output_tokens: Option<u64>,
-    #[serde(default)]
-    total_thought_tokens: Option<u64>,
-    #[serde(default)]
-    total_cached_tokens: Option<u64>,
-    #[serde(default)]
-    total_tool_use_tokens: Option<u64>,
-    #[serde(default)]
-    total_tokens: Option<u64>,
-    #[serde(default)]
-    input_tokens_by_modality: Option<Vec<ModalityTokensWire>>,
-    #[serde(default)]
-    output_tokens_by_modality: Option<Vec<ModalityTokensWire>>,
-    #[serde(default)]
-    cached_tokens_by_modality: Option<Vec<ModalityTokensWire>>,
-    #[serde(default)]
-    tool_use_tokens_by_modality: Option<Vec<ModalityTokensWire>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ModalityTokensWire {
-    modality: String,
-    tokens: u64,
-}
-
 fn validate_terminal_status(status: InteractionStatus, image_count: usize) -> Result<(), Error> {
     match status {
         InteractionStatus::Completed => Ok(()),
@@ -530,13 +502,7 @@ fn decode_usage(wire: Option<InteractionUsageWire>) -> Result<Usage, Error> {
         return Ok(Usage::default());
     };
 
-    let mut usage = Usage::default()
-        .with_input_tokens(wire.total_input_tokens)
-        .with_output_tokens(wire.total_output_tokens)
-        .with_total_tokens(wire.total_tokens)
-        .with_reasoning_tokens(wire.total_thought_tokens)
-        .with_cache_read_tokens(wire.total_cached_tokens)
-        .with_orchestration_tokens(wire.total_tool_use_tokens);
+    let mut usage = wire.aggregate_usage();
     for (name, modalities) in [
         (
             "google.input_tokens_by_modality",
@@ -712,8 +678,10 @@ mod tests {
             }],
             "usage": {
                 "total_input_tokens": 7,
+                "total_cached_tokens": 2,
                 "total_output_tokens": 3,
-                "total_tokens": 10,
+                "total_thought_tokens": 1,
+                "total_tokens": 11,
                 "input_tokens_by_modality": [{"modality": "text", "tokens": 7}]
             },
             "service_tier": "standard"
@@ -730,7 +698,10 @@ mod tests {
         assert_eq!(response.metadata.request_id.as_deref(), Some("request-1"));
         assert_eq!(response.usage.input_tokens, UsageValue::Known(7));
         assert_eq!(response.usage.output_tokens, UsageValue::Known(3));
-        assert_eq!(response.usage.total_tokens, UsageValue::Known(10));
+        assert_eq!(response.usage.total_tokens, UsageValue::Known(11));
+        assert_eq!(response.usage.no_cache_input_tokens(), UsageValue::Known(5));
+        assert_eq!(response.usage.text_output_tokens(), UsageValue::Known(3));
+        assert_eq!(response.usage.reasoning_tokens, UsageValue::Known(1));
         assert_eq!(response.images[0].media_type, "image/png");
         assert!(matches!(
             &response.images[0].data,
@@ -757,6 +728,8 @@ mod tests {
 
         assert_eq!(response.usage.input_tokens, UsageValue::Unknown);
         assert_eq!(response.usage.output_tokens, UsageValue::Unknown);
+        assert_eq!(response.usage.no_cache_input_tokens(), UsageValue::Unknown);
+        assert_eq!(response.usage.text_output_tokens(), UsageValue::Unknown);
         assert!(matches!(
             &response.images[0].data,
             MediaData::Url(uri) if uri == "https://example.test/final.png"

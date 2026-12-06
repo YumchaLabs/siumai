@@ -277,7 +277,7 @@ impl Model for MoonshotLanguageModel {
 #[async_trait]
 impl LanguageModel for MoonshotLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
-        true
+        self.inner.supports_tool_suppression()
     }
 
     async fn generate(

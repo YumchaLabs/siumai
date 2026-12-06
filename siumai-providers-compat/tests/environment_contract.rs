@@ -3,6 +3,7 @@
 use std::env;
 use std::process::Command;
 
+use siumai_core::LanguageModel;
 use siumai_providers_compat::{
     AlibabaProvider, AzureOpenAiProvider, AzureOpenAiProviderBuilder, CerebrasProvider,
     CohereProvider, DeepSeekProvider, DeepgramProvider, ElevenLabsProvider, FireworksProvider,
@@ -10,6 +11,32 @@ use siumai_providers_compat::{
     OllamaProviderBuilder, OpenRouterProvider, OpenRouterProviderBuilder, PerplexityProvider,
     TogetherProvider, VolcengineProvider, XaiProvider,
 };
+
+fn assert_verified_tool_suppression() {
+    macro_rules! assert_support {
+        ($($provider:ident.$lookup:ident),+ $(,)?) => {
+            $(
+                let model = $provider::from_env().unwrap().$lookup("future-model").unwrap();
+                assert!(model.supports_tool_suppression(), stringify!($provider));
+            )+
+        };
+    }
+    assert_support!(
+        OllamaProvider.language_model,
+        AzureOpenAiProvider.language_model,
+        MistralProvider.language_model,
+        TogetherProvider.language_model,
+        FireworksProvider.language_model,
+        CerebrasProvider.language_model,
+        DeepSeekProvider.chat_completions,
+        GroqProvider.chat_completions,
+        XaiProvider.chat_completions,
+        AlibabaProvider.chat_completions,
+        MoonshotProvider.chat_completions,
+        VolcengineProvider.chat_completions,
+        MinimaxProvider.chat_completions,
+    );
+}
 
 #[test]
 fn environment_constructors_accept_configured_keys_and_reject_missing_keys() {
@@ -50,6 +77,7 @@ fn environment_constructors_accept_configured_keys_and_reject_missing_keys() {
         }
         assert!(OllamaProvider::from_env().is_ok());
         if mode == "configured" {
+            assert_verified_tool_suppression();
             use siumai_transport::{
                 HttpTransportRoute, ProviderHttpTransportSettings, ProxyEndpoint,
             };
@@ -96,6 +124,7 @@ fn environment_constructors_accept_configured_keys_and_reject_missing_keys() {
                 "DASHSCOPE_BASE_URL",
                 "https://workspace.example/compatible-mode/v1",
             )
+            .env_remove("DASHSCOPE_NATIVE_BASE_URL")
             .env_remove("OLLAMA_BASE_URL")
             .env_remove("OLLAMA_HOST")
             .env_remove("OLLAMA_API_KEY");

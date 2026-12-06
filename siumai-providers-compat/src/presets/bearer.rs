@@ -1,6 +1,7 @@
 macro_rules! bearer_preset {
-    ($(#[$doc:meta])* $provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal $(, $chat_target:literal)?) => {
-        use crate::OpenAiCompatibleProvider;
+    ($(#[$doc:meta])* $provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal $(, $chat_target:literal)?) => {
+        use crate::openai_compatible::{endpoint_for_url, instance_profile};
+        use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleProvider};
         use super::{PresetConfigError, optional_env};
 
         /// Default base URL for the compatible API.
@@ -54,9 +55,16 @@ macro_rules! bearer_preset {
                     .filter(|key| !key.expose_secret().trim().is_empty())
                     .ok_or(PresetConfigError::MissingSetting(ENV_API_KEY))?;
                 let base_url = self.base_url.as_ref().map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
-                let builder = OpenAiCompatibleProvider::custom($name, base_url)?;
+                let profile = instance_profile(
+                    $name,
+                    endpoint_for_url(base_url)?,
+                    OpenAiCompatibleApiMode::ChatCompletions,
+                )?
+                .with_tool_suppression($tool_suppression);
+                let credential = OpenAiCompatibleCredential::api_key(api_key.expose_secret());
+                let builder = OpenAiCompatibleProvider::builder(profile, credential);
                 $(let builder = builder.with_chat_target($chat_target);)?
-                Ok($provider(builder.with_api_key(api_key.expose_secret()).build()?))
+                Ok($provider(builder.build()?))
             }
         }
     };

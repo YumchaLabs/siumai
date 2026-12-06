@@ -687,7 +687,10 @@ impl Model for MinimaxLanguageModel {
 #[async_trait]
 impl LanguageModel for MinimaxLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
-        true
+        match &self.inner {
+            MinimaxLanguageModelInner::Messages(model) => model.supports_tool_suppression(),
+            MinimaxLanguageModelInner::OpenAi(model) => model.supports_tool_suppression(),
+        }
     }
 
     async fn generate(
