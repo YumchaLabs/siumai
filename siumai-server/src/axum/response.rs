@@ -200,7 +200,7 @@ fn projection_error_response(
     error_response(status, error.code(), message, trust, policy)
 }
 
-fn build_json_response(
+pub(crate) fn build_json_response(
     status: StatusCode,
     body: Vec<u8>,
     trust: Option<&ServerTrustContext>,

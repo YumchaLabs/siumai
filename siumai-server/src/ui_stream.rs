@@ -1,28 +1,31 @@
 //! Vercel AI SDK UI Message Stream Protocol v1 for `useChat`.
 
 use std::fmt;
-use std::io::{self, Write};
+use std::io;
 use std::pin::Pin;
 
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use siumai_core::{
-    ExecutionOwner, LanguageCompletionReason, LanguageIncompleteReason, LanguageTermination,
-    ToolOutcome, ToolResult,
+    Citation, ExecutionOwner, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageTermination, ToolCall, ToolOutcome, ToolResult,
 };
 use siumai_runtime::{StreamPart, StreamText};
 
 use crate::DEFAULT_SSE_EVENT_LIMIT_BYTES;
+use crate::json::write_bounded_json;
 
 mod messages;
+mod run;
 #[cfg(test)]
 mod tests;
 
 pub use messages::{
-    UiMessage, UiMessageError, UiMessagePart, UiMessageRole, UiToolState,
-    convert_ui_messages_to_model_messages,
+    UiApprovalDecision, UiMessage, UiMessageError, UiMessagePart, UiMessageRole, UiToolApproval,
+    UiToolState, convert_ui_messages_to_model_messages, extract_ui_approval_decisions,
 };
+pub use run::project_run_stream_to_ui_chunks;
 
 pub const UI_MESSAGE_STREAM_HEADER: &str = "x-vercel-ai-ui-message-stream";
 pub const UI_MESSAGE_STREAM_VERSION: &str = "v1";
@@ -90,6 +93,21 @@ pub enum UiMessageChunk {
         #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
         provider_executed: Option<bool>,
     },
+    ToolApprovalRequest {
+        #[serde(rename = "approvalId")]
+        approval_id: String,
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ToolApprovalResponse {
+        #[serde(rename = "approvalId")]
+        approval_id: String,
+        approved: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     ToolOutputAvailable {
         #[serde(rename = "toolCallId")]
         tool_call_id: String,
@@ -148,6 +166,8 @@ impl fmt::Debug for UiMessageChunk {
             Self::ToolInputStart { .. } => "ToolInputStart",
             Self::ToolInputDelta { .. } => "ToolInputDelta",
             Self::ToolInputAvailable { .. } => "ToolInputAvailable",
+            Self::ToolApprovalRequest { .. } => "ToolApprovalRequest",
+            Self::ToolApprovalResponse { .. } => "ToolApprovalResponse",
             Self::ToolOutputAvailable { .. } => "ToolOutputAvailable",
             Self::ToolOutputError { .. } => "ToolOutputError",
             Self::ToolOutputDenied { .. } => "ToolOutputDenied",
@@ -228,15 +248,9 @@ pub fn project_stream_text_to_ui_chunks<O: Send + 'static>(
                     StreamPart::Refusal { reason } => {
                         let id = format!("refusal-{refusal_seq}");
                         refusal_seq += 1;
-                        let text = reason
-                            .filter(|r| !r.trim().is_empty())
-                            .unwrap_or_else(|| "The model refused to respond.".to_owned());
-                        yield UiMessageChunk::TextStart { id: id.clone() };
-                        yield UiMessageChunk::TextDelta {
-                            id: id.clone(),
-                            delta: text,
-                        };
-                        yield UiMessageChunk::TextEnd { id };
+                        for chunk in refusal_chunks(id, reason) {
+                            yield chunk;
+                        }
                         continue;
                     }
                     StreamPart::Error(_) => {
@@ -260,11 +274,7 @@ pub fn project_stream_text_to_ui_chunks<O: Send + 'static>(
                             }
                             StreamPart::ReasoningEnd { id } => UiMessageChunk::ReasoningEnd { id },
                             StreamPart::ToolInputStart { id, name, owner } => {
-                                UiMessageChunk::ToolInputStart {
-                                    tool_call_id: id,
-                                    tool_name: name,
-                                    provider_executed: provider_executed(&owner),
-                                }
+                                tool_input_start_chunk(id, name, &owner)
                             }
                             StreamPart::ToolInputDelta { id, delta } => {
                                 UiMessageChunk::ToolInputDelta {
@@ -272,23 +282,11 @@ pub fn project_stream_text_to_ui_chunks<O: Send + 'static>(
                                     input_text_delta: delta,
                                 }
                             }
-                            StreamPart::ToolCall(call) => {
-                                let call = call.into_parts();
-                                UiMessageChunk::ToolInputAvailable {
-                                    tool_call_id: call.id,
-                                    tool_name: call.name,
-                                    input: call.input.into_value(),
-                                    provider_executed: provider_executed(&call.owner),
-                                }
-                            }
+                            StreamPart::ToolCall(call) => tool_input_chunk(call),
                             StreamPart::ToolResult(result) => tool_result_chunk(result),
                             StreamPart::Citation(citation) => {
-                                let Some(url) = citation.url else { continue };
-                                UiMessageChunk::SourceUrl {
-                                    source_id: citation.source_id,
-                                    url,
-                                    title: citation.title,
-                                }
+                                let Some(chunk) = citation_chunk(citation) else { continue };
+                                chunk
                             }
                             StreamPart::StepFinish { .. } => UiMessageChunk::FinishStep,
                             _ => continue,
@@ -344,11 +342,26 @@ pub fn into_ui_message_sse_response_with_options<O: Send + 'static>(
     stream: StreamText<O>,
     options: UiStreamOptions,
 ) -> axum::response::Response {
+    chunks_response(project_stream_text_to_ui_chunks(stream, options))
+}
+
+/// Stream a runtime run to `useChat`, including pending local tool approvals.
+#[cfg(feature = "axum")]
+pub fn into_run_ui_message_sse_response(
+    stream: siumai_runtime::RunStream,
+    options: UiStreamOptions,
+) -> axum::response::Response {
+    chunks_response(project_run_stream_to_ui_chunks(stream, options))
+}
+
+#[cfg(feature = "axum")]
+fn chunks_response(
+    mut chunks: Pin<Box<dyn Stream<Item = UiMessageChunk> + Send>>,
+) -> axum::response::Response {
     use std::convert::Infallible;
 
     use axum::{body::Body, http::HeaderValue};
 
-    let mut chunks = project_stream_text_to_ui_chunks(stream, options);
     let frames = async_stream::stream! {
         while let Some(chunk) = chunks.next().await {
             match encode_ui_message_chunk_sse(&chunk) {
@@ -371,6 +384,61 @@ pub fn into_ui_message_sse_response_with_options<O: Send + 'static>(
         HeaderValue::from_static(UI_MESSAGE_STREAM_VERSION),
     );
     response
+}
+
+fn tool_input_start_chunk(id: String, name: String, owner: &ExecutionOwner) -> UiMessageChunk {
+    UiMessageChunk::ToolInputStart {
+        tool_call_id: id,
+        tool_name: name,
+        provider_executed: provider_executed(owner),
+    }
+}
+
+fn tool_input_chunk(call: ToolCall) -> UiMessageChunk {
+    let call = call.into_parts();
+    UiMessageChunk::ToolInputAvailable {
+        tool_call_id: call.id,
+        tool_name: call.name,
+        input: call.input.into_value(),
+        provider_executed: provider_executed(&call.owner),
+    }
+}
+
+fn citation_chunk(citation: Citation) -> Option<UiMessageChunk> {
+    Some(UiMessageChunk::SourceUrl {
+        source_id: citation.source_id,
+        url: citation.url?,
+        title: citation.title,
+    })
+}
+
+fn refusal_chunks(id: String, reason: Option<String>) -> [UiMessageChunk; 3] {
+    let text = reason
+        .filter(|reason| !reason.trim().is_empty())
+        .unwrap_or_else(|| "The model refused to respond.".to_owned());
+    text_chunks(id, text, false)
+}
+
+fn text_chunks(id: String, text: String, reasoning: bool) -> [UiMessageChunk; 3] {
+    if reasoning {
+        [
+            UiMessageChunk::ReasoningStart { id: id.clone() },
+            UiMessageChunk::ReasoningDelta {
+                id: id.clone(),
+                delta: text,
+            },
+            UiMessageChunk::ReasoningEnd { id },
+        ]
+    } else {
+        [
+            UiMessageChunk::TextStart { id: id.clone() },
+            UiMessageChunk::TextDelta {
+                id: id.clone(),
+                delta: text,
+            },
+            UiMessageChunk::TextEnd { id },
+        ]
+    }
 }
 
 fn provider_executed(owner: &ExecutionOwner) -> Option<bool> {
@@ -422,40 +490,6 @@ where
     D: Deserializer<'de>,
 {
     Value::deserialize(deserializer).map(Some)
-}
-
-fn write_bounded_json(
-    value: &(impl Serialize + ?Sized),
-    output: impl Write,
-    limit: usize,
-) -> Result<(), serde_json::Error> {
-    struct LimitedWriter<W> {
-        output: W,
-        remaining: usize,
-    }
-
-    impl<W: Write> Write for LimitedWriter<W> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.remaining {
-                return Err(io::Error::other("UI message JSON exceeded its byte limit"));
-            }
-            let written = self.output.write(bytes)?;
-            self.remaining -= written;
-            Ok(written)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.output.flush()
-        }
-    }
-
-    serde_json::to_writer(
-        LimitedWriter {
-            output,
-            remaining: limit,
-        },
-        value,
-    )
 }
 
 // Count a lower bound on the bytes while checking the depth before using serde_json's serializer.

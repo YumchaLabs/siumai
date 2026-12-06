@@ -17,6 +17,7 @@ doctest = false
 
 [dependencies]
 siumai-core = { workspace = true, default-features = false }
+bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 secrecy.workspace = true

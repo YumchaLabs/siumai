@@ -12,6 +12,7 @@ mod options;
 mod request;
 mod response;
 mod rules;
+mod sse;
 mod stream;
 mod wire;
 
@@ -49,6 +50,7 @@ pub use rules::{
     CacheControlWireStyle, MessagesEncodingRuleError, MessagesEncodingRules,
     MidConversationSystemEncoding, TemperatureEncodingRule,
 };
+pub use sse::{MessagesSseEncoder, encode_messages_response};
 pub use stream::MessagesStreamDecoder;
 
 /// Stable protocol identity used for native replay provenance.
@@ -70,5 +72,7 @@ pub const OPAQUE_CONTENT_BLOCK_KIND: &str = "anthropic.messages.content-block";
 mod request_contract_tests;
 #[cfg(test)]
 mod response_contract_tests;
+#[cfg(test)]
+mod sse_tests;
 #[cfg(test)]
 mod tests;

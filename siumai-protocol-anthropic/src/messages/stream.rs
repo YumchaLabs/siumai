@@ -23,6 +23,7 @@ use super::wire::{StreamEventWire, StreamMessageDeltaWire, StreamMessageStartWir
 /// Transport owns SSE framing and passes each `data` payload to [`decode`](LanguageStreamDecoder::decode).
 /// The explicit `message_stop` event is the only successful protocol terminal;
 /// clean EOF before it is an unexpected-EOF failure.
+/// Thinking blocks without a signature remain display-only reasoning.
 pub struct MessagesStreamDecoder {
     scope: ProviderScope,
     requested_model: ModelId,
@@ -875,10 +876,12 @@ impl ActiveBlock {
                     "thinking".to_string(),
                     Value::String(std::mem::take(thinking)),
                 );
-                object.insert(
-                    "signature".to_string(),
-                    Value::String(std::mem::take(signature)),
-                );
+                if !signature.is_empty() {
+                    object.insert(
+                        "signature".to_string(),
+                        Value::String(std::mem::take(signature)),
+                    );
+                }
                 std::mem::take(object)
             }
             Self::Compaction {

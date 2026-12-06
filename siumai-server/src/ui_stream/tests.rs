@@ -72,6 +72,22 @@ fn every_chunk_matches_the_v1_sse_schema() {
             json!({"type": "tool-input-available", "toolCallId": "call-1", "toolName": "lookup", "input": {"city": "Oslo"}, "providerExecuted": false}),
         ),
         (
+            UiMessageChunk::ToolApprovalRequest {
+                approval_id: "approval-1".to_owned(),
+                tool_call_id: call_id(),
+                reason: None,
+            },
+            json!({"type": "tool-approval-request", "approvalId": "approval-1", "toolCallId": "call-1"}),
+        ),
+        (
+            UiMessageChunk::ToolApprovalResponse {
+                approval_id: "approval-1".to_owned(),
+                approved: false,
+                reason: Some("Declined".to_owned()),
+            },
+            json!({"type": "tool-approval-response", "approvalId": "approval-1", "approved": false, "reason": "Declined"}),
+        ),
+        (
             UiMessageChunk::ToolOutputAvailable {
                 tool_call_id: call_id(),
                 output: json!({"found": true}),
@@ -131,7 +147,12 @@ fn every_chunk_matches_the_v1_sse_schema() {
 
 #[test]
 fn ui_chunk_omits_unset_fields_and_bounds_escaped_frames() {
-    for json in [r#"{"type":"start"}"#, r#"{"type":"finish"}"#] {
+    for json in [
+        r#"{"type":"start"}"#,
+        r#"{"type":"finish"}"#,
+        r#"{"type":"tool-approval-request","approvalId":"approval-1","toolCallId":"call-1"}"#,
+        r#"{"type":"tool-approval-response","approvalId":"approval-1","approved":true}"#,
+    ] {
         let chunk: UiMessageChunk = serde_json::from_str(json).unwrap();
         assert_eq!(
             encode_ui_message_chunk_sse(&chunk).unwrap(),
@@ -144,6 +165,16 @@ fn ui_chunk_omits_unset_fields_and_bounds_escaped_frames() {
         delta: "\n".repeat(DEFAULT_SSE_EVENT_LIMIT_BYTES / 2),
     };
     assert!(encode_ui_message_chunk_sse(&oversized).unwrap_err().is_io());
+    let oversized_approval = UiMessageChunk::ToolApprovalResponse {
+        approval_id: "approval-1".to_owned(),
+        approved: false,
+        reason: Some("\n".repeat(DEFAULT_SSE_EVENT_LIMIT_BYTES / 2)),
+    };
+    assert!(
+        encode_ui_message_chunk_sse(&oversized_approval)
+            .unwrap_err()
+            .is_io()
+    );
 }
 
 #[test]
@@ -176,6 +207,12 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
         value: json!(marker),
     }));
     assert_eq!(format!("{output:?}"), "ToolOutputAvailable");
+    let approval = UiMessageChunk::ToolApprovalRequest {
+        approval_id: "approval-1".to_owned(),
+        tool_call_id: "call-1".to_owned(),
+        reason: Some(marker.to_owned()),
+    };
+    assert_eq!(format!("{approval:?}"), "ToolApprovalRequest");
 }
 
 #[test]
@@ -303,6 +340,100 @@ fn invalid_ui_history_is_rejected_without_echoing_input() {
             parts: Vec::new(),
             content: Some("x".repeat(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES)),
         }]),
+        Err(UiMessageError::JsonLimit)
+    ));
+}
+
+#[test]
+fn ui_tool_approvals_round_trip_and_extract_only_submitted_decisions() {
+    let marker = "PRIVATE_APPROVAL_PAYLOAD";
+    let history = json!([{
+        "id": "assistant-1", "role": "assistant", "parts": [
+            {"type": "tool-lookup", "toolCallId": "call-0", "state": "input-available", "input": null},
+            {"type": "tool-lookup", "toolCallId": "call-1", "state": "approval-requested", "input": {"data": marker},
+                "approval": {"id": "approval-1"}},
+            {"type": "dynamic-tool", "toolName": "lookup", "toolCallId": "call-2", "state": "approval-responded", "input": {"data": marker},
+                "approval": {"id": "approval-2", "approved": false, "reason": marker}},
+            {"type": "tool-lookup", "toolCallId": "call-3", "state": "approval-responded", "input": null,
+                "approval": {"id": "approval-3", "approved": true}},
+            {"type": "tool-lookup", "toolCallId": "call-4", "state": "output-available", "input": {}, "output": null,
+                "approval": {"id": "approval-4", "approved": true}}
+        ]
+    }]);
+    let messages: Vec<UiMessage> = serde_json::from_value(history.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&messages).unwrap(), history);
+    let decisions = extract_ui_approval_decisions(&messages).unwrap();
+    assert_eq!(
+        decisions,
+        [
+            UiApprovalDecision {
+                approval_id: "approval-2".to_owned(),
+                tool_call_id: "call-2".to_owned(),
+                tool_name: "lookup".to_owned(),
+                approved: false,
+                reason: Some(marker.to_owned()),
+            },
+            UiApprovalDecision {
+                approval_id: "approval-3".to_owned(),
+                tool_call_id: "call-3".to_owned(),
+                tool_name: "lookup".to_owned(),
+                approved: true,
+                reason: None,
+            },
+        ]
+    );
+    assert!(!format!("{decisions:?} {:?}", messages[0].parts).contains(marker));
+    if let UiMessagePart::Tool { approval, .. } = &messages[0].parts[2] {
+        assert!(!format!("{approval:?}").contains(marker));
+    }
+    let model = convert_ui_messages_to_model_messages(&messages).unwrap();
+    assert_eq!(model.len(), 2);
+    assert_eq!(model[0].content().len(), 5);
+    assert_eq!(model[1].content().len(), 1);
+    assert!(
+        matches!(model[1].content()[0].content(), ContentPart::ToolResult(result) if result.call_id == "call-4")
+    );
+}
+
+#[test]
+fn malformed_or_unbounded_approval_history_has_redacted_errors() {
+    let marker = "PRIVATE_APPROVAL_PAYLOAD";
+    let part = |approval: Value| {
+        json!({
+            "type": "tool-lookup", "toolCallId": "call-0", "state": "approval-responded",
+            "input": {"data": marker}, "approval": approval,
+        })
+    };
+    let history = |parts: Vec<Value>| {
+        serde_json::from_value::<UiMessage>(json!({
+            "id": "assistant-1", "role": "assistant", "parts": parts,
+        }))
+    };
+    let missing_decision = part(json!({"id": "approval-1", "reason": marker}));
+    let responded = part(json!({"id": "approval-1", "approved":true, "reason": marker}));
+    let mut other_call = responded.clone();
+    other_call["toolCallId"] = json!("call-1");
+    let mut provider = responded.clone();
+    provider["providerExecuted"] = json!(true);
+    let invalid_type =
+        history(vec![part(json!({"id": "approval-1", "approved": marker}))]).unwrap_err();
+    assert!(!format!("{invalid_type} {invalid_type:?}").contains(marker));
+
+    for parts in [
+        vec![missing_decision],
+        vec![provider],
+        vec![responded, other_call],
+    ] {
+        let message = history(parts).unwrap();
+        let error = extract_ui_approval_decisions(&[message]).unwrap_err();
+        assert!(matches!(error, UiMessageError::InvalidApproval { .. }));
+        assert!(!format!("{error} {error:?}").contains(marker));
+    }
+    let oversized = history(vec![part(json!({"id":"approval-1", "approved":true,
+        "reason": "\n".repeat(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES / 2)}))])
+    .unwrap();
+    assert!(matches!(
+        extract_ui_approval_decisions(&[oversized]),
         Err(UiMessageError::JsonLimit)
     ));
 }
