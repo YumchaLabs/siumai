@@ -1,7 +1,10 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use siumai_core::{ContentAnnotations, MessageAnnotations, ProviderScope, ToolAnnotations};
+use siumai_core::{
+    ContentAnnotationTarget, ContentAnnotations, MessageAnnotations, ProviderScope,
+    ToolAnnotations, TypedProviderAnnotation,
+};
 
 use super::MessagesCodecError;
 use super::options::{AnthropicTool, ToolCaller};
@@ -25,10 +28,20 @@ impl CacheTtl {
 }
 
 /// One explicit Anthropic-protocol prompt-cache breakpoint.
+///
+/// The inbound Messages decoder stores text-block cache hints as annotations
+/// of this type on their corresponding content parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheControl {
     ttl: CacheTtl,
+}
+
+impl TypedProviderAnnotation for CacheControl {
+    type Target = ContentAnnotationTarget;
+
+    const NAMESPACE: &'static str = super::PROTOCOL_ID;
+    const API_MODE: Option<&'static str> = Some(super::API_MODE_ID);
 }
 
 const MAX_TOOL_REFERENCE_COMPONENT_BYTES: usize = 256;

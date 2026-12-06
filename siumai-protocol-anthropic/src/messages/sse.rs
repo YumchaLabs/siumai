@@ -3,8 +3,8 @@
 //! Named SSE events and stop details follow the Claude Messages API reference:
 //! <https://platform.claude.com/docs/en/build-with-claude/streaming>
 //! and <https://platform.claude.com/docs/en/api/messages/create> (checked 2026-12-06).
-//! Canonical-only projections require the wire token counts and reject
-//! reasoning without an authenticated native replay scope.
+//! Canonical-only projections require the wire token counts. Native replay
+//! requires a separately configured provider scope.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind, ExecutionOwner,
     LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageStreamEvent,
-    LanguageTermination, ModelId, StreamTerminal, ToolCall, Usage, UsageUpdate, UsageUpdateKind,
+    LanguageTermination, ModelId, OpaqueProviderItem, StreamTerminal, ToolCall, Usage, UsageUpdate,
+    UsageUpdateKind,
 };
 
 use super::PROTOCOL_ID;
@@ -32,16 +33,41 @@ const MAX_REFUSAL_BYTES: usize = 64 * 1024;
 const MAX_STOP_SEQUENCE_BYTES: usize = 4096;
 static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(0);
 
+/// Controls which upstream content an Anthropic Messages projection may omit.
+///
+/// Both modes require a known output count and a known or unambiguously
+/// derivable uncached input count. Both reject Anthropic-native opaque blocks
+/// because this encoder has no authenticated replay scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessagesProjectionMode {
+    /// Omit known foreign replay envelopes, and other foreign opaque items
+    /// when terminal text, tool calls, or refusals provide the canonical output.
+    /// Reject reasoning without a native signature.
+    #[default]
+    Strict,
+    /// Also omit standalone foreign opaque items and unsigned canonical
+    /// reasoning, including incremental reasoning events.
+    CrossProtocol,
+}
+
 /// Project a canonical response onto Anthropic's Messages JSON shape.
 ///
-/// The caller selects the public model ID. Input and output token counts must
-/// be known, and optional breakdowns are included when available. Reasoning
-/// and provider-opaque blocks require a scoped native projection.
+/// The caller selects the public model ID. Uses [`MessagesProjectionMode::Strict`].
 pub fn encode_messages_response(
     response: &LanguageResponse,
     model: &ModelId,
 ) -> Result<Value, Error> {
-    let projection = ResponseContent::new(response)?;
+    encode_messages_response_with_mode(response, model, MessagesProjectionMode::Strict)
+}
+
+/// Project a canonical response using the selected content omission policy.
+pub fn encode_messages_response_with_mode(
+    response: &LanguageResponse,
+    model: &ModelId,
+    mode: MessagesProjectionMode,
+) -> Result<Value, Error> {
+    let projection = ResponseContent::new(response, mode)?;
     let id = response_id(response.id())?;
     let mut message = message(&id, model, UsageProjection::from(response.usage()).value()?);
     message["content"] = Value::Array(
@@ -69,6 +95,7 @@ pub fn encode_messages_response(
 /// emit one sanitized `error` frame.
 #[derive(Default)]
 pub struct MessagesSseEncoder {
+    mode: MessagesProjectionMode,
     identity: Option<(Option<String>, Option<ModelId>)>,
     started_usage: Option<UsageProjection>,
     events_before_start: usize,
@@ -78,6 +105,7 @@ pub struct MessagesSseEncoder {
     content_bytes: usize,
     usage: UsageProjection,
     refusal: Option<Option<String>>,
+    saw_unrecognized_foreign_opaque: bool,
     terminal_seen: bool,
 }
 
@@ -85,6 +113,7 @@ impl fmt::Debug for MessagesSseEncoder {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MessagesSseEncoder")
+            .field("mode", &self.mode)
             .field("started", &self.identity.is_some())
             .field("block_count", &self.blocks.len())
             .field("terminal_seen", &self.terminal_seen)
@@ -93,9 +122,17 @@ impl fmt::Debug for MessagesSseEncoder {
 }
 
 impl MessagesSseEncoder {
-    /// Create an encoder for one message.
+    /// Create a strict encoder for one message.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an encoder with an explicit content omission policy.
+    pub fn with_mode(mode: MessagesProjectionMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
     }
 
     /// Encode one canonical event under the frame and retained-content limits.
@@ -189,7 +226,15 @@ impl MessagesSseEncoder {
             LanguageStreamEvent::TextEnd { id } => self.end_text(id),
             LanguageStreamEvent::ReasoningStart { .. }
             | LanguageStreamEvent::ReasoningDelta { .. }
-            | LanguageStreamEvent::ReasoningEnd { .. } => Err(unsigned_reasoning()),
+            | LanguageStreamEvent::ReasoningEnd { .. } => match self.mode {
+                MessagesProjectionMode::Strict => Err(unsigned_reasoning()),
+                MessagesProjectionMode::CrossProtocol => Ok(Vec::new()),
+            },
+            LanguageStreamEvent::ProviderOpaque(item) if is_foreign_opaque(item) => {
+                self.saw_unrecognized_foreign_opaque |= self.mode == MessagesProjectionMode::Strict
+                    && !is_known_foreign_replay_envelope(item);
+                Ok(Vec::new())
+            }
             LanguageStreamEvent::ToolInputStart { id, name, owner } => {
                 self.start_tool(id, name, owner)
             }
@@ -418,7 +463,10 @@ impl MessagesSseEncoder {
         if let Some(id) = response.id() {
             validate_id(id)?;
         }
-        let mut projection = ResponseContent::new(response)?;
+        if self.saw_unrecognized_foreign_opaque && !has_canonical_output(response.content()) {
+            return Err(unprojectable_content());
+        }
+        let mut projection = ResponseContent::new(response, self.mode)?;
         if let Some(streamed_reason) = self.refusal.as_ref() {
             if projection.stop_reason != "refusal" {
                 return Err(protocol(
@@ -716,18 +764,27 @@ struct ResponseContent<'a> {
 }
 
 impl<'a> ResponseContent<'a> {
-    fn new(response: &'a LanguageResponse) -> Result<Self, Error> {
+    fn new(response: &'a LanguageResponse, mode: MessagesProjectionMode) -> Result<Self, Error> {
         if response.content().len() > MAX_BLOCKS {
             return Err(limit("Anthropic Messages exceeded the content block limit"));
         }
+        let cross_protocol = mode == MessagesProjectionMode::CrossProtocol;
+        let allows_foreign_opaque = cross_protocol || has_canonical_output(response.content());
+        let parts = response.content().iter().filter(|part| match part {
+            ContentPart::Reasoning { .. } => !cross_protocol,
+            ContentPart::ProviderOpaque(item) => {
+                !(is_foreign_opaque(item)
+                    && (allows_foreign_opaque || is_known_foreign_replay_envelope(item)))
+            }
+            _ => true,
+        });
         let mut stop_sequence = None;
         let stop_reason = match response.termination() {
             LanguageTermination::Completed(LanguageCompletionReason::Stop) => {
-                if response
-                    .content()
-                    .iter()
+                if parts
+                    .clone()
                     .any(|part| matches!(part, ContentPart::Refusal { .. }))
-                    && response.content().iter().all(|part| match part {
+                    && parts.clone().all(|part| match part {
                         ContentPart::Refusal { .. } => true,
                         ContentPart::Text { text } => text.is_empty(),
                         _ => false,
@@ -769,7 +826,7 @@ impl<'a> ResponseContent<'a> {
         let mut tool_ids = BTreeSet::new();
         let mut refusal = None;
         let mut bytes = 0;
-        for part in response.content() {
+        for part in parts {
             let block = match part {
                 ContentPart::Reasoning { .. } => return Err(unsigned_reasoning()),
                 ContentPart::Text { .. } | ContentPart::ToolCall(_) if stop_reason == "refusal" => {
@@ -793,11 +850,7 @@ impl<'a> ResponseContent<'a> {
                     let Some(reason) = reason else { continue };
                     OutputBlock::Refusal(reason)
                 }
-                _ => {
-                    return Err(unsupported(
-                        "the content part has no Anthropic Messages projection",
-                    ));
-                }
+                _ => return Err(unprojectable_content()),
             };
             bytes = content_size(bytes, block.len())?;
             blocks.push(block);
@@ -809,6 +862,28 @@ impl<'a> ResponseContent<'a> {
             refusal,
         })
     }
+}
+
+fn has_canonical_output(parts: &[ContentPart]) -> bool {
+    parts.iter().any(|part| {
+        matches!(
+            part,
+            ContentPart::Text { .. } | ContentPart::ToolCall(_) | ContentPart::Refusal { .. }
+        )
+    })
+}
+
+fn is_foreign_opaque(item: &OpaqueProviderItem) -> bool {
+    item.provenance().protocol().as_str() != PROTOCOL_ID
+}
+
+fn is_known_foreign_replay_envelope(item: &OpaqueProviderItem) -> bool {
+    matches!(
+        (item.provenance().protocol().as_str(), item.kind()),
+        ("openai.responses", "response.output_item")
+            | ("gemini-generate-content", "google.generate_content.part")
+            | ("bedrock-converse", "bedrock-converse-trace")
+    )
 }
 
 fn projected_stop_sequence(response: &LanguageResponse) -> Result<Option<&str>, Error> {
@@ -1237,6 +1312,10 @@ fn limit(message: &'static str) -> Error {
 
 fn unsupported(message: &'static str) -> Error {
     Error::unsupported(message)
+}
+
+fn unprojectable_content() -> Error {
+    unsupported("the content part has no Anthropic Messages projection")
 }
 
 fn unsigned_reasoning() -> Error {

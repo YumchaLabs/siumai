@@ -9,7 +9,10 @@ use siumai_core::{
     Usage, UsageUpdate, UsageValue,
 };
 
-use super::{MessagesSseEncoder, MessagesStreamDecoder, decode_response, encode_messages_response};
+use super::{
+    MessagesProjectionMode, MessagesSseEncoder, MessagesStreamDecoder, decode_response,
+    encode_messages_response, encode_messages_response_with_mode,
+};
 
 fn model() -> ModelId {
     ModelId::new("public-model").unwrap()
@@ -878,6 +881,328 @@ fn strict_projection_rejects_unsigned_reasoning() {
             encoder.encode(&event).unwrap_err().kind(),
             ErrorKind::Unsupported
         );
+    }
+}
+
+fn foreign_item(provider: &str, protocol: &str, kind: &str, data: Value) -> OpaqueProviderItem {
+    let scope = ProviderScope::new(ProviderId::new(provider).unwrap())
+        .with_protocol(ProtocolId::new(protocol).unwrap())
+        .with_replay_domain(ReplayDomain::custom(
+            ReplayDomainId::new("fixture").unwrap(),
+        ));
+    OpaqueProviderItem::new(
+        ProviderProvenance::from_scope(&scope, model()).unwrap(),
+        kind,
+        data,
+    )
+    .unwrap()
+}
+
+#[test]
+fn responses_message_replay_companion_preserves_json_and_stream_text_and_usage() {
+    let text = "Hello from Responses!";
+    let opaque = foreign_item(
+        "openai",
+        "openai.responses",
+        "response.output_item",
+        json!({
+            "type":"message", "id":"msg_PRIVATE_REPLAY", "role":"assistant", "status":"completed",
+            "content":[{"type":"output_text","text":text,"annotations":[]}]
+        }),
+    );
+    let usage = Usage::default()
+        .with_input_tokens(131)
+        .with_no_cache_input_tokens(31)
+        .with_cache_read_tokens(100)
+        .with_output_tokens(6)
+        .with_reasoning_tokens(0)
+        .with_total_tokens(137);
+    let response = LanguageResponse::new(
+        stop(),
+        vec![ContentPart::text(text), ContentPart::ProviderOpaque(opaque)],
+        usage.clone(),
+    )
+    .unwrap()
+    .with_id("resp_fixture")
+    .with_model(model());
+    let encoded = encode_messages_response(&response, &model()).unwrap();
+    assert_eq!(encoded["content"], json!([{"type":"text","text":text}]));
+    assert_eq!(encoded["stop_reason"], "end_turn");
+    let wire_usage = json!({
+        "input_tokens":31,"output_tokens":6,"cache_read_input_tokens":100,
+        "output_tokens_details":{"thinking_tokens":0}
+    });
+    assert_eq!(encoded["usage"], wire_usage);
+    assert!(!encoded.to_string().contains("PRIVATE_REPLAY"));
+
+    let mut encoder = MessagesSseEncoder::new();
+    let frames: Vec<_> = [
+        LanguageStreamEvent::Started {
+            id: Some("resp_fixture".into()),
+            model: Some(model()),
+        },
+        LanguageStreamEvent::TextStart {
+            id: "text-0".into(),
+        },
+        LanguageStreamEvent::TextDelta {
+            id: "text-0".into(),
+            delta: "Hello ".into(),
+        },
+        LanguageStreamEvent::TextDelta {
+            id: "text-0".into(),
+            delta: "from Responses!".into(),
+        },
+        LanguageStreamEvent::TextEnd {
+            id: "text-0".into(),
+        },
+        LanguageStreamEvent::Usage(UsageUpdate::snapshot(usage)),
+        complete(response),
+    ]
+    .iter()
+    .flat_map(|event| encoder.encode(event).unwrap())
+    .collect();
+    let values: Vec<_> = frames.iter().map(frame_data).collect();
+    assert_eq!(
+        values
+            .iter()
+            .map(|value| value["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(values[0]["message"]["usage"], wire_usage);
+    assert_eq!(
+        values[2]["delta"],
+        json!({"type":"text_delta", "text":text})
+    );
+    assert_eq!(values[4]["usage"]["output_tokens"], 6);
+    assert!(
+        values
+            .iter()
+            .all(|value| !value.to_string().contains("PRIVATE_REPLAY"))
+    );
+    encoder.finish().unwrap();
+    let StreamTerminal::Completed { response } = decode_frames(&frames) else {
+        panic!("expected completion");
+    };
+    assert_eq!(response.content(), &[ContentPart::text(text)]);
+    assert_eq!(response.usage().input_tokens_opt(), Some(31));
+    assert_eq!(response.usage().output_tokens_opt(), Some(6));
+    assert_eq!(response.usage().cache_read_tokens_opt(), Some(100));
+    assert_eq!(response.usage().cache_write_tokens, UsageValue::Unknown);
+}
+
+#[test]
+fn gemini_and_bedrock_opaque_events_and_terminal_items_are_omitted() {
+    for opaque in [
+        foreign_item(
+            "google",
+            "gemini-generate-content",
+            "google.generate_content.part",
+            json!({"text":"Hello", "thoughtSignature":"PRIVATE_STATE"}),
+        ),
+        foreign_item(
+            "bedrock",
+            "bedrock-converse",
+            "bedrock-converse-trace",
+            json!({"guardrail":{"PRIVATE_STATE":"evaluation"}}),
+        ),
+    ] {
+        let response = response(
+            vec![
+                ContentPart::text("Hello"),
+                ContentPart::ProviderOpaque(opaque.clone()),
+            ],
+            stop(),
+        );
+        let encoded = encode_messages_response(&response, &model()).unwrap();
+        assert_eq!(encoded["content"], json!([{"type":"text","text":"Hello"}]));
+        assert_wire_usage(&encoded["usage"], 7, 3);
+        assert!(!encoded.to_string().contains("PRIVATE_"));
+
+        let mut encoder = MessagesSseEncoder::new();
+        encoder.encode(&start()).unwrap();
+        assert!(
+            encoder
+                .encode(&LanguageStreamEvent::ProviderOpaque(opaque))
+                .unwrap()
+                .is_empty()
+        );
+        let frames = encoder.encode(&complete(response)).unwrap();
+        assert!(
+            frames
+                .iter()
+                .all(|frame| !std::str::from_utf8(frame).unwrap().contains("PRIVATE_"))
+        );
+        let StreamTerminal::Completed { response } = decode_frames(&frames) else {
+            panic!("expected completion");
+        };
+        assert_eq!(response.content(), &[ContentPart::text("Hello")]);
+    }
+}
+
+#[test]
+fn strict_mode_accepts_unrecognized_foreign_items_with_a_canonical_refusal() {
+    let opaque = foreign_item(
+        "foreign",
+        "foreign",
+        "private-state",
+        json!({"type":"PRIVATE_STATE"}),
+    );
+    let refused = ContentPart::Refusal {
+        reason: Some("Declined".into()),
+    };
+    let terminal = response(
+        vec![refused.clone(), ContentPart::ProviderOpaque(opaque.clone())],
+        stop(),
+    );
+    let json = encode_messages_response(&terminal, &model()).unwrap();
+    assert_eq!(json["stop_reason"], "refusal");
+    assert_eq!(json["content"], json!([{"type":"text","text":"Declined"}]));
+
+    let mut encoder = MessagesSseEncoder::new();
+    encoder.encode(&start()).unwrap();
+    assert!(
+        encoder
+            .encode(&LanguageStreamEvent::ProviderOpaque(opaque))
+            .unwrap()
+            .is_empty()
+    );
+    let error = encoder
+        .encode(&complete(response(vec![], stop())))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    let frames = encoder.encode(&complete(terminal)).unwrap();
+    let StreamTerminal::Completed { response } = decode_frames(&frames) else {
+        panic!("expected refusal");
+    };
+    assert_eq!(response.content(), &[refused]);
+}
+
+#[test]
+fn cross_protocol_omits_unsigned_reasoning_and_standalone_foreign_opaque_items() {
+    let mode = MessagesProjectionMode::CrossProtocol;
+    let opaque = foreign_item(
+        "foreign",
+        "foreign",
+        "reasoning-state",
+        json!({"data":"PRIVATE_STATE"}),
+    );
+    let reasoning = ContentPart::Reasoning {
+        text: "PRIVATE_REASONING".into(),
+    };
+    let opaque_part = ContentPart::ProviderOpaque(opaque.clone());
+    let terminal = response(vec![reasoning.clone(), opaque_part.clone()], stop());
+    let json = encode_messages_response_with_mode(&terminal, &model(), mode).unwrap();
+    assert_eq!(json["content"], json!([]));
+    assert_wire_usage(&json["usage"], 7, 3);
+    assert!(!json.to_string().contains("PRIVATE_"));
+
+    let mut encoder = MessagesSseEncoder::with_mode(mode);
+    encoder.encode(&start()).unwrap();
+    for event in [
+        LanguageStreamEvent::ReasoningStart { id: "r".into() },
+        LanguageStreamEvent::ReasoningDelta {
+            id: "r".into(),
+            delta: "PRIVATE_REASONING".into(),
+        },
+        LanguageStreamEvent::ReasoningEnd { id: "r".into() },
+        LanguageStreamEvent::ProviderOpaque(opaque),
+    ] {
+        assert!(encoder.encode(&event).unwrap().is_empty());
+    }
+    let terminal = response(
+        vec![reasoning, ContentPart::text("Visible"), opaque_part],
+        stop(),
+    );
+    let frames = encoder.encode(&complete(terminal)).unwrap();
+    assert_eq!(frames.len(), 6);
+    assert_eq!(frame_data(&frames[2])["delta"]["text"], "Visible");
+    assert_eq!(frame_data(&frames[5])["type"], "message_stop");
+    assert!(frames.iter().all(|frame| {
+        let frame = std::str::from_utf8(frame).unwrap();
+        !frame.contains("PRIVATE_") && !frame.contains("signature")
+    }));
+}
+
+#[test]
+fn cross_protocol_requires_known_usage_after_omitting_reasoning() {
+    let mode = MessagesProjectionMode::CrossProtocol;
+    let response = LanguageResponse::new(
+        stop(),
+        vec![ContentPart::Reasoning {
+            text: "PRIVATE_REASONING".into(),
+        }],
+        Usage::default().with_input_tokens(7),
+    )
+    .unwrap()
+    .with_model(model());
+    assert_eq!(
+        encode_messages_response_with_mode(&response, &model(), mode)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ProtocolViolation,
+    );
+    assert_eq!(
+        MessagesSseEncoder::with_mode(mode)
+            .encode(&complete(response))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ProtocolViolation,
+    );
+}
+
+#[test]
+fn both_modes_reject_native_anthropic_blocks_and_unsupported_media() {
+    let native = |data| {
+        ContentPart::ProviderOpaque(
+            OpaqueProviderItem::new(
+                ProviderProvenance::from_scope(&scope(), model()).unwrap(),
+                super::OPAQUE_CONTENT_BLOCK_KIND,
+                data,
+            )
+            .unwrap(),
+        )
+    };
+    for part in [
+        native(json!({"type":"thinking","thinking":"PRIVATE_REASONING"})),
+        native(json!({"type":"thinking","thinking":"PRIVATE_REASONING","signature":8})),
+        native(json!({"type":"thinking","thinking":"","signature":"PRIVATE_SIGNATURE"})),
+        native(json!({"type":"redacted_thinking","data":"PRIVATE_SEALED"})),
+        native(json!({"type":"server_tool_use","input":{"value":"PRIVATE_INPUT"}})),
+        ContentPart::image_url("image/png", "https://example.test/PRIVATE_IMAGE"),
+    ] {
+        for mode in [
+            MessagesProjectionMode::Strict,
+            MessagesProjectionMode::CrossProtocol,
+        ] {
+            let response = response(vec![ContentPart::text("Visible"), part.clone()], stop());
+            let mut encoder = MessagesSseEncoder::with_mode(mode);
+            encoder.encode(&start()).unwrap();
+            if let ContentPart::ProviderOpaque(item) = &part {
+                assert_eq!(
+                    encoder
+                        .encode(&LanguageStreamEvent::ProviderOpaque(item.clone()))
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::Unsupported
+                );
+            }
+            for error in [
+                encode_messages_response_with_mode(&response, &model(), mode).unwrap_err(),
+                encoder.encode(&complete(response)).unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), ErrorKind::Unsupported);
+                assert!(!format!("{error:?} {error}").contains("PRIVATE_"));
+            }
+            assert!(!encoder.terminal_seen());
+        }
     }
 }
 

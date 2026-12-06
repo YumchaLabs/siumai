@@ -1,12 +1,13 @@
 //! Canonical Anthropic Messages wire codec.
 //!
-//! This module maps provider-neutral language requests, responses, and stream
-//! events to the Anthropic Messages protocol. It intentionally owns no
-//! credentials, endpoints, HTTP execution, retries, model catalog, or provider
-//! construction.
+//! This module maps requests and responses between the Anthropic Messages
+//! protocol and provider-neutral language types, and projects stream events
+//! in both directions. It intentionally owns no credentials, endpoints, HTTP
+//! execution, retries, model catalog, or provider construction.
 
 mod annotations;
 mod error;
+mod inbound;
 mod native_content;
 mod options;
 mod request;
@@ -22,6 +23,7 @@ pub use annotations::{
     MidConversationToolChange, NoMessagesAnnotations, ToolNodeOptions,
 };
 pub use error::MessagesCodecError;
+pub use inbound::{DecodedMessagesRequest, MAX_INBOUND_REQUEST_BYTES, decode_messages_request};
 pub use native_content::{
     AnthropicHostedToolBlockRef, AnthropicHostedToolResultKind, AnthropicHostedToolResultRef,
     AnthropicMcpToolUseRef, AnthropicOpaqueContentExt, AnthropicServerToolUseRef,
@@ -50,7 +52,10 @@ pub use rules::{
     CacheControlWireStyle, MessagesEncodingRuleError, MessagesEncodingRules,
     MidConversationSystemEncoding, TemperatureEncodingRule,
 };
-pub use sse::{MessagesSseEncoder, encode_messages_response};
+pub use sse::{
+    MessagesProjectionMode, MessagesSseEncoder, encode_messages_response,
+    encode_messages_response_with_mode,
+};
 pub use stream::MessagesStreamDecoder;
 
 /// Stable protocol identity used for native replay provenance.
@@ -68,6 +73,8 @@ pub const MESSAGES_COUNT_TOKENS_TARGET: &str = "messages/count_tokens";
 /// Opaque-item kind used for exact Anthropic content-block replay.
 pub const OPAQUE_CONTENT_BLOCK_KIND: &str = "anthropic.messages.content-block";
 
+#[cfg(test)]
+mod inbound_tests;
 #[cfg(test)]
 mod request_contract_tests;
 #[cfg(test)]
