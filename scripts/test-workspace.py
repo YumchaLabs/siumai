@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FAST_PACKAGES = (
     "siumai-core",
     "siumai-runtime",
+    "siumai-macros",
     "siumai-transport",
     "siumai-registry",
     "siumai",
@@ -20,10 +21,11 @@ FAST_PACKAGES = (
 FLAGSHIP_PACKAGES = (
     "siumai-protocol-openai",
     "siumai-provider-openai",
-    "siumai-openai-compatible",
     "siumai-protocol-anthropic",
-    "siumai-anthropic-compatible",
     "siumai-provider-anthropic",
+    "siumai-protocol-gemini",
+    "siumai-provider-gemini",
+    "siumai-providers-compat",
 )
 
 

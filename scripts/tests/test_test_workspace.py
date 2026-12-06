@@ -23,11 +23,15 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
         self.assertEqual(cargo[:3], ["cargo", "nextest", "run"])
         self.assertIn("-j", cargo)
         self.assertEqual(cargo[cargo.index("-j") + 1], "1")
-        self.assertIn("siumai-core", cargo)
-        self.assertIn("siumai-runtime", cargo)
-        self.assertIn("siumai-transport", cargo)
-        self.assertIn("siumai-registry", cargo)
-        self.assertIn("siumai", cargo)
+        for pkg in (
+            "siumai-core",
+            "siumai-runtime",
+            "siumai-macros",
+            "siumai-transport",
+            "siumai-registry",
+            "siumai",
+        ):
+            self.assertIn(pkg, cargo)
 
         cargo_test = WORKSPACE.commands_for(args, "cargo-test")[-1]
         self.assertNotIn("--test-threads=1", cargo_test)
@@ -54,13 +58,15 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
                     "-p",
                     "siumai-provider-openai",
                     "-p",
-                    "siumai-openai-compatible",
-                    "-p",
                     "siumai-protocol-anthropic",
                     "-p",
-                    "siumai-anthropic-compatible",
-                    "-p",
                     "siumai-provider-anthropic",
+                    "-p",
+                    "siumai-protocol-gemini",
+                    "-p",
+                    "siumai-provider-gemini",
+                    "-p",
+                    "siumai-providers-compat",
                 ]
             ],
         )
@@ -79,10 +85,11 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
             [
                 "siumai-protocol-openai",
                 "siumai-provider-openai",
-                "siumai-openai-compatible",
                 "siumai-protocol-anthropic",
-                "siumai-anthropic-compatible",
                 "siumai-provider-anthropic",
+                "siumai-protocol-gemini",
+                "siumai-provider-gemini",
+                "siumai-providers-compat",
             ],
         )
 
@@ -99,9 +106,6 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
         )
         self.assertIn("--workspace", commands[-1])
         self.assertIn("--all-features", commands[-1])
-        self.assertFalse(
-            any("scripts/test-cross-feature-contracts.py" in command for command in commands)
-        )
 
 
 if __name__ == "__main__":

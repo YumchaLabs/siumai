@@ -49,8 +49,8 @@ jobs:
         if: ${{ github.event_name == 'pull_request' }}
         run: |
           python3 -B scripts/test-workspace.py fast --runner nextest
-          cargo nextest run -p siumai --all-features --test siumai_builder_contract --test-threads 1
-          cargo nextest run -p siumai-runtime --all-features --test runtime_contract --test-threads 1
+          cargo nextest run -p siumai --all-features --test facade_v2_contract --test-threads 1
+          cargo nextest run -p siumai-runtime --all-features --test-threads 1
 
       - name: Run flagship PR tests
         if: ${{ github.event_name == 'pull_request' }}
@@ -59,9 +59,9 @@ jobs:
       - name: Run focused PR clippy
         if: ${{ github.event_name == 'pull_request' }}
         run: |
-          cargo clippy -j 1 -p siumai-core -p siumai-transport -p siumai-runtime -p siumai-registry --all-targets -- -D warnings
-          cargo clippy -j 1 -p siumai --no-default-features --features runtime,registry,openai,anthropic,google,google-vertex-anthropic,minimax --all-targets -- -D warnings
-          cargo check -j 1 -p siumai-runtime --no-default-features --features json-schema
+          cargo clippy -j 1 -p siumai-core -p siumai-transport -p siumai-runtime -p siumai-macros -p siumai-registry -p siumai-mcp -p siumai-server --all-targets --all-features -- -D warnings
+          cargo clippy -j 1 -p siumai --all-targets --all-features -- -D warnings
+          cargo check -j 1 -p siumai-runtime --no-default-features
 
       - name: Check facade features, contracts, and examples
         if: ${{ github.event_name == 'pull_request' }}
@@ -69,49 +69,15 @@ jobs:
           cargo check -j 1 -p siumai --no-default-features --lib
           cargo check -j 1 -p siumai --no-default-features --features registry --lib
           cargo check -j 1 -p siumai --no-default-features --features runtime --lib
-          cargo nextest run -p siumai --no-default-features --test facade_contract --test facade_migration_contract --test siumai_builder_contract --test-threads 1
-          cargo nextest run -p siumai --no-default-features --features registry --test facade_contract --test siumai_builder_contract --test-threads 1
-          cargo nextest run -p siumai --no-default-features --features runtime --test facade_contract --test facade_migration_contract --test siumai_builder_contract --test-threads 1
-          cargo nextest run -p siumai --no-default-features --features openai,registry --test facade_contract --test siumai_builder_contract --test-threads 1
-          provider_features="$(
-            python3 - <<'PY'
-          import json
-          import subprocess
-
-          facade_metadata = json.loads(
-              subprocess.check_output(
-                  ["cargo", "metadata", "--format-version", "1", "--locked", "--no-deps"],
-                  text=True,
-              )
-          )
-          package = next(
-              package for package in facade_metadata["packages"] if package["name"] == "siumai"
-          )
-          features = [
-              name
-              for name, members in package["features"].items()
-              if any(
-                  member.startswith("dep:siumai-provider-")
-                  or member == "dep:siumai-openai-compatible"
-                  for member in members
-              )
-          ]
-          if not features:
-              raise SystemExit("no facade provider features found in Cargo metadata")
-
-          print("\n".join(sorted(features)))
-          PY
-          )" || exit $?
-          while IFS= read -r feature
-          do
-            cargo check -j 1 -p siumai --no-default-features --features "${feature}" --test siumai_builder_contract
-          done <<< "${provider_features}"
-          cargo check -j 1 -p siumai --no-default-features --features all-providers,openai-compatible --lib
+          cargo check -j 1 -p siumai --no-default-features --features ollama --lib
+          cargo check -j 1 -p siumai --no-default-features --features all-providers --lib
           cargo check -j 1 -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib
-          cargo check -j 1 -p siumai --no-default-features --features openai --example openai_flagship
-          cargo check -j 1 -p siumai --no-default-features --features anthropic --example anthropic_flagship
-          cargo check -j 1 -p siumai --no-default-features --features openai,anthropic,google --example provider_switching
-          cargo check -j 1 -p siumai --no-default-features --features openai,registry --example registry_switching
+          cargo check -j 1 -p siumai --features openai --example quickstart
+          cargo check -j 1 -p siumai --features openai,macros --example structured_and_tools
+          cargo check -j 1 -p siumai --features ollama --example ollama_local
+          cargo check -j 1 -p siumai --features openai,anthropic,google --example provider_switching
+          cargo check -j 1 -p siumai --features openai,ollama,registry --example registry_and_builder
+          cargo check -j 1 -p siumai --features openai,server --example axum_ui_stream
           cargo metadata --format-version 1 --locked > /dev/null
 
       - name: Run release-level tests
@@ -181,12 +147,13 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Build docs
         run: |
-          cargo doc -j 1 -p siumai-provider-openai --all-features --no-deps
           cargo doc -j 1 --workspace --all-features --no-deps
           cargo test -j 1 --doc --workspace --all-features

@@ -114,21 +114,10 @@ fn resolve_runtime_path(override_path: Option<Path>) -> (TokenStream2, String) {
 
     if let Ok(found) = crate_name("siumai") {
         return match found {
-            FoundCrate::Itself => {
-                let is_lib_itself = std::env::var("CARGO_CRATE_NAME").as_deref() == Ok("siumai")
-                    && std::env::var_os("CARGO_BIN_NAME").is_none();
-                if is_lib_itself {
-                    (
-                        quote!(crate::__private::siumai_runtime),
-                        "crate::__private::siumai_runtime".to_string(),
-                    )
-                } else {
-                    (
-                        quote!(::siumai::__private::siumai_runtime),
-                        "::siumai::__private::siumai_runtime".to_string(),
-                    )
-                }
-            }
+            FoundCrate::Itself => (
+                quote!(::siumai::__private::siumai_runtime),
+                "::siumai::__private::siumai_runtime".to_string(),
+            ),
             FoundCrate::Name(name) => {
                 let ident = Ident::new(&name, Span::call_site());
                 (
@@ -144,7 +133,8 @@ fn resolve_runtime_path(override_path: Option<Path>) -> (TokenStream2, String) {
             FoundCrate::Itself => {
                 let is_lib_itself = std::env::var("CARGO_CRATE_NAME").as_deref()
                     == Ok("siumai_runtime")
-                    && std::env::var_os("CARGO_BIN_NAME").is_none();
+                    && std::env::var_os("CARGO_BIN_NAME").is_none()
+                    && std::env::var_os("UNSTABLE_RUSTDOC_TEST_PATH").is_none();
                 if is_lib_itself {
                     (quote!(crate), "crate".to_string())
                 } else {

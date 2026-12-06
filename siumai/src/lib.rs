@@ -9,6 +9,7 @@
 //! 3. **Direct provider crates & Registry**: full access to native resources, custom
 //!    transports, and immutable multi-provider routing.
 
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_code)]
 
 mod call;
