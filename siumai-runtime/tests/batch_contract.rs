@@ -1,7 +1,9 @@
 use std::cell::{Cell, RefCell};
 use std::future::{pending, ready};
 use std::task::Poll;
+use std::time::Duration;
 
+use futures::future::BoxFuture;
 use futures::poll;
 use siumai_core::testing::MockLanguageModel;
 use siumai_core::{Cancellation, ErrorKind};
@@ -84,6 +86,68 @@ async fn fail_fast_keeps_admitted_results_and_leaves_the_iterator_lazy() {
     assert_eq!(read.get(), 2);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn stopping_admission_drops_the_iterator_and_mapper_before_draining() {
+    for fail_fast in [true, false] {
+        let (unadmitted_tx, unadmitted_rx) = oneshot::channel::<()>();
+        let (mapper_tx, mapper_rx) = oneshot::channel::<()>();
+        let (second_started_tx, second_started_rx) = oneshot::channel();
+        let (first_finished_tx, first_finished_rx) = oneshot::channel();
+        let cancellation = Cancellation::new();
+        let cancel_task = (!fail_fast).then(|| {
+            let cancellation = cancellation.clone();
+            tokio::spawn(async move {
+                second_started_rx.await.unwrap();
+                cancellation.cancel();
+            })
+        });
+
+        let items: [BoxFuture<'_, Result<u8, &str>>; 3] = [
+            Box::pin(async move {
+                assert!(unadmitted_rx.await.is_err());
+                assert!(mapper_rx.await.is_err());
+                let _ = first_finished_tx.send(());
+                Ok(1)
+            }),
+            Box::pin(async move {
+                if fail_fast {
+                    return Err("item failed");
+                }
+                second_started_tx.send(()).unwrap();
+                first_finished_rx.await.unwrap();
+                Ok(2)
+            }),
+            Box::pin(async move {
+                drop(unadmitted_tx);
+                panic!("admitted item 3 after stopping admission");
+            }),
+        ];
+        let batch = batch_map(
+            items,
+            BatchOptions {
+                max_concurrency: 2,
+                fail_fast,
+                cancellation,
+            },
+            move |item| {
+                assert!(!mapper_tx.is_closed());
+                item
+            },
+        );
+        let results = tokio::time::timeout(Duration::from_secs(2), batch)
+            .await
+            .expect("in-flight items depend on resources owned by admission")
+            .unwrap();
+        let second = if let Some(task) = cancel_task {
+            task.await.unwrap();
+            Ok(2)
+        } else {
+            Err("item failed")
+        };
+        assert_eq!(results, [Ok(1), second]);
+    }
+}
+
 #[tokio::test]
 async fn batch_collects_item_errors_and_accepts_model_call_builders() {
     let values = batch_map_bounded(0..3, 1, |item| {
@@ -145,6 +209,28 @@ async fn cancellation_stops_admission_before_start_and_between_items() {
     .unwrap();
     assert_eq!(results, [Ok(0)]);
     assert_eq!(admitted.get(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn immediately_ready_items_yield_to_a_concurrent_cancellation_task() {
+    let cancellation = Cancellation::new();
+    let token = cancellation.clone();
+    let cancel_task = tokio::spawn(async move { token.cancel() });
+    let item_count = 1_024;
+    let results = batch_map(
+        0..item_count,
+        BatchOptions {
+            max_concurrency: 1,
+            cancellation,
+            ..BatchOptions::default()
+        },
+        |item| ready(Ok::<_, ()>(item)),
+    )
+    .await
+    .unwrap();
+
+    cancel_task.await.unwrap();
+    assert!((16..item_count).contains(&results.len()));
 }
 
 #[tokio::test]

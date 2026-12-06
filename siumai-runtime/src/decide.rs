@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::future::IntoFuture;
+use std::marker::PhantomData;
 
 use futures::future::BoxFuture;
 #[cfg(feature = "json-schema")]
@@ -20,6 +21,7 @@ use crate::{
 };
 
 const MAX_CHOICES: usize = 64;
+const MAX_CHOICE_TEXT_BYTES: usize = 64 * 1024;
 
 /// One selectable label with optional guidance for the model.
 #[derive(Clone)]
@@ -115,7 +117,7 @@ pub fn decide(model: impl ModelSource) -> DecideCall<String> {
 }
 
 /// Start a binary decision that decodes `"yes"` as `true` and `"no"` as `false`.
-pub fn decide_bool(model: impl ModelSource) -> DecideCall<bool> {
+pub fn decide_bool(model: impl ModelSource) -> DecideCall<bool, TypedMode> {
     let mut call = DecideCall::new(model, |choices, with_reason| {
         Ok(labeled_output(choices, with_reason)?
             .try_map(|(choice, reason)| Ok((choice == "yes", reason))))
@@ -125,8 +127,17 @@ pub fn decide_bool(model: impl ModelSource) -> DecideCall<bool> {
 }
 
 /// Start a decision whose schema and selected value come from a Rust type such as an enum.
+///
+/// Use [`decide`] to supply labels and guidance.
+///
+/// ```compile_fail
+/// use siumai_core::testing::MockLanguageModel;
+/// use siumai_runtime::decide_typed;
+///
+/// let _ = decide_typed::<String>(MockLanguageModel::new()).choices(["billing", "support"]);
+/// ```
 #[cfg(feature = "json-schema")]
-pub fn decide_typed<T>(model: impl ModelSource) -> DecideCall<T>
+pub fn decide_typed<T>(model: impl ModelSource) -> DecideCall<T, TypedMode>
 where
     T: DeserializeOwned + JsonSchema + Send + 'static,
 {
@@ -140,16 +151,23 @@ where
     })
 }
 
+/// A decision with caller-supplied labels.
+pub struct LabeledMode;
+
+/// A decision with a schema determined by its constructor.
+pub struct TypedMode;
+
 /// An owned decision builder that can be awaited directly.
-pub struct DecideCall<T = String> {
+pub struct DecideCall<T = String, M = LabeledMode> {
     call: GenerateTextCall,
     choices: Vec<DecideChoice>,
     output: DecisionOutput<T>,
     with_reason: bool,
     repair: RepairPolicy,
+    mode: PhantomData<fn() -> M>,
 }
 
-impl<T> fmt::Debug for DecideCall<T> {
+impl<T, M> fmt::Debug for DecideCall<T, M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("DecideCall")
@@ -160,13 +178,14 @@ impl<T> fmt::Debug for DecideCall<T> {
     }
 }
 
-impl DecideCall<String> {
+impl DecideCall<String, LabeledMode> {
     /// Append one label and optional guidance. An empty description omits guidance.
     pub fn choice(self, label: impl Into<String>, description: impl Into<String>) -> Self {
         self.choices([DecideChoice::new(label).with_description(description)])
     }
 
     /// Append labels or [`DecideChoice`] values. Decisions require 2 to 64 unique, non-blank labels.
+    /// The labels and descriptions share a 64 KiB UTF-8 byte budget.
     pub fn choices<I, C>(mut self, choices: I) -> Self
     where
         I: IntoIterator<Item = C>,
@@ -185,7 +204,7 @@ impl DecideCall<String> {
     }
 }
 
-impl<T> DecideCall<T> {
+impl<T, M> DecideCall<T, M> {
     fn new(model: impl ModelSource, output: DecisionOutput<T>) -> Self {
         Self {
             call: generate_text(model),
@@ -193,6 +212,7 @@ impl<T> DecideCall<T> {
             output,
             with_reason: false,
             repair: RepairPolicy::Disabled,
+            mode: PhantomData,
         }
     }
 
@@ -275,7 +295,7 @@ impl<T> DecideCall<T> {
     }
 }
 
-impl<T: Send + 'static> IntoFuture for DecideCall<T> {
+impl<T: Send + 'static, M> IntoFuture for DecideCall<T, M> {
     type Output = Result<DecideResult<T>, Error>;
     type IntoFuture = BoxFuture<'static, Self::Output>;
 
@@ -294,6 +314,16 @@ fn labeled_output(
 ) -> Result<OutputMode<Decision<String>>, Error> {
     if !(2..=MAX_CHOICES).contains(&choices.len()) {
         return Err(Error::invalid_input("decide requires 2 to 64 choices"));
+    }
+    let text_bytes = choices.iter().fold(0usize, |total, choice| {
+        total
+            .saturating_add(choice.label.len())
+            .saturating_add(choice.description.as_ref().map_or(0, String::len))
+    });
+    if text_bytes > MAX_CHOICE_TEXT_BYTES {
+        return Err(Error::invalid_input(
+            "decision choice labels and descriptions exceed the total byte limit",
+        ));
     }
     let mut unique = BTreeSet::new();
     if choices
@@ -354,4 +384,36 @@ fn labeled_output(
         }
         Ok((decision.choice, Some(decision.reason)))
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use siumai_core::ErrorKind;
+    use siumai_core::testing::MockLanguageModel;
+
+    use super::{DecideChoice, MAX_CHOICE_TEXT_BYTES, decide};
+
+    #[tokio::test]
+    async fn oversized_choice_text_is_rejected_before_the_model_call() {
+        let model = MockLanguageModel::new();
+        let half = "é".repeat(MAX_CHOICE_TEXT_BYTES / 4);
+        for choices in [
+            [
+                DecideChoice::new("a").with_description(half.repeat(2) + "x"),
+                DecideChoice::new("b"),
+            ],
+            [
+                DecideChoice::new("a").with_description(half.clone()),
+                DecideChoice::new("b").with_description(half.clone()),
+            ],
+        ] {
+            let error = decide(model.clone())
+                .prompt("Classify this.")
+                .choices(choices)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+        assert_eq!(model.call_count(), 0);
+    }
 }

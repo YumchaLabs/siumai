@@ -35,14 +35,14 @@ type ErrorPredicate = dyn Fn(&Error) -> bool + Send + Sync;
 
 /// Decide whether a failed call may advance to the next configured model.
 ///
-/// By default, only rate limits, unavailability, timeouts, transport errors,
-/// and provider errors are eligible. Cancellation never allows failover.
-/// Provider errors without partial output may still represent provider work
-/// that was performed or billed. Use a stricter predicate when necessary.
+/// By default, only rate limits and unavailability are eligible. Cancellation
+/// always stops failover. Use [`Self::fail_over_on_uncertain_failures`] to opt in
+/// when the call can safely be repeated after uncertain submission.
 #[derive(Clone, Default)]
 pub struct FallbackPolicy {
     fail_over_on_auth_errors: bool,
     fail_over_on_unsupported: bool,
+    fail_over_on_uncertain_failures: bool,
     allow_partial_failover: bool,
     strip_mismatched_provider_options: bool,
     predicate: Option<Arc<ErrorPredicate>>,
@@ -61,6 +61,15 @@ impl FallbackPolicy {
         self
     }
 
+    /// Allow failover on timeout, transport, and provider errors. Defaults to `false`.
+    ///
+    /// Enable this only when repeating the call is safe. The provider may have
+    /// accepted or billed the request, or started hosted tools, before the failure.
+    pub fn fail_over_on_uncertain_failures(mut self, enabled: bool) -> Self {
+        self.fail_over_on_uncertain_failures = enabled;
+        self
+    }
+
     /// Allow another attempt despite partial output on a failed generation or
     /// stream setup. This can repeat work. It never allows mid-stream failover.
     pub fn allow_partial_failover(mut self, enabled: bool) -> Self {
@@ -68,8 +77,8 @@ impl FallbackPolicy {
         self
     }
 
-    /// Replace the default error-kind rules, including the auth and unsupported
-    /// toggles. The cancellation and partial-output guards still apply.
+    /// Replace the built-in error-kind rules and their opt-in toggles. The
+    /// cancellation and partial-output guards still apply.
     pub fn with_error_predicate(
         mut self,
         predicate: Arc<dyn Fn(&Error) -> bool + Send + Sync>,
@@ -101,11 +110,10 @@ impl FallbackPolicy {
             return predicate(error);
         }
         match error.kind() {
-            ErrorKind::RateLimited
-            | ErrorKind::Unavailable
-            | ErrorKind::Timeout
-            | ErrorKind::Transport
-            | ErrorKind::Provider => true,
+            ErrorKind::RateLimited | ErrorKind::Unavailable => true,
+            ErrorKind::Timeout | ErrorKind::Transport | ErrorKind::Provider => {
+                self.fail_over_on_uncertain_failures
+            }
             ErrorKind::Authentication | ErrorKind::Authorization => self.fail_over_on_auth_errors,
             ErrorKind::Unsupported => self.fail_over_on_unsupported,
             _ => false,
@@ -119,6 +127,10 @@ impl fmt::Debug for FallbackPolicy {
             .debug_struct("FallbackPolicy")
             .field("fail_over_on_auth_errors", &self.fail_over_on_auth_errors)
             .field("fail_over_on_unsupported", &self.fail_over_on_unsupported)
+            .field(
+                "fail_over_on_uncertain_failures",
+                &self.fail_over_on_uncertain_failures,
+            )
             .field("allow_partial_failover", &self.allow_partial_failover)
             .field(
                 "strip_mismatched_provider_options",
@@ -173,7 +185,10 @@ pub type FallbackObserver = Arc<dyn Fn(&FallbackEvent) + Send + Sync>;
 /// request state is not translated and remains subject to candidate validation.
 /// A relative timeout is resolved once for the whole call. Once a candidate
 /// returns a stream, this model returns it unchanged and never tries another
-/// candidate for that call.
+/// candidate for that call. If cancellation or the deadline prevents a
+/// failover attempt, the error retains the previous failure and any partial output.
+/// Required provider options are validated against each candidate before it is
+/// called. A tool-free call requires tool suppression support from every candidate.
 ///
 /// The descriptor and route identify the primary, not the responding model.
 /// The built-in cache bypasses multi-candidate chains because its key would
@@ -240,17 +255,39 @@ impl FallbackLanguageModel {
         attempt: usize,
         candidate: &dyn LanguageModel,
         options: CallOptions,
-    ) -> CallOptions {
-        if attempt > 0 && self.policy.strip_mismatched_provider_options {
+    ) -> Result<CallOptions, Error> {
+        let options = if attempt > 0 && self.policy.strip_mismatched_provider_options {
             options.without_mismatched_required_provider_options(candidate)
         } else {
             options
-        }
+        };
+        options.provider_options_for(candidate).map_err(|source| {
+            let error = Error::invalid_input("invalid provider options for fallback candidate")
+                .with_source(source);
+            self.observe_exhausted(attempt, error.kind());
+            error
+        })?;
+        Ok(options)
     }
 
     fn observe(&self, event: impl FnOnce() -> FallbackEvent) {
         if let Some(observer) = &self.observer {
             observer(&event());
+        }
+    }
+
+    fn observe_exhausted(&self, attempts: usize, last_error_kind: ErrorKind) {
+        if attempts > 0 {
+            self.observe(|| {
+                let last = &self.candidates[attempts - 1];
+                FallbackEvent::Exhausted {
+                    attempts,
+                    total_candidates: self.candidates.len(),
+                    last_provider: last.provider_id().clone(),
+                    last_model: last.model_id().clone(),
+                    last_error_kind,
+                }
+            });
         }
     }
 
@@ -266,25 +303,32 @@ impl FallbackLanguageModel {
         failure: impl Fn(&Failure) -> (&Error, bool),
     ) -> Result<Output, Failure>
     where
-        Failure: From<Error>,
+        Failure: From<Error> + Into<Error>,
     {
         let options = options.resolve_deadline().map_err(Error::from)?;
+        ensure_active(&options)?;
+        if options.tools_disabled() && !self.supports_tool_suppression() {
+            return Err(Error::unsupported(
+                "fallback candidates must all support tool suppression",
+            )
+            .into());
+        }
         let total_candidates = self.candidates.len();
         let mut attempt = 0;
         let (candidate, result) = loop {
             let candidate = self.candidates[attempt].as_ref();
             let Some(next) = self.candidates.get(attempt + 1) else {
-                let options = self.options_for_attempt(attempt, candidate, options);
+                let options = self.options_for_attempt(attempt, candidate, options)?;
                 break (candidate, invoke(candidate, request, options).await);
             };
-            let attempt_options = self.options_for_attempt(attempt, candidate, options.clone());
+            let attempt_options = self.options_for_attempt(attempt, candidate, options.clone())?;
             let result = invoke(candidate, request.clone(), attempt_options).await;
-            let Err(error) = &result else {
+            let Err(failed) = result else {
                 break (candidate, result);
             };
-            let (error, has_partial) = failure(error);
+            let (error, has_partial) = failure(&failed);
             if !self.policy.allows_failover(error, has_partial) {
-                break (candidate, result);
+                break (candidate, Err(failed));
             }
             self.observe(|| FallbackEvent::AttemptFailed {
                 attempt,
@@ -295,9 +339,12 @@ impl FallbackLanguageModel {
                 next_model: next.model_id().clone(),
                 error_kind: error.kind(),
             });
-            drop(result);
-            if let Err(error) = ensure_active(&options) {
-                break (candidate, Err(error.into()));
+            if let Err(mut interruption) = ensure_active(&options) {
+                let mut prior = failed.into();
+                if let Some(partial) = prior.take_partial() {
+                    interruption = interruption.with_partial(partial);
+                }
+                break (candidate, Err(interruption.with_source(prior).into()));
             }
             attempt += 1;
         };
@@ -310,13 +357,7 @@ impl FallbackLanguageModel {
                 model: candidate.model_id().clone(),
                 failed_attempts: attempt,
             }),
-            Err(error) => self.observe(|| FallbackEvent::Exhausted {
-                attempts: attempt + 1,
-                total_candidates,
-                last_provider: candidate.provider_id().clone(),
-                last_model: candidate.model_id().clone(),
-                last_error_kind: failure(error).0.kind(),
-            }),
+            Err(error) => self.observe_exhausted(attempt + 1, failure(error).0.kind()),
         }
         result
     }
@@ -324,7 +365,9 @@ impl FallbackLanguageModel {
 
 fn ensure_active(options: &CallOptions) -> Result<(), Error> {
     if options.cancellation().is_cancelled() {
-        return Err(Error::cancelled("language call cancelled before failover"));
+        return Err(Error::cancelled(
+            "language call cancelled before candidate invocation",
+        ));
     }
     if options
         .deadline()
@@ -332,7 +375,7 @@ fn ensure_active(options: &CallOptions) -> Result<(), Error> {
     {
         return Err(Error::new(
             ErrorKind::Timeout,
-            "language call deadline elapsed before failover",
+            "language call deadline elapsed before candidate invocation",
         ));
     }
     Ok(())

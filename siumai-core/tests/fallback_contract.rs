@@ -124,16 +124,23 @@ async fn transient_failures_advance_in_order() {
 }
 
 #[tokio::test]
-async fn timeout_transport_and_provider_failures_are_eligible() {
+async fn policy_can_opt_in_to_uncertain_failures_for_generation_and_stream_setup() {
     for kind in [
         ErrorKind::Timeout,
         ErrorKind::Transport,
         ErrorKind::Provider,
     ] {
-        let primary = MockLanguageModel::new().with_error(Error::new(kind, "primary failed"));
-        let secondary = MockLanguageModel::new().with_text("second");
+        let primary = MockLanguageModel::new()
+            .with_error(Error::new(kind, "primary failed"))
+            .with_error(Error::new(kind, "primary failed"));
+        let secondary = MockLanguageModel::new()
+            .with_text("second")
+            .with_text("second");
+        let policy = FallbackPolicy::default().fail_over_on_uncertain_failures(true);
+        assert!(format!("{policy:?}").contains("fail_over_on_uncertain_failures: true"));
         let model = FallbackLanguageModel::builder(primary)
             .fallback(secondary.clone())
+            .policy(policy)
             .build()
             .unwrap();
 
@@ -142,13 +149,27 @@ async fn timeout_transport_and_provider_failures_are_eligible() {
             .await
             .unwrap();
         assert_eq!(response.output_text().as_deref(), Some("second"));
-        assert_eq!(secondary.call_count(), 1);
+        let output = model
+            .stream(prompt(), CallOptions::default())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(matches!(
+            output.last(),
+            Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+                if response.output_text().as_deref() == Some("second")
+        ));
+        assert_eq!(secondary.call_count(), 2);
     }
 }
 
 #[tokio::test]
-async fn non_transient_failures_stop_before_the_secondary() {
+async fn default_policy_stops_on_uncertain_and_non_transient_failures() {
     for kind in [
+        ErrorKind::Timeout,
+        ErrorKind::Transport,
+        ErrorKind::Provider,
         ErrorKind::InvalidInput,
         ErrorKind::Cancelled,
         ErrorKind::Authentication,
@@ -161,6 +182,7 @@ async fn non_transient_failures_stop_before_the_secondary() {
         let primary = MockLanguageModel::new()
             .with_provider_id("openai")
             .with_model_id("first")
+            .with_error(Error::new(kind, "primary failed"))
             .with_error(Error::new(kind, "primary failed"));
         let secondary = MockLanguageModel::new().with_text("unused");
         let (events, observer) = observations();
@@ -170,23 +192,21 @@ async fn non_transient_failures_stop_before_the_secondary() {
             .build()
             .unwrap();
 
-        let error = model
-            .generate(prompt(), CallOptions::default())
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), kind);
-        assert_eq!(error.message(), "primary failed");
+        for stream in [false, true] {
+            let error = call_error(&model, CallOptions::default(), stream).await;
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.message(), "primary failed");
+        }
+        assert_eq!(primary.call_count(), 2);
         assert_eq!(secondary.call_count(), 0);
-        assert_eq!(
-            *events.lock().unwrap(),
-            [FallbackEvent::Exhausted {
-                attempts: 1,
-                total_candidates: 2,
-                last_provider: primary.provider_id().clone(),
-                last_model: primary.model_id().clone(),
-                last_error_kind: kind,
-            }]
-        );
+        let exhausted = FallbackEvent::Exhausted {
+            attempts: 1,
+            total_candidates: 2,
+            last_provider: primary.provider_id().clone(),
+            last_model: primary.model_id().clone(),
+            last_error_kind: kind,
+        };
+        assert_eq!(*events.lock().unwrap(), [exhausted.clone(), exhausted]);
     }
 }
 
@@ -291,7 +311,11 @@ async fn partial_generation_is_replayed_only_after_explicit_opt_in() {
 
     let model = FallbackLanguageModel::builder(primary)
         .fallback(secondary.clone())
-        .policy(FallbackPolicy::default().allow_partial_failover(true))
+        .policy(
+            FallbackPolicy::default()
+                .fail_over_on_uncertain_failures(true)
+                .allow_partial_failover(true),
+        )
         .build()
         .unwrap();
     assert_eq!(
@@ -309,7 +333,7 @@ async fn partial_generation_is_replayed_only_after_explicit_opt_in() {
 #[tokio::test]
 async fn exhaustion_returns_the_last_error_with_context_and_partial_output() {
     let primary =
-        MockLanguageModel::new().with_error(Error::new(ErrorKind::Timeout, "first failed"));
+        MockLanguageModel::new().with_error(Error::new(ErrorKind::Unavailable, "first failed"));
     let secondary = MockLanguageModel::new()
         .with_provider_id("anthropic")
         .with_model_id("second");
@@ -364,44 +388,51 @@ async fn call_error(model: &FallbackLanguageModel, options: CallOptions, stream:
 }
 
 #[tokio::test]
-async fn preexisting_cancellation_and_expiry_do_not_reach_the_secondary() {
+async fn preexisting_cancellation_and_expiry_do_not_reach_any_candidate() {
     let cancellation = Cancellation::new();
     cancellation.cancel();
-    for stream in [false, true] {
+    for has_secondary in [false, true] {
         let primary = MockLanguageModel::new().with_text("first");
         let secondary = MockLanguageModel::new().with_text("second");
-        let model = FallbackLanguageModel::builder(primary.clone())
-            .fallback(secondary.clone())
-            .build()
-            .unwrap();
-        let cancelled = CallOptions::default().with_cancellation(cancellation.clone());
-        let expired = CallOptions::default().with_deadline(Instant::now());
-        assert_eq!(
-            call_error(&model, cancelled, stream).await.kind(),
-            ErrorKind::Cancelled
-        );
-        let error = call_error(&model, expired, stream).await;
-        assert_eq!(error.kind(), ErrorKind::Timeout);
-        assert_eq!(
-            error.message(),
-            "language call deadline elapsed before failover"
-        );
-        assert_eq!(primary.call_count(), 2);
+        let builder = FallbackLanguageModel::builder(primary.clone());
+        let builder = if has_secondary {
+            builder.fallback(secondary.clone())
+        } else {
+            builder
+        };
+        let model = builder.build().unwrap();
+        for stream in [false, true] {
+            let cancelled = CallOptions::default().with_cancellation(cancellation.clone());
+            let expired = CallOptions::default().with_deadline(Instant::now());
+            assert_eq!(
+                call_error(&model, cancelled, stream).await.kind(),
+                ErrorKind::Cancelled
+            );
+            assert_eq!(
+                call_error(&model, expired, stream).await.kind(),
+                ErrorKind::Timeout
+            );
+        }
+        assert_eq!(primary.call_count(), 0);
         assert_eq!(secondary.call_count(), 0);
     }
 }
 
 #[tokio::test]
-async fn cancellation_observed_at_the_transition_blocks_the_next_attempt() {
+async fn cancellation_at_the_transition_preserves_partial_output_and_failure_source() {
     for stream in [false, true] {
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
-        let primary = MockLanguageModel::new()
-            .with_error(Error::new(ErrorKind::Unavailable, "primary failed"));
+        let primary = MockLanguageModel::new().with_error(
+            Error::new(ErrorKind::Unavailable, "primary failed")
+                .with_partial(partial_output())
+                .with_source(std::io::Error::other("private error source fixture")),
+        );
         let secondary = MockLanguageModel::new().with_text("second");
         let (events, record) = observations();
         let model = FallbackLanguageModel::builder(primary)
             .fallback(secondary.clone())
+            .policy(FallbackPolicy::default().allow_partial_failover(true))
             .observer(Arc::new(move |event| {
                 record(event);
                 if matches!(event, FallbackEvent::AttemptFailed { .. }) {
@@ -417,6 +448,21 @@ async fn cancellation_observed_at_the_transition_blocks_the_next_attempt() {
         )
         .await;
         assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(error.partial(), Some(&partial_output()));
+        let prior = error.sensitive_source().unwrap().expose();
+        let prior = prior.downcast_ref::<Error>().unwrap();
+        assert_eq!(prior.kind(), ErrorKind::Unavailable);
+        assert!(
+            prior
+                .sensitive_source()
+                .unwrap()
+                .expose()
+                .is::<std::io::Error>()
+        );
+        let source = std::error::Error::source(&error).unwrap();
+        let diagnostics = format!("{error:?} {error} {source:?} {source}");
+        assert!(!diagnostics.contains("private error source fixture"));
+        assert!(!diagnostics.contains("private partial fixture"));
         assert_eq!(secondary.call_count(), 0);
         assert!(matches!(
             events.lock().unwrap().as_slice(),
@@ -457,6 +503,7 @@ async fn relative_timeout_is_resolved_once_and_other_controls_survive() {
     });
     let model = FallbackLanguageModel::builder(primary)
         .fallback(secondary)
+        .policy(FallbackPolicy::default().fail_over_on_uncertain_failures(true))
         .build()
         .unwrap();
     let options = CallOptions::default()
@@ -525,7 +572,11 @@ async fn established_stream_never_fails_over_even_before_the_first_delta() {
         let (events, observer) = observations();
         let model = FallbackLanguageModel::builder(primary)
             .fallback(secondary.clone())
-            .policy(FallbackPolicy::default().allow_partial_failover(true))
+            .policy(
+                FallbackPolicy::default()
+                    .fail_over_on_uncertain_failures(true)
+                    .allow_partial_failover(true),
+            )
             .observer(observer)
             .build()
             .unwrap();
@@ -576,20 +627,32 @@ async fn simulated_stream_setup_failure_with_partial_output_does_not_replay() {
     assert_eq!(secondary.call_count(), 0);
 }
 
-#[test]
-fn tool_suppression_requires_support_from_every_candidate() {
-    for (primary, secondary, expected) in [
+#[tokio::test]
+async fn tool_suppression_requires_support_from_every_candidate() {
+    for (primary_supports, secondary_supports, expected) in [
         (true, true, true),
         (true, false, false),
         (false, true, false),
         (false, false, false),
     ] {
-        let model =
-            FallbackLanguageModel::builder(MockLanguageModel::new().with_tool_suppression(primary))
-                .fallback(MockLanguageModel::new().with_tool_suppression(secondary))
-                .build()
-                .unwrap();
+        let primary = MockLanguageModel::new().with_tool_suppression(primary_supports);
+        let secondary = MockLanguageModel::new().with_tool_suppression(secondary_supports);
+        let model = FallbackLanguageModel::builder(primary.clone())
+            .fallback(secondary.clone())
+            .build()
+            .unwrap();
         assert_eq!(model.supports_tool_suppression(), expected);
+        if !expected {
+            for stream in [false, true] {
+                let options = CallOptions::default().with_tools_disabled(true);
+                assert_eq!(
+                    call_error(&model, options, stream).await.kind(),
+                    ErrorKind::Unsupported
+                );
+            }
+            assert_eq!(primary.call_count(), 0);
+            assert_eq!(secondary.call_count(), 0);
+        }
     }
 }
 
@@ -703,6 +766,58 @@ async fn cross_provider_options_are_strict_by_default_and_stripped_only_on_opt_i
 }
 
 #[tokio::test]
+async fn required_provider_options_are_checked_even_when_candidates_ignore_them() {
+    for stream in [false, true] {
+        let primary = MockLanguageModel::new()
+            .with_provider_id("openai")
+            .with_handler(|_, _| Err(Error::new(ErrorKind::Unavailable, "first failed").into()));
+        let secondary = MockLanguageModel::new()
+            .with_provider_id("anthropic")
+            .with_handler(|_, _| Ok(text_response("second")));
+        let (events, observer) = observations();
+        let builder = FallbackLanguageModel::builder(primary.clone())
+            .fallback(secondary.clone())
+            .observer(observer);
+
+        let options = CallOptions::default()
+            .with_provider_options_for(&secondary, &AnthropicFixtureOptions { limit: 42 })
+            .unwrap();
+        let model = builder
+            .clone()
+            .policy(FallbackPolicy::default().strip_mismatched_provider_options(true))
+            .build()
+            .unwrap();
+        let error = call_error(&model, options, stream).await;
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(primary.call_count(), 0);
+        assert_eq!(secondary.call_count(), 0);
+        assert!(events.lock().unwrap().is_empty());
+
+        let options = CallOptions::default()
+            .with_provider_options_for(&primary, &OpenAiFixtureOptions { mode: "first" })
+            .unwrap();
+        let model = builder.build().unwrap();
+        let error = call_error(&model, options, stream).await;
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let source = error.sensitive_source().unwrap().expose();
+        assert!(matches!(
+            source.downcast_ref::<ProviderOptionError>(),
+            Some(ProviderOptionError::NamespaceMismatch { expected, actual })
+                if expected == "anthropic" && actual == "openai"
+        ));
+        assert_eq!(primary.call_count(), 1);
+        assert_eq!(secondary.call_count(), 0);
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [
+                FallbackEvent::AttemptFailed { attempt: 0, .. },
+                FallbackEvent::Exhausted { attempts: 1, last_provider, last_error_kind: ErrorKind::InvalidInput, .. }
+            ] if last_provider == primary.provider_id()
+        ));
+    }
+}
+
+#[tokio::test]
 async fn optional_provider_options_select_each_target_without_stripping() {
     let primary = selecting_options(
         MockLanguageModel::new().with_provider_id("openai"),
@@ -806,7 +921,11 @@ async fn debug_and_observations_expose_only_fallback_metadata() {
     let (events, observer) = observations();
     let builder = FallbackLanguageModel::builder(primary)
         .fallback(MockLanguageModel::new().with_text("private answer fixture"))
-        .policy(FallbackPolicy::default().allow_partial_failover(true))
+        .policy(
+            FallbackPolicy::default()
+                .fail_over_on_uncertain_failures(true)
+                .allow_partial_failover(true),
+        )
         .observer(observer);
     let builder_debug = format!("{builder:?}");
     let model = builder.build().unwrap();
