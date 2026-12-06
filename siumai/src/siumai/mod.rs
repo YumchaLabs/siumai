@@ -361,6 +361,52 @@ impl SiumaiBuilder {
     }
 }
 
+#[cfg(feature = "google-vertex-gemini")]
+impl SiumaiBuilder {
+    /// Build a Google Vertex AI Gemini hub directly from environment variables
+    /// (`GOOGLE_VERTEX_API_KEY` for Express Mode, or `GOOGLE_VERTEX_ACCESS_TOKEN` +
+    /// `GOOGLE_VERTEX_PROJECT`/`GOOGLE_CLOUD_PROJECT` + optional `GOOGLE_VERTEX_LOCATION`).
+    pub fn google_vertex_gemini_from_env(
+        self,
+    ) -> Result<
+        Siumai<siumai_provider_gemini::vertex::VertexGeminiProvider>,
+        siumai_provider_gemini::vertex::VertexGeminiConfigError,
+    > {
+        siumai_provider_gemini::vertex::VertexGeminiProvider::from_env().map(Siumai::from_provider)
+    }
+
+    /// Start configuring a Google Vertex AI Gemini hub from environment variables.
+    pub fn google_vertex_gemini_env_builder(
+        self,
+    ) -> Result<
+        SiumaiProviderBuilder<
+            siumai_provider_gemini::vertex::VertexGeminiProviderBuilder,
+            siumai_provider_gemini::vertex::VertexGeminiProvider,
+            siumai_provider_gemini::vertex::VertexGeminiConfigError,
+        >,
+        siumai_provider_gemini::vertex::VertexGeminiConfigError,
+    > {
+        Ok(SiumaiProviderBuilder::new(
+            siumai_provider_gemini::vertex::VertexGeminiProviderBuilder::from_env()?,
+            siumai_provider_gemini::vertex::VertexGeminiProviderBuilder::build,
+        ))
+    }
+
+    /// Start configuring a Google Vertex AI Gemini hub explicitly.
+    pub fn google_vertex_gemini(
+        self,
+    ) -> SiumaiProviderBuilder<
+        siumai_provider_gemini::vertex::VertexGeminiProviderBuilder,
+        siumai_provider_gemini::vertex::VertexGeminiProvider,
+        siumai_provider_gemini::vertex::VertexGeminiConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_provider_gemini::vertex::VertexGeminiProvider::builder(),
+            siumai_provider_gemini::vertex::VertexGeminiProviderBuilder::build,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OpenAI-compatible custom endpoints and presets
 // ---------------------------------------------------------------------------

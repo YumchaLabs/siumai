@@ -94,6 +94,10 @@ impl_direct_registration!(
 );
 impl_direct_registration!("google", siumai_provider_gemini::GeminiProvider);
 impl_direct_registration!(
+    "google-vertex-gemini",
+    siumai_provider_gemini::vertex::VertexGeminiProvider
+);
+impl_direct_registration!(
     "openai-compatible",
     siumai_providers_compat::OpenAiCompatibleProvider
 );

@@ -1333,3 +1333,102 @@ async fn wave5_cross_track_mock_middlewares_stateful_tools_agents_conversation_a
         .await;
     assert_eq!(chunks.concat(), "Hello smooth world!");
 }
+
+#[cfg(feature = "google-vertex-gemini")]
+#[test]
+fn facade_google_vertex_gemini_builds_registers_and_shares_lazy_selector_slot() {
+    use siumai::prelude::*;
+    use std::{env, process::Command};
+
+    const CHILD: &str = "SIUMAI_FACADE_VERTEX_GEMINI_TEST";
+    if env::var_os(CHILD).is_none() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "facade_google_vertex_gemini_builds_registers_and_shares_lazy_selector_slot",
+            ])
+            .env(CHILD, "1")
+            .env("GOOGLE_VERTEX_PROJECT", "demo-project")
+            .env("GOOGLE_VERTEX_LOCATION", "us-central1")
+            .env("GOOGLE_VERTEX_ACCESS_TOKEN", "offline-vertex-token")
+            .env_remove("GOOGLE_VERTEX_API_KEY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    let hub = Siumai::builder()
+        .google_vertex_gemini()
+        .configure(|b| {
+            b.with_project_location("demo-project", "global")
+                .with_bearer_token("offline-vertex-token")
+        })
+        .build()
+        .unwrap();
+    let lang = hub.language("gemini-3.6-flash").unwrap();
+    let emb = hub.embedding("gemini-embedding-001").unwrap();
+    let img = hub.image("imagen-4.0-generate-001").unwrap();
+    assert_eq!(lang.provider_id(), emb.provider_id());
+    assert_eq!(lang.provider_id(), img.provider_id());
+    assert!(lang.supports_tool_suppression());
+
+    let env_lang = vertex_gemini("gemini-3.6-flash").resolve().unwrap();
+    let env_emb = vertex_gemini_embedding("gemini-embedding-001")
+        .resolve()
+        .unwrap();
+    let env_img = vertex_gemini_image("imagen-4.0-generate-001")
+        .resolve()
+        .unwrap();
+    assert_eq!(
+        env_lang.descriptor().instance_id(),
+        env_emb.descriptor().instance_id()
+    );
+    assert_eq!(
+        env_lang.descriptor().instance_id(),
+        env_img.descriptor().instance_id()
+    );
+
+    #[cfg(feature = "registry")]
+    {
+        let mut registry = RegistryBuilder::new();
+        registry
+            .register_provider("vertex", hub.provider())
+            .unwrap();
+        let built = registry.build().unwrap();
+        assert!(built.language_model("vertex:gemini-3.6-flash").is_ok());
+        assert!(built.embedding_model("vertex:gemini-embedding-001").is_ok());
+        assert!(built.image_model("vertex:imagen-4.0-generate-001").is_ok());
+    }
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn facade_server_exposes_anthropic_sse_and_ui_approval_streaming() {
+    use futures::StreamExt;
+    use siumai::prelude::*;
+    use siumai::testing::MockLanguageModel;
+
+    let mock = MockLanguageModel::new().with_chunks(["Hello ", "Anthropic!"]);
+    let stream = mock
+        .stream(
+            LanguageRequest::new(vec![Message::user("hi")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    let frames: Vec<String> =
+        siumai::server::encode_language_stream_as_anthropic_sse(stream, "claude-sonnet-4-6")
+            .map(|item| String::from_utf8(item.unwrap().to_vec()).unwrap())
+            .collect()
+            .await;
+    let body = frames.concat();
+    assert!(body.contains("event: message_start\n"));
+    assert!(body.contains("Hello "));
+    assert!(body.contains("Anthropic!"));
+    assert!(body.contains("event: message_stop\n"));
+}

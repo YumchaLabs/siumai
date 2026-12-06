@@ -111,6 +111,8 @@ pub use self::selectors::{minimax, minimax_image, minimax_speech};
 pub use self::selectors::{
     openai, openai_embedding, openai_image, openai_speech, openai_transcription,
 };
+#[cfg(feature = "google-vertex-gemini")]
+pub use self::selectors::{vertex_gemini, vertex_gemini_embedding, vertex_gemini_image};
 #[cfg(feature = "volcengine")]
 pub use self::selectors::{volcengine, volcengine_image};
 #[cfg(feature = "xai")]

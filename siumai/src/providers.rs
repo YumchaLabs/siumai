@@ -43,6 +43,8 @@ pub mod fireworks {
 pub mod google;
 #[cfg(feature = "google-vertex-anthropic")]
 pub mod google_vertex_anthropic;
+#[cfg(feature = "google-vertex-gemini")]
+pub mod google_vertex_gemini;
 #[cfg(feature = "groq")]
 pub mod groq;
 #[cfg(feature = "lmstudio")]

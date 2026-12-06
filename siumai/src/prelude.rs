@@ -97,6 +97,8 @@ pub use crate::{groq, groq_speech, groq_transcription};
 pub use crate::{minimax, minimax_image, minimax_speech};
 #[cfg(feature = "openai")]
 pub use crate::{openai, openai_embedding, openai_image, openai_speech, openai_transcription};
+#[cfg(feature = "google-vertex-gemini")]
+pub use crate::{vertex_gemini, vertex_gemini_embedding, vertex_gemini_image};
 #[cfg(feature = "volcengine")]
 pub use crate::{volcengine, volcengine_image};
 #[cfg(feature = "xai")]

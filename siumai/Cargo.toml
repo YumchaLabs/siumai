@@ -59,7 +59,7 @@ macros = ["runtime", "dep:siumai-macros"]
 registry = ["dep:siumai-registry"]
 transport = ["dep:siumai-transport"]
 mcp = ["runtime", "transport", "dep:siumai-mcp"]
-server = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/ui-stream", "siumai-server/openai-sse"]
+server = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/ui-stream", "siumai-server/openai-sse", "siumai-server/anthropic-sse"]
 
 # Flagship native providers
 openai = ["dep:siumai-provider-openai", "transport"]
@@ -68,6 +68,7 @@ openai-responses-websocket = ["openai", "siumai-provider-openai/openai-responses
 anthropic = ["dep:siumai-provider-anthropic", "transport"]
 google-vertex-anthropic = ["dep:siumai-provider-anthropic", "siumai-provider-anthropic/vertex", "transport"]
 google = ["dep:siumai-provider-gemini", "transport"]
+google-vertex-gemini = ["dep:siumai-provider-gemini", "siumai-provider-gemini/vertex", "transport"]
 
 # Compatible engines & presets (via siumai-providers-compat)
 openai-compatible = ["dep:siumai-providers-compat", "siumai-providers-compat/openai-compatible", "transport"]
@@ -103,6 +104,7 @@ all-providers = [
     "anthropic",
     "google-vertex-anthropic",
     "google",
+    "google-vertex-gemini",
     "openai-compatible",
     "anthropic-compatible",
     "ollama",
