@@ -1410,10 +1410,24 @@ fn facade_google_vertex_gemini_builds_registers_and_shares_lazy_selector_slot() 
 #[tokio::test]
 async fn facade_server_exposes_anthropic_sse_and_ui_approval_streaming() {
     use futures::StreamExt;
+    use siumai::core::{LanguageCompletionReason, LanguageResponse, Usage};
     use siumai::prelude::*;
     use siumai::testing::MockLanguageModel;
 
-    let mock = MockLanguageModel::new().with_chunks(["Hello ", "Anthropic!"]);
+    let response = LanguageResponse::completed(
+        vec![ContentPart::text("Hello Anthropic!")],
+        LanguageCompletionReason::Stop,
+        Usage::default().with_input_tokens(12).with_output_tokens(4),
+    )
+    .unwrap();
+    let encoded_json =
+        siumai::server::encode_language_response_as_anthropic_json(&response, "claude-sonnet-4-6")
+            .unwrap();
+    assert_eq!(encoded_json["model"], "claude-sonnet-4-6");
+    assert_eq!(encoded_json["usage"]["input_tokens"], 12);
+    assert_eq!(encoded_json["usage"]["output_tokens"], 4);
+
+    let mock = MockLanguageModel::new().with_response(response);
     let stream = mock
         .stream(
             LanguageRequest::new(vec![Message::user("hi")]),
@@ -1428,7 +1442,26 @@ async fn facade_server_exposes_anthropic_sse_and_ui_approval_streaming() {
             .await;
     let body = frames.concat();
     assert!(body.contains("event: message_start\n"));
-    assert!(body.contains("Hello "));
-    assert!(body.contains("Anthropic!"));
+    assert!(body.contains("Hello Anthropic!"));
     assert!(body.contains("event: message_stop\n"));
+
+    let ui_messages: Vec<siumai::server::UiMessage> = serde_json::from_str(
+        r#"[{
+            "id": "msg-approval",
+            "role": "assistant",
+            "parts": [{
+                "type": "tool-deploy",
+                "state": "approval-responded",
+                "toolCallId": "call-1",
+                "input": { "env": "staging" },
+                "approval": { "id": "approval-1", "approved": true, "reason": "looks safe" }
+            }]
+        }]"#,
+    )
+    .unwrap();
+    let decisions = siumai::server::extract_ui_approval_decisions(&ui_messages).unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].approval_id, "approval-1");
+    assert_eq!(decisions[0].tool_name, "deploy");
+    assert!(decisions[0].approved);
 }
