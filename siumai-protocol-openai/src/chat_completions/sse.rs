@@ -4,8 +4,7 @@
 //! format. It owns no transport, provider, endpoint, credential, or inbound-decoding behavior.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fmt;
 
 use bytes::Bytes;
 use serde_json::{Map, Value};
@@ -15,18 +14,21 @@ use siumai_core::{
     StreamTerminal, ToolCall, Usage, UsageUpdate, UsageUpdateKind,
 };
 
+use crate::outbound::{
+    MAX_OUTPUT_BYTES, MAX_TOOL_CALLS, charge_bytes, generated_identity, json_size,
+    serialize_tool_arguments, sse_frame,
+};
+use crate::usage::merge_observed_count;
+
 const MAX_RESPONSE_ID_BYTES: usize = 512;
 const MAX_TEXT_PART_ID_BYTES: usize = 512;
 const MAX_TEXT_DELTA_BYTES: usize = 1024 * 1024;
 const MAX_REFUSAL_BYTES: usize = 64 * 1024;
-const MAX_TOOL_CALLS: usize = 128;
 const MAX_TOOL_CALL_ID_BYTES: usize = 512;
 const MAX_TOOL_NAME_BYTES: usize = 128;
 const MAX_TOOL_ARGUMENT_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_TOOL_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_FINISH_REASON_BYTES: usize = 128;
 const MAX_TERMINAL_DELTA_BYTES: usize = 8 * 1024 * 1024;
-static NEXT_RESPONSE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum EncoderLifecycle {
@@ -70,7 +72,7 @@ impl ToolCallState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct UsageProjection {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
@@ -99,6 +101,22 @@ impl UsageProjection {
             && self.cached_tokens.is_none()
             && self.reasoning_tokens.is_none()
             && self.completion_audio_tokens.is_none()
+    }
+
+    fn merge(self, incoming: &Usage, kind: UsageUpdateKind) -> Self {
+        let incoming = Self::from_usage(incoming);
+        let merge = |current, incoming| merge_observed_count(current, incoming, kind);
+        Self {
+            prompt_tokens: merge(self.prompt_tokens, incoming.prompt_tokens),
+            completion_tokens: merge(self.completion_tokens, incoming.completion_tokens),
+            total_tokens: merge(self.total_tokens, incoming.total_tokens),
+            cached_tokens: merge(self.cached_tokens, incoming.cached_tokens),
+            reasoning_tokens: merge(self.reasoning_tokens, incoming.reasoning_tokens),
+            completion_audio_tokens: merge(
+                self.completion_audio_tokens,
+                incoming.completion_audio_tokens,
+            ),
+        }
     }
 
     fn into_value(self) -> Value {
@@ -144,7 +162,6 @@ impl UsageProjection {
 /// The encoder is intentionally mutable and non-cloneable: one value owns one stream lifecycle.
 /// A fresh encoder must be constructed for each independent response. The encoder never infers a
 /// successful terminal from EOF; callers must provide exactly one canonical terminal event.
-#[derive(Debug)]
 pub struct ChatCompletionsSseEncoder {
     lifecycle: EncoderLifecycle,
     response_id: Option<String>,
@@ -152,36 +169,44 @@ pub struct ChatCompletionsSseEncoder {
     created: u64,
     model: Option<String>,
     active_text_id: Option<String>,
-    emitted_text: bool,
+    active_reasoning_id: Option<String>,
+    text: String,
+    reasoning: String,
+    refusal: String,
     emitted_refusal: bool,
     tool_calls: BTreeMap<String, ToolCallState>,
     total_tool_argument_bytes: usize,
-    last_emitted_usage: Option<UsageProjection>,
+    usage: UsageProjection,
+}
+
+impl fmt::Debug for ChatCompletionsSseEncoder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ChatCompletionsSseEncoder")
+            .field("lifecycle", &self.lifecycle)
+            .field("tool_calls", &self.tool_calls.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ChatCompletionsSseEncoder {
     fn default() -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let sequence = NEXT_RESPONSE_ID.fetch_add(1, Ordering::Relaxed);
-        let fallback_id = format!(
-            "chatcmpl-{:x}-{:x}-{sequence:x}",
-            std::process::id(),
-            now.as_nanos()
-        );
+        let (fallback_id, created) = generated_identity("chatcmpl-");
         Self {
             lifecycle: EncoderLifecycle::Fresh,
             response_id: None,
             fallback_id,
-            created: now.as_secs(),
+            created,
             model: None,
             active_text_id: None,
-            emitted_text: false,
+            active_reasoning_id: None,
+            text: String::new(),
+            reasoning: String::new(),
+            refusal: String::new(),
             emitted_refusal: false,
             tool_calls: BTreeMap::new(),
             total_tool_argument_bytes: 0,
-            last_emitted_usage: None,
+            usage: UsageProjection::default(),
         }
     }
 }
@@ -208,6 +233,7 @@ impl ChatCompletionsSseEncoder {
             LanguageStreamEvent::Started { id, model } => {
                 self.encode_started(id.as_deref(), model.as_ref().map(|model| model.as_str()))
             }
+            LanguageStreamEvent::ProviderOpaque(_) => Ok(Vec::new()),
             _ if self.lifecycle == EncoderLifecycle::Fresh => Err(protocol_violation(
                 "Chat Completions encoder requires Started as its first event",
             )),
@@ -224,19 +250,16 @@ impl ChatCompletionsSseEncoder {
             LanguageStreamEvent::Refusal { reason } => self.encode_refusal(reason.as_deref()),
             LanguageStreamEvent::Usage(usage) => self.encode_usage(usage),
             LanguageStreamEvent::Terminal(terminal) => self.encode_terminal(terminal),
-            LanguageStreamEvent::ReasoningStart { .. }
-            | LanguageStreamEvent::ReasoningDelta { .. }
-            | LanguageStreamEvent::ReasoningEnd { .. } => Err(unsupported_projection(
-                "canonical reasoning events require a configured Chat Completions dialect",
-            )),
+            LanguageStreamEvent::ReasoningStart { id } => self.encode_reasoning_start(id),
+            LanguageStreamEvent::ReasoningDelta { id, delta } => {
+                self.encode_reasoning_delta(id, delta)
+            }
+            LanguageStreamEvent::ReasoningEnd { id } => self.encode_reasoning_end(id),
             LanguageStreamEvent::ToolResult(_) => Err(unsupported_projection(
                 "tool result events are not assistant Chat Completions output",
             )),
-            LanguageStreamEvent::Citation(_) => Err(unsupported_projection(
-                "canonical citations have no provider-neutral Chat Completions projection",
-            )),
-            LanguageStreamEvent::ProviderDeferred { .. }
-            | LanguageStreamEvent::ProviderOpaque(_) => Err(unsupported_projection(
+            LanguageStreamEvent::Citation(_) => Ok(Vec::new()),
+            LanguageStreamEvent::ProviderDeferred { .. } => Err(unsupported_projection(
                 "provider-owned stream state cannot be projected into Chat Completions SSE",
             )),
             _ => Err(unsupported_projection(
@@ -318,8 +341,9 @@ impl ChatCompletionsSseEncoder {
         if delta.is_empty() {
             return Ok(Vec::new());
         }
+        self.check_content_bytes(delta.len())?;
         let frame = self.text_frame(self.model.as_deref(), delta)?;
-        self.emitted_text = true;
+        self.text.push_str(delta);
         Ok(vec![frame])
     }
 
@@ -342,18 +366,66 @@ impl ChatCompletionsSseEncoder {
         Ok(Vec::new())
     }
 
+    fn encode_reasoning_start(&mut self, id: &str) -> Result<Vec<Bytes>, Error> {
+        validate_identifier(id, MAX_TEXT_PART_ID_BYTES, "canonical text part ID")?;
+        if self.active_reasoning_id.is_some() {
+            return Err(protocol_violation(
+                "Chat Completions encoder received overlapping reasoning parts",
+            ));
+        }
+        self.active_reasoning_id = Some(id.to_owned());
+        Ok(Vec::new())
+    }
+
+    fn encode_reasoning_delta(&mut self, id: &str, delta: &str) -> Result<Vec<Bytes>, Error> {
+        if self.active_reasoning_id.as_deref() != Some(id) {
+            return Err(protocol_violation(
+                "Chat Completions reasoning delta did not match its part",
+            ));
+        }
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.check_content_bytes(delta.len())?;
+        let frame = self.reasoning_frame(self.model.as_deref(), delta)?;
+        self.reasoning.push_str(delta);
+        Ok(vec![frame])
+    }
+
+    fn encode_reasoning_end(&mut self, id: &str) -> Result<Vec<Bytes>, Error> {
+        if self.active_reasoning_id.as_deref() != Some(id) {
+            return Err(protocol_violation(
+                "Chat Completions reasoning end did not match its part",
+            ));
+        }
+        self.active_reasoning_id = None;
+        Ok(Vec::new())
+    }
+
+    fn reasoning_frame(&self, model: Option<&str>, text: &str) -> Result<Bytes, Error> {
+        if text.len() > MAX_TEXT_DELTA_BYTES {
+            return Err(response_limit(
+                "Chat Completions reasoning delta exceeded the encoder byte limit",
+            ));
+        }
+        self.delta_frame(model, serde_json::json!({"reasoning_content": text}))
+    }
+
+    fn check_content_bytes(&self, additional: usize) -> Result<(), Error> {
+        let current = self.text.len() + self.reasoning.len() + self.refusal.len();
+        charge_bytes(current, additional, MAX_OUTPUT_BYTES).map(|_| ())
+    }
+
     fn encode_refusal(&mut self, reason: Option<&str>) -> Result<Vec<Bytes>, Error> {
+        let reason = reason.unwrap_or("");
+        self.check_content_bytes(reason.len())?;
         let frame = self.refusal_frame(self.model.as_deref(), reason)?;
+        self.refusal.push_str(reason);
         self.emitted_refusal = true;
         Ok(vec![frame])
     }
 
-    fn refusal_frame(&self, model: Option<&str>, reason: Option<&str>) -> Result<Bytes, Error> {
-        let reason = reason.ok_or_else(|| {
-            unsupported_projection(
-                "a refusal without a public reason cannot be represented faithfully",
-            )
-        })?;
+    fn refusal_frame(&self, model: Option<&str>, reason: &str) -> Result<Bytes, Error> {
         if reason.len() > MAX_REFUSAL_BYTES {
             return Err(response_limit(
                 "Chat Completions refusal text exceeded the encoder byte limit",
@@ -363,19 +435,14 @@ impl ChatCompletionsSseEncoder {
     }
 
     fn encode_usage(&mut self, update: &UsageUpdate) -> Result<Vec<Bytes>, Error> {
-        if update.kind() != UsageUpdateKind::Snapshot {
-            return Err(unsupported_projection(
-                "Chat Completions SSE usage fields are cumulative snapshots, not deltas",
-            ));
-        }
-        let projection = UsageProjection::from_usage(update.usage());
-        if projection.is_empty() || self.last_emitted_usage == Some(projection) {
-            return Ok(Vec::new());
-        }
-
-        let frame = self.usage_frame(projection)?;
-        self.last_emitted_usage = Some(projection);
-        Ok(vec![frame])
+        let projection = self.usage.merge(update.usage(), update.kind());
+        let frames = if !projection.is_empty() && projection != self.usage {
+            vec![self.usage_frame(projection)?]
+        } else {
+            Vec::new()
+        };
+        self.usage = projection;
+        Ok(frames)
     }
 
     fn encode_tool_input_start(
@@ -519,7 +586,7 @@ impl ChatCompletionsSseEncoder {
                     ));
                 }
                 let frames = vec![
-                    error_frame(error.message(), error_kind_code(error.kind()))?,
+                    error_frame("upstream generation failed", error_kind_code(error.kind()))?,
                     done_frame(),
                 ];
                 self.lifecycle = EncoderLifecycle::Terminal;
@@ -545,9 +612,9 @@ impl ChatCompletionsSseEncoder {
     }
 
     fn encode_completed(&mut self, response: &LanguageResponse) -> Result<Vec<Bytes>, Error> {
-        if self.active_text_id.is_some() {
+        if self.active_text_id.is_some() || self.active_reasoning_id.is_some() {
             return Err(protocol_violation(
-                "completed Chat Completions stream ended with an open text part",
+                "completed Chat Completions stream ended with an open content part",
             ));
         }
         if self.tool_calls.values().any(|state| !state.completed) {
@@ -555,10 +622,11 @@ impl ChatCompletionsSseEncoder {
                 "completed Chat Completions stream ended with unfinished tool input",
             ));
         }
-        validate_terminal_response(response)?;
         let model = self.resolve_response_model(response)?;
         let finish_reason = finish_reason_value(response.termination())?;
-        let projection = UsageProjection::from_usage(response.usage());
+        let projection = self
+            .usage
+            .merge(response.usage(), UsageUpdateKind::Snapshot);
 
         let mut frames = self.terminal_content_frames(response, model)?;
         frames.push(data_frame(&chunk_payload(
@@ -572,7 +640,7 @@ impl ChatCompletionsSseEncoder {
             }]),
             None,
         ))?);
-        if !projection.is_empty() && self.last_emitted_usage != Some(projection) {
+        if !projection.is_empty() && self.usage != projection {
             frames.push(data_frame(&chunk_payload(
                 self.wire_id(),
                 self.created,
@@ -580,7 +648,6 @@ impl ChatCompletionsSseEncoder {
                 Value::Array(Vec::new()),
                 Some(projection.into_value()),
             ))?);
-            self.last_emitted_usage = Some(projection);
         }
         frames.push(done_frame());
 
@@ -598,16 +665,36 @@ impl ChatCompletionsSseEncoder {
         let mut tool_count = self.tool_calls.len();
         let mut tool_argument_bytes = self.total_tool_argument_bytes;
         let mut bytes = 0;
+        let mut text_prefix = self.text.as_str();
+        let mut reasoning_prefix = self.reasoning.as_str();
+        let mut refusal_prefix = self.refusal.as_str();
+        let mut emitted_refusal = self.emitted_refusal;
         for part in response.content() {
             let frame = match part {
+                ContentPart::ProviderOpaque(_) | ContentPart::Citation(_) => continue,
                 ContentPart::Text { text } => {
-                    if self.emitted_text || text.is_empty() {
+                    let suffix = unstreamed_suffix(&mut text_prefix, text)?;
+                    if suffix.is_empty() {
                         continue;
                     }
-                    self.text_frame(model, text)?
+                    self.text_frame(model, suffix)?
                 }
-                ContentPart::Refusal { reason: Some(_) } if self.emitted_refusal => continue,
-                ContentPart::Refusal { reason } => self.refusal_frame(model, reason.as_deref())?,
+                ContentPart::Reasoning { text } => {
+                    let suffix = unstreamed_suffix(&mut reasoning_prefix, text)?;
+                    if suffix.is_empty() {
+                        continue;
+                    }
+                    self.reasoning_frame(model, suffix)?
+                }
+                ContentPart::Refusal { reason } => {
+                    let suffix =
+                        unstreamed_suffix(&mut refusal_prefix, reason.as_deref().unwrap_or(""))?;
+                    if suffix.is_empty() && emitted_refusal {
+                        continue;
+                    }
+                    emitted_refusal = true;
+                    self.refusal_frame(model, suffix)?
+                }
                 ContentPart::ToolCall(call) => {
                     if !tool_ids.insert(call.id()) {
                         return Err(protocol_violation(
@@ -643,6 +730,12 @@ impl ChatCompletionsSseEncoder {
                     "Chat Completions terminal content exceeded the encoder byte limit",
                 ));
             }
+            frames.push(frame);
+        }
+        validate_tool_termination(response.termination(), tool_count > 0)?;
+        if !emitted_refusal && is_refusal(response.termination()) {
+            let frame = self.refusal_frame(model, "")?;
+            charge_bytes(bytes, frame.len(), MAX_TERMINAL_DELTA_BYTES)?;
             frames.push(frame);
         }
         Ok(frames)
@@ -765,32 +858,18 @@ fn checked_tool_argument_bytes(current: usize, additional: usize) -> Result<usiz
         })
 }
 
-fn serialize_tool_arguments(call: &ToolCall) -> Result<String, Error> {
-    ensure_local_owner(call.owner())?;
-    validate_tool_identity(call.id(), call.name())?;
-    let arguments = serde_json::to_string(call.arguments()).map_err(|source| {
-        Error::new(
-            ErrorKind::Internal,
-            "failed to serialize canonical tool arguments for Chat Completions",
-        )
-        .with_source(source)
-    })?;
-    if arguments.len() > MAX_TOOL_ARGUMENT_BYTES {
-        return Err(response_limit(
-            "Chat Completions tool arguments exceeded the per-call byte limit",
-        ));
+fn unstreamed_suffix<'a>(prefix: &mut &str, part: &'a str) -> Result<&'a str, Error> {
+    if let Some(suffix) = part.strip_prefix(*prefix) {
+        *prefix = "";
+        return Ok(suffix);
     }
-    Ok(arguments)
-}
-
-fn validate_terminal_response(response: &LanguageResponse) -> Result<(), Error> {
-    response.validate().map_err(|source| {
-        Error::new(
-            ErrorKind::ProtocolViolation,
-            "canonical terminal response was internally inconsistent",
-        )
-        .with_source(source)
-    })
+    if let Some(remaining) = prefix.strip_prefix(part) {
+        *prefix = remaining;
+        return Ok("");
+    }
+    Err(protocol_violation(
+        "Chat Completions terminal content disagreed with its streamed deltas",
+    ))
 }
 
 fn validate_tool_identity(id: &str, name: &str) -> Result<(), Error> {
@@ -852,25 +931,12 @@ fn finish_reason_value(termination: &LanguageTermination) -> Result<Value, Error
     let value = match termination {
         LanguageTermination::Completed(LanguageCompletionReason::Stop) => "stop",
         LanguageTermination::Completed(LanguageCompletionReason::ToolCalls) => "tool_calls",
-        LanguageTermination::Completed(LanguageCompletionReason::Refusal) => "refusal",
+        LanguageTermination::Completed(LanguageCompletionReason::Refusal) => "stop",
         LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens) => "length",
         LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter) => {
             "content_filter"
         }
-        LanguageTermination::Completed(LanguageCompletionReason::Other(reason))
-        | LanguageTermination::Incomplete(LanguageIncompleteReason::Other(reason)) => {
-            if reason.is_empty() || reason.chars().any(char::is_control) {
-                return Err(protocol_violation(
-                    "custom Chat Completions finish reason was invalid",
-                ));
-            }
-            if reason.len() > MAX_FINISH_REASON_BYTES {
-                return Err(response_limit(
-                    "custom Chat Completions finish reason exceeded the encoder byte limit",
-                ));
-            }
-            reason
-        }
+        LanguageTermination::Completed(LanguageCompletionReason::Other(_)) => "stop",
         _ => {
             return Err(unsupported_projection(
                 "the language termination has no audited Chat Completions projection",
@@ -911,18 +977,103 @@ fn chunk_payload(
 }
 
 fn data_frame(value: &Value) -> Result<Bytes, Error> {
-    let data = serde_json::to_vec(value).map_err(|source| {
-        Error::new(
-            ErrorKind::Internal,
-            "failed to serialize an OpenAI Chat Completions SSE frame",
-        )
-        .with_source(source)
-    })?;
-    let mut frame = Vec::with_capacity(data.len() + 8);
-    frame.extend_from_slice(b"data: ");
-    frame.extend_from_slice(&data);
-    frame.extend_from_slice(b"\n\n");
-    Ok(Bytes::from(frame))
+    sse_frame(None, value)
+}
+
+/// Encode one terminal canonical response as an OpenAI Chat Completions JSON response.
+///
+/// Text, refusal, and reasoning fragments are concatenated within their respective message
+/// fields. Reasoning uses the `reasoning_content` extension. Native replay and citation data
+/// are omitted. The supplied model is the downstream wire model.
+pub fn encode_chat_completions_response(
+    response: &LanguageResponse,
+    model: &str,
+) -> Result<Value, Error> {
+    let model = crate::outbound::model(model)?;
+    let (fallback_id, created) = generated_identity("chatcmpl-");
+    let id = response.id().unwrap_or(&fallback_id);
+    validate_identifier(id, MAX_RESPONSE_ID_BYTES, "Chat Completions response ID")?;
+    let mut content = None::<String>;
+    let mut reasoning = None::<String>;
+    let mut refusal = None::<String>;
+    let mut tool_calls = Vec::new();
+    let mut tool_ids = BTreeSet::new();
+    let mut bytes = 0;
+    for part in response.content() {
+        let (field, text) = match part {
+            ContentPart::Text { text } => (&mut content, text.as_str()),
+            ContentPart::Reasoning { text } => (&mut reasoning, text.as_str()),
+            ContentPart::Refusal { reason } => (&mut refusal, reason.as_deref().unwrap_or("")),
+            ContentPart::ProviderOpaque(_) | ContentPart::Citation(_) => continue,
+            ContentPart::ToolCall(call) => {
+                if !tool_ids.insert(call.id()) {
+                    return Err(protocol_violation(
+                        "Chat Completions response contained a duplicate tool call ID",
+                    ));
+                }
+                tool_call_index(tool_calls.len())?;
+                let arguments = serialize_tool_arguments(call)?;
+                bytes = charge_bytes(bytes, arguments.len(), MAX_OUTPUT_BYTES)?;
+                tool_calls.push(serde_json::json!({
+                    "id": call.id(), "type": "function", "function": {"name": call.name(), "arguments": arguments},
+                }));
+                continue;
+            }
+            _ => {
+                return Err(unsupported_projection(
+                    "canonical content has no Chat Completions output projection",
+                ));
+            }
+        };
+        bytes = charge_bytes(bytes, text.len(), MAX_OUTPUT_BYTES)?;
+        field.get_or_insert_with(String::new).push_str(text);
+    }
+    let mut message = serde_json::json!({"role": "assistant", "content": content});
+    if let Some(text) = reasoning {
+        message["reasoning_content"] = text.into();
+    }
+    if let Some(reason) = refusal {
+        message["refusal"] = reason.into();
+    } else if is_refusal(response.termination()) {
+        message["refusal"] = "".into();
+    }
+    validate_tool_termination(response.termination(), !tool_calls.is_empty())?;
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = Value::Array(tool_calls);
+    }
+    let mut value = serde_json::json!({
+        "id": id, "object": "chat.completion", "created": created, "model": model.as_str(),
+        "choices": [{"index": 0, "message": message, "logprobs": null, "finish_reason": finish_reason_value(response.termination())?}],
+    });
+    let usage = UsageProjection::from_usage(response.usage());
+    if !usage.is_empty() {
+        value["usage"] = usage.into_value();
+    }
+    json_size(&value, MAX_OUTPUT_BYTES)?;
+    Ok(value)
+}
+
+fn is_refusal(termination: &LanguageTermination) -> bool {
+    matches!(
+        termination,
+        LanguageTermination::Completed(LanguageCompletionReason::Refusal)
+    )
+}
+
+fn validate_tool_termination(
+    termination: &LanguageTermination,
+    has_tool_call: bool,
+) -> Result<(), Error> {
+    if matches!(
+        termination,
+        LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+    ) && !has_tool_call
+    {
+        return Err(protocol_violation(
+            "Chat Completions tool termination omitted its function call",
+        ));
+    }
+    Ok(())
 }
 
 fn error_frame(message: &str, code: &str) -> Result<Bytes, Error> {
@@ -1294,7 +1445,7 @@ mod tests {
     }
 
     #[test]
-    fn streamed_refusal_does_not_hide_terminal_text_or_invalid_refusal() {
+    fn streamed_refusal_does_not_hide_terminal_text() {
         let mut encoder = ChatCompletionsSseEncoder::new();
         encoder.encode(&started()).unwrap();
         let refusal = Some("Refused".to_string());
@@ -1303,15 +1454,6 @@ mod tests {
                 reason: refusal.clone(),
             })
             .unwrap();
-        let invalid = terminal_with_content(
-            vec![ContentPart::Refusal { reason: None }],
-            LanguageCompletionReason::Stop,
-        );
-        assert_eq!(
-            encoder.encode(&invalid).unwrap_err().kind(),
-            ErrorKind::Unsupported
-        );
-
         let terminal = terminal_with_content(
             vec![
                 ContentPart::Refusal { reason: refusal },
@@ -1332,10 +1474,7 @@ mod tests {
         let mut encoder = ChatCompletionsSseEncoder::new();
         encoder.encode(&started()).unwrap();
         for part in [
-            ContentPart::Refusal { reason: None },
-            ContentPart::Reasoning {
-                text: "internal".to_string(),
-            },
+            ContentPart::pdf_bytes(vec![1]),
             ContentPart::ToolResult(siumai_core::ToolResult {
                 call_id: "call-0".to_string(),
                 name: "lookup".to_string(),
@@ -1410,7 +1549,8 @@ mod tests {
             .expect("encode failure");
         assert_eq!(failed.len(), 2);
         let failure_text = str::from_utf8(&failed[0]).expect("UTF-8 failure frame");
-        assert!(failure_text.contains("public provider failure"));
+        assert!(failure_text.contains("upstream generation failed"));
+        assert!(!failure_text.contains("public provider failure"));
         assert!(failure_text.contains("provider_error"));
         assert!(!failure_text.contains("PRIVATE_RAW_RESPONSE"));
         assert!(is_done(&failed[1]));
@@ -1459,13 +1599,6 @@ mod tests {
                 .expect("encode unknown usage")
                 .is_empty()
         );
-        let delta_error = encoder
-            .encode(&LanguageStreamEvent::Usage(UsageUpdate::delta(
-                Usage::default().with_input_tokens(1),
-            )))
-            .expect_err("Chat SSE usage does not encode delta semantics");
-        assert_eq!(delta_error.kind(), ErrorKind::Unsupported);
-
         let usage = Usage::default()
             .with_input_tokens(UsageValue::Known(0))
             .with_output_tokens(UsageValue::Unknown)
@@ -1483,6 +1616,15 @@ mod tests {
         assert!(usage.get("cache_write_tokens").is_none());
         assert!(!text.contains("PRIVATE_USAGE_PAYLOAD"));
         assert!(!text.contains("private_raw_usage"));
+
+        for expected in [1, 2] {
+            let frames = encoder
+                .encode(&LanguageStreamEvent::Usage(UsageUpdate::delta(
+                    Usage::default().with_input_tokens(1),
+                )))
+                .expect("encode cumulative usage from a delta");
+            assert_eq!(frame_json(&frames[0])["usage"]["prompt_tokens"], expected);
+        }
     }
 
     #[test]
@@ -1624,21 +1766,24 @@ mod tests {
         .expect("bounded opaque item");
         let mut encoder = ChatCompletionsSseEncoder::new();
         encoder.encode(&started()).expect("encode start");
-        for event in [
-            LanguageStreamEvent::ProviderOpaque(item.clone()),
-            terminal_with_content(
+        assert!(
+            encoder
+                .encode(&LanguageStreamEvent::ProviderOpaque(item.clone()))
+                .unwrap()
+                .is_empty()
+        );
+        let frames = encoder
+            .encode(&terminal_with_content(
                 vec![ContentPart::ProviderOpaque(item)],
                 LanguageCompletionReason::Stop,
-            ),
-        ] {
-            let error = encoder
-                .encode(&event)
-                .expect_err("opaque payload must not be projected");
-            assert_eq!(error.kind(), ErrorKind::Unsupported);
-            let diagnostic = format!("{error:?}");
-            assert!(!diagnostic.contains("PRIVATE_OPAQUE_PAYLOAD"));
-            assert!(!diagnostic.contains("custom-provider"));
-        }
+            ))
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|frame| {
+            !str::from_utf8(frame)
+                .unwrap()
+                .contains("PRIVATE_OPAQUE_PAYLOAD")
+        }));
     }
 
     #[test]

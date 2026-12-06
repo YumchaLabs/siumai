@@ -1356,6 +1356,9 @@ impl ResponsesStreamDecoder {
         let reason = completed
             .map(str::to_string)
             .or_else(|| self.refusals.get(&lane).cloned());
+        if let Some(completed) = completed {
+            self.refusals.insert(lane.clone(), completed.to_owned());
+        }
         self.emitted_refusals.insert(lane);
         Ok(vec![LanguageStreamEvent::Refusal { reason }])
     }

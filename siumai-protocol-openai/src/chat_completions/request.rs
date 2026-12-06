@@ -8,6 +8,7 @@ use siumai_core::{
     ProviderScope, ToolChoice, ToolOutcome,
 };
 
+use crate::inbound::{AssistantRefusal, FunctionToolStrict};
 use crate::{NoPromptCacheAnnotations, PromptCacheAnnotationResolver};
 
 use super::ChatCompletionsDialect;
@@ -187,15 +188,26 @@ pub fn encode_request_with_options_and_resolver(
                     );
                 }
                 function.insert("parameters".to_string(), tool.input_schema().clone());
-                if let Some(strict) = dialect.function_tool_strict() {
+                let annotated_strict = tool
+                    .annotations()
+                    .decode::<FunctionToolStrict>()
+                    .map_err(|source| {
+                        Error::new(
+                            ErrorKind::InvalidInput,
+                            "OpenAI function strictness annotation was invalid",
+                        )
+                        .with_source(source)
+                    })?
+                    .map(|annotation| annotation.strict);
+                if let Some(strict) = annotated_strict.or(dialect.function_tool_strict()) {
                     function.insert("strict".to_string(), Value::Bool(strict));
                 }
-                json!({
+                Ok(json!({
                     "type": "function",
                     "function": function,
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<Vec<_>, Error>>()?;
         body.insert("tools".to_string(), Value::Array(tools));
     }
     if let Some(choice) = &request.tool_choice {
@@ -277,6 +289,7 @@ fn encode_message(
     let mut text = Vec::new();
     let mut content_blocks = Vec::new();
     let mut has_media = false;
+    let mut refusal = None::<String>;
     let mut reasoning = Vec::new();
     let mut reasoning_details = None;
     let mut tool_calls = Vec::new();
@@ -284,7 +297,31 @@ fn encode_message(
         let prompt_cache_breakpoint = resolver
             .resolve_content(part.annotations())?
             .explicit_breakpoint();
+        let marked_refusal = part
+            .annotations()
+            .decode::<AssistantRefusal>()
+            .map_err(|source| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "OpenAI assistant refusal annotation was invalid",
+                )
+                .with_source(source)
+            })?
+            .is_some();
+        if marked_refusal
+            && (message_role != MessageRole::Assistant
+                || !matches!(part.content(), ContentPart::Text { .. }))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "OpenAI refusal annotation requires assistant text",
+            ));
+        }
         match part.content() {
+            ContentPart::Text { text: value } if marked_refusal => {
+                reject_prompt_cache_breakpoint(prompt_cache_breakpoint)?;
+                refusal.get_or_insert_with(String::new).push_str(value);
+            }
             ContentPart::Text { text: value } => {
                 text.push(value.as_str());
                 content_blocks.push((
@@ -348,6 +385,9 @@ fn encode_message(
 
     let mut object = Map::new();
     object.insert("role".to_string(), Value::String(role.to_string()));
+    if let Some(refusal) = refusal {
+        object.insert("refusal".to_string(), Value::String(refusal));
+    }
     let has_breakpoints = content_blocks.iter().any(|(_, marked)| *marked);
     if !has_media && !has_breakpoints {
         object.insert("content".to_string(), Value::String(text.concat()));

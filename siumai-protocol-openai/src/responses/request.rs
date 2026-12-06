@@ -17,6 +17,7 @@ use crate::{NoPromptCacheAnnotations, PromptCacheAnnotationResolver};
 
 use super::wire::{OutputContentPart, OutputItem};
 use super::{API_MODE_ID, OPENAI_RESPONSES_OPAQUE_KIND, OPENAI_RESPONSES_PROTOCOL};
+use crate::inbound::{AssistantRefusal, FunctionToolStrict};
 
 /// Internal merge key accepted from provider-owned typed options.
 pub const TEXT_VERBOSITY_OPTION: &str = "text_verbosity";
@@ -387,10 +388,24 @@ pub fn encode_request_with_options_and_resolver(
             );
         }
         object.insert("parameters".to_string(), tool.input_schema().clone());
+        let annotated_strict = tool
+            .annotations()
+            .decode::<FunctionToolStrict>()
+            .map_err(|source| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "OpenAI function strictness annotation was invalid",
+                )
+                .with_source(source)
+            })?
+            .map(|annotation| annotation.strict);
+        if let Some(strict) = tool_options
+            .and_then(|options| options.strict)
+            .or(annotated_strict)
+        {
+            object.insert("strict".to_string(), Value::Bool(strict));
+        }
         if let Some(tool_options) = tool_options {
-            if let Some(strict) = tool_options.strict {
-                object.insert("strict".to_string(), Value::Bool(strict));
-            }
             if let Some(defer_loading) = tool_options.defer_loading {
                 object.insert("defer_loading".to_string(), Value::Bool(defer_loading));
             }
@@ -650,7 +665,31 @@ fn encode_message(
         let explicit_cache = resolver
             .resolve_content(part.annotations())?
             .explicit_breakpoint();
+        let refusal = part
+            .annotations()
+            .decode::<AssistantRefusal>()
+            .map_err(|source| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "OpenAI assistant refusal annotation was invalid",
+                )
+                .with_source(source)
+            })?
+            .is_some();
+        if refusal
+            && (message_role != MessageRole::Assistant
+                || !matches!(part.content(), ContentPart::Text { .. }))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "OpenAI refusal annotation requires assistant text",
+            ));
+        }
         match part.content() {
+            ContentPart::Text { text } if refusal && !suppression.message => {
+                reject_prompt_cache_breakpoint(explicit_cache)?;
+                message_content.push(json!({"type": "refusal", "refusal": text}));
+            }
             ContentPart::Text { text } if !suppression.message => {
                 let mut block = match message_role {
                     MessageRole::Assistant => json!({"type": "output_text", "text": text}),
