@@ -1,4 +1,17 @@
-use siumai_core::Usage;
+use siumai_core::{Usage, UsageUpdateKind};
+
+pub(crate) fn merge_observed_count(
+    current: Option<u64>,
+    incoming: Option<u64>,
+    kind: UsageUpdateKind,
+) -> Option<u64> {
+    match (kind, current, incoming) {
+        (UsageUpdateKind::Delta, Some(current), Some(incoming)) => current.checked_add(incoming),
+        (UsageUpdateKind::Delta, current, incoming) => current.or(incoming),
+        (UsageUpdateKind::Snapshot, current, incoming) => current.max(incoming),
+        (_, current, _) => current,
+    }
+}
 
 pub(crate) fn record_token_breakdown(usage: &mut Usage) {
     // OpenAI counts cached tokens in input and reasoning tokens in output.

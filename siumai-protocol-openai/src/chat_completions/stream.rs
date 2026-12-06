@@ -12,7 +12,7 @@ use crate::openai_error::classify_stream_error;
 use super::reasoning::ReasoningDetailsSnapshot;
 use super::response::{
     build_response, decode_finish_reason, decode_usage, merge_response_metadata, merge_usage,
-    parse_model, protocol_error, selected_response_metadata,
+    parse_model, protocol_error, selected_response_metadata, with_refusal_termination,
 };
 use super::wire::{ChatStreamChunkWire, ToolCallDeltaWire};
 use super::{ChatCompletionsDialect, ChatCompletionsStreamEndPolicy};
@@ -460,6 +460,7 @@ impl ChatCompletionsStreamDecoder {
                 }
             }
         }
+        let termination = with_refusal_termination(termination, &content);
         let response = build_response(
             self.response_id.clone(),
             response_model,

@@ -1,8 +1,14 @@
 //! siumai-protocol-openai
 //!
 //! OpenAI Chat Completions, Responses, and Realtime wire codecs.
+//!
+//! Gateways can decode incoming requests and encode canonical JSON responses and SSE without
+//! depending on an HTTP implementation. The `openai-responses` feature enables Responses.
 #![deny(unsafe_code)]
 
+mod bounds;
+mod inbound;
+mod outbound;
 mod prompt_cache;
 mod usage;
 
@@ -10,7 +16,7 @@ pub use prompt_cache::{
     NoPromptCacheAnnotations, PromptCacheAnnotationResolver, PromptCacheNodeOptions,
 };
 
-/// Canonical-core Chat Completions codec used by configured providers.
+/// Bidirectional Chat Completions codec for providers and gateways.
 pub mod chat_completions;
 
 /// OpenAI text embedding request and response codecs.
@@ -31,7 +37,7 @@ pub mod speech;
 /// OpenAI final-result audio transcription codecs.
 pub mod transcription;
 
-/// Native Responses codec and lifecycle decoder.
+/// Bidirectional Responses codec for providers and gateways.
 #[cfg(feature = "openai-responses")]
 pub mod responses;
 

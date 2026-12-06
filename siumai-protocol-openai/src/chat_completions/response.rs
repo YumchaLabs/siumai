@@ -45,6 +45,7 @@ pub fn decode_response(
         .map(decode_finish_reason)
         .ok_or_else(|| protocol_error("Chat Completions response omitted its finish reason"))?;
 
+    let termination = with_refusal_termination(termination, &content);
     let usage = match wire.usage {
         Some(usage) => decode_usage(usage, dialect)?,
         None => Usage::default(),
@@ -238,6 +239,23 @@ pub(crate) fn decode_finish_reason(value: &str) -> LanguageTermination {
         }
         "refusal" => LanguageTermination::Completed(LanguageCompletionReason::Refusal),
         other => LanguageTermination::Completed(LanguageCompletionReason::Other(other.to_string())),
+    }
+}
+
+pub(crate) fn with_refusal_termination(
+    termination: LanguageTermination,
+    content: &[ContentPart],
+) -> LanguageTermination {
+    if matches!(
+        termination,
+        LanguageTermination::Completed(LanguageCompletionReason::Stop)
+    ) && content
+        .iter()
+        .any(|part| matches!(part, ContentPart::Refusal { .. }))
+    {
+        LanguageTermination::Completed(LanguageCompletionReason::Refusal)
+    } else {
+        termination
     }
 }
 
