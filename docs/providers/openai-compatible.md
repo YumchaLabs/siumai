@@ -7,8 +7,8 @@ Enable the `openai-compatible` facade feature (or use a dedicated preset such as
 The underlying compatibility engine lives in `siumai-providers-compat` (`feature = "openai-compatible"`).
 
 For local Ollama, use the zero-ceremony preset directly (`Siumai::builder().ollama().build()?` or
-`ollama("llama3.3")`). For any other self-hosted OpenAI-compatible server (vLLM, LM Studio,
-LiteLLM, llama.cpp, corporate gateway), use the 1-line trusted origin constructor:
+`ollama("llama3.3")`). For any other local loopback or public HTTPS OpenAI-compatible server
+(vLLM, LM Studio, LiteLLM, llama.cpp, HTTPS gateway), use the 1-line constructor:
 
 ```rust,no_run
 use siumai::Siumai;
@@ -25,22 +25,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use `custom` for a developer-controlled or independently validated provider origin. It accepts
-HTTP or HTTPS without requiring the caller to classify its network addresses: public HTTP
-domains or IP literals, LAN services, loopback, and HTTPS gateways all use the same constructor.
-This is explicit trust in one configured origin, not a global `allow_http` switch.
+For an explicitly trusted non-loopback LAN HTTP origin (such as `http://192.168.1.20:8000/v1`),
+construct an explicit `OpenAiCompatibleProfile::custom(...)` profile so LAN trust is declared
+explicitly rather than inferred from URL shape:
+
+```rust,no_run
+use siumai::providers::openai_compatible::{
+    OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleProfile,
+    OpenAiCompatibleProvider,
+};
+use siumai::{ProviderId, ReplayDomainId};
+
+let profile = OpenAiCompatibleProfile::custom(
+    ProviderId::new("lan-vllm")?,
+    "http://192.168.1.20:8000/v1",
+    ReplayDomainId::new("lan-vllm")?,
+    OpenAiCompatibleApiMode::ChatCompletions,
+)?;
+let provider =
+    OpenAiCompatibleProvider::builder(profile, OpenAiCompatibleCredential::unauthenticated())
+        .build()?;
+```
+
+Never pass an unchecked tenant or user URL to `OpenAiCompatibleProfile::custom`. A URL supplied
+by a tenant is not trusted merely because it is syntactically valid.
 
 Replace the model ID with one actually served by the endpoint. Siumai does not download models,
 discover a local inventory, or require a known model constant. The endpoint must implement the
 selected wire API; a native-only service is not made OpenAI-compatible by its URL.
 
-Replace the URL with the origin you explicitly trust, such as `http://192.168.1.20:8000/v1`
-or `https://gateway.example/v1`; no separate local-network switch is needed. Never pass an
-unchecked tenant or user URL to this trusted constructor. A URL supplied by a tenant is not
-trusted merely because it is syntactically valid.
+If the service requires bearer authentication, configure the key on the builder:
 
-If the service requires authentication, pass `.with_api_key(...)` on
-`OpenAiCompatibleProvider::custom(name, url)?` or use `Siumai::builder().openai_compatible_with_key(...)`.
+```rust,no_run
+use siumai::Siumai;
+
+let ai = Siumai::builder()
+    .openai_compatible("gateway", "https://gateway.example/v1")?
+    .configure(|b| b.with_api_key("sk-your-key"))
+    .build()?;
+```
+
 Do not supply a dummy key to an unauthenticated service.
 
 The same client exposes `client.stream("Hello").await?`. Select

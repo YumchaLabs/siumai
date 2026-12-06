@@ -332,7 +332,9 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
             Ok(EmbeddingResponse {
                 embeddings,
                 metadata: ResponseMetadata::default(),
-                usage: Usage::default().with_input_tokens(4),
+                usage: Usage::default()
+                    .with_input_tokens(4)
+                    .with_provider_value("private_trace", "PRIVATE_PROVIDER_USAGE_SECRET"),
                 warnings: Vec::new(),
                 provider: Default::default(),
             })
@@ -351,7 +353,9 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
     assert_eq!(single.embedding, vec![1.0, 0.0]);
     let debug = format!("{single:?}");
     assert!(debug.contains("dimensions: 2"));
+    assert!(debug.contains("usage_provider_fields: 1"));
     assert!(!debug.contains("1.0"));
+    assert!(!debug.contains("PRIVATE_PROVIDER_USAGE_SECRET"));
 
     let batch = embed_many(embedder, ["rust tokio", "banana bread"])
         .await
@@ -366,4 +370,28 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
             .abs()
             < 1e-6
     );
+}
+
+#[cfg(all(feature = "runtime", feature = "macros"))]
+#[test]
+fn explicit_facade_crate_path_in_tool_macro_compiles() {
+    #[siumai::tool(description = "Echo value", crate = "::siumai")]
+    async fn echo_via_facade(input: String) -> String {
+        input
+    }
+
+    let binding = echo_via_facade()
+        .try_into_binding()
+        .expect("tool builds with explicit facade crate path");
+    assert_eq!(binding.spec().name(), "echo_via_facade");
+}
+
+#[cfg(feature = "openai")]
+#[test]
+fn facade_language_client_forwards_tool_suppression() {
+    use siumai::{LanguageModel, Siumai};
+
+    let hub = Siumai::builder().openai("sk-test").build().unwrap();
+    let client = hub.language("gpt-5").unwrap();
+    assert!(client.supports_tool_suppression());
 }

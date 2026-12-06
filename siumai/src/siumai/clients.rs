@@ -287,6 +287,10 @@ where
     ) -> Result<LanguageStream, Error> {
         LanguageModel::stream(self.model(), request, options).await
     }
+
+    fn supports_tool_suppression(&self) -> bool {
+        LanguageModel::supports_tool_suppression(self.model())
+    }
 }
 
 #[async_trait]

@@ -691,6 +691,11 @@ fn merge_usage_values(
     current.audio_output_tokens = merge(current.audio_output_tokens, incoming.audio_output_tokens);
     current.orchestration_tokens =
         merge(current.orchestration_tokens, incoming.orchestration_tokens);
+    current.no_cache_input_tokens = merge(
+        current.no_cache_input_tokens,
+        incoming.no_cache_input_tokens,
+    );
+    current.text_output_tokens = merge(current.text_output_tokens, incoming.text_output_tokens);
 }
 
 #[cfg(test)]

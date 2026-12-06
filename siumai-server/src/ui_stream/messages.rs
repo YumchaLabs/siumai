@@ -491,12 +491,17 @@ fn decode_data_url(
     }
 
     let decoded = if is_base64 {
-        let estimated_max = payload.len() / 4 * 3 + 3;
+        let base64_bytes: Vec<u8> = if payload.contains('%') {
+            decode_percent_encoded(payload, DEFAULT_REQUEST_BODY_LIMIT_BYTES, invalid_part)?
+        } else {
+            payload.as_bytes().to_vec()
+        };
+        let estimated_max = base64_bytes.len() / 4 * 3 + 3;
         if estimated_max > *inline_data_remaining + 3 {
             return Err(UiMessageError::JsonLimit);
         }
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(payload)
+            .decode(&base64_bytes)
             .map_err(|_| invalid_part())?;
         if bytes.len() > *inline_data_remaining {
             return Err(UiMessageError::JsonLimit);

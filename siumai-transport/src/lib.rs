@@ -47,7 +47,7 @@ pub use resource::{
     DownloadedResource, ResourceDownloadOptions, ResourceDownloader, ResourceDownloaderBuilder,
     ResourceProvenance, ResourceUrl, ResourceUrlError,
 };
-pub use settings::ProviderHttpTransportSettings;
+pub use settings::{HttpClientTlsConfig, ProviderHttpTransportSettings};
 pub use transport::{
     AttemptLoopOutcome, ProviderTransport, ProviderTransportBuilder, ResponseHeaders,
     RetryClassifier, RetryLimit, RetryReason, TransportByteStream, TransportCallId, TransportEvent,

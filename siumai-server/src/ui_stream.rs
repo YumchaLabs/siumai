@@ -304,13 +304,28 @@ pub fn project_stream_text_to_ui_chunks<O: Send + 'static>(
         }
 
         // Run final validation (and optional structured-output repair) before
-        // signaling success to the browser client.
-        yield match stream.finish().await {
-            Ok(result) => UiMessageChunk::Finish {
-                finish_reason: Some(ui_finish_reason(&result.finish_reason).to_owned()),
-                message_metadata: None,
-            },
-            Err(_) => stream_error_chunk(),
+        // signaling success to the browser client. When `repair_once()` repaired
+        // invalid initial output, project the validated repaired text in a final
+        // step before `Finish` so the browser receives consistent validated content.
+        match stream.finish().await {
+            Ok(result) => {
+                if result.was_repaired && !result.text.is_empty() {
+                    let id = "repair-0".to_owned();
+                    yield UiMessageChunk::StartStep;
+                    yield UiMessageChunk::TextStart { id: id.clone() };
+                    yield UiMessageChunk::TextDelta {
+                        id: id.clone(),
+                        delta: result.text,
+                    };
+                    yield UiMessageChunk::TextEnd { id };
+                    yield UiMessageChunk::FinishStep;
+                }
+                yield UiMessageChunk::Finish {
+                    finish_reason: Some(ui_finish_reason(&result.finish_reason).to_owned()),
+                    message_metadata: None,
+                };
+            }
+            Err(_) => yield stream_error_chunk(),
         };
     })
 }

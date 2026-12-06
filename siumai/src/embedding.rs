@@ -108,7 +108,9 @@ impl fmt::Debug for EmbedResult {
         formatter
             .debug_struct("EmbedResult")
             .field("dimensions", &self.embedding.len())
-            .field("usage", &self.usage)
+            .field("input_tokens", &self.usage.input_tokens)
+            .field("total_tokens", &self.usage.total_tokens)
+            .field("usage_provider_fields", &self.usage.provider.len())
             .field("warnings", &self.warnings.len())
             .finish_non_exhaustive()
     }

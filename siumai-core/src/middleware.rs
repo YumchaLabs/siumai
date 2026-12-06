@@ -27,6 +27,7 @@ use crate::stream::{LanguageStream, LanguageStreamEvent, StreamTerminal, establi
 pub struct NextGenerate<'a> {
     model: &'a dyn LanguageModel,
     rest: &'a [Arc<dyn LanguageModelMiddleware>],
+    tools_disabled: bool,
 }
 
 impl<'a> NextGenerate<'a> {
@@ -36,15 +37,20 @@ impl<'a> NextGenerate<'a> {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageResponse, LanguageCallError> {
+        let tools_disabled = self.tools_disabled || options.tools_disabled();
+        let options = options.with_tools_disabled(tools_disabled);
         let Some((first, tail)) = self.rest.split_first() else {
             return self.model.generate(request, options).await;
         };
         let (request, options) = first
             .transform_request(request, options, self.model.descriptor())
             .map_err(LanguageCallError::from)?;
+        let tools_disabled = tools_disabled || options.tools_disabled();
+        let options = options.with_tools_disabled(tools_disabled);
         let next = NextGenerate {
             model: self.model,
             rest: tail,
+            tools_disabled,
         };
         first.wrap_generate(request, options, next).await
     }
@@ -60,6 +66,7 @@ impl<'a> NextGenerate<'a> {
 pub struct NextStream<'a> {
     model: &'a dyn LanguageModel,
     rest: &'a [Arc<dyn LanguageModelMiddleware>],
+    tools_disabled: bool,
 }
 
 impl<'a> NextStream<'a> {
@@ -69,14 +76,19 @@ impl<'a> NextStream<'a> {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageStream, Error> {
+        let tools_disabled = self.tools_disabled || options.tools_disabled();
+        let options = options.with_tools_disabled(tools_disabled);
         let Some((first, tail)) = self.rest.split_first() else {
             return self.model.stream(request, options).await;
         };
         let (request, options) =
             first.transform_request(request, options, self.model.descriptor())?;
+        let tools_disabled = tools_disabled || options.tools_disabled();
+        let options = options.with_tools_disabled(tools_disabled);
         let next = NextStream {
             model: self.model,
             rest: tail,
+            tools_disabled,
         };
         first.wrap_stream(request, options, next).await
     }
@@ -89,9 +101,12 @@ impl<'a> NextStream<'a> {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageResponse, LanguageCallError> {
+        let tools_disabled = self.tools_disabled || options.tools_disabled();
+        let options = options.with_tools_disabled(tools_disabled);
         let next = NextGenerate {
             model: self.model,
             rest: self.rest,
+            tools_disabled,
         };
         next.run(request, options).await
     }
@@ -256,6 +271,7 @@ impl LanguageModel for WrappedLanguageModel {
         let next = NextGenerate {
             model: self.inner.as_ref(),
             rest: &self.middlewares,
+            tools_disabled: options.tools_disabled(),
         };
         next.run(request, options).await
     }
@@ -268,6 +284,7 @@ impl LanguageModel for WrappedLanguageModel {
         let next = NextStream {
             model: self.inner.as_ref(),
             rest: &self.middlewares,
+            tools_disabled: options.tools_disabled(),
         };
         next.run(request, options).await
     }
@@ -550,7 +567,17 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
         next: NextStream<'a>,
     ) -> Result<LanguageStream, Error> {
         let cancel = options.cancellation().child();
-        let upstream = next.run(request, options).await?;
+        let upstream = match next.run(request, options).await {
+            Ok(stream) => stream,
+            Err(mut error) => {
+                if let Some(partial) = error.take_partial()
+                    && let Some(transformed) = self.transform_partial(partial)
+                {
+                    error = error.with_partial(transformed);
+                }
+                return Err(error);
+            }
+        };
         if self.open_tag.is_empty() || self.close_tag.is_empty() {
             return Ok(upstream);
         }
@@ -568,6 +595,13 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
                 while let Some(event) = upstream.next().await {
                     match event {
                         LanguageStreamEvent::TextStart { id } => {
+                            if !parts.contains_key(&id) && parts.len() >= MAX_OPEN_TEXT_PARTS {
+                                yield Err(Error::new(
+                                    crate::ErrorKind::ResponseLimit,
+                                    "too many concurrently open text stream parts",
+                                ));
+                                return;
+                            }
                             parts.entry(id).or_insert_with(|| {
                                 ReasoningPartStreamState::new(
                                     &open_tag,
@@ -577,6 +611,13 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
                             });
                         }
                         LanguageStreamEvent::TextDelta { id, delta } => {
+                            if !parts.contains_key(&id) && parts.len() >= MAX_OPEN_TEXT_PARTS {
+                                yield Err(Error::new(
+                                    crate::ErrorKind::ResponseLimit,
+                                    "too many concurrently open text stream parts",
+                                ));
+                                return;
+                            }
                             let state = parts.entry(id.clone()).or_insert_with(|| {
                                 ReasoningPartStreamState::new(
                                     &open_tag,
@@ -614,7 +655,7 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
                             }));
                         }
                         LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                            error,
+                            mut error,
                             partial,
                         }) => {
                             emitted.clear();
@@ -624,7 +665,9 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
                             for out in emitted.drain(..) {
                                 yield Ok(out);
                             }
-                            let partial = partial.and_then(|p| middleware.transform_partial(p));
+                            let partial = partial
+                                .or_else(|| error.take_partial())
+                                .and_then(|p| middleware.transform_partial(p));
                             yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
                                 error,
                                 partial,
@@ -721,7 +764,17 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
         next: NextStream<'a>,
     ) -> Result<LanguageStream, Error> {
         let cancel = options.cancellation().child();
-        let upstream = next.run(request, options).await?;
+        let upstream = match next.run(request, options).await {
+            Ok(stream) => stream,
+            Err(mut error) => {
+                if let Some(partial) = error.take_partial()
+                    && let Some(transformed) = Self::transform_partial(partial)
+                {
+                    error = error.with_partial(transformed);
+                }
+                return Err(error);
+            }
+        };
 
         Ok(established_stream(cancel, move |_| {
             async_stream::stream! {
@@ -732,10 +785,24 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
                 while let Some(event) = upstream.next().await {
                     match event {
                         LanguageStreamEvent::TextStart { id } => {
+                            if !strippers.contains_key(&id) && strippers.len() >= MAX_OPEN_TEXT_PARTS {
+                                yield Err(Error::new(
+                                    crate::ErrorKind::ResponseLimit,
+                                    "too many concurrently open text stream parts",
+                                ));
+                                return;
+                            }
                             strippers.entry(id.clone()).or_default();
                             text_open.entry(id).or_insert(false);
                         }
                         LanguageStreamEvent::TextDelta { id, delta } => {
+                            if !strippers.contains_key(&id) && strippers.len() >= MAX_OPEN_TEXT_PARTS {
+                                yield Err(Error::new(
+                                    crate::ErrorKind::ResponseLimit,
+                                    "too many concurrently open text stream parts",
+                                ));
+                                return;
+                            }
                             let stripper = strippers.entry(id.clone()).or_default();
                             let chunk = stripper.push(&delta);
                             if !chunk.is_empty() {
@@ -788,7 +855,7 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
                             }));
                         }
                         LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                            error,
+                            mut error,
                             partial,
                         }) => {
                             for (id, stripper) in std::mem::take(&mut strippers) {
@@ -807,7 +874,9 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
                                     yield Ok(LanguageStreamEvent::TextEnd { id });
                                 }
                             }
-                            let partial = partial.and_then(Self::transform_partial);
+                            let partial = partial
+                                .or_else(|| error.take_partial())
+                                .and_then(Self::transform_partial);
                             yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
                                 error,
                                 partial,
@@ -1230,48 +1299,91 @@ fn extract_tagged_reasoning(
     parts
 }
 
+const MAX_OPEN_TEXT_PARTS: usize = 128;
+
 fn rebuild_bounded_partial(
-    mut parts: Vec<PartialLanguageOutputPart>,
-    usage: crate::Usage,
+    parts: Vec<PartialLanguageOutputPart>,
+    mut usage: crate::Usage,
 ) -> Option<PartialLanguageOutput> {
-    loop {
-        if let Ok(partial) = PartialLanguageOutput::new(parts.clone(), usage.clone()) {
-            return Some(partial);
+    usage.provider.clear();
+    let max_items = crate::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_COUNT_LIMIT;
+    let max_item_bytes = crate::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT;
+    let max_total_bytes = crate::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT;
+
+    let base_bytes = serde_json::to_vec(&serde_json::json!({
+        "content": [],
+        "usage": &usage,
+    }))
+    .ok()?
+    .len();
+    if base_bytes > max_total_bytes {
+        return None;
+    }
+
+    // Collect the longest fitting prefix in a single O(N) pass without repeated cloning.
+    let mut kept = Vec::with_capacity(parts.len().min(max_items));
+    let mut running_bytes = base_bytes;
+    for part in parts.into_iter().take(max_items) {
+        let Ok(encoded) = serde_json::to_vec(&part) else {
+            break;
+        };
+        let item_bytes = encoded.len();
+        if item_bytes > max_item_bytes {
+            break;
         }
-        if parts.is_empty() {
-            return PartialLanguageOutput::new(Vec::new(), usage).ok();
+        let extra = item_bytes + usize::from(!kept.is_empty());
+        if running_bytes.saturating_add(extra) > max_total_bytes {
+            break;
         }
-        parts.pop();
+        running_bytes += extra;
+        kept.push(part);
+    }
+
+    if let Ok(partial) = PartialLanguageOutput::new(kept, usage.clone()) {
+        Some(partial)
+    } else {
+        PartialLanguageOutput::new(Vec::new(), usage).ok()
     }
 }
 
+/// Strip a surrounding Markdown code fence (` ```<lang>\n...``` `) while keeping
+/// non-fenced text verbatim so incremental streaming and terminal responses match.
 fn strip_markdown_json_fence(input: &str) -> &str {
-    let trimmed = input.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = match rest.find('\n') {
-            Some(idx) => &rest[idx + 1..],
-            None => rest,
-        };
-        if let Some(body) = after_lang.strip_suffix("```") {
+    let trimmed_start = input.trim_start();
+    let Some(rest) = trimmed_start.strip_prefix("```") else {
+        return input;
+    };
+    let Some(newline_idx) = rest.find('\n') else {
+        // Incomplete opening fence line or single-line backticks with no newline.
+        if let Some(body) = rest.strip_suffix("```") {
             return body.trim();
         }
+        return input;
+    };
+    let body = &rest[newline_idx + 1..];
+    let trimmed_end = body.trim_end();
+    if let Some(without_close) = trimmed_end.strip_suffix("```") {
+        without_close.trim_end()
+    } else {
+        body
     }
-    trimmed
 }
 
 fn strip_partial_markdown_json_fence(input: &str) -> &str {
-    let trimmed = input.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = match rest.find('\n') {
-            Some(idx) => &rest[idx + 1..],
-            None => return "",
-        };
-        if let Some(body) = after_lang.strip_suffix("```") {
-            return body.trim();
-        }
-        return after_lang.trim_start();
+    let trimmed_start = input.trim_start();
+    let Some(rest) = trimmed_start.strip_prefix("```") else {
+        return input;
+    };
+    let Some(newline_idx) = rest.find('\n') else {
+        return "";
+    };
+    let body = &rest[newline_idx + 1..];
+    let trimmed_end = body.trim_end();
+    if let Some(without_close) = trimmed_end.strip_suffix("```") {
+        without_close.trim_end()
+    } else {
+        body
     }
-    trimmed
 }
 
 const MAX_FENCE_HEADER_BYTES: usize = 128;
@@ -1283,6 +1395,8 @@ enum FenceStripState {
     Leading,
     OpeningHeader,
     Body,
+    /// Closing ``` has been observed; buffer only trailing ASCII whitespace up to a hard cap.
+    ClosingWhitespace,
     PassThrough,
 }
 
@@ -1291,6 +1405,7 @@ struct StreamingFenceStripper {
     state: FenceStripState,
     buffer: String,
     trailer_holdback: String,
+    closing_whitespace: String,
 }
 
 impl StreamingFenceStripper {
@@ -1328,6 +1443,9 @@ impl StreamingFenceStripper {
             FenceStripState::Body => {
                 self.push_body(delta, &mut out);
             }
+            FenceStripState::ClosingWhitespace => {
+                self.push_closing_whitespace(delta, &mut out);
+            }
         }
         out
     }
@@ -1339,12 +1457,30 @@ impl StreamingFenceStripper {
             self.state = FenceStripState::Body;
             self.push_body(&body, out);
         } else if self.buffer.len() > MAX_FENCE_HEADER_BYTES {
-            // Not a standard fence header line; fall back to pass-through with restored fence.
             let mut raw = String::from("```");
             raw.push_str(&std::mem::take(&mut self.buffer));
             self.state = FenceStripState::PassThrough;
             out.push_str(&raw);
         }
+    }
+
+    fn push_closing_whitespace(&mut self, chunk: &str, out: &mut String) {
+        if chunk.bytes().all(|b| b.is_ascii_whitespace()) {
+            // Keep bounded whitespace only; extra trailing spaces after a closing fence
+            // are discarded if we finish in ClosingWhitespace.
+            if self.closing_whitespace.len() < MAX_FENCE_TRAILER_HOLDBACK_BYTES {
+                let take = (MAX_FENCE_TRAILER_HOLDBACK_BYTES - self.closing_whitespace.len())
+                    .min(chunk.len());
+                self.closing_whitespace.push_str(&chunk[..take]);
+            }
+            return;
+        }
+        // Non-whitespace arrived after ``` — it was NOT the final closing fence.
+        let mut restored = std::mem::take(&mut self.trailer_holdback);
+        restored.push_str(&std::mem::take(&mut self.closing_whitespace));
+        restored.push_str(chunk);
+        self.state = FenceStripState::Body;
+        self.push_body(&restored, out);
     }
 
     fn push_body(&mut self, chunk: &str, out: &mut String) {
@@ -1362,9 +1498,30 @@ impl StreamingFenceStripper {
             out.push_str(&self.trailer_holdback[..split_at]);
             self.trailer_holdback.drain(..split_at);
         }
-        if self.trailer_holdback.len() > MAX_FENCE_TRAILER_HOLDBACK_BYTES
-            && !self.trailer_holdback.contains("```")
-        {
+
+        // If a candidate closing ``` fence is followed only by ASCII whitespace,
+        // transition to ClosingWhitespace so arbitrarily long trailing whitespace stays O(1).
+        if let Some(fence_pos) = self.trailer_holdback.rfind("```") {
+            let after_fence = &self.trailer_holdback[fence_pos + 3..];
+            if after_fence.bytes().all(|b| b.is_ascii_whitespace()) {
+                let ws_keep = after_fence.len().min(MAX_FENCE_TRAILER_HOLDBACK_BYTES);
+                self.closing_whitespace = after_fence[..ws_keep].to_string();
+                self.trailer_holdback.truncate(fence_pos + 3);
+                if self.trailer_holdback.len() > MAX_FENCE_TRAILER_HOLDBACK_BYTES {
+                    let keep = self.trailer_holdback.len().saturating_sub(3);
+                    if keep > MAX_FENCE_TRAILER_HOLDBACK_BYTES.saturating_sub(3) {
+                        let flush = self.trailer_holdback.len() - 3;
+                        out.push_str(&self.trailer_holdback[..flush]);
+                        self.trailer_holdback.drain(..flush);
+                    }
+                }
+                self.state = FenceStripState::ClosingWhitespace;
+                return;
+            }
+        }
+
+        // Always enforce a strict hard cap on trailer_holdback in Body state.
+        if self.trailer_holdback.len() > MAX_FENCE_TRAILER_HOLDBACK_BYTES {
             let keep = trailing_prefix_len(&self.trailer_holdback, "```");
             let flush = self.trailer_holdback.len().saturating_sub(keep);
             if flush > 0 {
@@ -1383,7 +1540,7 @@ impl StreamingFenceStripper {
                 raw.push_str(&std::mem::take(&mut self.buffer));
                 strip_markdown_json_fence(&raw).to_string()
             }
-            FenceStripState::Body => {
+            FenceStripState::ClosingWhitespace | FenceStripState::Body => {
                 let tail = self.trailer_holdback.trim_end();
                 if let Some(before) = tail.strip_suffix("```") {
                     before.trim_end().to_string()
@@ -1813,5 +1970,254 @@ mod tests {
         }
         assert!(completed);
         assert_eq!(collected, "hello world");
+    }
+
+    #[tokio::test]
+    async fn middleware_preserves_tools_disabled_even_when_layer_replaces_call_options() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct InspectModel {
+            desc: ModelDescriptor,
+            saw_disabled: Arc<AtomicBool>,
+        }
+        impl Model for InspectModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.desc
+            }
+        }
+        #[async_trait]
+        impl LanguageModel for InspectModel {
+            async fn generate(
+                &self,
+                _request: LanguageRequest,
+                options: CallOptions,
+            ) -> Result<LanguageResponse, LanguageCallError> {
+                self.saw_disabled
+                    .store(options.tools_disabled(), Ordering::SeqCst);
+                Ok(LanguageResponse::new(
+                    crate::LanguageTermination::Completed(LanguageCompletionReason::Stop),
+                    vec![ContentPart::text("ok")],
+                    Usage::default(),
+                )
+                .unwrap())
+            }
+            async fn stream(
+                &self,
+                _request: LanguageRequest,
+                options: CallOptions,
+            ) -> Result<LanguageStream, Error> {
+                self.saw_disabled
+                    .store(options.tools_disabled(), Ordering::SeqCst);
+                Ok(established_stream(
+                    options.cancellation().child(),
+                    move |_| {
+                        async_stream::stream! {
+                            let resp = LanguageResponse::new(
+                                crate::LanguageTermination::Completed(LanguageCompletionReason::Stop),
+                                vec![ContentPart::text("ok")],
+                                Usage::default(),
+                            ).unwrap();
+                            yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                                response: Box::new(resp),
+                            }));
+                        }
+                    },
+                ))
+            }
+            fn supports_tool_suppression(&self) -> bool {
+                true
+            }
+        }
+
+        struct ReplacesOptionsMiddleware;
+        #[async_trait]
+        impl LanguageModelMiddleware for ReplacesOptionsMiddleware {
+            fn transform_request(
+                &self,
+                request: LanguageRequest,
+                _options: CallOptions,
+                _model: &ModelDescriptor,
+            ) -> Result<(LanguageRequest, CallOptions), Error> {
+                Ok((request, CallOptions::default()))
+            }
+        }
+
+        let desc = ModelDescriptor::new(
+            ProviderId::new("stub").unwrap(),
+            ModelId::new("m1").unwrap(),
+            ModelFamily::Language,
+        );
+        let saw_disabled = Arc::new(AtomicBool::new(false));
+        let wrapped = wrap_language_model(InspectModel {
+            desc: desc.clone(),
+            saw_disabled: Arc::clone(&saw_disabled),
+        })
+        .layer(ReplacesOptionsMiddleware);
+
+        assert!(wrapped.supports_tool_suppression());
+        wrapped
+            .generate(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default().with_tools_disabled(true),
+            )
+            .await
+            .unwrap();
+        assert!(saw_disabled.load(Ordering::SeqCst));
+
+        saw_disabled.store(false, Ordering::SeqCst);
+        let mut stream = wrapped
+            .stream(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default().with_tools_disabled(true),
+            )
+            .await
+            .unwrap();
+        while stream.next().await.is_some() {}
+        assert!(saw_disabled.load(Ordering::SeqCst));
+
+        // Also cover SimulateStreamingMiddleware (run_generate path).
+        saw_disabled.store(false, Ordering::SeqCst);
+        let simulated = wrap_language_model(InspectModel {
+            desc,
+            saw_disabled: Arc::clone(&saw_disabled),
+        })
+        .layer(ReplacesOptionsMiddleware)
+        .layer(SimulateStreamingMiddleware::new());
+        let mut stream = simulated
+            .stream(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default().with_tools_disabled(true),
+            )
+            .await
+            .unwrap();
+        while stream.next().await.is_some() {}
+        assert!(saw_disabled.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn extract_middlewares_transform_setup_error_partial_and_bound_open_parts() {
+        struct SetupPartialFailModel(ModelDescriptor);
+        impl Model for SetupPartialFailModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.0
+            }
+        }
+        #[async_trait]
+        impl LanguageModel for SetupPartialFailModel {
+            async fn generate(
+                &self,
+                _request: LanguageRequest,
+                _options: CallOptions,
+            ) -> Result<LanguageResponse, LanguageCallError> {
+                let partial = PartialLanguageOutput::new(
+                    vec![PartialLanguageOutputPart::Text {
+                        text: "<think>hidden</think>shown".to_string(),
+                    }],
+                    Usage::default(),
+                )
+                .unwrap();
+                Err(LanguageCallError::new(
+                    Error::new(ErrorKind::Unavailable, "boom"),
+                    Some(partial),
+                ))
+            }
+            async fn stream(
+                &self,
+                _request: LanguageRequest,
+                options: CallOptions,
+            ) -> Result<LanguageStream, Error> {
+                Ok(established_stream(
+                    options.cancellation().child(),
+                    move |_| {
+                        async_stream::stream! {
+                            for i in 0..=MAX_OPEN_TEXT_PARTS {
+                                yield Ok(LanguageStreamEvent::TextStart { id: format!("p{i}") });
+                            }
+                        }
+                    },
+                ))
+            }
+        }
+
+        let desc = ModelDescriptor::new(
+            ProviderId::new("stub").unwrap(),
+            ModelId::new("m2").unwrap(),
+            ModelFamily::Language,
+        );
+        // Outer ExtractReasoning + inner SimulateStreaming: generate fails with tagged partial!
+        let wrapped = wrap_language_model(SetupPartialFailModel(desc.clone()))
+            .layer(ExtractReasoningMiddleware::think())
+            .layer(SimulateStreamingMiddleware::new());
+        let err = wrapped
+            .stream(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        let partial = err.partial().expect("partial preserved on setup error");
+        assert_eq!(partial.output_text().as_deref(), Some("shown"));
+
+        // Exceeding MAX_OPEN_TEXT_PARTS produces a typed ResponseLimit failure terminal.
+        let capped = wrap_language_model(SetupPartialFailModel(desc))
+            .layer(ExtractReasoningMiddleware::think());
+        let mut stream = capped
+            .stream(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut saw_limit = false;
+        while let Some(event) = stream.next().await {
+            if let LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. }) = event {
+                assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+                saw_limit = true;
+            }
+        }
+        assert!(saw_limit);
+    }
+
+    #[test]
+    fn extract_json_fence_parity_and_bounded_trailing_whitespace() {
+        // Non-fenced JSON with whitespace stays verbatim in both modes.
+        let raw = "  {\"a\":1}  ";
+        assert_eq!(strip_markdown_json_fence(raw), raw);
+        let mut stripper = StreamingFenceStripper::default();
+        let mut streamed = stripper.push("  {\"a\"");
+        streamed.push_str(&stripper.push(":1}  "));
+        streamed.push_str(&stripper.finish());
+        assert_eq!(streamed, raw);
+
+        // Unclosed fence strips opening header consistently in both modes.
+        let unclosed = "```json\n{\"a\":1";
+        assert_eq!(strip_markdown_json_fence(unclosed), "{\"a\":1");
+        let mut stripper = StreamingFenceStripper::default();
+        let mut streamed = stripper.push("```json\n");
+        streamed.push_str(&stripper.push("{\"a\":1"));
+        streamed.push_str(&stripper.finish());
+        assert_eq!(streamed, "{\"a\":1");
+
+        // Long trailing whitespace after closing fence stays bounded and strips cleanly.
+        let mut stripper = StreamingFenceStripper::default();
+        let mut streamed = stripper.push("```json\n{\"a\":1}\n```");
+        for _ in 0..20 {
+            streamed.push_str(&stripper.push("        "));
+        }
+        assert!(stripper.closing_whitespace.len() <= MAX_FENCE_TRAILER_HOLDBACK_BYTES);
+        streamed.push_str(&stripper.finish());
+        assert_eq!(streamed, "{\"a\":1}");
+
+        // O(N) partial truncation handles > 128 items cleanly.
+        let many: Vec<_> = (0..300)
+            .map(|i| PartialLanguageOutputPart::Text {
+                text: format!("seg-{i}"),
+            })
+            .collect();
+        let partial = rebuild_bounded_partial(many, Usage::default()).unwrap();
+        assert_eq!(
+            partial.content().len(),
+            crate::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_COUNT_LIMIT
+        );
     }
 }

@@ -40,7 +40,7 @@ pub use siumai_server as server;
 #[cfg(feature = "runtime")]
 pub mod __private {
     pub use siumai_runtime;
-    pub use siumai_runtime::__private::{schemars, serde, serde_json};
+    pub use siumai_runtime::__private::{IntoToolResult, ToolReturn, schemars, serde, serde_json};
 }
 
 pub use self::embedding::{EmbedResult, EmbeddingModelSource, embed_many, embed_text};

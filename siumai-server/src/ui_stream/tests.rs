@@ -312,7 +312,8 @@ fn inline_data_urls_decode_to_bytes_and_http_urls_stay_urls() {
     let messages: Vec<UiMessage> = serde_json::from_value(json!([
         {"id": "u1", "role": "user", "parts": [
             {"type": "file", "mediaType": "text/plain", "url": "data:text/plain,hello%20world"},
-            {"type": "file", "mediaType": "image/png", "url": "https://cdn.example.test/pic.png"}
+            {"type": "file", "mediaType": "image/png", "url": "https://cdn.example.test/pic.png"},
+            {"type": "file", "mediaType": "application/octet-stream", "url": "data:application/octet-stream;base64,%2Bw%3D%3D"}
         ]}
     ]))
     .unwrap();
@@ -328,6 +329,12 @@ fn inline_data_urls_decode_to_bytes_and_http_urls_stay_urls() {
         ContentPart::Media(media)
             if media.media_type == "image/png"
                 && media.data == MediaData::Url("https://cdn.example.test/pic.png".to_owned())
+    ));
+    assert!(matches!(
+        converted[0].content()[2].content(),
+        ContentPart::Media(media)
+            if media.media_type == "application/octet-stream"
+                && media.data == MediaData::Bytes(bytes::Bytes::from_static(&[0xfb]))
     ));
 
     // Reject mismatched media type and invalid base64.

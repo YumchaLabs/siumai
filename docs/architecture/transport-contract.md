@@ -57,11 +57,11 @@ forward proxy for a public HTTPS provider origin. A public proxy must use HTTPS.
 granted local proxy may use HTTP or HTTPS, but a cleartext proxy cannot carry Basic credentials.
 
 Callers needing custom TLS roots, mTLS identity, or pool tuning while keeping Siumai's
-security invariants intact should use `ProviderHttpTransportSettings::with_client_customizer(...)`,
-which runs before Siumai applies `.redirect(Policy::none())`, `.referer(false)`,
-`.retry(never())`, proxy routing, and DNS/peer guards. An unmanaged prebuilt
-`reqwest::Client` via `with_custom_client(...)` cannot be combined with `Direct`
-(`strict_direct()`), `TrustedConnect`, or `with_client_customizer(...)`.
+security invariants intact should use `ProviderHttpTransportSettings::with_tls_config(HttpClientTlsConfig)`,
+which exposes only safe TLS and connection-pool options so DNS resolution, `.redirect(Policy::none())`,
+`.referer(false)`, `.retry(never())`, and proxy routing remain structurally unbypassable.
+An unmanaged prebuilt `reqwest::Client` via `with_custom_client(...)` cannot be combined with
+`Direct` (`strict_direct()`), `TrustedConnect`, or `with_tls_config(...)`.
 
 ## Provider-Author Transport Assembly
 

@@ -237,8 +237,8 @@ impl ProviderTransportBuilder {
                 self.http_transport_settings.read_timeout(),
                 limits,
             );
-            if let Some(customizer) = self.http_transport_settings.client_customizer() {
-                builder = customizer(builder);
+            if let Some(tls_config) = self.http_transport_settings.tls_config() {
+                builder = tls_config.apply_to(builder);
             }
             HttpRouteReqwestClient::build(
                 self.http_transport_settings.route(),
@@ -1185,11 +1185,35 @@ struct ProxyEnvSnapshot {
 
 impl ProxyEnvSnapshot {
     fn from_process_env() -> Self {
+        let is_cgi = std::env::var_os("REQUEST_METHOD").is_some();
+        Self::from_lookup(is_cgi, |name| std::env::var(name).ok())
+    }
+
+    /// Capture proxy settings using `hyper-util` / RFC 3875 CGI (`httpoxy`) protection:
+    /// when `REQUEST_METHOD` is set, untrusted `HTTP_PROXY` is ignored for HTTP targets
+    /// and only `CGI_HTTP_PROXY` (if present) is honored.
+    fn from_lookup(is_cgi: bool, mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        let mut read_first = |names: &[&str]| -> Option<String> {
+            for name in names {
+                if let Some(value) = lookup(name) {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            None
+        };
+        let http_proxy = if is_cgi {
+            read_first(&["CGI_HTTP_PROXY"])
+        } else {
+            read_first(&["HTTP_PROXY", "http_proxy"])
+        };
         Self {
-            http_proxy: read_non_empty_env(&["HTTP_PROXY", "http_proxy"]),
-            https_proxy: read_non_empty_env(&["HTTPS_PROXY", "https_proxy"]),
-            all_proxy: read_non_empty_env(&["ALL_PROXY", "all_proxy"]),
-            no_proxy: read_non_empty_env(&["NO_PROXY", "no_proxy"]),
+            http_proxy,
+            https_proxy: read_first(&["HTTPS_PROXY", "https_proxy"]),
+            all_proxy: read_first(&["ALL_PROXY", "all_proxy"]),
+            no_proxy: read_first(&["NO_PROXY", "no_proxy"]),
         }
     }
 
@@ -1205,18 +1229,6 @@ impl ProxyEnvSnapshot {
             _ => self.all_proxy.as_deref(),
         }
     }
-}
-
-fn read_non_empty_env(names: &[&str]) -> Option<String> {
-    for name in names {
-        if let Ok(value) = std::env::var(name) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn matches_no_proxy(no_proxy: &str, target: &reqwest::Url) -> bool {
@@ -1235,9 +1247,10 @@ fn matches_no_proxy(no_proxy: &str, target: &reqwest::Url) -> bool {
             return true;
         }
         if let Some((cidr_ip, prefix_str)) = entry.split_once('/') {
+            let cidr_clean = cidr_ip.trim_start_matches('[').trim_end_matches(']');
             if let (Some(ip), Ok(net_ip), Ok(prefix)) = (
                 target_ip,
-                cidr_ip.parse::<std::net::IpAddr>(),
+                cidr_clean.parse::<std::net::IpAddr>(),
                 prefix_str.parse::<u8>(),
             ) && ip_in_cidr(ip, net_ip, prefix)
             {
@@ -1257,6 +1270,12 @@ fn matches_no_proxy(no_proxy: &str, target: &reqwest::Url) -> bool {
             .trim_start_matches('.')
             .to_ascii_lowercase();
         if normalized.is_empty() {
+            continue;
+        }
+        if let (Some(ip), Ok(pattern_ip)) = (target_ip, normalized.parse::<std::net::IpAddr>()) {
+            if ip == pattern_ip {
+                return true;
+            }
             continue;
         }
         if target_host == normalized {
@@ -2360,14 +2379,14 @@ mod trusted_connect_tls_tests {
         );
         assert_eq!(
             ProviderHttpTransportSettings::strict_direct()
-                .with_client_customizer(|builder| builder)
+                .with_tls_config(crate::HttpClientTlsConfig::new())
                 .unwrap()
                 .with_custom_client(raw_client)
                 .unwrap_err(),
-            TransportConfigError::CustomClientConflictsWithCustomizer
+            TransportConfigError::CustomClientConflictsWithTlsConfig
         );
 
-        // Even if a client customizer tries to enable redirects, transport enforces Policy::none().
+        // HttpClientTlsConfig preserves Policy::none() and never follows redirects.
         let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let redirect_addr = redirect_listener.local_addr().unwrap();
         let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2384,7 +2403,9 @@ mod trusted_connect_tls_tests {
         });
 
         let settings = ProviderHttpTransportSettings::strict_direct()
-            .with_client_customizer(|builder| builder.redirect(redirect::Policy::limited(10)))
+            .with_tls_config(
+                crate::HttpClientTlsConfig::new().with_pool_idle_timeout(Duration::from_secs(30)),
+            )
             .unwrap();
         let endpoint =
             EndpointConfig::local_explicit(format!("http://127.0.0.1:{}/v1", redirect_addr.port()))
@@ -2441,5 +2462,62 @@ mod trusted_connect_tls_tests {
         );
         assert!(EndpointConfig::public_or_loopback("http://localhost.evil.test/v1").is_err());
         assert!(EndpointConfig::public_or_loopback("http://user:pass@127.0.0.1:11434/v1").is_err());
+    }
+
+    #[test]
+    fn system_proxy_cgi_guard_and_ipv6_no_proxy_matching() {
+        // In CGI environments (REQUEST_METHOD set), untrusted HTTP_PROXY is ignored for HTTP.
+        let cgi_env = ProxyEnvSnapshot::from_lookup(true, |name| match name {
+            "HTTP_PROXY" | "http_proxy" => Some("http://attacker.example:8080".to_string()),
+            "HTTPS_PROXY" => Some("http://trusted-https-proxy:8080".to_string()),
+            _ => None,
+        });
+        let http_target = reqwest::Url::parse("http://api.example.com/v1").unwrap();
+        let https_target = reqwest::Url::parse("https://api.example.com/v1").unwrap();
+        assert_eq!(cgi_env.resolve_proxy_for(&http_target), None);
+        assert_eq!(
+            cgi_env.resolve_proxy_for(&https_target),
+            Some("http://trusted-https-proxy:8080")
+        );
+
+        let cgi_explicit = ProxyEnvSnapshot::from_lookup(true, |name| match name {
+            "HTTP_PROXY" => Some("http://attacker.example:8080".to_string()),
+            "CGI_HTTP_PROXY" => Some("http://deploy-proxy:8080".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            cgi_explicit.resolve_proxy_for(&http_target),
+            Some("http://deploy-proxy:8080")
+        );
+
+        // NO_PROXY matches expanded IPv6 against compressed ::1 (with and without brackets/port).
+        let ipv6_target = reqwest::Url::parse("http://[::1]:11434/v1").unwrap();
+        for no_proxy in [
+            "0:0:0:0:0:0:0:1",
+            "[0:0:0:0:0:0:0:1]:11434",
+            "::1",
+            "[::1]:11434",
+        ] {
+            let env = ProxyEnvSnapshot {
+                http_proxy: Some("http://127.0.0.1:10809".to_string()),
+                no_proxy: Some(no_proxy.to_string()),
+                ..ProxyEnvSnapshot::default()
+            };
+            assert_eq!(
+                env.resolve_proxy_for(&ipv6_target),
+                None,
+                "expected NO_PROXY={no_proxy} to match {ipv6_target}"
+            );
+        }
+        // Mismatched port in NO_PROXY does not match.
+        let wrong_port = ProxyEnvSnapshot {
+            http_proxy: Some("http://127.0.0.1:10809".to_string()),
+            no_proxy: Some("[0:0:0:0:0:0:0:1]:9999".to_string()),
+            ..ProxyEnvSnapshot::default()
+        };
+        assert_eq!(
+            wrong_port.resolve_proxy_for(&ipv6_target),
+            Some("http://127.0.0.1:10809")
+        );
     }
 }
