@@ -1,0 +1,143 @@
+#![cfg(feature = "openai-sse")]
+#![deny(unsafe_code)]
+
+use futures::{TryStreamExt, stream};
+use serde_json::{Value, json};
+use siumai_core::stream::established_stream;
+use siumai_core::{
+    Cancellation, Error, ErrorKind, LanguageCompletionReason, LanguageResponse,
+    LanguageStreamEvent, ModelId, StreamTerminal, Usage,
+};
+use siumai_server::encode_language_stream_as_openai_sse;
+
+fn completed() -> LanguageStreamEvent {
+    let response =
+        LanguageResponse::completed(Vec::new(), LanguageCompletionReason::Stop, Usage::default())
+            .unwrap()
+            .with_id("chatcmpl-0")
+            .with_model(ModelId::new("upstream-model").unwrap());
+    LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+        response: Box::new(response),
+    })
+}
+
+fn decode_frame(frame: &[u8]) -> Value {
+    serde_json::from_slice(
+        frame
+            .strip_prefix(b"data: ")
+            .unwrap()
+            .strip_suffix(b"\n\n")
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn canonical_stream_without_a_start_event_uses_the_public_model() {
+    let source = established_stream(Cancellation::new(), |_| stream::iter([Ok(completed())]));
+    let frames: Vec<_> = encode_language_stream_as_openai_sse(source, "public-model")
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        decode_frame(&frames[0]),
+        json!({
+            "id": "chatcmpl-0", "object": "chat.completion.chunk", "model": "public-model",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}],
+        })
+    );
+    assert_eq!(
+        decode_frame(&frames[1])["choices"][0]["finish_reason"],
+        "stop"
+    );
+    assert_eq!(frames[2], &b"data: [DONE]\n\n"[..]);
+}
+
+#[tokio::test]
+async fn openai_error_frames_redact_provider_diagnostics() {
+    let source = established_stream(Cancellation::new(), |_| {
+        stream::iter([
+            Ok(LanguageStreamEvent::Started {
+                id: Some("chatcmpl-0".to_owned()),
+                model: None,
+            }),
+            Err(Error::new(ErrorKind::Provider, "PRIVATE_PROVIDER_MESSAGE")
+                .with_source(std::io::Error::other("PRIVATE_SOURCE"))),
+        ])
+    });
+    let frames: Vec<_> = encode_language_stream_as_openai_sse(source, "public-model")
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        decode_frame(&frames[1]),
+        json!({"error": {
+            "message": "language stream failed", "type": "stream_error", "code": "provider_error",
+        }})
+    );
+    assert_eq!(frames[2], &b"data: [DONE]\n\n"[..]);
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn axum_response_emits_codec_frames_and_done() {
+    use axum::http::{StatusCode, header};
+    use http_body_util::BodyExt;
+    use siumai_protocol_openai::chat_completions::ChatCompletionsSseEncoder;
+    use siumai_server::into_openai_chat_sse_response;
+
+    let events = || {
+        [
+            LanguageStreamEvent::Started {
+                id: Some("chatcmpl-0".to_owned()),
+                model: Some(ModelId::new("upstream-model").unwrap()),
+            },
+            LanguageStreamEvent::TextStart {
+                id: "text-0".to_owned(),
+            },
+            LanguageStreamEvent::TextDelta {
+                id: "text-0".to_owned(),
+                delta: "Hello".to_owned(),
+            },
+            LanguageStreamEvent::TextEnd {
+                id: "text-0".to_owned(),
+            },
+            completed(),
+        ]
+    };
+    let mut encoder = ChatCompletionsSseEncoder::new();
+    let expected: Vec<u8> = events()
+        .iter()
+        .flat_map(|event| encoder.encode(event).unwrap())
+        .flat_map(|frame| frame.into_iter())
+        .collect();
+    let source = established_stream(Cancellation::new(), |_| stream::iter(events().map(Ok)));
+
+    let response = into_openai_chat_sse_response(source, "upstream-model");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream; charset=utf-8"
+    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.as_ref(), expected);
+    let body = std::str::from_utf8(&bytes).unwrap();
+    let chunks: Vec<_> = body
+        .strip_suffix("data: [DONE]\n\n")
+        .unwrap()
+        .split_terminator("\n\n")
+        .map(|frame| serde_json::from_str::<Value>(frame.strip_prefix("data: ").unwrap()).unwrap())
+        .collect();
+    assert_eq!(chunks.len(), 3);
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk["object"] == "chat.completion.chunk")
+    );
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    assert_eq!(chunks[1]["choices"][0]["delta"]["content"], "Hello");
+    assert_eq!(chunks[2]["choices"][0]["finish_reason"], "stop");
+}

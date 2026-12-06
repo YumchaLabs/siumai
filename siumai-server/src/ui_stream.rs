@@ -1,0 +1,435 @@
+//! Vercel AI SDK UI Message Stream Protocol v1 for `useChat`.
+
+use std::fmt;
+use std::io::{self, Write};
+use std::pin::Pin;
+
+use futures::{Stream, StreamExt};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use siumai_core::{
+    ExecutionOwner, LanguageCompletionReason, LanguageIncompleteReason, LanguageTermination,
+    ToolOutcome, ToolResult,
+};
+use siumai_runtime::{StreamPart, StreamText};
+
+use crate::DEFAULT_SSE_EVENT_LIMIT_BYTES;
+
+mod messages;
+#[cfg(test)]
+mod tests;
+
+pub use messages::{
+    UiMessage, UiMessageError, UiMessagePart, UiMessageRole, UiToolState,
+    convert_ui_messages_to_model_messages,
+};
+
+pub const UI_MESSAGE_STREAM_HEADER: &str = "x-vercel-ai-ui-message-stream";
+pub const UI_MESSAGE_STREAM_VERSION: &str = "v1";
+pub const UI_MESSAGE_STREAM_DONE: &str = "data: [DONE]\n\n";
+
+const MAX_JSON_DEPTH: usize = 128;
+const TOOL_EXECUTION_FAILED_TEXT: &str = "The tool execution failed.";
+
+/// A downstream UI chunk. Its diagnostic representation shows the variant name.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum UiMessageChunk {
+    Start {
+        #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(
+            rename = "messageMetadata",
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        message_metadata: Option<Value>,
+    },
+    StartStep,
+    TextStart {
+        id: String,
+    },
+    TextDelta {
+        id: String,
+        delta: String,
+    },
+    TextEnd {
+        id: String,
+    },
+    ReasoningStart {
+        id: String,
+    },
+    ReasoningDelta {
+        id: String,
+        delta: String,
+    },
+    ReasoningEnd {
+        id: String,
+    },
+    ToolInputStart {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        #[serde(rename = "toolName")]
+        tool_name: String,
+        #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
+        provider_executed: Option<bool>,
+    },
+    ToolInputDelta {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        #[serde(rename = "inputTextDelta")]
+        input_text_delta: String,
+    },
+    ToolInputAvailable {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        #[serde(rename = "toolName")]
+        tool_name: String,
+        input: Value,
+        #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
+        provider_executed: Option<bool>,
+    },
+    ToolOutputAvailable {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        output: Value,
+        #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
+        provider_executed: Option<bool>,
+    },
+    ToolOutputError {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        #[serde(rename = "errorText")]
+        error_text: String,
+        #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
+        provider_executed: Option<bool>,
+    },
+    ToolOutputDenied {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+    },
+    SourceUrl {
+        #[serde(rename = "sourceId")]
+        source_id: String,
+        url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    FinishStep,
+    Finish {
+        #[serde(rename = "finishReason", skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<String>,
+        #[serde(
+            rename = "messageMetadata",
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        message_metadata: Option<Value>,
+    },
+    Error {
+        #[serde(rename = "errorText")]
+        error_text: String,
+    },
+}
+
+impl fmt::Debug for UiMessageChunk {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Start { .. } => "Start",
+            Self::StartStep => "StartStep",
+            Self::TextStart { .. } => "TextStart",
+            Self::TextDelta { .. } => "TextDelta",
+            Self::TextEnd { .. } => "TextEnd",
+            Self::ReasoningStart { .. } => "ReasoningStart",
+            Self::ReasoningDelta { .. } => "ReasoningDelta",
+            Self::ReasoningEnd { .. } => "ReasoningEnd",
+            Self::ToolInputStart { .. } => "ToolInputStart",
+            Self::ToolInputDelta { .. } => "ToolInputDelta",
+            Self::ToolInputAvailable { .. } => "ToolInputAvailable",
+            Self::ToolOutputAvailable { .. } => "ToolOutputAvailable",
+            Self::ToolOutputError { .. } => "ToolOutputError",
+            Self::ToolOutputDenied { .. } => "ToolOutputDenied",
+            Self::SourceUrl { .. } => "SourceUrl",
+            Self::FinishStep => "FinishStep",
+            Self::Finish { .. } => "Finish",
+            Self::Error { .. } => "Error",
+        })
+    }
+}
+
+/// Values published in the opening UI message chunk.
+#[derive(Clone, Default)]
+pub struct UiStreamOptions {
+    pub message_id: Option<String>,
+    pub message_metadata: Option<Value>,
+}
+
+impl fmt::Debug for UiStreamOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UiStreamOptions")
+            .field("has_message_id", &self.message_id.is_some())
+            .field("has_message_metadata", &self.message_metadata.is_some())
+            .finish()
+    }
+}
+
+/// Encode one JSON `data:` frame under the server's default SSE event limit.
+pub fn encode_ui_message_chunk_sse(chunk: &UiMessageChunk) -> Result<String, serde_json::Error> {
+    let mut frame = b"data: ".to_vec();
+    let limit = DEFAULT_SSE_EVENT_LIMIT_BYTES - frame.len() - b"\n\n".len();
+    let json_payload = match chunk {
+        UiMessageChunk::Start {
+            message_metadata, ..
+        }
+        | UiMessageChunk::Finish {
+            message_metadata, ..
+        } => message_metadata.as_ref(),
+        UiMessageChunk::ToolInputAvailable { input, .. } => Some(input),
+        UiMessageChunk::ToolOutputAvailable { output, .. } => Some(output),
+        _ => None,
+    };
+    let mut value_limit = limit;
+    if let Some(value) = json_payload
+        && !json_value_within_limits(value, &mut value_limit, 0)
+    {
+        return Err(serde_json::Error::io(io::Error::other(
+            "UI message chunk exceeded the JSON limits",
+        )));
+    }
+    write_bounded_json(chunk, &mut frame, limit)?;
+    frame.extend_from_slice(b"\n\n");
+    String::from_utf8(frame)
+        .map_err(|_| serde_json::Error::io(io::Error::other("UI message chunk was not UTF-8")))
+}
+
+/// Project the runtime's full stream into UI chunks on the same cursor.
+///
+/// The last completed step supplies the finish reason. Usage and citations
+/// without a URL have no chunk in this projection.
+pub fn project_stream_text_to_ui_chunks<O: Send + 'static>(
+    mut stream: StreamText<O>,
+    options: UiStreamOptions,
+) -> Pin<Box<dyn Stream<Item = UiMessageChunk> + Send>> {
+    Box::pin(async_stream::stream! {
+        yield UiMessageChunk::Start {
+            message_id: options.message_id,
+            message_metadata: options.message_metadata,
+        };
+        let mut parts = std::pin::pin!(stream.full_stream());
+        let mut finish_reason = None;
+
+        while let Some(part) = parts.next().await {
+            let chunk = match part {
+                StreamPart::StepStart { .. } => {
+                    finish_reason = None;
+                    UiMessageChunk::StartStep
+                }
+                StreamPart::TextStart { id } => UiMessageChunk::TextStart { id },
+                StreamPart::TextDelta { id, delta } => UiMessageChunk::TextDelta { id, delta },
+                StreamPart::TextEnd { id } => UiMessageChunk::TextEnd { id },
+                StreamPart::ReasoningStart { id } => UiMessageChunk::ReasoningStart { id },
+                StreamPart::ReasoningDelta { id, delta } => UiMessageChunk::ReasoningDelta { id, delta },
+                StreamPart::ReasoningEnd { id } => UiMessageChunk::ReasoningEnd { id },
+                StreamPart::ToolInputStart { id, name, owner } => UiMessageChunk::ToolInputStart {
+                    tool_call_id: id,
+                    tool_name: name,
+                    provider_executed: provider_executed(&owner),
+                },
+                StreamPart::ToolInputDelta { id, delta } => UiMessageChunk::ToolInputDelta {
+                    tool_call_id: id,
+                    input_text_delta: delta,
+                },
+                StreamPart::ToolCall(call) => {
+                    let call = call.into_parts();
+                    UiMessageChunk::ToolInputAvailable {
+                        tool_call_id: call.id,
+                        tool_name: call.name,
+                        input: call.input.into_value(),
+                        provider_executed: provider_executed(&call.owner),
+                    }
+                }
+                StreamPart::ToolResult(result) => tool_result_chunk(result),
+                StreamPart::Citation(citation) => {
+                    let Some(url) = citation.url else { continue };
+                    UiMessageChunk::SourceUrl {
+                        source_id: citation.source_id,
+                        url,
+                        title: citation.title,
+                    }
+                }
+                StreamPart::StepFinish { record, .. } => {
+                    finish_reason = Some(ui_finish_reason(record.response().termination()));
+                    UiMessageChunk::FinishStep
+                }
+                StreamPart::Error(_) => {
+                    yield stream_error_chunk();
+                    return;
+                }
+                _ => continue,
+            };
+            yield chunk;
+        }
+
+        yield match finish_reason {
+            Some(reason) => UiMessageChunk::Finish {
+                finish_reason: Some(reason.to_owned()),
+                message_metadata: None,
+            },
+            None => stream_error_chunk(),
+        };
+    })
+}
+
+/// Stream a runtime response to `useChat` using the default message options.
+#[cfg(feature = "axum")]
+pub fn into_ui_message_sse_response<O: Send + 'static>(
+    stream: StreamText<O>,
+) -> axum::response::Response {
+    into_ui_message_sse_response_with_options(stream, UiStreamOptions::default())
+}
+
+/// Stream a runtime response to `useChat` with an optional message ID and metadata.
+#[cfg(feature = "axum")]
+pub fn into_ui_message_sse_response_with_options<O: Send + 'static>(
+    stream: StreamText<O>,
+    options: UiStreamOptions,
+) -> axum::response::Response {
+    use std::convert::Infallible;
+
+    use axum::{body::Body, http::HeaderValue};
+
+    let mut chunks = project_stream_text_to_ui_chunks(stream, options);
+    let frames = async_stream::stream! {
+        while let Some(chunk) = chunks.next().await {
+            match encode_ui_message_chunk_sse(&chunk) {
+                Ok(frame) => yield Ok::<_, Infallible>(frame),
+                Err(_) => {
+                    yield Ok(concat!(
+                        "data: ",
+                        r#"{"type":"error","errorText":"The response could not be encoded."}"#,
+                        "\n\n"
+                    ).to_owned());
+                    break;
+                }
+            }
+        }
+        yield Ok(UI_MESSAGE_STREAM_DONE.to_owned());
+    };
+    let mut response = crate::axum::data_sse_response(Body::from_stream(frames));
+    response.headers_mut().insert(
+        UI_MESSAGE_STREAM_HEADER,
+        HeaderValue::from_static(UI_MESSAGE_STREAM_VERSION),
+    );
+    response
+}
+
+fn provider_executed(owner: &ExecutionOwner) -> Option<bool> {
+    match owner {
+        ExecutionOwner::Local => Some(false),
+        ExecutionOwner::Provider { .. } => Some(true),
+        _ => None,
+    }
+}
+
+fn tool_result_chunk(result: ToolResult) -> UiMessageChunk {
+    let tool_call_id = result.call_id;
+    match result.outcome {
+        ToolOutcome::Success { value } => UiMessageChunk::ToolOutputAvailable {
+            tool_call_id,
+            output: value,
+            provider_executed: None,
+        },
+        ToolOutcome::Denied { .. } => UiMessageChunk::ToolOutputDenied { tool_call_id },
+        _ => UiMessageChunk::ToolOutputError {
+            tool_call_id,
+            error_text: TOOL_EXECUTION_FAILED_TEXT.to_owned(),
+            provider_executed: None,
+        },
+    }
+}
+
+fn stream_error_chunk() -> UiMessageChunk {
+    UiMessageChunk::Error {
+        error_text: "The response stream failed.".to_owned(),
+    }
+}
+
+fn ui_finish_reason(reason: &LanguageTermination) -> &'static str {
+    match reason {
+        LanguageTermination::Completed(LanguageCompletionReason::Stop) => "stop",
+        LanguageTermination::Completed(LanguageCompletionReason::ToolCalls) => "tool-calls",
+        LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens) => "length",
+        LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter) => {
+            "content-filter"
+        }
+        _ => "other",
+    }
+}
+
+fn deserialize_present_json<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+fn write_bounded_json(
+    value: &(impl Serialize + ?Sized),
+    output: impl Write,
+    limit: usize,
+) -> Result<(), serde_json::Error> {
+    struct LimitedWriter<W> {
+        output: W,
+        remaining: usize,
+    }
+
+    impl<W: Write> Write for LimitedWriter<W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.remaining {
+                return Err(io::Error::other("UI message JSON exceeded its byte limit"));
+            }
+            let written = self.output.write(bytes)?;
+            self.remaining -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+
+    serde_json::to_writer(
+        LimitedWriter {
+            output,
+            remaining: limit,
+        },
+        value,
+    )
+}
+
+// Count a lower bound on the bytes while checking the depth before using serde_json's serializer.
+fn json_value_within_limits(value: &Value, remaining: &mut usize, depth: usize) -> bool {
+    if depth >= MAX_JSON_DEPTH || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    match value {
+        Value::String(text) => {
+            let Some(remaining_bytes) = remaining.checked_sub(text.len()) else {
+                return false;
+            };
+            *remaining = remaining_bytes;
+            true
+        }
+        Value::Array(values) => values
+            .iter()
+            .all(|value| json_value_within_limits(value, remaining, depth + 1)),
+        Value::Object(values) => values
+            .values()
+            .all(|value| json_value_within_limits(value, remaining, depth + 1)),
+        _ => true,
+    }
+}

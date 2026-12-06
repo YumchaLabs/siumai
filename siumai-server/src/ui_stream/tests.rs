@@ -1,0 +1,308 @@
+use serde_json::json;
+use siumai_core::{ContentPart, MediaData, Message, MessageRole};
+
+use super::*;
+
+#[test]
+fn every_chunk_matches_the_v1_sse_schema() {
+    let id = || "part-1".to_owned();
+    let call_id = || "call-1".to_owned();
+    let tool_name = || "lookup".to_owned();
+    let cases = [
+        (
+            UiMessageChunk::Start {
+                message_id: Some("msg-1".to_owned()),
+                message_metadata: Some(json!({"version": 1})),
+            },
+            json!({"type": "start", "messageId": "msg-1", "messageMetadata": {"version": 1}}),
+        ),
+        (UiMessageChunk::StartStep, json!({"type": "start-step"})),
+        (
+            UiMessageChunk::TextStart { id: id() },
+            json!({"type": "text-start", "id": "part-1"}),
+        ),
+        (
+            UiMessageChunk::TextDelta {
+                id: id(),
+                delta: "line one\nline two".to_owned(),
+            },
+            json!({"type": "text-delta", "id": "part-1", "delta": "line one\nline two"}),
+        ),
+        (
+            UiMessageChunk::TextEnd { id: id() },
+            json!({"type": "text-end", "id": "part-1"}),
+        ),
+        (
+            UiMessageChunk::ReasoningStart { id: id() },
+            json!({"type": "reasoning-start", "id": "part-1"}),
+        ),
+        (
+            UiMessageChunk::ReasoningDelta {
+                id: id(),
+                delta: "considering".to_owned(),
+            },
+            json!({"type": "reasoning-delta", "id": "part-1", "delta": "considering"}),
+        ),
+        (
+            UiMessageChunk::ReasoningEnd { id: id() },
+            json!({"type": "reasoning-end", "id": "part-1"}),
+        ),
+        (
+            UiMessageChunk::ToolInputStart {
+                tool_call_id: call_id(),
+                tool_name: tool_name(),
+                provider_executed: Some(true),
+            },
+            json!({"type": "tool-input-start", "toolCallId": "call-1", "toolName": "lookup", "providerExecuted": true}),
+        ),
+        (
+            UiMessageChunk::ToolInputDelta {
+                tool_call_id: call_id(),
+                input_text_delta: "{".to_owned(),
+            },
+            json!({"type": "tool-input-delta", "toolCallId": "call-1", "inputTextDelta": "{"}),
+        ),
+        (
+            UiMessageChunk::ToolInputAvailable {
+                tool_call_id: call_id(),
+                tool_name: tool_name(),
+                input: json!({"city": "Oslo"}),
+                provider_executed: Some(false),
+            },
+            json!({"type": "tool-input-available", "toolCallId": "call-1", "toolName": "lookup", "input": {"city": "Oslo"}, "providerExecuted": false}),
+        ),
+        (
+            UiMessageChunk::ToolOutputAvailable {
+                tool_call_id: call_id(),
+                output: json!({"found": true}),
+                provider_executed: None,
+            },
+            json!({"type": "tool-output-available", "toolCallId": "call-1", "output": {"found": true}}),
+        ),
+        (
+            UiMessageChunk::ToolOutputError {
+                tool_call_id: call_id(),
+                error_text: "Tool failed".to_owned(),
+                provider_executed: Some(false),
+            },
+            json!({"type": "tool-output-error", "toolCallId": "call-1", "errorText": "Tool failed", "providerExecuted": false}),
+        ),
+        (
+            UiMessageChunk::ToolOutputDenied {
+                tool_call_id: call_id(),
+            },
+            json!({"type": "tool-output-denied", "toolCallId": "call-1"}),
+        ),
+        (
+            UiMessageChunk::SourceUrl {
+                source_id: "source-1".to_owned(),
+                url: "https://example.test/article".to_owned(),
+                title: Some("Article".to_owned()),
+            },
+            json!({"type": "source-url", "sourceId": "source-1", "url": "https://example.test/article", "title": "Article"}),
+        ),
+        (UiMessageChunk::FinishStep, json!({"type": "finish-step"})),
+        (
+            UiMessageChunk::Finish {
+                finish_reason: Some("tool-calls".to_owned()),
+                message_metadata: Some(Value::Null),
+            },
+            json!({"type": "finish", "finishReason": "tool-calls", "messageMetadata": null}),
+        ),
+        (
+            UiMessageChunk::Error {
+                error_text: "Stream failed".to_owned(),
+            },
+            json!({"type": "error", "errorText": "Stream failed"}),
+        ),
+    ];
+
+    for (chunk, expected) in cases {
+        assert_eq!(
+            encode_ui_message_chunk_sse(&chunk).unwrap(),
+            format!("data: {expected}\n\n")
+        );
+        assert_eq!(
+            serde_json::from_value::<UiMessageChunk>(expected).unwrap(),
+            chunk
+        );
+    }
+}
+
+#[test]
+fn ui_chunk_omits_unset_fields_and_bounds_escaped_frames() {
+    for json in [r#"{"type":"start"}"#, r#"{"type":"finish"}"#] {
+        let chunk: UiMessageChunk = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            encode_ui_message_chunk_sse(&chunk).unwrap(),
+            format!("data: {json}\n\n")
+        );
+    }
+
+    let oversized = UiMessageChunk::TextDelta {
+        id: "part-1".to_owned(),
+        delta: "\n".repeat(DEFAULT_SSE_EVENT_LIMIT_BYTES / 2),
+    };
+    assert!(encode_ui_message_chunk_sse(&oversized).unwrap_err().is_io());
+}
+
+#[test]
+fn tool_failures_and_chunk_debug_redact_payloads() {
+    let marker = "PRIVATE_TOOL_DIAGNOSTIC";
+    let result = |outcome| ToolResult {
+        call_id: "call-1".to_owned(),
+        name: "lookup".to_owned(),
+        outcome,
+    };
+
+    let failed = tool_result_chunk(result(ToolOutcome::ExecutionFailed {
+        message: marker.to_owned(),
+        retryable: false,
+        details: Some(json!({"body": marker})),
+    }));
+    assert_eq!(
+        serde_json::to_value(failed).unwrap(),
+        json!({"type": "tool-output-error", "toolCallId": "call-1", "errorText": "The tool execution failed."})
+    );
+    assert_eq!(
+        tool_result_chunk(result(ToolOutcome::Denied {
+            reason: marker.to_owned()
+        })),
+        UiMessageChunk::ToolOutputDenied {
+            tool_call_id: "call-1".to_owned()
+        }
+    );
+    let output = tool_result_chunk(result(ToolOutcome::Success {
+        value: json!(marker),
+    }));
+    assert_eq!(format!("{output:?}"), "ToolOutputAvailable");
+}
+
+#[test]
+fn converts_roles_text_files_and_legacy_content() {
+    let messages: Vec<UiMessage> = serde_json::from_value(json!([
+        {"id":"s", "role":"system", "parts":[{"type":"text", "text":"Be "}, {"type":"text", "text":"brief."}]},
+        {"id":"u", "role":"user", "content":"ignored", "parts":[
+            {"type":"text", "text":"Describe this"},
+            {"type":"file", "mediaType":"image/png", "url":"data:image/png;base64,AA==", "filename":"sample.png"}
+        ]},
+        {"id":"a", "role":"assistant", "parts":[
+            {"type":"reasoning", "text":"Observing"},
+            {"type":"text", "text":"A sample"},
+            {"type":"source-url", "sourceId":"ref", "url":"https://example.test/reference"}
+        ]},
+        {"id":"old", "role":"user", "content":"Legacy user message"}
+    ])).unwrap();
+
+    let model = convert_ui_messages_to_model_messages(&messages).unwrap();
+    assert_eq!(model.len(), 4);
+    assert_eq!(model[0], Message::system("Be brief."));
+    assert_eq!(model[1].role(), MessageRole::User);
+    assert_eq!(
+        model[1].content()[0].content(),
+        &ContentPart::Text {
+            text: "Describe this".to_owned()
+        }
+    );
+    assert!(
+        matches!(model[1].content()[1].content(), ContentPart::Media(media)
+        if media.media_type == "image/png"
+            && media.name.as_deref() == Some("sample.png")
+            && media.data == MediaData::Url("data:image/png;base64,AA==".to_owned()))
+    );
+    assert_eq!(
+        model[2],
+        Message::assistant_parts([
+            ContentPart::Reasoning {
+                text: "Observing".to_owned()
+            },
+            ContentPart::Text {
+                text: "A sample".to_owned()
+            },
+        ])
+        .unwrap()
+    );
+    assert_eq!(model[3], Message::user("Legacy user message"));
+}
+
+#[test]
+fn ui_tool_history_preserves_step_order_and_json_null() {
+    let parts = json!([
+        {"type":"step-start"},
+        {"type":"tool-lookup", "toolCallId":"first", "state":"output-available", "input":{"n":1}, "output":null},
+        {"type":"step-start"},
+        {"type":"dynamic-tool", "toolCallId":"next", "toolName":"search", "state":"output-denied", "input":null},
+        {"type":"step-start"},
+        {"type":"text", "text":"Done"}
+    ]);
+    let message: UiMessage =
+        serde_json::from_value(json!({"id":"reply", "role":"assistant", "parts":parts})).unwrap();
+    assert_eq!(serde_json::to_value(&message).unwrap()["parts"], parts);
+
+    let model = convert_ui_messages_to_model_messages(&[message]).unwrap();
+    assert_eq!(
+        model.iter().map(Message::role).collect::<Vec<_>>(),
+        [
+            MessageRole::Assistant,
+            MessageRole::Tool,
+            MessageRole::Assistant,
+            MessageRole::Tool,
+            MessageRole::Assistant,
+        ]
+    );
+    assert!(
+        matches!(model[0].content()[0].content(), ContentPart::ToolCall(call)
+        if call.name() == "lookup" && call.id() == "first" && call.arguments() == &json!({"n": 1}))
+    );
+    assert!(
+        matches!(model[1].content()[0].content(), ContentPart::ToolResult(result)
+        if result.call_id == "first" && result.outcome == (ToolOutcome::Success { value: Value::Null }))
+    );
+    assert!(
+        matches!(model[2].content()[0].content(), ContentPart::ToolCall(call)
+        if call.name() == "search" && call.id() == "next" && call.arguments().is_null())
+    );
+    assert!(
+        matches!(model[3].content()[0].content(), ContentPart::ToolResult(result)
+        if result.call_id == "next" && matches!(result.outcome, ToolOutcome::Denied { .. }))
+    );
+    assert_eq!(model[4], Message::assistant("Done"));
+}
+
+#[test]
+fn invalid_ui_history_is_rejected_without_echoing_input() {
+    let marker = "PRIVATE_UI_PAYLOAD";
+    let invalid_messages = [
+        json!({"id":"", "role":"user", "content":marker}),
+        json!({"id":"u", "role":"user", "parts":[]}),
+        json!({"id":"u", "role":"user", "parts":[{"type":"reasoning", "text":marker}]}),
+        json!({"id":"u", "role":"user", "parts":[{"type":"file", "mediaType":"image/png", "url":"relative.png"}]}),
+        json!({"id":"a", "role":"assistant", "parts":[{"type":"tool-lookup", "toolCallId":"c", "providerExecuted":true, "state":"input-available", "input":marker}]}),
+        json!({"id":"a", "role":"assistant", "parts":[{"type":"tool-in valid", "toolCallId":"c", "state":"input-available", "input":marker}]}),
+    ];
+    for invalid in invalid_messages {
+        let message: UiMessage = serde_json::from_value(invalid).unwrap();
+        assert!(!format!("{message:?}").contains(marker));
+        let error = convert_ui_messages_to_model_messages(&[message]).unwrap_err();
+        assert!(!format!("{error} {error:?}").contains(marker));
+    }
+    assert!(
+        serde_json::from_value::<UiMessage>(json!({"id":"m", "role":"tool", "content":"invalid"}))
+            .is_err()
+    );
+    assert!(
+        serde_json::from_value::<UiMessage>(
+            json!({"id":"m", "role":"user", "parts":[{"type":"text"}]})
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        convert_ui_messages_to_model_messages(&[UiMessage {
+            id: "oversize".to_owned(),
+            role: UiMessageRole::User,
+            parts: Vec::new(),
+            content: Some("x".repeat(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES)),
+        }]),
+        Err(UiMessageError::JsonLimit)
+    ));
+}
