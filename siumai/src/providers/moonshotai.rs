@@ -1,6 +1,6 @@
 //! Curated Moonshot AI provider facade for the Kimi product surface.
 
-pub use siumai_provider_moonshotai::{
+pub use siumai_providers_compat::moonshotai::{
     BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
     KimiAssistantPartial, KimiFile, KimiFileDeleteResult, KimiFileList, KimiFileUpload,
     KimiFileUploadPurpose, KimiFiles, MoonshotConfigError, MoonshotCredential,
@@ -8,14 +8,14 @@ pub use siumai_provider_moonshotai::{
 };
 
 pub mod models {
-    pub use siumai_provider_moonshotai::{
+    pub use siumai_providers_compat::moonshotai::{
         API_OVERVIEW_SOURCE, CHAT, KIMI_K2_5, KIMI_K2_6, KIMI_K2_7_CODE, KIMI_K2_7_CODE_HIGHSPEED,
         KIMI_K3, MODEL_SOURCE, OFFICIAL_SOURCE, VERIFIED_ON,
     };
 }
 
 pub mod options {
-    pub use siumai_provider_moonshotai::{
+    pub use siumai_providers_compat::moonshotai::{
         KimiLanguageOptions, KimiReasoningEffort, KimiThinking, KimiThinkingMode,
         KimiThinkingRetention,
     };

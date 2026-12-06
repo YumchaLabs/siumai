@@ -7,7 +7,6 @@ authors.workspace = true
 description = "Immutable model routing for siumai"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/siumai-registry"
 readme = "../README.md"
 keywords = ["llm", "ai", "routing"]

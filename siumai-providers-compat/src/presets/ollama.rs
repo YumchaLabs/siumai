@@ -41,7 +41,8 @@ pub struct OllamaProviderBuilder {
 }
 
 impl OllamaProviderBuilder {
-    fn from_env() -> Result<Self, PresetConfigError> {
+    /// Load optional `OLLAMA_BASE_URL` / `OLLAMA_HOST` and `OLLAMA_API_KEY` from the environment.
+    pub fn from_env() -> Result<Self, PresetConfigError> {
         let base_url = match optional_env(ENV_BASE_URL)? {
             Some(base_url) => Some(base_url),
             None => optional_env(ENV_HOST)?

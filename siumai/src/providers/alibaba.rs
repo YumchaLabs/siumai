@@ -1,6 +1,6 @@
 //! Alibaba Cloud Model Studio provider facade.
 
-pub use siumai_provider_alibaba::{
+pub use siumai_providers_compat::alibaba::{
     AlibabaConfigError, AlibabaContentCache, AlibabaCredential, AlibabaEmbeddingModel,
     AlibabaEmbeddingOptions, AlibabaEmbeddingOutputType, AlibabaEmbeddingTextType,
     AlibabaLanguageApi, AlibabaLanguageModel, AlibabaMessageCache, AlibabaMessagesOptions,
@@ -15,7 +15,7 @@ pub use siumai_provider_alibaba::{
 
 /// Explicit opt-in surface for Alibaba's unstable asynchronous video jobs.
 pub mod experimental {
-    pub use siumai_provider_alibaba::experimental::{
+    pub use siumai_providers_compat::alibaba::experimental::{
         AlibabaVideoDownloadPolicy, AlibabaVideoJob, AlibabaVideoJobId, AlibabaVideoJobIdError,
         AlibabaVideoJobStatus, AlibabaVideoMedia, AlibabaVideoMediaType, AlibabaVideoModel,
         AlibabaVideoParameters, AlibabaVideoProviderBuilderExt, AlibabaVideoProviderExt,
@@ -28,7 +28,7 @@ pub mod experimental {
 }
 
 pub mod options {
-    pub use siumai_provider_alibaba::options::{
+    pub use siumai_providers_compat::alibaba::options::{
         ALIBABA_SESSION_CACHE_HEADER, AlibabaChatOptions, AlibabaMessagesOptions,
         AlibabaMessagesThinking, AlibabaPromptCacheBreakpoint, AlibabaReasoningEffort,
         AlibabaResponsesOptions, AlibabaResponsesTool, AlibabaSearchOptions, AlibabaSearchStrategy,

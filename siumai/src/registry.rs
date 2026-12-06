@@ -1,12 +1,4 @@
 //! Optional immutable routing plus facade-owned provider integration.
-//!
-//! The underlying Registry remains provider-agnostic. This module adds only
-//! feature-gated adapters from configured provider values to their
-//! provider-owned registration descriptors.
-//!
-//! Route and model option defaults are intentionally not stored here. The U8
-//! runtime composes those typed layers, while each provider owns its merge and
-//! validation semantics.
 
 use std::fmt;
 
@@ -16,11 +8,6 @@ pub use siumai_registry::{
 };
 
 /// A configured provider that exposes one recommended Registry registration.
-///
-/// The registration may combine disjoint default model families, each with its
-/// own exact scope and policy. Providers with multiple API modes for the same
-/// family select only their documented default here; additional modes remain
-/// explicit provider-owned registrations.
 pub trait ProviderRegistrationSource {
     fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError>;
 }
@@ -88,110 +75,52 @@ impl RegistryBuilderExt for RegistryBuilder {
     }
 }
 
-#[cfg(feature = "openai")]
-impl ProviderRegistrationSource for siumai_provider_openai::OpenAiProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
+macro_rules! impl_direct_registration {
+    ($feature:literal, $ty:path) => {
+        #[cfg(feature = $feature)]
+        impl ProviderRegistrationSource for $ty {
+            fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
+                Ok(self.registration())
+            }
+        }
+    };
 }
 
+impl_direct_registration!("openai", siumai_provider_openai::OpenAiProvider);
+impl_direct_registration!("anthropic", siumai_provider_anthropic::AnthropicProvider);
+impl_direct_registration!(
+    "google-vertex-anthropic",
+    siumai_provider_anthropic::vertex::GoogleVertexAnthropicProvider
+);
+impl_direct_registration!("google", siumai_provider_gemini::GeminiProvider);
+impl_direct_registration!(
+    "openai-compatible",
+    siumai_providers_compat::OpenAiCompatibleProvider
+);
+impl_direct_registration!("ollama", siumai_providers_compat::OllamaProvider);
+impl_direct_registration!("openrouter", siumai_providers_compat::OpenRouterProvider);
+impl_direct_registration!("azure-openai", siumai_providers_compat::AzureOpenAiProvider);
+impl_direct_registration!("mistral", siumai_providers_compat::MistralProvider);
+impl_direct_registration!("together", siumai_providers_compat::TogetherProvider);
+impl_direct_registration!("fireworks", siumai_providers_compat::FireworksProvider);
+impl_direct_registration!("perplexity", siumai_providers_compat::PerplexityProvider);
+impl_direct_registration!("cerebras", siumai_providers_compat::CerebrasProvider);
+impl_direct_registration!("cohere", siumai_providers_compat::CohereProvider);
+impl_direct_registration!("elevenlabs", siumai_providers_compat::ElevenLabsProvider);
+impl_direct_registration!("deepgram", siumai_providers_compat::DeepgramProvider);
+impl_direct_registration!("deepseek", siumai_providers_compat::DeepSeekProvider);
+impl_direct_registration!("minimax", siumai_providers_compat::MinimaxProvider);
+impl_direct_registration!("moonshotai", siumai_providers_compat::MoonshotProvider);
+impl_direct_registration!("groq", siumai_providers_compat::GroqProvider);
+impl_direct_registration!("xai", siumai_providers_compat::XaiProvider);
+impl_direct_registration!("volcengine", siumai_providers_compat::VolcengineProvider);
+
 #[cfg(feature = "alibaba")]
-impl ProviderRegistrationSource for siumai_provider_alibaba::AlibabaProvider {
+impl ProviderRegistrationSource for siumai_providers_compat::AlibabaProvider {
     fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
         self.registration()
             .ok_or_else(|| RegisterProviderError::NoPortableFamilyRegistration {
                 provider: siumai_core::Provider::provider_id(self).clone(),
             })
-    }
-}
-
-#[cfg(feature = "anthropic")]
-impl ProviderRegistrationSource for siumai_provider_anthropic::AnthropicProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "openai-compatible")]
-impl ProviderRegistrationSource for siumai_openai_compatible::OpenAiCompatibleProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "google")]
-impl ProviderRegistrationSource for siumai_provider_gemini::GeminiProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "google-vertex-anthropic")]
-impl ProviderRegistrationSource for siumai_provider_google_vertex::GoogleVertexAnthropicProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "cohere")]
-impl ProviderRegistrationSource for siumai_provider_cohere::CohereProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "elevenlabs")]
-impl ProviderRegistrationSource for siumai_provider_elevenlabs::configured::ElevenLabsProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "deepgram")]
-impl ProviderRegistrationSource for siumai_provider_deepgram::DeepgramProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "deepseek")]
-impl ProviderRegistrationSource for siumai_provider_deepseek::DeepSeekProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "minimax")]
-impl ProviderRegistrationSource for siumai_provider_minimax::MinimaxProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "moonshotai")]
-impl ProviderRegistrationSource for siumai_provider_moonshotai::MoonshotProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "groq")]
-impl ProviderRegistrationSource for siumai_provider_groq::GroqProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "xai")]
-impl ProviderRegistrationSource for siumai_provider_xai::XaiProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
-    }
-}
-
-#[cfg(feature = "volcengine")]
-impl ProviderRegistrationSource for siumai_provider_volcengine::VolcengineProvider {
-    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
-        Ok(self.registration())
     }
 }

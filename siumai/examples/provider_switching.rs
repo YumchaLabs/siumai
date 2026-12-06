@@ -1,38 +1,29 @@
-use siumai::Siumai;
-use siumai::providers::anthropic::models::CLAUDE_SONNET_5;
-use siumai::providers::google::models::GEMINI_3_5_FLASH;
-use siumai::providers::openai::models::GPT_5_6;
+//! Switch between OpenAI, Anthropic, and Google Gemini with identical call code.
+//!
+//! Run with: `cargo check --example provider_switching --features openai,anthropic,google`
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Provider and model selection change; the application call does not.
-    // Futures are intentionally dropped so this example uses only synthetic
-    // credentials and remains deterministic and network-free when checked.
-    {
-        let ai = Siumai::builder()
-            .openai()
-            .api_key("example-openai-key")
-            .build()?;
-        let client = ai.language(GPT_5_6)?;
-        drop(client.generate("Hello"));
+use siumai::prelude::*;
+
+async fn summarize(model: ModelSelector, topic: &str) -> Result<String, Error> {
+    let result = generate_text(model)
+        .system("Answer in one crisp sentence.")
+        .prompt(format!("What makes {topic} interesting?"))
+        .reasoning(ReasoningEffort::Low)
+        .await?;
+    Ok(result.text)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    for (label, model) in [
+        ("openai", openai("gpt-5")),
+        ("anthropic", anthropic("claude-sonnet-4-6")),
+        ("google", google("gemini-3.5-flash")),
+    ] {
+        match summarize(model, "WebAssembly").await {
+            Ok(text) => println!("[{label}] {text}"),
+            Err(err) => println!("[{label}] skipped ({err})"),
+        }
     }
-
-    {
-        let ai = Siumai::builder()
-            .anthropic()
-            .api_key("example-anthropic-key")
-            .build()?;
-        let client = ai.language(CLAUDE_SONNET_5)?;
-        drop(client.generate("Hello"));
-    }
-
-    {
-        let ai = Siumai::builder()
-            .gemini()
-            .api_key("example-gemini-key")
-            .build()?;
-        let client = ai.language(GEMINI_3_5_FLASH)?;
-        drop(client.generate("Hello"));
-    }
-
     Ok(())
 }

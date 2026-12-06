@@ -1,6 +1,6 @@
 //! Curated Volcengine provider facade for the ARK platform.
 
-pub use siumai_provider_volcengine::{
+pub use siumai_providers_compat::volcengine::{
     ARK_IMAGE_API_MODE, ArkGeneratedImage, ArkImageInput, ArkImageModel, ArkImageRequest,
     ArkImageResponse, ArkImageResponseFormat, ArkImages, ArkMediaSource, ArkMediaUrlWire,
     ArkVideoAudioRole, ArkVideoContent, ArkVideoCreateRequest, ArkVideoCreateResult,
@@ -14,11 +14,11 @@ pub use siumai_provider_volcengine::{
 };
 
 pub mod models {
-    pub use siumai_provider_volcengine::models::*;
+    pub use siumai_providers_compat::volcengine::models::*;
 }
 
 pub mod options {
-    pub use siumai_provider_volcengine::{
+    pub use siumai_providers_compat::volcengine::{
         ARK_BETA_IMAGE_PROCESS_HEADER, ARK_BETA_KNOWLEDGE_SEARCH_HEADER, ARK_BETA_MCP_HEADER,
         ArkCaching, ArkCachingType, ArkChatOptions, ArkImageOptions, ArkImageOutputFormat,
         ArkMcpApproval, ArkMcpTool, ArkOptimizePromptMode, ArkResponsesOptions, ArkResponsesTool,

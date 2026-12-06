@@ -7,7 +7,6 @@ authors.workspace = true
 description = "OpenAI Chat Completions, Responses, and Realtime wire codecs for siumai"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/siumai-protocol-openai"
 readme = "../README.md"
 keywords = ["llm", "ai", "openai", "protocol"]

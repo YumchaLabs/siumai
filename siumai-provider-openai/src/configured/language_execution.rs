@@ -7,16 +7,16 @@ use siumai_core::{
     Error, ErrorContext, ErrorKind, LanguageCallError, LanguageResponse, LanguageStreamDecoder,
     LanguageStreamEvent, Model, ModelId, ModelOperation, ProviderScope, StreamTerminal,
 };
-use siumai_openai_compatible::extension::v2::{
-    DirectDecoder, DirectResponse, ExecutionContext, PreparedCall, PreparedJsonBody,
-    SseStreamDecoder, StreamResponseContext,
-};
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsDialect, ChatCompletionsStreamDecoder, decode_response as decode_chat_response,
 };
 use siumai_protocol_openai::responses::{
     ResponsesStreamDecoder, ResponsesWireDialect, decode_response as decode_responses_response,
     decode_response_resource,
+};
+use siumai_providers_compat::openai_compatible::extension::v2::{
+    DirectDecoder, DirectResponse, ExecutionContext, PreparedCall, PreparedJsonBody,
+    SseStreamDecoder, StreamResponseContext,
 };
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestBuildError, RequestTarget};
 

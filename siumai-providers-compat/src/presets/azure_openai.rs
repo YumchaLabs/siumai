@@ -49,7 +49,8 @@ pub struct AzureOpenAiProviderBuilder {
 }
 
 impl AzureOpenAiProviderBuilder {
-    fn from_env() -> Result<Self, PresetConfigError> {
+    /// Load `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` from the environment.
+    pub fn from_env() -> Result<Self, PresetConfigError> {
         let endpoint =
             optional_env(ENV_ENDPOINT)?.ok_or(PresetConfigError::MissingSetting(ENV_ENDPOINT))?;
         let key =

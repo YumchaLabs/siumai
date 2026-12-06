@@ -4,31 +4,18 @@ members = [
     "siumai",
     "siumai-core",
     "siumai-transport",
+    "siumai-protocol-openai",
+    "siumai-protocol-anthropic",
+    "siumai-protocol-gemini",
+    "siumai-provider-openai",
+    "siumai-provider-anthropic",
+    "siumai-provider-gemini",
+    "siumai-providers-compat",
+    "siumai-registry",
     "siumai-runtime",
     "siumai-macros",
     "siumai-mcp",
     "siumai-server",
-    "siumai-registry",
-    "siumai-provider-openai",
-    "siumai-provider-alibaba",
-    "siumai-provider-moonshotai",
-    "siumai-provider-volcengine",
-    "siumai-providers-compat",
-    "siumai-openai-compatible",
-    "siumai-anthropic-compatible",
-    "siumai-protocol-openai",
-    "siumai-provider-anthropic",
-    "siumai-protocol-anthropic",
-    "siumai-protocol-gemini",
-    "siumai-provider-gemini",
-    "siumai-provider-google-vertex",
-    "siumai-provider-groq",
-    "siumai-provider-xai",
-    "siumai-provider-minimax",
-    "siumai-provider-deepseek",
-    "siumai-provider-cohere",
-    "siumai-provider-deepgram",
-    "siumai-provider-elevenlabs",
 ]
 
 [workspace.package]
@@ -38,7 +25,6 @@ rust-version = "1.95"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/YumchaLabs/siumai"
-homepage = "https://github.com/YumchaLabs/siumai"
 
 [workspace.dependencies]
 # Async traits
@@ -79,25 +65,25 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 # Random number generation (for retry jitter)
 rand = "0.10"
 
-# URL encoding
+# URL encoding & MIME detection
 urlencoding = "2.1"
 infer = "0.22"
 
-# Core crate (for workspace consumption)
-# Disable default features; downstream crates must opt-in provider features explicitly
+# Workspace crates
 siumai-core = { version = "0.11.0-beta.12", path = "siumai-core", default-features = false }
-siumai-providers-compat = { version = "0.11.0-beta.12", path = "siumai-providers-compat", default-features = false }
-siumai-anthropic-compatible = { version = "0.11.0-beta.12", path = "siumai-anthropic-compatible", default-features = false }
+siumai-transport = { version = "0.11.0-beta.12", path = "siumai-transport", default-features = false }
+siumai-protocol-openai = { version = "0.11.0-beta.12", path = "siumai-protocol-openai", default-features = false }
 siumai-protocol-anthropic = { version = "0.11.0-beta.12", path = "siumai-protocol-anthropic", default-features = false }
 siumai-protocol-gemini = { version = "0.11.0-beta.12", path = "siumai-protocol-gemini", default-features = false }
-siumai-protocol-openai = { version = "0.11.0-beta.12", path = "siumai-protocol-openai", default-features = false }
-siumai-transport = { version = "0.11.0-beta.12", path = "siumai-transport", default-features = false }
+siumai-provider-openai = { version = "0.11.0-beta.12", path = "siumai-provider-openai", default-features = false }
+siumai-provider-anthropic = { version = "0.11.0-beta.12", path = "siumai-provider-anthropic", default-features = false }
+siumai-provider-gemini = { version = "0.11.0-beta.12", path = "siumai-provider-gemini", default-features = false }
+siumai-providers-compat = { version = "0.11.0-beta.12", path = "siumai-providers-compat", default-features = false }
+siumai-registry = { version = "0.11.0-beta.12", path = "siumai-registry", default-features = false }
 siumai-runtime = { version = "0.11.0-beta.12", path = "siumai-runtime", default-features = false }
 siumai-macros = { version = "0.11.0-beta.12", path = "siumai-macros" }
-siumai-registry = { version = "0.11.0-beta.12", path = "siumai-registry", default-features = false }
-siumai-provider-alibaba = { version = "0.11.0-beta.12", path = "siumai-provider-alibaba", default-features = false }
-siumai-provider-moonshotai = { version = "0.11.0-beta.12", path = "siumai-provider-moonshotai", default-features = false }
-siumai-provider-volcengine = { version = "0.11.0-beta.12", path = "siumai-provider-volcengine", default-features = false }
+siumai-mcp = { version = "0.11.0-beta.12", path = "siumai-mcp", default-features = false }
+siumai-server = { version = "0.11.0-beta.12", path = "siumai-server", default-features = false }
 
 # Security
 secrecy = { version = "0.10", features = ["serde"] }
@@ -105,17 +91,15 @@ sha2 = "0.11"
 
 base64 = "0.23"
 
-# Optional JSON Schema generation & validation
+# JSON Schema generation & validation
 schemars = "1.2"
 jsonschema = { version = "0.64", default-features = false }
 
 # Observability
 tracing = "0.1"
-opentelemetry = "0.33"
 
+# MCP & Server adapters
 rmcp = { version = "3.12", default-features = false }
-
-# Server adapters
 axum = "0.8"
 http-body-util = "0.1"
 

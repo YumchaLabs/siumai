@@ -10,10 +10,10 @@ use siumai_core::{
     Cancellation, Error, ErrorKind, LanguageCallError, LanguageResponse, LanguageStream,
     LanguageStreamEvent, LanguageTermination, StreamTerminal,
 };
-use siumai_openai_compatible::extension::v2::SseStream;
 use siumai_protocol_openai::responses::{
     ResponseWire, ResponsesReplayStatus, ResponsesStreamEvent,
 };
+use siumai_providers_compat::openai_compatible::extension::v2::SseStream;
 
 /// A native OpenAI Responses result paired with its portable projection.
 pub struct OpenAiResponsesResponse {

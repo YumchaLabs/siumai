@@ -1,15 +1,14 @@
-//! The ergonomic Siumai facade.
+//! Ergonomic, provider-faithful AI SDK and agent runtime for Rust.
 //!
-//! The facade exposes typed [`Siumai::builder`] provider construction for direct
-//! application calls, six root provider-neutral model families for generic and
-//! Registry code, and concrete provider/model access for native capabilities.
-//! Optional routing and runtime integrations remain explicit. Native provider
-//! extensions are not flattened into a least-common-denominator client.
+//! Siumai offers three complementary entry paths sharing one type-safe core:
 //!
-//! The facade README is included below so the published crate remains
-//! self-contained and its maintained Rust examples stay in the doctest lane.
+//! 1. **Zero-ceremony selectors**: `generate_text(openai("gpt-5")).prompt("...").await?`
+//!    (reads env once into a process-shared provider pool).
+//! 2. **Typed provider hub**: `Siumai::builder().openai_from_env()?` /
+//!    `Siumai::builder().ollama().build()?` / `Siumai::builder().openai_compatible(name, url)?.build()?`.
+//! 3. **Direct provider crates & Registry**: full access to native resources, custom
+//!    transports, and immutable multi-provider routing.
 
-#![doc = include_str!("../README.md")]
 #![deny(unsafe_code)]
 
 mod call;
@@ -23,58 +22,90 @@ pub mod registry;
 pub mod rerank;
 #[cfg(feature = "runtime")]
 pub mod runtime;
+pub mod selectors;
 mod siumai;
 pub mod speech;
 pub mod transcription;
 #[cfg(feature = "transport")]
 pub mod transport;
 
-#[cfg(feature = "alibaba")]
-pub use self::siumai::{AlibabaConfigurationStage, AlibabaCredentialStage, AlibabaProviderStage};
-#[cfg(feature = "anthropic")]
-pub use self::siumai::{AnthropicCredentialStage, AnthropicProviderStage};
-#[cfg(feature = "cohere")]
-pub use self::siumai::{CohereApiKeyStage, CohereProviderStage};
-#[cfg(feature = "deepseek")]
-pub use self::siumai::{DeepSeekCredentialStage, DeepSeekProviderStage};
-#[cfg(feature = "deepgram")]
-pub use self::siumai::{DeepgramCredentialStage, DeepgramProviderStage};
-#[cfg(feature = "elevenlabs")]
-pub use self::siumai::{
-    ElevenLabsCredentialStage, ElevenLabsProfileStage, ElevenLabsProviderStage,
-};
+#[cfg(feature = "mcp")]
+pub use siumai_mcp as mcp;
+#[cfg(feature = "server")]
+pub use siumai_server as server;
+
+/// Internal re-exports consumed by `#[siumai::tool]` macro expansion.
+#[doc(hidden)]
+#[cfg(feature = "runtime")]
+pub mod __private {
+    pub use siumai_runtime;
+    pub use siumai_runtime::__private::{schemars, serde, serde_json};
+}
+
+pub use self::selectors::ModelSelector;
 pub use self::siumai::{
     EmbeddingClient, ImageClient, LanguageClient, RerankClient, Siumai, SiumaiBuilder,
-    SpeechClient, TranscriptionClient,
+    SiumaiProviderBuilder, SpeechClient, TranscriptionClient,
 };
-#[cfg(feature = "google")]
-pub use self::siumai::{GeminiCredentialStage, GeminiProviderStage};
+
+// Re-export feature-gated lazy model selectors directly at crate root.
+#[cfg(feature = "alibaba")]
+pub use self::selectors::alibaba;
+#[cfg(feature = "anthropic")]
+pub use self::selectors::anthropic;
+#[cfg(feature = "azure-openai")]
+pub use self::selectors::azure_openai;
+#[cfg(feature = "cerebras")]
+pub use self::selectors::cerebras;
+#[cfg(feature = "deepseek")]
+pub use self::selectors::deepseek;
+#[cfg(feature = "fireworks")]
+pub use self::selectors::fireworks;
 #[cfg(feature = "groq")]
-pub use self::siumai::{GroqCredentialStage, GroqProviderStage};
+pub use self::selectors::groq;
 #[cfg(feature = "minimax")]
-pub use self::siumai::{MinimaxCredentialStage, MinimaxProviderStage};
+pub use self::selectors::minimax;
+#[cfg(feature = "mistral")]
+pub use self::selectors::mistral;
 #[cfg(feature = "moonshotai")]
-pub use self::siumai::{MoonshotCredentialStage, MoonshotProviderStage};
-#[cfg(feature = "openai-compatible")]
-pub use self::siumai::{
-    OpenAiCompatibleCredentialStage, OpenAiCompatibleProfileStage, OpenAiCompatibleProviderStage,
-};
+pub use self::selectors::moonshotai;
+#[cfg(feature = "ollama")]
+pub use self::selectors::ollama;
 #[cfg(feature = "openai")]
-pub use self::siumai::{OpenAiCredentialStage, OpenAiProviderStage};
-#[cfg(feature = "google-vertex-anthropic")]
-pub use self::siumai::{
-    VertexAnthropicCredentialStage, VertexAnthropicLocationStage, VertexAnthropicProjectStage,
-    VertexAnthropicProviderStage,
-};
+pub use self::selectors::openai;
+#[cfg(feature = "openrouter")]
+pub use self::selectors::openrouter;
+#[cfg(feature = "perplexity")]
+pub use self::selectors::perplexity;
+#[cfg(feature = "together")]
+pub use self::selectors::together;
 #[cfg(feature = "volcengine")]
-pub use self::siumai::{VolcengineCredentialStage, VolcengineProviderStage};
+pub use self::selectors::volcengine;
 #[cfg(feature = "xai")]
-pub use self::siumai::{XaiCredentialStage, XaiProviderStage};
+pub use self::selectors::xai;
+#[cfg(feature = "google")]
+pub use self::selectors::{gemini, google};
+
+// Re-export high-level runtime primitives & `#[tool]` macro directly at crate root.
 #[cfg(feature = "runtime")]
-pub use runtime::{
-    BudgetError, ModelTarget, RunBudget, RunBudgetBuilder, RunTimeouts, Runtime, RuntimeBuilder,
-    RuntimeConfigError, StepOptions,
+pub use self::runtime::{
+    Agent, AgentBuilder, BudgetError, GenerateTextCall, GenerateTextResult, IntoTool, LazyModel,
+    ModelSource, ModelTarget, Output, OutputMode, PrepareStepContext, PrepareStepResult,
+    RepairPolicy, RunBudget, RunBudgetBuilder, RunTimeouts, Runtime, RuntimeBuilder,
+    RuntimeConfigError, SchemaDialect, StepOptions, StepRecord, StepSummary, StopWhen, StreamPart,
+    StreamText, StreamTextCall, Tool, ToolContext, ToolOutput, generate_object, generate_text,
+    stream_object, stream_text,
 };
+#[cfg(feature = "macros")]
+pub use siumai_macros::tool;
+
+// Re-export middleware system directly at crate root.
+pub use siumai_core::middleware::{
+    self, DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
+    LanguageModelMiddleware, NextGenerate, NextStream, SimulateStreamingMiddleware,
+    TracingMiddleware, WrappedLanguageModel, wrap_language_model, wrap_shared_language_model,
+};
+
 pub use siumai_core as core;
 pub use siumai_core::{
     AssistantHistoryOmission, AssistantHistoryOmissionKind, AssistantHistoryProjection,
@@ -89,12 +120,12 @@ pub use siumai_core::{
     MessageRole, MessageValidationError, Model, ModelDescriptor, ModelFamily, ModelId,
     ModelLookupError, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputBudget,
     PartialLanguageOutputError, PartialLanguageOutputPart, PartialStructuredOutput, Provider,
-    ProviderId, ProviderOptionError, ProviderOptions, ProviderProvenanceError, ReplayAudience,
-    ReplayDomain, ReplayDomainId, RerankCandidate, RerankLimits, RerankModel, RerankModelProvider,
-    RerankRequest, RerankResponse, RerankResult, ResponseDiagnostics, ResponseMetadata,
-    RetryIntent, SpeechLimits, SpeechModel, SpeechModelProvider, SpeechRequest, SpeechResponse,
-    StreamTerminal, StructuredOutputSpec, ToolCall, ToolCallParts, ToolChoice, ToolInput,
-    ToolOutcome, ToolResult, ToolSpec, TranscriptSegment, TranscriptionLimits, TranscriptionModel,
-    TranscriptionModelProvider, TranscriptionRequest, TranscriptionResponse, TypedProviderOptions,
-    Usage, UsageUpdate, UsageUpdateKind, UsageValue, Warning, WarningKind,
+    ProviderId, ProviderOptionError, ProviderOptions, ProviderProvenanceError, ReasoningEffort,
+    ReplayAudience, ReplayDomain, ReplayDomainId, RerankCandidate, RerankLimits, RerankModel,
+    RerankModelProvider, RerankRequest, RerankResponse, RerankResult, ResponseDiagnostics,
+    ResponseMetadata, RetryIntent, SpeechLimits, SpeechModel, SpeechModelProvider, SpeechRequest,
+    SpeechResponse, StreamTerminal, StructuredOutputSpec, ToolCall, ToolCallParts, ToolChoice,
+    ToolInput, ToolOutcome, ToolResult, ToolSpec, TranscriptSegment, TranscriptionLimits,
+    TranscriptionModel, TranscriptionModelProvider, TranscriptionRequest, TranscriptionResponse,
+    TypedProviderOptions, Usage, UsageUpdate, UsageUpdateKind, UsageValue, Warning, WarningKind,
 };

@@ -8,7 +8,6 @@ use siumai_core::{
     LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
     ProviderOptionError, ProviderScope,
 };
-use siumai_openai_compatible::extension::v2::{execute_direct, execute_sse};
 use siumai_protocol_openai::chat_completions::{
     CHAT_COMPLETIONS_TARGET, ChatCompletionsDialect, ChatCompletionsStreamDecoder,
     ChatRequestEncodingOptions, MaxOutputTokensField,
@@ -17,6 +16,7 @@ use siumai_protocol_openai::chat_completions::{
 use siumai_protocol_openai::responses::{
     RequestEncodingOptions, encode_request_with_options_and_resolver as encode_request_with_options,
 };
+use siumai_providers_compat::openai_compatible::extension::v2::{execute_direct, execute_sse};
 
 use super::annotations::OpenAiAnnotationResolver;
 use super::language_execution::{

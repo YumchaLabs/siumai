@@ -2109,49 +2109,23 @@ name = "siumai"
 version = "0.11.0-beta.12"
 dependencies = [
  "async-trait",
+ "axum",
  "futures",
+ "schemars",
  "serde",
  "serde_json",
  "siumai-core",
- "siumai-openai-compatible",
+ "siumai-macros",
+ "siumai-mcp",
  "siumai-protocol-openai",
- "siumai-provider-alibaba",
  "siumai-provider-anthropic",
- "siumai-provider-cohere",
- "siumai-provider-deepgram",
- "siumai-provider-deepseek",
- "siumai-provider-elevenlabs",
  "siumai-provider-gemini",
- "siumai-provider-google-vertex",
- "siumai-provider-groq",
- "siumai-provider-minimax",
- "siumai-provider-moonshotai",
  "siumai-provider-openai",
- "siumai-provider-volcengine",
- "siumai-provider-xai",
+ "siumai-providers-compat",
  "siumai-registry",
  "siumai-runtime",
+ "siumai-server",
  "siumai-transport",
- "tokio",
- "wiremock",
-]
-
-[[package]]
-name = "siumai-anthropic-compatible"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-stream",
- "async-trait",
- "chrono",
- "futures-util",
- "http",
- "secrecy",
- "serde",
- "serde_json",
- "siumai-core",
- "siumai-protocol-anthropic",
- "siumai-transport",
- "thiserror",
  "tokio",
  "wiremock",
 ]
@@ -2215,27 +2189,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "siumai-openai-compatible"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-stream",
- "async-trait",
- "chrono",
- "futures-util",
- "http",
- "mockito",
- "secrecy",
- "serde",
- "serde_json",
- "siumai-core",
- "siumai-protocol-openai",
- "siumai-transport",
- "thiserror",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "siumai-protocol-anthropic"
 version = "0.11.0-beta.12"
 dependencies = [
@@ -2272,27 +2225,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "siumai-provider-alibaba"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "http",
- "serde",
- "serde_json",
- "siumai-anthropic-compatible",
- "siumai-core",
- "siumai-openai-compatible",
- "siumai-protocol-anthropic",
- "siumai-protocol-openai",
- "siumai-transport",
- "thiserror",
- "tokio",
- "wiremock",
-]
-
-[[package]]
 name = "siumai-provider-anthropic"
 version = "0.11.0-beta.12"
 dependencies = [
@@ -2301,91 +2233,18 @@ dependencies = [
  "chrono",
  "futures-util",
  "http",
+ "rand 0.10.3",
  "secrecy",
  "serde",
  "serde_json",
- "siumai-anthropic-compatible",
  "siumai-core",
  "siumai-protocol-anthropic",
+ "siumai-providers-compat",
  "siumai-transport",
  "thiserror",
  "tokio",
  "unicode-normalization",
  "url",
- "wiremock",
-]
-
-[[package]]
-name = "siumai-provider-cohere"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "http",
- "secrecy",
- "serde",
- "serde_json",
- "siumai-core",
- "siumai-transport",
- "thiserror",
- "tokio",
- "wiremock",
-]
-
-[[package]]
-name = "siumai-provider-deepgram"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "http",
- "mockito",
- "secrecy",
- "serde",
- "serde_json",
- "siumai-core",
- "siumai-transport",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "siumai-provider-deepseek"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "serde",
- "serde_json",
- "siumai-anthropic-compatible",
- "siumai-core",
- "siumai-openai-compatible",
- "siumai-protocol-anthropic",
- "siumai-protocol-openai",
- "siumai-transport",
- "thiserror",
- "tokio",
- "wiremock",
-]
-
-[[package]]
-name = "siumai-provider-elevenlabs"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "chrono",
- "http",
- "secrecy",
- "serde",
- "serde_json",
- "siumai-core",
- "siumai-transport",
- "thiserror",
- "tokio",
  "wiremock",
 ]
 
@@ -2401,6 +2260,7 @@ dependencies = [
  "futures",
  "http",
  "mockito",
+ "rand 0.10.3",
  "secrecy",
  "serde",
  "serde_json",
@@ -2413,89 +2273,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "siumai-provider-google-vertex"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "http",
- "secrecy",
- "serde",
- "serde_json",
- "siumai-anthropic-compatible",
- "siumai-core",
- "siumai-protocol-anthropic",
- "siumai-transport",
- "thiserror",
- "tokio",
- "wiremock",
-]
-
-[[package]]
-name = "siumai-provider-groq"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "http",
- "mockito",
- "serde",
- "serde_json",
- "siumai-core",
- "siumai-openai-compatible",
- "siumai-protocol-openai",
- "siumai-transport",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "siumai-provider-minimax"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "chrono",
- "futures-util",
- "http",
- "secrecy",
- "serde",
- "serde_json",
- "siumai-anthropic-compatible",
- "siumai-core",
- "siumai-openai-compatible",
- "siumai-protocol-anthropic",
- "siumai-protocol-openai",
- "siumai-transport",
- "thiserror",
- "tokio",
- "url",
- "wiremock",
-]
-
-[[package]]
-name = "siumai-provider-moonshotai"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "http",
- "mockito",
- "serde",
- "serde_json",
- "siumai-core",
- "siumai-openai-compatible",
- "siumai-protocol-openai",
- "siumai-transport",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "siumai-provider-openai"
 version = "0.11.0-beta.12"
 dependencies = [
@@ -2504,12 +2281,13 @@ dependencies = [
  "chrono",
  "futures-util",
  "http",
+ "rand 0.10.3",
  "secrecy",
  "serde",
  "serde_json",
  "siumai-core",
- "siumai-openai-compatible",
  "siumai-protocol-openai",
+ "siumai-providers-compat",
  "siumai-transport",
  "thiserror",
  "tokio",
@@ -2520,9 +2298,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "siumai-provider-volcengine"
+name = "siumai-providers-compat"
 version = "0.11.0-beta.12"
 dependencies = [
+ "async-stream",
  "async-trait",
  "base64 0.23.1",
  "bytes",
@@ -2530,36 +2309,19 @@ dependencies = [
  "futures-util",
  "http",
  "mockito",
+ "rand 0.10.3",
+ "secrecy",
  "serde",
  "serde_json",
  "siumai-core",
- "siumai-openai-compatible",
+ "siumai-protocol-anthropic",
  "siumai-protocol-openai",
  "siumai-transport",
  "thiserror",
  "tokio",
+ "tokio-util",
  "url",
-]
-
-[[package]]
-name = "siumai-provider-xai"
-version = "0.11.0-beta.12"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "http",
- "mockito",
- "serde",
- "serde_json",
- "siumai-core",
- "siumai-openai-compatible",
- "siumai-protocol-openai",
- "siumai-transport",
- "thiserror",
- "tokio",
- "url",
+ "wiremock",
 ]
 
 [[package]]
@@ -2597,11 +2359,13 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "bytes",
  "futures",
  "http-body-util",
  "serde",
  "serde_json",
  "siumai-core",
+ "siumai-protocol-openai",
  "siumai-runtime",
  "thiserror",
  "tokio",

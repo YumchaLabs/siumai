@@ -28,7 +28,8 @@ macro_rules! bearer_preset {
         }
 
         impl $builder {
-            fn from_env() -> Result<Self, PresetConfigError> {
+            /// Load the preset API key from the environment.
+            pub fn from_env() -> Result<Self, PresetConfigError> {
                 let api_key = optional_env(ENV_API_KEY)?
                     .ok_or(PresetConfigError::MissingSetting(ENV_API_KEY))?;
                 Ok(Self::default().with_api_key(api_key))

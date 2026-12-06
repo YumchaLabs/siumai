@@ -7,7 +7,6 @@ authors.workspace = true
 description = "Bounded and replay-safe provider transport for Siumai"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/siumai-transport"
 readme = "../README.md"
 keywords = ["llm", "ai", "http"]
