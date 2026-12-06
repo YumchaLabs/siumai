@@ -1358,6 +1358,20 @@ mod tests {
     }
 
     #[test]
+    fn direct_store_false_response_can_omit_interaction_id_and_model() {
+        let model = ModelId::new("gemini-3.5-flash-lite").unwrap();
+        let decoded = decode_language_response(
+            br#"{"object":"interaction", "status":"completed", "steps":[{"type":"model_output", "content":[{"type":"text", "text":"1 2 3"}]}]}"#,
+            &scope(),
+            &model,
+        ).unwrap();
+        let response = decoded.portable().unwrap();
+        assert_eq!(response.id(), None);
+        assert_eq!(response.model(), Some(&model));
+        assert_eq!(response.output_text().as_deref(), Some("1 2 3"));
+    }
+
+    #[test]
     fn direct_response_preserves_thought_and_function_replay() {
         let model = ModelId::new("gemini-3.6-flash").unwrap();
         let body = serde_json::to_vec(&json!({
