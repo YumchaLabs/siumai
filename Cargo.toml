@@ -101,10 +101,15 @@ sha2 = "0.11"
 
 base64 = "0.23"
 
-# Optional JSON Schema validation for siumai-runtime
-jsonschema = { version = "0.49", default-features = false }
+# Optional JSON Schema generation & validation
+schemars = "1.2"
+jsonschema = { version = "0.64", default-features = false }
 
-rmcp = { version = "3.7", default-features = false }
+# Observability
+tracing = "0.1"
+opentelemetry = "0.33"
+
+rmcp = { version = "3.12", default-features = false }
 
 # Server adapters
 axum = "0.8"

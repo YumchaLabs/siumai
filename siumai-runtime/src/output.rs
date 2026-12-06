@@ -184,7 +184,10 @@ enum StructuredOutputErrorSource {
 }
 
 /// A strict structured-output failure with the completed or incomplete response retained.
-#[derive(Debug)]
+///
+/// Ordinary `Debug` output is redacted by default and never prints raw model text
+/// or parsed JSON payloads. Call [`Self::raw_output`] or [`Self::parsed_value`]
+/// explicitly when inspecting untrusted model output.
 pub struct StructuredOutputError {
     kind: StructuredOutputFailureKind,
     attempt: StructuredOutputAttemptKind,
@@ -192,7 +195,24 @@ pub struct StructuredOutputError {
     details: Box<StructuredOutputErrorDetails>,
 }
 
-#[derive(Debug, Default)]
+impl fmt::Debug for StructuredOutputError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StructuredOutputError")
+            .field("kind", &self.kind)
+            .field("attempt", &self.attempt)
+            .field("message", &self.message)
+            .field("has_response", &self.details.response.is_some())
+            .field(
+                "raw_output_bytes",
+                &self.details.raw_output.as_ref().map(String::len),
+            )
+            .field("has_parsed_value", &self.details.parsed_value.is_some())
+            .finish()
+    }
+}
+
+#[derive(Default)]
 struct StructuredOutputErrorDetails {
     response: Option<Box<LanguageResponse>>,
     raw_output: Option<String>,
@@ -717,5 +737,41 @@ fn classify_response(response: &LanguageResponse) -> Option<(StructuredOutputFai
         ))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use siumai_core::{LanguageCompletionReason, LanguageTermination, Usage};
+
+    #[test]
+    fn debug_and_display_redact_raw_output_and_parsed_json() {
+        let secret = "CANARY_SECRET_MODEL_PAYLOAD_99812";
+        let response = LanguageResponse::new(
+            LanguageTermination::Completed(LanguageCompletionReason::Stop),
+            vec![ContentPart::Text {
+                text: format!("{{\"secret\":\"{secret}\"}}"),
+            }],
+            Usage::default(),
+        )
+        .expect("valid test response");
+        let err = StructuredOutputError::schema_mismatch(
+            StructuredOutputAttemptKind::Initial,
+            response,
+            format!("{{\"secret\":\"{secret}\"}}"),
+            serde_json::json!({ "secret": secret }),
+            SchemaValidationError::new("schema violation at /secret"),
+        );
+
+        let dbg = format!("{err:?}");
+        let disp = format!("{err}");
+        assert!(!dbg.contains(secret), "Debug leaked raw model payload: {dbg}");
+        assert!(
+            !disp.contains(secret),
+            "Display leaked raw model payload: {disp}"
+        );
+        assert!(err.raw_output().unwrap().contains(secret));
+        assert!(err.parsed_value().is_some());
     }
 }

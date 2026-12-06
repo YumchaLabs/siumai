@@ -16,6 +16,7 @@ mod request;
 mod resource;
 mod settings;
 mod transport;
+#[cfg(feature = "websocket")]
 mod websocket;
 
 /// Experimental provider-author integration seams.
@@ -52,6 +53,7 @@ pub use transport::{
     RetryClassifier, RetryLimit, RetryReason, TransportByteStream, TransportCallId, TransportEvent,
     TransportObserver, TransportResponse, TransportStreamResponse,
 };
+#[cfg(feature = "websocket")]
 pub use websocket::{
     WebSocketConnection, WebSocketEndpoint, WebSocketReceiver, WebSocketSender, WebSocketTransport,
     WebSocketTransportBuilder,
