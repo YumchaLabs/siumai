@@ -7,9 +7,11 @@
 ## Purpose
 
 Provider transports are a security and lifecycle boundary, not a collection of
-HTTP helpers. Authenticated provider HTTP calls use one closed route choice: Direct networking or
-an explicit trusted CONNECT tunnel. Provider-returned resources use a separate structurally
-unauthenticated, Direct-only path.
+HTTP helpers. Authenticated provider HTTP calls use one closed route choice:
+`SystemProxy` (environment proxy with guarded direct fallback, the developer-friendly
+default), `Direct` (`strict_direct()`, strict no-proxy networking with local DNS and
+peer validation), or an explicit trusted CONNECT tunnel. Provider-returned resources
+use a separate structurally unauthenticated, Direct-only path.
 
 Protocol crates still own request/response codecs, provider error envelopes, and
 stateful stream decoders. Provider crates own credentials, signing, operation
@@ -41,11 +43,25 @@ endpoint, credential audience and auth/signing owner, settings including route, 
 mechanism. Different technical identities use different transports even when they share one
 provider name.
 
-`HttpTransportRoute::Direct` remains the default. A custom endpoint remains a caller-selected
+`HttpTransportRoute::SystemProxy` is the developer-friendly default: when standard
+environment proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`)
+match the provider origin, requests route through that environment proxy (delegating
+destination DNS and peer selection to the configured proxy); whenever no proxy applies
+or `NO_PROXY` matches, requests connect directly with full local `EndpointConfig` DNS
+and peer validation. Hardened multi-tenant deployments use
+`ProviderHttpTransportSettings::strict_direct()` (`HttpTransportRoute::Direct`), which
+ignores environment proxies completely. A custom endpoint remains a caller-selected
 reverse-gateway destination with its own endpoint and replay audience; it is not a forward proxy.
 `HttpTransportRoute::trusted_connect(ProxyEndpoint)` instead selects one separately validated
 forward proxy for a public HTTPS provider origin. A public proxy must use HTTPS. An explicitly
 granted local proxy may use HTTP or HTTPS, but a cleartext proxy cannot carry Basic credentials.
+
+Callers needing custom TLS roots, mTLS identity, or pool tuning while keeping Siumai's
+security invariants intact should use `ProviderHttpTransportSettings::with_client_customizer(...)`,
+which runs before Siumai applies `.redirect(Policy::none())`, `.referer(false)`,
+`.retry(never())`, proxy routing, and DNS/peer guards. An unmanaged prebuilt
+`reqwest::Client` via `with_custom_client(...)` cannot be combined with `Direct`
+(`strict_direct()`), `TrustedConnect`, or `with_client_customizer(...)`.
 
 ## Provider-Author Transport Assembly
 
@@ -86,15 +102,17 @@ known. An `AuthApplier` may produce sensitive headers or bounded secret query
 parameters for signing/API-key protocols. It cannot change host, length, transfer
 encoding, proxy authentication, or the credential audience.
 
-The client explicitly disables:
+The Siumai-built client explicitly disables:
 
 - automatic redirects;
-- environment/system proxies;
 - automatic referer forwarding;
-- reqwest's protocol-level retry policy.
+- reqwest's protocol-level retry policy;
+- environment proxy discovery when `Direct` or `TrustedConnect` is selected (while `SystemProxy`
+  honors `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` and falls back to guarded direct
+  connections whenever no proxy applies).
 
 This keeps the library's attempt budget authoritative. Direct mode does not discover or honor
-environment/system proxy variables. Trusted CONNECT mode configures exactly one explicit proxy;
+environment proxy variables. Trusted CONNECT mode configures exactly one explicit proxy;
 it does not consult the environment or turn the proxy into a second retry, redirect, or request
 interception layer.
 

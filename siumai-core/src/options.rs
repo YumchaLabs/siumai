@@ -594,6 +594,7 @@ pub struct CallOptions {
     cancellation: Cancellation,
     retry: RetryIntent,
     selected_route_context: Option<RouteId>,
+    tools_disabled: bool,
     exact_provider_options: Vec<ExactProviderOptionEntry>,
 }
 
@@ -606,6 +607,7 @@ impl fmt::Debug for CallOptions {
             .field("cancellation", &self.cancellation)
             .field("retry", &self.retry)
             .field("selected_route_context", &self.selected_route_context)
+            .field("tools_disabled", &self.tools_disabled)
             .field(
                 "exact_provider_option_targets",
                 &self
@@ -642,6 +644,20 @@ impl CallOptions {
 
     pub fn retry(&self) -> RetryIntent {
         self.retry
+    }
+
+    /// Whether the caller requires the provider to suppress all local and
+    /// provider-hosted tools (including default hosted tools and tool-specific
+    /// wire options) after merging provider defaults and call options.
+    pub const fn tools_disabled(&self) -> bool {
+        self.tools_disabled
+    }
+
+    /// Require the provider to strip all local and provider-hosted tools,
+    /// tool-specific options, and tool-choice directives for this call.
+    pub const fn with_tools_disabled(mut self, disabled: bool) -> Self {
+        self.tools_disabled = disabled;
+        self
     }
 
     pub fn has_provider_options(&self) -> bool {

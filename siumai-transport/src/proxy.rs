@@ -178,9 +178,14 @@ impl fmt::Debug for ProxyBasicCredential {
 /// The provider-HTTP network route choice.
 #[derive(Clone, Default)]
 pub enum HttpTransportRoute {
-    /// Respect standard system/environment proxy settings (`HTTP_PROXY`, `HTTPS_PROXY`,
-    /// `NO_PROXY`) while still enforcing no redirects, no referer, no reqwest auto-retry,
-    /// deadlines, and bounded response reads. This is the developer-friendly default.
+    /// Respect standard environment proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+    /// `ALL_PROXY`, `NO_PROXY`) while still enforcing no redirects, no referer, no
+    /// reqwest auto-retry, deadlines, and bounded response reads.
+    ///
+    /// When no environment proxy applies to the destination (or `NO_PROXY` matches),
+    /// connections go directly and enforce full [`EndpointConfig`] DNS and peer validation.
+    /// When an environment proxy applies, destination DNS resolution and peer selection
+    /// are delegated to that configured proxy. This is the developer-friendly default.
     #[default]
     SystemProxy,
     /// Connect directly to the provider origin, ignoring process/environment proxy

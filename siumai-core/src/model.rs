@@ -214,6 +214,16 @@ pub trait LanguageModel: Model {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageStream, Error>;
+
+    /// Whether this model enforces [`CallOptions::tools_disabled`] after merging
+    /// provider defaults and per-call options (stripping both local and
+    /// provider-hosted tools, tool-specific options, and tool-choice directives).
+    ///
+    /// Defaults to `false` for unknown custom implementations; Siumai-owned
+    /// provider models return `true`.
+    fn supports_tool_suppression(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -235,6 +245,10 @@ where
         options: CallOptions,
     ) -> Result<LanguageStream, Error> {
         self.as_ref().stream(request, options).await
+    }
+
+    fn supports_tool_suppression(&self) -> bool {
+        self.as_ref().supports_tool_suppression()
     }
 }
 

@@ -24,9 +24,12 @@ impl TransportObserver for NoopObserver {
 /// This value configures only [`crate::ProviderTransport`]. Provider WebSocket,
 /// Realtime, media-session, external-download, and MCP transports retain their
 /// own lifecycle-specific settings and never inherit this value implicitly.
-/// [`HttpTransportRoute::Direct`](crate::HttpTransportRoute::Direct) remains the
-/// default; callers may instead select one explicitly validated trusted CONNECT
-/// route for HTTPS provider origins.
+/// [`HttpTransportRoute::SystemProxy`](crate::HttpTransportRoute::SystemProxy) is the
+/// developer-friendly default (honoring `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`
+/// when configured, and enforcing full local DNS and peer validation whenever connecting
+/// directly). Hardened multi-tenant deployments may select
+/// [`Self::strict_direct`] ([`HttpTransportRoute::Direct`](crate::HttpTransportRoute::Direct))
+/// or one explicitly validated trusted CONNECT route for HTTPS provider origins.
 /// Endpoint policy, authentication, DNS resolution, retry classification, and
 /// per-request replay proof also remain explicit transport-builder inputs.
 #[derive(Clone)]
@@ -40,7 +43,11 @@ pub struct ProviderHttpTransportSettings {
     observer_configured: bool,
     route: HttpTransportRoute,
     custom_client: Option<reqwest::Client>,
+    client_customizer: Option<ClientBuilderCustomizer>,
 }
+
+type ClientBuilderCustomizer =
+    Arc<dyn Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync>;
 
 impl ProviderHttpTransportSettings {
     /// Construct hardened multi-tenant settings using direct no-proxy routing
@@ -52,19 +59,57 @@ impl ProviderHttpTransportSettings {
         }
     }
 
-    /// Supply a caller-managed [`reqwest::Client`] instead of letting Siumai build one.
+    /// Customize the underlying [`reqwest::ClientBuilder`] (for example, custom CA
+    /// certificates, client mTLS identity, or HTTP/2 tuning) while keeping Siumai's
+    /// mandatory security invariants authoritative.
     ///
-    /// When a custom client is supplied, the caller owns its TLS, DNS, redirect, and proxy
-    /// policies. Siumai continues to enforce admission limits, call deadlines, cancellation,
-    /// replay-safe retries, and bounded response reading.
+    /// Siumai applies `.redirect(Policy::none())`, `.referer(false)`,
+    /// `.retry(reqwest::retry::never())`, proxy routing, and DNS/peer validation
+    /// **after** invoking this hook, so those invariants cannot be weakened.
     ///
-    /// Cannot be combined with [`HttpTransportRoute::TrustedConnect`].
+    /// Compatible with [`Self::strict_direct`], [`HttpTransportRoute::SystemProxy`],
+    /// and [`HttpTransportRoute::TrustedConnect`]. Cannot be combined with
+    /// [`Self::with_custom_client`].
+    pub fn with_client_customizer<F>(mut self, customizer: F) -> Result<Self, TransportConfigError>
+    where
+        F: Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync + 'static,
+    {
+        if self.custom_client.is_some() {
+            return Err(TransportConfigError::CustomClientConflictsWithCustomizer);
+        }
+        self.client_customizer = Some(Arc::new(customizer));
+        Ok(self)
+    }
+
+    /// Supply an unmanaged, caller-built [`reqwest::Client`] instead of letting Siumai build one.
+    ///
+    /// Because a prebuilt client already finalized its redirect, DNS, TLS, retry, and proxy
+    /// configuration, Siumai **cannot** enforce `redirect::Policy::none()` (meaning custom
+    /// credential headers such as `x-api-key` could be forwarded if the client follows
+    /// cross-origin redirects), local DNS rebinding guards, or peer validation on it.
+    /// Siumai still enforces admission limits, call deadlines, cancellation, replay-safe
+    /// retries, and bounded response reading.
+    ///
+    /// Prefer [`Self::with_client_customizer`] whenever you only need custom TLS or pool
+    /// settings while keeping Siumai's security guarantees intact.
+    ///
+    /// Cannot be combined with [`HttpTransportRoute::Direct`] (including [`Self::strict_direct`]),
+    /// [`HttpTransportRoute::TrustedConnect`], or [`Self::with_client_customizer`].
     pub fn with_custom_client(
         mut self,
         client: reqwest::Client,
     ) -> Result<Self, TransportConfigError> {
-        if self.route.proxy().is_some() {
-            return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+        if self.client_customizer.is_some() {
+            return Err(TransportConfigError::CustomClientConflictsWithCustomizer);
+        }
+        match &self.route {
+            HttpTransportRoute::Direct => {
+                return Err(TransportConfigError::CustomClientConflictsWithDirectRoute);
+            }
+            HttpTransportRoute::TrustedConnect(_) => {
+                return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+            }
+            HttpTransportRoute::SystemProxy => {}
         }
         self.custom_client = Some(client);
         Ok(self)
@@ -77,6 +122,10 @@ impl ProviderHttpTransportSettings {
 
     pub(crate) fn custom_client(&self) -> Option<&reqwest::Client> {
         self.custom_client.as_ref()
+    }
+
+    pub(crate) fn client_customizer(&self) -> Option<&ClientBuilderCustomizer> {
+        self.client_customizer.as_ref()
     }
     /// Replace the bounded transport limits after validating their hard caps.
     ///
@@ -131,8 +180,16 @@ impl ProviderHttpTransportSettings {
         if route.has_basic_auth() && route.proxy().is_some_and(|proxy| !proxy.uses_tls()) {
             return Err(TransportConfigError::ProxyCredentialsRequireTls);
         }
-        if self.custom_client.is_some() && route.proxy().is_some() {
-            return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+        if self.custom_client.is_some() {
+            match &route {
+                HttpTransportRoute::Direct => {
+                    return Err(TransportConfigError::CustomClientConflictsWithDirectRoute);
+                }
+                HttpTransportRoute::TrustedConnect(_) => {
+                    return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+                }
+                HttpTransportRoute::SystemProxy => {}
+            }
         }
         self.route = route;
         Ok(self)
@@ -179,8 +236,19 @@ impl ProviderHttpTransportSettings {
         {
             return Err(TransportConfigError::ProxyCredentialsRequireTls);
         }
-        if self.custom_client.is_some() && self.route.proxy().is_some() {
-            return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+        if self.custom_client.is_some() {
+            if self.client_customizer.is_some() {
+                return Err(TransportConfigError::CustomClientConflictsWithCustomizer);
+            }
+            match &self.route {
+                HttpTransportRoute::Direct => {
+                    return Err(TransportConfigError::CustomClientConflictsWithDirectRoute);
+                }
+                HttpTransportRoute::TrustedConnect(_) => {
+                    return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+                }
+                HttpTransportRoute::SystemProxy => {}
+            }
         }
         Ok(())
     }
@@ -198,6 +266,7 @@ impl Default for ProviderHttpTransportSettings {
             observer_configured: false,
             route: HttpTransportRoute::SystemProxy,
             custom_client: None,
+            client_customizer: None,
         }
     }
 }
@@ -213,6 +282,10 @@ impl fmt::Debug for ProviderHttpTransportSettings {
             .field("read_timeout", &self.read_timeout)
             .field("route", &self.route)
             .field("custom_client_configured", &self.custom_client.is_some())
+            .field(
+                "client_customizer_configured",
+                &self.client_customizer.is_some(),
+            )
             .field("observer_configured", &self.observer_configured)
             .finish()
     }

@@ -547,6 +547,11 @@ impl Error {
         self.partial.as_deref()
     }
 
+    /// Take and remove any bounded observational partial output stored on this error.
+    pub fn take_partial(&mut self) -> Option<PartialLanguageOutput> {
+        self.partial.take().map(|partial| *partial)
+    }
+
     pub fn with_partial(mut self, partial: PartialLanguageOutput) -> Self {
         self.partial = Some(Box::new(partial));
         self
@@ -704,6 +709,42 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn error_and_language_call_error_keep_single_partial_owner() {
+        use crate::{LanguageCallError, PartialLanguageOutput, PartialLanguageOutputPart, Usage};
+
+        let partial = PartialLanguageOutput::new(
+            vec![PartialLanguageOutputPart::Text {
+                text: "partial answer".to_string(),
+            }],
+            Usage::default().with_output_tokens(3),
+        )
+        .unwrap();
+
+        let err = Error::new(ErrorKind::Unavailable, "interrupted").with_partial(partial.clone());
+        assert_eq!(err.partial(), Some(&partial));
+
+        let call_err = LanguageCallError::from(err);
+        assert_eq!(call_err.partial(), Some(&partial));
+        assert!(call_err.error().partial().is_none());
+
+        let (inner, taken_partial) = call_err.into_parts();
+        assert!(inner.partial().is_none());
+        assert_eq!(taken_partial, Some(partial.clone()));
+
+        let discarded = LanguageCallError::from(
+            Error::new(ErrorKind::Unavailable, "interrupted").with_partial(partial.clone()),
+        )
+        .into_error();
+        assert!(discarded.partial().is_none());
+
+        let restored = Error::from(LanguageCallError::new(
+            Error::new(ErrorKind::Unavailable, "interrupted"),
+            Some(partial.clone()),
+        ));
+        assert_eq!(restored.partial(), Some(&partial));
     }
 
     #[test]

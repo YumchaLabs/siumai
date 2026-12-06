@@ -19,6 +19,10 @@ impl UsageValue {
         Self::Known(value)
     }
 
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
     pub const fn value(self) -> Option<u64> {
         match self {
             Self::Unknown => None,
@@ -63,6 +67,10 @@ pub struct Usage {
     pub audio_input_tokens: UsageValue,
     pub audio_output_tokens: UsageValue,
     pub orchestration_tokens: UsageValue,
+    #[serde(default, skip_serializing_if = "UsageValue::is_unknown")]
+    pub no_cache_input_tokens: UsageValue,
+    #[serde(default, skip_serializing_if = "UsageValue::is_unknown")]
+    pub text_output_tokens: UsageValue,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
@@ -113,35 +121,35 @@ impl Usage {
         self
     }
 
+    pub fn with_no_cache_input_tokens(mut self, value: impl Into<UsageValue>) -> Self {
+        self.no_cache_input_tokens = value.into();
+        self
+    }
+
+    pub fn with_text_output_tokens(mut self, value: impl Into<UsageValue>) -> Self {
+        self.text_output_tokens = value.into();
+        self
+    }
+
     pub fn with_provider_value(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.provider.insert(key.into(), value.into());
         self
     }
 
-    /// Return known non-cached input tokens when both total input and cache read are known.
+    /// Return known non-cached input tokens recorded by the protocol codec.
+    ///
+    /// Remains [`UsageValue::Unknown`] when the protocol or provider does not
+    /// establish whether `input_tokens` already excludes cached tokens.
     pub const fn no_cache_input_tokens(&self) -> UsageValue {
-        match (self.input_tokens, self.cache_read_tokens) {
-            (UsageValue::Known(total), UsageValue::Known(cached)) => {
-                match total.checked_sub(cached) {
-                    Some(value) => UsageValue::Known(value),
-                    None => UsageValue::Unknown,
-                }
-            }
-            _ => UsageValue::Unknown,
-        }
+        self.no_cache_input_tokens
     }
 
-    /// Return known non-reasoning output tokens when both total output and reasoning are known.
+    /// Return known non-reasoning output tokens recorded by the protocol codec.
+    ///
+    /// Remains [`UsageValue::Unknown`] when the protocol or provider does not
+    /// establish whether `output_tokens` already excludes reasoning tokens.
     pub const fn text_output_tokens(&self) -> UsageValue {
-        match (self.output_tokens, self.reasoning_tokens) {
-            (UsageValue::Known(total), UsageValue::Known(reasoning)) => {
-                match total.checked_sub(reasoning) {
-                    Some(value) => UsageValue::Known(value),
-                    None => UsageValue::Unknown,
-                }
-            }
-            _ => UsageValue::Unknown,
-        }
+        self.text_output_tokens
     }
 
     pub const fn input_tokens_opt(&self) -> Option<u64> {
@@ -192,6 +200,12 @@ impl Usage {
             orchestration_tokens: self
                 .orchestration_tokens
                 .checked_add(other.orchestration_tokens),
+            no_cache_input_tokens: self
+                .no_cache_input_tokens
+                .checked_add(other.no_cache_input_tokens),
+            text_output_tokens: self
+                .text_output_tokens
+                .checked_add(other.text_output_tokens),
             provider,
         }
     }

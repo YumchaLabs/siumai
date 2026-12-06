@@ -4,6 +4,7 @@
 //! its [`ModelDescriptor`], Registry [`RouteId`], configured-instance identity,
 //! stream cancellation, and terminal invariants.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,6 +15,7 @@ use futures::StreamExt;
 use crate::error::Error;
 use crate::language::{
     ContentPart, GenerationConfig, LanguageCallError, LanguageRequest, LanguageResponse, Message,
+    PartialLanguageOutput, PartialLanguageOutputPart,
 };
 use crate::model::{LanguageModel, Model, ModelDescriptor};
 use crate::options::CallOptions;
@@ -269,6 +271,10 @@ impl LanguageModel for WrappedLanguageModel {
         };
         next.run(request, options).await
     }
+
+    fn supports_tool_suppression(&self) -> bool {
+        self.inner.supports_tool_suppression()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -277,10 +283,21 @@ impl LanguageModel for WrappedLanguageModel {
 
 /// Applies default generation settings and optional default system instructions
 /// when the incoming request leaves those fields unset.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DefaultSettingsMiddleware {
     generation: GenerationConfig,
     system: Option<String>,
+}
+
+impl fmt::Debug for DefaultSettingsMiddleware {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DefaultSettingsMiddleware")
+            .field("generation", &self.generation)
+            .field("system_configured", &self.system.is_some())
+            .field("system_utf8_bytes", &self.system.as_ref().map(String::len))
+            .finish()
+    }
 }
 
 impl DefaultSettingsMiddleware {
@@ -394,6 +411,118 @@ impl ExtractReasoningMiddleware {
         }
         rebuild_response_with_content(&response, new_content)
     }
+
+    fn transform_partial(&self, partial: PartialLanguageOutput) -> Option<PartialLanguageOutput> {
+        if self.open_tag.is_empty() || self.close_tag.is_empty() {
+            return Some(partial);
+        }
+        let (parts, usage) = partial.into_parts();
+        let mut new_parts = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                PartialLanguageOutputPart::Text { text } => {
+                    for seg in segment_tagged_reasoning(
+                        &text,
+                        &self.open_tag,
+                        &self.close_tag,
+                        self.start_with_reasoning,
+                    ) {
+                        match seg {
+                            TagSegment::Reasoning(r) if !r.is_empty() => {
+                                new_parts.push(PartialLanguageOutputPart::Reasoning { text: r });
+                            }
+                            TagSegment::Text(t) if !t.is_empty() => {
+                                new_parts.push(PartialLanguageOutputPart::Text { text: t });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                other => new_parts.push(other),
+            }
+        }
+        rebuild_bounded_partial(new_parts, usage)
+    }
+}
+
+struct ReasoningPartStreamState {
+    parser: StreamingTagParser,
+    reasoning_open: bool,
+    text_open: bool,
+}
+
+impl ReasoningPartStreamState {
+    fn new(open_tag: &str, close_tag: &str, start_with_reasoning: bool) -> Self {
+        Self {
+            parser: StreamingTagParser::new(
+                open_tag.to_string(),
+                close_tag.to_string(),
+                start_with_reasoning,
+            ),
+            reasoning_open: false,
+            text_open: false,
+        }
+    }
+
+    fn emit_segments(
+        &mut self,
+        id: &str,
+        segments: Vec<TagSegment>,
+        out: &mut Vec<LanguageStreamEvent>,
+    ) {
+        for seg in segments {
+            match seg {
+                TagSegment::Reasoning(chunk) if !chunk.is_empty() => {
+                    if self.text_open {
+                        out.push(LanguageStreamEvent::TextEnd { id: id.to_string() });
+                        self.text_open = false;
+                    }
+                    if !self.reasoning_open {
+                        out.push(LanguageStreamEvent::ReasoningStart {
+                            id: format!("{id}-reasoning"),
+                        });
+                        self.reasoning_open = true;
+                    }
+                    out.push(LanguageStreamEvent::ReasoningDelta {
+                        id: format!("{id}-reasoning"),
+                        delta: chunk,
+                    });
+                }
+                TagSegment::Text(chunk) if !chunk.is_empty() => {
+                    if self.reasoning_open {
+                        out.push(LanguageStreamEvent::ReasoningEnd {
+                            id: format!("{id}-reasoning"),
+                        });
+                        self.reasoning_open = false;
+                    }
+                    if !self.text_open {
+                        out.push(LanguageStreamEvent::TextStart { id: id.to_string() });
+                        self.text_open = true;
+                    }
+                    out.push(LanguageStreamEvent::TextDelta {
+                        id: id.to_string(),
+                        delta: chunk,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn finish_and_close(mut self, id: &str, out: &mut Vec<LanguageStreamEvent>) {
+        let segments = self.parser.finish();
+        self.emit_segments(id, segments, out);
+        if self.reasoning_open {
+            out.push(LanguageStreamEvent::ReasoningEnd {
+                id: format!("{id}-reasoning"),
+            });
+            self.reasoning_open = false;
+        }
+        if self.text_open {
+            out.push(LanguageStreamEvent::TextEnd { id: id.to_string() });
+            self.text_open = false;
+        }
+    }
 }
 
 #[async_trait]
@@ -404,8 +533,14 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
         options: CallOptions,
         next: NextGenerate<'a>,
     ) -> Result<LanguageResponse, LanguageCallError> {
-        let response = next.run(request, options).await?;
-        Ok(self.transform_response(response))
+        match next.run(request, options).await {
+            Ok(response) => Ok(self.transform_response(response)),
+            Err(call_err) => {
+                let (error, partial) = call_err.into_parts();
+                let partial = partial.and_then(|p| self.transform_partial(p));
+                Err(LanguageCallError::new(error, partial))
+            }
+        }
     }
 
     async fn wrap_stream<'a>(
@@ -427,165 +562,89 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
         Ok(established_stream(cancel, move |_| {
             async_stream::stream! {
                 let mut upstream = upstream;
-                let mut parser = StreamingTagParser::new(
-                    open_tag,
-                    close_tag,
-                    start_with_reasoning,
-                );
-                let mut reasoning_open = false;
-                let mut text_open = false;
-                let mut current_id = String::from("text-0");
+                let mut parts: BTreeMap<String, ReasoningPartStreamState> = BTreeMap::new();
+                let mut emitted = Vec::new();
 
                 while let Some(event) = upstream.next().await {
                     match event {
                         LanguageStreamEvent::TextStart { id } => {
-                            current_id = id;
+                            parts.entry(id).or_insert_with(|| {
+                                ReasoningPartStreamState::new(
+                                    &open_tag,
+                                    &close_tag,
+                                    start_with_reasoning,
+                                )
+                            });
                         }
                         LanguageStreamEvent::TextDelta { id, delta } => {
-                            current_id = id;
-                            for seg in parser.push(&delta) {
-                                match seg {
-                                    TagSegment::Reasoning(chunk) if !chunk.is_empty() => {
-                                        if text_open {
-                                            yield Ok(LanguageStreamEvent::TextEnd {
-                                                id: current_id.clone(),
-                                            });
-                                            text_open = false;
-                                        }
-                                        if !reasoning_open {
-                                            yield Ok(LanguageStreamEvent::ReasoningStart {
-                                                id: format!("{current_id}-reasoning"),
-                                            });
-                                            reasoning_open = true;
-                                        }
-                                        yield Ok(LanguageStreamEvent::ReasoningDelta {
-                                            id: format!("{current_id}-reasoning"),
-                                            delta: chunk,
-                                        });
-                                    }
-                                    TagSegment::Text(chunk) if !chunk.is_empty() => {
-                                        if reasoning_open {
-                                            yield Ok(LanguageStreamEvent::ReasoningEnd {
-                                                id: format!("{current_id}-reasoning"),
-                                            });
-                                            reasoning_open = false;
-                                        }
-                                        if !text_open {
-                                            yield Ok(LanguageStreamEvent::TextStart {
-                                                id: current_id.clone(),
-                                            });
-                                            text_open = true;
-                                        }
-                                        yield Ok(LanguageStreamEvent::TextDelta {
-                                            id: current_id.clone(),
-                                            delta: chunk,
-                                        });
-                                    }
-                                    _ => {}
-                                }
+                            let state = parts.entry(id.clone()).or_insert_with(|| {
+                                ReasoningPartStreamState::new(
+                                    &open_tag,
+                                    &close_tag,
+                                    start_with_reasoning,
+                                )
+                            });
+                            let segments = state.parser.push(&delta);
+                            emitted.clear();
+                            state.emit_segments(&id, segments, &mut emitted);
+                            for out in emitted.drain(..) {
+                                yield Ok(out);
                             }
                         }
                         LanguageStreamEvent::TextEnd { id } => {
-                            current_id = id;
-                            for seg in parser.finish() {
-                                match seg {
-                                    TagSegment::Reasoning(chunk) if !chunk.is_empty() => {
-                                        if !reasoning_open {
-                                            yield Ok(LanguageStreamEvent::ReasoningStart {
-                                                id: format!("{current_id}-reasoning"),
-                                            });
-                                            reasoning_open = true;
-                                        }
-                                        yield Ok(LanguageStreamEvent::ReasoningDelta {
-                                            id: format!("{current_id}-reasoning"),
-                                            delta: chunk,
-                                        });
-                                    }
-                                    TagSegment::Text(chunk) if !chunk.is_empty() => {
-                                        if reasoning_open {
-                                            yield Ok(LanguageStreamEvent::ReasoningEnd {
-                                                id: format!("{current_id}-reasoning"),
-                                            });
-                                            reasoning_open = false;
-                                        }
-                                        if !text_open {
-                                            yield Ok(LanguageStreamEvent::TextStart {
-                                                id: current_id.clone(),
-                                            });
-                                            text_open = true;
-                                        }
-                                        yield Ok(LanguageStreamEvent::TextDelta {
-                                            id: current_id.clone(),
-                                            delta: chunk,
-                                        });
-                                    }
-                                    _ => {}
+                            if let Some(state) = parts.remove(&id) {
+                                emitted.clear();
+                                state.finish_and_close(&id, &mut emitted);
+                                for out in emitted.drain(..) {
+                                    yield Ok(out);
                                 }
-                            }
-                            if reasoning_open {
-                                yield Ok(LanguageStreamEvent::ReasoningEnd {
-                                    id: format!("{current_id}-reasoning"),
-                                });
-                                reasoning_open = false;
-                            }
-                            if text_open {
-                                yield Ok(LanguageStreamEvent::TextEnd {
-                                    id: current_id.clone(),
-                                });
-                                text_open = false;
                             }
                         }
                         LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
-                            for seg in parser.finish() {
-                                match seg {
-                                    TagSegment::Reasoning(chunk) if !chunk.is_empty() => {
-                                        if !reasoning_open {
-                                            yield Ok(LanguageStreamEvent::ReasoningStart {
-                                                id: format!("{current_id}-reasoning"),
-                                            });
-                                            reasoning_open = true;
-                                        }
-                                        yield Ok(LanguageStreamEvent::ReasoningDelta {
-                                            id: format!("{current_id}-reasoning"),
-                                            delta: chunk,
-                                        });
-                                    }
-                                    TagSegment::Text(chunk) if !chunk.is_empty() => {
-                                        if reasoning_open {
-                                            yield Ok(LanguageStreamEvent::ReasoningEnd {
-                                                id: format!("{current_id}-reasoning"),
-                                            });
-                                            reasoning_open = false;
-                                        }
-                                        if !text_open {
-                                            yield Ok(LanguageStreamEvent::TextStart {
-                                                id: current_id.clone(),
-                                            });
-                                            text_open = true;
-                                        }
-                                        yield Ok(LanguageStreamEvent::TextDelta {
-                                            id: current_id.clone(),
-                                            delta: chunk,
-                                        });
-                                    }
-                                    _ => {}
-                                }
+                            emitted.clear();
+                            for (id, state) in std::mem::take(&mut parts) {
+                                state.finish_and_close(&id, &mut emitted);
                             }
-                            if reasoning_open {
-                                yield Ok(LanguageStreamEvent::ReasoningEnd {
-                                    id: format!("{current_id}-reasoning"),
-                                });
-                                reasoning_open = false;
-                            }
-                            if text_open {
-                                yield Ok(LanguageStreamEvent::TextEnd {
-                                    id: current_id.clone(),
-                                });
-                                text_open = false;
+                            for out in emitted.drain(..) {
+                                yield Ok(out);
                             }
                             let transformed = middleware.transform_response(*response);
                             yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
                                 response: Box::new(transformed),
+                            }));
+                        }
+                        LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                            error,
+                            partial,
+                        }) => {
+                            emitted.clear();
+                            for (id, state) in std::mem::take(&mut parts) {
+                                state.finish_and_close(&id, &mut emitted);
+                            }
+                            for out in emitted.drain(..) {
+                                yield Ok(out);
+                            }
+                            let partial = partial.and_then(|p| middleware.transform_partial(p));
+                            yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                                error,
+                                partial,
+                            }));
+                        }
+                        LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                            reason,
+                            partial,
+                        }) => {
+                            emitted.clear();
+                            for (id, state) in std::mem::take(&mut parts) {
+                                state.finish_and_close(&id, &mut emitted);
+                            }
+                            for out in emitted.drain(..) {
+                                yield Ok(out);
+                            }
+                            let partial = partial.and_then(|p| middleware.transform_partial(p));
+                            yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                                reason,
+                                partial,
                             }));
                         }
                         other => {
@@ -599,13 +658,41 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
 }
 
 /// Strips surrounding Markdown code fences (such as ```` ```json ... ``` ````)
-/// from text responses. Useful for models that wrap structured JSON in prose fences.
+/// from text responses and streams. Useful for models that wrap structured JSON in prose fences.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExtractJsonMiddleware;
 
 impl ExtractJsonMiddleware {
     pub const fn new() -> Self {
         Self
+    }
+
+    fn transform_response(response: LanguageResponse) -> LanguageResponse {
+        let new_content = response
+            .content()
+            .iter()
+            .map(|part| match part {
+                ContentPart::Text { text } => ContentPart::Text {
+                    text: strip_markdown_json_fence(text).to_string(),
+                },
+                other => other.clone(),
+            })
+            .collect();
+        rebuild_response_with_content(&response, new_content)
+    }
+
+    fn transform_partial(partial: PartialLanguageOutput) -> Option<PartialLanguageOutput> {
+        let (parts, usage) = partial.into_parts();
+        let new_parts = parts
+            .into_iter()
+            .map(|part| match part {
+                PartialLanguageOutputPart::Text { text } => PartialLanguageOutputPart::Text {
+                    text: strip_partial_markdown_json_fence(&text).to_string(),
+                },
+                other => other,
+            })
+            .collect();
+        rebuild_bounded_partial(new_parts, usage)
     }
 }
 
@@ -617,18 +704,148 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
         options: CallOptions,
         next: NextGenerate<'a>,
     ) -> Result<LanguageResponse, LanguageCallError> {
-        let response = next.run(request, options).await?;
-        let new_content = response
-            .content()
-            .iter()
-            .map(|part| match part {
-                ContentPart::Text { text } => ContentPart::Text {
-                    text: strip_markdown_json_fence(text).to_string(),
-                },
-                other => other.clone(),
-            })
-            .collect();
-        Ok(rebuild_response_with_content(&response, new_content))
+        match next.run(request, options).await {
+            Ok(response) => Ok(Self::transform_response(response)),
+            Err(call_err) => {
+                let (error, partial) = call_err.into_parts();
+                let partial = partial.and_then(Self::transform_partial);
+                Err(LanguageCallError::new(error, partial))
+            }
+        }
+    }
+
+    async fn wrap_stream<'a>(
+        &'a self,
+        request: LanguageRequest,
+        options: CallOptions,
+        next: NextStream<'a>,
+    ) -> Result<LanguageStream, Error> {
+        let cancel = options.cancellation().child();
+        let upstream = next.run(request, options).await?;
+
+        Ok(established_stream(cancel, move |_| {
+            async_stream::stream! {
+                let mut upstream = upstream;
+                let mut strippers: BTreeMap<String, StreamingFenceStripper> = BTreeMap::new();
+                let mut text_open: BTreeMap<String, bool> = BTreeMap::new();
+
+                while let Some(event) = upstream.next().await {
+                    match event {
+                        LanguageStreamEvent::TextStart { id } => {
+                            strippers.entry(id.clone()).or_default();
+                            text_open.entry(id).or_insert(false);
+                        }
+                        LanguageStreamEvent::TextDelta { id, delta } => {
+                            let stripper = strippers.entry(id.clone()).or_default();
+                            let chunk = stripper.push(&delta);
+                            if !chunk.is_empty() {
+                                let open = text_open.entry(id.clone()).or_insert(false);
+                                if !*open {
+                                    yield Ok(LanguageStreamEvent::TextStart { id: id.clone() });
+                                    *open = true;
+                                }
+                                yield Ok(LanguageStreamEvent::TextDelta { id, delta: chunk });
+                            }
+                        }
+                        LanguageStreamEvent::TextEnd { id } => {
+                            if let Some(stripper) = strippers.remove(&id) {
+                                let tail = stripper.finish();
+                                let open = text_open.remove(&id).unwrap_or(false);
+                                if !tail.is_empty() {
+                                    if !open {
+                                        yield Ok(LanguageStreamEvent::TextStart { id: id.clone() });
+                                    }
+                                    yield Ok(LanguageStreamEvent::TextDelta {
+                                        id: id.clone(),
+                                        delta: tail,
+                                    });
+                                    yield Ok(LanguageStreamEvent::TextEnd { id });
+                                } else if open {
+                                    yield Ok(LanguageStreamEvent::TextEnd { id });
+                                }
+                            }
+                        }
+                        LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                            for (id, stripper) in std::mem::take(&mut strippers) {
+                                let tail = stripper.finish();
+                                let open = text_open.remove(&id).unwrap_or(false);
+                                if !tail.is_empty() {
+                                    if !open {
+                                        yield Ok(LanguageStreamEvent::TextStart { id: id.clone() });
+                                    }
+                                    yield Ok(LanguageStreamEvent::TextDelta {
+                                        id: id.clone(),
+                                        delta: tail,
+                                    });
+                                    yield Ok(LanguageStreamEvent::TextEnd { id });
+                                } else if open {
+                                    yield Ok(LanguageStreamEvent::TextEnd { id });
+                                }
+                            }
+                            let transformed = Self::transform_response(*response);
+                            yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                                response: Box::new(transformed),
+                            }));
+                        }
+                        LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                            error,
+                            partial,
+                        }) => {
+                            for (id, stripper) in std::mem::take(&mut strippers) {
+                                let tail = stripper.finish();
+                                let open = text_open.remove(&id).unwrap_or(false);
+                                if !tail.is_empty() {
+                                    if !open {
+                                        yield Ok(LanguageStreamEvent::TextStart { id: id.clone() });
+                                    }
+                                    yield Ok(LanguageStreamEvent::TextDelta {
+                                        id: id.clone(),
+                                        delta: tail,
+                                    });
+                                    yield Ok(LanguageStreamEvent::TextEnd { id });
+                                } else if open {
+                                    yield Ok(LanguageStreamEvent::TextEnd { id });
+                                }
+                            }
+                            let partial = partial.and_then(Self::transform_partial);
+                            yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                                error,
+                                partial,
+                            }));
+                        }
+                        LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                            reason,
+                            partial,
+                        }) => {
+                            for (id, stripper) in std::mem::take(&mut strippers) {
+                                let tail = stripper.finish();
+                                let open = text_open.remove(&id).unwrap_or(false);
+                                if !tail.is_empty() {
+                                    if !open {
+                                        yield Ok(LanguageStreamEvent::TextStart { id: id.clone() });
+                                    }
+                                    yield Ok(LanguageStreamEvent::TextDelta {
+                                        id: id.clone(),
+                                        delta: tail,
+                                    });
+                                    yield Ok(LanguageStreamEvent::TextEnd { id });
+                                } else if open {
+                                    yield Ok(LanguageStreamEvent::TextEnd { id });
+                                }
+                            }
+                            let partial = partial.and_then(Self::transform_partial);
+                            yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                                reason,
+                                partial,
+                            }));
+                        }
+                        other => {
+                            yield Ok(other);
+                        }
+                    }
+                }
+            }
+        }))
     }
 }
 
@@ -976,12 +1193,12 @@ fn trailing_prefix_len(haystack: &str, needle: &str) -> usize {
     0
 }
 
-fn extract_tagged_reasoning(
+fn segment_tagged_reasoning(
     text: &str,
     open_tag: &str,
     close_tag: &str,
     start_with_reasoning: bool,
-) -> Vec<ContentPart> {
+) -> Vec<TagSegment> {
     let mut parser = StreamingTagParser::new(
         open_tag.to_string(),
         close_tag.to_string(),
@@ -989,32 +1206,43 @@ fn extract_tagged_reasoning(
     );
     let mut segments = parser.push(text);
     segments.extend(parser.finish());
+    segments
+}
+
+fn extract_tagged_reasoning(
+    text: &str,
+    open_tag: &str,
+    close_tag: &str,
+    start_with_reasoning: bool,
+) -> Vec<ContentPart> {
     let mut parts = Vec::new();
-    for seg in segments {
+    for seg in segment_tagged_reasoning(text, open_tag, close_tag, start_with_reasoning) {
         match seg {
-            TagSegment::Reasoning(r) => {
-                let trimmed = r.trim();
-                if !trimmed.is_empty() {
-                    parts.push(ContentPart::Reasoning {
-                        text: trimmed.to_string(),
-                    });
-                }
+            TagSegment::Reasoning(r) if !r.is_empty() => {
+                parts.push(ContentPart::Reasoning { text: r });
             }
-            TagSegment::Text(t) => {
-                let trimmed = if parts.is_empty() {
-                    t.as_str()
-                } else {
-                    t.trim_start()
-                };
-                if !trimmed.is_empty() {
-                    parts.push(ContentPart::Text {
-                        text: trimmed.to_string(),
-                    });
-                }
+            TagSegment::Text(t) if !t.is_empty() => {
+                parts.push(ContentPart::Text { text: t });
             }
+            _ => {}
         }
     }
     parts
+}
+
+fn rebuild_bounded_partial(
+    mut parts: Vec<PartialLanguageOutputPart>,
+    usage: crate::Usage,
+) -> Option<PartialLanguageOutput> {
+    loop {
+        if let Ok(partial) = PartialLanguageOutput::new(parts.clone(), usage.clone()) {
+            return Some(partial);
+        }
+        if parts.is_empty() {
+            return PartialLanguageOutput::new(Vec::new(), usage).ok();
+        }
+        parts.pop();
+    }
 }
 
 fn strip_markdown_json_fence(input: &str) -> &str {
@@ -1029,6 +1257,142 @@ fn strip_markdown_json_fence(input: &str) -> &str {
         }
     }
     trimmed
+}
+
+fn strip_partial_markdown_json_fence(input: &str) -> &str {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = match rest.find('\n') {
+            Some(idx) => &rest[idx + 1..],
+            None => return "",
+        };
+        if let Some(body) = after_lang.strip_suffix("```") {
+            return body.trim();
+        }
+        return after_lang.trim_start();
+    }
+    trimmed
+}
+
+const MAX_FENCE_HEADER_BYTES: usize = 128;
+const MAX_FENCE_TRAILER_HOLDBACK_BYTES: usize = 64;
+
+#[derive(Default)]
+enum FenceStripState {
+    #[default]
+    Leading,
+    OpeningHeader,
+    Body,
+    PassThrough,
+}
+
+#[derive(Default)]
+struct StreamingFenceStripper {
+    state: FenceStripState,
+    buffer: String,
+    trailer_holdback: String,
+}
+
+impl StreamingFenceStripper {
+    fn push(&mut self, delta: &str) -> String {
+        let mut out = String::new();
+        match self.state {
+            FenceStripState::PassThrough => {
+                out.push_str(delta);
+            }
+            FenceStripState::Leading => {
+                self.buffer.push_str(delta);
+                let trimmed = self.buffer.trim_start();
+                if trimmed.is_empty() {
+                    if self.buffer.len() > MAX_FENCE_HEADER_BYTES {
+                        self.state = FenceStripState::PassThrough;
+                        out.push_str(&std::mem::take(&mut self.buffer));
+                    }
+                    return out;
+                }
+                if let Some(rest) = trimmed.strip_prefix("```") {
+                    self.buffer = rest.to_string();
+                    self.state = FenceStripState::OpeningHeader;
+                    self.drain_opening_header(&mut out);
+                } else if "```".starts_with(trimmed) {
+                    // Still could be a split opening ``` fence.
+                } else {
+                    self.state = FenceStripState::PassThrough;
+                    out.push_str(&std::mem::take(&mut self.buffer));
+                }
+            }
+            FenceStripState::OpeningHeader => {
+                self.buffer.push_str(delta);
+                self.drain_opening_header(&mut out);
+            }
+            FenceStripState::Body => {
+                self.push_body(delta, &mut out);
+            }
+        }
+        out
+    }
+
+    fn drain_opening_header(&mut self, out: &mut String) {
+        if let Some(newline_idx) = self.buffer.find('\n') {
+            let body = self.buffer[newline_idx + 1..].to_string();
+            self.buffer.clear();
+            self.state = FenceStripState::Body;
+            self.push_body(&body, out);
+        } else if self.buffer.len() > MAX_FENCE_HEADER_BYTES {
+            // Not a standard fence header line; fall back to pass-through with restored fence.
+            let mut raw = String::from("```");
+            raw.push_str(&std::mem::take(&mut self.buffer));
+            self.state = FenceStripState::PassThrough;
+            out.push_str(&raw);
+        }
+    }
+
+    fn push_body(&mut self, chunk: &str, out: &mut String) {
+        self.trailer_holdback.push_str(chunk);
+        let split_at = self
+            .trailer_holdback
+            .rfind(|ch: char| !ch.is_ascii_whitespace() && ch != '`')
+            .map_or(0, |idx| {
+                idx + self.trailer_holdback[idx..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8)
+            });
+        if split_at > 0 {
+            out.push_str(&self.trailer_holdback[..split_at]);
+            self.trailer_holdback.drain(..split_at);
+        }
+        if self.trailer_holdback.len() > MAX_FENCE_TRAILER_HOLDBACK_BYTES
+            && !self.trailer_holdback.contains("```")
+        {
+            let keep = trailing_prefix_len(&self.trailer_holdback, "```");
+            let flush = self.trailer_holdback.len().saturating_sub(keep);
+            if flush > 0 {
+                out.push_str(&self.trailer_holdback[..flush]);
+                self.trailer_holdback.drain(..flush);
+            }
+        }
+    }
+
+    fn finish(mut self) -> String {
+        match self.state {
+            FenceStripState::PassThrough => String::new(),
+            FenceStripState::Leading => std::mem::take(&mut self.buffer),
+            FenceStripState::OpeningHeader => {
+                let mut raw = String::from("```");
+                raw.push_str(&std::mem::take(&mut self.buffer));
+                strip_markdown_json_fence(&raw).to_string()
+            }
+            FenceStripState::Body => {
+                let tail = self.trailer_holdback.trim_end();
+                if let Some(before) = tail.strip_suffix("```") {
+                    before.trim_end().to_string()
+                } else {
+                    self.trailer_holdback
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1227,19 +1591,164 @@ mod tests {
             )
             .await
             .unwrap();
+        let mut live_reasoning = String::new();
+        let mut live_text = String::new();
         let mut failed = false;
         while let Some(event) = stream.next().await {
-            if let LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. }) = event {
-                assert_eq!(error.kind(), ErrorKind::Unavailable);
-                failed = true;
+            match event {
+                LanguageStreamEvent::ReasoningDelta { delta, .. } => {
+                    live_reasoning.push_str(&delta)
+                }
+                LanguageStreamEvent::TextDelta { delta, .. } => live_text.push_str(&delta),
+                LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
+                    assert_eq!(error.kind(), ErrorKind::Unavailable);
+                    let partial = partial.expect("partial output should be preserved");
+                    assert_eq!(partial.output_text(), None);
+                    assert_eq!(
+                        partial.content(),
+                        &[PartialLanguageOutputPart::Reasoning {
+                            text: "partial".to_string()
+                        }]
+                    );
+                    failed = true;
+                }
+                _ => {}
             }
         }
         assert!(failed);
+        assert_eq!(live_reasoning, "partial");
+        assert!(live_text.is_empty());
     }
 
     #[tokio::test]
-    async fn extract_json_strips_markdown_fence() {
-        let base = StubModel::new("```json\n{\"ok\":true}\n```", vec![]);
+    async fn extract_reasoning_preserves_whitespace_and_isolates_multiple_text_ids() {
+        // Live streaming and terminal response must agree on whitespace outside tags.
+        let base = StubModel::new("A<think>x</think> B", vec!["A<th", "ink>x</think>", " B"]);
+        let wrapped = wrap_language_model(base).layer(ExtractReasoningMiddleware::think());
+
+        let resp = wrapped
+            .generate(
+                LanguageRequest::new(vec![Message::user("q")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.output_text().as_deref(), Some("A B"));
+
+        let mut stream = wrapped
+            .stream(
+                LanguageRequest::new(vec![Message::user("q")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut live_text = String::new();
+        let mut live_reasoning = String::new();
+        let mut terminal_text = None;
+        while let Some(event) = stream.next().await {
+            match event {
+                LanguageStreamEvent::TextDelta { delta, .. } => live_text.push_str(&delta),
+                LanguageStreamEvent::ReasoningDelta { delta, .. } => {
+                    live_reasoning.push_str(&delta)
+                }
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                    terminal_text = response.output_text();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(live_reasoning, "x");
+        assert_eq!(live_text, "A B");
+        assert_eq!(terminal_text.as_deref(), Some("A B"));
+
+        // Unclosed reasoning in text part t0 must not swallow normal text in t1.
+        struct MultiPartModel(ModelDescriptor);
+        impl Model for MultiPartModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.0
+            }
+        }
+        #[async_trait]
+        impl LanguageModel for MultiPartModel {
+            async fn generate(
+                &self,
+                _request: LanguageRequest,
+                _options: CallOptions,
+            ) -> Result<LanguageResponse, LanguageCallError> {
+                unreachable!()
+            }
+            async fn stream(
+                &self,
+                _request: LanguageRequest,
+                options: CallOptions,
+            ) -> Result<LanguageStream, Error> {
+                Ok(established_stream(
+                    options.cancellation().child(),
+                    move |_| {
+                        async_stream::stream! {
+                            yield Ok(LanguageStreamEvent::TextStart { id: "t0".into() });
+                            yield Ok(LanguageStreamEvent::TextDelta { id: "t0".into(), delta: "<think>unclosed".into() });
+                            yield Ok(LanguageStreamEvent::TextEnd { id: "t0".into() });
+                            yield Ok(LanguageStreamEvent::TextStart { id: "t1".into() });
+                            yield Ok(LanguageStreamEvent::TextDelta { id: "t1".into(), delta: "visible".into() });
+                            yield Ok(LanguageStreamEvent::TextEnd { id: "t1".into() });
+                            let resp = LanguageResponse::new(
+                                crate::LanguageTermination::Completed(LanguageCompletionReason::Stop),
+                                vec![
+                                    ContentPart::Text { text: "<think>unclosed".into() },
+                                    ContentPart::Text { text: "visible".into() },
+                                ],
+                                Usage::default(),
+                            ).unwrap();
+                            yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                                response: Box::new(resp),
+                            }));
+                        }
+                    },
+                ))
+            }
+        }
+
+        let multi = wrap_language_model(MultiPartModel(ModelDescriptor::new(
+            ProviderId::new("stub").unwrap(),
+            ModelId::new("stub-multi").unwrap(),
+            ModelFamily::Language,
+        )))
+        .layer(ExtractReasoningMiddleware::think());
+
+        let mut stream = multi
+            .stream(
+                LanguageRequest::new(vec![Message::user("q")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut multi_reasoning = String::new();
+        let mut multi_text = String::new();
+        let mut multi_terminal_text = None;
+        while let Some(event) = stream.next().await {
+            match event {
+                LanguageStreamEvent::ReasoningDelta { delta, .. } => {
+                    multi_reasoning.push_str(&delta)
+                }
+                LanguageStreamEvent::TextDelta { delta, .. } => multi_text.push_str(&delta),
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                    multi_terminal_text = response.output_text();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(multi_reasoning, "unclosed");
+        assert_eq!(multi_text, "visible");
+        assert_eq!(multi_terminal_text.as_deref(), Some("visible"));
+    }
+
+    #[tokio::test]
+    async fn extract_json_strips_markdown_fence_in_generate_and_stream() {
+        let base = StubModel::new(
+            "```json\n{\"ok\":true}\n```",
+            vec!["``", "`js", "on\n", "{\"ok\":", "true}\n`", "``"],
+        );
         let wrapped = wrap_language_model(base).layer(ExtractJsonMiddleware::new());
         let resp = wrapped
             .generate(
@@ -1249,6 +1758,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.output_text().as_deref(), Some("{\"ok\":true}"));
+
+        let mut stream = wrapped
+            .stream(
+                LanguageRequest::new(vec![Message::user("q")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut streamed = String::new();
+        let mut terminal = None;
+        while let Some(event) = stream.next().await {
+            match event {
+                LanguageStreamEvent::TextDelta { delta, .. } => streamed.push_str(&delta),
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                    terminal = response.output_text();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(streamed, "{\"ok\":true}");
+        assert_eq!(terminal.as_deref(), Some("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn default_settings_middleware_debug_redacts_system_prompt() {
+        let mw = DefaultSettingsMiddleware::default().with_system("TOP_SECRET_SYSTEM_PROMPT");
+        let debug = format!("{mw:?}");
+        assert!(!debug.contains("TOP_SECRET_SYSTEM_PROMPT"));
+        assert!(debug.contains("system_configured: true"));
     }
 
     #[tokio::test]

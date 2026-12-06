@@ -26,7 +26,12 @@ struct LanguageCallErrorInner {
 }
 
 impl LanguageCallError {
-    pub fn new(error: SiumaiError, partial: Option<PartialLanguageOutput>) -> Self {
+    pub fn new(mut error: SiumaiError, partial: Option<PartialLanguageOutput>) -> Self {
+        // Maintain a single owner for `partial`: move any partial attached to the
+        // inner `SiumaiError` into `LanguageCallError` so `partial()`, `into_parts()`,
+        // and `into_error()` never disagree.
+        let inner_partial = error.take_partial();
+        let partial = partial.or(inner_partial);
         Self {
             inner: Box::new(LanguageCallErrorInner { error, partial }),
         }
