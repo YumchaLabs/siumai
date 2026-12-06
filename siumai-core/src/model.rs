@@ -224,6 +224,12 @@ pub trait LanguageModel: Model {
     fn supports_tool_suppression(&self) -> bool {
         false
     }
+
+    /// Whether response caches must forward calls to a policy on this model.
+    #[doc(hidden)]
+    fn requires_uncached_response(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -249,6 +255,10 @@ where
 
     fn supports_tool_suppression(&self) -> bool {
         self.as_ref().supports_tool_suppression()
+    }
+
+    fn requires_uncached_response(&self) -> bool {
+        self.as_ref().requires_uncached_response()
     }
 }
 

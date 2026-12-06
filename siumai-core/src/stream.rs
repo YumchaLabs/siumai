@@ -11,7 +11,7 @@ use thiserror::Error;
 
 use crate::error::{Error, ErrorKind, ResponseDiagnostics};
 use crate::language::{
-    Citation, DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT,
+    Citation, ContentPart, DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT,
     DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_COUNT_LIMIT,
     DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT, LanguageResponse, OpaqueProviderItem,
     PartialLanguageOutput, PartialLanguageOutputPart,
@@ -55,6 +55,18 @@ impl LanguageStream {
         established_stream(Cancellation::new(), move |_| {
             self.map(move |event| Ok(with_route_context(event, &route)))
         })
+    }
+
+    /// Map canonical events without introducing a second cancellation boundary.
+    /// The mapper must preserve the terminal position and validity.
+    pub(crate) fn map_events(
+        self,
+        map: impl FnMut(LanguageStreamEvent) -> LanguageStreamEvent + Send + 'static,
+    ) -> Self {
+        Self {
+            cancellation: self.cancellation.clone(),
+            inner: Box::pin(self.map(map)),
+        }
     }
 }
 
@@ -176,6 +188,29 @@ impl UsageUpdate {
 
     pub fn into_usage(self) -> Usage {
         self.usage
+    }
+
+    pub(crate) fn merge_token_counts(&self, current: &mut Usage) {
+        match self.kind {
+            UsageUpdateKind::Snapshot => {
+                merge_usage_values(current, &self.usage, |existing, incoming| {
+                    match (existing.value(), incoming.value()) {
+                        (Some(left), Some(right)) => left.max(right).into(),
+                        (None, Some(_)) => incoming,
+                        (_, None) => existing,
+                    }
+                });
+            }
+            UsageUpdateKind::Delta => {
+                merge_usage_values(current, &self.usage, |existing, incoming| {
+                    match (existing.value(), incoming.value()) {
+                        (Some(left), Some(right)) => left.checked_add(right).into(),
+                        (None, Some(_)) => incoming,
+                        (_, None) => existing,
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -480,6 +515,82 @@ where
     }
 }
 
+/// Replay a final response using the canonical event vocabulary. A scripted
+/// chunk list replaces the deltas of the first text part, when supplied.
+pub(crate) fn replay_response_events(
+    response: LanguageResponse,
+    mut text_chunks: Option<Vec<String>>,
+    emit_tool_input: bool,
+) -> impl Stream<Item = Result<LanguageStreamEvent, Error>> + Send + 'static {
+    async_stream::stream! {
+        yield Ok(LanguageStreamEvent::Started {
+            id: response.id().map(ToOwned::to_owned),
+            model: response.model().cloned(),
+        });
+        for (index, part) in response.content().iter().enumerate() {
+            match part {
+                ContentPart::Text { text } => {
+                    let id = format!("text-{index}");
+                    yield Ok(LanguageStreamEvent::TextStart { id: id.clone() });
+                    if let Some(chunks) = text_chunks.take() {
+                        for delta in chunks {
+                            yield Ok(LanguageStreamEvent::TextDelta { id: id.clone(), delta });
+                        }
+                    } else if !text.is_empty() {
+                        yield Ok(LanguageStreamEvent::TextDelta {
+                            id: id.clone(),
+                            delta: text.clone(),
+                        });
+                    }
+                    yield Ok(LanguageStreamEvent::TextEnd { id });
+                }
+                ContentPart::Reasoning { text } => {
+                    let id = format!("reasoning-{index}");
+                    yield Ok(LanguageStreamEvent::ReasoningStart { id: id.clone() });
+                    if !text.is_empty() {
+                        yield Ok(LanguageStreamEvent::ReasoningDelta {
+                            id: id.clone(),
+                            delta: text.clone(),
+                        });
+                    }
+                    yield Ok(LanguageStreamEvent::ReasoningEnd { id });
+                }
+                ContentPart::ToolCall(call) => {
+                    if emit_tool_input {
+                        let id = call.id().to_owned();
+                        yield Ok(LanguageStreamEvent::ToolInputStart {
+                            id: id.clone(),
+                            name: call.name().to_owned(),
+                            owner: call.owner().clone(),
+                        });
+                        yield Ok(LanguageStreamEvent::ToolInputDelta {
+                            id,
+                            delta: call.arguments().to_string(),
+                        });
+                    }
+                    yield Ok(LanguageStreamEvent::ToolCall(call.clone()));
+                }
+                ContentPart::ToolResult(result) => {
+                    yield Ok(LanguageStreamEvent::ToolResult(result.clone()));
+                }
+                ContentPart::Citation(citation) => {
+                    yield Ok(LanguageStreamEvent::Citation(citation.clone()));
+                }
+                ContentPart::Refusal { reason } => {
+                    yield Ok(LanguageStreamEvent::Refusal { reason: reason.clone() });
+                }
+                ContentPart::ProviderOpaque(opaque) => {
+                    yield Ok(LanguageStreamEvent::ProviderOpaque(opaque.clone()));
+                }
+                ContentPart::Media(_) => {}
+            }
+        }
+        yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(response),
+        }));
+    }
+}
+
 #[derive(Default)]
 struct PartialObservation {
     parts: Vec<PartialLanguageOutputPart>,
@@ -619,9 +730,18 @@ impl PartialObservation {
     }
 
     fn observe_usage(&mut self, update: &UsageUpdate) {
-        match update.kind() {
-            UsageUpdateKind::Snapshot => merge_usage_snapshot(&mut self.usage, update.usage()),
-            UsageUpdateKind::Delta => merge_usage_delta(&mut self.usage, update.usage()),
+        update.merge_token_counts(&mut self.usage);
+        let provider = &update.usage.provider;
+        match update.kind {
+            UsageUpdateKind::Snapshot if !provider.is_empty() => {
+                self.usage.provider.clone_from(provider);
+            }
+            UsageUpdateKind::Delta => {
+                for (key, value) in provider {
+                    self.usage.provider.insert(key.clone(), value.clone());
+                }
+            }
+            UsageUpdateKind::Snapshot => {}
         }
         self.has_usage = true;
     }
@@ -644,36 +764,14 @@ impl PartialObservation {
     }
 }
 
-fn merge_usage_snapshot(current: &mut Usage, snapshot: &Usage) {
-    merge_usage_values(current, snapshot, |existing, incoming| {
-        match (existing, incoming) {
-            (crate::UsageValue::Known(left), crate::UsageValue::Known(right)) => {
-                crate::UsageValue::Known(left.max(right))
-            }
-            (crate::UsageValue::Unknown, crate::UsageValue::Known(value)) => {
-                crate::UsageValue::Known(value)
-            }
-            (existing, crate::UsageValue::Unknown) => existing,
+pub(crate) fn fill_unknown_token_counts(usage: &mut Usage, observed: &Usage) {
+    merge_usage_values(usage, observed, |reported, observed| {
+        if reported.is_unknown() {
+            observed
+        } else {
+            reported
         }
     });
-    if !snapshot.provider.is_empty() {
-        current.provider.clone_from(&snapshot.provider);
-    }
-}
-
-fn merge_usage_delta(current: &mut Usage, delta: &Usage) {
-    merge_usage_values(current, delta, |existing, incoming| match incoming {
-        crate::UsageValue::Unknown => existing,
-        crate::UsageValue::Known(value) => match existing {
-            crate::UsageValue::Unknown => crate::UsageValue::Known(value),
-            crate::UsageValue::Known(existing) => existing
-                .checked_add(value)
-                .map_or(crate::UsageValue::Unknown, crate::UsageValue::Known),
-        },
-    });
-    for (key, value) in &delta.provider {
-        current.provider.insert(key.clone(), value.clone());
-    }
 }
 
 fn merge_usage_values(
