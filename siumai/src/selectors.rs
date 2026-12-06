@@ -202,6 +202,11 @@ define_env_selector!(
 define_env_selector!(
     /// Select an Amazon Bedrock Converse language model using AWS environment variables
     /// (`AWS_REGION`/`AWS_DEFAULT_REGION` plus `AWS_BEARER_TOKEN_BEDROCK` or AWS SigV4 keys).
+    ///
+    /// On first resolution that initializes the shared provider, the environment slot captures a
+    /// static snapshot of `AWS_*` credentials. For long-lived services with rotating temporary
+    /// STS credentials, configure a dynamic [`BedrockCredentialSource`](crate::providers::aws_bedrock::BedrockCredentialSource)
+    /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
     "aws-bedrock",
     bedrock,
     "aws-bedrock",
@@ -470,6 +475,11 @@ define_family_selectors! {
     /// Select a Google Vertex AI Gemini text embedding model using the shared Vertex Gemini provider.
     "google-vertex-gemini", vertex_gemini_embedding, VERTEX_GEMINI_SLOT, siumai_provider_gemini::vertex::VertexGeminiProvider;
     /// Select an Amazon Bedrock text embedding model using the shared Bedrock provider.
+    ///
+    /// On first resolution that initializes the shared provider, the environment slot captures a
+    /// static snapshot of `AWS_*` credentials. For long-lived services with rotating temporary
+    /// STS credentials, configure a dynamic [`BedrockCredentialSource`](crate::providers::aws_bedrock::BedrockCredentialSource)
+    /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
     "aws-bedrock", bedrock_embedding, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
     /// Select an Azure OpenAI embedding deployment using `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`.
     "azure-openai", azure_openai_embedding, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
@@ -490,6 +500,11 @@ define_family_selectors! {
     /// Select a Google Vertex AI Imagen model using the shared Vertex Gemini provider.
     "google-vertex-gemini", vertex_gemini_image, VERTEX_GEMINI_SLOT, siumai_provider_gemini::vertex::VertexGeminiProvider;
     /// Select an Amazon Bedrock image generation model using the shared Bedrock provider.
+    ///
+    /// On first resolution that initializes the shared provider, the environment slot captures a
+    /// static snapshot of `AWS_*` credentials. For long-lived services with rotating temporary
+    /// STS credentials, configure a dynamic [`BedrockCredentialSource`](crate::providers::aws_bedrock::BedrockCredentialSource)
+    /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
     "aws-bedrock", bedrock_image, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
     /// Select an xAI image model using `XAI_API_KEY`.
     "xai", xai_image, XAI_SLOT, siumai_providers_compat::XaiProvider;

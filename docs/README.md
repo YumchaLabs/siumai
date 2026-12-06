@@ -24,6 +24,7 @@ rules below before relying on it.
 | Gemini API | [Gemini API guide](providers/google.md) | Dated Interactions, Generate Content, and resource evidence |
 | Gemini on Vertex AI | [Vertex Gemini guide](providers/google-vertex-gemini.md) | Standard and Express setup, token rotation, and family support |
 | Claude on Vertex AI | [Vertex Anthropic guide](providers/google-vertex-anthropic.md) | Project-scoped Anthropic Messages evidence |
+| Amazon Bedrock | [Amazon Bedrock guide](providers/amazon-bedrock.md) | Converse, InvokeModel, credential rotation, and image model lifecycle |
 | Other provider guides | [Cohere](providers/cohere.md), [DeepSeek](providers/deepseek.md), [MiniMax](providers/minimax.md) | Dated provider/API-mode and resource evidence |
 | Breaking API migration | [0.11.x to V2](migration/siumai-next.md) | Construction, family calls, runtime, and transport migration |
 | Release process | [Releasing](releasing.md) | Current manual workflow and known release-plz restart limitation |
@@ -32,7 +33,8 @@ rules below before relying on it.
 
 From the workspace root, use `cargo check -p siumai --example NAME --no-default-features --features FEATURES`.
 Replace `check` with `run` to execute an example. Use the credentials or local service listed in
-the example when it makes a model call.
+the example when it makes a live model call. Run `python -B scripts/test-workspace.py examples`
+to compile every facade example with its declared feature set.
 
 | Example | Required features | Shows |
 |---|---|---|
@@ -43,11 +45,17 @@ the example when it makes a model call.
 | [`registry_and_builder`](../siumai/examples/registry_and_builder.rs) | `openai,ollama,registry` | Typed provider hubs and local route lookup |
 | [`axum_ui_stream`](../siumai/examples/axum_ui_stream.rs) | `openai,server` | Axum chat endpoint for Vercel AI SDK `useChat` |
 | [`multimodal_and_embeddings`](../siumai/examples/multimodal_and_embeddings.rs) | `openai,runtime` | Media input, embeddings, and cosine similarity |
-| [`all_modalities`](../siumai/examples/all_modalities.rs) | `openai,cohere` | Image, speech, transcription, and rerank |
+| [`all_modalities`](../siumai/examples/all_modalities.rs) | `openai,cohere` | Live OpenAI `gpt-image-2` generation, speech, transcription, and Cohere reranking |
 | [`agent_delegation_and_state`](../siumai/examples/agent_delegation_and_state.rs) | `runtime,macros` | Offline state injection, specialist delegation, and conversation history |
 | [`middleware_and_testing`](../siumai/examples/middleware_and_testing.rs) | `runtime` | Offline guardrail, cache, telemetry, tracing, and stream rechunking |
 | [`anthropic_and_ui_approval_gateway`](../siumai/examples/anthropic_and_ui_approval_gateway.rs) | `server,runtime` | Local Anthropic JSON/SSE and Vercel UI approval routes with fixture models |
-| [`vertex_gemini`](../siumai/examples/vertex_gemini.rs) | `google-vertex-gemini,runtime` | Offline Standard and Express setup, token rotation, and lazy selectors |
+| [`vertex_gemini`](../siumai/examples/vertex_gemini.rs) | `google-vertex-gemini,runtime` | Offline Standard and Express handle construction with `global` for Standard `gemini-3.6-flash`, token rotation, and lazy selectors |
+
+OpenAI shut down `gpt-image-1.5` on 2026-12-01 and lists 2027-02-10 as the shutdown date for
+`gpt-image-2`. [OpenAI model lifecycle](https://developers.openai.com/api/docs/deprecations)
+
+For live Vertex Gemini calls, check the model's availability in your project and location.
+[Vertex Gemini guide](providers/google-vertex-gemini.md#standard-mode)
 
 Task plans may describe temporary migration work and acceptance criteria. While a plan is active,
 checkpoint notes may be recorded there for traceability. Once a task completes, the plan is a

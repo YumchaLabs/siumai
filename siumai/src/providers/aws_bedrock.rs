@@ -1,5 +1,6 @@
 //! Curated Amazon Bedrock provider facade.
 
+pub use crate::transport::{AuthRefresh, CredentialRevision};
 pub use siumai_provider_bedrock::{
     BEDROCK_CONVERSE_API_MODE_ID, BEDROCK_INVOKE_API_MODE_ID, BEDROCK_PROVIDER_ID,
     BedrockCachePoint, BedrockCacheTtl, BedrockConfigError, BedrockConverseOptions,

@@ -59,7 +59,7 @@ jobs:
       - name: Run focused PR clippy
         if: ${{ github.event_name == 'pull_request' }}
         run: |
-          cargo clippy -j 1 -p siumai-core -p siumai-transport -p siumai-runtime -p siumai-macros -p siumai-registry -p siumai-mcp -p siumai-server --all-targets --all-features -- -D warnings
+          cargo clippy -j 1 -p siumai-core -p siumai-transport -p siumai-runtime -p siumai-macros -p siumai-registry -p siumai-mcp -p siumai-server -p siumai-provider-bedrock --all-targets --all-features -- -D warnings
           cargo clippy -j 1 -p siumai --all-targets --all-features -- -D warnings
           cargo check -j 1 -p siumai-runtime --no-default-features
 
@@ -72,12 +72,8 @@ jobs:
           cargo check -j 1 -p siumai --no-default-features --features ollama --lib
           cargo check -j 1 -p siumai --no-default-features --features all-providers --lib
           cargo check -j 1 -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib
-          cargo check -j 1 -p siumai --features openai --example quickstart
-          cargo check -j 1 -p siumai --features openai,macros --example structured_and_tools
-          cargo check -j 1 -p siumai --features ollama --example ollama_local
-          cargo check -j 1 -p siumai --features openai,anthropic,google --example provider_switching
-          cargo check -j 1 -p siumai --features openai,ollama,registry --example registry_and_builder
-          cargo check -j 1 -p siumai --features openai,server --example axum_ui_stream
+          cargo check -j 1 -p siumai --no-default-features --features aws-bedrock --test facade_v2_contract
+          python3 -B scripts/test-workspace.py examples
           cargo metadata --format-version 1 --locked > /dev/null
 
       - name: Run release-level tests

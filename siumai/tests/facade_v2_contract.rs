@@ -1468,6 +1468,51 @@ async fn facade_server_exposes_anthropic_sse_and_ui_approval_streaming() {
 
 #[cfg(feature = "aws-bedrock")]
 #[test]
+fn facade_aws_bedrock_accepts_a_credential_source_with_facade_types() {
+    use siumai::providers::aws_bedrock::{
+        AuthRefresh, BedrockCredential, BedrockCredentialSource, BedrockSigV4Credentials,
+        CredentialRevision,
+    };
+    use siumai::{Error, Siumai};
+
+    type CredentialResult = Result<(BedrockSigV4Credentials, CredentialRevision), Error>;
+
+    struct OfflineCredentialSource(BedrockSigV4Credentials);
+
+    impl BedrockCredentialSource for OfflineCredentialSource {
+        // Match the boxed future signature emitted by async-trait using the standard library.
+        fn credentials<'source, 'future>(
+            &'source self,
+            _refresh: AuthRefresh,
+        ) -> std::pin::Pin<Box<dyn Future<Output = CredentialResult> + Send + 'future>>
+        where
+            'source: 'future,
+            Self: 'future,
+        {
+            let revision = siumai::transport::CredentialRevision::new(1);
+            Box::pin(std::future::ready(Ok((self.0.clone(), revision))))
+        }
+    }
+
+    let credentials = BedrockSigV4Credentials::new("OFFLINEKEY", "offline-secret")
+        .unwrap()
+        .with_session_token("offline-session-token")
+        .unwrap();
+    let source = std::sync::Arc::new(OfflineCredentialSource(credentials));
+    let hub = Siumai::builder()
+        .aws_bedrock()
+        .configure(|builder| {
+            builder
+                .with_region("us-east-1")
+                .with_credential(BedrockCredential::sigv4_provider(source))
+        })
+        .build()
+        .unwrap();
+    assert!(hub.language("offline-model").is_ok());
+}
+
+#[cfg(feature = "aws-bedrock")]
+#[test]
 fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
     use siumai::prelude::*;
     use siumai::providers::aws_bedrock::{BedrockCredential, models};
@@ -1506,6 +1551,7 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
         .unwrap();
     let lang = hub.language(models::AMAZON_NOVA_LITE).unwrap();
     let emb = hub.embedding(models::AMAZON_TITAN_EMBED_TEXT_V2).unwrap();
+    // Retain the retired Nova Canvas ID to test image handle construction offline.
     let img = hub.image(models::AMAZON_NOVA_CANVAS).unwrap();
     assert_eq!(lang.provider_id(), emb.provider_id());
     assert_eq!(lang.provider_id(), img.provider_id());

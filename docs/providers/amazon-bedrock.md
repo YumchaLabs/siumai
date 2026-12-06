@@ -1,0 +1,42 @@
+# Amazon Bedrock Runtime
+
+Enable `aws-bedrock` in the facade for `bedrock`, `bedrock_embedding`, and `bedrock_image`.
+Use `Siumai::builder().aws_bedrock()` or `siumai::providers::aws_bedrock::BedrockProvider`
+for explicit configuration. The provider ID is `amazon-bedrock` on platform `aws`. Building
+a provider and binding model handles are network-free. Choose the region and model ID or
+inference profile for your AWS deployment.
+
+## Authentication
+
+Set `AWS_REGION` or its fallback `AWS_DEFAULT_REGION`. A nonempty `AWS_BEARER_TOKEN_BEDROCK`
+selects Bearer API key authentication. Otherwise set `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` for SigV4, with `AWS_SESSION_TOKEN` for a temporary session.
+Explicit configuration uses `BedrockCredential::api_key` or `BedrockCredential::sigv4`.
+[Bedrock API keys](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html) ·
+[AWS SigV4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html)
+
+The three selectors share a static snapshot of `AWS_*` credentials taken when the shared
+provider first initializes. For a service that rotates temporary STS credentials, pass
+`BedrockCredential::sigv4_provider(source)` to `with_credential` through
+`Siumai::builder().aws_bedrock().configure(...)`. The host-owned `BedrockCredentialSource`
+supplies current signing material on request, with a new `CredentialRevision` whenever that
+material changes. Both `AuthRefresh` and `CredentialRevision` are available from
+`siumai::providers::aws_bedrock` and `siumai::transport`.
+
+## Model families
+
+Siumai's official Bedrock Runtime scopes are native and stable. The wire contracts below were
+verified against AWS documentation on 2026-12-06. Offline fixtures cover signing, request and
+response mapping, and EventStream framing.
+
+| Family | Protocol / API mode | Siumai scope | AWS evidence |
+|---|---|---|---|
+| Language | `bedrock-converse` / `converse` | `Converse` for buffered output and `ConverseStream` for streaming. `BedrockCachePoint` annotates a message, content block, or tool with an explicit cache checkpoint. `BedrockCacheTtl` exposes 5-minute and 1-hour TTLs. | [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), [prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html) |
+| Embedding | `bedrock-invoke` / `invoke` | Text embeddings via `InvokeModel`. Titan Text Embeddings v1/v2 take one text per call. Cohere Embed v3/v4 accept batches of text. | [Titan Text Embeddings](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html), [Cohere Embed v3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html), [Cohere Embed v4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html) |
+| Image | `bedrock-invoke` / `invoke` | Historical `TEXT_IMAGE` codec with PNG output and `BedrockImageOptions`. Live use requires a deployment that accepts this request shape. | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html), [Titan Image request format](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-image.html) |
+
+AWS retired Nova Canvas on 2026-09-30. Titan Image Generator G1 v2 reached end of life on
+2026-06-30. The image codec and offline fixtures retain these historical contracts. For live
+inference, verify the model, API mode, and region with AWS.
+[Nova Canvas model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-canvas.html) ·
+[AWS Bedrock model lifecycle notes](https://github.com/aws/agent-toolkit-for-aws/blob/main/plugins/aws-startup-advisor/skills/bedrock-migration-assessment/references/vendored/ai/ai-model-lifecycle.md#L123-L127)

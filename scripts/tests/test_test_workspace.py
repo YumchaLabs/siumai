@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parent.parent / "test-workspace.py"
@@ -62,6 +64,8 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
                     "-p",
                     "siumai-provider-anthropic",
                     "-p",
+                    "siumai-provider-bedrock",
+                    "-p",
                     "siumai-protocol-gemini",
                     "-p",
                     "siumai-provider-gemini",
@@ -87,6 +91,7 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
                 "siumai-provider-openai",
                 "siumai-protocol-anthropic",
                 "siumai-provider-anthropic",
+                "siumai-provider-bedrock",
                 "siumai-protocol-gemini",
                 "siumai-provider-gemini",
                 "siumai-providers-compat",
@@ -106,6 +111,44 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
         )
         self.assertIn("--workspace", commands[-1])
         self.assertIn("--all-features", commands[-1])
+
+    def test_facade_examples_use_only_the_features_declared_by_cargo(self) -> None:
+        metadata = {
+            "packages": [
+                {"name": "other", "targets": [{"name": "other_demo", "kind": ["example"]}]},
+                {
+                    "name": "siumai",
+                    "targets": [
+                        {"name": "siumai", "kind": ["lib"]},
+                        {
+                            "name": "vertex_gemini",
+                            "kind": ["example"],
+                            "required-features": ["google-vertex-gemini", "runtime"],
+                        },
+                        {"name": "no_features", "kind": ["example"]},
+                    ],
+                },
+            ],
+        }
+        with patch.object(
+            WORKSPACE.subprocess, "check_output", return_value=json.dumps(metadata)
+        ):
+            commands = WORKSPACE.facade_example_commands()
+
+        check = ["cargo", "check", "-j", "1", "-p", "siumai", "--example"]
+        self.assertEqual(
+            commands,
+            [
+                check
+                + [
+                    "vertex_gemini",
+                    "--no-default-features",
+                    "--features",
+                    "google-vertex-gemini,runtime",
+                ],
+                check + ["no_features", "--no-default-features"],
+            ],
+        )
 
 
 if __name__ == "__main__":

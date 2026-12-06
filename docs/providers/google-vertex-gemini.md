@@ -18,20 +18,21 @@ as `gemini-3.6-flash` as a single path segment.
 | Regional, for example `us-central1` | `{location}-aiplatform.googleapis.com` |
 | `eu` or `us` | `aiplatform.{location}.rep.googleapis.com` |
 
-The location selects an endpoint. Choose a model and location that your project can use.
+The following example constructs handles offline with a placeholder project and token. For live
+calls, supply your project's credentials and check availability for each model at the selected
+location. Google Cloud lists `global` for `gemini-3.6-flash`.
+[Gemini 3.6 Flash model card](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-6-flash) ·
 [Google Cloud endpoint documentation](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations)
 
 ```rust,no_run
 use siumai::Siumai;
 
-let access_token = std::env::var("GOOGLE_VERTEX_ACCESS_TOKEN")?;
-let project = std::env::var("GOOGLE_CLOUD_PROJECT")?;
 let hub = Siumai::builder()
     .google_vertex_gemini()
     .configure(|builder| {
         builder
-            .with_project_location(project, "us-central1")
-            .with_bearer_token(access_token)
+            .with_project_location("example-project", "global")
+            .with_bearer_token("offline-token")
     })
     .build()?;
 let language = hub.language("gemini-3.6-flash")?;
@@ -73,6 +74,9 @@ current `GOOGLE_VERTEX_ACCESS_TOKEN` at each request's authentication step, incl
 through the shared selectors. A long-lived host can rotate short-lived credentials through an
 explicit token source with the same behavior. An Express key is read during initialization.
 
+For the live Standard-mode call below, configure the project and OAuth token and set
+`GOOGLE_VERTEX_LOCATION=global`. The call requires `runtime`.
+
 ```rust,no_run
 use siumai::{generate_text, vertex_gemini};
 
@@ -85,7 +89,7 @@ println!("{}", reply.text());
 # }
 ```
 
-The language call above uses `runtime`. Use `embed_text(vertex_gemini_embedding(model), text)`
+Use `embed_text(vertex_gemini_embedding(model), text)`
 for a single text embedding and `generate_image(vertex_gemini_image(model)).prompt(text)` for a
 compatible Imagen `predict` deployment. `VertexGeminiGenerateContentOptions` supplies typed
 `top_k` and thinking controls for language. Standard mode registers all three families through

@@ -43,9 +43,9 @@ character, with optional pacing.
 
 | Family | Calls | Lazy selectors |
 |---|---|---|
-| Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax` |
-| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai_embedding`, `google_embedding` / `gemini_embedding`, `vertex_gemini_embedding`, `azure_openai_embedding`, `alibaba_embedding`, `cohere_embedding` |
-| Image | `generate_image` | `openai_image`, `google_image` / `gemini_image`, `vertex_gemini_image`, `volcengine_image`, `xai_image`, `minimax_image` |
+| Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax` |
+| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai_embedding`, `google_embedding` / `gemini_embedding`, `vertex_gemini_embedding`, `bedrock_embedding`, `azure_openai_embedding`, `alibaba_embedding`, `cohere_embedding` |
+| Image | `generate_image` | `openai_image`, `google_image` / `gemini_image`, `vertex_gemini_image`, `bedrock_image`, `volcengine_image`, `xai_image`, `minimax_image` |
 | Speech | `generate_speech` | `openai_speech`, `google_speech` / `gemini_speech`, `groq_speech`, `deepgram_speech`, `elevenlabs_speech`, `xai_speech`, `minimax_speech` |
 | Transcription | `transcribe` | `openai_transcription`, `groq_transcription`, `deepgram_transcription`, `elevenlabs_transcription`, `xai_transcription` |
 | Rerank | `rerank` | `cohere_rerank` |
@@ -217,6 +217,10 @@ assert_eq!(routed.model_id(), client.model_id());
 `google-vertex-gemini` adds `Siumai::builder().google_vertex_gemini()` and lazy language,
 embedding, and image selectors. See the [Vertex Gemini guide](https://github.com/YumchaLabs/siumai/blob/main/docs/providers/google-vertex-gemini.md).
 
+`aws-bedrock` adds `Siumai::builder().aws_bedrock()` for explicit provider settings. Configure a
+dynamic `BedrockCredentialSource` there when a service rotates temporary STS credentials. See the
+[Amazon Bedrock guide](https://github.com/YumchaLabs/siumai/blob/main/docs/providers/amazon-bedrock.md).
+
 ## Cargo features
 
 | Feature | What it enables |
@@ -224,7 +228,7 @@ embedding, and image selectors. See the [Vertex Gemini guide](https://github.com
 | Default set | `runtime`, `json-schema`, `macros`, `registry`. Enable a provider separately. |
 | `runtime`, `json-schema`, `macros` | High-level language builders and agents, local JSON Schema validation, and `#[siumai::tool]`, respectively. The latter two enable `runtime`. |
 | `registry`, `transport` | Local route lookup and shared HTTP configuration, respectively. Provider features enable `transport`. |
-| Native provider features | `openai`, `anthropic`, `google`, `google-vertex-anthropic`, `google-vertex-gemini` |
+| Native provider features | `openai`, `anthropic`, `google`, `google-vertex-anthropic`, `google-vertex-gemini`, `aws-bedrock` |
 | OpenAI session features | `openai-realtime`, `openai-responses-websocket`. Each enables `openai`. |
 | Compatible engines | `openai-compatible`, `anthropic-compatible` |
 | Compatible presets | `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` |

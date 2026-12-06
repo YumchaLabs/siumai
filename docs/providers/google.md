@@ -5,11 +5,12 @@
 - Primary language mode: stable-v1 Interactions
 - Secondary language mode: stable-v1 Generate Content, upstream `Legacy`
 - Portable families: Language, Embedding, Image, and buffered Speech
-- Provider-native surfaces: v1beta multimodal embedding, Files metadata lifecycle, and Veo long-running jobs
+- Provider-native surfaces: v1beta multimodal embedding, Files metadata, CachedContents, and Veo long-running jobs
 - Evidence verified: 2026-08-08
 - Image and Veo option evidence reverified: 2026-08-14
 - Multimodal embedding evidence verified: 2026-08-15
 - Model hints and selected lifecycle advice reverified: 2026-10-25
+- Generate Content controls and v1beta CachedContents lifecycle verified: 2026-12-06
 - Facade feature: `google`
 - Provider crate: `siumai-provider-gemini`
 - Protocol crate: `siumai-protocol-gemini`
@@ -40,8 +41,9 @@ let embedding = provider.embedding(GEMINI_EMBEDDING_001)?;
 let multimodal_embedding = provider.multimodal_embedding("gemini-embedding-2")?;
 let image = provider.image(GEMINI_3_1_FLASH_IMAGE)?;
 let files = provider.files();
+let caches = provider.cached_contents();
 let veo = provider.veo();
-# let _ = (language, legacy_generate_content, embedding, multimodal_embedding, image, files, veo);
+# let _ = (language, legacy_generate_content, embedding, multimodal_embedding, image, files, caches, veo);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -74,12 +76,26 @@ structured output through `generationConfig.responseFormat.text`, sampling contr
 usage, and direct/stream parity. A finish reason remains provisional until trailing usage frames and
 clean EOF have been processed. `[DONE]` is not treated as a valid Google settlement event.
 
-Provider-owned controls remain typed:
+`GeminiInteractionsOptions` controls storage and thinking in Interactions.
+`GeminiLanguageModel::generate_native` and `GeminiGenerateContentModel::generate_native` retain
+the complete direct provider resource beside the canonical response.
 
-- `GeminiInteractionsOptions` controls Interactions storage and thinking behavior;
-- `GeminiGenerateContentOptions` controls service tier, storage, top-k, and thinking behavior;
-- `GeminiLanguageModel::generate_native` and `GeminiGenerateContentModel::generate_native` retain
-  the complete direct provider resource beside the canonical response.
+Attach `GeminiGenerateContentOptions` to a `provider.generate_content(model)` handle with
+`CallOptions::with_provider_options_for`. It covers service tier, storage, top-k, thinking, and
+the following Generate Content controls.
+
+| Field | Typed option |
+|---|---|
+| `hosted_tools` | `with_google_search`, `with_google_search_types` for web or image results, `with_code_execution`, `with_url_context`, and `with_hosted_tool` for Google Maps. |
+| `safety_settings` | `with_safety_setting` adds a `GeminiGenerateContentSafetySetting` with a harm category and block threshold. |
+| `media_resolution` | `with_media_resolution` sets the request-wide `generationConfig.mediaResolution` for media tokenization. |
+| `cached_content` | `with_cached_content` attaches a `cachedContents/{id}` name and routes that call to the v1beta Generate Content endpoint. |
+
+Hosted tool availability and combinations depend on the model. Calls with tools disabled omit
+hosted tools and cached-content references because a cache can contain tool declarations.
+[Generate Content API reference](https://ai.google.dev/api/generate-content) ·
+[Gemini API v1 discovery](https://generativelanguage.googleapis.com/$discovery/rest?version=v1) ·
+[Gemini API v1beta discovery](https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta)
 
 ## Portable embedding, image, and speech
 
@@ -111,11 +127,17 @@ output. Numeric speed, explicit format, and language override fail before transp
 implemented upstream path does not expose equivalent controls. Preview upstream maturity is
 recorded independently from Siumai's experimental public stability.
 
-## Provider-native multimodal embedding, Files, and Veo
+## Provider-native Files, CachedContents, and Veo
 
 `provider.files()` implements stable-v1 File metadata `get`, `list`, and `delete`. Upload and GCS
 registration remain deferred because they have distinct upload/OAuth lifecycle and credential
 requirements. Download URIs and provider error details are redacted from default diagnostics.
+
+`GeminiProvider::cached_contents()` exposes v1beta `cachedContents` operations. Use `create`
+with a `GeminiCreateCachedContentRequest`, read with `get` or paginated `list`, change expiration
+with `update_ttl` using a relative TTL or an absolute timestamp, and remove a cache with `delete`.
+Pass the returned `cache.name.as_str()` to `with_cached_content` on a Generate Content call using
+the same model ID. [CachedContent API](https://ai.google.dev/api/caching)
 
 `provider.veo()` implements the current provider-owned Veo 3.1 preview slice:
 
@@ -170,14 +192,14 @@ separate Vertex AI Standard provider. See [Vertex AI family support](google-vert
 | Stable Interactions image generation | [Gemini image generation](https://ai.google.dev/gemini-api/docs/image-generation) |
 | Interactions speech generation | [Gemini speech generation](https://ai.google.dev/gemini-api/docs/speech-generation) |
 | File metadata lifecycle | [Gemini Files](https://ai.google.dev/gemini-api/docs/files) |
+| v1beta CachedContents lifecycle | [CachedContent API](https://ai.google.dev/api/caching) |
 | Veo submit and long-running operation lifecycle | [Veo video generation](https://ai.google.dev/gemini-api/docs/veo) |
 | Stable-v1 operation discovery, including Generate Content and Files | [Gemini API v1 discovery](https://generativelanguage.googleapis.com/$discovery/rest?version=v1) |
 
 Deterministic offline fixtures cover direct and streaming language settlement, trailing usage,
 canonical tool arguments, replay parity, text and ordered multimodal embedding, image generation,
-buffered speech, Files get/list/delete, Veo submit/status, endpoint provenance, replay isolation,
-resource bounds, and sanitized diagnostics. They do not perform live, credentialed, or billable
-calls.
+buffered speech, Files get/list/delete, CachedContents operations, Generate Content controls,
+Veo submit/status, endpoint provenance, replay isolation, resource bounds, and sanitized diagnostics.
 
 The image response-format and Veo option boundaries were reverified on 2026-08-14 against the
 official Interactions API, image-generation guide, and Veo guide linked above.

@@ -1,5 +1,9 @@
 //! Configure Vertex Gemini Standard and Express modes and prepare lazy calls offline.
 //!
+//! This example constructs handles locally. For live calls, check model availability for your
+//! project and location. Google Cloud lists `global` for `gemini-3.6-flash`.
+//! [Gemini 3.6 Flash model card](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-6-flash)
+//!
 //! `cargo run -p siumai --example vertex_gemini --no-default-features --features google-vertex-gemini,runtime`
 
 use std::sync::Arc;
@@ -26,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .google_vertex_gemini()
         .configure(|builder| {
             builder
-                .with_project_location("example-project", "us-central1")
+                .with_project_location("example-project", "global")
                 .with_token_source(Arc::new(CurrentToken(current)))
         })
         .build()?;

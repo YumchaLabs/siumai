@@ -4,10 +4,11 @@
 //! `cargo run -p siumai --no-default-features --features openai,cohere --example all_modalities`.
 
 use siumai::prelude::*;
+use siumai::providers::openai::images::GPT_IMAGE_2;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let image = generate_image(openai_image("gpt-image-1.5"))
+    let image = generate_image(openai_image(GPT_IMAGE_2))
         .prompt("A lighthouse on a rocky coast at dusk")
         .size(ImageSize::new(1024, 1024)?)
         .await?;
