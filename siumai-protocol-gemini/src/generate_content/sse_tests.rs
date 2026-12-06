@@ -182,7 +182,7 @@ fn json_and_sse_project_openai_responses_without_leaking_opaque_companions() {
                 {"text":"Check.", "thought":true}, {"text":"Hello, world"},
                 {"functionCall":{"id":"call-tool", "name":"lookup", "args":{"query_key":"abc"}}}
             ]}, "groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.test/source", "title":"Source"}}]}, "finishReason":"STOP"}],
-            "usageMetadata":{"promptTokenCount":12, "candidatesTokenCount":5, "totalTokenCount":17, "cachedContentTokenCount":0, "thoughtsTokenCount":2}
+            "usageMetadata":{"promptTokenCount":12, "candidatesTokenCount":3, "totalTokenCount":21, "cachedContentTokenCount":0, "thoughtsTokenCount":2, "toolUsePromptTokenCount":4}
         })
     );
     let direct = decode_json(&wire);
@@ -253,6 +253,66 @@ fn native_parts_keep_signatures_without_duplicating_portable_siblings() {
 }
 
 #[test]
+fn live_gemini_tool_call_keeps_its_terminal_thought_signature() {
+    let mut decoder = GenerateContentStreamDecoder::new(scope(), ModelId::new(MODEL).unwrap());
+    let mut encoder = GenerateContentSseEncoder::new(MODEL).unwrap();
+    let upstream = json!({
+        "responseId":"live-signed-call", "candidates":[{"content":{"role":"model", "parts":[
+            {"functionCall":{"name":"lookup", "args":{"q":"example"}},"thoughtSignature":"c2ln"}
+        ]}}]
+    });
+    let events = decoder.decode(&upstream.to_string()).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, LanguageStreamEvent::ToolCall(_)))
+    );
+    for event in events {
+        assert!(encoder.encode(&event).unwrap().is_empty());
+    }
+    let finish = json!({"candidates":[{"finishReason":"STOP"}]});
+    let mut events = decoder.decode(&finish.to_string()).unwrap();
+    events.extend(decoder.finish().unwrap());
+    let Some(StreamTerminal::Completed { response }) =
+        events.last().and_then(LanguageStreamEvent::terminal)
+    else {
+        panic!("expected a completed response");
+    };
+    let [
+        ContentPart::ToolCall(_),
+        ContentPart::ProviderOpaque(companion),
+    ] = response.content()
+    else {
+        panic!("expected a call and its signed Gemini companion");
+    };
+    assert!(
+        encoder
+            .encode(&LanguageStreamEvent::ProviderOpaque(companion.clone()))
+            .unwrap()
+            .is_empty()
+    );
+    let expected = encode_generate_content_response(response, MODEL).unwrap();
+    let frames: Vec<_> = events
+        .iter()
+        .flat_map(|event| encoder.encode(event).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    let call_frame: Value = serde_json::from_str(frame_data(&frames[0])).unwrap();
+    let parts = &call_frame["candidates"][0]["content"]["parts"];
+    assert_eq!(parts, &expected["candidates"][0]["content"]["parts"]);
+    assert_eq!(parts[0]["thoughtSignature"], "c2ln");
+    encoder.finish().unwrap();
+    assert_eq!(
+        decode_sse(&frames)
+            .0
+            .iter()
+            .filter(|event| matches!(event, LanguageStreamEvent::ToolCall(_)))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn terminal_call_can_complete_a_truncated_tool_input() {
     let call = ToolCall::local("call-terminal", "lookup", json!({"query":"example"})).unwrap();
     let frames = encode_all(&[
@@ -273,7 +333,7 @@ fn terminal_call_can_complete_a_truncated_tool_input() {
 }
 
 #[test]
-fn terminal_fills_missing_text_and_flushes_unfinished_function_input() {
+fn terminal_fills_missing_text_and_discards_unconfirmed_function_input() {
     let citation = citation();
     let finish = response(
         LanguageCompletionReason::ToolCalls,
@@ -293,7 +353,7 @@ fn terminal_fills_missing_text_and_flushes_unfinished_function_input() {
         LanguageStreamEvent::Usage(UsageUpdate::delta(Usage::default().with_input_tokens(2))),
         terminal(finish),
     ]);
-    assert_eq!(frames.len(), 5);
+    assert_eq!(frames.len(), 4);
     let (_, decoded) = decode_sse(&frames);
     assert_eq!(decoded.output_text().as_deref(), Some("hello world"));
     assert_eq!(decoded.usage().input_tokens_opt(), Some(6));
@@ -311,8 +371,7 @@ fn terminal_fills_missing_text_and_flushes_unfinished_function_input() {
         decoded
             .content()
             .iter()
-            .any(|part| matches!(part, ContentPart::ToolCall(call)
-        if call.id() == "call-flush" && call.arguments() == &json!({"query":"world"})))
+            .all(|part| !matches!(part, ContentPart::ToolCall(_)))
     );
     let id = decoded.id().unwrap();
     assert!(id.starts_with("gemini-"));
@@ -322,6 +381,90 @@ fn terminal_fills_missing_text_and_flushes_unfinished_function_input() {
             id
         );
     }
+}
+
+#[test]
+fn parseable_tool_input_without_a_call_never_produces_a_function_call() {
+    for (termination, finish) in [
+        (
+            LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens),
+            "MAX_TOKENS",
+        ),
+        (
+            LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter),
+            "SAFETY",
+        ),
+        (
+            LanguageTermination::Completed(LanguageCompletionReason::Stop),
+            "STOP",
+        ),
+    ] {
+        let frames = encode_all(&[
+            tool_start("call-partial"),
+            tool_delta("call-partial", r#"{"q":"example"}"#),
+            terminal(LanguageResponse::new(termination, vec![], Usage::default()).unwrap()),
+        ]);
+        assert_eq!(frames.len(), 1);
+        let wire: Value = serde_json::from_str(frame_data(&frames[0])).unwrap();
+        assert_eq!(wire["candidates"][0]["content"]["parts"], json!([]));
+        assert_eq!(wire["candidates"][0]["finishReason"], finish);
+    }
+}
+
+#[test]
+fn rejects_a_terminal_that_omits_or_changes_a_committed_call() {
+    let call = ToolCall::local("call-committed", "lookup", json!({"q":"example"})).unwrap();
+    let changed = ToolCall::local(call.id(), call.name(), json!({"q":"other"})).unwrap();
+    for parts in [vec![], vec![ContentPart::ToolCall(changed)]] {
+        let mut encoder = GenerateContentSseEncoder::new(MODEL).unwrap();
+        encoder
+            .encode(&LanguageStreamEvent::ToolCall(call.clone()))
+            .unwrap();
+        let error = encoder
+            .encode(&terminal(response(
+                LanguageCompletionReason::Stop,
+                parts,
+                Usage::default(),
+            )))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+    }
+}
+
+#[test]
+fn opaque_function_data_cannot_confirm_a_pending_call() {
+    let upstream = decode_json(&json!({"responseId":"native", "candidates":[{
+        "content":{"parts":[{"functionCall":{"id":"call", "name":"lookup", "args":{}}}]},
+        "finishReason":"STOP"
+    }]}));
+    let [ContentPart::ToolCall(_), ContentPart::ProviderOpaque(item)] = upstream.content() else {
+        panic!("expected a tool call and its replay item");
+    };
+    let frames = encode_all(&[
+        tool_start("call"),
+        tool_delta("call", "{}"),
+        LanguageStreamEvent::ProviderOpaque(item.clone()),
+        terminal(response(
+            LanguageCompletionReason::Stop,
+            vec![ContentPart::ProviderOpaque(item.clone())],
+            Usage::default(),
+        )),
+    ]);
+    assert_eq!(frames.len(), 1);
+    assert!(decode_sse(&frames).1.content().is_empty());
+}
+
+#[test]
+fn omits_candidate_tokens_when_only_total_output_and_reasoning_are_known() {
+    let response = response(
+        LanguageCompletionReason::Stop,
+        vec![],
+        Usage::default()
+            .with_output_tokens(5)
+            .with_reasoning_tokens(2),
+    );
+    let wire = encode_generate_content_response(&response, MODEL).unwrap();
+    assert_eq!(wire["usageMetadata"], json!({"thoughtsTokenCount": 2}));
 }
 
 #[test]

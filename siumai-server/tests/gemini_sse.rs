@@ -253,7 +253,10 @@ async fn axum_gemini_json_and_sse_use_safe_headers_and_native_shapes() {
         response.headers()[header::CONTENT_TYPE],
         "text/event-stream; charset=utf-8"
     );
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store, no-cache, must-revalidate"
+    );
     assert_eq!(
         response.headers()[header::X_CONTENT_TYPE_OPTIONS],
         "nosniff"
@@ -273,6 +276,52 @@ async fn axum_gemini_json_and_sse_use_safe_headers_and_native_shapes() {
         expected["candidates"][0]["content"]
     );
     assert_eq!(frames[1]["candidates"][0]["finishReason"], "STOP");
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn axum_gemini_distinguishes_invalid_public_models_from_projection_errors() {
+    use axum::{body::to_bytes, http::StatusCode};
+    use siumai_core::MediaPart;
+    use siumai_server::{into_gemini_json_response, into_gemini_sse_response};
+
+    let terminal = LanguageResponse::completed(
+        vec![ContentPart::Media(MediaPart::bytes(
+            "PRIVATE_INVALID_MIME",
+            b"data".as_slice(),
+        ))],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let response = into_gemini_json_response(&terminal, MODEL);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        json!({"error":{"code":502,"status":"INTERNAL","message":"response could not be encoded"}})
+    );
+
+    let response = into_gemini_sse_response(source([complete(terminal.clone())]), MODEL);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        decode_frame(&body),
+        json!({"error":{"code":502,"status":"INTERNAL","message":"response stream could not be encoded"}})
+    );
+
+    let invalid_model = " invalid-public-model";
+    for response in [
+        into_gemini_json_response(&terminal, invalid_model),
+        into_gemini_sse_response(source([complete(terminal.clone())]), invalid_model),
+    ] {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":"invalid public model ID"}})
+        );
+    }
 }
 
 #[cfg(feature = "axum")]

@@ -13,6 +13,8 @@ pub use sse::{language_sse, language_sse_with_policy, run_sse, run_sse_with_poli
 
 #[cfg(feature = "anthropic-sse")]
 pub(crate) use response::apply_gateway_headers;
+#[cfg(feature = "gemini-sse")]
+pub(crate) use response::invalid_public_model_response;
 #[cfg(any(feature = "openai-responses-sse", feature = "openai-sse"))]
 pub(crate) use response::openai_json_response;
 #[cfg(any(feature = "anthropic-sse", feature = "gemini-sse"))]

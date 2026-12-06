@@ -257,9 +257,32 @@ pub(crate) fn decode_sse_stream<D>(
     cancellation: siumai_core::Cancellation,
     body: TransportByteStream,
     limits: siumai_transport::TransportLimits,
-    mut protocol: D,
+    protocol: D,
     headers: siumai_transport::ResponseHeaders,
     context: ErrorContext,
+) -> LanguageStream
+where
+    D: LanguageStreamDecoder<ProtocolFrame = str> + Send + 'static,
+{
+    decode_sse_events(
+        cancellation,
+        body,
+        limits,
+        protocol,
+        context,
+        move |event| {
+            attach_response_context(event, &headers);
+        },
+    )
+}
+
+fn decode_sse_events<D>(
+    cancellation: siumai_core::Cancellation,
+    body: impl futures::Stream<Item = Result<bytes::Bytes, Error>> + Send + Unpin + 'static,
+    limits: siumai_transport::TransportLimits,
+    mut protocol: D,
+    context: ErrorContext,
+    attach_headers: impl FnOnce(&mut LanguageStreamEvent) + Send + 'static,
 ) -> LanguageStream
 where
     D: LanguageStreamDecoder<ProtocolFrame = str> + Send + 'static,
@@ -268,62 +291,57 @@ where
         async_stream::try_stream! {
             let mut body = body;
             let mut framing = SseDecoder::new(&limits);
+            let mut terminal = None;
+            let mut hold_terminal = |event: LanguageStreamEvent| {
+                if terminal.is_some() {
+                    return Err(Error::new(
+                        ErrorKind::Protocol,
+                        "Gemini stream decoder emitted events after terminal settlement",
+                    )
+                    .with_context(context.clone()));
+                }
+                if event.terminal().is_some() {
+                    terminal = Some(event);
+                    Ok(None)
+                } else {
+                    Ok(Some(event))
+                }
+            };
             while let Some(chunk) = body.next().await {
                 let chunk = chunk.map_err(|error| error.with_context(context.clone()))?;
-                let frames = framing
-                    .push(&chunk)
-                    .map_err(|source| sse_error(source).with_context(context.clone()))?;
-                let mut pending_events = Vec::new();
-                let mut terminal_in_batch = false;
-                for frame in frames {
-                    let events = protocol
-                        .decode(frame.data())
-                        .map_err(|error| error.with_context(context.clone()))?;
-                    if terminal_in_batch && !events.is_empty() {
-                        Err(Error::new(
-                            ErrorKind::Protocol,
-                            "Gemini stream decoder emitted events after terminal settlement",
-                        )
-                        .with_context(context.clone()))?;
+                // A framing failure on a later line must preserve earlier frames in this chunk.
+                for line in chunk.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
+                    let frames = framing
+                        .push(line)
+                        .map_err(|source| sse_error(source).with_context(context.clone()))?;
+                    for frame in frames {
+                        let events = protocol
+                            .decode(frame.data())
+                            .map_err(|error| error.with_context(context.clone()))?;
+                        for event in events {
+                            if let Some(event) = hold_terminal(event)? {
+                                yield event;
+                            }
+                        }
                     }
-                    let terminal_position = events
-                        .iter()
-                        .position(|event| event.terminal().is_some());
-                    if terminal_position.is_some_and(|index| index + 1 != events.len()) {
-                        Err(Error::new(
-                            ErrorKind::Protocol,
-                            "Gemini stream decoder emitted events after terminal settlement",
-                        )
-                        .with_context(context.clone()))?;
-                    }
-                    terminal_in_batch |= terminal_position.is_some();
-                    for mut event in events {
-                        contextualize_terminal_error(&mut event, &context);
-                        attach_response_context(&mut event, &headers);
-                        pending_events.push(event);
-                    }
-                }
-                for event in pending_events {
-                    yield event;
-                }
-                if terminal_in_batch {
-                    return;
                 }
             }
+            // Interactions may send a [DONE] frame after the terminal lifecycle event.
             framing
                 .finish()
                 .map_err(|source| sse_error(source).with_context(context.clone()))?;
             let events = protocol
                 .finish()
                 .map_err(|error| error.with_context(context.clone()))?;
-            for mut event in events {
-                contextualize_terminal_error(&mut event, &context);
-                attach_response_context(&mut event, &headers);
-                let terminal = event.terminal().is_some();
-                yield event;
-                if terminal {
-                    return;
+            for event in events {
+                if let Some(event) = hold_terminal(event)? {
+                    yield event;
                 }
+            }
+            if let Some(mut event) = terminal {
+                contextualize_terminal_error(&mut event, &context);
+                attach_headers(&mut event);
+                yield event;
             }
         }
     })
@@ -671,69 +689,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_accepts_single_trailing_done_after_terminal_in_one_sse_batch() {
-        let mut server = mockito::Server::new_async().await;
-        let mut body = [
-            serde_json::json!({
-                "event_type": "interaction.created",
-                "interaction": {
-                    "model": "gemini-3.5-flash-lite",
-                    "object": "interaction"
+    async fn post_terminal_validation_is_independent_of_transport_chunking() {
+        use bytes::Bytes;
+        use siumai_core::{Cancellation, ProviderId, ProviderScope};
+
+        let prefix = concat!(
+            "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"model\":\"future-model\"}}\n\n",
+            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+        );
+        let done = "event: done\ndata: [DONE]\n\n";
+        for (trailing, expected) in [
+            (done.to_owned(), None),
+            (done.repeat(2), Some(ErrorKind::ProtocolViolation)),
+            (
+                format!("{done}data: {{\"event_type\":\"step.stop\",\"index\":0}}\n\n"),
+                Some(ErrorKind::Protocol),
+            ),
+            (done.trim_end().to_owned(), Some(ErrorKind::Protocol)),
+        ] {
+            let stream_bytes = Bytes::from(format!("{prefix}{trailing}"));
+            let partitions = [
+                vec![stream_bytes.clone()],
+                vec![
+                    stream_bytes.slice(..prefix.len()),
+                    stream_bytes.slice(prefix.len()..),
+                ],
+                (0..stream_bytes.len())
+                    .map(|index| stream_bytes.slice(index..index + 1))
+                    .collect(),
+            ];
+            for chunks in partitions {
+                let chunk_count = chunks.len();
+                let decoder = InteractionsStreamDecoder::new(
+                    ProviderScope::new(ProviderId::new("google").unwrap()),
+                    ModelId::new("future-model").unwrap(),
+                );
+                let events = decode_sse_events(
+                    Cancellation::new(),
+                    futures::stream::iter(chunks.into_iter().map(Ok)),
+                    siumai_transport::TransportLimits::default(),
+                    decoder,
+                    ErrorContext::default(),
+                    |_| {},
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let terminals: Vec<_> = events
+                    .iter()
+                    .filter_map(LanguageStreamEvent::terminal)
+                    .collect();
+                assert_eq!(terminals.len(), 1);
+                match (terminals[0], expected) {
+                    (StreamTerminal::Completed { response }, None) => {
+                        assert_eq!(response.output_text().as_deref(), Some("hello"));
+                    }
+                    (StreamTerminal::Failed { error, .. }, Some(kind)) => {
+                        assert_eq!(error.kind(), kind);
+                    }
+                    (terminal, _) => {
+                        panic!("unexpected terminal with {chunk_count} chunks: {terminal:?}")
+                    }
                 }
-            }),
-            serde_json::json!({
-                "event_type": "step.start",
-                "index": 0,
-                "step": {"type": "model_output"}
-            }),
-            serde_json::json!({
-                "event_type": "step.delta",
-                "index": 0,
-                "delta": {"type": "text", "text": "hello"}
-            }),
-            serde_json::json!({"event_type": "step.stop", "index": 0}),
-            serde_json::json!({
-                "event_type": "interaction.completed",
-                "interaction": {
-                    "model": "gemini-3.5-flash-lite",
-                    "object": "interaction",
-                    "status": "completed"
-                }
-            }),
-        ]
-        .into_iter()
-        .map(|value| format!("data: {value}\n\n"))
-        .collect::<String>();
-        body.push_str("event: done\ndata: [DONE]\n\n");
-
-        server
-            .mock("POST", "/v1/interactions")
-            .match_header("accept", "text/event-stream")
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(body)
-            .create_async()
-            .await;
-
-        let model = provider(server.url())
-            .language("gemini-3.5-flash-lite")
-            .unwrap();
-        let events = model
-            .stream(
-                LanguageRequest::new(vec![Message::user("hello")]),
-                CallOptions::default(),
-            )
-            .await
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await;
-
-        let terminals = events
-            .iter()
-            .filter_map(LanguageStreamEvent::terminal)
-            .collect::<Vec<_>>();
-        assert_eq!(terminals.len(), 1);
-        assert!(matches!(terminals[0], StreamTerminal::Completed { .. }));
+                assert!(events.iter().any(|event| matches!(event,
+                    LanguageStreamEvent::TextDelta { delta, .. } if delta == "hello"
+                )));
+            }
+        }
     }
 
     #[test]

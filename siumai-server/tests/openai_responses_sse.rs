@@ -353,7 +353,10 @@ async fn axum_responses_emits_json_and_named_sse_with_safe_headers() {
         response.headers()[header::CONTENT_TYPE],
         "text/event-stream; charset=utf-8"
     );
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store, no-cache, must-revalidate"
+    );
     assert_eq!(
         response.headers()[header::X_CONTENT_TYPE_OPTIONS],
         "nosniff"

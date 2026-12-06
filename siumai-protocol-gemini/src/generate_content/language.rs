@@ -47,6 +47,7 @@ const MAX_GROUNDING_URI_BYTES: usize = 16 * 1024;
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum GenerateContentServiceTier {
+    Unspecified,
     Standard,
     Flex,
     Priority,
@@ -55,6 +56,7 @@ pub enum GenerateContentServiceTier {
 impl GenerateContentServiceTier {
     const fn as_wire(self) -> &'static str {
         match self {
+            Self::Unspecified => "unspecified",
             Self::Standard => "standard",
             Self::Flex => "flex",
             Self::Priority => "priority",

@@ -6,7 +6,9 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use siumai_core::{Error, LanguageResponse, LanguageStream};
-pub use siumai_protocol_gemini::generate_content::DecodedGenerateContentRequest;
+pub use siumai_protocol_gemini::generate_content::{
+    DecodedGenerateContentRequest, GenerateContentFunctionCallingMode, GenerateContentServiceTier,
+};
 use siumai_protocol_gemini::generate_content::{
     GenerateContentSseEncoder, decode_generate_content_request, encode_generate_content_response,
 };
@@ -42,12 +44,18 @@ pub fn encode_language_response_as_gemini_json(
 /// The upstream terminal outcome completes the stream. Projection failures
 /// terminate it with an error item.
 pub fn encode_language_stream_as_gemini_sse(
-    mut stream: LanguageStream,
+    stream: LanguageStream,
     model: impl Into<String>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
-    let model = model.into();
+    encode_frames(stream, GenerateContentSseEncoder::new(&model.into()))
+}
+
+fn encode_frames(
+    mut stream: LanguageStream,
+    encoder: Result<GenerateContentSseEncoder, Error>,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
     Box::pin(async_stream::try_stream! {
-        let mut encoder = GenerateContentSseEncoder::new(&model)?;
+        let mut encoder = encoder?;
         while let Some(event) = stream.next().await {
             for frame in encoder.encode(&event)? {
                 yield bounded_frame(frame, "Gemini GenerateContent SSE frame exceeded the server byte limit")?;
@@ -67,12 +75,14 @@ pub fn into_gemini_json_response(
     model: &str,
 ) -> axum::response::Response {
     crate::axum::protocol_json_response(
-        encode_generate_content_response(response, model),
+        model,
+        |model| encode_generate_content_response(response, model.as_str()),
         error_body,
     )
 }
 
 /// Turn a canonical stream into an Axum GenerateContent SSE response using only `data:` frames.
+/// Invalid public model IDs produce a Gemini JSON error with HTTP 400.
 #[cfg(feature = "axum")]
 pub fn into_gemini_sse_response(
     stream: LanguageStream,
@@ -81,24 +91,23 @@ pub fn into_gemini_sse_response(
     use axum::http::StatusCode;
     use siumai_core::ErrorKind;
 
-    crate::axum::protocol_sse_response(
-        encode_language_stream_as_gemini_sse(stream, model),
-        |_, kind| {
-            let (status, message) = match kind {
-                ErrorKind::InvalidInput => (StatusCode::BAD_REQUEST, "invalid public model ID"),
-                ErrorKind::ResponseLimit => (
-                    StatusCode::BAD_GATEWAY,
-                    "response exceeded the SSE frame byte limit",
-                ),
-                _ => (
-                    StatusCode::BAD_GATEWAY,
-                    "response stream could not be encoded",
-                ),
-            };
-            let data = error_body(status, message);
-            Bytes::from(format!("data: {data}\n\n"))
-        },
-    )
+    let Ok(encoder) = GenerateContentSseEncoder::new(&model.into()) else {
+        return crate::axum::invalid_public_model_response(error_body);
+    };
+    crate::axum::protocol_sse_response(encode_frames(stream, Ok(encoder)), |_, kind| {
+        let (status, message) = match kind {
+            ErrorKind::ResponseLimit => (
+                StatusCode::BAD_GATEWAY,
+                "response exceeded the SSE frame byte limit",
+            ),
+            _ => (
+                StatusCode::BAD_GATEWAY,
+                "response stream could not be encoded",
+            ),
+        };
+        let data = error_body(status, message);
+        Bytes::from(format!("data: {data}\n\n"))
+    })
 }
 
 #[cfg(feature = "axum")]

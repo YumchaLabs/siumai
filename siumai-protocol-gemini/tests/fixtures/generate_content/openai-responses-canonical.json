@@ -138,13 +138,13 @@
   "usage": {
     "input_tokens": 12,
     "output_tokens": 5,
-    "total_tokens": 17,
+    "total_tokens": 21,
     "reasoning_tokens": 2,
     "cache_read_tokens": 0,
     "cache_write_tokens": null,
     "audio_input_tokens": null,
     "audio_output_tokens": null,
-    "orchestration_tokens": null,
+    "orchestration_tokens": 4,
     "no_cache_input_tokens": 12,
     "text_output_tokens": 3
   },

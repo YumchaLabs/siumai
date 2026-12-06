@@ -16,10 +16,11 @@
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let decoded = decode_generate_content_request(
-//!     br#"{"contents":[{"role":"user","parts":[{"text":"Hello"}]}]}"#,
+//!     br#"{"store":false,"contents":[{"role":"user","parts":[{"text":"Hello"}]}]}"#,
 //!     "gateway-model",
 //!     true,
 //! )?;
+//! assert_eq!(decoded.store, Some(false));
 //! let response = LanguageResponse::new(
 //!     LanguageTermination::Completed(LanguageCompletionReason::Stop),
 //!     vec![ContentPart::text("Hello!")],
@@ -53,7 +54,8 @@ pub use controls::{
     valid_vertex_cached_content_name, validate_hosted_tools, validate_safety_settings,
 };
 pub use inbound::{
-    DecodedGenerateContentRequest, MAX_INBOUND_REQUEST_BYTES, decode_generate_content_request,
+    DecodedGenerateContentRequest, GenerateContentFunctionCallingMode, MAX_INBOUND_REQUEST_BYTES,
+    decode_generate_content_request,
 };
 pub use language::{
     DecodedGenerateContent, GENERATE_CONTENT_PART_KIND, GenerateContentLanguageConfig,
