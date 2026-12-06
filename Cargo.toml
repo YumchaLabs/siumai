@@ -9,6 +9,7 @@ members = [
     "siumai-protocol-gemini",
     "siumai-provider-openai",
     "siumai-provider-anthropic",
+    "siumai-provider-bedrock",
     "siumai-provider-gemini",
     "siumai-providers-compat",
     "siumai-registry",
@@ -77,6 +78,7 @@ siumai-protocol-anthropic = { version = "0.11.0-beta.12", path = "siumai-protoco
 siumai-protocol-gemini = { version = "0.11.0-beta.12", path = "siumai-protocol-gemini", default-features = false }
 siumai-provider-openai = { version = "0.11.0-beta.12", path = "siumai-provider-openai", default-features = false }
 siumai-provider-anthropic = { version = "0.11.0-beta.12", path = "siumai-provider-anthropic", default-features = false }
+siumai-provider-bedrock = { version = "0.11.0-beta.12", path = "siumai-provider-bedrock", default-features = false }
 siumai-provider-gemini = { version = "0.11.0-beta.12", path = "siumai-provider-gemini", default-features = false }
 siumai-providers-compat = { version = "0.11.0-beta.12", path = "siumai-providers-compat", default-features = false }
 siumai-registry = { version = "0.11.0-beta.12", path = "siumai-registry", default-features = false }
