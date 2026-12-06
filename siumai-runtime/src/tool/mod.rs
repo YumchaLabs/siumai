@@ -8,6 +8,7 @@ mod approval;
 mod binding;
 mod dispatch;
 mod execution;
+mod search;
 
 pub use approval::{
     ApprovalDecider, ApprovalDecision, ApprovalDecisionError, ApprovalDecisionFuture,
@@ -19,6 +20,7 @@ pub use binding::{
 };
 pub(crate) use binding::{
     PreparedVisibleToolCatalog, VisibleToolCatalogError, prepare_visible_tool_catalog,
+    validate_visible_tool_catalog,
 };
 pub(crate) use dispatch::{Delegation, ToolDispatch};
 pub(crate) use execution::AuthorizedToolCall;
@@ -29,3 +31,5 @@ pub use execution::{
     ToolIdempotencyKey, ToolIdempotencyKeyError, ToolIdempotencyKeyProvider,
     ToolOutputSerializationError,
 };
+pub(crate) use search::ToolSearchConfig;
+pub use search::{DeferredTool, DeferredToolSet, ToolSearchOptions};

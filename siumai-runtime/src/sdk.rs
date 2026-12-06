@@ -21,8 +21,8 @@ use siumai_core::{
     GenerationConfig, LanguageInput, LanguageModel, LanguageRequest, LanguageResponse,
     LanguageStream, LanguageStreamEvent, LanguageTermination, Message, MessageRole, ModelId,
     OpaqueProviderItem, PublicDiagnosticText, ReasoningEffort, StreamTerminal,
-    StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome, ToolResult, TypedProviderOptions,
-    Usage, UsageUpdate,
+    StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome, ToolResult, ToolSpec,
+    TypedProviderOptions, Usage, UsageUpdate,
 };
 use tracing::Instrument;
 
@@ -39,8 +39,9 @@ use crate::schema_dialect::{
 use crate::smooth_stream::{TextBuffer, wait_for_chunk};
 use crate::tool::{
     ApprovalDecider, ApprovalDecision, ApprovalPolicy, ApprovalRequest, AuthorizedToolCall,
-    Delegation, EffectCertainty, ExternalApprovalDecider, ToolBinding, ToolConcurrency, ToolEffect,
-    ToolExecutionError, ToolSet, ToolSetBuilder, prepare_visible_tool_catalog,
+    DeferredTool, Delegation, EffectCertainty, ExternalApprovalDecider, ToolBinding,
+    ToolConcurrency, ToolEffect, ToolExecutionError, ToolSearchConfig, ToolSearchOptions, ToolSet,
+    ToolSetBuilder, validate_visible_tool_catalog,
 };
 use crate::typed_tool::IntoTool;
 use crate::usage::CallUsageReconciler;
@@ -174,7 +175,13 @@ impl Output {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let values: Vec<String> = choices.into_iter().map(Into::into).collect();
+        Self::choice_with_guidance(choices.into_iter().map(Into::into).collect(), None)
+    }
+
+    pub(crate) fn choice_with_guidance(
+        values: Vec<String>,
+        guidance: Option<&str>,
+    ) -> OutputMode<String> {
         if values.is_empty() {
             return OutputMode {
                 spec: OutputModeSpec::Text,
@@ -190,11 +197,7 @@ impl Output {
                 )),
             };
         }
-        let enum_values: Vec<Value> = values.iter().cloned().map(Value::String).collect();
-        let raw_schema = json!({
-            "type": "string",
-            "enum": enum_values,
-        });
+        let raw_schema = Self::choice_schema(&values, guidance);
         let mut mode = Self::structured_from_schema::<String>(
             "choice".to_string(),
             raw_schema,
@@ -202,6 +205,9 @@ impl Output {
         );
         if mode.config_error.is_some() {
             return mode;
+        }
+        if let Some(guidance) = guidance {
+            mode = mode.with_description(guidance);
         }
         let allowed: BTreeSet<String> = values.into_iter().collect();
         mode.decoder = Arc::new(move |value| {
@@ -218,7 +224,15 @@ impl Output {
         mode
     }
 
-    fn structured_from_schema<T>(
+    pub(crate) fn choice_schema(values: &[String], guidance: Option<&str>) -> Value {
+        let mut schema = json!({ "type": "string", "enum": values });
+        if let Some(guidance) = guidance {
+            schema["description"] = Value::String(guidance.to_owned());
+        }
+        schema
+    }
+
+    pub(crate) fn structured_from_schema<T>(
         name: String,
         mut raw_schema: Value,
         wrapper_key: Option<&'static str>,
@@ -337,6 +351,22 @@ impl<O> fmt::Debug for OutputMode<O> {
 }
 
 impl<O> OutputMode<O> {
+    pub(crate) fn try_map<U>(
+        self,
+        map: impl Fn(O) -> Result<U, Error> + Send + Sync + 'static,
+    ) -> OutputMode<U>
+    where
+        O: 'static,
+    {
+        let decoder = self.decoder;
+        OutputMode {
+            spec: self.spec,
+            decoder: Arc::new(move |value| decoder(value).and_then(&map)),
+            validator: self.validator,
+            config_error: self.config_error,
+        }
+    }
+
     /// Override the schema name sent to the provider.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         if let OutputModeSpec::Structured {
@@ -949,6 +979,7 @@ struct SdkCallConfig<O> {
     stop_sequences: Option<Vec<String>>,
     tools: Vec<Result<ToolBinding, Error>>,
     tool_set: Option<ToolSet>,
+    tool_search: ToolSearchConfig,
     tool_choice: Option<ToolChoice>,
     output: OutputMode<O>,
     schema_dialect: Option<SchemaDialect>,
@@ -979,6 +1010,7 @@ impl<O> SdkCallConfig<O> {
             stop_sequences: None,
             tools: Vec::new(),
             tool_set: None,
+            tool_search: ToolSearchConfig::default(),
             tool_choice: None,
             output,
             schema_dialect: None,
@@ -1005,6 +1037,7 @@ impl<O> SdkCallConfig<O> {
             stop_sequences: self.stop_sequences,
             tools: self.tools,
             tool_set: self.tool_set,
+            tool_search: self.tool_search,
             tool_choice: self.tool_choice,
             output,
             schema_dialect: self.schema_dialect,
@@ -1029,8 +1062,6 @@ impl<O> SdkCallConfig<O> {
         if let Some(tool_loop) = &self.agent_loop {
             tool_loop.validate_sdk_policy()?;
         }
-        let model = (self.model_resolver)()?;
-
         let mut builder = ToolSetBuilder::default();
         if let Some(existing) = self.tool_set {
             for binding in existing.bindings() {
@@ -1045,12 +1076,20 @@ impl<O> SdkCallConfig<O> {
                 Error::invalid_input("duplicate tool name in tool set").with_source(err)
             })?;
         }
+        if let Some(search) = self.tool_search.prepare(
+            builder
+                .names()
+                .chain(self.request.tools.iter().map(ToolSpec::name)),
+        )? {
+            self.prepare_step = Some(search.install(&mut builder, self.prepare_step)?);
+        }
         let tools = builder.build();
 
-        prepare_visible_tool_catalog(self.request.tools.clone(), &tools).map_err(|err| {
+        validate_visible_tool_catalog(&self.request.tools, &tools).map_err(|err| {
             Error::configuration("LanguageRequest tools conflict with the SDK tool catalog")
                 .with_source(err)
         })?;
+        let model = (self.model_resolver)()?;
         if self.request.structured_output.is_some() && self.output.is_structured() {
             return Err(Error::configuration(
                 "LanguageRequest structured output conflicts with the configured Output mode",
@@ -1256,6 +1295,11 @@ macro_rules! impl_common_call_methods {
                 self
             }
 
+            pub(crate) fn with_tool_search_config(mut self, config: ToolSearchConfig) -> Self {
+                self.cfg.tool_search = config;
+                self
+            }
+
             pub(crate) fn with_agent_hooks(
                 mut self,
                 prepare_step: Option<PrepareStepFn>,
@@ -1329,6 +1373,37 @@ macro_rules! impl_common_call_methods {
             /// Register a pre-built [`ToolSet`].
             pub fn tool_set(mut self, tool_set: ToolSet) -> Self {
                 self.cfg.tool_set = Some(tool_set);
+                self
+            }
+
+            /// Register a tool that becomes eligible on a later step after discovery.
+            pub fn deferred_tool(self, tool: impl Into<DeferredTool>) -> Self {
+                self.deferred_tools([tool])
+            }
+
+            /// Register tools for discovery. The search tool is available from the first
+            /// step, subject to the caller's `prepare_step` restrictions.
+            pub fn deferred_tools<I, T>(mut self, tools: I) -> Self
+            where
+                I: IntoIterator<Item = T>,
+                T: Into<DeferredTool>,
+            {
+                self.cfg.tool_search.tools.extend(tools);
+                self
+            }
+
+            /// Defer a tool with additional lexical search keywords.
+            pub fn deferred_tool_with_keywords<I, S>(self, tool: impl IntoTool, keywords: I) -> Self
+            where
+                I: IntoIterator<Item = S>,
+                S: Into<String>,
+            {
+                self.deferred_tool(DeferredTool::new(tool).with_keywords(keywords))
+            }
+
+            /// Configure the built-in search tool used for deferred tools.
+            pub fn tool_search_options(mut self, options: ToolSearchOptions) -> Self {
+                self.cfg.tool_search.options = Some(options);
                 self
             }
 

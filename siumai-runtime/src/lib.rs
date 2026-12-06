@@ -2,8 +2,8 @@
 //!
 //! Offers both ergonomic high-level entry points ([`generate_text`], [`stream_text`],
 //! [`generate_object`], [`stream_object`], [`Agent`], [`Tool`], [`Output`]), stateful
-//! [`Conversation`] history, and lower-level primitives ([`Runtime`], [`ToolLoop`],
-//! [`OutputDescriptor`]).
+//! [`Conversation`] history, [`decide`] for routing, [`batch_map`] for bounded concurrency,
+//! and lower-level primitives ([`Runtime`], [`ToolLoop`], [`OutputDescriptor`]).
 
 #![deny(unsafe_code)]
 
@@ -66,9 +66,11 @@ pub mod __private {
 }
 
 mod agent;
+mod batch;
 mod budget;
 mod call;
 mod conversation;
+mod decide;
 mod engine;
 mod history;
 mod options;
@@ -83,8 +85,12 @@ mod tool_loop;
 mod usage;
 
 pub use agent::{Agent, AgentBuilder, AgentConfigError};
+pub use batch::{BatchOptions, batch_map, batch_map_bounded};
 pub use budget::{BudgetError, BudgetKind, BudgetLedger, RunBudget, RunBudgetBuilder, RunTimeouts};
 pub use conversation::{Conversation, ConversationError};
+#[cfg(feature = "json-schema")]
+pub use decide::decide_typed;
+pub use decide::{DecideCall, DecideChoice, DecideResult, decide, decide_bool};
 pub use history::{
     HistoryProjectionError, ProjectedHistory, ProjectionLocation, ProjectionLoss,
     ProjectionLossReason, ProjectionPolicy, ProjectionScope, ProjectionSeverity, project_history,
@@ -121,5 +127,6 @@ pub use smooth_stream::{SmoothChunking, SmoothStreamOptions, smooth_text_stream}
 pub use structured_run::{
     StructuredOutputRunError, StructuredOutputRunResult, StructuredOutputRunner,
 };
+pub use tool::{DeferredTool, DeferredToolSet, ToolSearchOptions};
 pub use tool_loop::{ToolLoop, ToolOutcomeAction, ToolOutcomePolicy};
 pub use typed_tool::{IntoTool, Tool, ToolContext, ToolOutput};
