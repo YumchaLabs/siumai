@@ -1,0 +1,29 @@
+[package]
+name = "siumai-macros"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Procedural macros for Siumai tool definitions"
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/siumai-macros"
+readme = "../README.md"
+keywords = ["llm", "ai", "macros", "tools"]
+categories = ["api-bindings", "development-tools::procedural-macro-helpers"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro-crate = "3"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }
+
+[dev-dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+siumai-runtime = { workspace = true, features = ["json-schema"] }
+tokio.workspace = true

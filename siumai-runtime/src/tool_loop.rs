@@ -131,6 +131,14 @@ impl ToolLoop {
         self
     }
 
+    pub(crate) fn model(&self) -> &Arc<dyn LanguageModel> {
+        &self.model
+    }
+
+    pub(crate) fn tools(&self) -> &ToolSet {
+        &self.tools
+    }
+
     pub fn with_outcome_policy(mut self, policy: ToolOutcomePolicy) -> Self {
         self.outcome_policy = policy;
         self

@@ -5,6 +5,7 @@ members = [
     "siumai-core",
     "siumai-transport",
     "siumai-runtime",
+    "siumai-macros",
     "siumai-mcp",
     "siumai-server",
     "siumai-registry",
@@ -90,6 +91,7 @@ siumai-protocol-gemini = { version = "0.11.0-beta.12", path = "siumai-protocol-g
 siumai-protocol-openai = { version = "0.11.0-beta.12", path = "siumai-protocol-openai", default-features = false }
 siumai-transport = { version = "0.11.0-beta.12", path = "siumai-transport", default-features = false }
 siumai-runtime = { version = "0.11.0-beta.12", path = "siumai-runtime", default-features = false }
+siumai-macros = { version = "0.11.0-beta.12", path = "siumai-macros" }
 siumai-registry = { version = "0.11.0-beta.12", path = "siumai-registry", default-features = false }
 siumai-provider-alibaba = { version = "0.11.0-beta.12", path = "siumai-provider-alibaba", default-features = false }
 siumai-provider-moonshotai = { version = "0.11.0-beta.12", path = "siumai-provider-moonshotai", default-features = false }

@@ -1,15 +1,27 @@
-//! Provider-neutral high-level execution for Siumai language models.
+//! Provider-neutral high-level execution runtime for Siumai language models.
 //!
-//! [`Runtime::generate`] and [`Runtime::stream`] perform exactly one model
-//! call. Explicit multi-step tool execution is owned by the runtime's
-//! tool-loop and high-level SDK APIs.
+//! Offers both ergonomic high-level entry points ([`generate_text`], [`stream_text`],
+//! [`generate_object`], [`stream_object`], [`Agent`], [`Tool`], [`Output`]) and lower-level
+//! primitives ([`Runtime`], [`ToolLoop`], [`OutputDescriptor`]).
 
 #![deny(unsafe_code)]
 
 pub mod approval;
 #[cfg(feature = "json-schema")]
 pub mod json_schema;
+pub mod partial_json;
+pub mod schema_dialect;
+pub mod sdk;
 pub mod tool;
+pub mod typed_tool;
+
+/// Re-exports used internally by `siumai-macros` generated code.
+#[doc(hidden)]
+pub mod __private {
+    pub use schemars;
+    pub use serde;
+    pub use serde_json;
+}
 
 mod agent;
 mod budget;
@@ -26,7 +38,7 @@ mod structured_run;
 mod tool_loop;
 mod usage;
 
-pub use agent::{Agent, AgentConfigError};
+pub use agent::{Agent, AgentBuilder, AgentConfigError};
 pub use budget::{BudgetError, BudgetKind, BudgetLedger, RunBudget, RunBudgetBuilder, RunTimeouts};
 pub use history::{
     HistoryProjectionError, ProjectedHistory, ProjectionLocation, ProjectionLoss,
@@ -43,13 +55,25 @@ pub use output::{
     SchemaValidationError, StructuredOutputAttemptKind, StructuredOutputError,
     StructuredOutputFailureKind, StructuredOutputRepair, StructuredOutputResult,
 };
+pub use partial_json::{
+    ArrayElementExtractor, DEFAULT_MAX_PARTIAL_JSON_BYTES, repair_partial_json,
+    repair_partial_json_with_limit,
+};
 pub use provider_deferred::ProviderDeferredObservation;
 pub use run::{
     IndeterminateEffect, ModelTransitionOutcome, ModelTransitionRecord, RunEvent, RunReport,
     RunStopReason, RunStream, RunTerminal, RunTimeoutKind, StepRecord, SuspensionReason,
+};
+pub use schema_dialect::{PreparedWireSchema, SchemaDialect, SchemaDialectError, schema_for};
+pub use sdk::{
+    GenerateTextCall, GenerateTextResult, LazyModel, ModelSource, OnStepFinishFn, Output,
+    OutputMode, PrepareStepContext, PrepareStepFn, PrepareStepResult, StepSummary, StopWhen,
+    StreamPart, StreamText, StreamTextCall, generate_object, generate_text, stream_object,
+    stream_text,
 };
 pub use selection::{StepModelContext, StepModelSelector};
 pub use structured_run::{
     StructuredOutputRunError, StructuredOutputRunResult, StructuredOutputRunner,
 };
 pub use tool_loop::{ToolLoop, ToolOutcomeAction, ToolOutcomePolicy};
+pub use typed_tool::{IntoTool, Tool, ToolContext, ToolOutput};
