@@ -702,6 +702,18 @@ impl CallOptions {
         })
     }
 
+    pub(crate) fn without_mismatched_required_provider_options(
+        mut self,
+        model: &(impl Model + ?Sized),
+    ) -> Self {
+        let selected_route = self.selected_route(model).cloned();
+        self.exact_provider_options.retain(|entry| {
+            entry.applicability != ProviderOptionApplicability::Required
+                || entry.target.matches_model(model, selected_route.as_ref())
+        });
+        self
+    }
+
     /// Add reusable typed options for the model selected by this call.
     ///
     /// Values use a fail-closed configured-instance default. A value that has

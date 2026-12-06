@@ -27,6 +27,10 @@ mod cache;
 mod guardrail;
 mod observer;
 
+pub use crate::fallback::{
+    FallbackConfigError, FallbackEvent, FallbackLanguageModel, FallbackLanguageModelBuilder,
+    FallbackObserver, FallbackPolicy,
+};
 pub use cache::{CacheMiddleware, InMemoryResponseCache, ResponseCache};
 pub use guardrail::{GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder};
 pub use observer::{TelemetryEvent, TelemetryMiddleware, TracingMiddleware};
