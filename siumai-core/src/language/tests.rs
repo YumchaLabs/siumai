@@ -16,6 +16,57 @@ use bytes::Bytes;
 
 use super::*;
 
+#[test]
+fn response_and_stream_debug_redact_native_metadata_and_signed_citations() {
+    use crate::{LanguageStreamEvent, ResponseMetadata, StreamTerminal, UsageUpdate};
+
+    let url = "https://user:password@example.test/source?token=secret-canary";
+    let provider = BTreeMap::from([("private-field".to_owned(), json!({"uri": url}))]);
+    let citation = Citation {
+        source_id: url.to_owned(),
+        title: Some(url.to_owned()),
+        url: Some(url.to_owned()),
+        start: None,
+        end: None,
+        provider: provider.clone(),
+    };
+    let usage = Usage::default().with_provider_value("private-field", json!(url));
+    let response = LanguageResponse::completed(
+        vec![ContentPart::Citation(citation.clone())],
+        LanguageCompletionReason::Stop,
+        usage.clone(),
+    )
+    .unwrap()
+    .with_provider_metadata(provider);
+    let metadata = ResponseMetadata {
+        response_id: Some(url.to_owned()),
+        request_id: Some(url.to_owned()),
+        model: None,
+    };
+    assert_eq!(citation.url(), Some(url));
+    assert_eq!(response.provider_metadata()["private-field"]["uri"], url);
+    for debug in [
+        format!("{citation:?}"),
+        format!("{response:?}"),
+        format!("{metadata:?}"),
+        format!("{:?}", LanguageStreamEvent::Citation(citation)),
+        format!(
+            "{:?}",
+            LanguageStreamEvent::Usage(UsageUpdate::snapshot(usage))
+        ),
+        format!(
+            "{:?}",
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                response: Box::new(response),
+            })
+        ),
+    ] {
+        for private in ["?token=secret-canary", "user:password", "private-field"] {
+            assert!(!debug.contains(private));
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CacheAnnotation {

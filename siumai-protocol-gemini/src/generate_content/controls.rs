@@ -33,7 +33,7 @@ impl GenerateContentHostedTool {
 #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum GenerateContentGoogleSearchConfig {
-    /// Select the search types on the Gemini Developer API.
+    /// Select Google Search types supported by the target Gemini model.
     SearchTypes {
         search_types: GenerateContentSearchTypes,
     },
@@ -44,7 +44,8 @@ pub enum GenerateContentGoogleSearchConfig {
     Default {},
 }
 
-/// The kinds of results requested from Developer API Google Search.
+/// Google Search result types supported by the Gemini Developer API and Vertex v1.
+/// See the [Vertex REST example](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/grounding/grounding-with-google-search), verified on 2026-12-06.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "SearchTypesWire", try_from = "SearchTypesWire")]
 #[non_exhaustive]
@@ -117,6 +118,8 @@ pub enum GenerateContentHarmCategory {
     DangerousContent,
     #[serde(rename = "HARM_CATEGORY_CIVIC_INTEGRITY")]
     CivicIntegrity,
+    #[serde(rename = "HARM_CATEGORY_JAILBREAK")]
+    Jailbreak,
 }
 
 /// Gemini blocking thresholds for one harm category.
@@ -131,12 +134,24 @@ pub enum GenerateContentHarmBlockThreshold {
     Off,
 }
 
+/// How Vertex scores content against a harm-blocking threshold.
+/// See [Vertex v1 SafetySetting](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/SafetySetting), verified on 2026-12-06.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum GenerateContentHarmBlockMethod {
+    Probability,
+    Severity,
+}
+
 /// One Generate Content `safetySettings` entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerateContentSafetySetting {
     pub category: GenerateContentHarmCategory,
     pub threshold: GenerateContentHarmBlockThreshold,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<GenerateContentHarmBlockMethod>,
 }
 
 impl GenerateContentSafetySetting {
@@ -147,7 +162,14 @@ impl GenerateContentSafetySetting {
         Self {
             category,
             threshold,
+            method: None,
         }
+    }
+
+    /// Select a Vertex safety scoring method.
+    pub const fn with_method(mut self, method: GenerateContentHarmBlockMethod) -> Self {
+        self.method = Some(method);
+        self
     }
 }
 

@@ -8,7 +8,9 @@ use siumai_protocol_openai::resources::{
     OpenAiCursorPage, OpenAiFile, OpenAiFileDeleted, OpenAiFileExpiresAfter, OpenAiFilePurpose,
     OpenAiFileUploadPurpose, OpenAiListOrder,
 };
-use siumai_transport::{MultipartBody, MultipartPart, ReplaySafety, RequestBody};
+use siumai_transport::{
+    MultipartBody, MultipartPart, ReplaySafety, RequestBody, TransportByteStream,
+};
 
 use super::super::provider::OpenAiRuntime;
 use super::common::{
@@ -17,6 +19,7 @@ use super::common::{
 };
 
 const MAX_FILE_NAME_BYTES: usize = 1_024;
+const MAX_BATCH_INPUT_BYTES: usize = 200_000_000;
 
 /// One bounded file upload for the OpenAI Files API.
 #[derive(Clone)]
@@ -61,11 +64,50 @@ impl OpenAiFileUpload {
         let media_type = HeaderValue::from_str(&self.media_type).map_err(|source| {
             invalid_input("OpenAI upload media type is invalid").with_source(source)
         })?;
+        if self.purpose == OpenAiFileUploadPurpose::Batch {
+            validate_batch_input(&self.filename, &self.media_type, self.data.len())?;
+        }
         if let Some(expires_after) = self.expires_after.as_ref() {
             validate_file_expiration(expires_after)?;
         }
         Ok(media_type)
     }
+}
+
+fn validate_batch_input(filename: &str, media_type: &str, data_bytes: usize) -> Result<(), Error> {
+    if !filename
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("jsonl"))
+    {
+        return Err(invalid_input(
+            "OpenAI batch input files require a .jsonl filename",
+        ));
+    }
+    let media_type = media_type.split(';').next().unwrap_or_default().trim();
+    if ![
+        "application/jsonl",
+        "application/x-jsonl",
+        "application/jsonlines",
+        "application/x-jsonlines",
+        "application/ndjson",
+        "application/x-ndjson",
+        "application/json",
+        "application/octet-stream",
+        "text/plain",
+    ]
+    .iter()
+    .any(|allowed| media_type.eq_ignore_ascii_case(allowed))
+    {
+        return Err(invalid_input(
+            "OpenAI batch input file has an incompatible JSONL media type",
+        ));
+    }
+    if data_bytes > MAX_BATCH_INPUT_BYTES {
+        return Err(invalid_input(
+            "OpenAI batch input file exceeds the 200 MB limit",
+        ));
+    }
+    Ok(())
 }
 
 impl fmt::Debug for OpenAiFileUpload {
@@ -134,6 +176,9 @@ impl OpenAiFiles {
         }
     }
 
+    /// Upload a file. Batch inputs require a `.jsonl` filename and are limited to 200 MB.
+    /// A JSON Lines media type such as `application/x-ndjson` describes the content.
+    /// The configured transport request limit also applies to the full multipart body.
     pub async fn upload(&self, upload: OpenAiFileUpload) -> Result<OpenAiFile, Error> {
         self.upload_with_options(upload, CallOptions::default())
             .await
@@ -247,6 +292,28 @@ impl OpenAiFiles {
             .await
     }
 
+    /// Download file content as bytes without buffering the whole file.
+    /// The configured response byte limit applies to the total downloaded content.
+    pub async fn content_stream(&self, file_id: &str) -> Result<TransportByteStream, Error> {
+        self.content_stream_with_options(file_id, CallOptions::default())
+            .await
+    }
+
+    /// Stream file content with explicit cancellation, deadline, and retry options.
+    pub async fn content_stream_with_options(
+        &self,
+        file_id: &str,
+        options: CallOptions,
+    ) -> Result<TransportByteStream, Error> {
+        self.runtime
+            .execute_byte_stream(
+                target_with_segments("files", [file_id, "content"])?,
+                "application/octet-stream",
+                options,
+            )
+            .await
+    }
+
     pub async fn delete(&self, file_id: &str) -> Result<OpenAiFileDeleted, Error> {
         self.delete_with_options(file_id, CallOptions::default())
             .await
@@ -276,5 +343,25 @@ impl fmt::Debug for OpenAiFiles {
             .debug_struct("OpenAiFiles")
             .field("runtime", &self.runtime)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_input_file_cap_applies_to_raw_file_bytes() {
+        assert!(
+            validate_batch_input("input.jsonl", "application/jsonl", MAX_BATCH_INPUT_BYTES).is_ok()
+        );
+        assert!(
+            validate_batch_input(
+                "input.jsonl",
+                "application/jsonl",
+                MAX_BATCH_INPUT_BYTES + 1
+            )
+            .is_err()
+        );
     }
 }

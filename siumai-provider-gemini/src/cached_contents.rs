@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use siumai_core::{CallOptions, Error, ErrorContext, ErrorKind, Message, ModelId, ToolSpec};
 use siumai_protocol_gemini::generate_content::{
-    encode_cached_content_context, valid_developer_cached_content_name,
+    encode_cached_content_context_with_limit, valid_developer_cached_content_name,
 };
 use siumai_transport::{
     ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
@@ -67,7 +67,7 @@ pub struct GeminiCachedContentNameError;
 /// Relative or absolute expiration for a Gemini context cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeminiCachedContentExpiration {
-    /// A positive whole-second interval within the protobuf duration range.
+    /// A positive interval within the protobuf duration range, with nanosecond precision.
     Ttl(Duration),
     ExpireTime(DateTime<Utc>),
 }
@@ -76,12 +76,20 @@ impl GeminiCachedContentExpiration {
     fn encode(self) -> Result<(&'static str, String), Error> {
         match self {
             Self::Ttl(ttl) => {
-                if ttl.is_zero() || ttl.subsec_nanos() != 0 || ttl.as_secs() > MAX_TTL_SECONDS {
+                if ttl.is_zero() || ttl.as_secs() > MAX_TTL_SECONDS {
                     return Err(Error::invalid_input(
-                        "Gemini cached content TTL must be a positive, bounded whole-second duration",
+                        "Gemini cached content TTL must be a positive, bounded duration",
                     ));
                 }
-                Ok(("ttl", format!("{}s", ttl.as_secs())))
+                let seconds = ttl.as_secs();
+                let nanos = ttl.subsec_nanos();
+                let duration = match nanos {
+                    0 => format!("{seconds}s"),
+                    n if n.is_multiple_of(1_000_000) => format!("{seconds}.{:03}s", n / 1_000_000),
+                    n if n.is_multiple_of(1_000) => format!("{seconds}.{:06}s", n / 1_000),
+                    n => format!("{seconds}.{n:09}s"),
+                };
+                Ok(("ttl", duration))
             }
             Self::ExpireTime(time) => {
                 if !(1..=9999).contains(&time.year()) {
@@ -173,20 +181,36 @@ impl GeminiCreateCachedContentRequest {
         if let Some(instruction) = self.system_instruction {
             self.contents.insert(0, Message::system(instruction));
         }
-        let mut body = encode_cached_content_context(
+        let mut fields = serde_json::Map::new();
+        fields.insert("model".to_owned(), Value::from(format!("models/{model}")));
+        if let Some(name) = self.display_name {
+            fields.insert("displayName".to_owned(), Value::from(name));
+        }
+        if let Some((field, value)) = expiration {
+            fields.insert(field.to_owned(), Value::from(value));
+        }
+        // The joined object replaces the two adjacent braces with a comma.
+        let field_overhead = serde_json::to_vec(&fields)
+            .map_err(|source| {
+                Error::invalid_input("Gemini cached content fields could not be encoded")
+                    .with_source(source)
+            })?
+            .len()
+            - 1;
+        let context_budget = runtime
+            .transport
+            .limits()
+            .max_request_bytes
+            .saturating_sub(field_overhead);
+        let mut body = encode_cached_content_context_with_limit(
             &model,
             &runtime.generate_content_scope,
             self.contents,
             self.tools,
             &self.hosted_tools,
+            context_budget,
         )?;
-        body.insert("model".to_owned(), Value::from(format!("models/{model}")));
-        if let Some(name) = self.display_name {
-            body.insert("displayName".to_owned(), Value::from(name));
-        }
-        if let Some((field, value)) = expiration {
-            body.insert(field.to_owned(), Value::from(value));
-        }
+        body.extend(fields);
         RequestBody::json(&body).map_err(request_error)
     }
 }
@@ -262,34 +286,18 @@ impl GeminiCachedContentListQuery {
             ));
         }
         self.page_size = Some(page_size);
+        self.target()?;
         Ok(self)
     }
 
     pub fn with_page_token(mut self, page_token: impl Into<String>) -> Result<Self, Error> {
-        let token = page_token.into();
-        if !valid_page_token(&token) {
-            return Err(Error::invalid_input(
-                "Gemini cached content page token is invalid",
-            ));
-        }
-        self.page_token = Some(token);
+        self.page_token = Some(page_token.into());
+        self.target()?;
         Ok(self)
     }
 
     fn target(&self) -> Result<RequestTarget, Error> {
-        let mut query = Vec::new();
-        if let Some(size) = self.page_size {
-            query.push(format!("pageSize={size}"));
-        }
-        if let Some(token) = &self.page_token {
-            query.push(format!("pageToken={}", urlencoding::encode(token)));
-        }
-        let target = if query.is_empty() {
-            CACHED_CONTENTS_TARGET.to_owned()
-        } else {
-            format!("{CACHED_CONTENTS_TARGET}?{}", query.join("&"))
-        };
-        RequestTarget::new(target).map_err(request_error)
+        list_target(self.page_size, self.page_token.as_deref())
     }
 }
 
@@ -402,14 +410,17 @@ impl GeminiCachedContents {
                 "Gemini cached content page exceeded the item limit",
             ));
         }
-        if wire
-            .next_page_token
-            .as_deref()
-            .is_some_and(|token| !valid_page_token(token))
-        {
-            return Err(Error::protocol_violation(
-                "Gemini returned an invalid cached content page token",
-            ));
+        // AIP-158 uses an empty token to signal the end of the collection.
+        let next_page_token = wire.next_page_token.filter(|token| !token.is_empty());
+        if let Some(token) = &next_page_token {
+            list_target(query.page_size, Some(token)).map_err(|source| {
+                self.contextualize(
+                    Error::protocol_violation(
+                        "Gemini returned an invalid cached content page token",
+                    )
+                    .with_source(source),
+                )
+            })?;
         }
         Ok(GeminiCachedContentPage {
             cached_contents: wire
@@ -417,7 +428,7 @@ impl GeminiCachedContents {
                 .into_iter()
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
-            next_page_token: wire.next_page_token,
+            next_page_token,
         })
     }
 
@@ -438,11 +449,15 @@ impl GeminiCachedContents {
         options: CallOptions,
     ) -> Result<GeminiCachedContent, Error> {
         let (field, value) = expiration.encode()?;
+        let replay_safety = match expiration {
+            GeminiCachedContentExpiration::Ttl(_) => ReplaySafety::Never,
+            GeminiCachedContentExpiration::ExpireTime(_) => ReplaySafety::SemanticallyIdempotent,
+        };
         self.execute_json::<CachedContentWire>(
             Method::PATCH,
             named_target(name, Some(field))?,
             RequestBody::json(&json!({field: value})).map_err(request_error)?,
-            ReplaySafety::SemanticallyIdempotent,
+            replay_safety,
             options,
         )
         .await?
@@ -547,8 +562,28 @@ fn named_target(
     RequestTarget::new(target).map_err(request_error)
 }
 
-fn valid_page_token(token: &str) -> bool {
-    !token.is_empty() && token.len() <= MAX_PAGE_TOKEN_BYTES && !token.chars().any(char::is_control)
+fn list_target(page_size: Option<u16>, page_token: Option<&str>) -> Result<RequestTarget, Error> {
+    let mut query = Vec::new();
+    if let Some(size) = page_size {
+        query.push(format!("pageSize={size}"));
+    }
+    if let Some(token) = page_token {
+        if token.is_empty()
+            || token.len() > MAX_PAGE_TOKEN_BYTES
+            || token.chars().any(char::is_control)
+        {
+            return Err(Error::invalid_input(
+                "Gemini cached content page token is invalid",
+            ));
+        }
+        query.push(format!("pageToken={}", urlencoding::encode(token)));
+    }
+    let target = if query.is_empty() {
+        CACHED_CONTENTS_TARGET.to_owned()
+    } else {
+        format!("{CACHED_CONTENTS_TARGET}?{}", query.join("&"))
+    };
+    RequestTarget::new(target).map_err(request_error)
 }
 
 fn valid_display_name(name: &str) -> bool {
@@ -574,7 +609,7 @@ struct CachedContentWire {
     display_name: Option<String>,
     create_time: Option<DateTime<Utc>>,
     update_time: Option<DateTime<Utc>>,
-    expire_time: Option<DateTime<Utc>>,
+    expire_time: DateTime<Utc>,
     usage_metadata: Option<GeminiCachedContentUsageMetadata>,
 }
 
@@ -606,7 +641,7 @@ impl TryFrom<CachedContentWire> for GeminiCachedContent {
             display_name: wire.display_name,
             created_at: wire.create_time,
             updated_at: wire.update_time,
-            expires_at: wire.expire_time,
+            expires_at: Some(wire.expire_time),
             usage_metadata: wire.usage_metadata,
         })
     }
@@ -665,6 +700,11 @@ mod tests {
     async fn cached_content_lifecycle_uses_developer_v1beta_wire_contract() {
         let mut server = Server::new_async().await;
         let wire = cache_wire();
+        let schema = json!({
+            "type": "object",
+            "properties": {"key": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
+            "additionalProperties": false,
+        });
         let create = server.mock("POST", "/v1beta/cachedContents")
             .match_header("x-goog-api-key", "offline-test-key")
             .match_header("content-type", "application/json")
@@ -674,7 +714,7 @@ mod tests {
                 "displayName":"display-private",
                 "systemInstruction":{"parts":[{"text":"instruction-private"},{"text":"second instruction"}]},
                 "contents":[{"role":"user","parts":[{"text":"cached-private"},{"inlineData":{"mimeType":"image/png","data":"aW1hZ2U="}}]}],
-                "tools":[{"functionDeclarations":[{"name":"lookup","parameters":{"type":"object"}}]},{"googleSearch":{}}],
+                "tools":[{"functionDeclarations":[{"name":"lookup","parametersJsonSchema":schema}]},{"googleSearch":{}}],
                 "toolConfig":{"includeServerSideToolInvocations":true},
                 "ttl":"7200s"
             })))
@@ -695,7 +735,7 @@ mod tests {
         let patch_ttl = server
             .mock("PATCH", PATH)
             .match_query("updateMask=ttl")
-            .match_body(Matcher::Json(json!({"ttl":"300s"})))
+            .match_body(Matcher::Json(json!({"ttl":"1.500s"})))
             .with_body(wire.to_string())
             .create_async()
             .await;
@@ -728,7 +768,7 @@ mod tests {
         )
         .with_display_name("display-private")
         .with_system_instruction("instruction-private")
-        .with_tools([ToolSpec::new("lookup", None, json!({"type":"object"})).unwrap()])
+        .with_tools([ToolSpec::new("lookup", None, schema).unwrap()])
         .with_hosted_tool(GeminiGenerateContentHostedTool::google_search())
         .with_expiration(GeminiCachedContentExpiration::Ttl(Duration::from_secs(
             7200,
@@ -756,7 +796,7 @@ mod tests {
         assert_eq!(page.next_page_token.as_deref(), Some("cursor-private"));
         assert!(!format!("{page:?}").contains("private"));
         for expiration in [
-            GeminiCachedContentExpiration::Ttl(Duration::from_secs(300)),
+            GeminiCachedContentExpiration::Ttl(Duration::from_millis(1500)),
             GeminiCachedContentExpiration::ExpireTime(created.expires_at.unwrap()),
         ] {
             assert_eq!(
@@ -807,12 +847,19 @@ mod tests {
                 .with_page_size(MAX_PAGE_SIZE)
                 .is_ok()
         );
-        for span in [
-            Duration::ZERO,
-            Duration::from_millis(1500),
-            Duration::from_secs(MAX_TTL_SECONDS + 1),
-        ] {
+        for span in [Duration::ZERO, Duration::from_secs(MAX_TTL_SECONDS + 1)] {
             assert!(GeminiCachedContentExpiration::Ttl(span).encode().is_err());
+        }
+        for (span, wire) in [
+            (Duration::from_secs(1), "1s"),
+            (Duration::from_millis(1500), "1.500s"),
+            (Duration::from_micros(1), "0.000001s"),
+            (Duration::from_nanos(1), "0.000000001s"),
+        ] {
+            assert_eq!(
+                GeminiCachedContentExpiration::Ttl(span).encode().unwrap(),
+                ("ttl", wire.to_owned())
+            );
         }
         for year in [0, 10000] {
             let time = Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0).unwrap();
@@ -822,6 +869,124 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cache_creation_checks_the_full_encoded_body_before_inlining_media() {
+        let mut server = Server::new_async().await;
+        let body = json!({
+            "model":"models/future-cache-model",
+            "displayName":"name\"",
+            "contents":[
+                {"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"YWJj"}}]},
+                {"role":"user","parts":[{"text":"line\nbreak"},{"inlineData":{"mimeType":"image/png","data":"YWJjZA=="}}]}
+            ],
+        });
+        let max_request_bytes = serde_json::to_vec(&body).unwrap().len();
+        let mock = server
+            .mock("POST", "/v1beta/cachedContents")
+            .match_body(Matcher::Json(body))
+            .with_body(cache_wire().to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let caches = provider(&server)
+            .with_http_transport_settings(
+                ProviderHttpTransportSettings::default()
+                    .with_limits(TransportLimits {
+                        max_request_bytes,
+                        ..TransportLimits::default()
+                    })
+                    .unwrap(),
+            )
+            .build()
+            .unwrap()
+            .cached_contents();
+        let request = |first_image: &'static str| {
+            use siumai_core::ContentPart;
+
+            GeminiCreateCachedContentRequest::new(
+                "future-cache-model",
+                vec![
+                    Message::user_parts([ContentPart::image_bytes("image/png", first_image)])
+                        .unwrap(),
+                    Message::user_parts([
+                        ContentPart::text("line\nbreak"),
+                        ContentPart::image_bytes("image/png", "abcd"),
+                    ])
+                    .unwrap(),
+                ],
+            )
+            .with_display_name("name\"")
+        };
+        let error = caches.create(request("abcd")).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.message().contains("configured body limit"));
+        caches.create(request("abc")).await.unwrap();
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn list_normalizes_empty_cursors_and_checks_the_encoded_next_target() {
+        let mut server = Server::new_async().await;
+        let token_budget = 8 * 1024 - format!("{CACHED_CONTENTS_TARGET}?pageToken=").len();
+        let token = format!(
+            "{}{}",
+            "/".repeat(token_budget / 3),
+            "a".repeat(token_budget % 3)
+        );
+        let at_limit = GeminiCachedContentListQuery::new()
+            .with_page_token(token.as_str())
+            .unwrap();
+        assert_eq!(at_limit.target().unwrap().as_str().len(), 8 * 1024);
+        assert!(
+            GeminiCachedContentListQuery::new()
+                .with_page_token(format!("{token}a"))
+                .is_err()
+        );
+        assert!(at_limit.with_page_size(1).is_err());
+        assert!(
+            GeminiCachedContentListQuery::new()
+                .with_page_size(1)
+                .unwrap()
+                .with_page_token(token.as_str())
+                .is_err()
+        );
+
+        let empty = server
+            .mock("GET", "/v1beta/cachedContents")
+            .match_query("pageSize=1")
+            .with_body(json!({"cachedContents": [cache_wire()], "nextPageToken": ""}).to_string())
+            .create_async()
+            .await;
+        let too_long = server
+            .mock("GET", "/v1beta/cachedContents")
+            .match_query("pageSize=2")
+            .with_body(json!({"nextPageToken": token}).to_string())
+            .create_async()
+            .await;
+        let caches = provider(&server).build().unwrap().cached_contents();
+        let last_page = caches
+            .list(
+                GeminiCachedContentListQuery::new()
+                    .with_page_size(1)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(last_page.cached_contents.len(), 1);
+        assert_eq!(last_page.next_page_token, None);
+        let error = caches
+            .list(
+                GeminiCachedContentListQuery::new()
+                    .with_page_size(2)
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+        empty.assert_async().await;
+        too_long.assert_async().await;
     }
 
     #[tokio::test]
@@ -913,6 +1078,16 @@ mod tests {
             .with_body(r#"{"error":{"message":"secret-value"}}"#)
             .create_async()
             .await;
+        let mut missing_expiration = cache_wire();
+        missing_expiration
+            .as_object_mut()
+            .unwrap()
+            .remove("expireTime");
+        let missing = server
+            .mock("GET", "/v1beta/cachedContents/no-expiration")
+            .with_body(missing_expiration.to_string())
+            .create_async()
+            .await;
         let provider = provider(&server)
             .with_http_transport_settings(
                 ProviderHttpTransportSettings::default()
@@ -928,6 +1103,7 @@ mod tests {
             (NAME, ErrorKind::ResponseLimit),
             ("cachedContents/invalid", ErrorKind::ProtocolViolation),
             ("cachedContents/failed", ErrorKind::Authorization),
+            ("cachedContents/no-expiration", ErrorKind::ProtocolViolation),
         ] {
             let error = provider
                 .cached_contents()
@@ -937,13 +1113,13 @@ mod tests {
             assert_eq!(error.kind(), kind);
             assert!(!format!("{error:?} {error}").contains("secret-value"));
         }
-        for mock in [huge_body, invalid, failure] {
+        for mock in [huge_body, invalid, failure, missing] {
             mock.assert_async().await;
         }
     }
 
     #[tokio::test]
-    async fn retry_policy_never_resubmits_create_but_retries_a_safe_read() {
+    async fn retry_policy_replays_reads_and_absolute_expiration_only() {
         let mut server = Server::new_async().await;
         let create = server
             .mock("POST", "/v1beta/cachedContents")
@@ -953,6 +1129,20 @@ mod tests {
             .await;
         let get = server
             .mock("GET", PATH)
+            .with_status(503)
+            .expect(2)
+            .create_async()
+            .await;
+        let relative = server
+            .mock("PATCH", PATH)
+            .match_query("updateMask=ttl")
+            .with_status(503)
+            .expect(1)
+            .create_async()
+            .await;
+        let absolute = server
+            .mock("PATCH", PATH)
+            .match_query("updateMask=expireTime")
             .with_status(503)
             .expect(2)
             .create_async()
@@ -982,7 +1172,25 @@ mod tests {
                 .kind(),
             ErrorKind::Unavailable
         );
+        let name = GeminiCachedContentName::new(NAME).unwrap();
+        for expiration in [
+            GeminiCachedContentExpiration::Ttl(Duration::from_secs(1)),
+            GeminiCachedContentExpiration::ExpireTime(
+                Utc.with_ymd_and_hms(2099, 1, 1, 0, 0, 0).unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                caches
+                    .update_ttl(&name, expiration)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Unavailable
+            );
+        }
         create.assert_async().await;
         get.assert_async().await;
+        relative.assert_async().await;
+        absolute.assert_async().await;
     }
 }

@@ -8,8 +8,8 @@ use secrecy::SecretString;
 use siumai_core::{
     EmbeddingModelProvider, Error as CallError, ErrorKind, ImageModelProvider, InvalidId,
     LanguageModelProvider, ModelDescriptor, ModelFamily, ModelId, ModelLookupError, Provider,
-    ProviderId, ProviderInstanceId, ProviderProfile, ProviderRegistration, ProviderScope,
-    ReplayDomain, ReplayDomainId,
+    ProviderId, ProviderInstanceId, ProviderOptionError, ProviderOptions, ProviderProfile,
+    ProviderRegistration, ProviderScope, ReplayDomain, ReplayDomainId,
 };
 use siumai_transport::{
     AuthApplier, EndpointConfig, ProviderHttpTransportSettings, ProviderTransport,
@@ -17,7 +17,8 @@ use siumai_transport::{
 };
 use thiserror::Error;
 
-use super::VertexGeminiLanguageModel;
+use crate::GeminiGenerateContentOptions;
+
 use super::auth::{
     VertexGeminiAccessToken, VertexGeminiCredential, VertexGeminiCredentialError,
     VertexGeminiTokenSource,
@@ -32,6 +33,7 @@ use super::profile::{
     EXPRESS_PROFILE_ID, EndpointMode, VERTEX_GEMINI_PROVIDER_ID, VertexGeminiProfile,
     VertexGeminiProfileError,
 };
+use super::{VertexGeminiGenerateContentOptions, VertexGeminiLanguageModel};
 
 const VERTEX_PROJECT: &str = "GOOGLE_VERTEX_PROJECT";
 const CLOUD_PROJECT: &str = "GOOGLE_CLOUD_PROJECT";
@@ -50,6 +52,7 @@ struct VertexGeminiRuntime {
     transport: ProviderTransport,
     instance_id: ProviderInstanceId,
     profile: VertexGeminiProfile,
+    generate_content_defaults: Arc<GeminiGenerateContentOptions>,
 }
 
 impl VertexGeminiProvider {
@@ -168,6 +171,7 @@ impl LanguageModelProvider for VertexGeminiProvider {
         Ok(VertexGeminiLanguageModel::new_vertex(
             self.runtime.transport.clone(),
             descriptor,
+            self.runtime.generate_content_defaults.clone(),
         ))
     }
 }
@@ -301,6 +305,7 @@ pub struct VertexGeminiProviderBuilder {
     endpoint: Option<EndpointSelection>,
     custom_replay: Option<ReplayDomain>,
     http_transport_settings: ProviderHttpTransportSettings,
+    generate_content_defaults: VertexGeminiGenerateContentOptions,
 }
 
 impl VertexGeminiProviderBuilder {
@@ -370,6 +375,15 @@ impl VertexGeminiProviderBuilder {
         self
     }
 
+    /// Configure defaults for this provider's Generate Content calls.
+    pub fn with_generate_content_defaults(
+        mut self,
+        defaults: VertexGeminiGenerateContentOptions,
+    ) -> Self {
+        self.generate_content_defaults = defaults;
+        self
+    }
+
     /// Load `GOOGLE_VERTEX_API_KEY` for Express Mode when present. Otherwise use
     /// `GOOGLE_VERTEX_ACCESS_TOKEN` with `GOOGLE_VERTEX_PROJECT` (falling back to
     /// `GOOGLE_CLOUD_PROJECT`) and `GOOGLE_VERTEX_LOCATION` (falling back to
@@ -392,6 +406,7 @@ impl VertexGeminiProviderBuilder {
 
     /// Validate settings and create the shared runtime without DNS or credential I/O.
     pub fn build(self) -> Result<VertexGeminiProvider, VertexGeminiConfigError> {
+        ProviderOptions::typed(&self.generate_content_defaults)?;
         let endpoint = self
             .endpoint
             .ok_or(VertexGeminiConfigError::MissingProject)?;
@@ -410,6 +425,7 @@ impl VertexGeminiProviderBuilder {
                 transport,
                 instance_id: ProviderInstanceId::new(),
                 profile,
+                generate_content_defaults: Arc::new(self.generate_content_defaults.into_shared()),
             }),
         })
     }
@@ -518,4 +534,6 @@ pub enum VertexGeminiConfigError {
     Profile(#[from] VertexGeminiProfileError),
     #[error("invalid Vertex Gemini transport settings: {0}")]
     Transport(#[from] TransportConfigError),
+    #[error("invalid Vertex Gemini Generate Content defaults: {0}")]
+    GenerateContentDefaults(#[from] ProviderOptionError),
 }

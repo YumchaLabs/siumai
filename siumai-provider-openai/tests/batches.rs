@@ -2,15 +2,17 @@ use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{Value, json};
-use siumai_core::{CallOptions, Error, ErrorKind, ReplayDomain, ReplayDomainId};
+use siumai_core::{CallOptions, Cancellation, Error, ErrorKind, ReplayDomain, ReplayDomainId};
 use siumai_provider_openai::resources::{
     OpenAiBatchCompletionWindow, OpenAiBatchCreateRequest, OpenAiBatchEndpoint,
-    OpenAiBatchListOptions, OpenAiBatchStatus, OpenAiFileExpiresAfter, OpenAiResourceCodecError,
+    OpenAiBatchListOptions, OpenAiBatchStatus, OpenAiFileExpiresAfter, OpenAiFileUpload,
+    OpenAiFileUploadPurpose, OpenAiResourceCodecError,
 };
 use siumai_provider_openai::{OpenAiCredential, OpenAiProvider, OpenAiProviderBuilder};
 use siumai_transport::{
-    EndpointConfig, ProviderHttpTransportSettings, RetryPolicy, TransportLimits,
+    EndpointConfig, ProviderHttpTransportSettings, RequestBuildError, RetryPolicy, TransportLimits,
 };
 use wiremock::matchers::{
     body_json, body_string, header, method, path, query_param, query_param_is_missing,
@@ -60,6 +62,10 @@ async fn create_sends_typed_json_to_the_batches_route() {
     let mut response = batch_payload("batch_123", "validating");
     response["endpoint"] = json!("/v1/images/edits");
     response["future_field"] = json!({"future_value": 12});
+    let metadata = BTreeMap::from([
+        ("界".repeat(22), "short".to_owned()),
+        ("界".repeat(64), "🦀".repeat(512)),
+    ]);
     Mock::given(method("POST"))
         .and(path("/v1/batches"))
         .and(header("accept", "application/json"))
@@ -69,7 +75,7 @@ async fn create_sends_typed_json_to_the_batches_route() {
             "input_file_id": "file_input",
             "endpoint": "/v1/images/edits",
             "completion_window": "24h",
-            "metadata": {"job": "offline"},
+            "metadata": metadata,
             "output_expires_after": {"anchor": "created_at", "seconds": 3600}
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(response))
@@ -79,7 +85,7 @@ async fn create_sends_typed_json_to_the_batches_route() {
 
     let batches = provider(&server).build().unwrap().batches();
     let request = OpenAiBatchCreateRequest::new("file_input", OpenAiBatchEndpoint::ImageEdits)
-        .with_metadata(BTreeMap::from([("job".into(), "offline".into())]))
+        .with_metadata(metadata)
         .with_output_expiration(OpenAiFileExpiresAfter::after_created(3_600));
     let created = batches
         .create_with_options(request, CallOptions::default())
@@ -91,6 +97,63 @@ async fn create_sends_typed_json_to_the_batches_route() {
     assert_eq!(created.endpoint, OpenAiBatchEndpoint::ImageEdits);
     assert_eq!(created.extra["future_field"]["future_value"], 12);
     assert!(!format!("{batches:?}").contains(AUTH_CANARY));
+}
+
+#[tokio::test]
+async fn valid_metadata_still_obeys_the_transport_request_byte_limit() {
+    let server = MockServer::start().await;
+    let settings = ProviderHttpTransportSettings::default()
+        .with_limits(TransportLimits {
+            max_request_bytes: 256,
+            ..TransportLimits::default()
+        })
+        .unwrap();
+    let batches = provider(&server)
+        .with_http_transport_settings(settings)
+        .build()
+        .unwrap()
+        .batches();
+    let metadata = BTreeMap::from([("界".repeat(22), "界".repeat(512))]);
+    let error = batches
+        .create(create_request().with_metadata(metadata))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(matches!(
+        error
+            .sensitive_source()
+            .unwrap()
+            .expose()
+            .downcast_ref::<RequestBuildError>(),
+        Some(RequestBuildError::BodyTooLarge { maximum: 256 })
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn official_create_rejects_unsupported_paths_before_transport() {
+    let batches = OpenAiProvider::builder(OpenAiCredential::api_key(AUTH_CANARY))
+        .build()
+        .unwrap()
+        .batches();
+    let cancellation = Cancellation::new();
+    cancellation.cancel();
+    let options = CallOptions::default().with_cancellation(cancellation);
+    let request = OpenAiBatchCreateRequest::new(
+        "file_input",
+        OpenAiBatchEndpoint::Custom("/v1/files".into()),
+    );
+    let error = batches
+        .create_with_options(request, options.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(error.message().contains("documented endpoint"));
+    let error = batches
+        .create_with_options(create_request(), options)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
 }
 
 #[tokio::test]
@@ -231,6 +294,8 @@ async fn invalid_create_requests_fail_before_transport() {
         BTreeMap::from([(String::new(), "x".into())]),
         BTreeMap::from([("x".repeat(65), "x".into())]),
         BTreeMap::from([("k".into(), "x".repeat(513))]),
+        BTreeMap::from([("界".repeat(65), "x".into())]),
+        BTreeMap::from([("k".into(), "🦀".repeat(513))]),
     ] {
         let error = batches
             .create(create_request().with_metadata(metadata))
@@ -305,7 +370,7 @@ async fn replay_policy_controls_http_attempt_counts_by_operation() {
     for (verb, route, attempts) in [
         ("POST", "/v1/batches", 1),
         ("GET", "/v1/batches/batch_123", 2),
-        ("POST", "/v1/batches/batch_123/cancel", 2),
+        ("POST", "/v1/batches/batch_123/cancel", 1),
     ] {
         Mock::given(method(verb))
             .and(path(route))
@@ -343,6 +408,140 @@ async fn replay_policy_controls_http_attempt_counts_by_operation() {
         assert_redacted(&error, PRIVATE_RESPONSE);
         assert_redacted(&error, AUTH_CANARY);
     }
+}
+
+#[tokio::test]
+async fn batch_and_page_decoding_require_the_official_object_tags() {
+    let server = MockServer::start().await;
+    let mut batch = batch_payload("batch_123", "completed");
+    batch["object"] = json!(PRIVATE_RESPONSE);
+    Mock::given(method("GET"))
+        .and(path("/v1/batches/batch_123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/batches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": PRIVATE_RESPONSE, "data": [], "has_more": false,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let batches = provider(&server).build().unwrap().batches();
+    for error in [
+        batches.retrieve("batch_123").await.unwrap_err(),
+        batches
+            .list(OpenAiBatchListOptions::default())
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert_redacted(&error, PRIVATE_RESPONSE);
+    }
+}
+
+#[tokio::test]
+async fn batch_file_upload_checks_jsonl_filename_and_media_type() {
+    let server = MockServer::start().await;
+    let data = b"{\"custom_id\":\"example\"}\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/files"))
+        .and(|request: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&request.body);
+            body.contains("filename=\"input.jsonl\"")
+                && body.contains("application/x-ndjson")
+                && body.contains("name=\"purpose\"\r\n\r\nbatch")
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "file_input", "object": "file", "filename": "input.jsonl",
+            "purpose": "batch", "created_at": 1, "bytes": data.len(),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let files = provider(&server).build().unwrap().files();
+    let upload = |filename, mime| {
+        OpenAiFileUpload::new(
+            filename,
+            mime,
+            data.to_vec(),
+            OpenAiFileUploadPurpose::Batch,
+        )
+    };
+    for invalid in [
+        upload("input.json", "application/x-ndjson"),
+        upload("input.jsonl", "image/png"),
+    ] {
+        assert_eq!(
+            files.upload(invalid).await.unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        files
+            .upload(upload("input.jsonl", "application/x-ndjson"))
+            .await
+            .unwrap()
+            .id,
+        "file_input"
+    );
+}
+
+#[tokio::test]
+async fn batch_file_download_streams_bytes_and_retains_transport_limits_and_errors() {
+    let server = MockServer::start().await;
+    let data = b"{\"custom_id\":\"example\"}\n";
+    for (file, response) in [
+        (
+            "file_output",
+            ResponseTemplate::new(200).set_body_bytes(data.to_vec()),
+        ),
+        (
+            "file_large",
+            ResponseTemplate::new(200).set_body_bytes(vec![0; 513]),
+        ),
+        (
+            "file_missing",
+            ResponseTemplate::new(404)
+                .set_body_json(json!({"error": {"message": PRIVATE_RESPONSE}})),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/files/{file}/content")))
+            .and(header("accept", "application/octet-stream"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let settings = ProviderHttpTransportSettings::default()
+        .with_limits(TransportLimits {
+            max_response_bytes: 512,
+            ..TransportLimits::default()
+        })
+        .unwrap();
+    let files = provider(&server)
+        .with_http_transport_settings(settings)
+        .build()
+        .unwrap()
+        .files();
+    let mut stream = files.content_stream("file_output").await.unwrap();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        body.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(body, data);
+    assert_eq!(
+        files.content_stream("file_large").await.unwrap_err().kind(),
+        ErrorKind::ResponseLimit
+    );
+    let error = files.content_stream("file_missing").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Provider);
+    assert_eq!(error.diagnostics().unwrap().status(), Some(404));
+    assert_redacted(&error, PRIVATE_RESPONSE);
 }
 
 #[tokio::test]

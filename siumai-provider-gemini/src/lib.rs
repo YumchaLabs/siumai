@@ -34,9 +34,9 @@ pub use files::{
 };
 pub use generate_content::{
     GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentGoogleSearchConfig,
-    GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,
-    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
-    GeminiGenerateContentModel, GeminiGenerateContentOptions,
+    GeminiGenerateContentHarmBlockMethod, GeminiGenerateContentHarmBlockThreshold,
+    GeminiGenerateContentHarmCategory, GeminiGenerateContentHostedTool,
+    GeminiGenerateContentMediaResolution, GeminiGenerateContentModel, GeminiGenerateContentOptions,
     GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
     GeminiGenerateContentSearchTypes, GeminiGenerateContentServiceTier,
     GeminiGenerateContentThinking, GeminiGenerateContentThinkingLevel,

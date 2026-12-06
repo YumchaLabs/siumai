@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
+use futures_util::StreamExt;
 use http::StatusCode;
 use siumai_core::{Error, ErrorKind, PublicDiagnosticText, SensitiveResponse};
 use siumai_protocol_openai::openai_error::{classify_http_error, decode_error_metadata};
-use siumai_transport::{RequestBuildError, ResponseHeaders, TransportResponse};
+use siumai_transport::{
+    RequestBuildError, ResponseHeaders, TransportResponse, TransportStreamResponse,
+};
 
 const ERROR_CAPTURE_BYTES: usize = 64 * 1024;
 
@@ -16,6 +19,26 @@ pub(crate) fn response_error(message: &'static str, response: TransportResponse)
     let truncated = body.len() > ERROR_CAPTURE_BYTES;
     let captured = body[..body.len().min(ERROR_CAPTURE_BYTES)].to_vec();
     provider_status_error(message, status, headers, captured, truncated)
+}
+
+pub(crate) async fn stream_response_error(
+    message: &'static str,
+    response: TransportStreamResponse,
+) -> Error {
+    let (status, headers, mut stream) = response.into_parts();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => return error,
+        };
+        let remaining = ERROR_CAPTURE_BYTES - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if chunk.len() > remaining {
+            return provider_status_error(message, status, headers, body, true);
+        }
+    }
+    provider_status_error(message, status, headers, body, false)
 }
 
 fn provider_status_error(

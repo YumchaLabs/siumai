@@ -8,6 +8,7 @@ use siumai_protocol_openai::resources::{
 };
 use siumai_transport::{ReplaySafety, RequestBody};
 
+use super::super::mode::OpenAiApiMode;
 use super::super::provider::OpenAiRuntime;
 use super::common::{
     OpenAiNativeRuntime, invalid_input, json_body, target, target_with_query, target_with_segments,
@@ -56,8 +57,15 @@ impl fmt::Debug for OpenAiBatchListOptions {
 /// Provider-owned client for the [OpenAI Batch API].
 ///
 /// Upload a JSONL input using [`super::OpenAiFiles`] with purpose `batch`.
-/// Use the same Files client to read results using `output_file_id` or
-/// `error_file_id` from the batch. Each operation makes a single logical call.
+/// Use [`super::OpenAiFiles::content_stream`] to read results using `output_file_id`
+/// or `error_file_id` from the batch, or [`super::OpenAiFiles::content`] to buffer them.
+///
+/// The default transport limits are 64 MiB for the entire multipart upload and
+/// 128 MiB for a downloaded response body, including streamed downloads. Raise these
+/// with `TransportLimits::max_request_bytes` and `max_response_bytes` via
+/// [`ProviderHttpTransportSettings::with_limits`](siumai_transport::ProviderHttpTransportSettings::with_limits)
+/// and pass the settings to [`crate::OpenAiProviderBuilder::with_http_transport_settings`].
+/// The Batch API accepts input files up to 200 MB.
 ///
 /// [OpenAI Batch API]: https://developers.openai.com/api/docs/guides/batch
 #[derive(Clone, Debug)]
@@ -73,6 +81,8 @@ impl OpenAiBatches {
     }
 
     /// Create a batch from a file already uploaded with purpose `batch`.
+    /// The official API accepts documented endpoints. A caller-configured endpoint
+    /// also accepts a shape-validated [`OpenAiBatchEndpoint::Custom`](super::OpenAiBatchEndpoint::Custom) path.
     pub async fn create(&self, request: OpenAiBatchCreateRequest) -> Result<OpenAiBatch, Error> {
         self.create_with_options(request, CallOptions::default())
             .await
@@ -90,6 +100,18 @@ impl OpenAiBatches {
         request.endpoint.validate().map_err(|source| {
             invalid_input("OpenAI batch endpoint is invalid").with_source(source)
         })?;
+        if !request.endpoint.is_documented()
+            && self
+                .runtime
+                .inner
+                .scope(OpenAiApiMode::Responses)
+                .replay_domain()
+                .is_some_and(|domain| domain.audience().is_official())
+        {
+            return Err(invalid_input(
+                "The official OpenAI Batch API requires a documented endpoint",
+            ));
+        }
         if request.completion_window != OpenAiBatchCompletionWindow::Hours24 {
             return Err(invalid_input("OpenAI batch completion window must be 24h"));
         }
@@ -134,6 +156,7 @@ impl OpenAiBatches {
 
     /// Request cancellation of an existing batch and return its current state.
     /// OpenAI can report `cancelling` before the batch reaches `cancelled`.
+    /// Use [`Self::retrieve`] to check the current state after an ambiguous failure.
     pub async fn cancel(&self, batch_id: &str) -> Result<OpenAiBatch, Error> {
         self.cancel_with_options(batch_id, CallOptions::default())
             .await
@@ -149,7 +172,7 @@ impl OpenAiBatches {
                 Method::POST,
                 target_with_segments("batches", [batch_id, "cancel"])?,
                 RequestBody::Empty,
-                ReplaySafety::SemanticallyIdempotent,
+                ReplaySafety::Never,
                 options,
             )
             .await

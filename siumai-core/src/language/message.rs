@@ -73,7 +73,8 @@ impl MediaPart {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A source cited by generated content. Debug output redacts source data.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Citation {
     pub source_id: String,
     pub title: Option<String>,
@@ -82,6 +83,27 @@ pub struct Citation {
     pub end: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
+}
+
+impl Citation {
+    /// Borrow the original source URL, which may contain private access parameters.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+}
+
+impl fmt::Debug for Citation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Citation")
+            .field("source_id_bytes", &self.source_id.len())
+            .field("title_present", &self.title.is_some())
+            .field("url_present", &self.url.is_some())
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("provider_entries", &self.provider.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

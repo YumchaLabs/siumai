@@ -941,13 +941,26 @@ async fn vertex_hosted_tools_and_cache_reference_use_native_publisher_requests()
     let path = format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent");
     let stream_path = format!("{PUBLISHER}/models/{FUTURE_MODEL}:streamGenerateContent");
     let user_turn = json!({"role":"user","parts":[{"text":"hello"}]});
-    let settings =
-        json!([{"category":"HARM_CATEGORY_CIVIC_INTEGRITY","threshold":"BLOCK_ONLY_HIGH"}]);
+    let settings = json!([
+        {"category":"HARM_CATEGORY_JAILBREAK","threshold":"BLOCK_ONLY_HIGH","method":"SEVERITY"},
+        {"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_MEDIUM_AND_ABOVE","method":"PROBABILITY"},
+    ]);
     let config = json!({"mediaResolution":"MEDIA_RESOLUTION_HIGH"});
     let cache_name = "projects/123456789012/locations/us-central1/cachedContents/cache-example_1";
     let body = generated_response(json!([{"text":"answer"}]));
     let google_search = server.mock("POST", path.as_str())
         .match_body(Matcher::Json(json!({"contents":[user_turn],"tools":[{"googleSearch":{"blockingConfidence":"BLOCK_HIGH_AND_ABOVE"}}],"safetySettings":settings,"generationConfig":config})))
+        .with_body(body.to_string()).create_async().await;
+    let inherited_search = server
+        .mock("POST", path.as_str())
+        .match_body(Matcher::Json(
+            json!({"contents":[user_turn],"tools":[{"googleSearch":{}}]}),
+        ))
+        .with_body(body.to_string())
+        .create_async()
+        .await;
+    let image_search = server.mock("POST", path.as_str())
+        .match_body(Matcher::Json(json!({"contents":[user_turn],"tools":[{"googleSearch":{"searchTypes":{"webSearch":{},"imageSearch":{}}}}]})))
         .with_body(body.to_string()).create_async().await;
     let code = json!({"executableCode":{"language":"PYTHON","code":"print(4)"}});
     let output = json!({"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"4\n"}});
@@ -979,19 +992,31 @@ async fn vertex_hosted_tools_and_cache_reference_use_native_publisher_requests()
         .match_body(Matcher::Json(json!({"contents":[user_turn],"cachedContent":cache_name,"safetySettings":settings,"generationConfig":config})))
         .with_body(format!("data: {body}\n\n")).create_async().await;
 
-    let model = local_provider(
-        &server,
-        PUBLISHER,
+    let model = local_provider_builder(
+        format!("{}{PUBLISHER}", server.url()),
         VertexGeminiCredential::access_token(TOKEN),
     )
+    .with_generate_content_defaults(VertexGeminiGenerateContentOptions::new().with_google_search())
+    .build()
+    .unwrap()
     .language(FUTURE_MODEL)
     .unwrap();
     let settings = VertexGeminiGenerateContentOptions::new()
         .with_media_resolution(GeminiGenerateContentMediaResolution::High)
-        .with_safety_setting(GeminiGenerateContentSafetySetting::new(
-            GeminiGenerateContentHarmCategory::CivicIntegrity,
-            GeminiGenerateContentHarmBlockThreshold::BlockOnlyHigh,
-        ));
+        .with_safety_setting(
+            GeminiGenerateContentSafetySetting::new(
+                GeminiGenerateContentHarmCategory::Jailbreak,
+                GeminiGenerateContentHarmBlockThreshold::BlockOnlyHigh,
+            )
+            .with_method(GeminiGenerateContentHarmBlockMethod::Severity),
+        )
+        .with_safety_setting(
+            GeminiGenerateContentSafetySetting::new(
+                GeminiGenerateContentHarmCategory::Harassment,
+                GeminiGenerateContentHarmBlockThreshold::BlockMediumAndAbove,
+            )
+            .with_method(GeminiGenerateContentHarmBlockMethod::Probability),
+        );
     let request = LanguageRequest::new(vec![Message::user("hello")]);
     let call = |options: &VertexGeminiGenerateContentOptions| {
         CallOptions::default()
@@ -999,6 +1024,9 @@ async fn vertex_hosted_tools_and_cache_reference_use_native_publisher_requests()
             .unwrap()
     };
     for options in [
+        VertexGeminiGenerateContentOptions::new(),
+        VertexGeminiGenerateContentOptions::new()
+            .with_google_search_types(GeminiGenerateContentSearchTypes::WebAndImage),
         settings.clone().with_google_search_blocking_confidence(
             GeminiGenerateContentPhishBlockThreshold::BlockHighAndAbove,
         ),
@@ -1043,7 +1071,14 @@ async fn vertex_hosted_tools_and_cache_reference_use_native_publisher_requests()
             .matches_replay_target(model.descriptor().scope())
     }));
     let events = model
-        .stream(request, call(&settings.with_cached_content(cache_name)))
+        .stream(
+            request,
+            call(
+                &settings
+                    .with_hosted_tools([])
+                    .with_cached_content(cache_name),
+            ),
+        )
         .await
         .unwrap()
         .collect::<Vec<_>>()
@@ -1051,7 +1086,15 @@ async fn vertex_hosted_tools_and_cache_reference_use_native_publisher_requests()
     assert!(
         matches!(events.last().and_then(LanguageStreamEvent::terminal), Some(StreamTerminal::Completed { response }) if response.output_text().as_deref() == Some("answer"))
     );
-    for mock in [google_search, code_execution, url_context, maps, stream] {
+    for mock in [
+        google_search,
+        inherited_search,
+        image_search,
+        code_execution,
+        url_context,
+        maps,
+        stream,
+    ] {
         mock.assert_async().await;
     }
 }
@@ -1084,13 +1127,6 @@ async fn vertex_google_search_conflicts_are_rejected_before_transport() {
     for invalid in [
         settings.clone().with_code_execution(),
         settings.with_url_context(),
-        VertexGeminiGenerateContentOptions::new().with_hosted_tool(
-            GeminiGenerateContentHostedTool::GoogleSearch(
-                GeminiGenerateContentGoogleSearchConfig::SearchTypes {
-                    search_types: GeminiGenerateContentSearchTypes::Image,
-                },
-            ),
-        ),
     ] {
         assert!(
             matches!(invalid.validate(), Err(siumai_core::ProviderOptionError::Rejected { path, .. }) if path == "hostedTools")
@@ -1132,8 +1168,17 @@ fn vertex_validation_checks_cache_scope_syntax_and_unique_controls() {
         assert!(!format!("{options:?}").contains(invalid));
     }
     let setting = GeminiGenerateContentSafetySetting::new(
-        GeminiGenerateContentHarmCategory::CivicIntegrity,
+        GeminiGenerateContentHarmCategory::Harassment,
         GeminiGenerateContentHarmBlockThreshold::Off,
+    );
+    let retired = VertexGeminiGenerateContentOptions::new().with_safety_setting(
+        GeminiGenerateContentSafetySetting::new(
+            GeminiGenerateContentHarmCategory::CivicIntegrity,
+            GeminiGenerateContentHarmBlockThreshold::BlockOnlyHigh,
+        ),
+    );
+    assert!(
+        matches!(retired.validate(), Err(siumai_core::ProviderOptionError::Rejected { path, .. }) if path == "safetySettings")
     );
     assert!(
         VertexGeminiGenerateContentOptions::new()

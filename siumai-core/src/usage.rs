@@ -1,6 +1,7 @@
 //! Provider-neutral usage accounting that preserves unknown values.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,7 +56,7 @@ impl From<Option<u64>> for UsageValue {
 }
 
 /// Stable usage dimensions plus provider-owned details.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Usage {
     pub input_tokens: UsageValue,
@@ -73,6 +74,26 @@ pub struct Usage {
     pub text_output_tokens: UsageValue,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
+}
+
+impl fmt::Debug for Usage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Usage")
+            .field("input_tokens", &self.input_tokens)
+            .field("output_tokens", &self.output_tokens)
+            .field("total_tokens", &self.total_tokens)
+            .field("reasoning_tokens", &self.reasoning_tokens)
+            .field("cache_read_tokens", &self.cache_read_tokens)
+            .field("cache_write_tokens", &self.cache_write_tokens)
+            .field("audio_input_tokens", &self.audio_input_tokens)
+            .field("audio_output_tokens", &self.audio_output_tokens)
+            .field("orchestration_tokens", &self.orchestration_tokens)
+            .field("no_cache_input_tokens", &self.no_cache_input_tokens)
+            .field("text_output_tokens", &self.text_output_tokens)
+            .field("provider_entries", &self.provider.len())
+            .finish()
+    }
 }
 
 impl Usage {

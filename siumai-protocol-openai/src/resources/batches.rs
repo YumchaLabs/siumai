@@ -4,11 +4,13 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use super::common::deserialize_object;
 use super::{OpenAiFileExpiresAfter, OpenAiMetadata, OpenAiResourceCodecError};
 
 const MAX_BATCH_ENDPOINT_BYTES: usize = 256;
 
 /// The API path targeted by the requests in an uploaded batch file.
+/// See the [OpenAI Batch create reference](https://developers.openai.com/api/reference/resources/batches/methods/create), verified on 2026-12-06.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OpenAiBatchEndpoint {
@@ -19,7 +21,7 @@ pub enum OpenAiBatchEndpoint {
     Moderations,
     ImageGenerations,
     ImageEdits,
-    /// An unrecognized path. The provider checks its shape before submitting it.
+    /// A path returned by the API or configured for a custom endpoint.
     Custom(String),
 }
 
@@ -35,6 +37,24 @@ impl OpenAiBatchEndpoint {
             Self::ImageEdits => "/v1/images/edits",
             Self::Custom(path) => path,
         }
+    }
+
+    /// Check whether the path is documented for creation on the official Batch API.
+    pub fn is_documented(&self) -> bool {
+        Self::from_documented_path(self.as_str()).is_some()
+    }
+
+    fn from_documented_path(path: &str) -> Option<Self> {
+        Some(match path {
+            "/v1/responses" => Self::Responses,
+            "/v1/chat/completions" => Self::ChatCompletions,
+            "/v1/embeddings" => Self::Embeddings,
+            "/v1/completions" => Self::Completions,
+            "/v1/moderations" => Self::Moderations,
+            "/v1/images/generations" => Self::ImageGenerations,
+            "/v1/images/edits" => Self::ImageEdits,
+            _ => return None,
+        })
     }
 
     /// Check that the value is a `/v1/` path of at most 256 bytes with
@@ -75,16 +95,7 @@ impl Serialize for OpenAiBatchEndpoint {
 impl<'de> Deserialize<'de> for OpenAiBatchEndpoint {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
-        Ok(match value.as_str() {
-            "/v1/responses" => Self::Responses,
-            "/v1/chat/completions" => Self::ChatCompletions,
-            "/v1/embeddings" => Self::Embeddings,
-            "/v1/completions" => Self::Completions,
-            "/v1/moderations" => Self::Moderations,
-            "/v1/images/generations" => Self::ImageGenerations,
-            "/v1/images/edits" => Self::ImageEdits,
-            _ => Self::Custom(value),
-        })
+        Ok(Self::from_documented_path(&value).unwrap_or(Self::Custom(value)))
     }
 }
 
@@ -219,8 +230,8 @@ impl OpenAiBatchCreateRequest {
         }
     }
 
-    /// Attach up to 16 entries with nonempty keys of at most 64 UTF-8 bytes
-    /// and values of at most 512 UTF-8 bytes.
+    /// Attach up to 16 entries with nonempty keys of at most 64 Unicode characters
+    /// and values of at most 512 Unicode characters. The request body also has a transport byte limit.
     pub fn with_metadata(mut self, metadata: OpenAiMetadata) -> Self {
         self.metadata = Some(metadata);
         self
@@ -372,6 +383,7 @@ impl fmt::Debug for OpenAiBatchOutputTokenDetails {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenAiBatch {
     pub id: String,
+    #[serde(deserialize_with = "deserialize_batch_object")]
     pub object: String,
     pub endpoint: OpenAiBatchEndpoint,
     pub errors: Option<OpenAiBatchErrors>,
@@ -396,6 +408,12 @@ pub struct OpenAiBatch {
     /// Future fields retained within the provider transport's response byte limit.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+fn deserialize_batch_object<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    deserialize_object(deserializer, "batch")
 }
 
 impl fmt::Debug for OpenAiBatch {
