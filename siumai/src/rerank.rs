@@ -78,7 +78,8 @@ impl_model_sources!(
     resolve_rerank_model,
     RerankSelector,
     RerankModel,
-    RerankClient
+    RerankClient,
+    MockRerankModel
 );
 
 pub(crate) mod fluent {

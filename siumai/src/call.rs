@@ -300,7 +300,7 @@ macro_rules! impl_fluent_call {
 }
 
 macro_rules! impl_model_sources {
-    ($source:ident, $resolve:ident, $selector:ident, $model:ident, $client:ident) => {
+    ($source:ident, $resolve:ident, $selector:ident, $model:ident, $client:ident, $mock:ident) => {
         impl $source for $crate::$selector {
             fn $resolve(self) -> Result<Arc<dyn $model>, $crate::Error> {
                 self.resolve()
@@ -320,6 +320,12 @@ macro_rules! impl_model_sources {
         }
 
         impl<P: $crate::Provider + 'static, M: $model + 'static> $source for $crate::$client<P, M> {
+            fn $resolve(self) -> Result<Arc<dyn $model>, $crate::Error> {
+                Ok(Arc::new(self))
+            }
+        }
+
+        impl $source for $crate::testing::$mock {
             fn $resolve(self) -> Result<Arc<dyn $model>, $crate::Error> {
                 Ok(Arc::new(self))
             }

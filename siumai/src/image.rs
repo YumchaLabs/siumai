@@ -76,7 +76,8 @@ impl_model_sources!(
     resolve_image_model,
     ImageSelector,
     ImageModel,
-    ImageClient
+    ImageClient,
+    MockImageModel
 );
 
 /// Build one image generation request from a lazy selector or a configured model.

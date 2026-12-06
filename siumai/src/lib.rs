@@ -119,22 +119,26 @@ pub use self::selectors::{xai, xai_image, xai_speech, xai_transcription};
 // Re-export high-level runtime primitives & `#[tool]` macro directly at crate root.
 #[cfg(feature = "runtime")]
 pub use self::runtime::{
-    Agent, AgentBuilder, BudgetError, GenerateTextCall, GenerateTextResult, IntoTool, LazyModel,
-    ModelSource, ModelTarget, Output, OutputMode, PrepareStepContext, PrepareStepResult,
-    RepairPolicy, RunBudget, RunBudgetBuilder, RunTimeouts, Runtime, RuntimeBuilder,
-    RuntimeConfigError, SchemaDialect, StepOptions, StepRecord, StepSummary, StopWhen, StreamPart,
-    StreamText, StreamTextCall, Tool, ToolContext, ToolOutput, generate_object, generate_text,
-    stream_object, stream_text,
+    Agent, AgentBuilder, BudgetError, Conversation, FinishEvent, GenerateTextCall,
+    GenerateTextResult, IntoTool, LazyModel, ModelSource, ModelTarget, Output, OutputMode,
+    PrepareStepContext, PrepareStepResult, RepairPolicy, RunBudget, RunBudgetBuilder, RunTimeouts,
+    Runtime, RuntimeBuilder, RuntimeConfigError, SchemaDialect, SmoothChunking,
+    SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StopWhen, StreamPart, StreamText,
+    StreamTextCall, Tool, ToolContext, ToolOutput, generate_object, generate_text,
+    smooth_text_stream, stream_object, stream_text,
 };
 #[cfg(feature = "macros")]
 pub use siumai_macros::tool;
 
-// Re-export middleware system directly at crate root.
+// Re-export middleware system and offline testing harness directly at crate root.
 pub use siumai_core::middleware::{
-    self, DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
-    LanguageModelMiddleware, NextGenerate, NextStream, SimulateStreamingMiddleware,
-    TracingMiddleware, WrappedLanguageModel, wrap_language_model, wrap_shared_language_model,
+    self, CacheMiddleware, DefaultSettingsMiddleware, ExtractJsonMiddleware,
+    ExtractReasoningMiddleware, GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder,
+    InMemoryResponseCache, LanguageModelMiddleware, NextGenerate, NextStream, ResponseCache,
+    SimulateStreamingMiddleware, TelemetryEvent, TelemetryMiddleware, TracingMiddleware,
+    WrappedLanguageModel, wrap_language_model, wrap_shared_language_model,
 };
+pub use siumai_core::testing;
 
 pub use siumai_core as core;
 pub use siumai_core::{

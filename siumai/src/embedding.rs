@@ -80,7 +80,8 @@ impl_model_sources!(
     resolve_embedding_model,
     EmbeddingSelector,
     EmbeddingModel,
-    EmbeddingClient
+    EmbeddingClient,
+    MockEmbeddingModel
 );
 
 /// Result returned by [`embed_text`] for a single embedded text input.

@@ -2,9 +2,10 @@
 
 pub use crate::embedding::{EmbedResult, EmbeddingModelSource, embed_many, embed_text};
 pub use crate::middleware::{
-    DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
-    LanguageModelMiddleware, SimulateStreamingMiddleware, TracingMiddleware, WrappedLanguageModel,
-    wrap_language_model, wrap_shared_language_model,
+    CacheMiddleware, DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
+    GuardrailDecision, GuardrailMiddleware, InMemoryResponseCache, LanguageModelMiddleware,
+    ResponseCache, SimulateStreamingMiddleware, TelemetryEvent, TelemetryMiddleware,
+    TracingMiddleware, WrappedLanguageModel, wrap_language_model, wrap_shared_language_model,
 };
 pub use crate::{
     CallOptions, Cancellation, ContentPart, EmbeddingClient, EmbeddingModel, EmbeddingRequest,
@@ -16,21 +17,23 @@ pub use crate::{
     MessagePart, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, ModelSelector,
     PartialLanguageOutput, Provider, ProviderId, ReasoningEffort, RerankCandidate, RerankClient,
     RerankDocumentsCall, RerankModel, RerankModelSource, RerankRequest, RerankResponse,
-    RerankSelector, ResponseMetadata, RetryIntent, Siumai, SiumaiBuilder, SiumaiProviderBuilder,
-    SpeechClient, SpeechModel, SpeechModelSource, SpeechRequest, SpeechResponse, SpeechSelector,
-    StreamTerminal, ToolChoice, ToolSpec, TranscribeCall, TranscriptionClient, TranscriptionModel,
-    TranscriptionModelSource, TranscriptionRequest, TranscriptionResponse, TranscriptionSelector,
-    Usage, UsageUpdate, UsageUpdateKind, cosine_similarity, embedding, generate_image,
-    generate_speech, image, language, rerank, speech, transcribe, transcription,
+    RerankResult, RerankSelector, ResponseMetadata, RetryIntent, Siumai, SiumaiBuilder,
+    SiumaiProviderBuilder, SpeechClient, SpeechModel, SpeechModelSource, SpeechRequest,
+    SpeechResponse, SpeechSelector, StreamTerminal, ToolChoice, ToolSpec, TranscribeCall,
+    TranscriptionClient, TranscriptionModel, TranscriptionModelSource, TranscriptionRequest,
+    TranscriptionResponse, TranscriptionSelector, Usage, UsageUpdate, UsageUpdateKind,
+    cosine_similarity, embedding, generate_image, generate_speech, image, language, rerank, speech,
+    transcribe, transcription,
 };
 
 #[cfg(feature = "runtime")]
 pub use crate::runtime::{
-    Agent, AgentBuilder, GenerateTextCall, GenerateTextResult, IntoTool, LazyModel, ModelSource,
-    Output, OutputMode, PrepareStepContext, PrepareStepResult, RepairPolicy, RunBudget,
-    RunTimeouts, Runtime, SchemaDialect, StepOptions, StepRecord, StepSummary, StopWhen,
-    StreamPart, StreamText, StreamTextCall, Tool, ToolContext, ToolOutput, generate_object,
-    generate_text, stream_object, stream_text,
+    Agent, AgentBuilder, Conversation, FinishEvent, GenerateTextCall, GenerateTextResult, IntoTool,
+    LazyModel, ModelSource, Output, OutputMode, PrepareStepContext, PrepareStepResult,
+    RepairPolicy, RunBudget, RunTimeouts, Runtime, SchemaDialect, SmoothChunking,
+    SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StopWhen, StreamPart, StreamText,
+    StreamTextCall, Tool, ToolContext, ToolOutput, generate_object, generate_text,
+    smooth_text_stream, stream_object, stream_text,
 };
 
 #[cfg(feature = "macros")]

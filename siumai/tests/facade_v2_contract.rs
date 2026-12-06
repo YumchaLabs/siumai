@@ -906,3 +906,135 @@ fn facade_presets_build_hubs_and_resolve_lazy_language_models() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn testing_mocks_drive_all_five_non_language_facade_builders_directly() {
+    use siumai::prelude::*;
+    use siumai::testing::{
+        MockEmbeddingModel, MockImageModel, MockRerankModel, MockSpeechModel,
+        MockTranscriptionModel,
+    };
+
+    let embed_mock = MockEmbeddingModel::new().with_embedding(vec![1.0, 0.0]);
+    let embed_res = embed_text(embed_mock.clone(), "hello").await.unwrap();
+    assert_eq!(embed_res.embedding, vec![1.0, 0.0]);
+    assert_eq!(embed_mock.call_count(), 1);
+
+    let image_mock = MockImageModel::new().with_image_bytes("image/png", vec![0x89, 0x50]);
+    let image_res = generate_image(image_mock.clone())
+        .prompt("rustacean")
+        .size(ImageSize::new(512, 512).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(image_res.images.len(), 1);
+    assert_eq!(image_mock.call_count(), 1);
+
+    let speech_mock = MockSpeechModel::new().with_audio_bytes("audio/mpeg", vec![1, 2, 3]);
+    let speech_res = generate_speech(speech_mock.clone())
+        .text("hello world")
+        .voice("alloy")
+        .await
+        .unwrap();
+    assert_eq!(speech_res.audio.as_ref(), &[1, 2, 3]);
+    assert_eq!(speech_mock.call_count(), 1);
+
+    let tx_mock = MockTranscriptionModel::new().with_text("transcribed text");
+    let tx_res = transcribe(tx_mock.clone())
+        .audio_bytes("audio/wav", vec![4, 5])
+        .language("en")
+        .await
+        .unwrap();
+    assert_eq!(tx_res.text, "transcribed text");
+    assert_eq!(tx_mock.call_count(), 1);
+
+    let rerank_mock =
+        MockRerankModel::new().with_results(vec![RerankResult::new(1, 0.99, None).unwrap()]);
+    let rerank_res = rerank(rerank_mock.clone())
+        .query("rust ai sdk")
+        .documents(["python", "siumai"])
+        .top_n(1)
+        .await
+        .unwrap();
+    assert_eq!(rerank_res.results.len(), 1);
+    assert_eq!(rerank_res.results[0].index(), 1);
+    assert_eq!(rerank_mock.call_count(), 1);
+}
+
+#[cfg(all(feature = "runtime", feature = "macros"))]
+#[tokio::test]
+async fn wave5_cross_track_mock_middlewares_stateful_tools_agents_conversation_and_smooth_stream() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::StreamExt;
+    use serde_json::json;
+    use siumai::prelude::*;
+    use siumai::testing::MockLanguageModel;
+
+    #[siumai::tool(read_only)]
+    fn add_offset(#[state] offset: Arc<AtomicUsize>, value: usize) -> usize {
+        value + offset.load(Ordering::Relaxed)
+    }
+
+    let telemetry_events = Arc::new(AtomicUsize::new(0));
+    let telemetry_counter = Arc::clone(&telemetry_events);
+    let cache = Arc::new(InMemoryResponseCache::new(8));
+
+    let specialist_mock = MockLanguageModel::new()
+        .with_tool_call("add_offset", json!({"value": 40}))
+        .with_text("Specialist computed 42.");
+    let specialist = Agent::builder(specialist_mock.clone())
+        .instructions("You are a math specialist.")
+        .tool(add_offset(Arc::new(AtomicUsize::new(2))))
+        .build()
+        .unwrap();
+
+    let supervisor_mock = MockLanguageModel::new()
+        .with_tool_call("delegate_math", json!({"prompt": "compute 40 + offset"}))
+        .with_text("Final answer is 42.")
+        .with_chunks(["Hello ", "smooth ", "world!"]);
+
+    let wrapped = wrap_language_model(supervisor_mock.clone())
+        .layer(TelemetryMiddleware::new(move |_| {
+            telemetry_counter.fetch_add(1, Ordering::Relaxed);
+        }))
+        .layer(
+            GuardrailMiddleware::builder()
+                .before_request(|_, _| GuardrailDecision::Allow)
+                .build(),
+        )
+        .layer(CacheMiddleware::new(cache));
+
+    let finish_calls = Arc::new(AtomicUsize::new(0));
+    let finish_counter = Arc::clone(&finish_calls);
+    let supervisor = Agent::builder(wrapped)
+        .instructions("Delegate math questions.")
+        .tool(specialist.as_tool("delegate_math", "Delegate math work"))
+        .on_finish(move |_| {
+            finish_counter.fetch_add(1, Ordering::Relaxed);
+        })
+        .build()
+        .unwrap();
+
+    let mut conv = Conversation::new();
+    let res = conv
+        .send_with_agent(&supervisor, "What is 40 plus the secret offset?")
+        .await
+        .unwrap();
+    assert_eq!(res.text(), "Final answer is 42.");
+    assert_eq!(specialist_mock.call_count(), 2);
+    assert_eq!(finish_calls.load(Ordering::Relaxed), 1);
+    assert!(telemetry_events.load(Ordering::Relaxed) >= 2);
+    assert!(conv.len() >= 2);
+
+    let mut stream = stream_text(supervisor_mock.clone())
+        .prompt("stream")
+        .await
+        .unwrap();
+    let chunks: Vec<String> = stream
+        .smooth_text_stream(SmoothStreamOptions::word())
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(chunks.concat(), "Hello smooth world!");
+}
