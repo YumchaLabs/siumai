@@ -1,0 +1,484 @@
+//! Ordered failover for caller-configured language models.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use futures::future::BoxFuture;
+
+use crate::error::{Error, ErrorKind};
+use crate::language::{LanguageCallError, LanguageRequest, LanguageResponse};
+use crate::model::{LanguageModel, Model, ModelDescriptor};
+use crate::options::CallOptions;
+use crate::provider::{ModelId, ProviderId, RouteId};
+use crate::stream::LanguageStream;
+
+/// The maximum number of candidates in one fallback chain, including the primary.
+pub const MAX_FALLBACK_CANDIDATES: usize = 16;
+
+/// Invalid fallback candidate configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FallbackConfigError {
+    #[error("a fallback language model requires at least one candidate")]
+    EmptyCandidates,
+    #[error("fallback candidate count {count} exceeds the maximum of {maximum}")]
+    TooManyCandidates {
+        /// The supplied count, or a lower bound for an iterator of unknown length.
+        count: usize,
+        maximum: usize,
+    },
+}
+
+type ErrorPredicate = dyn Fn(&Error) -> bool + Send + Sync;
+
+/// Decide whether a failed call may advance to the next configured model.
+///
+/// By default, only rate limits, unavailability, timeouts, transport errors,
+/// and provider errors are eligible. Cancellation never allows failover.
+/// Provider errors without partial output may still represent provider work
+/// that was performed or billed. Use a stricter predicate when necessary.
+#[derive(Clone, Default)]
+pub struct FallbackPolicy {
+    fail_over_on_auth_errors: bool,
+    fail_over_on_unsupported: bool,
+    allow_partial_failover: bool,
+    strip_mismatched_provider_options: bool,
+    predicate: Option<Arc<ErrorPredicate>>,
+}
+
+impl FallbackPolicy {
+    /// Allow failover on authentication and authorization errors.
+    pub fn fail_over_on_auth_errors(mut self, enabled: bool) -> Self {
+        self.fail_over_on_auth_errors = enabled;
+        self
+    }
+
+    /// Allow failover on unsupported requests.
+    pub fn fail_over_on_unsupported(mut self, enabled: bool) -> Self {
+        self.fail_over_on_unsupported = enabled;
+        self
+    }
+
+    /// Allow another attempt despite partial output on a failed generation or
+    /// stream setup. This can repeat work. It never allows mid-stream failover.
+    pub fn allow_partial_failover(mut self, enabled: bool) -> Self {
+        self.allow_partial_failover = enabled;
+        self
+    }
+
+    /// Replace the default error-kind rules, including the auth and unsupported
+    /// toggles. The cancellation and partial-output guards still apply.
+    pub fn with_error_predicate(
+        mut self,
+        predicate: Arc<dyn Fn(&Error) -> bool + Send + Sync>,
+    ) -> Self {
+        self.predicate = Some(predicate);
+        self
+    }
+
+    /// Drop nonmatching required provider options on fallback attempts only.
+    ///
+    /// By default, required options retain their fail-closed behavior. To
+    /// configure alternatives without relaxing required options, use
+    /// [`CallOptions::with_optional_provider_options_for`] for each candidate
+    /// whose options may be ignored on other targets.
+    ///
+    /// Opting in does not retarget options. Matching entries, including when
+    /// only the model ID changes within the same configured instance and
+    /// scope, and optional entries retain the usual selection semantics.
+    pub fn strip_mismatched_provider_options(mut self, enabled: bool) -> Self {
+        self.strip_mismatched_provider_options = enabled;
+        self
+    }
+
+    fn allows_failover(&self, error: &Error, has_partial: bool) -> bool {
+        if error.kind() == ErrorKind::Cancelled || (has_partial && !self.allow_partial_failover) {
+            return false;
+        }
+        if let Some(predicate) = &self.predicate {
+            return predicate(error);
+        }
+        match error.kind() {
+            ErrorKind::RateLimited
+            | ErrorKind::Unavailable
+            | ErrorKind::Timeout
+            | ErrorKind::Transport
+            | ErrorKind::Provider => true,
+            ErrorKind::Authentication | ErrorKind::Authorization => self.fail_over_on_auth_errors,
+            ErrorKind::Unsupported => self.fail_over_on_unsupported,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Debug for FallbackPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FallbackPolicy")
+            .field("fail_over_on_auth_errors", &self.fail_over_on_auth_errors)
+            .field("fail_over_on_unsupported", &self.fail_over_on_unsupported)
+            .field("allow_partial_failover", &self.allow_partial_failover)
+            .field(
+                "strip_mismatched_provider_options",
+                &self.strip_mismatched_provider_options,
+            )
+            .field("custom_predicate", &self.predicate.is_some())
+            .finish()
+    }
+}
+
+/// A fallback notification containing only candidate IDs, counts, and error kinds.
+///
+/// Indices are zero-based. The only emitted events for streams describe setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FallbackEvent {
+    /// The policy allows the next candidate, subject to cancellation and deadline checks.
+    AttemptFailed {
+        attempt: usize,
+        total_candidates: usize,
+        provider: ProviderId,
+        model: ModelId,
+        next_provider: ProviderId,
+        next_model: ModelId,
+        error_kind: ErrorKind,
+    },
+    /// A response or established stream was returned by a candidate.
+    Succeeded {
+        attempt: usize,
+        total_candidates: usize,
+        provider: ProviderId,
+        model: ModelId,
+        failed_attempts: usize,
+    },
+    /// The call ended unsuccessfully. The IDs refer to the last attempted
+    /// candidate, and the error kind describes the error returned to the caller.
+    Exhausted {
+        attempts: usize,
+        total_candidates: usize,
+        last_provider: ProviderId,
+        last_model: ModelId,
+        last_error_kind: ErrorKind,
+    },
+}
+
+/// A synchronous callback invoked inline for fallback decisions.
+pub type FallbackObserver = Arc<dyn Fn(&FallbackEvent) + Send + Sync>;
+
+/// A language model that tries caller-supplied candidates in order.
+///
+/// Use only candidates that may receive the same request. Provider-native
+/// request state is not translated and remains subject to candidate validation.
+/// A relative timeout is resolved once for the whole call. Once a candidate
+/// returns a stream, this model returns it unchanged and never tries another
+/// candidate for that call.
+///
+/// The descriptor and route identify the primary, not the responding model.
+/// The built-in cache bypasses multi-candidate chains because its key would
+/// otherwise attribute fallback responses to the primary. Wrap individual
+/// candidates in cache middleware for per-candidate caching.
+///
+/// ```
+/// use siumai_core::{CallOptions, Error, ErrorKind, FallbackLanguageModel, LanguageModel,
+///     LanguageRequest, Message};
+/// use siumai_core::testing::MockLanguageModel;
+///
+/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// let primary = MockLanguageModel::new()
+///     .with_error(Error::new(ErrorKind::Unavailable, "primary unavailable"));
+/// let secondary = MockLanguageModel::new().with_text("ready");
+/// let model = FallbackLanguageModel::builder(primary).fallback(secondary).build()?;
+/// let request = LanguageRequest::new(vec![Message::user("status")]);
+/// let response = model.generate(request, CallOptions::default()).await?;
+/// assert_eq!(response.output_text().as_deref(), Some("ready"));
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct FallbackLanguageModel {
+    candidates: Arc<[Arc<dyn LanguageModel>]>,
+    policy: FallbackPolicy,
+    observer: Option<FallbackObserver>,
+}
+
+impl FallbackLanguageModel {
+    /// Configure an ordered list of shared candidates with the default policy.
+    pub fn new(
+        models: impl IntoIterator<Item = Arc<dyn LanguageModel>>,
+    ) -> Result<Self, FallbackConfigError> {
+        let models = models.into_iter();
+        let minimum = models.size_hint().0;
+        let candidates: Vec<_> = models.take(MAX_FALLBACK_CANDIDATES + 1).collect();
+        FallbackLanguageModelBuilder {
+            candidate_count: candidates.len().max(minimum),
+            candidates,
+            policy: FallbackPolicy::default(),
+            observer: None,
+        }
+        .build()
+    }
+
+    /// Start an ordered chain with a primary model.
+    pub fn builder(primary: impl LanguageModel + 'static) -> FallbackLanguageModelBuilder {
+        FallbackLanguageModelBuilder {
+            candidates: vec![Arc::new(primary)],
+            candidate_count: 1,
+            policy: FallbackPolicy::default(),
+            observer: None,
+        }
+    }
+
+    /// Borrow the ordered candidates, starting with the primary.
+    pub fn candidates(&self) -> &[Arc<dyn LanguageModel>] {
+        &self.candidates
+    }
+
+    fn options_for_attempt(
+        &self,
+        attempt: usize,
+        candidate: &dyn LanguageModel,
+        options: CallOptions,
+    ) -> CallOptions {
+        if attempt > 0 && self.policy.strip_mismatched_provider_options {
+            options.without_mismatched_required_provider_options(candidate)
+        } else {
+            options
+        }
+    }
+
+    fn observe(&self, event: impl FnOnce() -> FallbackEvent) {
+        if let Some(observer) = &self.observer {
+            observer(&event());
+        }
+    }
+
+    async fn call<'model, Output, Failure>(
+        &'model self,
+        request: LanguageRequest,
+        options: CallOptions,
+        invoke: impl Fn(
+            &'model dyn LanguageModel,
+            LanguageRequest,
+            CallOptions,
+        ) -> BoxFuture<'model, Result<Output, Failure>>,
+        failure: impl Fn(&Failure) -> (&Error, bool),
+    ) -> Result<Output, Failure>
+    where
+        Failure: From<Error>,
+    {
+        let options = options.resolve_deadline().map_err(Error::from)?;
+        let total_candidates = self.candidates.len();
+        let mut attempt = 0;
+        let (candidate, result) = loop {
+            let candidate = self.candidates[attempt].as_ref();
+            let Some(next) = self.candidates.get(attempt + 1) else {
+                let options = self.options_for_attempt(attempt, candidate, options);
+                break (candidate, invoke(candidate, request, options).await);
+            };
+            let attempt_options = self.options_for_attempt(attempt, candidate, options.clone());
+            let result = invoke(candidate, request.clone(), attempt_options).await;
+            let Err(error) = &result else {
+                break (candidate, result);
+            };
+            let (error, has_partial) = failure(error);
+            if !self.policy.allows_failover(error, has_partial) {
+                break (candidate, result);
+            }
+            self.observe(|| FallbackEvent::AttemptFailed {
+                attempt,
+                total_candidates,
+                provider: candidate.provider_id().clone(),
+                model: candidate.model_id().clone(),
+                next_provider: next.provider_id().clone(),
+                next_model: next.model_id().clone(),
+                error_kind: error.kind(),
+            });
+            drop(result);
+            if let Err(error) = ensure_active(&options) {
+                break (candidate, Err(error.into()));
+            }
+            attempt += 1;
+        };
+
+        match &result {
+            Ok(_) => self.observe(|| FallbackEvent::Succeeded {
+                attempt,
+                total_candidates,
+                provider: candidate.provider_id().clone(),
+                model: candidate.model_id().clone(),
+                failed_attempts: attempt,
+            }),
+            Err(error) => self.observe(|| FallbackEvent::Exhausted {
+                attempts: attempt + 1,
+                total_candidates,
+                last_provider: candidate.provider_id().clone(),
+                last_model: candidate.model_id().clone(),
+                last_error_kind: failure(error).0.kind(),
+            }),
+        }
+        result
+    }
+}
+
+fn ensure_active(options: &CallOptions) -> Result<(), Error> {
+    if options.cancellation().is_cancelled() {
+        return Err(Error::cancelled("language call cancelled before failover"));
+    }
+    if options
+        .deadline()
+        .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        return Err(Error::new(
+            ErrorKind::Timeout,
+            "language call deadline elapsed before failover",
+        ));
+    }
+    Ok(())
+}
+
+fn debug_candidates(
+    formatter: &mut fmt::Formatter<'_>,
+    name: &str,
+    count: usize,
+    candidates: &[Arc<dyn LanguageModel>],
+) -> fmt::Result {
+    let ids: Vec<_> = candidates
+        .iter()
+        .map(|candidate| (candidate.provider_id(), candidate.model_id()))
+        .collect();
+    formatter
+        .debug_struct(name)
+        .field("candidate_count", &count)
+        .field("candidates", &ids)
+        .finish_non_exhaustive()
+}
+
+impl fmt::Debug for FallbackLanguageModel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_candidates(
+            formatter,
+            "FallbackLanguageModel",
+            self.candidates.len(),
+            &self.candidates,
+        )
+    }
+}
+
+impl Model for FallbackLanguageModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.candidates[0].descriptor()
+    }
+
+    fn route_id(&self) -> Option<&RouteId> {
+        self.candidates[0].route_id()
+    }
+}
+
+#[async_trait]
+impl LanguageModel for FallbackLanguageModel {
+    async fn generate(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageResponse, LanguageCallError> {
+        self.call(
+            request,
+            options,
+            |model, request, options| model.generate(request, options),
+            |error| (error.error(), error.partial().is_some()),
+        )
+        .await
+    }
+
+    async fn stream(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageStream, Error> {
+        self.call(
+            request,
+            options,
+            |model, request, options| model.stream(request, options),
+            |error| (error, error.partial().is_some()),
+        )
+        .await
+    }
+
+    fn supports_tool_suppression(&self) -> bool {
+        self.candidates
+            .iter()
+            .all(|model| model.supports_tool_suppression())
+    }
+
+    fn requires_uncached_response(&self) -> bool {
+        self.candidates.len() > 1 || self.candidates[0].requires_uncached_response()
+    }
+}
+
+/// Build an ordered language fallback chain with a policy and optional observer.
+#[derive(Clone)]
+pub struct FallbackLanguageModelBuilder {
+    candidates: Vec<Arc<dyn LanguageModel>>,
+    candidate_count: usize,
+    policy: FallbackPolicy,
+    observer: Option<FallbackObserver>,
+}
+
+impl FallbackLanguageModelBuilder {
+    /// Append a candidate to try after the preceding candidates fail.
+    pub fn fallback(self, model: impl LanguageModel + 'static) -> Self {
+        self.fallback_shared(Arc::new(model))
+    }
+
+    /// Append a shared language model without wrapping it in another `Arc`.
+    pub fn fallback_shared(mut self, model: Arc<dyn LanguageModel>) -> Self {
+        self.candidate_count = self.candidate_count.saturating_add(1);
+        if self.candidates.len() < MAX_FALLBACK_CANDIDATES {
+            self.candidates.push(model);
+        }
+        self
+    }
+
+    /// Replace the default failover policy.
+    pub fn policy(mut self, policy: FallbackPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Report fallback decisions without exposing request or error contents.
+    pub fn observer(mut self, observer: FallbackObserver) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Validate the candidate count and finish the chain.
+    pub fn build(self) -> Result<FallbackLanguageModel, FallbackConfigError> {
+        if self.candidate_count > MAX_FALLBACK_CANDIDATES {
+            return Err(FallbackConfigError::TooManyCandidates {
+                count: self.candidate_count,
+                maximum: MAX_FALLBACK_CANDIDATES,
+            });
+        }
+        if self.candidates.is_empty() {
+            return Err(FallbackConfigError::EmptyCandidates);
+        }
+        Ok(FallbackLanguageModel {
+            candidates: self.candidates.into(),
+            policy: self.policy,
+            observer: self.observer,
+        })
+    }
+}
+
+impl fmt::Debug for FallbackLanguageModelBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug_candidates(
+            formatter,
+            "FallbackLanguageModelBuilder",
+            self.candidate_count,
+            &self.candidates,
+        )
+    }
+}

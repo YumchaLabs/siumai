@@ -6,6 +6,7 @@
 pub mod annotations;
 pub mod error;
 pub mod experimental;
+pub mod fallback;
 mod json_budget;
 pub mod language;
 pub mod middleware;
@@ -30,6 +31,10 @@ pub use error::{
     DiagnosticTextError, Error, ErrorContext, ErrorDetail, ErrorKind, MAX_RETRY_AFTER_HINT,
     PublicDiagnosticText, ResourceKind, ResponseDiagnostics, SensitiveErrorSource,
     SensitiveResponse,
+};
+pub use fallback::{
+    FallbackConfigError, FallbackEvent, FallbackLanguageModel, FallbackLanguageModelBuilder,
+    FallbackObserver, FallbackPolicy, MAX_FALLBACK_CANDIDATES,
 };
 pub use language::{
     AssistantHistoryOmission, AssistantHistoryOmissionKind, AssistantHistoryProjection, Citation,
