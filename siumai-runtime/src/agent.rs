@@ -2,23 +2,31 @@
 
 use std::sync::Arc;
 
+use schemars::JsonSchema;
+use serde::Deserialize;
 use siumai_core::{
     CallOptions, Error, GenerationConfig, LanguageInput, LanguageModel, LanguageRequest, Message,
-    MessageRole, ReasoningEffort,
+    MessageRole, ReasoningEffort, ToolChoice, TypedProviderOptions,
 };
 use thiserror::Error;
 
 use crate::sdk::{
-    GenerateTextCall, ModelSource, PrepareStepContext, PrepareStepFn, PrepareStepResult, StopWhen,
-    StreamTextCall, generate_text, merge_generation, stream_text,
+    DEFAULT_MAX_STEPS, FinishEvent, GenerateTextCall, ModelSource, OnFinishFn, OnStepFinishFn,
+    PrepareStepContext, PrepareStepFn, PrepareStepResult, StopWhen, StreamTextCall, generate_text,
+    merge_generation, stream_text,
 };
-use crate::tool::{ToolBinding, ToolSet, ToolSetBuildError, ToolSetBuilder};
-use crate::typed_tool::IntoTool;
+use crate::tool::{ApprovalDecider, ToolBinding, ToolSet, ToolSetBuildError, ToolSetBuilder};
+use crate::typed_tool::{IntoTool, Tool, ToolContext, ToolOutput};
 use crate::{
-    ProjectionPolicy, RunBudget, RunStream, RunTerminal, Runtime, StepModelSelector, ToolLoop,
+    ProjectionPolicy, RunBudget, RunStream, RunTerminal, Runtime, StepModelSelector, StepRecord,
+    ToolLoop,
 };
 
-const DEFAULT_MAX_STEPS: u32 = 20;
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AgentToolInput {
+    prompt: String,
+}
 
 /// Stateless facade for repeatedly running one configured agent.
 ///
@@ -31,8 +39,12 @@ pub struct Agent {
     tool_loop: ToolLoop,
     instructions: Arc<[Message]>,
     generation: GenerationConfig,
+    tool_choice: Option<ToolChoice>,
+    call_options: Arc<CallOptions>,
     stop_when: StopWhen,
     prepare_step: Option<PrepareStepFn>,
+    on_step_finish: Option<OnStepFinishFn>,
+    on_finish: Option<OnFinishFn>,
 }
 
 impl std::fmt::Debug for Agent {
@@ -53,8 +65,13 @@ pub struct AgentBuilder {
     tools: Vec<Result<ToolBinding, Error>>,
     tool_set: Option<ToolSet>,
     generation: GenerationConfig,
+    tool_choice: Option<ToolChoice>,
+    call_options: Result<CallOptions, Error>,
     stop_when: StopWhen,
+    approval_decider: Option<Arc<dyn ApprovalDecider>>,
     prepare_step: Option<PrepareStepFn>,
+    on_step_finish: Option<OnStepFinishFn>,
+    on_finish: Option<OnFinishFn>,
 }
 
 impl AgentBuilder {
@@ -85,6 +102,30 @@ impl AgentBuilder {
     /// Install a pre-built [`ToolSet`].
     pub fn tool_set(mut self, tool_set: ToolSet) -> Self {
         self.tool_set = Some(tool_set);
+        self
+    }
+
+    /// Set the default tool selection for requests that leave it unset.
+    pub fn tool_choice(mut self, choice: ToolChoice) -> Self {
+        self.tool_choice = Some(choice);
+        self
+    }
+
+    /// Install the trusted host approval policy for tools that require approval.
+    pub fn approval_decider(mut self, decider: Arc<dyn ApprovalDecider>) -> Self {
+        self.approval_decider = Some(decider);
+        self
+    }
+
+    /// Set a typed provider option for [`Agent::generate`] and [`Agent::stream_text`].
+    ///
+    /// [`Self::build`] returns the first provider-option validation or serialization error.
+    pub fn with_provider_option<T: TypedProviderOptions>(mut self, option: &T) -> Self {
+        self.call_options = self.call_options.and_then(|options| {
+            options
+                .with_provider_options(option)
+                .map_err(|err| Error::invalid_input("invalid provider option").with_source(err))
+        });
         self
     }
 
@@ -128,8 +169,27 @@ impl AgentBuilder {
         self
     }
 
+    /// Observe each completed step in [`Agent::generate`] and [`Agent::stream_text`].
+    pub fn on_step_finish<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&StepRecord) + Send + Sync + 'static,
+    {
+        self.on_step_finish = Some(Arc::new(hook));
+        self
+    }
+
+    /// Observe successful finalization of [`Agent::generate`] and [`Agent::stream_text`].
+    pub fn on_finish<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&FinishEvent<'_>) + Send + Sync + 'static,
+    {
+        self.on_finish = Some(Arc::new(hook));
+        self
+    }
+
     /// Build the reusable [`Agent`].
     pub fn build(self) -> Result<Agent, Error> {
+        let call_options = Arc::new(self.call_options?);
         let model = (self.model_resolver)()?;
         let mut builder = ToolSetBuilder::default();
         if let Some(existing) = self.tool_set {
@@ -144,13 +204,20 @@ impl AgentBuilder {
                 Error::invalid_input("duplicate tool name in agent tool set").with_source(err)
             })?;
         }
-        let tool_loop = build_tool_loop(model, builder.build(), &self.stop_when);
+        let mut tool_loop = build_tool_loop(model, builder.build(), &self.stop_when);
+        if let Some(decider) = self.approval_decider {
+            tool_loop = tool_loop.with_approval_decider(decider);
+        }
         Ok(Agent {
             tool_loop,
             instructions: Arc::from(self.instructions),
             generation: self.generation,
+            tool_choice: self.tool_choice,
+            call_options,
             stop_when: self.stop_when,
             prepare_step: self.prepare_step,
+            on_step_finish: self.on_step_finish,
+            on_finish: self.on_finish,
         })
     }
 }
@@ -164,8 +231,13 @@ impl Agent {
             tools: Vec::new(),
             tool_set: None,
             generation: GenerationConfig::default(),
+            tool_choice: None,
+            call_options: Ok(CallOptions::default()),
             stop_when: StopWhen::step_count(DEFAULT_MAX_STEPS),
+            approval_decider: None,
             prepare_step: None,
+            on_step_finish: None,
+            on_finish: None,
         }
     }
 
@@ -193,8 +265,12 @@ impl Agent {
             tool_loop,
             instructions: Arc::from([]),
             generation: GenerationConfig::default(),
+            tool_choice: None,
+            call_options: Arc::default(),
             stop_when,
             prepare_step: None,
+            on_step_finish: None,
+            on_finish: None,
         }
     }
 
@@ -264,29 +340,57 @@ impl Agent {
     /// Run one ergonomic high-level generation call configured with this agent's model,
     /// instructions, tools, stop conditions, and per-step hooks.
     pub fn generate<I: Into<LanguageInput>>(&self, input: I) -> GenerateTextCall<String> {
-        let mut call = generate_text(Arc::clone(self.tool_loop.model()))
+        generate_text(Arc::clone(self.tool_loop.model()))
             .with_agent_loop(self.tool_loop.clone())
             .input(self.prepare_request(input.into()))
             .tool_set(self.tool_loop.tools().clone())
-            .stop_when(self.stop_when.clone());
-        if let Some(hook) = &self.prepare_step {
-            call = call.prepare_step_shared(Arc::clone(hook));
-        }
-        call
+            .stop_when(self.stop_when.clone())
+            .call_options(self.call_options.as_ref().clone())
+            .with_agent_hooks(
+                self.prepare_step.clone(),
+                self.on_step_finish.clone(),
+                self.on_finish.clone(),
+            )
     }
 
     /// Start one ergonomic streaming call configured with this agent's model, instructions,
     /// tools, stop conditions, and per-step hooks.
     pub fn stream_text<I: Into<LanguageInput>>(&self, input: I) -> StreamTextCall<String> {
-        let mut call = stream_text(Arc::clone(self.tool_loop.model()))
+        stream_text(Arc::clone(self.tool_loop.model()))
             .with_agent_loop(self.tool_loop.clone())
             .input(self.prepare_request(input.into()))
             .tool_set(self.tool_loop.tools().clone())
-            .stop_when(self.stop_when.clone());
-        if let Some(hook) = &self.prepare_step {
-            call = call.prepare_step_shared(Arc::clone(hook));
-        }
-        call
+            .stop_when(self.stop_when.clone())
+            .call_options(self.call_options.as_ref().clone())
+            .with_agent_hooks(
+                self.prepare_step.clone(),
+                self.on_step_finish.clone(),
+                self.on_finish.clone(),
+            )
+    }
+
+    /// Expose this agent as a local tool that accepts a `prompt` and returns the agent's text.
+    ///
+    /// Each invocation starts an independent run and inherits cancellation from the calling tool.
+    /// The prompt schema and argument checks are available with every feature configuration.
+    /// Use [`Tool::needs_approval`] to require host approval for delegation. Agents whose tools
+    /// are all read-only can opt in to parallel dispatch with [`Tool::read_only`].
+    pub fn as_tool(&self, name: impl Into<String>, description: impl Into<String>) -> Tool {
+        let agent = self.clone();
+        Tool::typed_with_context(
+            name,
+            description,
+            move |input: AgentToolInput, ctx: ToolContext| {
+                let agent = agent.clone();
+                async move {
+                    agent
+                        .generate(input.prompt)
+                        .cancellation(ctx.cancellation().child())
+                        .await
+                        .map(|result| ToolOutput::text(result.text))
+                }
+            },
+        )
     }
 
     /// Stream one independent run with default call options and a step-count limit.
@@ -340,6 +444,10 @@ impl Agent {
         Ok(self.prepare_request(input))
     }
 
+    pub(crate) fn instruction_count(&self) -> usize {
+        self.instructions.len()
+    }
+
     fn prepare_request(&self, input: LanguageInput) -> LanguageRequest {
         let mut request = input.into_request();
         if !self.instructions.is_empty() {
@@ -351,6 +459,9 @@ impl Agent {
         let request_generation =
             std::mem::replace(&mut request.generation, self.generation.clone());
         merge_generation(&mut request.generation, request_generation);
+        if request.tool_choice.is_none() {
+            request.tool_choice = self.tool_choice.clone();
+        }
         request
     }
 }

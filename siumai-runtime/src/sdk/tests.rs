@@ -18,6 +18,8 @@ use super::*;
 use crate::tool::{ApprovalDecisionFuture, ApprovalPolicyFingerprint, ToolArgumentError};
 use crate::{Tool, ToolOutput};
 
+mod composition;
+
 struct ScriptedStep {
     response: LanguageResponse,
     chunks: Vec<String>,
@@ -452,10 +454,21 @@ async fn generate_text_combines_tools_and_structured_output_with_tool_free_repai
         ],
     ));
 
+    let finishes = Arc::new(AtomicUsize::new(0));
     let result = generate_text(Arc::clone(&model))
         .system("You are a weather assistant.")
         .prompt("Summarize weather in Tokyo")
         .tool(weather_tool)
+        .on_finish({
+            let finishes = Arc::clone(&finishes);
+            move |event| {
+                assert_eq!(event.steps.len(), 3);
+                assert_eq!(event.total_usage.total_tokens_opt(), Some(54));
+                assert_eq!(event.text, r#"{"city":"Tokyo","temp_c":24,"note":null}"#);
+                assert!(event.was_repaired);
+                finishes.fetch_add(1, Ordering::Relaxed);
+            }
+        })
         .output(Output::object::<WeatherSummary>().repair_once())
         .await
         .expect("tool loop + repair succeeds");
@@ -470,6 +483,7 @@ async fn generate_text_combines_tools_and_structured_output_with_tool_free_repai
         }
     );
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
+    assert_eq!(finishes.load(Ordering::Relaxed), 1);
 
     let recorded = model.recorded_requests();
     assert_eq!(recorded.len(), 3);
@@ -1290,6 +1304,15 @@ fn generated_result_and_stream_part_debug_redact_cached_output() {
         was_repaired: false,
     };
     assert!(!format!("{result:?}").contains(SECRET));
+    let event = FinishEvent {
+        text: result.text(),
+        reasoning: result.reasoning(),
+        steps: result.steps(),
+        total_usage: result.total_usage(),
+        finish_reason: result.finish_reason(),
+        was_repaired: result.was_repaired(),
+    };
+    assert!(!format!("{event:?}").contains(SECRET));
 
     let step = StepRecord::new(
         0,
@@ -1501,8 +1524,18 @@ async fn stream_failure_releases_the_provider_and_survives_full_stream_consumpti
             yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial: Some(provider_partial) }));
         }
     });
+    let errors_observed = Arc::new(AtomicUsize::new(0));
     let mut stream = stream_text(StreamFixture::new(source))
         .prompt("hello")
+        .on_chunk({
+            let errors_observed = Arc::clone(&errors_observed);
+            move |part| {
+                if matches!(part, StreamPart::Error(_)) {
+                    errors_observed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+        .on_finish(|_| panic!("a failed stream must not call on_finish"))
         .await
         .unwrap();
     let observed_error = {
@@ -1515,6 +1548,7 @@ async fn stream_failure_releases_the_provider_and_survives_full_stream_consumpti
         }
     };
     let finish_error = stream.finish().await.unwrap_err();
+    assert_eq!(errors_observed.load(Ordering::Relaxed), 1);
     for error in [observed_error, finish_error] {
         assert_eq!(error.kind(), ErrorKind::Unavailable);
         assert_eq!(error.message(), "provider unavailable");
@@ -2006,4 +2040,236 @@ async fn stream_usage_reconciles_deltas_and_terminal_snapshot() {
     assert_eq!(result.total_usage().input_tokens, UsageValue::Known(4));
     assert_eq!(result.total_usage().output_tokens, UsageValue::Known(3));
     assert_eq!(result.total_usage().total_tokens, UsageValue::Known(7));
+}
+
+#[tokio::test]
+async fn streaming_hooks_follow_the_cursor_across_views_and_finish() {
+    const OUTPUT: &str = r#"{"city":"Tokyo","temp_c":24}"#;
+    let response = LanguageResponse::completed(
+        vec![
+            ContentPart::Reasoning {
+                text: "check weather".into(),
+            },
+            ContentPart::Text {
+                text: OUTPUT.into(),
+            },
+        ],
+        LanguageCompletionReason::Stop,
+        Usage::default().with_total_tokens(7),
+    )
+    .unwrap();
+    let model = MockLanguageModel::new(
+        "test",
+        vec![ScriptedStep {
+            response,
+            chunks: vec![" ".into(), OUTPUT.into()],
+            usage: vec![UsageUpdate::snapshot(Usage::default().with_total_tokens(7))],
+        }],
+    );
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut active = stream_text(model)
+        .prompt("report the weather")
+        .on_chunk({
+            let observed = Arc::clone(&observed);
+            move |part| {
+                let label = match part {
+                    StreamPart::StepStart { .. } => "step start",
+                    StreamPart::TextStart { .. } => "text start",
+                    StreamPart::TextDelta { delta, .. } if delta == " " => "first delta",
+                    StreamPart::TextDelta { delta, .. } if delta == OUTPUT => "second delta",
+                    StreamPart::TextEnd { .. } => "text end",
+                    StreamPart::Usage(_) => "usage",
+                    StreamPart::StepFinish { .. } => "step finish",
+                    other => panic!("unexpected part {other:?}"),
+                };
+                observed.lock().unwrap().push(label);
+            }
+        })
+        .on_finish({
+            let observed = Arc::clone(&observed);
+            move |event| {
+                assert_eq!(event.text, OUTPUT);
+                assert_eq!(event.reasoning, Some("check weather"));
+                assert_eq!(event.steps.len(), 1);
+                assert_eq!(event.total_usage.total_tokens_opt(), Some(7));
+                assert_eq!(
+                    event.finish_reason,
+                    &LanguageTermination::Completed(LanguageCompletionReason::Stop)
+                );
+                assert!(!event.was_repaired);
+                observed.lock().unwrap().push("finish");
+            }
+        })
+        .output(Output::object::<WeatherSummary>())
+        .await
+        .unwrap();
+
+    assert!(observed.lock().unwrap().is_empty());
+    assert_eq!(
+        Box::pin(active.text_stream())
+            .next()
+            .await
+            .unwrap()
+            .unwrap(),
+        " "
+    );
+    let preview = Box::pin(active.partial_output_stream())
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(preview["city"], "Tokyo");
+    assert!(matches!(
+        Box::pin(active.full_stream()).next().await,
+        Some(StreamPart::TextEnd { .. })
+    ));
+    assert_eq!(
+        *observed.lock().unwrap(),
+        [
+            "step start",
+            "text start",
+            "first delta",
+            "second delta",
+            "text end"
+        ]
+    );
+    let result = active.finish().await.unwrap();
+    assert_eq!(result.output().temp_c, 24);
+    assert_eq!(
+        *observed.lock().unwrap(),
+        [
+            "step start",
+            "text start",
+            "first delta",
+            "second delta",
+            "text end",
+            "usage",
+            "step finish",
+            "finish"
+        ],
+    );
+}
+
+#[tokio::test]
+async fn finish_hook_is_skipped_when_final_output_fails_validation() {
+    for streaming in [false, true] {
+        let model = MockLanguageModel::new("test", vec![text_response("not JSON", 1, 1).into()]);
+        let error = run_text(
+            generate_text(model)
+                .prompt("output the weather")
+                .on_finish(|_| panic!("invalid output must not call on_finish"))
+                .output(Output::object::<WeatherSummary>()),
+            streaming,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::StructuredOutput);
+    }
+}
+
+#[tokio::test]
+async fn smooth_view_paces_text_without_changing_the_result_or_chunk_observer() {
+    use futures::TryStreamExt;
+
+    let model = MockLanguageModel::new(
+        "test",
+        vec![ScriptedStep {
+            response: text_response("hello 中文", 1, 1),
+            chunks: vec!["hel".into(), "lo 中".into(), "文".into()],
+            usage: Vec::new(),
+        }],
+    );
+    let deltas = Arc::new(Mutex::new(Vec::new()));
+    let mut active = stream_text(model)
+        .prompt("greet")
+        .on_chunk({
+            let deltas = Arc::clone(&deltas);
+            move |part| {
+                if let StreamPart::TextDelta { delta, .. } = part {
+                    deltas.lock().unwrap().push(delta.clone());
+                }
+            }
+        })
+        .await
+        .unwrap();
+    let smoothed: Vec<_> = active
+        .smooth_text_stream(SmoothStreamOptions::word())
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(smoothed, ["hello ", "中", "文"]);
+    assert_eq!(active.finish().await.unwrap().text(), "hello 中文");
+    assert_eq!(*deltas.lock().unwrap(), ["hel", "lo 中", "文"]);
+}
+
+#[test]
+fn stop_conditions_compose_and_keep_a_finite_cap() {
+    let mut step = StepSummary {
+        step_index: 1,
+        steps_completed: 2,
+        tool_calls: vec!["lookup".into()],
+        has_tool_calls: true,
+        finish_reason: LanguageTermination::Completed(LanguageCompletionReason::ToolCalls),
+    };
+    let condition = StopWhen::all([
+        StopWhen::step_count(2),
+        StopWhen::any([StopWhen::no_tool_calls(), StopWhen::token_budget(30)]),
+    ]);
+    assert!(!condition.should_stop(&step, 29));
+    assert!(condition.should_stop(&step, 30));
+    step.has_tool_calls = false;
+    step.tool_calls.clear();
+    assert!(condition.should_stop(&step, 29));
+    assert_eq!(condition.hard_step_cap(), DEFAULT_MAX_STEPS);
+    assert_eq!(
+        StopWhen::all([StopWhen::step_count(3), StopWhen::step_count(5)]).hard_step_cap(),
+        5
+    );
+    assert_eq!(StopWhen::all([]).hard_step_cap(), 1);
+    assert!(StopWhen::all([]).should_stop(&step, 0));
+    assert!(!StopWhen::any([]).should_stop(&step, 0));
+}
+
+#[tokio::test]
+async fn token_budget_counts_reported_totals_across_steps_with_unknown_usage() {
+    for streaming in [false, true] {
+        let first = tool_call_response(vec![local_call("first", "lookup")]);
+        let step_with_unknown = |id| {
+            LanguageResponse::completed(
+                vec![ContentPart::ToolCall(local_call(id, "lookup"))],
+                LanguageCompletionReason::ToolCalls,
+                Usage::default(),
+            )
+            .unwrap()
+        };
+        let third = if streaming {
+            ScriptedStep {
+                response: step_with_unknown("third"),
+                chunks: Vec::new(),
+                usage: vec![UsageUpdate::snapshot(
+                    Usage::default().with_total_tokens(15),
+                )],
+            }
+        } else {
+            tool_call_response(vec![local_call("third", "lookup")]).into()
+        };
+        let model = MockLanguageModel::new(
+            "test",
+            vec![first.into(), step_with_unknown("second").into(), third],
+        );
+        let result = run_text(
+            generate_text(model)
+                .prompt("look up values")
+                .tool(counting_tool("lookup", &Arc::new(AtomicUsize::new(0))))
+                .stop_when(StopWhen::all([
+                    StopWhen::step_count(2),
+                    StopWhen::token_budget(30),
+                ])),
+            streaming,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.tool_results().len(), 3);
+        assert_eq!(result.total_usage().total_tokens, UsageValue::Unknown);
+    }
 }

@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use siumai_core::{Error, ErrorKind, ToolOutcome, ToolSpec};
+use siumai_core::{Cancellation, Error, ErrorKind, ToolOutcome, ToolSpec};
 
 use crate::schema_dialect::schema_for;
 use crate::tool::{
@@ -34,6 +34,7 @@ pub struct ToolContext {
     tool_name: String,
     attempt: ToolExecutionAttempt,
     idempotency_key: Option<ToolIdempotencyKey>,
+    cancellation: Cancellation,
 }
 
 impl fmt::Debug for ToolContext {
@@ -55,6 +56,7 @@ impl ToolContext {
             tool_name: request.call().name().to_string(),
             attempt: request.attempt(),
             idempotency_key: request.idempotency_key().cloned(),
+            cancellation: request.cancellation(),
         }
     }
 
@@ -78,6 +80,14 @@ impl ToolContext {
         self.idempotency_key
             .as_ref()
             .map(ToolIdempotencyKey::as_str)
+    }
+
+    /// Cooperative cancellation for this tool invocation, inherited from the enclosing step.
+    ///
+    /// The runtime cancels this token when the invocation ends or is dropped. Cancelling it
+    /// directly only affects this invocation and its children.
+    pub fn cancellation(&self) -> &Cancellation {
+        &self.cancellation
     }
 }
 
@@ -593,7 +603,7 @@ mod tests {
             .into_validated()?
             .authorize_not_required()
             .expect("test tools do not require approval")
-            .dispatch()
+            .dispatch(&Cancellation::new())
             .await
     }
 

@@ -6,8 +6,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use siumai_core::{ExecutionOwner, ToolBindingIdentity, ToolCall, ToolResult, ToolSpec};
+use siumai_core::{
+    Cancellation, ExecutionOwner, ToolBindingIdentity, ToolCall, ToolResult, ToolSpec,
+};
 use thiserror::Error;
+
+use crate::call::CancelOnDrop;
 
 use super::binding::ToolBinding;
 use super::binding::canonical_arguments_digest;
@@ -216,6 +220,7 @@ pub struct ToolExecutionRequest {
     idempotency_key: Option<ToolIdempotencyKey>,
     recovery_policy: RecoveryPolicy,
     attempt: ToolExecutionAttempt,
+    cancellation: Option<Cancellation>,
 }
 
 impl std::fmt::Debug for ToolExecutionRequest {
@@ -252,6 +257,7 @@ impl ToolExecutionRequest {
             idempotency_key,
             recovery_policy,
             attempt: ToolExecutionAttempt::INITIAL,
+            cancellation: None,
         })
     }
 
@@ -309,6 +315,10 @@ impl ToolExecutionRequest {
 
     pub fn attempt(&self) -> ToolExecutionAttempt {
         self.attempt
+    }
+
+    pub(crate) fn cancellation(&self) -> Cancellation {
+        self.cancellation.clone().unwrap_or_default()
     }
 
     /// Return whether this exact frozen request may be retried under the
@@ -418,8 +428,13 @@ impl AuthorizedToolCall {
     }
 
     /// Dispatch the validated, authorized call, retaining executor error certainty.
-    pub(crate) async fn dispatch(self) -> Result<ToolResult, ToolExecutionError> {
-        let Self { request, .. } = self;
+    pub(crate) async fn dispatch(
+        self,
+        parent_cancellation: &Cancellation,
+    ) -> Result<ToolResult, ToolExecutionError> {
+        let Self { mut request, .. } = self;
+        let cancellation = CancelOnDrop(parent_cancellation.child());
+        request.cancellation = Some(cancellation.0.clone());
         let outcome = request.binding.execute(&request).await?;
         Ok(ToolResult {
             call_id: request.call_id().to_owned(),

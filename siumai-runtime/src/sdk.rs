@@ -26,6 +26,7 @@ use siumai_core::{
 };
 use tracing::Instrument;
 
+use crate::call::CancelOnDrop;
 use crate::output::{classify_response, permits_local_tools};
 use crate::partial_json::{
     ArrayElementExtractor, DEFAULT_MAX_PARTIAL_JSON_BYTES, repair_partial_json,
@@ -42,14 +43,16 @@ use crate::typed_tool::IntoTool;
 use crate::usage::CallUsageReconciler;
 use crate::{
     BudgetError, BudgetLedger, IndeterminateEffect, ModelTarget, OutputSchemaValidator,
-    ProjectionPolicy, RepairPolicy, RunBudget, RunTimeouts, StepRecord, ToolLoop,
-    ToolOutcomeAction, ToolOutcomePolicy, project_history,
+    ProjectionPolicy, RepairPolicy, RunBudget, RunTimeouts, SmoothStreamOptions, StepRecord,
+    ToolLoop, ToolOutcomeAction, ToolOutcomePolicy, project_history, smooth_text_stream,
 };
 
 #[cfg(feature = "json-schema")]
 use crate::JsonSchemaValidator;
 
 const REPAIR_INSTRUCTION: &str = "The previous structured-output response was invalid. Return one replacement JSON value that matches the requested schema. Do not call tools and do not wrap the JSON in Markdown or prose.";
+pub(crate) const DEFAULT_MAX_STEPS: u32 = 20;
+const PREDICATE_STEP_CAP: u32 = 100;
 
 /// Source that yields a ready [`LanguageModel`] when a high-level call begins executing.
 ///
@@ -533,6 +536,12 @@ pub enum StopWhen {
     Custom(CustomStopFn),
     /// Stop when any child condition returns `true`.
     Any(Vec<StopWhen>),
+    /// Stop when every child condition returns `true` for the same step.
+    All(Vec<StopWhen>),
+    /// Stop when the known cumulative token count reaches this threshold.
+    TokenBudget(u64),
+    /// Stop after a step with no local tool calls.
+    NoToolCalls,
 }
 
 impl fmt::Debug for StopWhen {
@@ -542,6 +551,11 @@ impl fmt::Debug for StopWhen {
             Self::HasToolCall(name) => formatter.debug_tuple("HasToolCall").field(name).finish(),
             Self::Custom(_) => formatter.write_str("Custom(<fn>)"),
             Self::Any(list) => formatter.debug_tuple("Any").field(list).finish(),
+            Self::All(list) => formatter.debug_tuple("All").field(list).finish(),
+            Self::TokenBudget(tokens) => {
+                formatter.debug_tuple("TokenBudget").field(tokens).finish()
+            }
+            Self::NoToolCalls => formatter.write_str("NoToolCalls"),
         }
     }
 }
@@ -570,12 +584,37 @@ impl StopWhen {
         Self::Any(conditions.into_iter().collect())
     }
 
-    fn should_stop(&self, summary: &StepSummary) -> bool {
+    /// Combine conditions with logical AND. An empty list matches the first completed step.
+    pub fn all(conditions: impl IntoIterator<Item = StopWhen>) -> Self {
+        Self::All(conditions.into_iter().collect())
+    }
+
+    /// Stop the tool loop once completed steps report at least `max_total_tokens` in total.
+    ///
+    /// Only reported totals count toward the threshold. Missing usage stays unknown in the
+    /// result. This condition also has a 20-step cap for runs with sparse usage reporting.
+    pub fn token_budget(max_total_tokens: u64) -> Self {
+        Self::TokenBudget(max_total_tokens)
+    }
+
+    /// Match a step in which the model requested zero local tool calls.
+    pub fn no_tool_calls() -> Self {
+        Self::NoToolCalls
+    }
+
+    fn should_stop(&self, summary: &StepSummary, known_total_tokens: u64) -> bool {
         match self {
             Self::StepCount(max) => summary.steps_completed >= (*max).max(1),
             Self::HasToolCall(name) => summary.tool_calls.iter().any(|call| call == name),
             Self::Custom(predicate) => predicate(summary),
-            Self::Any(conditions) => conditions.iter().any(|cond| cond.should_stop(summary)),
+            Self::Any(conditions) => conditions
+                .iter()
+                .any(|cond| cond.should_stop(summary, known_total_tokens)),
+            Self::All(conditions) => conditions
+                .iter()
+                .all(|cond| cond.should_stop(summary, known_total_tokens)),
+            Self::TokenBudget(max) => known_total_tokens >= *max,
+            Self::NoToolCalls => !summary.has_tool_calls,
         }
     }
 
@@ -586,8 +625,14 @@ impl StopWhen {
                 .iter()
                 .map(Self::hard_step_cap)
                 .min()
-                .unwrap_or(100),
-            Self::HasToolCall(_) | Self::Custom(_) => 100,
+                .unwrap_or(PREDICATE_STEP_CAP),
+            Self::All(conditions) => conditions
+                .iter()
+                .map(Self::hard_step_cap)
+                .max()
+                .unwrap_or(1),
+            Self::TokenBudget(_) => DEFAULT_MAX_STEPS,
+            Self::HasToolCall(_) | Self::Custom(_) | Self::NoToolCalls => PREDICATE_STEP_CAP,
         }
     }
 }
@@ -658,6 +703,30 @@ impl PrepareStepResult {
 
 pub type PrepareStepFn = Arc<dyn Fn(&PrepareStepContext<'_>) -> PrepareStepResult + Send + Sync>;
 pub type OnStepFinishFn = Arc<dyn Fn(&StepRecord) + Send + Sync>;
+pub type OnFinishFn = Arc<dyn Fn(&FinishEvent<'_>) + Send + Sync>;
+type OnChunkFn = Arc<dyn Fn(&StreamPart) + Send + Sync>;
+
+/// Borrowed summary of a successfully finalized generation or stream.
+pub struct FinishEvent<'a> {
+    pub text: &'a str,
+    pub reasoning: Option<&'a str>,
+    pub steps: &'a [StepRecord],
+    pub total_usage: &'a Usage,
+    pub finish_reason: &'a LanguageTermination,
+    pub was_repaired: bool,
+}
+
+impl fmt::Debug for FinishEvent<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FinishEvent")
+            .field("text_bytes", &self.text.len())
+            .field("reasoning_bytes", &self.reasoning.map(str::len))
+            .field("steps", &self.steps.len())
+            .field("was_repaired", &self.was_repaired)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Terminal result produced by [`generate_text`], [`generate_object`], and [`StreamText::finish`].
 #[derive(Clone)]
@@ -879,6 +948,8 @@ struct SdkCallConfig<O> {
     agent_loop: Option<ToolLoop>,
     approval_decider: Option<Arc<dyn ApprovalDecider>>,
     on_step_finish: Option<OnStepFinishFn>,
+    on_finish: Option<OnFinishFn>,
+    on_chunk: Option<OnChunkFn>,
     config_error: Option<Error>,
 }
 
@@ -901,6 +972,8 @@ impl<O> SdkCallConfig<O> {
             agent_loop: None,
             approval_decider: None,
             on_step_finish: None,
+            on_finish: None,
+            on_chunk: None,
             config_error: None,
         }
     }
@@ -923,6 +996,8 @@ impl<O> SdkCallConfig<O> {
             agent_loop: self.agent_loop,
             approval_decider: self.approval_decider,
             on_step_finish: self.on_step_finish,
+            on_finish: self.on_finish,
+            on_chunk: self.on_chunk,
             config_error: self.config_error,
         }
     }
@@ -1002,6 +1077,8 @@ impl<O> SdkCallConfig<O> {
             agent_loop: self.agent_loop,
             approval_decider,
             on_step_finish: self.on_step_finish,
+            on_finish: self.on_finish,
+            on_chunk: self.on_chunk,
         })
     }
 }
@@ -1018,6 +1095,8 @@ struct ResolvedCall<O> {
     agent_loop: Option<ToolLoop>,
     approval_decider: Arc<dyn ApprovalDecider>,
     on_step_finish: Option<OnStepFinishFn>,
+    on_finish: Option<OnFinishFn>,
+    on_chunk: Option<OnChunkFn>,
 }
 
 /// Apply only the fields supplied by the overriding generation configuration.
@@ -1137,6 +1216,18 @@ macro_rules! impl_common_call_methods {
 
             pub(crate) fn with_agent_loop(mut self, tool_loop: ToolLoop) -> Self {
                 self.cfg.agent_loop = Some(tool_loop);
+                self
+            }
+
+            pub(crate) fn with_agent_hooks(
+                mut self,
+                prepare_step: Option<PrepareStepFn>,
+                on_step_finish: Option<OnStepFinishFn>,
+                on_finish: Option<OnFinishFn>,
+            ) -> Self {
+                self.cfg.prepare_step = prepare_step;
+                self.cfg.on_step_finish = on_step_finish;
+                self.cfg.on_finish = on_finish;
                 self
             }
 
@@ -1296,6 +1387,17 @@ macro_rules! impl_common_call_methods {
                 self.cfg.on_step_finish = Some(Arc::new(hook));
                 self
             }
+
+            /// Observe the final result after successful output validation and any repair.
+            ///
+            /// For streaming calls this runs when [`StreamText::finish`] succeeds.
+            pub fn on_finish<F>(mut self, hook: F) -> Self
+            where
+                F: Fn(&FinishEvent<'_>) + Send + Sync + 'static,
+            {
+                self.cfg.on_finish = Some(Arc::new(hook));
+                self
+            }
         }
     };
 }
@@ -1341,6 +1443,15 @@ impl<O> StreamTextCall<O> {
         }
     }
 
+    /// Observe each part as any stream view or [`StreamText::finish`] advances the cursor.
+    pub fn on_chunk<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&StreamPart) + Send + Sync + 'static,
+    {
+        self.cfg.on_chunk = Some(Arc::new(hook));
+        self
+    }
+
     /// Establish the first model stream and return a single-reader [`StreamText<O>`].
     ///
     /// Dropping this future during establishment cancels the call's child token.
@@ -1366,13 +1477,14 @@ impl<O: Send + 'static> IntoFuture for StreamTextCall<O> {
 
 /// Single-reader active text/object stream returned by [`stream_text`] and [`stream_object`].
 ///
-/// All stream views (`text_stream`, `full_stream`, `partial_output_stream`, `element_stream`)
-/// borrow `&mut self` over one shared cursor—there is no background fan-out task or `tee()`.
+/// All stream views borrow `&mut self` over one shared cursor.
 /// Dropping `StreamText<O>` immediately cancels the underlying child cancellation token.
 pub struct StreamText<O = String> {
     cancellation: CancelOnDrop,
     inner: Pin<Box<dyn Stream<Item = InternalStreamItem> + Send + 'static>>,
     output: OutputMode<O>,
+    on_finish: Option<OnFinishFn>,
+    on_chunk: Option<OnChunkFn>,
     last_wire_schema: Option<PreparedWireSchema>,
     steps_completed: usize,
     terminal_error: Option<Arc<Error>>,
@@ -1399,14 +1511,6 @@ enum InternalStreamItem {
     Failed(Error),
 }
 
-struct CancelOnDrop(Cancellation);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 impl<O> fmt::Debug for StreamText<O> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -1420,7 +1524,7 @@ impl<O> fmt::Debug for StreamText<O> {
 
 impl<O> StreamText<O> {
     /// Borrow the single cursor as a stream of UTF-8 text deltas.
-    pub fn text_stream(&mut self) -> impl Stream<Item = Result<String, Error>> + '_ {
+    pub fn text_stream(&mut self) -> impl Stream<Item = Result<String, Error>> + Send + '_ {
         stream! {
             while let Some(part) = self.next_part().await {
                 match part {
@@ -1433,6 +1537,14 @@ impl<O> StreamText<O> {
                 }
             }
         }
+    }
+
+    /// Borrow the text cursor and emit paced words, lines, or Unicode scalar values.
+    pub fn smooth_text_stream(
+        &mut self,
+        options: SmoothStreamOptions,
+    ) -> impl Stream<Item = Result<String, Error>> + Send + '_ {
+        smooth_text_stream(self.text_stream(), options)
     }
 
     /// Borrow the single cursor as a full-fidelity stream of [`StreamPart`] events.
@@ -1538,14 +1650,20 @@ impl<O> StreamText<O> {
             return Err(Arc::try_unwrap(error).unwrap_or_else(shared_stream_error));
         }
         let completed = self.completed.take().ok_or_else(Error::unexpected_eof)?;
-        finalize_result(&self.output, *completed, self.budget.as_ref()).await
+        finalize_result(
+            &self.output,
+            *completed,
+            self.budget.as_ref(),
+            self.on_finish.as_ref(),
+        )
+        .await
     }
 
     async fn next_part(&mut self) -> Option<StreamPart> {
         if self.done {
             return None;
         }
-        match self.inner.next().await {
+        let part = match self.inner.next().await {
             Some(InternalStreamItem::StepStart {
                 step_index,
                 target,
@@ -1567,7 +1685,13 @@ impl<O> StreamText<O> {
             }
             Some(InternalStreamItem::Failed(error)) => Some(self.fail(error)),
             None => Some(self.fail(Error::unexpected_eof())),
+        };
+        if let Some(part) = &part
+            && let Some(hook) = &self.on_chunk
+        {
+            hook(part);
         }
+        part
     }
 
     fn clear_inner(&mut self) {
@@ -2015,7 +2139,10 @@ impl<O> ResolvedCall<O> {
             hook(&record);
         }
         history.record(record, usage);
-        Ok(continue_loop && !self.stop_when.should_stop(&summary))
+        Ok(continue_loop
+            && !self
+                .stop_when
+                .should_stop(&summary, history.known_total_tokens))
     }
 }
 
@@ -2024,6 +2151,7 @@ struct CallHistory {
     messages: Vec<Message>,
     steps: Vec<StepRecord>,
     total_usage: Option<Usage>,
+    known_total_tokens: u64,
     ledger: BudgetLedger,
 }
 
@@ -2038,6 +2166,9 @@ impl CallHistory {
                 .cloned()
                 .map(Message::tool_result),
         );
+        if let Some(tokens) = usage.total_tokens_opt() {
+            self.known_total_tokens = self.known_total_tokens.saturating_add(tokens);
+        }
         self.total_usage = Some(match &self.total_usage {
             Some(total) => total.checked_add(&usage),
             None => usage,
@@ -2097,6 +2228,7 @@ async fn execute_generate<O>(
             repair_seed,
         },
         resolved.budget(),
+        resolved.on_finish.as_ref(),
     )
     .await
 }
@@ -2115,6 +2247,8 @@ async fn establish_stream_text<O: Send + 'static>(
     let output = resolved.output.clone();
     let cap = resolved.hard_step_cap();
     let budget = resolved.budget().cloned();
+    let on_finish = resolved.on_finish.take();
+    let on_chunk = resolved.on_chunk.take();
 
     let inner = async_stream::try_stream! {
         loop {
@@ -2191,6 +2325,8 @@ async fn establish_stream_text<O: Send + 'static>(
         inner: Box::pin(inner.map(|item| item.unwrap_or_else(InternalStreamItem::Failed))),
         cancellation,
         output,
+        on_finish,
+        on_chunk,
         last_wire_schema: None,
         steps_completed: 0,
         terminal_error: None,
@@ -2218,6 +2354,7 @@ async fn finalize_result<O>(
     output: &OutputMode<O>,
     completed: CompletedCall,
     budget: Option<&RunBudget>,
+    on_finish: Option<&OnFinishFn>,
 ) -> Result<GenerateTextResult<O>, Error> {
     let CompletedCall {
         mut history,
@@ -2285,7 +2422,7 @@ async fn finalize_result<O>(
         Err(error) => return Err(error.into_error()),
     };
 
-    Ok(GenerateTextResult {
+    let result = GenerateTextResult {
         text: response.output_text().unwrap_or_default(),
         output: decoded,
         reasoning: extract_reasoning_text(&response),
@@ -2295,7 +2432,18 @@ async fn finalize_result<O>(
         finish_reason: response.termination().clone(),
         response,
         was_repaired,
-    })
+    };
+    if let Some(hook) = on_finish {
+        hook(&FinishEvent {
+            text: &result.text,
+            reasoning: result.reasoning.as_deref(),
+            steps: &result.steps,
+            total_usage: &result.total_usage,
+            finish_reason: &result.finish_reason,
+            was_repaired: result.was_repaired,
+        });
+    }
+    Ok(result)
 }
 
 fn extract_local_tool_calls(response: &LanguageResponse) -> Vec<ToolCall> {
@@ -2542,7 +2690,7 @@ async fn dispatch_authorized(
     let result = control
         .wait(timeout_deadline(timeout), async {
             dispatched = true;
-            permit.dispatch().await
+            permit.dispatch(control.options.cancellation()).await
         })
         .await
         .map_err(|error| {

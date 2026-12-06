@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Delegate to a configured agent with `Agent::as_tool`, including cancellation from the parent run.
+- Configure tool choice, approval, typed provider options, and lifecycle callbacks on `AgentBuilder`.
+- Observe finalized output with `on_finish` and streamed events with `on_chunk`.
+- Use `Conversation` for serializable multi-turn history and `smooth_text_stream` for paced text chunks.
+- Compose `StopWhen` conditions with `all`, `token_budget`, and `no_tool_calls`. Exhaustive matches
+  on `StopWhen` must handle the corresponding new variants.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Changed

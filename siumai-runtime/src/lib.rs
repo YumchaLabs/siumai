@@ -1,8 +1,9 @@
 //! Provider-neutral high-level execution runtime for Siumai language models.
 //!
 //! Offers both ergonomic high-level entry points ([`generate_text`], [`stream_text`],
-//! [`generate_object`], [`stream_object`], [`Agent`], [`Tool`], [`Output`]) and lower-level
-//! primitives ([`Runtime`], [`ToolLoop`], [`OutputDescriptor`]).
+//! [`generate_object`], [`stream_object`], [`Agent`], [`Tool`], [`Output`]), stateful
+//! [`Conversation`] history, and lower-level primitives ([`Runtime`], [`ToolLoop`],
+//! [`OutputDescriptor`]).
 
 #![deny(unsafe_code)]
 
@@ -67,6 +68,7 @@ pub mod __private {
 mod agent;
 mod budget;
 mod call;
+mod conversation;
 mod engine;
 mod history;
 mod options;
@@ -75,12 +77,14 @@ mod provider_deferred;
 mod run;
 mod selection;
 mod single_step;
+mod smooth_stream;
 mod structured_run;
 mod tool_loop;
 mod usage;
 
 pub use agent::{Agent, AgentBuilder, AgentConfigError};
 pub use budget::{BudgetError, BudgetKind, BudgetLedger, RunBudget, RunBudgetBuilder, RunTimeouts};
+pub use conversation::Conversation;
 pub use history::{
     HistoryProjectionError, ProjectedHistory, ProjectionLocation, ProjectionLoss,
     ProjectionLossReason, ProjectionPolicy, ProjectionScope, ProjectionSeverity, project_history,
@@ -107,12 +111,13 @@ pub use run::{
 };
 pub use schema_dialect::{PreparedWireSchema, SchemaDialect, SchemaDialectError, schema_for};
 pub use sdk::{
-    GenerateTextCall, GenerateTextResult, LazyModel, ModelSource, OnStepFinishFn, Output,
-    OutputMode, PrepareStepContext, PrepareStepFn, PrepareStepResult, StepSummary, StopWhen,
-    StreamPart, StreamText, StreamTextCall, generate_object, generate_text, stream_object,
-    stream_text,
+    FinishEvent, GenerateTextCall, GenerateTextResult, LazyModel, ModelSource, OnFinishFn,
+    OnStepFinishFn, Output, OutputMode, PrepareStepContext, PrepareStepFn, PrepareStepResult,
+    StepSummary, StopWhen, StreamPart, StreamText, StreamTextCall, generate_object, generate_text,
+    stream_object, stream_text,
 };
 pub use selection::{StepModelContext, StepModelSelector};
+pub use smooth_stream::{SmoothChunking, SmoothStreamOptions, smooth_text_stream};
 pub use structured_run::{
     StructuredOutputRunError, StructuredOutputRunResult, StructuredOutputRunner,
 };

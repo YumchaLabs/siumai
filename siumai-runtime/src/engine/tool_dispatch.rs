@@ -391,7 +391,8 @@ async fn await_tool_attempt(
     let (deadline, kind) = classify_deadline(total_deadline, tool_deadline, RunTimeoutKind::Tool);
     let IndexedAuthorizedCall { ordinal, call } = request;
     let frozen_request = call.request().clone();
-    let outcome = match wait_for(call.dispatch(), &cancellation, deadline, kind).await {
+    let outcome = match wait_for(call.dispatch(&cancellation), &cancellation, deadline, kind).await
+    {
         WaitResult::Ready(result) => ToolAttemptOutcome::Completed(result),
         WaitResult::TimedOut(kind) => ToolAttemptOutcome::TimedOut(kind),
         WaitResult::Cancelled => ToolAttemptOutcome::Cancelled,
