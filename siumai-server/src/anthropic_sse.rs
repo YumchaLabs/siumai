@@ -1,6 +1,6 @@
 //! Server projections for downstream Anthropic Messages responses.
 
-use std::pin::Pin;
+use std::{io, pin::Pin};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -11,9 +11,13 @@ use siumai_core::{
 };
 use siumai_protocol_anthropic::messages::{MessagesSseEncoder, encode_messages_response};
 
-use crate::DEFAULT_SSE_EVENT_LIMIT_BYTES;
+use crate::json::write_bounded_json;
+use crate::{DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_SSE_EVENT_LIMIT_BYTES};
 
 /// Project a canonical response into Anthropic Messages JSON using a public model ID.
+///
+/// Requires known input and output token counts and enforces the default server
+/// limit on the encoded JSON size, including escaping.
 ///
 /// ```
 /// use siumai_core::{ContentPart, LanguageResponse, LanguageCompletionReason, Usage};
@@ -32,7 +36,8 @@ pub fn encode_language_response_as_anthropic_json(
     response: &LanguageResponse,
     model: impl Into<String>,
 ) -> Result<Value, Error> {
-    encode_messages_response(response, &public_model(model)?)
+    let value = encode_messages_json(response, model, io::sink())?;
+    Ok(value)
 }
 
 /// Encode a canonical stream as named Anthropic Messages SSE frames.
@@ -104,23 +109,13 @@ pub fn into_anthropic_messages_json_response(
 ) -> axum::response::Response {
     use axum::http::StatusCode;
 
+    use crate::GatewayPolicy;
     use crate::axum::build_json_response;
-    use crate::{DEFAULT_JSON_RESPONSE_LIMIT_BYTES, GatewayPolicy, json::write_bounded_json};
 
     let policy = GatewayPolicy::default();
     let mut body = Vec::new();
-    let (status, kind, message) = match encode_language_response_as_anthropic_json(response, model)
-    {
-        Ok(value) => {
-            if write_bounded_json(&value, &mut body, DEFAULT_JSON_RESPONSE_LIMIT_BYTES).is_ok() {
-                return build_json_response(StatusCode::OK, body, None, &policy);
-            }
-            (
-                StatusCode::BAD_GATEWAY,
-                "api_error",
-                "response exceeded the JSON byte limit",
-            )
-        }
+    let (status, kind, message) = match encode_messages_json(response, model, &mut body) {
+        Ok(_) => return build_json_response(StatusCode::OK, body, None, &policy),
         Err(error) if error.kind() == ErrorKind::InvalidInput => (
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -141,6 +136,22 @@ pub fn into_anthropic_messages_json_response(
         .to_string()
         .into_bytes();
     build_json_response(status, body, None, &policy)
+}
+
+fn encode_messages_json(
+    response: &LanguageResponse,
+    model: impl Into<String>,
+    output: impl io::Write,
+) -> Result<Value, Error> {
+    let value = encode_messages_response(response, &public_model(model)?)?;
+    write_bounded_json(&value, output, DEFAULT_JSON_RESPONSE_LIMIT_BYTES).map_err(|source| {
+        Error::new(
+            ErrorKind::ResponseLimit,
+            "Anthropic Messages response exceeded the JSON byte limit",
+        )
+        .with_source(source)
+    })?;
+    Ok(value)
 }
 
 fn public_model(model: impl Into<String>) -> Result<ModelId, Error> {

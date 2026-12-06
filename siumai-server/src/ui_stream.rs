@@ -146,6 +146,7 @@ pub enum UiMessageChunk {
         )]
         message_metadata: Option<Value>,
     },
+    Abort,
     Error {
         #[serde(rename = "errorText")]
         error_text: String,
@@ -174,6 +175,7 @@ impl fmt::Debug for UiMessageChunk {
             Self::SourceUrl { .. } => "SourceUrl",
             Self::FinishStep => "FinishStep",
             Self::Finish { .. } => "Finish",
+            Self::Abort => "Abort",
             Self::Error { .. } => "Error",
         })
     }
@@ -199,7 +201,17 @@ impl fmt::Debug for UiStreamOptions {
 /// Encode one JSON `data:` frame under the server's default SSE event limit.
 pub fn encode_ui_message_chunk_sse(chunk: &UiMessageChunk) -> Result<String, serde_json::Error> {
     let mut frame = b"data: ".to_vec();
-    let limit = DEFAULT_SSE_EVENT_LIMIT_BYTES - frame.len() - b"\n\n".len();
+    write_ui_message_chunk_json(chunk, &mut frame)?;
+    frame.extend_from_slice(b"\n\n");
+    String::from_utf8(frame)
+        .map_err(|_| serde_json::Error::io(io::Error::other("UI message chunk was not UTF-8")))
+}
+
+fn write_ui_message_chunk_json(
+    chunk: &UiMessageChunk,
+    output: impl io::Write,
+) -> Result<(), serde_json::Error> {
+    let limit = DEFAULT_SSE_EVENT_LIMIT_BYTES - b"data: \n\n".len();
     let json_payload = match chunk {
         UiMessageChunk::Start {
             message_metadata, ..
@@ -219,10 +231,7 @@ pub fn encode_ui_message_chunk_sse(chunk: &UiMessageChunk) -> Result<String, ser
             "UI message chunk exceeded the JSON limits",
         )));
     }
-    write_bounded_json(chunk, &mut frame, limit)?;
-    frame.extend_from_slice(b"\n\n");
-    String::from_utf8(frame)
-        .map_err(|_| serde_json::Error::io(io::Error::other("UI message chunk was not UTF-8")))
+    write_bounded_json(chunk, output, limit)
 }
 
 /// Project the runtime's full stream into UI chunks on the same cursor.

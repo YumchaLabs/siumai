@@ -13,8 +13,8 @@
 //!
 //! Rust callers that construct `UiMessagePart::Tool` can set `approval: None`
 //! for tools that do not require approval. Exhaustive `UiToolState` matches
-//! should handle `ApprovalRequested` and `ApprovalResponded`. Existing UI JSON
-//! without approval metadata needs no changes.
+//! should handle `ApprovalRequested` and `ApprovalResponded`. Exhaustive
+//! `UiMessageChunk` matches should handle `Abort` for run cancellation.
 
 #![deny(unsafe_code)]
 
@@ -29,10 +29,7 @@ pub mod ui_stream;
 
 mod event;
 mod gateway;
-#[cfg(any(
-    feature = "ui-stream",
-    all(feature = "anthropic-sse", feature = "axum")
-))]
+#[cfg(any(feature = "ui-stream", feature = "anthropic-sse"))]
 mod json;
 mod policy;
 mod trust;

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Anthropic Messages projections require known input and output usage and reject unsigned reasoning. The framework-independent JSON encoder enforces the default 8 MiB encoded response limit.
+- UI run projections issue opaque approval IDs. Hosts should persist each ID with its pending run, step, and frozen tool call, then verify that association on resume. Cancellation emits a UI Stream v1 `abort` chunk.
+
+### Fixed
+
+- UI tool denials carry the complete approval lifecycle. History conversion pairs denied calls with a public denial result and skips pending approval requests.
+- UI run projections bound tool input per step and reconcile terminal content and tool results in response order.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Changed

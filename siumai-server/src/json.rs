@@ -2,6 +2,29 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
+#[cfg(feature = "ui-stream")]
+#[derive(Default)]
+pub(crate) struct JsonByteCount(usize);
+
+#[cfg(feature = "ui-stream")]
+impl JsonByteCount {
+    pub(crate) fn len(&self) -> usize {
+        self.0
+    }
+}
+
+#[cfg(feature = "ui-stream")]
+impl Write for JsonByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn write_bounded_json(
     value: &(impl Serialize + ?Sized),
     output: impl Write,

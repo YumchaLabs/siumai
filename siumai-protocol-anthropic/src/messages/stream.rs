@@ -23,7 +23,7 @@ use super::wire::{StreamEventWire, StreamMessageDeltaWire, StreamMessageStartWir
 /// Transport owns SSE framing and passes each `data` payload to [`decode`](LanguageStreamDecoder::decode).
 /// The explicit `message_stop` event is the only successful protocol terminal;
 /// clean EOF before it is an unexpected-EOF failure.
-/// Thinking blocks without a signature remain display-only reasoning.
+/// A thinking block requires a signature by `content_block_stop`.
 pub struct MessagesStreamDecoder {
     scope: ProviderScope,
     requested_model: ModelId,
@@ -559,20 +559,27 @@ impl ActiveBlock {
                     .to_string(),
                 object,
             }),
-            "thinking" => Ok(Self::Thinking {
-                index,
-                thinking: object
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                signature: object
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                object,
-            }),
+            "thinking" => {
+                let signature = match object.get("signature") {
+                    None => String::new(),
+                    Some(Value::String(signature)) => signature.clone(),
+                    Some(_) => {
+                        return Err(MessagesCodecError::ProtocolViolation {
+                            reason: "streamed thinking signature was not a string",
+                        });
+                    }
+                };
+                Ok(Self::Thinking {
+                    index,
+                    thinking: object
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    signature,
+                    object,
+                })
+            }
             "compaction" => {
                 let content = match object.get("content") {
                     Some(Value::Null) => None,
@@ -876,12 +883,10 @@ impl ActiveBlock {
                     "thinking".to_string(),
                     Value::String(std::mem::take(thinking)),
                 );
-                if !signature.is_empty() {
-                    object.insert(
-                        "signature".to_string(),
-                        Value::String(std::mem::take(signature)),
-                    );
-                }
+                object.insert(
+                    "signature".to_string(),
+                    Value::String(std::mem::take(signature)),
+                );
                 std::mem::take(object)
             }
             Self::Compaction {

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use axum::http::{StatusCode, header};
-use futures::stream;
+use futures::{StreamExt, stream};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use siumai_core::stream::established_stream;
@@ -14,12 +14,14 @@ use siumai_core::{
     CallOptions, Citation, ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCallError,
     LanguageCompletionReason, LanguageIncompleteReason, LanguageModel, LanguageRequest,
     LanguageResponse, LanguageStream, LanguageStreamEvent, Model, ModelDescriptor, ModelFamily,
-    ModelId, ProviderId, SensitiveResponse, StreamTerminal, ToolCall, Usage,
+    ModelId, ProviderId, SensitiveResponse, StreamTerminal, ToolCall, ToolOutcome, ToolResult,
+    Usage,
 };
-use siumai_runtime::{StopWhen, Tool, ToolOutput, stream_text};
+use siumai_runtime::{Agent, RunStream, StopWhen, Tool, ToolOutput, stream_text};
 use siumai_server::{
-    UI_MESSAGE_STREAM_DONE, UI_MESSAGE_STREAM_HEADER, UI_MESSAGE_STREAM_VERSION, UiStreamOptions,
-    into_ui_message_sse_response, into_ui_message_sse_response_with_options,
+    UI_MESSAGE_STREAM_DONE, UI_MESSAGE_STREAM_HEADER, UI_MESSAGE_STREAM_VERSION, UiMessageChunk,
+    UiStreamOptions, into_run_ui_message_sse_response, into_ui_message_sse_response,
+    into_ui_message_sse_response_with_options, project_run_stream_to_ui_chunks,
 };
 
 struct ScriptedModel {
@@ -105,6 +107,13 @@ fn decode_body(body: &str) -> Vec<Value> {
             serde_json::from_str(frame.strip_prefix("data: ").expect("SSE data field")).unwrap()
         })
         .collect()
+}
+
+async fn run_chunks(run: RunStream) -> Vec<Value> {
+    project_run_stream_to_ui_chunks(run, UiStreamOptions::default())
+        .map(|chunk| serde_json::to_value(chunk).unwrap())
+        .collect()
+        .await
 }
 
 #[tokio::test]
@@ -420,10 +429,7 @@ async fn ui_response_projects_repaired_structured_output_before_finish() {
 
 #[tokio::test]
 async fn agent_run_suspends_into_ui_tool_approval_request_and_finishes_step() {
-    use siumai_runtime::Agent;
-    use siumai_server::{
-        UiMessage, extract_ui_approval_decisions, into_run_ui_message_sse_response,
-    };
+    use siumai_server::{UiMessage, extract_ui_approval_decisions};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -436,7 +442,10 @@ async fn agent_run_suspends_into_ui_tool_approval_request_and_finishes_step() {
     .unwrap();
     // The runtime receives a terminal-only tool call, and the projector must
     // publish the input before its approval request.
-    let model = ScriptedModel::new([vec![Ok(completed(terminal))]]);
+    let model = ScriptedModel::new([
+        vec![Ok(completed(terminal.clone()))],
+        vec![Ok(completed(terminal))],
+    ]);
     let invocations = Arc::new(AtomicUsize::new(0));
     let tool_invocations = invocations.clone();
     let tool = Tool::dynamic_with_validator(
@@ -460,13 +469,15 @@ async fn agent_run_suspends_into_ui_tool_approval_request_and_finishes_step() {
     assert_eq!(http.headers()[UI_MESSAGE_STREAM_HEADER], "v1");
     let body = http.into_body().collect().await.unwrap().to_bytes();
     let chunks = decode_body(std::str::from_utf8(&body).unwrap());
+    let approval_id = chunks[3]["approvalId"].as_str().unwrap();
+    assert_ne!(approval_id, call.id());
     assert_eq!(
         chunks,
         [
             json!({"type":"start"}),
             json!({"type":"start-step"}),
             json!({"type":"tool-input-available", "toolCallId":"call-approval", "toolName":"lookup", "input":{"city":"Oslo"}, "providerExecuted":false}),
-            json!({"type":"tool-approval-request", "approvalId":"call-approval", "toolCallId":"call-approval"}),
+            json!({"type":"tool-approval-request", "approvalId":approval_id, "toolCallId":"call-approval"}),
             json!({"type":"finish-step"}),
             json!({"type":"finish", "finishReason":"tool-calls"}),
         ]
@@ -480,8 +491,12 @@ async fn agent_run_suspends_into_ui_tool_approval_request_and_finishes_step() {
     }])).unwrap();
     let decisions = extract_ui_approval_decisions(&submitted).unwrap();
     assert_eq!(decisions.len(), 1);
-    assert_eq!(decisions[0].approval_id, call.id());
+    assert_eq!(decisions[0].approval_id, approval_id);
+    assert_eq!(decisions[0].tool_call_id, call.id());
     assert!(decisions[0].approved);
+    let second_run = run_chunks(agent.stream("Find Oslo again").await.unwrap()).await;
+    assert_eq!(second_run[3]["toolCallId"], call.id());
+    assert_ne!(second_run[3]["approvalId"].as_str().unwrap(), approval_id);
     assert_eq!(invocations.load(Ordering::SeqCst), 0);
 }
 
@@ -494,7 +509,8 @@ async fn trusted_gateway_projects_approved_and_denied_tool_outcomes() {
     };
     use siumai_runtime::{IntoTool, approval::TrustIdentity};
     use siumai_server::{
-        ServerGateway, ServerTrustContext, TrustedApprovalDecider, into_run_ui_message_sse_response,
+        ServerGateway, ServerTrustContext, TrustedApprovalDecider, UiMessage,
+        convert_ui_messages_to_model_messages,
     };
     use std::sync::Arc;
 
@@ -594,8 +610,8 @@ async fn trusted_gateway_projects_approved_and_denied_tool_outcomes() {
                 .count(),
             1
         );
-        assert!(!chunks.iter().any(|c| c["type"] == "tool-approval-request"));
         if approved {
+            assert!(!chunks.iter().any(|c| c["type"] == "tool-approval-request"));
             assert!(chunks.contains(&json!({"type":"tool-output-available", "toolCallId":"call-0", "output":{"found":true}})));
             assert!(
                 chunks
@@ -603,8 +619,363 @@ async fn trusted_gateway_projects_approved_and_denied_tool_outcomes() {
                     .any(|c| c["type"] == "text-delta" && c["delta"] == "Found it")
             );
         } else {
-            assert!(chunks.contains(&json!({"type":"tool-output-denied", "toolCallId":"call-0"})));
+            let start = chunks
+                .iter()
+                .position(|chunk| chunk["type"] == "tool-input-available")
+                .unwrap();
+            let id = chunks[start + 1]["approvalId"].as_str().unwrap();
+            assert_ne!(id, "call-0");
+            assert_eq!(
+                chunks[start + 1..start + 4],
+                [
+                    json!({"type":"tool-approval-request", "toolCallId":"call-0", "approvalId":id}),
+                    json!({"type":"tool-approval-response", "approvalId":id, "approved":false}),
+                    json!({"type":"tool-output-denied", "toolCallId":"call-0"}),
+                ]
+            );
+
+            // Replay the Vercel reducer's state and approval transitions.
+            let input = &chunks[start];
+            let mut part = json!({"type":"tool-lookup", "toolCallId":input["toolCallId"], "input":input["input"], "state":"input-available"});
+            for event in &chunks[start + 1..start + 4] {
+                match event["type"].as_str().unwrap() {
+                    "tool-approval-request" => {
+                        assert_eq!(part["toolCallId"], event["toolCallId"]);
+                        part["state"] = json!("approval-requested");
+                        part["approval"] = json!({"id":event["approvalId"]});
+                    }
+                    "tool-approval-response" => {
+                        assert_eq!(part["approval"]["id"], event["approvalId"]);
+                        part["state"] = json!("approval-responded");
+                        part["approval"]["approved"] = event["approved"].clone();
+                    }
+                    "tool-output-denied" => {
+                        assert_eq!(part["toolCallId"], event["toolCallId"]);
+                        part["state"] = json!("output-denied");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(part["approval"], json!({"id":id,"approved":false}));
+            let message: UiMessage =
+                serde_json::from_value(json!({"id":"a", "role":"assistant", "parts":[part]}))
+                    .unwrap();
+            let model = convert_ui_messages_to_model_messages(&[message]).unwrap();
+            assert!(
+                matches!(model[1].content()[0].content(), ContentPart::ToolResult(result)
+                if result.outcome == ToolOutcome::Denied { reason: "Tool execution was denied.".into() })
+            );
         }
         assert_eq!(chunks.last().unwrap()["type"], "finish");
     }
+}
+
+#[tokio::test]
+async fn run_tool_input_limits_apply_before_chunks_are_published() {
+    const PER_CALL: usize = siumai_core::DEFAULT_TOOL_INPUT_BYTE_LIMIT;
+    let start = |id: String| {
+        Ok(LanguageStreamEvent::ToolInputStart {
+            id,
+            name: "lookup".into(),
+            owner: ExecutionOwner::Local,
+        })
+    };
+    let delta = |id: &str, text: String| {
+        Ok(LanguageStreamEvent::ToolInputDelta {
+            id: id.into(),
+            delta: text,
+        })
+    };
+    let count_events: Vec<_> = (0..257)
+        .map(|index| start(format!("call-{index}")))
+        .collect();
+    let mut byte_events = vec![delta("orphan", "PRIVATE_ORPHAN".into())];
+    for id in ["a", "b"] {
+        byte_events.extend([
+            start(id.into()),
+            delta(id, "a".repeat(PER_CALL / 2)),
+            delta(id, "b".repeat(PER_CALL / 2)),
+        ]);
+    }
+    byte_events.extend([
+        start("overflow".into()),
+        delta("overflow", "PRIVATE_OVERFLOW".into()),
+    ]);
+    let escape_events = vec![
+        start("escaped".into()),
+        delta("escaped", "\0".repeat(PER_CALL / 4)),
+    ];
+    for (events, starts, deltas) in [
+        (count_events, 256, 0),
+        (byte_events, 3, 4),
+        (escape_events, 1, 0),
+    ] {
+        let agent = Agent::builder(ScriptedModel::new([events]))
+            .build()
+            .unwrap();
+        let mut chunks = project_run_stream_to_ui_chunks(
+            agent.stream("Check inputs").await.unwrap(),
+            UiStreamOptions::default(),
+        );
+        let mut start_count = 0;
+        let mut delta_count = 0;
+        let mut errors = 0;
+        while let Some(chunk) = chunks.next().await {
+            match chunk {
+                UiMessageChunk::ToolInputStart { .. } => start_count += 1,
+                UiMessageChunk::ToolInputDelta {
+                    input_text_delta, ..
+                } => {
+                    assert!(!input_text_delta.contains("PRIVATE_"));
+                    delta_count += 1;
+                }
+                UiMessageChunk::Error { error_text } => {
+                    assert_eq!(error_text, "The response stream failed.");
+                    errors += 1;
+                    assert!(chunks.next().await.is_none());
+                }
+                UiMessageChunk::Start { .. } | UiMessageChunk::StartStep => {}
+                other => panic!("unexpected UI chunk {other:?}"),
+            }
+        }
+        assert_eq!((start_count, delta_count, errors), (starts, deltas, 1));
+    }
+}
+
+#[tokio::test]
+async fn run_reconciles_terminal_display_parts_individually_and_in_response_order() {
+    let citation = |id: &str| Citation {
+        source_id: id.to_owned(),
+        title: None,
+        url: Some(format!("https://example.test/{id}")),
+        start: None,
+        end: None,
+        provider: Default::default(),
+    };
+    let response = LanguageResponse::completed(
+        vec![
+            ContentPart::text("streamed"),
+            ContentPart::Citation(citation("already-streamed")),
+            ContentPart::Reasoning {
+                text: "terminal reasoning".into(),
+            },
+            ContentPart::text("terminal text"),
+            ContentPart::Refusal {
+                reason: Some("streamed refusal".into()),
+            },
+            ContentPart::Refusal {
+                reason: Some("terminal refusal".into()),
+            },
+            ContentPart::Citation(citation("from-terminal")),
+            ContentPart::text("terminal text"),
+        ],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let events = vec![
+        Ok(LanguageStreamEvent::TextStart { id: "t".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t".into(),
+            delta: "stream".into(),
+        }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t".into(),
+            delta: "ed".into(),
+        }),
+        Ok(LanguageStreamEvent::TextEnd { id: "t".into() }),
+        Ok(LanguageStreamEvent::Citation(citation("already-streamed"))),
+        Ok(LanguageStreamEvent::Refusal {
+            reason: Some("streamed ".into()),
+        }),
+        Ok(LanguageStreamEvent::Refusal {
+            reason: Some("refusal".into()),
+        }),
+        Ok(completed(response)),
+    ];
+    let agent = Agent::builder(ScriptedModel::new([events]))
+        .build()
+        .unwrap();
+    let chunks = run_chunks(agent.stream("Check ordering").await.unwrap()).await;
+    let fragments: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk["type"].as_str()? {
+            "text-delta" | "reasoning-delta" => chunk["delta"].as_str(),
+            "source-url" => chunk["sourceId"].as_str(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fragments,
+        [
+            "stream",
+            "ed",
+            "already-streamed",
+            "streamed ",
+            "refusal",
+            "terminal reasoning",
+            "terminal text",
+            "terminal refusal",
+            "from-terminal",
+            "terminal text"
+        ]
+    );
+    assert_eq!(chunks.last().unwrap()["type"], "finish");
+}
+
+#[tokio::test]
+async fn run_orders_terminal_text_before_prepared_tool_and_scopes_reused_calls_per_step() {
+    let call = ToolCall::local("reused", "lookup", json!({})).unwrap();
+    let first = LanguageResponse::completed(
+        vec![
+            ContentPart::text("first terminal text"),
+            ContentPart::ToolCall(call.clone()),
+        ],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    let second = LanguageResponse::completed(
+        vec![
+            ContentPart::text("second terminal text"),
+            ContentPart::ToolCall(call),
+        ],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    let last = LanguageResponse::completed(
+        vec![ContentPart::text("done")],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = ScriptedModel::new([
+        vec![
+            Ok(LanguageStreamEvent::ToolResult(ToolResult {
+                call_id: "reused".into(),
+                name: "lookup".into(),
+                outcome: ToolOutcome::Success {
+                    value: json!("provisional result"),
+                },
+            })),
+            Ok(completed(first)),
+        ],
+        vec![Ok(completed(second))],
+        vec![Ok(completed(last))],
+    ]);
+    let tool = Tool::dynamic_with_validator(
+        "lookup",
+        "Find data",
+        json!({"type":"object"}),
+        |_| Ok(()),
+        |_, _| async { Ok(ToolOutput::value(json!("result"))) },
+    );
+    let agent = Agent::builder(model).tool(tool).build().unwrap();
+    let chunks = run_chunks(agent.stream("Check ordering").await.unwrap()).await;
+    let visible: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk["type"].as_str()? {
+            "text-delta" => chunk["delta"].as_str(),
+            "tool-input-available" => chunk["toolCallId"].as_str(),
+            "tool-output-available" => chunk["output"].as_str(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        visible,
+        [
+            "first terminal text",
+            "reused",
+            "result",
+            "second terminal text",
+            "reused",
+            "result",
+            "done"
+        ]
+    );
+    assert_eq!(chunks.last().unwrap()["type"], "finish");
+}
+
+#[tokio::test]
+async fn run_pairs_early_and_terminal_only_results_after_input_publication() {
+    let call = |id: &str| ToolCall::local(id, "lookup", json!({})).unwrap();
+    let result = |id: &str, value: &str| ToolResult {
+        call_id: id.into(),
+        name: "lookup".into(),
+        outcome: ToolOutcome::Success {
+            value: json!(value),
+        },
+    };
+    let response = LanguageResponse::incomplete(
+        vec![
+            ContentPart::ToolResult(result("terminal", "terminal-result")),
+            ContentPart::ToolCall(call("early")),
+            ContentPart::ToolCall(call("terminal")),
+        ],
+        LanguageIncompleteReason::MaxOutputTokens,
+        Usage::default(),
+    )
+    .unwrap();
+    let events = vec![
+        Ok(LanguageStreamEvent::ToolResult(result("early", "stale"))),
+        Ok(LanguageStreamEvent::ToolResult(result(
+            "early",
+            "early-result",
+        ))),
+        Ok(LanguageStreamEvent::ToolResult(result(
+            "terminal",
+            "replaced-by-terminal",
+        ))),
+        Ok(completed(response)),
+    ];
+    let agent = Agent::builder(ScriptedModel::new([events]))
+        .build()
+        .unwrap();
+    let chunks = run_chunks(agent.stream("Check results").await.unwrap()).await;
+    assert_eq!(
+        chunks[2..6],
+        [
+            json!({"type":"tool-input-available", "toolCallId":"early", "toolName":"lookup", "input":{}, "providerExecuted":false}),
+            json!({"type":"tool-output-available", "toolCallId":"early", "output":"early-result"}),
+            json!({"type":"tool-input-available", "toolCallId":"terminal", "toolName":"lookup", "input":{}, "providerExecuted":false}),
+            json!({"type":"tool-output-available", "toolCallId":"terminal", "output":"terminal-result"}),
+        ]
+    );
+    assert_eq!(chunks.len(), 8);
+}
+
+#[tokio::test]
+async fn cancelled_run_projects_one_abort_without_private_reason() {
+    let events = vec![
+        Ok(LanguageStreamEvent::TextStart { id: "t".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t".into(),
+            delta: "Visible".into(),
+        }),
+        Ok(LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+            reason: "PRIVATE_CANCEL_REASON".into(),
+            partial: None,
+        })),
+    ];
+    let agent = Agent::builder(ScriptedModel::new([events]))
+        .build()
+        .unwrap();
+    let http = into_run_ui_message_sse_response(
+        agent.stream("Check cancellation").await.unwrap(),
+        UiStreamOptions::default(),
+    );
+    let bytes = http.into_body().collect().await.unwrap().to_bytes();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(!body.contains("PRIVATE_CANCEL_REASON"));
+    assert_eq!(
+        decode_body(body),
+        [
+            json!({"type":"start"}),
+            json!({"type":"start-step"}),
+            json!({"type":"text-start", "id":"t"}),
+            json!({"type":"text-delta", "id":"t", "delta":"Visible"}),
+            json!({"type":"abort"})
+        ]
+    );
 }
