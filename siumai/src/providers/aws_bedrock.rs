@@ -4,13 +4,13 @@ pub use crate::transport::{AuthRefresh, CredentialRevision};
 pub use siumai_provider_bedrock::{
     BEDROCK_CONVERSE_API_MODE_ID, BEDROCK_INVOKE_API_MODE_ID, BEDROCK_PROVIDER_ID,
     BedrockCachePoint, BedrockCacheTtl, BedrockConfigError, BedrockConverseOptions,
-    BedrockCredential, BedrockCredentialError, BedrockCredentialSource, BedrockEmbeddingInputType,
-    BedrockEmbeddingModel, BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
-    BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
-    BedrockImageModel, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle,
-    BedrockLanguageModel, BedrockPerformanceLatency, BedrockProvider, BedrockProviderBuilder,
-    BedrockReasoningConfig, BedrockReasoningEffort, BedrockServiceTier, BedrockSigV4Credentials,
-    BedrockToolResultContent,
+    BedrockCredential, BedrockCredentialError, BedrockCredentialSource, BedrockEmbeddingDialect,
+    BedrockEmbeddingInputType, BedrockEmbeddingModel, BedrockEmbeddingOptions,
+    BedrockEmbeddingTruncate, BedrockEmbeddingType, BedrockGuardrailConfig,
+    BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace, BedrockImageModel,
+    BedrockImageOptions, BedrockImageQuality, BedrockImageStyle, BedrockLanguageModel,
+    BedrockPerformanceLatency, BedrockProvider, BedrockProviderBuilder, BedrockReasoningConfig,
+    BedrockReasoningEffort, BedrockServiceTier, BedrockSigV4Credentials, BedrockToolResultContent,
 };
 
 pub mod models {
@@ -19,11 +19,11 @@ pub mod models {
 
 pub mod options {
     pub use siumai_provider_bedrock::{
-        BedrockConverseOptions, BedrockEmbeddingInputType, BedrockEmbeddingOptions,
-        BedrockEmbeddingTruncate, BedrockEmbeddingType, BedrockGuardrailConfig,
-        BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace, BedrockImageOptions,
-        BedrockImageQuality, BedrockImageStyle, BedrockPerformanceLatency, BedrockReasoningConfig,
-        BedrockReasoningEffort, BedrockServiceTier,
+        BedrockConverseOptions, BedrockEmbeddingDialect, BedrockEmbeddingInputType,
+        BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
+        BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
+        BedrockImageOptions, BedrockImageQuality, BedrockImageStyle, BedrockPerformanceLatency,
+        BedrockReasoningConfig, BedrockReasoningEffort, BedrockServiceTier,
     };
 }
 
