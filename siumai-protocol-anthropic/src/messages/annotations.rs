@@ -3,7 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use siumai_core::{
     ContentAnnotationTarget, ContentAnnotations, MessageAnnotations, ProviderScope,
-    ToolAnnotations, TypedProviderAnnotation,
+    ToolAnnotationTarget, ToolAnnotations, TypedProviderAnnotation,
 };
 
 use super::MessagesCodecError;
@@ -39,6 +39,23 @@ pub struct CacheControl {
 
 impl TypedProviderAnnotation for CacheControl {
     type Target = ContentAnnotationTarget;
+
+    const NAMESPACE: &'static str = super::PROTOCOL_ID;
+    const API_MODE: Option<&'static str> = Some(super::API_MODE_ID);
+}
+
+/// Execution constraints retained on a custom tool decoded from a Messages request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomToolConstraints {
+    /// Explicit schema strictness, if supplied in the tool definition.
+    pub strict: Option<bool>,
+    /// Whether the tool definition explicitly limited callers to `direct`.
+    pub direct_only: bool,
+}
+
+impl TypedProviderAnnotation for CustomToolConstraints {
+    type Target = ToolAnnotationTarget;
 
     const NAMESPACE: &'static str = super::PROTOCOL_ID;
     const API_MODE: Option<&'static str> = Some(super::API_MODE_ID);

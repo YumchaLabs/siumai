@@ -1,6 +1,6 @@
 //! Stateful downstream OpenAI Responses SSE encoding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 
 use bytes::Bytes;
@@ -41,8 +41,7 @@ pub struct ResponsesSseEncoder {
     text_parts: BTreeMap<String, usize>,
     reasoning_parts: BTreeMap<String, usize>,
     tool_calls: BTreeMap<String, usize>,
-    last_text: Option<usize>,
-    pending_annotations: Vec<Value>,
+    pending_annotations: HashMap<Value, PendingAnnotation>,
     usage: Usage,
     output_bytes: usize,
     sequence: u64,
@@ -80,8 +79,7 @@ impl ResponsesSseEncoder {
             text_parts: BTreeMap::new(),
             reasoning_parts: BTreeMap::new(),
             tool_calls: BTreeMap::new(),
-            last_text: None,
-            pending_annotations: Vec::new(),
+            pending_annotations: HashMap::new(),
             usage: Usage::default(),
             output_bytes: 0,
             sequence: 0,
@@ -232,10 +230,6 @@ impl ResponsesSseEncoder {
         match lane {
             Lane::Text => {
                 self.text_parts.insert(id.to_owned(), index);
-                self.last_text = Some(index);
-                if let Output::Text { annotations, .. } = &mut self.items[index].output {
-                    *annotations = std::mem::take(&mut self.pending_annotations);
-                }
             }
             Lane::Reasoning => {
                 self.reasoning_parts.insert(id.to_owned(), index);
@@ -406,14 +400,16 @@ impl ResponsesSseEncoder {
         let Some(annotation) = annotation(citation)? else {
             return Ok(());
         };
-        let annotations = match self.last_text.map(|index| &mut self.items[index].output) {
-            Some(Output::Text { annotations, .. }) => annotations,
-            _ => &mut self.pending_annotations,
-        };
-        if !annotations.contains(&annotation) {
-            let size = json_size(&annotation, MAX_OUTPUT_BYTES)?;
+        let order = self.pending_annotations.len();
+        if let Entry::Vacant(entry) = self.pending_annotations.entry(annotation) {
+            let size = json_size(entry.key(), MAX_OUTPUT_BYTES)?;
             self.output_bytes = charge_bytes(self.output_bytes, size, MAX_OUTPUT_BYTES)?;
-            annotations.push(annotation);
+            let text_index = if self.text_parts.len() == 1 {
+                self.text_parts.values().next().copied()
+            } else {
+                None
+            };
+            entry.insert(PendingAnnotation { order, text_index });
         }
         Ok(())
     }
@@ -490,7 +486,8 @@ impl ResponsesSseEncoder {
             }
         };
         combine_refusals(&mut output);
-        let mut settled = reconcile(&self.items, output, termination, &self.pending_annotations)?;
+        let mut settled = reconcile(&self.items, output, termination)?;
+        reconcile_annotations(&mut settled, &self.pending_annotations)?;
         if matches!(
             termination,
             Some(LanguageTermination::Completed(
@@ -588,11 +585,15 @@ struct FinalItem {
     status: &'static str,
 }
 
+struct PendingAnnotation {
+    order: usize,
+    text_index: Option<usize>,
+}
+
 fn reconcile(
     items: &[StreamItem],
     authoritative: Vec<Output>,
     termination: Option<&LanguageTermination>,
-    pending_annotations: &[Value],
 ) -> Result<Vec<FinalItem>, Error> {
     let mut authoritative = authoritative.into_iter().map(Some).collect::<Vec<_>>();
     let mut resolved = Vec::with_capacity(items.len());
@@ -636,21 +637,10 @@ fn reconcile(
                     status = "completed";
                 }
                 (
-                    Output::Text {
-                        text: observed_text,
-                        annotations: observed,
-                        ..
-                    },
-                    Output::Text { text, annotations },
-                ) => {
-                    if observed_text.starts_with(text.as_str()) {
-                        text.clone_from(observed_text);
-                    }
-                    merge_annotations(annotations, observed);
-                }
-                (
-                    Output::Reasoning(observed) | Output::Refusal(observed),
-                    Output::Reasoning(text) | Output::Refusal(text),
+                    Output::Text { text: observed, .. }
+                    | Output::Reasoning(observed)
+                    | Output::Refusal(observed),
+                    Output::Text { text, .. } | Output::Reasoning(text) | Output::Refusal(text),
                 ) if observed.starts_with(text.as_str()) => {
                     text.clone_from(observed);
                 }
@@ -691,20 +681,57 @@ fn reconcile(
         resolved.push(FinalItem {
             streamed: false,
             output,
-            status: "completed",
+            status: if termination.is_none() {
+                "incomplete"
+            } else {
+                "completed"
+            },
         });
     }
-    if !pending_annotations.is_empty() {
-        let annotations = resolved
-            .iter_mut()
-            .find_map(|item| match &mut item.output {
-                Output::Text { annotations, .. } => Some(annotations),
-                _ => None,
-            })
-            .ok_or_else(|| unsupported("OpenAI Responses citations require an output text item"))?;
-        merge_annotations(annotations, pending_annotations);
-    }
     Ok(resolved)
+}
+
+fn reconcile_annotations(
+    items: &mut [FinalItem],
+    pending: &HashMap<Value, PendingAnnotation>,
+) -> Result<(), Error> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut texts = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match &item.output {
+            Output::Text { annotations, .. } => Some((index, annotations)),
+            _ => None,
+        });
+    let only_text_index = texts
+        .next()
+        .filter(|_| texts.next().is_none())
+        .map(|(index, _)| index);
+    // Terminal content already binds citations to their reconciled output indices.
+    let authoritative: HashSet<_> = items
+        .iter()
+        .filter_map(|item| match &item.output {
+            Output::Text { annotations, .. } => Some(annotations),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let mut unmatched: Vec<_> = pending
+        .iter()
+        .filter(|(annotation, _)| !authoritative.contains(annotation))
+        .collect();
+    unmatched.sort_unstable_by_key(|(_, pending)| pending.order);
+    for (annotation, pending) in unmatched {
+        let index = pending.text_index.or(only_text_index).ok_or_else(|| {
+            unsupported("OpenAI Responses citation could not be assigned to one output text item")
+        })?;
+        if let Output::Text { annotations, .. } = &mut items[index].output {
+            annotations.push(annotation.clone());
+        }
+    }
+    Ok(())
 }
 
 fn take_matching(
@@ -775,14 +802,6 @@ fn combine_refusals(output: &mut Vec<Output>) {
             false
         }
     });
-}
-
-fn merge_annotations(target: &mut Vec<Value>, incoming: &[Value]) {
-    for annotation in incoming {
-        if !target.contains(annotation) {
-            target.push(annotation.clone());
-        }
-    }
 }
 
 fn partial_output(

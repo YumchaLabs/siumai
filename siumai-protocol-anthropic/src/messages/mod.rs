@@ -18,8 +18,8 @@ mod stream;
 mod wire;
 
 pub use annotations::{
-    AnthropicToolReference, CacheControl, CacheTtl, ContentNodeOptions, MessageNodeOptions,
-    MessagesAnnotationResolver, MessagesFileBlock, MessagesFileReference,
+    AnthropicToolReference, CacheControl, CacheTtl, ContentNodeOptions, CustomToolConstraints,
+    MessageNodeOptions, MessagesAnnotationResolver, MessagesFileBlock, MessagesFileReference,
     MidConversationToolChange, NoMessagesAnnotations, ToolNodeOptions,
 };
 pub use error::MessagesCodecError;

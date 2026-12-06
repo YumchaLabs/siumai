@@ -411,9 +411,12 @@ impl ChatCompletionsSseEncoder {
         self.delta_frame(model, serde_json::json!({"reasoning_content": text}))
     }
 
+    fn content_bytes(&self) -> usize {
+        self.text.len() + self.reasoning.len() + self.refusal.len()
+    }
+
     fn check_content_bytes(&self, additional: usize) -> Result<(), Error> {
-        let current = self.text.len() + self.reasoning.len() + self.refusal.len();
-        charge_bytes(current, additional, MAX_OUTPUT_BYTES).map(|_| ())
+        charge_bytes(self.content_bytes(), additional, MAX_OUTPUT_BYTES).map(|_| ())
     }
 
     fn encode_refusal(&mut self, reason: Option<&str>) -> Result<Vec<Bytes>, Error> {
@@ -664,34 +667,43 @@ impl ChatCompletionsSseEncoder {
         let mut tool_ids = BTreeSet::new();
         let mut tool_count = self.tool_calls.len();
         let mut tool_argument_bytes = self.total_tool_argument_bytes;
-        let mut bytes = 0;
-        let mut text_prefix = self.text.as_str();
-        let mut reasoning_prefix = self.reasoning.as_str();
-        let mut refusal_prefix = self.refusal.as_str();
+        let mut frame_bytes = 0;
+        let mut content_bytes = self.content_bytes();
+        let mut text_prefix = None;
+        let mut reasoning_prefix = None;
+        let mut refusal_prefix = None;
         let mut emitted_refusal = self.emitted_refusal;
         for part in response.content() {
             let frame = match part {
                 ContentPart::ProviderOpaque(_) | ContentPart::Citation(_) => continue,
                 ContentPart::Text { text } => {
-                    let suffix = unstreamed_suffix(&mut text_prefix, text)?;
+                    let suffix = unstreamed_suffix(text_prefix.get_or_insert(&self.text), text)?;
                     if suffix.is_empty() {
                         continue;
                     }
+                    content_bytes = charge_bytes(content_bytes, suffix.len(), MAX_OUTPUT_BYTES)?;
                     self.text_frame(model, suffix)?
                 }
                 ContentPart::Reasoning { text } => {
-                    let suffix = unstreamed_suffix(&mut reasoning_prefix, text)?;
+                    let suffix =
+                        unstreamed_suffix(reasoning_prefix.get_or_insert(&self.reasoning), text)?;
                     if suffix.is_empty() {
                         continue;
                     }
+                    content_bytes = charge_bytes(content_bytes, suffix.len(), MAX_OUTPUT_BYTES)?;
                     self.reasoning_frame(model, suffix)?
                 }
                 ContentPart::Refusal { reason } => {
-                    let suffix =
-                        unstreamed_suffix(&mut refusal_prefix, reason.as_deref().unwrap_or(""))?;
+                    let suffix = match reason {
+                        Some(reason) => {
+                            unstreamed_suffix(refusal_prefix.get_or_insert(&self.refusal), reason)?
+                        }
+                        None => "",
+                    };
                     if suffix.is_empty() && emitted_refusal {
                         continue;
                     }
+                    content_bytes = charge_bytes(content_bytes, suffix.len(), MAX_OUTPUT_BYTES)?;
                     emitted_refusal = true;
                     self.refusal_frame(model, suffix)?
                 }
@@ -724,18 +736,22 @@ impl ChatCompletionsSseEncoder {
                     ));
                 }
             };
-            bytes += frame.len();
-            if bytes > MAX_TERMINAL_DELTA_BYTES {
-                return Err(response_limit(
-                    "Chat Completions terminal content exceeded the encoder byte limit",
-                ));
-            }
+            frame_bytes = charge_bytes(frame_bytes, frame.len(), MAX_TERMINAL_DELTA_BYTES)?;
             frames.push(frame);
+        }
+        if [text_prefix, reasoning_prefix, refusal_prefix]
+            .into_iter()
+            .flatten()
+            .any(|remaining| !remaining.is_empty())
+        {
+            return Err(protocol_violation(
+                "Chat Completions terminal content ended before its streamed deltas",
+            ));
         }
         validate_tool_termination(response.termination(), tool_count > 0)?;
         if !emitted_refusal && is_refusal(response.termination()) {
             let frame = self.refusal_frame(model, "")?;
-            charge_bytes(bytes, frame.len(), MAX_TERMINAL_DELTA_BYTES)?;
+            charge_bytes(frame_bytes, frame.len(), MAX_TERMINAL_DELTA_BYTES)?;
             frames.push(frame);
         }
         Ok(frames)
@@ -936,7 +952,6 @@ fn finish_reason_value(termination: &LanguageTermination) -> Result<Value, Error
         LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter) => {
             "content_filter"
         }
-        LanguageTermination::Completed(LanguageCompletionReason::Other(_)) => "stop",
         _ => {
             return Err(unsupported_projection(
                 "the language termination has no audited Chat Completions projection",
@@ -1467,6 +1482,131 @@ mod tests {
             frame_json(&frames[0])["choices"][0]["delta"]["content"],
             "Available details"
         );
+    }
+
+    #[test]
+    fn terminal_catch_up_shares_the_streamed_content_budget() {
+        let mut encoder = ChatCompletionsSseEncoder::new();
+        encoder.encode(&started()).unwrap();
+        let id = "text".to_owned();
+        encoder
+            .encode(&LanguageStreamEvent::TextStart { id: id.clone() })
+            .unwrap();
+        let chunk = "x".repeat(MAX_TEXT_DELTA_BYTES);
+        for remaining in (0..MAX_OUTPUT_BYTES).step_by(MAX_TEXT_DELTA_BYTES) {
+            let len = (MAX_OUTPUT_BYTES - 1 - remaining).min(chunk.len());
+            encoder
+                .encode(&LanguageStreamEvent::TextDelta {
+                    id: id.clone(),
+                    delta: chunk[..len].to_owned(),
+                })
+                .unwrap();
+        }
+        encoder
+            .encode(&LanguageStreamEvent::TextEnd { id })
+            .unwrap();
+
+        let overflow = terminal_with_content(
+            vec![ContentPart::Reasoning {
+                text: "yz".to_owned(),
+            }],
+            LanguageCompletionReason::Stop,
+        );
+        assert_eq!(
+            encoder.encode(&overflow).unwrap_err().kind(),
+            ErrorKind::ResponseLimit
+        );
+        assert!(!encoder.terminal_seen());
+
+        let limit = terminal_with_content(
+            vec![ContentPart::Reasoning {
+                text: "y".to_owned(),
+            }],
+            LanguageCompletionReason::Stop,
+        );
+        let frames = encoder.encode(&limit).unwrap();
+        assert_eq!(
+            frame_json(&frames[0])["choices"][0]["delta"]["reasoning_content"],
+            "y"
+        );
+        assert!(encoder.terminal_seen());
+    }
+
+    #[test]
+    fn terminal_rejects_shorter_explicit_content_but_allows_omitted_lanes() {
+        let mut encoder = ChatCompletionsSseEncoder::new();
+        let id = "part".to_owned();
+        for event in [
+            started(),
+            LanguageStreamEvent::TextStart { id: id.clone() },
+            LanguageStreamEvent::TextDelta {
+                id: id.clone(),
+                delta: "Hello!".to_owned(),
+            },
+            LanguageStreamEvent::TextEnd { id: id.clone() },
+            LanguageStreamEvent::ReasoningStart { id: id.clone() },
+            LanguageStreamEvent::ReasoningDelta {
+                id: id.clone(),
+                delta: "Reason!".to_owned(),
+            },
+            LanguageStreamEvent::ReasoningEnd { id },
+            LanguageStreamEvent::Refusal {
+                reason: Some("Refused!".to_owned()),
+            },
+        ] {
+            encoder.encode(&event).unwrap();
+        }
+        for part in [
+            ContentPart::text("Hello"),
+            ContentPart::text(""),
+            ContentPart::Reasoning {
+                text: "Reason".to_owned(),
+            },
+            ContentPart::Refusal {
+                reason: Some("Refused".to_owned()),
+            },
+        ] {
+            let terminal = terminal_with_content(vec![part], LanguageCompletionReason::Refusal);
+            assert_eq!(
+                encoder.encode(&terminal).unwrap_err().kind(),
+                ErrorKind::ProtocolViolation
+            );
+            assert!(!encoder.terminal_seen());
+        }
+        let terminal = terminal_with_content(
+            vec![
+                ContentPart::text("Hello"),
+                ContentPart::text("! again"),
+                ContentPart::Refusal { reason: None },
+            ],
+            LanguageCompletionReason::Refusal,
+        );
+        let frames = encoder.encode(&terminal).unwrap();
+        assert_eq!(
+            frame_json(&frames[0])["choices"][0]["delta"]["content"],
+            " again"
+        );
+        assert!(is_done(frames.last().unwrap()));
+    }
+
+    #[test]
+    fn rejects_unknown_finish_reasons_in_sse_and_json() {
+        let mut encoder = ChatCompletionsSseEncoder::new();
+        encoder.encode(&started()).unwrap();
+        let response = completed_response(
+            LanguageCompletionReason::Other("private_finish_reason".to_owned()),
+            Usage::default(),
+        );
+        let error = encode_chat_completions_response(&response, "model-test").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        let error = encoder
+            .encode(&LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                response: Box::new(response),
+            }))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(!error.message().contains("private_finish_reason"));
+        assert!(!encoder.terminal_seen());
     }
 
     #[test]

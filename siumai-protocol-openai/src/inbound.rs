@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::marker::PhantomData;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentAnnotationTarget, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind,
@@ -19,6 +22,7 @@ pub(crate) const MAX_INPUT_ITEMS: usize = 1024;
 pub(crate) const MAX_CONTENT_PARTS: usize = 4096;
 pub(crate) const MAX_FUNCTION_TOOLS: usize = 128;
 const MAX_INLINE_MEDIA_BYTES: usize = 4 * 1024 * 1024;
+const ITEM_COUNT_LIMIT: &str = "OpenAI request exceeded an item count limit";
 
 /// Explicit OpenAI function tool strictness, retained on a decoded [`ToolSpec`].
 ///
@@ -63,9 +67,112 @@ pub(crate) fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> 
         return Err(invalid("OpenAI request exceeded the JSON nesting limit"));
     }
     serde_json::from_slice(body).map_err(|source| {
-        invalid("OpenAI request contained malformed, ill-typed, or deeply nested JSON")
-            .with_source(source)
+        let message = if source.is_data() && source.to_string().starts_with(ITEM_COUNT_LIMIT) {
+            ITEM_COUNT_LIMIT
+        } else {
+            "OpenAI request contained malformed, ill-typed, or deeply nested JSON"
+        };
+        invalid(message).with_source(source)
     })
+}
+
+struct BoundedArray<T, const LIMIT: usize>(Vec<T>);
+
+impl<'de, T: Deserialize<'de>, const LIMIT: usize> Deserialize<'de> for BoundedArray<T, LIMIT> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ArrayVisitor<T, const LIMIT: usize>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>, const LIMIT: usize> Visitor<'de> for ArrayVisitor<T, LIMIT> {
+            type Value = BoundedArray<T, LIMIT>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "an array of at most {LIMIT} items")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                read_array::<T, A, LIMIT>(seq).map(BoundedArray)
+            }
+        }
+
+        deserializer.deserialize_seq(ArrayVisitor(PhantomData))
+    }
+}
+
+pub(crate) fn deserialize_array<'de, D, T, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    BoundedArray::<T, LIMIT>::deserialize(deserializer).map(|array| array.0)
+}
+
+pub(crate) fn deserialize_optional_array<'de, D, T, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<BoundedArray<T, LIMIT>>::deserialize(deserializer)
+        .map(|array| array.map(|array| array.0))
+}
+
+pub(crate) enum TextOrArray<T, const LIMIT: usize> {
+    Text(String),
+    Array(Vec<T>),
+}
+
+pub(crate) type ContentWire = TextOrArray<Value, MAX_CONTENT_PARTS>;
+
+impl<'de, T: Deserialize<'de>, const LIMIT: usize> Deserialize<'de> for TextOrArray<T, LIMIT> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TextOrArrayVisitor<T, const LIMIT: usize>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>, const LIMIT: usize> Visitor<'de> for TextOrArrayVisitor<T, LIMIT> {
+            type Value = TextOrArray<T, LIMIT>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "a string or an array of at most {LIMIT} items")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(TextOrArray::Text(text.to_owned()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                read_array::<T, A, LIMIT>(seq).map(TextOrArray::Array)
+            }
+        }
+
+        deserializer.deserialize_any(TextOrArrayVisitor(PhantomData))
+    }
+}
+
+fn read_array<'de, T: Deserialize<'de>, A: SeqAccess<'de>, const LIMIT: usize>(
+    mut seq: A,
+) -> Result<Vec<T>, A::Error> {
+    let mut items = Vec::new();
+    while items.len() < LIMIT {
+        let Some(item) = seq.next_element()? else {
+            return Ok(items);
+        };
+        items.push(item);
+    }
+    // Reject the next element before deserializing its payload.
+    seq.next_element_seed(RejectExtraItem)?;
+    Ok(items)
+}
+
+struct RejectExtraItem;
+
+impl<'de> DeserializeSeed<'de> for RejectExtraItem {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+        Err(de::Error::custom(ITEM_COUNT_LIMIT))
+    }
 }
 
 pub(crate) fn model(value: String) -> Result<ModelId, Error> {
@@ -97,9 +204,9 @@ pub(crate) fn validate_request(request: &LanguageRequest) -> Result<(), Error> {
     })
 }
 
-pub(crate) fn check_count(count: usize, maximum: usize) -> Result<(), Error> {
+fn check_count(count: usize, maximum: usize) -> Result<(), Error> {
     if count > maximum {
-        return Err(invalid("OpenAI request exceeded an item count limit"));
+        return Err(invalid(ITEM_COUNT_LIMIT));
     }
     Ok(())
 }
@@ -140,14 +247,6 @@ pub(crate) fn object(value: &Value) -> Result<&Map<String, Value>, Error> {
     value
         .as_object()
         .ok_or_else(|| invalid("OpenAI request field must be an object"))
-}
-
-pub(crate) fn array(value: &Value, maximum: usize) -> Result<&[Value], Error> {
-    let array = value
-        .as_array()
-        .ok_or_else(|| invalid("OpenAI request field must be an array"))?;
-    check_count(array.len(), maximum)?;
-    Ok(array)
 }
 
 pub(crate) fn string(value: &Value) -> Result<&str, Error> {
@@ -273,13 +372,21 @@ pub(crate) fn reasoning_effort(value: &str) -> Result<ReasoningEffort, Error> {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct ToolHistory {
     names: BTreeMap<String, String>,
     results: BTreeSet<String>,
+    allow_external_results: bool,
 }
 
 impl ToolHistory {
+    pub(crate) fn new(allow_external_results: bool) -> Self {
+        Self {
+            names: BTreeMap::new(),
+            results: BTreeSet::new(),
+            allow_external_results,
+        }
+    }
+
     pub(crate) fn call(
         &mut self,
         id: &str,
@@ -319,6 +426,11 @@ impl ToolHistory {
             ));
         }
         let known = self.names.get(id).map(String::as_str);
+        if known.is_none() && !self.allow_external_results {
+            return Err(invalid(
+                "OpenAI tool result requires a preceding function call",
+            ));
+        }
         if known
             .zip(name)
             .is_some_and(|(known, declared)| known != declared)
@@ -337,12 +449,13 @@ impl ToolHistory {
     }
 }
 
-pub(crate) fn text_output(value: &Value, text_kind: &str) -> Result<String, Error> {
-    if let Some(text) = value.as_str() {
-        return Ok(text.to_owned());
-    }
+pub(crate) fn text_output(content: ContentWire, text_kind: &str) -> Result<String, Error> {
+    let parts = match content {
+        TextOrArray::Text(text) => return Ok(text),
+        TextOrArray::Array(parts) => parts,
+    };
     let mut text = String::new();
-    for part in array(value, MAX_CONTENT_PARTS)? {
+    for part in &parts {
         let fields = object(part)?;
         if required_string(fields, "type")? != text_kind {
             return Err(unsupported(
