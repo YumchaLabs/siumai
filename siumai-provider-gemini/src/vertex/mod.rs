@@ -64,6 +64,9 @@
 //! [text embedding limits](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/embeddings/get-text-embeddings),
 //! [Vertex embedContent API](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/projects.locations.publishers.models/embedContent),
 //! [model lifecycle](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions),
+//! [context caching](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/context-cache/context-cache-use),
+//! [Google Search grounding](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/grounding/grounding-with-google-search),
+//! [Google Search configuration](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/projects.locations.cachedContents#GoogleSearch),
 //! and [Imagen API](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/image/generate-images).
 
 mod auth;
@@ -76,7 +79,13 @@ mod profile;
 mod provider;
 
 pub use crate::GeminiGenerateContentModel as VertexGeminiLanguageModel;
-pub use crate::{GeminiGenerateContentThinking, GeminiGenerateContentThinkingLevel};
+pub use crate::{
+    GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockThreshold,
+    GeminiGenerateContentHarmCategory, GeminiGenerateContentHostedTool,
+    GeminiGenerateContentMediaResolution, GeminiGenerateContentPhishBlockThreshold,
+    GeminiGenerateContentSafetySetting, GeminiGenerateContentSearchTypes,
+    GeminiGenerateContentThinking, GeminiGenerateContentThinkingLevel,
+};
 pub use auth::{
     VertexGeminiAccessToken, VertexGeminiCredential, VertexGeminiCredentialError,
     VertexGeminiTokenSource,

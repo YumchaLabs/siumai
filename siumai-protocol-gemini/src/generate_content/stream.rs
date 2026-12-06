@@ -1,3 +1,4 @@
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, DecoderLifecycle, Error, ErrorKind, LanguageCallError, LanguageResponse,
@@ -6,8 +7,8 @@ use siumai_core::{
 };
 
 use super::language::{
-    UsageMetadataWire, normalize_response_parts, partial_output, project_response_part,
-    project_response_value, valid_bounded_text,
+    UsageMetadataWire, is_code_part, normalize_response_parts, partial_output,
+    project_response_part, project_response_value, valid_bounded_text,
 };
 
 const MAX_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -272,11 +273,28 @@ impl GenerateContentStreamDecoder {
             }
         }
 
+        let mut metadata_updated = false;
         for (key, value) in candidate {
-            if !matches!(key.as_str(), "content" | "finishReason" | "index") {
-                ensure_value_limit(value, MAX_STREAM_METADATA_BYTES)?;
+            if matches!(key.as_str(), "content" | "finishReason" | "index") {
+                continue;
+            }
+            if key == "groundingMetadata"
+                && let Some(previous) = self
+                    .candidate_metadata
+                    .get_mut(key)
+                    .and_then(Value::as_object_mut)
+                && let Some(latest) = value.as_object()
+            {
+                // Use the latest snapshot of each field to retain grounding chunk indices
+                // when the provider supplies other fields in separate frames.
+                previous.extend(latest.clone());
+            } else {
                 self.candidate_metadata.insert(key.clone(), value.clone());
             }
+            metadata_updated = true;
+        }
+        if metadata_updated {
+            ensure_value_limit(&self.candidate_metadata, MAX_STREAM_METADATA_BYTES)?;
         }
         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
             if !valid_bounded_text(reason, 128) {
@@ -309,10 +327,13 @@ impl GenerateContentStreamDecoder {
         events: &mut Vec<LanguageStreamEvent>,
     ) -> Result<(), Error> {
         ensure_value_limit(&part, MAX_STREAM_METADATA_BYTES)?;
+        let code_part = is_code_part(&part);
         let text = part.get("text").and_then(Value::as_str).map(str::to_string);
         let reasoning = part.get("thought").and_then(Value::as_bool) == Some(true);
 
-        if let Some(text) = text {
+        if let Some(text) = text
+            && !code_part
+        {
             let part_index = self.append_part(part)?;
             let kind = if reasoning {
                 TextKind::Reasoning
@@ -362,15 +383,15 @@ impl GenerateContentStreamDecoder {
             &mut projected,
             &mut warnings,
         )?;
-        if part.get("functionCall").is_some() {
+        if part.get("functionCall").is_some() && !code_part {
             if let Some(call) = projected.into_iter().find_map(|part| match part {
                 ContentPart::ToolCall(call) => Some(call),
                 _ => None,
             }) {
                 events.push(LanguageStreamEvent::ToolCall(call));
             }
-        } else if part.get("inlineData").is_none()
-            && part.get("fileData").is_none()
+        } else if (code_part
+            || (part.get("inlineData").is_none() && part.get("fileData").is_none()))
             && let Some(item) = projected.into_iter().find_map(|part| match part {
                 ContentPart::ProviderOpaque(item) => Some(item),
                 _ => None,
@@ -577,7 +598,16 @@ impl LanguageStreamDecoder for GenerateContentStreamDecoder {
             return Err(Error::unexpected_eof());
         }
         let response = self.terminal_response()?;
-        let events = vec![LanguageStreamEvent::Terminal(terminal_event(response))];
+        let mut events = Vec::new();
+        if let Ok(response) = &response {
+            events.extend(response.content().iter().filter_map(|part| match part {
+                ContentPart::Citation(citation) => {
+                    Some(LanguageStreamEvent::Citation(citation.clone()))
+                }
+                _ => None,
+            }));
+        }
+        events.push(LanguageStreamEvent::Terminal(terminal_event(response)));
         self.lifecycle.record(&events)?;
         Ok(events)
     }
@@ -619,7 +649,7 @@ fn terminal_event(response: Result<LanguageResponse, LanguageCallError>) -> Stre
     }
 }
 
-fn ensure_value_limit(value: &Value, maximum: usize) -> Result<(), Error> {
+fn ensure_value_limit(value: &impl Serialize, maximum: usize) -> Result<(), Error> {
     let length = serde_json::to_vec(value)
         .map_err(|source| {
             Error::new(
@@ -735,6 +765,76 @@ mod tests {
             matches!(part, ContentPart::ToolCall(call) if call.id() == "gemini-call:10:response-1:0:1")
         }));
         assert!(matches!(decoder.finish(), Err(error) if error.kind() == ErrorKind::Protocol));
+    }
+
+    #[test]
+    fn stream_and_direct_preserve_code_parts_and_grounding() {
+        use super::super::decode_language_response;
+
+        let mut decoder = decoder();
+        let code = json!({"executableCode": {"language": "PYTHON", "code": "print(2 + 2)"}, "thoughtSignature": "c2ln"});
+        let result = json!({"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "4\n"}});
+        let chunks = json!([{"web": {"uri": "https://example.test", "title": "Example"}}, {"web": {"uri": "https://example.test"}}]);
+        let supports = json!([{"groundingChunkIndices": [0]}]);
+        let usage = json!({"totalTokenCount": 12});
+        let frames = [
+            json!({"candidates": [{"content": {"role": "model", "parts": [code]}, "groundingMetadata": {"groundingChunks": chunks}}]}),
+            json!({"candidates": [{"content": {"role": "model", "parts": [result, {"text": "4"}]}, "finishReason": "STOP", "groundingMetadata": {"groundingSupports": supports}}]}),
+            json!({"usageMetadata": usage}),
+        ];
+        let events: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| decoder.decode(&frame.to_string()).unwrap())
+            .collect();
+        let native = events
+            .iter()
+            .filter_map(|event| match event {
+                LanguageStreamEvent::ProviderOpaque(item) => Some(item),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(native.len(), 2);
+        assert_eq!(native[0].data(), &code);
+        assert_eq!(native[1].data(), &result);
+        for item in native {
+            assert_eq!(item.provenance().scope(), &decoder.scope);
+            assert_eq!(item.provenance().model(), &decoder.requested_model);
+        }
+        assert!(events.iter().all(|event| event.terminal().is_none()));
+
+        let settled = decoder.finish().unwrap();
+        let [
+            LanguageStreamEvent::Citation(citation),
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }),
+        ] = settled.as_slice()
+        else {
+            panic!("expected one deduplicated citation and one terminal");
+        };
+        assert_eq!(citation.title.as_deref(), Some("Example"));
+        assert_eq!(response.output_text().as_deref(), Some("4"));
+        assert_eq!(response.usage().total_tokens, UsageValue::Known(12));
+        assert!(response.warnings().is_empty());
+        let direct_body = json!({"candidates": [{"index": 0, "content": {"role": "model", "parts": [code, result, {"text": "4"}]}, "finishReason": "STOP", "groundingMetadata": {"groundingChunks": chunks, "groundingSupports": supports}}], "usageMetadata": usage});
+        let direct = decode_language_response(
+            direct_body.to_string().as_bytes(),
+            &decoder.scope,
+            &decoder.requested_model,
+        )
+        .unwrap();
+        assert_eq!(response.as_ref(), direct.portable().unwrap());
+    }
+
+    #[test]
+    fn stream_bounds_grounding_metadata_across_frames() {
+        let mut decoder = decoder();
+        let large = "x".repeat(MAX_STREAM_METADATA_BYTES / 2);
+        let first = json!({"candidates": [{"groundingMetadata": {"firstField": large}}]});
+        let second = json!({"candidates": [{"groundingMetadata": {"secondField": large}}]});
+        decoder.decode(&first.to_string()).unwrap();
+        assert_eq!(
+            decoder.decode(&second.to_string()).unwrap_err().kind(),
+            ErrorKind::ResponseLimit,
+        );
     }
 
     #[test]

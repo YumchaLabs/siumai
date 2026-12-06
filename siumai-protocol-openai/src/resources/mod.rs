@@ -4,12 +4,18 @@
 //! protocol crate owns their JSON shapes while the provider crate owns HTTP
 //! execution, authentication, validation, and replay policy.
 
+mod batches;
 mod common;
 mod conversations;
 mod files;
 pub(crate) mod skills;
 mod vector_stores;
 
+pub use batches::{
+    OpenAiBatch, OpenAiBatchCompletionWindow, OpenAiBatchCreateRequest, OpenAiBatchEndpoint,
+    OpenAiBatchError, OpenAiBatchErrors, OpenAiBatchInputTokenDetails,
+    OpenAiBatchOutputTokenDetails, OpenAiBatchRequestCounts, OpenAiBatchStatus, OpenAiBatchUsage,
+};
 pub use common::{OpenAiCursorPage, OpenAiListOrder, OpenAiMetadata, OpenAiResourceCodecError};
 pub use conversations::{
     OpenAiConversation, OpenAiConversationCreateRequest, OpenAiConversationDeleted,
