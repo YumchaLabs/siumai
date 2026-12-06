@@ -272,7 +272,23 @@ async fn download_audio(
     if let Some(max_bytes) = max_bytes {
         download_options = download_options.with_max_bytes(max_bytes);
     }
-    downloader.download_public_url(url, download_options).await
+    let model_limit_tighter = max_bytes.is_some_and(|limit| {
+        limit <= siumai_transport::TransportLimits::default().max_response_bytes
+    });
+    downloader
+        .download_public_url(url, download_options)
+        .await
+        .map_err(|error| {
+            if model_limit_tighter && error.kind() == crate::ErrorKind::ResponseLimit {
+                Error::new(
+                    crate::ErrorKind::LimitExceeded,
+                    "transcription audio exceeds model byte limit",
+                )
+                .with_source(error)
+            } else {
+                error
+            }
+        })
 }
 
 #[cfg(all(test, feature = "transport"))]

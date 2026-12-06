@@ -1234,18 +1234,16 @@ async fn transcribe_audio_url_enforces_model_max_bytes_and_decodes_percent_encod
     use siumai::testing::MockTranscriptionModel;
 
     let limited = MockTranscriptionModel::new()
-        .with_limits(TranscriptionLimits {
+        .with_limits(siumai::TranscriptionLimits {
             max_audio_bytes: Some(2),
+            ..Default::default()
         })
         .with_text("should-not-run");
     let err = transcribe(limited.clone())
         .audio_url("audio/wav", "data:audio/wav;base64,QUJDRA==")
         .await
         .unwrap_err();
-    assert!(matches!(
-        err.kind(),
-        siumai::ErrorKind::InvalidInput | siumai::ErrorKind::ResourceLimit
-    ));
+    assert_eq!(err.kind(), siumai::ErrorKind::LimitExceeded);
     assert_eq!(limited.call_count(), 0);
 
     let pct_mock = MockTranscriptionModel::new().with_text("decoded");
@@ -1254,7 +1252,7 @@ async fn transcribe_audio_url_enforces_model_max_bytes_and_decodes_percent_encod
         .await
         .unwrap();
     assert_eq!(res.text, "decoded");
-    assert_eq!(pct_mock.recorded_requests()[0].audio.as_ref(), &[0xfb]);
+    assert_eq!(pct_mock.recorded_requests()[0].audio().as_ref(), &[0xfb]);
 }
 
 #[cfg(all(feature = "runtime", feature = "macros"))]

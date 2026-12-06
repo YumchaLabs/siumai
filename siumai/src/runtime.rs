@@ -2,8 +2,8 @@
 
 pub use siumai_runtime::{
     Agent, AgentBuilder, AgentConfigError, ArrayElementExtractor, BudgetError, BudgetKind,
-    Conversation, FinishEvent, GenerateTextCall, GenerateTextResult, IntoTool, LazyModel,
-    ModelSource, ModelTarget, OnFinishFn, OnStepFinishFn, Output, OutputDescriptor,
+    Conversation, ConversationError, FinishEvent, GenerateTextCall, GenerateTextResult, IntoTool,
+    LazyModel, ModelSource, ModelTarget, OnFinishFn, OnStepFinishFn, Output, OutputDescriptor,
     OutputDescriptorError, OutputMode, OutputSchemaValidator, PrepareStepContext, PrepareStepFn,
     PrepareStepResult, PreparedWireSchema, RepairPolicy, RunBudget, RunBudgetBuilder, RunEvent,
     RunReport, RunStopReason, RunStream, RunTerminal, RunTimeoutKind, RunTimeouts, Runtime,

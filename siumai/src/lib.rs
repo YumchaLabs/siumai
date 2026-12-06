@@ -119,10 +119,10 @@ pub use self::selectors::{xai, xai_image, xai_speech, xai_transcription};
 // Re-export high-level runtime primitives & `#[tool]` macro directly at crate root.
 #[cfg(feature = "runtime")]
 pub use self::runtime::{
-    Agent, AgentBuilder, BudgetError, Conversation, FinishEvent, GenerateTextCall,
-    GenerateTextResult, IntoTool, LazyModel, ModelSource, ModelTarget, Output, OutputMode,
-    PrepareStepContext, PrepareStepResult, RepairPolicy, RunBudget, RunBudgetBuilder, RunTimeouts,
-    Runtime, RuntimeBuilder, RuntimeConfigError, SchemaDialect, SmoothChunking,
+    Agent, AgentBuilder, BudgetError, Conversation, ConversationError, FinishEvent,
+    GenerateTextCall, GenerateTextResult, IntoTool, LazyModel, ModelSource, ModelTarget, Output,
+    OutputMode, PrepareStepContext, PrepareStepResult, RepairPolicy, RunBudget, RunBudgetBuilder,
+    RunTimeouts, Runtime, RuntimeBuilder, RuntimeConfigError, SchemaDialect, SmoothChunking,
     SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StopWhen, StreamPart, StreamText,
     StreamTextCall, Tool, ToolContext, ToolOutput, generate_object, generate_text,
     smooth_text_stream, stream_object, stream_text,

@@ -28,12 +28,12 @@ pub use crate::{
 
 #[cfg(feature = "runtime")]
 pub use crate::runtime::{
-    Agent, AgentBuilder, Conversation, FinishEvent, GenerateTextCall, GenerateTextResult, IntoTool,
-    LazyModel, ModelSource, Output, OutputMode, PrepareStepContext, PrepareStepResult,
-    RepairPolicy, RunBudget, RunTimeouts, Runtime, SchemaDialect, SmoothChunking,
-    SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StopWhen, StreamPart, StreamText,
-    StreamTextCall, Tool, ToolContext, ToolOutput, generate_object, generate_text,
-    smooth_text_stream, stream_object, stream_text,
+    Agent, AgentBuilder, Conversation, ConversationError, FinishEvent, GenerateTextCall,
+    GenerateTextResult, IntoTool, LazyModel, ModelSource, Output, OutputMode, PrepareStepContext,
+    PrepareStepResult, RepairPolicy, RunBudget, RunTimeouts, Runtime, SchemaDialect,
+    SmoothChunking, SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StopWhen,
+    StreamPart, StreamText, StreamTextCall, Tool, ToolContext, ToolOutput, generate_object,
+    generate_text, smooth_text_stream, stream_object, stream_text,
 };
 
 #[cfg(feature = "macros")]
