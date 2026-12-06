@@ -49,6 +49,7 @@ fn gemini_part() -> OpaqueProviderItem {
 fn decodes_all_message_roles_and_multimodal_content_with_tool_history() {
     let body = br#"{
         "model":"future:chat", "stream":true,"stream_options":{"include_usage":true},
+        "store":false, "parallel_tool_calls":false,
         "messages":[
             {"role":"system","content":"System"},
             {"role":"developer","content":[{"type":"text","text":"Developer"}]},
@@ -72,6 +73,8 @@ fn decodes_all_message_roles_and_multimodal_content_with_tool_history() {
     let decoded = decode_chat_completions_request(body).unwrap();
     assert_eq!(decoded.model.as_str(), "future:chat");
     assert!(decoded.stream && decoded.include_usage);
+    assert_eq!(decoded.store, Some(false));
+    assert_eq!(decoded.parallel_tool_calls, Some(false));
     assert!(!format!("{decoded:?}").contains("PRIVATE_"));
     let request = &decoded.request;
     let roles: Vec<_> = request
@@ -142,6 +145,8 @@ fn preserves_inbound_strictness_and_refusal_when_openai_request_is_reencoded() {
     .unwrap();
     let request = &decoded.request;
     assert!(!decoded.stream && !decoded.include_usage);
+    assert_eq!(decoded.store, None);
+    assert_eq!(decoded.parallel_tool_calls, None);
     assert_eq!(request.generation.max_output_tokens, Some(20));
     assert_eq!(request.generation.stop_sequences, ["end"]);
     assert_eq!(
@@ -230,6 +235,74 @@ fn enforces_chat_body_and_decoded_media_byte_limits() {
     assert_eq!(
         decode_chat_completions_request(&body).unwrap_err().kind(),
         ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn chat_rejects_excess_array_elements_before_deserializing_their_payloads() {
+    let mut messages = vec![json!({"role":"user","content":"x"}); 1024];
+    messages.push(json!("invalid message"));
+    for body in [
+        json!({"model":"m","messages":messages}),
+        json!({"model":"m","messages":[{"role":"user","content":vec![json!({"type":"text","text":"x"}); 4097]}]}),
+        json!({"model":"m","messages":[{"role":"user","content":"x"}],"tools":vec![json!({"type":"function","function":{"name":"lookup"}}); 129]}),
+    ] {
+        let error =
+            decode_chat_completions_request(&serde_json::to_vec(&body).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.message(),
+            "OpenAI request exceeded an item count limit"
+        );
+    }
+}
+
+#[test]
+fn chat_tool_results_require_an_earlier_unanswered_call() {
+    let call = json!({"role":"assistant","tool_calls":[
+        {"type":"function","id":"call_1","function":{"name":"lookup","arguments":"{}"}}
+    ]});
+    let result = json!({"role":"tool","tool_call_id":"call_1","content":"ok"});
+    let orphan = json!({"role":"tool","tool_call_id":"call_unknown","content":"ok"});
+    for messages in [
+        vec![result.clone(), call.clone()],
+        vec![call.clone(), orphan],
+        vec![call, result.clone(), result],
+    ] {
+        let body = json!({"model":"m","messages":messages});
+        let error =
+            decode_chat_completions_request(&serde_json::to_vec(&body).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.message().contains("function call"));
+    }
+}
+
+#[test]
+fn chat_media_urls_require_valid_http_syntax() {
+    for url in [
+        "https://exam\tple.test/image.png",
+        "https://example.test/im\nage.png",
+        "https://example.test/image.png?q=\u{0085}",
+        "https://example.test:70000/image.png",
+        "https://[invalid]/image.png",
+        "https://example.test/image%2Q.png",
+        "ftp://example.test/image.png",
+    ] {
+        let body = json!({"model":"m","messages":[{"role":"user","content":[{
+            "type":"image_url","image_url":{"url":url}
+        }]}]});
+        let error =
+            decode_chat_completions_request(&serde_json::to_vec(&body).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{url:?}");
+    }
+    let url = "HTTPS://[2001:db8::1]:443/image%20file.png?signature=a%2Bb%3D#view";
+    let body = json!({"model":"m","messages":[{"role":"user","content":[{
+        "type":"image_url","image_url":{"url":url}
+    }]}]});
+    let decoded = decode_chat_completions_request(&serde_json::to_vec(&body).unwrap()).unwrap();
+    assert!(
+        matches!(decoded.request.messages[0].content()[0].content(), ContentPart::Media(media)
+        if matches!(&media.data, MediaData::Url(actual) if actual == url))
     );
 }
 

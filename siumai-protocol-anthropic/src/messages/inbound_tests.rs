@@ -6,8 +6,9 @@ use siumai_core::{
 };
 
 use super::{
-    CacheControl, CacheTtl, DecodedMessagesRequest, MAX_INBOUND_REQUEST_BYTES,
-    MessagesServiceTierPreference, ThinkingConfig, ThinkingDisplay, decode_messages_request,
+    CacheControl, CacheTtl, CustomToolConstraints, DecodedMessagesRequest,
+    MAX_INBOUND_REQUEST_BYTES, MessagesRequestOptions, MessagesServiceTierPreference,
+    ThinkingConfig, ThinkingDisplay, decode_messages_request, encode_request,
 };
 
 fn request(messages: Value) -> Value {
@@ -136,6 +137,34 @@ fn image_and_document_sources_project_to_ordered_media_and_text() {
 }
 
 #[test]
+fn media_urls_reject_raw_controls_and_malformed_syntax() {
+    for url in [
+        "https://exam\tple.test/image.png",
+        "https://example.test/im\nage.png",
+        "https://example.test/image.png?q=\u{0085}",
+        "https://example.test:70000/image.png",
+        "https://[invalid]/image.png",
+        "https://example.test/image%2Q.png",
+        "https:///example.test/image.png",
+    ] {
+        assert_error(
+            &user_content(json!([{
+                "type":"image", "source":{"type":"url", "url":url}
+            }])),
+            ErrorKind::InvalidInput,
+        );
+    }
+    let url = "HTTPS://[2001:db8::1]:443/file%20name.pdf?signature=a%2Bb%3D#view";
+    let decoded = decode(&user_content(json!([{
+        "type":"document", "source":{"type":"url", "url":url}
+    }])));
+    assert!(
+        matches!(decoded.request.messages[0].content()[0].content(), ContentPart::Media(media)
+        if matches!(&media.data, MediaData::Url(actual) if actual == url))
+    );
+}
+
+#[test]
 fn result_blocks_resolve_call_names_and_split_from_user_content() {
     let image = json!({"type":"image", "source":{"type":"base64", "media_type":"image/jpeg", "data":"/9j/"}});
     let failed = json!([{"type":"text", "text":"camera unavailable"}, image.clone()]);
@@ -260,11 +289,73 @@ fn result_only_turns_accept_missing_content_and_reject_unmatched_or_repeated_res
             {"type":"tool_result", "tool_use_id":"toolu_1", "content":"done"}
         ]}),
     ]);
-    let decoded = decode(&reused);
-    let ContentPart::ToolResult(result) = decoded.request.messages[3].content()[0].content() else {
-        panic!("expected tool result");
-    };
-    assert_eq!(result.name, "different_tool");
+    assert_error(&reused, ErrorKind::InvalidInput);
+}
+
+#[test]
+fn tool_history_accepts_direct_callers_and_rejects_non_direct_callers() {
+    let mut body = request(json!([{"role":"assistant", "content":[{
+        "type":"tool_use", "id":"toolu_1", "name":"lookup", "input":{}, "caller":{"type":"direct"}
+    }]}]));
+    let decoded = decode(&body);
+    assert!(
+        matches!(decoded.request.messages[0].content()[0].content(), ContentPart::ToolCall(call)
+        if call.id() == "toolu_1" && matches!(call.owner(), siumai_core::ExecutionOwner::Local))
+    );
+    for kind in ["code_execution_20260120", "PRIVATE_CALLER"] {
+        body["messages"][0]["content"][0]["caller"] = json!({"type":kind,"tool_id":"PRIVATE_ID"});
+        assert_error(&body, ErrorKind::Unsupported);
+    }
+    body["messages"][0]["content"][0]["caller"] = json!({"type":"direct","tool_id":"PRIVATE_ID"});
+    assert_error(&body, ErrorKind::InvalidInput);
+}
+
+#[test]
+fn custom_tool_constraints_and_disabled_parallelism_are_preserved() {
+    let mut body = user_content(json!("Question"));
+    body["tool_choice"] = json!({"type":"auto", "disable_parallel_tool_use":true});
+    body["tools"] = json!([
+        {"name":"lookup", "input_schema":{"type":"object"}, "strict":true, "allowed_callers":["direct"]},
+        {"name":"fallback", "input_schema":{"type":"object"}, "strict":false}
+    ]);
+    let decoded = decode(&body);
+    assert_eq!(decoded.disable_parallel_tool_use, Some(true));
+    for (tool, expected) in decoded.request.tools.iter().zip([
+        CustomToolConstraints {
+            strict: Some(true),
+            direct_only: true,
+        },
+        CustomToolConstraints {
+            strict: Some(false),
+            direct_only: false,
+        },
+    ]) {
+        assert_eq!(
+            tool.annotations()
+                .decode::<CustomToolConstraints>()
+                .unwrap(),
+            Some(expected)
+        );
+    }
+    let encoded = encode_request(
+        &decoded.model,
+        &decoded.request,
+        &MessagesRequestOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(encoded["tools"][0]["strict"], true);
+    assert_eq!(encoded["tools"][0]["allowed_callers"], json!(["direct"]));
+    assert_eq!(encoded["tools"][1]["strict"], false);
+
+    body["tool_choice"]["disable_parallel_tool_use"] = json!(false);
+    assert_eq!(decode(&body).disable_parallel_tool_use, Some(false));
+    for callers in [
+        json!(["code_execution_20260120"]),
+        json!(["direct", "PRIVATE_CALLER"]),
+    ] {
+        body["tools"][0]["allowed_callers"] = callers;
+        assert_error(&body, ErrorKind::Unsupported);
+    }
 }
 
 #[test]
@@ -394,10 +485,36 @@ fn assistant_thinking_keeps_portable_text_and_checks_replay_fields() {
 }
 
 #[test]
+fn zero_max_tokens_uses_the_non_generating_messages_rules() {
+    let mut body = user_content(json!("Cache this prompt"));
+    body["max_tokens"] = json!(0);
+    let decoded = decode(&body);
+    assert_eq!(decoded.max_tokens, 0);
+    assert_eq!(decoded.request.generation.max_output_tokens, Some(0));
+    body["thinking"] = json!({"type":"disabled"});
+    assert_eq!(decode(&body).thinking, Some(ThinkingConfig::Disabled));
+    body["tools"] = json!([{"name":"lookup", "input_schema":{"type":"object"}}]);
+    for (field, constraint) in [
+        ("stream", json!(true)),
+        ("thinking", json!({"type":"enabled", "budget_tokens":1024})),
+        ("thinking", json!({"type":"adaptive"})),
+        ("tool_choice", json!({"type":"any"})),
+        ("tool_choice", json!({"type":"tool", "name":"lookup"})),
+        (
+            "output_config",
+            json!({"format":{"type":"json_schema", "schema":{"type":"object"}}}),
+        ),
+    ] {
+        let mut invalid = body.clone();
+        invalid[field] = constraint;
+        assert_error(&invalid, ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
 fn malformed_and_unsupported_requests_use_sanitized_errors() {
     for (key, value) in [
         ("model", json!(" PRIVATE_MODEL")),
-        ("max_tokens", json!(0)),
         ("max_tokens", json!(-1)),
         ("max_tokens", json!(1.5)),
         ("messages", json!([])),

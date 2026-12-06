@@ -153,7 +153,7 @@ fn decodes_string_input_and_redacts_typed_metadata() {
 #[test]
 fn decodes_multimodal_history_function_calls_results_and_reasoning() {
     let decoded = decode_responses_request(br#"{
-        "model":"m","input":[
+        "model":"m","previous_response_id":"resp_prior","input":[
             {"role":"system","content":"s"},
             {"role":"developer","content":[{"type":"input_text","text":"d"}]},
             {"type":"message","role":"user","content":[
@@ -266,6 +266,31 @@ fn responses_input_defaults_and_reencodes_refusal_and_strictness() {
 }
 
 #[test]
+fn responses_tool_outputs_without_local_calls_require_continuation() {
+    let mut body = json!({"model":"m","input":[
+        {"type":"function_call_output","call_id":"call_prior","output":"ok"}
+    ]});
+    for continuation in [Value::Null, json!(" ")] {
+        body["previous_response_id"] = continuation;
+        let error = decode_responses_request(&serde_json::to_vec(&body).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    body["previous_response_id"] = json!("resp_prior");
+    let decoded = decode_responses_request(&serde_json::to_vec(&body).unwrap()).unwrap();
+    assert!(
+        matches!(decoded.request.messages[0].content()[0].content(), ContentPart::ToolResult(result)
+        if result.call_id == "call_prior" && result.name.is_empty())
+    );
+    body["input"] = json!(vec![body["input"][0].clone(); 2]);
+    assert_eq!(
+        decode_responses_request(&serde_json::to_vec(&body).unwrap())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn rejects_unportable_or_malformed_responses_input_without_echoing_values() {
     for (body, expected) in [
         (
@@ -342,14 +367,21 @@ fn bounds_responses_request_bytes_json_depth_and_counts() {
     let text = format!(r#"quoted \" {}"#, "[".repeat(150));
     let encoded = serde_json::to_vec(&json!({"model":"m","input":text})).unwrap();
     assert!(decode_responses_request(&encoded).is_ok());
+    let mut input = vec![json!({"role":"user","content":"x"}); 1024];
+    input.push(json!("invalid item"));
     for body in [
-        json!({"model":"m","input":vec![json!({"role":"user","content":"x"});1025]}),
+        json!({"model":"m","input":input}),
         json!({"model":"m","input":"Hello","tools":vec![json!({"type":"function","name":"lookup"});129]}),
         json!({"model":"m","input":[{"role":"user","content":vec![json!({"type":"input_text","text":"x"});4097]}]}),
+        json!({"model":"m","input":[{"type":"reasoning","summary":vec![json!({"type":"summary_text","text":"x"});4097]}]}),
+        json!({"model":"m","input":[{"type":"function_call_output","call_id":"call_prior","output":vec![json!({"type":"input_text","text":"x"});4097]}]}),
     ] {
         let error = decode_responses_request(&serde_json::to_vec(&body).unwrap()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert!(error.message().contains("count"));
+        assert_eq!(
+            error.message(),
+            "OpenAI request exceeded an item count limit"
+        );
     }
 }
 
@@ -651,6 +683,62 @@ fn responses_sse_round_trips_anthropic_and_gemini_companions_tool_calls_and_anno
 }
 
 #[test]
+fn late_citations_follow_the_authoritative_text_item_after_reconciliation() {
+    let mut encoder = ResponsesSseEncoder::new();
+    let mut frames = encoder.encode(&started()).unwrap();
+    for (id, text) in [("first", "One"), ("second", "Two")] {
+        for event in [
+            LanguageStreamEvent::TextStart { id: id.to_owned() },
+            LanguageStreamEvent::TextDelta {
+                id: id.to_owned(),
+                delta: text.to_owned(),
+            },
+            LanguageStreamEvent::TextEnd { id: id.to_owned() },
+        ] {
+            frames.extend(encoder.encode(&event).unwrap());
+        }
+    }
+    let source = citation();
+    assert!(
+        encoder
+            .encode(&LanguageStreamEvent::Citation(source.clone()))
+            .unwrap()
+            .is_empty()
+    );
+    frames.extend(
+        encoder
+            .encode(&terminal(completed(vec![
+                ContentPart::text("Two"),
+                ContentPart::text("One"),
+                ContentPart::Citation(source),
+            ])))
+            .unwrap(),
+    );
+
+    let wire = wire_frames(&frames);
+    let annotations: Vec<_> = wire
+        .iter()
+        .filter(|(kind, _, _)| *kind == "response.output_text.annotation.added")
+        .collect();
+    assert_eq!(annotations.len(), 1);
+    assert_eq!(annotations[0].2["output_index"], 0);
+    let output = &wire.last().unwrap().2["response"]["output"];
+    assert_eq!(output[0]["content"][0]["text"], "One");
+    assert_eq!(
+        output[0]["content"][0]["annotations"],
+        json!([annotations[0].2["annotation"]])
+    );
+    assert_eq!(output[1]["content"][0]["annotations"], json!([]));
+    assert_eq!(
+        round_trip(&frames)
+            .iter()
+            .filter(|event| matches!(event, LanguageStreamEvent::Citation(_)))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn incomplete_responses_stream_never_promotes_an_unconfirmed_function_call() {
     let mut encoder = ResponsesSseEncoder::new();
     let mut frames = Vec::new();
@@ -795,6 +883,63 @@ fn failed_responses_stream_preserves_partial_content_and_redacts_error_diagnosti
         matches!(events.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial: Some(partial) }))
         if error.kind() == ErrorKind::RateLimited && partial.output_text().as_deref() == Some("visible"))
     );
+}
+
+#[test]
+fn terminal_only_partial_items_are_incomplete_on_failure_and_cancellation() {
+    let partial = PartialLanguageOutput::new(
+        vec![
+            PartialLanguageOutputPart::Text {
+                text: "visible".to_owned(),
+            },
+            PartialLanguageOutputPart::Reasoning {
+                text: "summary".to_owned(),
+            },
+        ],
+        Usage::default(),
+    )
+    .unwrap();
+    for (terminal, expected) in [
+        (
+            StreamTerminal::Failed {
+                error: Error::new(ErrorKind::Provider, "failed"),
+                partial: Some(partial.clone()),
+            },
+            "response.failed",
+        ),
+        (
+            StreamTerminal::Cancelled {
+                reason: "cancelled".to_owned(),
+                partial: Some(partial),
+            },
+            "response.cancelled",
+        ),
+    ] {
+        let frames = ResponsesSseEncoder::new()
+            .encode(&LanguageStreamEvent::Terminal(terminal))
+            .unwrap();
+        let wire = wire_frames(&frames);
+        let last = wire.last().unwrap();
+        assert_eq!(last.0, expected);
+        let output = last.2["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        for (index, item) in output.iter().enumerate() {
+            assert_eq!(item["status"], "incomplete");
+            let done = wire
+                .iter()
+                .find(|(kind, _, value)| {
+                    *kind == "response.output_item.done" && value["output_index"] == index
+                })
+                .unwrap();
+            assert_eq!(&done.2["item"], item);
+        }
+        assert!(
+            round_trip(&frames)
+                .last()
+                .and_then(LanguageStreamEvent::terminal)
+                .is_some()
+        );
+    }
 }
 
 #[test]

@@ -1241,6 +1241,31 @@ fn openai_refusal_with_stop_projects_to_anthropic_refusal() {
 }
 
 #[test]
+fn tool_use_termination_requires_a_projected_tool_block_in_json_and_sse() {
+    for parts in [
+        vec![ContentPart::Reasoning {
+            text: "summary".into(),
+        }],
+        vec![ContentPart::text("text only")],
+    ] {
+        let response = response(parts, tools());
+        let mode = MessagesProjectionMode::CrossProtocol;
+        assert_eq!(
+            encode_messages_response_with_mode(&response, &model(), mode)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        let mut encoder = MessagesSseEncoder::with_mode(mode);
+        assert_eq!(
+            encoder.encode(&complete(response)).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert!(!encoder.terminal_seen());
+    }
+}
+
+#[test]
 fn terminal_requires_every_published_tool_call_in_order() {
     let first = call();
     let second = ToolCall::local("toolu_2", first.name(), json!({})).unwrap();

@@ -855,6 +855,11 @@ impl<'a> ResponseContent<'a> {
             bytes = content_size(bytes, block.len())?;
             blocks.push(block);
         }
+        if stop_reason == "tool_use" && tool_ids.is_empty() {
+            return Err(unsupported(
+                "Anthropic Messages tool_use termination requires a visible tool call",
+            ));
+        }
         Ok(Self {
             blocks,
             stop_reason,

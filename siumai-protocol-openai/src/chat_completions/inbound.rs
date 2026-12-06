@@ -1,4 +1,7 @@
 //! Inbound OpenAI Chat Completions request projection.
+//!
+//! Request fields follow the [Chat Completions API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+//! (checked 2026-12-07).
 
 use std::fmt;
 
@@ -10,18 +13,22 @@ use siumai_core::{
 };
 
 use crate::inbound::{
-    MAX_CONTENT_PARTS, MAX_FUNCTION_TOOLS, MAX_INPUT_ITEMS, ToolHistory, array, check_count,
-    decode_base64, decode_body, file, function_tool, image, invalid, message_role, model, object,
-    reasoning_effort, refusal_part, required, required_string, string, structured_output,
-    text_output, tool_choice, unsupported, validate_request,
+    ContentWire, MAX_FUNCTION_TOOLS, MAX_INPUT_ITEMS, TextOrArray, ToolHistory, decode_base64,
+    decode_body, deserialize_array, deserialize_optional_array, file, function_tool, image,
+    invalid, message_role, model, object, reasoning_effort, refusal_part, required,
+    required_string, structured_output, text_output, tool_choice, unsupported, validate_request,
 };
 
-/// One decoded Chat Completions request and its streaming controls.
+/// One decoded Chat Completions request and its OpenAI-specific controls.
 pub struct DecodedChatCompletionsRequest {
     pub model: ModelId,
     pub request: LanguageRequest,
     pub stream: bool,
     pub include_usage: bool,
+    /// Explicit output storage preference, if supplied by the caller.
+    pub store: Option<bool>,
+    /// Explicit parallel function calling preference, if supplied by the caller.
+    pub parallel_tool_calls: Option<bool>,
 }
 
 impl fmt::Debug for DecodedChatCompletionsRequest {
@@ -39,9 +46,16 @@ impl fmt::Debug for DecodedChatCompletionsRequest {
 #[derive(Deserialize)]
 struct RequestWire {
     model: String,
+    #[serde(deserialize_with = "deserialize_array::<_, _, MAX_INPUT_ITEMS>")]
     messages: Vec<MessageWire>,
     stream: Option<bool>,
     stream_options: Option<StreamOptionsWire>,
+    store: Option<bool>,
+    parallel_tool_calls: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_array::<_, _, MAX_FUNCTION_TOOLS>"
+    )]
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
     response_format: Option<Value>,
@@ -50,7 +64,7 @@ struct RequestWire {
     max_tokens: Option<u64>,
     temperature: Option<f64>,
     top_p: Option<f64>,
-    stop: Option<Value>,
+    stop: Option<TextOrArray<String, 4>>,
     seed: Option<u64>,
     n: Option<u64>,
     modalities: Option<Vec<String>>,
@@ -73,9 +87,13 @@ struct StreamOptionsWire {
 #[derive(Deserialize)]
 struct MessageWire {
     role: String,
-    content: Option<Value>,
+    content: Option<ContentWire>,
     name: Option<String>,
     tool_call_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_array::<_, _, MAX_FUNCTION_TOOLS>"
+    )]
     tool_calls: Option<Vec<super::wire::ToolCallWire>>,
     refusal: Option<String>,
     reasoning_content: Option<String>,
@@ -86,8 +104,8 @@ struct MessageWire {
 /// Decode a single-choice Chat Completions request with portable message and tool semantics.
 ///
 /// Inline image, audio, and file payloads are decoded under a byte limit. A file ID or assistant
-/// audio reference requires native resource handling. Tool results use the matching function name
-/// from the supplied history when available.
+/// audio reference requires native resource handling. Each tool result must match a preceding
+/// unanswered function call in the supplied history.
 ///
 /// ```
 /// use siumai_protocol_openai::chat_completions::decode_chat_completions_request;
@@ -97,6 +115,8 @@ struct MessageWire {
 /// )?;
 /// assert_eq!(decoded.model.as_str(), "gateway-model");
 /// assert!(!decoded.stream);
+/// assert_eq!(decoded.store, None);
+/// assert_eq!(decoded.parallel_tool_calls, None);
 /// # Ok::<(), siumai_core::Error>(())
 /// ```
 pub fn decode_chat_completions_request(
@@ -104,7 +124,6 @@ pub fn decode_chat_completions_request(
 ) -> Result<DecodedChatCompletionsRequest, Error> {
     let wire: RequestWire = decode_body(body)?;
     let model = model(wire.model)?;
-    check_count(wire.messages.len(), MAX_INPUT_ITEMS)?;
     if wire.messages.is_empty() || wire.n == Some(0) {
         return Err(invalid(
             "Chat Completions requires messages and at least one choice",
@@ -136,7 +155,7 @@ pub fn decode_chat_completions_request(
             "Chat Completions request provided conflicting token limits",
         ));
     }
-    let mut history = ToolHistory::default();
+    let mut history = ToolHistory::new(false);
     let messages = wire
         .messages
         .into_iter()
@@ -147,12 +166,11 @@ pub fn decode_chat_completions_request(
         max_output_tokens: wire.max_completion_tokens.or(wire.max_tokens),
         temperature: wire.temperature,
         top_p: wire.top_p,
-        stop_sequences: wire
-            .stop
-            .as_ref()
-            .map(stop_sequences)
-            .transpose()?
-            .unwrap_or_default(),
+        stop_sequences: match wire.stop {
+            Some(TextOrArray::Text(stop)) => vec![stop],
+            Some(TextOrArray::Array(stops)) => stops,
+            None => Vec::new(),
+        },
         seed: wire.seed,
         reasoning: wire
             .reasoning_effort
@@ -160,9 +178,7 @@ pub fn decode_chat_completions_request(
             .map(reasoning_effort)
             .transpose()?,
     };
-    let tools = wire.tools.unwrap_or_default();
-    check_count(tools.len(), MAX_FUNCTION_TOOLS)?;
-    for tool in tools {
+    for tool in wire.tools.unwrap_or_default() {
         let fields = object(&tool)?;
         if required_string(fields, "type")? != "function" {
             return Err(unsupported(
@@ -190,17 +206,9 @@ pub fn decode_chat_completions_request(
             .stream_options
             .and_then(|value| value.include_usage)
             .unwrap_or(false),
+        store: wire.store,
+        parallel_tool_calls: wire.parallel_tool_calls,
     })
-}
-
-fn stop_sequences(value: &Value) -> Result<Vec<String>, Error> {
-    if let Some(stop) = value.as_str() {
-        return Ok(vec![stop.to_owned()]);
-    }
-    array(value, 4)?
-        .iter()
-        .map(|value| string(value).map(str::to_owned))
-        .collect()
 }
 
 fn decode_message(wire: MessageWire, history: &mut ToolHistory) -> Result<Message, Error> {
@@ -224,7 +232,6 @@ fn decode_message(wire: MessageWire, history: &mut ToolHistory) -> Result<Messag
             .ok_or_else(|| invalid("Chat Completions tool message omitted its call ID"))?;
         let content = wire
             .content
-            .as_ref()
             .ok_or_else(|| invalid("Chat Completions tool message omitted its content"))?;
         return Ok(Message::tool_result(history.result(
             call_id,
@@ -237,9 +244,9 @@ fn decode_message(wire: MessageWire, history: &mut ToolHistory) -> Result<Messag
             "Chat Completions tool result ID appeared on another message role",
         ));
     }
-    let mut parts = match wire.content.as_ref() {
-        Some(Value::String(text)) => vec![MessagePart::text(text)],
-        Some(value) => array(value, MAX_CONTENT_PARTS)?
+    let mut parts = match wire.content {
+        Some(TextOrArray::Text(text)) => vec![MessagePart::text(text)],
+        Some(TextOrArray::Array(parts)) => parts
             .iter()
             .map(|part| decode_part(role, part))
             .collect::<Result<_, _>>()?,
@@ -252,9 +259,7 @@ fn decode_message(wire: MessageWire, history: &mut ToolHistory) -> Result<Messag
     if let Some(text) = wire.reasoning_content {
         parts.push(MessagePart::new(ContentPart::Reasoning { text }));
     }
-    let calls = wire.tool_calls.unwrap_or_default();
-    check_count(calls.len(), MAX_FUNCTION_TOOLS)?;
-    for call in calls {
+    for call in wire.tool_calls.unwrap_or_default() {
         if call.kind != "function" {
             return Err(unsupported(
                 "only local function calls are portable in Chat Completions history",

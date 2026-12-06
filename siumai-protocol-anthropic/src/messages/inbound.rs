@@ -1,10 +1,12 @@
 //! Inbound Anthropic Messages requests.
 //!
-//! Wire shapes follow <https://platform.claude.com/docs/en/api/messages/create>
-//! and <https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls>
-//! (checked 2026-12-07).
+//! Wire shapes follow the [Messages API reference](https://platform.claude.com/docs/en/api/messages),
+//! [programmatic tool calling](https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling),
+//! and [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+//! documentation (checked 2026-12-07).
 
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -17,11 +19,11 @@ use siumai_core::{
     MessageRole, ModelId, ReasoningEffort, StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome,
     ToolResult, ToolSpec,
 };
-use url::Url;
+use url::{SyntaxViolation, Url};
 
 use super::options::MAX_TOOL_LIST;
 use super::{
-    CacheControl, CacheTtl, MessagesMetadata, MessagesRequestOptions,
+    CacheControl, CacheTtl, CustomToolConstraints, MessagesMetadata, MessagesRequestOptions,
     MessagesServiceTierPreference, OutputEffort, ThinkingConfig,
 };
 
@@ -49,6 +51,8 @@ pub struct DecodedMessagesRequest {
     pub thinking: Option<ThinkingConfig>,
     pub service_tier: Option<MessagesServiceTierPreference>,
     pub metadata_user_id: Option<String>,
+    /// Explicit `tool_choice.disable_parallel_tool_use` for the caller to honor.
+    pub disable_parallel_tool_use: Option<bool>,
 }
 
 impl fmt::Debug for DecodedMessagesRequest {
@@ -65,7 +69,8 @@ impl fmt::Debug for DecodedMessagesRequest {
 
 /// Decode the portable subset of an Anthropic `POST /v1/messages` JSON body.
 ///
-/// The decoder requires positive `max_tokens` and applies limits of 64 nested
+/// Zero-token requests are accepted for non-streaming calls without enabled or adaptive
+/// thinking, forced tool choice, or structured output. The decoder applies limits of 64 nested
 /// JSON containers, 512 turns, 256 blocks per array, 4,096 total prompt blocks,
 /// 256 tools, and 8 MiB per decoded base64 source. Text-block cache hints are
 /// retained as [`CacheControl`] content annotations. Image URLs without an
@@ -75,6 +80,11 @@ impl fmt::Debug for DecodedMessagesRequest {
 /// results precede its ordinary user content in the canonical history. Result
 /// strings become JSON strings, and arrays retain their text and image blocks
 /// as structured JSON. Failed block-array results retain the array in `details`.
+///
+/// Custom tools retain explicit strictness and direct caller restrictions in
+/// [`CustomToolConstraints`] annotations. The caller can read the parallel tool use preference
+/// from [`DecodedMessagesRequest::disable_parallel_tool_use`]. Programmatic caller allowlists and historical
+/// `tool_use` blocks with non-direct callers require native execution and are rejected.
 ///
 /// Assistant thinking becomes portable reasoning text. Signed blocks with an
 /// omitted display and redacted thinking yield empty reasoning text. The
@@ -104,11 +114,6 @@ pub fn decode_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Er
     check_json_depth(body)?;
     let ObjectWire(wire): ObjectWire<RequestWire> =
         serde_json::from_slice(body).map_err(invalid_wire)?;
-    if wire.max_tokens == 0 {
-        return Err(Error::invalid_input(
-            "Anthropic Messages max_tokens must be positive",
-        ));
-    }
     let BoundedArray(turns) = wire.messages;
     if turns.is_empty() {
         return Err(Error::invalid_input(
@@ -142,6 +147,7 @@ pub fn decode_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Er
     let mut prompt = PromptDecoder {
         messages: Vec::with_capacity(turns.len()),
         pending_calls: BTreeMap::new(),
+        seen_tool_ids: BTreeSet::new(),
         remaining_blocks: MAX_TOTAL_BLOCKS,
     };
     if let Some(system) = wire.system {
@@ -169,9 +175,13 @@ pub fn decode_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Er
         .into_iter()
         .map(decode_tool)
         .collect::<Result<_, _>>()?;
+    let disable_parallel_tool_use = wire
+        .tool_choice
+        .as_ref()
+        .and_then(|ObjectWire(choice)| choice.disable_parallel_tool_use);
     request.tool_choice = wire
         .tool_choice
-        .map(|value| decode_tool_choice(value.0))
+        .map(|choice| decode_tool_choice(choice.0))
         .transpose()?;
     request.structured_output = output
         .format
@@ -193,6 +203,7 @@ pub fn decode_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Er
         metadata_user_id: options
             .metadata()
             .map(|metadata| metadata.user_id().to_owned()),
+        disable_parallel_tool_use,
     })
 }
 
@@ -352,6 +363,7 @@ enum BlockWire {
         id: String,
         name: String,
         input: Map<String, Value>,
+        caller: Option<ObjectWire<CallerWire>>,
     },
     ToolResult {
         tool_use_id: String,
@@ -368,6 +380,18 @@ enum BlockWire {
     },
     #[serde(other)]
     Unsupported,
+}
+
+#[derive(Deserialize)]
+struct CallerWire {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, rename = "tool_id", deserialize_with = "present_field")]
+    has_tool_id: bool,
+}
+
+fn present_field<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 #[derive(Deserialize)]
@@ -417,14 +441,20 @@ enum OutputFormatWire {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ToolChoiceWire {
+struct ToolChoiceWire {
+    #[serde(rename = "type")]
+    kind: ToolChoiceKind,
+    name: Option<String>,
+    disable_parallel_tool_use: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolChoiceKind {
     Auto,
     Any,
     None,
-    Tool {
-        name: String,
-    },
+    Tool,
     #[serde(other)]
     Unsupported,
 }
@@ -434,11 +464,14 @@ struct ToolWire {
     name: String,
     description: Option<String>,
     input_schema: Map<String, Value>,
+    strict: Option<bool>,
+    allowed_callers: Option<Vec<String>>,
 }
 
 struct PromptDecoder {
     messages: Vec<Message>,
     pending_calls: BTreeMap<String, String>,
+    seen_tool_ids: BTreeSet<String>,
     remaining_blocks: usize,
 }
 
@@ -476,22 +509,39 @@ impl PromptDecoder {
                 (MessageRole::User, BlockWire::Document { source, title }) => {
                     MessagePart::new(decode_media(source.0, MediaKind::Document, title)?)
                 }
-                (MessageRole::Assistant, BlockWire::ToolUse { id, name, input }) => {
-                    let call =
-                        ToolCall::local(id, name, Value::Object(input)).map_err(|source| {
-                            Error::invalid_input("invalid Anthropic Messages tool_use")
-                                .with_source(source)
-                        })?;
-                    if call.id().trim().is_empty()
-                        || self
-                            .pending_calls
-                            .insert(call.id().to_owned(), call.name().to_owned())
-                            .is_some()
-                    {
+                (
+                    MessageRole::Assistant,
+                    BlockWire::ToolUse {
+                        id,
+                        name,
+                        input,
+                        caller,
+                    },
+                ) => {
+                    if let Some(ObjectWire(caller)) = caller {
+                        if caller.kind != "direct" {
+                            return Err(Error::unsupported(
+                                "Anthropic Messages tool_use requires a direct caller",
+                            ));
+                        }
+                        if caller.has_tool_id {
+                            return Err(Error::invalid_input(
+                                "Anthropic Messages direct caller contained a tool ID",
+                            ));
+                        }
+                    }
+                    if id.trim().is_empty() || self.seen_tool_ids.contains(&id) {
                         return Err(Error::invalid_input(
                             "empty or duplicate Anthropic Messages tool_use ID",
                         ));
                     }
+                    let call =
+                        ToolCall::local(&id, &name, Value::Object(input)).map_err(|source| {
+                            Error::invalid_input("invalid Anthropic Messages tool_use")
+                                .with_source(source)
+                        })?;
+                    self.seen_tool_ids.insert(id.clone());
+                    self.pending_calls.insert(id, name);
                     MessagePart::new(ContentPart::ToolCall(call))
                 }
                 (
@@ -663,10 +713,24 @@ fn decode_media(
                 .as_deref()
                 .is_none_or(|media_type| kind.supports(media_type)) =>
         {
-            let parsed = Url::parse(&url).map_err(|source| {
-                Error::invalid_input("invalid Anthropic Messages media URL").with_source(source)
-            })?;
-            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+            if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+                return Err(Error::invalid_input("invalid Anthropic Messages media URL"));
+            }
+            let invalid_syntax = Cell::new(false);
+            let parsed = Url::options()
+                .syntax_violation_callback(Some(&|violation| {
+                    if violation != SyntaxViolation::EmbeddedCredentials {
+                        invalid_syntax.set(true);
+                    }
+                }))
+                .parse(&url)
+                .map_err(|source| {
+                    Error::invalid_input("invalid Anthropic Messages media URL").with_source(source)
+                })?;
+            if invalid_syntax.get()
+                || !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host().is_none()
+            {
                 return Err(Error::invalid_input(
                     "Anthropic Messages media URL must be an absolute HTTP(S) URL",
                 ));
@@ -728,23 +792,50 @@ fn decode_tool(tool: Map<String, Value>) -> Result<ToolSpec, Error> {
         _ => return Err(Error::invalid_input("invalid Anthropic Messages tool type")),
     }
     let wire: ToolWire = serde_json::from_value(Value::Object(tool)).map_err(invalid_wire)?;
-    ToolSpec::new(
+    let callers = wire.allowed_callers.as_deref().unwrap_or_default();
+    if callers.iter().any(|caller| caller != "direct") {
+        return Err(Error::unsupported(
+            "Anthropic Messages custom tools require direct callers",
+        ));
+    }
+    if callers.len() > 1 {
+        return Err(Error::invalid_input(
+            "Anthropic Messages tool allowed_callers contained a duplicate caller",
+        ));
+    }
+    let tool = ToolSpec::new(
         wire.name,
         wire.description,
         Value::Object(wire.input_schema),
     )
     .map_err(|source| {
         Error::invalid_input("invalid Anthropic Messages custom tool").with_source(source)
-    })
+    })?;
+    if wire.strict.is_some() || !callers.is_empty() {
+        return tool
+            .with_provider_annotation(&CustomToolConstraints {
+                strict: wire.strict,
+                direct_only: !callers.is_empty(),
+            })
+            .map_err(|source| {
+                Error::invalid_input("could not retain Anthropic Messages tool constraints")
+                    .with_source(source)
+            });
+    }
+    Ok(tool)
 }
 
 fn decode_tool_choice(choice: ToolChoiceWire) -> Result<ToolChoice, Error> {
-    Ok(match choice {
-        ToolChoiceWire::Auto => ToolChoice::Auto,
-        ToolChoiceWire::Any => ToolChoice::Required,
-        ToolChoiceWire::None => ToolChoice::None,
-        ToolChoiceWire::Tool { name } => ToolChoice::Named { name },
-        ToolChoiceWire::Unsupported => {
+    Ok(match choice.kind {
+        ToolChoiceKind::Auto => ToolChoice::Auto,
+        ToolChoiceKind::Any => ToolChoice::Required,
+        ToolChoiceKind::None => ToolChoice::None,
+        ToolChoiceKind::Tool => ToolChoice::Named {
+            name: choice.name.ok_or_else(|| {
+                Error::invalid_input("Anthropic Messages named tool choice omitted its name")
+            })?,
+        },
+        ToolChoiceKind::Unsupported => {
             return Err(Error::unsupported(
                 "unsupported Anthropic Messages tool choice",
             ));

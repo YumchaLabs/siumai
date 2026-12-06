@@ -9,9 +9,9 @@ use siumai_core::{
 };
 
 use super::annotations::{
-    AnthropicToolReferenceKind, CacheControl, CacheTtl, MessagesAnnotationResolver,
-    MessagesFileBlock, MidConversationToolChange, MidConversationToolChangeKind,
-    NoMessagesAnnotations, file_scope_is_complete,
+    AnthropicToolReferenceKind, CacheControl, CacheTtl, CustomToolConstraints,
+    MessagesAnnotationResolver, MessagesFileBlock, MidConversationToolChange,
+    MidConversationToolChangeKind, NoMessagesAnnotations, file_scope_is_complete,
 };
 use super::native_content::{
     AnthropicHostedToolBlockRef, caller_is_replayable, inspect_hosted_tool_value,
@@ -20,7 +20,7 @@ use super::native_content::{
 use super::options::{
     AnthropicTool, McpServer, McpToolConfig, MessagesContainer, MessagesRequestOptions,
     MessagesTokenCountOptions, OutputEffort, ServerFallback, ServerFallbacks, ThinkingConfig,
-    TokenTaskBudget, UserLocation, compact_field, validate_tool_node_options,
+    TokenTaskBudget, ToolCaller, UserLocation, compact_field, validate_tool_node_options,
 };
 use super::rules::{CacheControlWireStyle, MessagesEncodingRules, MidConversationSystemEncoding};
 use super::{MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND};
@@ -1533,14 +1533,32 @@ fn encode_tools(
     tools
         .iter()
         .map(|tool| {
-            let tool_options = resolver.resolve_tool(tool.annotations())?;
+            let mut tool_options = resolver.resolve_tool(tool.annotations())?;
             let anthropic_tool = tool_options.anthropic_tool();
-            validate_tool_node_options(&tool_options, anthropic_tool)?;
             if let Some(anthropic_tool) = anthropic_tool {
+                validate_tool_node_options(&tool_options, Some(anthropic_tool))?;
                 validate_anthropic_tool_anchor(tool, anthropic_tool)?;
                 return encode_anthropic_tool(anthropic_tool, &tool_options, cache_style);
             }
 
+            if let Some(constraints) = tool
+                .annotations()
+                .decode::<CustomToolConstraints>()
+                .map_err(|source| MessagesCodecError::InvalidAnnotation {
+                    node: "custom tool",
+                    source,
+                })?
+            {
+                if tool_options.strict().is_none()
+                    && let Some(strict) = constraints.strict
+                {
+                    tool_options = tool_options.with_strict(strict);
+                }
+                if constraints.direct_only && tool_options.allowed_callers().is_empty() {
+                    tool_options = tool_options.with_allowed_callers([ToolCaller::Direct]);
+                }
+            }
+            validate_tool_node_options(&tool_options, None)?;
             encode_function_tool(tool, &tool_options, cache_style)
         })
         .collect()
