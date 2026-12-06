@@ -1,14 +1,17 @@
 use std::fmt;
 use std::sync::Arc;
 
-use chrono::NaiveDate;
 use siumai_core::{
-    ApiModeId, ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, ModelId,
-    ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileId,
-    ProtocolContractId, ProtocolId, ProviderId, ProviderProfile, ProviderScope, SpeechLimits,
-    SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim,
+    ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, ModelId, ModelLifecycle,
+    ModelOperation, PlatformId, ProfileId, ProviderId, ProviderProfile, ProviderScope,
+    SpeechLimits, SupportScope, VerificationEvidence, VerifiedFidelity,
 };
 use siumai_transport::{EndpointConfig, OfficialOrigin};
+
+use crate::internal::support::{
+    self, active_models, model_profile, protocol_evidence, provider_scope, verification_date,
+    verified_profile as build_verified_profile,
+};
 
 use super::models;
 use super::provider::ElevenLabsConfigError;
@@ -35,43 +38,34 @@ pub struct ElevenLabsProfile {
 
 impl ElevenLabsProfile {
     pub fn official() -> Result<Self, ElevenLabsConfigError> {
-        let support_scope = SupportScope::new(
+        let support_scope = support::scope(
             ProviderId::new(PROVIDER_ID)?,
             PlatformId::new("public-api")?,
             ModelFamily::Speech,
-            ProtocolId::new(PROTOCOL_ID)?,
-            ApiModeId::new(API_MODE_ID)?,
-        );
-        let transcription_support_scope = SupportScope::new(
+            PROTOCOL_ID,
+            API_MODE_ID,
+        )?;
+        let transcription_support_scope = support::scope(
             support_scope.provider().clone(),
             support_scope.platform().clone(),
             ModelFamily::Transcription,
-            ProtocolId::new(TRANSCRIPTION_PROTOCOL_ID)?,
-            ApiModeId::new(TRANSCRIPTION_API_MODE_ID)?,
-        );
+            TRANSCRIPTION_PROTOCOL_ID,
+            TRANSCRIPTION_API_MODE_ID,
+        )?;
         let endpoint_evidence = evidence(OFFICIAL_SOURCE, "elevenlabs-text-to-speech-2026-08")?;
         let model_evidence = evidence(MODEL_SOURCE, "elevenlabs-speech-models-2026-08")?;
         let transcription_evidence = evidence(
             TRANSCRIPTION_SOURCE,
             "elevenlabs-batch-transcription-2026-08",
         )?;
-        let model = |id: &str, lifecycle: ModelLifecycle| {
-            Ok(ModelProfile::new(
-                ModelId::new(id)?,
-                support_scope.clone(),
+        let model = |id: &str, lifecycle| {
+            model_profile(
+                id,
+                &support_scope,
                 [ModelOperation::SynthesizeSpeech],
                 lifecycle,
                 model_evidence.clone(),
-            )?)
-        };
-        let transcription_model = |id: &str| {
-            Ok(ModelProfile::new(
-                ModelId::new(id)?,
-                transcription_support_scope.clone(),
-                [ModelOperation::Transcribe],
-                ModelLifecycle::Active,
-                transcription_evidence.clone(),
-            )?)
+            )
         };
         let catalog = ModelCatalog::new(
             [
@@ -94,28 +88,21 @@ impl ElevenLabsProfile {
                 model(models::ELEVEN_MULTILINGUAL_V1, ModelLifecycle::Active),
             ]
             .into_iter()
-            .chain(
-                models::VERIFIED_TRANSCRIPTION
-                    .iter()
-                    .map(|model| transcription_model(model)),
-            )
+            .chain(active_models(
+                models::VERIFIED_TRANSCRIPTION,
+                &transcription_support_scope,
+                ModelOperation::Transcribe,
+                &transcription_evidence,
+            ))
             .collect::<Result<Vec<_>, ElevenLabsConfigError>>()?,
         )?;
-        let profile = ProviderProfile::verified(
+        let profile = build_verified_profile(
             ProfileId::new(PROVIDER_ID)?,
-            vec![
-                VerifiedSupportClaim::new(
-                    support_scope.clone(),
-                    VerifiedFidelity::Native,
-                    ApiStability::Stable,
-                    endpoint_evidence,
-                ),
-                VerifiedSupportClaim::new(
-                    transcription_support_scope.clone(),
-                    VerifiedFidelity::Native,
-                    ApiStability::Stable,
-                    transcription_evidence,
-                ),
+            VerifiedFidelity::Native,
+            ApiStability::Stable,
+            [
+                (support_scope.clone(), endpoint_evidence),
+                (transcription_support_scope.clone(), transcription_evidence),
             ],
             catalog,
         )?;
@@ -142,20 +129,20 @@ impl ElevenLabsProfile {
     fn generic(base_url: impl AsRef<str>, local: bool) -> Result<Self, ElevenLabsConfigError> {
         let provider = ProviderId::new(PROVIDER_ID)?;
         let platform = PlatformId::new(if local { "local" } else { "custom-endpoint" })?;
-        let support_scope = SupportScope::new(
+        let support_scope = support::scope(
             provider.clone(),
             platform.clone(),
             ModelFamily::Speech,
-            ProtocolId::new(PROTOCOL_ID)?,
-            ApiModeId::new(API_MODE_ID)?,
-        );
-        let transcription_support_scope = SupportScope::new(
+            PROTOCOL_ID,
+            API_MODE_ID,
+        )?;
+        let transcription_support_scope = support::scope(
             provider,
             platform,
             ModelFamily::Transcription,
-            ProtocolId::new(TRANSCRIPTION_PROTOCOL_ID)?,
-            ApiModeId::new(TRANSCRIPTION_API_MODE_ID)?,
-        );
+            TRANSCRIPTION_PROTOCOL_ID,
+            TRANSCRIPTION_API_MODE_ID,
+        )?;
         let profile = ProviderProfile::generic_many(
             ProfileId::new(if local {
                 "elevenlabs-local"
@@ -201,22 +188,10 @@ impl ElevenLabsProfile {
         {
             return Err(ElevenLabsConfigError::IncompatibleSupportScope);
         }
-        let scope = Arc::new(
-            ProviderScope::new(support_scope.provider().clone())
-                .with_platform(support_scope.platform().clone())
-                .with_protocol(support_scope.protocol().clone())
-                .with_api_mode(support_scope.api_mode().clone()),
-        );
-        let transcription_scope = Arc::new(
-            ProviderScope::new(transcription_support_scope.provider().clone())
-                .with_platform(transcription_support_scope.platform().clone())
-                .with_protocol(transcription_support_scope.protocol().clone())
-                .with_api_mode(transcription_support_scope.api_mode().clone()),
-        );
         Ok(Self {
             profile: Arc::new(profile),
-            scope,
-            transcription_scope,
+            scope: provider_scope(&support_scope),
+            transcription_scope: provider_scope(&transcription_support_scope),
             endpoint,
         })
     }
@@ -262,11 +237,7 @@ impl fmt::Debug for ElevenLabsProfile {
 }
 
 fn evidence(source: &str, contract: &str) -> Result<VerificationEvidence, ElevenLabsConfigError> {
-    Ok(VerificationEvidence::new(
-        OfficialSource::new(source)?,
-        VerificationDate::new(NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")?),
-        ProtocolContractId::new(contract)?,
-    ))
+    protocol_evidence(source, verification_date(VERIFIED_ON)?, contract)
 }
 
 #[cfg(test)]

@@ -1,27 +1,30 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
-use http::header::{ACCEPT, HeaderName, HeaderValue, RETRY_AFTER};
+use http::header::HeaderValue;
 use http::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelOperation, ProviderOptionError, PublicDiagnosticText, ResponseMetadata, SensitiveResponse,
-    TranscriptSegment, TranscriptionLimits, TranscriptionModel, TranscriptionRequest,
-    TranscriptionResponse, Usage,
+    CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    ProviderOptionError, PublicDiagnosticText, ResponseMetadata, TranscriptSegment,
+    TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse, Usage,
 };
 use siumai_transport::{
-    ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
-    ResponseHeaders, TransportResponse,
+    ReplaySafety, RequestBody, RequestBuildError, RequestPlan, RequestTarget, ResponseHeaders,
+    TransportResponse,
 };
 
 use crate::deepgram::options::{
     DeepgramDiarizeModel, DeepgramRedaction, DeepgramSummarizeOption, DeepgramTranscriptionOptions,
 };
 use crate::deepgram::provider::ProviderRuntime;
+use crate::internal::http::{
+    ErrorCodeAndType, checked_request_id, decode_json, diagnostic_value, first_header_text,
+    retry_delay, sensitive_response,
+};
+use crate::internal::media::{accept_headers, contextualize, execute, extended_status_error_kind};
 
 const LISTEN_TARGET: &str = "v1/listen";
 const SENSITIVE_BODY_LIMIT: usize = 64 * 1024;
@@ -74,9 +77,7 @@ impl DeepgramTranscriptionModel {
             )
             .with_source(source)
         })?;
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-            .map_err(request_build_error)?;
+        let headers = accept_headers("application/json").map_err(request_build_error)?;
         RequestPlan::new(Method::POST, target)
             .with_headers(headers)
             .with_body(RequestBody::bytes_with_content_type(
@@ -86,39 +87,14 @@ impl DeepgramTranscriptionModel {
             .with_replay_safety(ReplaySafety::Never)
             .map_err(request_build_error)
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::Transcribe),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
-    }
 }
 
-impl std::fmt::Debug for DeepgramTranscriptionModel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("DeepgramTranscriptionModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for DeepgramTranscriptionModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(DeepgramTranscriptionModel);
 
 #[async_trait]
 impl TranscriptionModel for DeepgramTranscriptionModel {
     fn limits(&self) -> TranscriptionLimits {
-        TranscriptionLimits {
-            max_audio_bytes: Some(self.runtime.transport.limits().max_request_bytes),
-            max_duration_seconds: None,
-        }
+        crate::internal::media::transcription_limits(&self.runtime.transport)
     }
 
     async fn transcribe(
@@ -127,27 +103,19 @@ impl TranscriptionModel for DeepgramTranscriptionModel {
         call: CallOptions,
     ) -> Result<TranscriptionResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let with_context =
+            |error| contextualize(error, ModelOperation::Transcribe, &self.descriptor);
+        self.limits().validate(&request).map_err(with_context)?;
         let options = self
             .runtime
             .options(self, &call)
             .map_err(option_error)
-            .map_err(|error| self.contextualize(error))?;
-        let plan = self
-            .plan(&request, &options)
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(plan, call)
+            .map_err(with_context)?;
+        let plan = self.plan(&request, &options).map_err(with_context)?;
+        let response = execute(&self.runtime.transport, plan, call, provider_response_error)
             .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(provider_response_error(response)));
-        }
-        decode_response(self.model_id(), response).map_err(|error| self.contextualize(error))
+            .map_err(with_context)?;
+        decode_response(self.model_id(), response).map_err(with_context)
     }
 }
 
@@ -239,13 +207,7 @@ fn decode_response(
     response: TransportResponse,
 ) -> Result<TranscriptionResponse, Error> {
     let (_, headers, body) = response.into_parts();
-    let raw: Value = serde_json::from_slice(&body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "Deepgram returned malformed transcription JSON",
-        )
-        .with_source(source)
-    })?;
+    let raw: Value = decode_json(&body, "Deepgram returned malformed transcription JSON")?;
     let wire: DeepgramResponse = serde_json::from_value(raw.clone()).map_err(|source| {
         Error::new(
             ErrorKind::Protocol,
@@ -277,8 +239,10 @@ fn decode_response(
         .metadata
         .as_ref()
         .and_then(|metadata| metadata.request_id.clone());
-    let request_id =
-        checked_response_identifier(body_request_id.or_else(|| response_request_id(&headers)))?;
+    let request_id = checked_request_id(
+        body_request_id.or_else(|| response_request_id(&headers)),
+        "Deepgram response contains an invalid request identifier",
+    )?;
     let mut usage = Usage::default();
     if let Some(duration) = duration_seconds {
         usage
@@ -396,28 +360,21 @@ fn provider_response_error(response: TransportResponse) -> Error {
     if let Some(value) = provider_type.and_then(public_text) {
         diagnostics = diagnostics.with_provider_type(value);
     }
-    if let Some(seconds) = retry_after(&headers) {
-        diagnostics = diagnostics.with_retry_after(Duration::from_secs(seconds));
+    if let Some(delay) = retry_delay(&headers) {
+        diagnostics = diagnostics.with_retry_after(delay);
     }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
-    Error::new(status_error_kind(status), "Deepgram rejected transcription")
-        .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body.to_vec()))
+    Error::new(
+        transcription_error_kind(status),
+        "Deepgram rejected transcription",
+    )
+    .with_diagnostics(diagnostics)
+    .with_sensitive_response(sensitive_response(&headers, &body, SENSITIVE_BODY_LIMIT))
 }
 
 #[derive(Deserialize)]
 struct DeepgramErrorResponse {
     #[serde(default)]
-    error: Option<DeepgramNestedError>,
+    error: Option<ErrorCodeAndType>,
     #[serde(default)]
     err_code: Option<Value>,
     #[serde(default)]
@@ -430,12 +387,15 @@ impl DeepgramErrorResponse {
     }
 
     fn provider_code(&self) -> Option<String> {
-        self.err_code.as_ref().and_then(value_text).or_else(|| {
-            self.error
-                .as_ref()
-                .and_then(|error| error.code.as_ref())
-                .and_then(value_text)
-        })
+        self.err_code
+            .as_ref()
+            .and_then(diagnostic_value)
+            .or_else(|| {
+                self.error
+                    .as_ref()
+                    .and_then(|error| error.code.as_ref())
+                    .and_then(diagnostic_value)
+            })
     }
 
     fn provider_type(&self) -> Option<String> {
@@ -443,69 +403,19 @@ impl DeepgramErrorResponse {
     }
 }
 
-#[derive(Deserialize)]
-struct DeepgramNestedError {
-    #[serde(default)]
-    code: Option<Value>,
-    #[serde(default, rename = "type")]
-    kind: Option<String>,
-}
-
-fn value_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(value) => Some(value.clone()),
-        Value::Number(value) => Some(value.to_string()),
-        _ => None,
-    }
-}
-
 fn public_text(value: String) -> Option<PublicDiagnosticText> {
     PublicDiagnosticText::new(value).ok()
 }
 
-fn checked_response_identifier(value: Option<String>) -> Result<Option<String>, Error> {
-    value
-        .map(|value| {
-            PublicDiagnosticText::new(value.clone())
-                .map(|_| value)
-                .map_err(|source| {
-                    Error::protocol_violation(
-                        "Deepgram response contains an invalid request identifier",
-                    )
-                    .with_source(source)
-                })
-        })
-        .transpose()
-}
-
-fn status_error_kind(status: StatusCode) -> ErrorKind {
+fn transcription_error_kind(status: StatusCode) -> ErrorKind {
     match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::PAYMENT_REQUIRED => ErrorKind::QuotaExceeded,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorKind::Timeout,
-        _ => ErrorKind::Provider,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::Provider,
+        _ => extended_status_error_kind(status),
     }
 }
 
 fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    ["x-request-id", "dg-request-id", "request-id"]
-        .into_iter()
-        .find_map(|name| {
-            let name = HeaderName::from_static(name);
-            headers
-                .get(&name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        })
-}
-
-fn retry_after(headers: &ResponseHeaders) -> Option<u64> {
-    headers
-        .get(&RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok())
+    first_header_text(headers, &["x-request-id", "dg-request-id", "request-id"]).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -753,7 +663,10 @@ mod tests {
         assert_eq!(diagnostics.status(), Some(400));
         assert_eq!(diagnostics.provider_code(), Some("INVALID_AUDIO"));
         assert_eq!(diagnostics.request_id(), Some("request-400"));
-        assert_eq!(diagnostics.retry_after(), Some(Duration::from_secs(7)));
+        assert_eq!(
+            diagnostics.retry_after(),
+            Some(std::time::Duration::from_secs(7))
+        );
         let debug = format!("{error:?}");
         assert!(!debug.contains("canary-header-secret"));
         assert!(!debug.contains("canary-body-secret"));

@@ -5,6 +5,8 @@ use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
 use siumai_protocol_openai::chat_completions::API_MODE_ID as CHAT_API_MODE_ID;
 use siumai_protocol_openai::responses::API_MODE_ID as RESPONSES_API_MODE_ID;
 
+use crate::internal::language_codec::{rejected, validate_top_logprobs, validate_user};
+
 /// DeepSeek thinking mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,10 +104,10 @@ impl TypedProviderOptions for DeepSeekChatOptions {
             .is_some_and(|thinking| thinking.kind == DeepSeekThinkingType::Disabled)
             && self.reasoning_effort.is_some()
         {
-            return Err(ProviderOptionError::Rejected {
-                path: "reasoning_effort".to_string(),
-                reason: "reasoning effort cannot be set when thinking is disabled".to_string(),
-            });
+            return Err(rejected(
+                "reasoning_effort",
+                "reasoning effort cannot be set when thinking is disabled",
+            ));
         }
         Ok(())
     }
@@ -195,32 +197,19 @@ impl TypedProviderOptions for DeepSeekResponsesOptions {
     const API_MODE: Option<&'static str> = Some(RESPONSES_API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
-        if self.top_logprobs.is_some_and(|count| count > 20) {
-            return Err(ProviderOptionError::Rejected {
-                path: "top_logprobs".to_string(),
-                reason: "must be between zero and 20".to_string(),
-            });
-        }
-        if self
-            .user
-            .as_deref()
-            .is_some_and(|user| user.trim().is_empty() || user.chars().any(char::is_control))
-        {
-            return Err(ProviderOptionError::Rejected {
-                path: "user".to_string(),
-                reason: "must not be empty or contain control characters".to_string(),
-            });
-        }
+        validate_top_logprobs(
+            self.top_logprobs.map(u32::from),
+            20,
+            "must be between zero and 20",
+        )?;
+        validate_user(self.user.as_deref())?;
         let unique = self
             .native_tools
             .iter()
             .copied()
             .collect::<std::collections::BTreeSet<_>>();
         if unique.len() != self.native_tools.len() {
-            return Err(ProviderOptionError::Rejected {
-                path: "native_tools".to_string(),
-                reason: "must not contain duplicate tools".to_string(),
-            });
+            return Err(rejected("native_tools", "must not contain duplicate tools"));
         }
         Ok(())
     }

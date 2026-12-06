@@ -5,6 +5,7 @@
 //! source/citation behavior are not interchangeable.
 
 use crate::anthropic_compatible::MessagesCallOptions;
+use crate::internal::language_codec::{option_value, rejected, validate_previous_response_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{ModelFamily, ProviderOptionError, ProviderOptions, TypedProviderOptions};
@@ -80,10 +81,10 @@ impl TypedProviderOptions for AlibabaMessagesOptions {
                 budget_tokens: 0..=1_023
             })
         ) {
-            return Err(ProviderOptionError::Rejected {
-                path: "thinking.budget_tokens".to_string(),
-                reason: "thinking budget must be at least 1024 tokens".to_string(),
-            });
+            return Err(rejected(
+                "thinking.budget_tokens",
+                "thinking budget must be at least 1024 tokens",
+            ));
         }
         Ok(())
     }
@@ -225,23 +226,22 @@ impl TypedProviderOptions for AlibabaChatOptions {
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
         if self.thinking_budget == Some(0) {
-            return Err(ProviderOptionError::Rejected {
-                path: "thinking_budget".to_string(),
-                reason: "thinking budget must be greater than zero".to_string(),
-            });
+            return Err(rejected(
+                "thinking_budget",
+                "thinking budget must be greater than zero",
+            ));
         }
         if self.search_options.is_some() && self.enable_search != Some(true) {
-            return Err(ProviderOptionError::Rejected {
-                path: "search_options".to_string(),
-                reason: "search_options requires enable_search=true".to_string(),
-            });
+            return Err(rejected(
+                "search_options",
+                "search_options requires enable_search=true",
+            ));
         }
         if self.prompt_cache_breakpoints.len() > 4 {
-            return Err(ProviderOptionError::Rejected {
-                path: "prompt_cache_breakpoints".to_string(),
-                reason: "Alibaba accepts at most four explicit prompt-cache breakpoints"
-                    .to_string(),
-            });
+            return Err(rejected(
+                "prompt_cache_breakpoints",
+                "Alibaba accepts at most four explicit prompt-cache breakpoints",
+            ));
         }
         Ok(())
     }
@@ -292,24 +292,17 @@ impl AlibabaResponsesTool {
     }
 
     pub fn as_value(&self) -> Result<Value, ProviderOptionError> {
-        serde_json::to_value(self)
-            .map_err(|error| ProviderOptionError::Serialization(error.to_string()))
+        option_value(self)
     }
 
     fn validate(&self, index: usize) -> Result<(), ProviderOptionError> {
         match self {
             Self::FileSearch { vector_store_ids } => {
-                if vector_store_ids.len() != 1
-                    || vector_store_ids
-                        .first()
-                        .is_none_or(|value| value.trim().is_empty())
-                {
-                    return Err(ProviderOptionError::Rejected {
-                        path: format!("native_tools[{index}].vector_store_ids"),
-                        reason:
-                            "Alibaba file_search requires exactly one non-empty vector store id"
-                                .to_string(),
-                    });
+                if !matches!(vector_store_ids.as_slice(), [id] if !id.trim().is_empty()) {
+                    return Err(rejected(
+                        format!("native_tools[{index}].vector_store_ids"),
+                        "Alibaba file_search requires exactly one non-empty vector store id",
+                    ));
                 }
             }
             Self::Mcp {
@@ -321,10 +314,10 @@ impl AlibabaResponsesTool {
                     || server_label.trim().is_empty()
                     || server_url.trim().is_empty()
                 {
-                    return Err(ProviderOptionError::Rejected {
-                        path: format!("native_tools[{index}]"),
-                        reason: "Alibaba MCP requires protocol, label, and URL".to_string(),
-                    });
+                    return Err(rejected(
+                        format!("native_tools[{index}]"),
+                        "Alibaba MCP requires protocol, label, and URL",
+                    ));
                 }
             }
             Self::WebSearch
@@ -406,16 +399,7 @@ impl TypedProviderOptions for AlibabaResponsesOptions {
     const API_MODE: Option<&'static str> = Some(RESPONSES_API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
-        if self
-            .previous_response_id
-            .as_deref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            return Err(ProviderOptionError::Rejected {
-                path: "previous_response_id".to_string(),
-                reason: "response id must not be empty".to_string(),
-            });
-        }
+        validate_previous_response_id(self.previous_response_id.as_deref())?;
         for (index, tool) in self.native_tools.iter().enumerate() {
             tool.validate(index)?;
         }

@@ -27,7 +27,10 @@ use siumai_transport::{
     RequestTarget, ResponseHeaders, TransportLimits, TransportResponse, TransportStreamResponse,
 };
 
-const ERROR_CAPTURE_BYTES: usize = 64 * 1024;
+use crate::internal::http::language::{
+    CapturedResponse, accept_header, frame_error_kind, public_provider_identifier,
+};
+use crate::internal::http::raw_response_headers;
 
 /// Sanitized provider-authored diagnostics for one stateless execution.
 ///
@@ -587,13 +590,8 @@ fn request_plan(
     stream: bool,
     context: &ExecutionContext,
 ) -> Result<RequestPlan, Error> {
-    let accept = if stream {
-        HeaderValue::from_static("text/event-stream")
-    } else {
-        HeaderValue::from_static("application/json")
-    };
     headers = headers
-        .try_insert(ACCEPT, accept)
+        .try_insert(ACCEPT, accept_header(stream))
         .map_err(|source| request_contract_error(source, context))?;
     RequestPlan::new(Method::POST, target)
         .with_headers(headers)
@@ -644,59 +642,33 @@ fn request_contract_error(
 }
 
 fn sse_error(source: SseFrameError, context: &ExecutionContext) -> Error {
-    let kind = match source {
-        SseFrameError::FrameTooLarge
-        | SseFrameError::EventTooLarge
-        | SseFrameError::TooManyEvents => ErrorKind::ResponseLimit,
-        SseFrameError::InvalidUtf8 | SseFrameError::UnexpectedEof => ErrorKind::Protocol,
-        _ => ErrorKind::Protocol,
-    };
+    let kind = frame_error_kind(&source);
     Error::new(kind, context.invalid_sse_message)
         .with_context(context.error_context.clone())
         .with_source(source)
 }
 
 fn response_error(response: TransportResponse, context: &ExecutionContext) -> Error {
-    let (status, headers, body) = response.into_parts();
-    let truncated = body.len() > ERROR_CAPTURE_BYTES;
-    let captured = body[..body.len().min(ERROR_CAPTURE_BYTES)].to_vec();
-    provider_status_error(status, headers, captured, truncated, context)
+    provider_status_error(CapturedResponse::from_response(response), context)
 }
 
 async fn stream_response_error(
     response: TransportStreamResponse,
     context: &ExecutionContext,
 ) -> Error {
-    let (status, headers, mut body) = response.into_parts();
-    let mut bytes = Vec::new();
-    let mut truncated = false;
-    while let Some(chunk) = body.next().await {
-        match chunk {
-            Ok(chunk) => {
-                let remaining = ERROR_CAPTURE_BYTES.saturating_sub(bytes.len());
-                if remaining == 0 {
-                    truncated = true;
-                    break;
-                }
-                bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                if chunk.len() > remaining {
-                    truncated = true;
-                    break;
-                }
-            }
-            Err(error) => return contextualize(error, context),
-        }
+    match CapturedResponse::from_stream(response).await {
+        Ok(response) => provider_status_error(response, context),
+        Err(error) => contextualize(error, context),
     }
-    provider_status_error(status, headers, bytes, truncated, context)
 }
 
-fn provider_status_error(
-    status: StatusCode,
-    headers: ResponseHeaders,
-    body: Vec<u8>,
-    body_truncated: bool,
-    context: &ExecutionContext,
-) -> Error {
+fn provider_status_error(response: CapturedResponse, context: &ExecutionContext) -> Error {
+    let CapturedResponse {
+        status,
+        headers,
+        body,
+        truncated,
+    } = response;
     let metadata = decode_error_metadata(&body);
     let provider_code = metadata
         .as_ref()
@@ -718,7 +690,7 @@ fn provider_status_error(
     let mut diagnostics = headers
         .diagnostics()
         .with_status(status.as_u16())
-        .with_body_truncated(body_truncated);
+        .with_body_truncated(truncated);
     if let Some(code) = provider_code {
         diagnostics = diagnostics.with_provider_code(code);
     }
@@ -728,32 +700,10 @@ fn provider_status_error(
     if let Some(param) = provider_param {
         diagnostics = diagnostics.with_provider_param(param);
     }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
     Error::new(kind, context.rejected_response_message)
         .with_context(context.error_context.clone())
         .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body))
-}
-
-fn public_provider_identifier(value: &str) -> Option<PublicDiagnosticText> {
-    if value.is_empty()
-        || value.len() > 256
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return None;
-    }
-    PublicDiagnosticText::new(value.to_string()).ok()
+        .with_sensitive_response(SensitiveResponse::new(raw_response_headers(&headers), body))
 }
 
 #[cfg(test)]

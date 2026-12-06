@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
-use chrono::NaiveDate;
 use siumai_core::{
-    ApiModeId, ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, ModelId,
-    ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError,
-    ProfileId, ProtocolContractId, ProtocolId, ProviderId, ProviderProfile, ProviderScope,
-    SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim,
+    ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, ModelOperation, PlatformId,
+    ProfileError, ProfileId, ProviderId, ProviderProfile, ProviderScope, VerificationEvidence,
+    VerifiedFidelity,
 };
 use thiserror::Error;
+
+use crate::internal::support::{
+    self, active_models, protocol_evidence, provider_scope, verification_date,
+    verified_profile as build_verified_profile,
+};
 
 pub const PROVIDER_ID: &str = "deepgram";
 pub const PLATFORM_ID: &str = "public-api";
@@ -34,86 +37,52 @@ impl DeepgramProfile {
     pub fn current() -> Result<Self, DeepgramProfileError> {
         let provider = ProviderId::new(PROVIDER_ID)?;
         let platform = PlatformId::new(PLATFORM_ID)?;
-        let protocol = ProtocolId::new(PROTOCOL_ID)?;
-        let api_mode = ApiModeId::new(API_MODE_ID)?;
-        let support_scope = SupportScope::new(
+        let support_scope = support::scope(
             provider.clone(),
             platform.clone(),
             ModelFamily::Transcription,
-            protocol.clone(),
-            api_mode.clone(),
-        );
+            PROTOCOL_ID,
+            API_MODE_ID,
+        )?;
         let api_evidence = evidence(API_SOURCE, "deepgram-prerecorded-2026-08")?;
         let model_evidence = evidence(MODEL_SOURCE, "deepgram-model-catalog-2026-08")?;
-        let speech_protocol = ProtocolId::new(SPEECH_PROTOCOL_ID)?;
-        let speech_api_mode = ApiModeId::new(SPEECH_API_MODE_ID)?;
-        let speech_scope = SupportScope::new(
+        let speech_scope = support::scope(
             provider.clone(),
             platform.clone(),
             ModelFamily::Speech,
-            speech_protocol.clone(),
-            speech_api_mode.clone(),
-        );
+            SPEECH_PROTOCOL_ID,
+            SPEECH_API_MODE_ID,
+        )?;
         let speech_evidence = evidence(SPEECH_SOURCE, "deepgram-aura-tts-2026-08")?;
         let speech_model_evidence =
             evidence(SPEECH_MODEL_SOURCE, "deepgram-aura-model-catalog-2026-08")?;
         let catalog = ModelCatalog::new(
-            crate::deepgram::models::CURRENT_TRANSCRIPTION_MODELS
-                .iter()
-                .map(|model| {
-                    Ok(ModelProfile::new(
-                        ModelId::new(*model)?,
-                        support_scope.clone(),
-                        [ModelOperation::Transcribe],
-                        ModelLifecycle::Active,
-                        model_evidence.clone(),
-                    )?)
-                })
-                .chain(
-                    crate::deepgram::models::CURRENT_SPEECH_MODELS
-                        .iter()
-                        .map(|model| {
-                            Ok(ModelProfile::new(
-                                ModelId::new(*model)?,
-                                speech_scope.clone(),
-                                [ModelOperation::SynthesizeSpeech],
-                                ModelLifecycle::Active,
-                                speech_model_evidence.clone(),
-                            )?)
-                        }),
-                )
-                .collect::<Result<Vec<_>, DeepgramProfileError>>()?,
+            active_models::<DeepgramProfileError>(
+                crate::deepgram::models::CURRENT_TRANSCRIPTION_MODELS,
+                &support_scope,
+                ModelOperation::Transcribe,
+                &model_evidence,
+            )
+            .chain(active_models(
+                crate::deepgram::models::CURRENT_SPEECH_MODELS,
+                &speech_scope,
+                ModelOperation::SynthesizeSpeech,
+                &speech_model_evidence,
+            ))
+            .collect::<Result<Vec<_>, _>>()?,
         )?;
-        let profile = ProviderProfile::verified(
+        let profile = build_verified_profile(
             ProfileId::new(PROVIDER_ID)?,
-            vec![
-                VerifiedSupportClaim::new(
-                    support_scope,
-                    VerifiedFidelity::Native,
-                    ApiStability::Stable,
-                    api_evidence,
-                ),
-                VerifiedSupportClaim::new(
-                    speech_scope,
-                    VerifiedFidelity::Native,
-                    ApiStability::Stable,
-                    speech_evidence,
-                ),
+            VerifiedFidelity::Native,
+            ApiStability::Stable,
+            [
+                (support_scope.clone(), api_evidence),
+                (speech_scope.clone(), speech_evidence),
             ],
             catalog,
         )?;
-        let scope = Arc::new(
-            ProviderScope::new(provider.clone())
-                .with_platform(platform.clone())
-                .with_protocol(protocol)
-                .with_api_mode(api_mode),
-        );
-        let speech_scope = Arc::new(
-            ProviderScope::new(provider)
-                .with_platform(platform)
-                .with_protocol(speech_protocol)
-                .with_api_mode(speech_api_mode),
-        );
+        let scope = provider_scope(&support_scope);
+        let speech_scope = provider_scope(&speech_scope);
         Ok(Self {
             profile: Arc::new(profile),
             scope,
@@ -124,41 +93,29 @@ impl DeepgramProfile {
     pub fn custom() -> Result<Self, DeepgramProfileError> {
         let provider = ProviderId::new(PROVIDER_ID)?;
         let platform = PlatformId::new("custom-deepgram")?;
-        let protocol = ProtocolId::new(PROTOCOL_ID)?;
-        let api_mode = ApiModeId::new(API_MODE_ID)?;
-        let support_scope = SupportScope::new(
+        let support_scope = support::scope(
             provider.clone(),
             platform.clone(),
             ModelFamily::Transcription,
-            protocol.clone(),
-            api_mode.clone(),
-        );
-        let speech_scope = SupportScope::new(
+            PROTOCOL_ID,
+            API_MODE_ID,
+        )?;
+        let speech_scope = support::scope(
             provider.clone(),
             platform.clone(),
             ModelFamily::Speech,
-            ProtocolId::new(SPEECH_PROTOCOL_ID)?,
-            ApiModeId::new(SPEECH_API_MODE_ID)?,
-        );
+            SPEECH_PROTOCOL_ID,
+            SPEECH_API_MODE_ID,
+        )?;
         let profile = ProviderProfile::generic_many(
             ProfileId::new("deepgram-custom")?,
             vec![
-                GenericSupportClaim::new(support_scope, ApiStability::Experimental),
-                GenericSupportClaim::new(speech_scope, ApiStability::Experimental),
+                GenericSupportClaim::new(support_scope.clone(), ApiStability::Experimental),
+                GenericSupportClaim::new(speech_scope.clone(), ApiStability::Experimental),
             ],
         )?;
-        let scope = Arc::new(
-            ProviderScope::new(provider.clone())
-                .with_platform(platform.clone())
-                .with_protocol(protocol)
-                .with_api_mode(api_mode),
-        );
-        let speech_scope = Arc::new(
-            ProviderScope::new(provider)
-                .with_platform(platform)
-                .with_protocol(ProtocolId::new(SPEECH_PROTOCOL_ID)?)
-                .with_api_mode(ApiModeId::new(SPEECH_API_MODE_ID)?),
-        );
+        let scope = provider_scope(&support_scope);
+        let speech_scope = provider_scope(&speech_scope);
         Ok(Self {
             profile: Arc::new(profile),
             scope,
@@ -180,15 +137,9 @@ impl DeepgramProfile {
 }
 
 fn evidence(source: &str, contract: &str) -> Result<VerificationEvidence, DeepgramProfileError> {
-    let verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")
-            .map_err(|_| DeepgramProfileError::InvalidVerificationDate)?,
-    );
-    Ok(VerificationEvidence::new(
-        OfficialSource::new(source)?,
-        verified_at,
-        ProtocolContractId::new(contract)?,
-    ))
+    let verified_at = verification_date(VERIFIED_ON)
+        .map_err(|_| DeepgramProfileError::InvalidVerificationDate)?;
+    protocol_evidence::<DeepgramProfileError>(source, verified_at, contract)
 }
 
 #[derive(Debug, Error)]

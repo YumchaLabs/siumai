@@ -5,6 +5,8 @@
 //! engine. Provider construction and model acquisition are synchronous and network-free.
 #![deny(unsafe_code)]
 
+mod internal;
+
 #[cfg(feature = "openai-compatible")]
 pub mod openai_compatible;
 #[cfg(feature = "openai-compatible")]
@@ -107,20 +109,3 @@ pub use moonshotai::{MoonshotConfigError, MoonshotProvider, MoonshotProviderBuil
 pub use volcengine::{VolcengineConfigError, VolcengineProvider, VolcengineProviderBuilder};
 #[cfg(feature = "xai")]
 pub use xai::{XaiConfigError, XaiProvider, XaiProviderBuilder};
-
-#[cfg(any(
-    feature = "alibaba",
-    feature = "cohere",
-    feature = "deepseek",
-    feature = "elevenlabs",
-    feature = "groq",
-    feature = "minimax",
-    feature = "moonshotai",
-    feature = "volcengine",
-    feature = "xai",
-))]
-fn nonblank_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-}

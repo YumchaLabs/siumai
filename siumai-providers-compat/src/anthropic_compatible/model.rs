@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use http::header::{ACCEPT, HeaderValue};
+use http::header::ACCEPT;
 use http::{Method, StatusCode};
 use serde::Deserialize;
 use siumai_core::stream::established_stream;
 use siumai_core::{
     CallOptions, ContentPart, Error, ErrorContext, ErrorKind, LanguageCallError, LanguageModel,
-    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamDecoder, LanguageStreamEvent,
-    MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
-    PublicDiagnosticText, SensitiveResponse, StreamTerminal,
+    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamDecoder, MessageRole, Model,
+    ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
+    PublicDiagnosticText, SensitiveResponse,
 };
 use siumai_protocol_anthropic::messages::{
     MessagesStreamDecoder, decode_response, encode_request_for_scope_with_resolver_and_rules,
@@ -18,15 +18,19 @@ use siumai_protocol_anthropic::messages::{
 };
 use siumai_transport::framing::{SseDecoder, SseFrameError};
 use siumai_transport::{
-    RequestBody, RequestPlan, ResponseHeaders, TransportByteStream, TransportLimits,
-    TransportResponse, TransportStreamResponse,
+    RequestBody, RequestPlan, TransportByteStream, TransportLimits, TransportResponse,
+    TransportStreamResponse,
 };
+
+use crate::internal::http::language::{
+    CapturedResponse, accept_header, contextualize_terminal_error, frame_error_kind,
+    model_error_context, public_provider_identifier,
+};
+use crate::internal::http::raw_response_headers;
 
 use crate::anthropic_compatible::profile::MessagesRequestRequirements;
 use crate::anthropic_compatible::projection::MessagesRequestProjectionContext;
 use crate::anthropic_compatible::provider::ProviderRuntime;
-
-const ERROR_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// Lightweight language-model handle sharing one configured provider runtime.
 #[derive(Clone)]
@@ -143,13 +147,9 @@ impl AnthropicCompatibleLanguageModel {
             .request_projection()
             .project(&context, body)?;
         let (target, body, headers) = projected.into_parts();
-        let accept = if stream {
-            HeaderValue::from_static("text/event-stream")
-        } else {
-            HeaderValue::from_static("application/json")
-        };
+
         let headers = headers
-            .try_insert(ACCEPT, accept)
+            .try_insert(ACCEPT, accept_header(stream))
             .map_err(request_build_error)?;
         RequestPlan::new(Method::POST, target)
             .with_headers(headers)
@@ -163,12 +163,7 @@ impl AnthropicCompatibleLanguageModel {
     }
 
     fn error_context(&self, operation: ModelOperation) -> ErrorContext {
-        ErrorContext {
-            operation: Some(operation),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        }
+        model_error_context(operation, &self.descriptor)
     }
 }
 
@@ -335,20 +330,6 @@ fn decode_sse_stream(
     })
 }
 
-fn contextualize_terminal_error(event: &mut LanguageStreamEvent, context: &ErrorContext) {
-    let LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. }) = event else {
-        return;
-    };
-    let original = std::mem::replace(
-        error,
-        Error::new(
-            ErrorKind::Internal,
-            "stream error context replacement failed",
-        ),
-    );
-    *error = original.with_context(context.clone());
-}
-
 fn option_error(source: ProviderOptionError) -> Error {
     Error::new(
         ErrorKind::InvalidInput,
@@ -366,12 +347,7 @@ fn request_build_error(source: siumai_transport::RequestBuildError) -> Error {
 }
 
 fn sse_error(source: SseFrameError) -> Error {
-    let kind = match source {
-        SseFrameError::FrameTooLarge
-        | SseFrameError::EventTooLarge
-        | SseFrameError::TooManyEvents => ErrorKind::ResponseLimit,
-        _ => ErrorKind::Protocol,
-    };
+    let kind = frame_error_kind(&source);
     Error::new(
         kind,
         "provider returned an invalid Anthropic Messages SSE stream",
@@ -380,34 +356,14 @@ fn sse_error(source: SseFrameError) -> Error {
 }
 
 fn response_error(response: TransportResponse) -> Error {
-    let (status, headers, body) = response.into_parts();
-    let truncated = body.len() > ERROR_CAPTURE_BYTES;
-    let captured = body[..body.len().min(ERROR_CAPTURE_BYTES)].to_vec();
-    provider_status_error(status, headers, captured, truncated)
+    provider_status_error(CapturedResponse::from_response(response))
 }
 
 async fn stream_response_error(response: TransportStreamResponse) -> Error {
-    let (status, headers, mut body) = response.into_parts();
-    let mut bytes = Vec::new();
-    let mut truncated = false;
-    while let Some(chunk) = body.next().await {
-        match chunk {
-            Ok(chunk) => {
-                let remaining = ERROR_CAPTURE_BYTES.saturating_sub(bytes.len());
-                if remaining == 0 {
-                    truncated = true;
-                    break;
-                }
-                bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-                if chunk.len() > remaining {
-                    truncated = true;
-                    break;
-                }
-            }
-            Err(error) => return error,
-        }
+    match CapturedResponse::from_stream(response).await {
+        Ok(response) => provider_status_error(response),
+        Err(error) => error,
     }
-    provider_status_error(status, headers, bytes, truncated)
 }
 
 #[derive(Deserialize)]
@@ -424,12 +380,13 @@ struct ErrorBody {
     kind: Option<String>,
 }
 
-fn provider_status_error(
-    status: StatusCode,
-    headers: ResponseHeaders,
-    body: Vec<u8>,
-    body_truncated: bool,
-) -> Error {
+fn provider_status_error(response: CapturedResponse) -> Error {
+    let CapturedResponse {
+        status,
+        headers,
+        body,
+        truncated,
+    } = response;
     let envelope = serde_json::from_slice::<ErrorEnvelope>(&body).ok();
     let provider_type = envelope
         .as_ref()
@@ -447,7 +404,7 @@ fn provider_status_error(
     let mut diagnostics = headers
         .diagnostics()
         .with_status(status.as_u16())
-        .with_body_truncated(body_truncated);
+        .with_body_truncated(truncated);
     if let Some(provider_type) = provider_type {
         diagnostics = diagnostics.with_provider_type(provider_type);
     }
@@ -456,19 +413,9 @@ fn provider_status_error(
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
     Error::new(kind, "provider rejected the Anthropic Messages request")
         .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body))
+        .with_sensitive_response(SensitiveResponse::new(raw_response_headers(&headers), body))
 }
 
 fn classify_http_error(status: StatusCode, provider_type: Option<&str>) -> ErrorKind {
@@ -494,16 +441,4 @@ fn classify_http_error(status: StatusCode, provider_type: Option<&str>) -> Error
         500..=599 => ErrorKind::Unavailable,
         _ => ErrorKind::Provider,
     }
-}
-
-fn public_provider_identifier(value: &str) -> Option<PublicDiagnosticText> {
-    if value.is_empty()
-        || value.len() > 256
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return None;
-    }
-    PublicDiagnosticText::new(value.to_string()).ok()
 }

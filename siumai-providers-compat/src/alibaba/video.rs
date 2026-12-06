@@ -2,21 +2,22 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use http::header::{ACCEPT, HeaderName, HeaderValue};
-use http::{Method, StatusCode};
+use http::Method;
+use http::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use siumai_core::{
     CallOptions, Error, ErrorContext, ErrorKind, ModelId, ProviderId, ProviderScope,
     PublicDiagnosticText,
 };
 use siumai_transport::{
-    ProviderTransport, ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan,
-    RequestTarget, ResourceDownloadOptions, ResourceDownloader, ResourceUrl, ResourceUrlError,
-    TransportResponse,
+    ProviderTransport, ReplaySafety, RequestBuildError, RequestPlan, RequestTarget,
+    ResourceDownloadOptions, ResourceDownloader, ResourceUrl, ResourceUrlError, TransportResponse,
 };
 use thiserror::Error as ThisError;
 
 use crate::alibaba::native_error::{self, response_request_id};
+use crate::internal::http::decode_json;
+use crate::internal::media::{accept_headers, execute, post_json};
 
 pub const LEGACY_SINGAPORE_VIDEO_BASE_URL: &str = "https://dashscope-intl.aliyuncs.com/api/v1";
 pub const VIDEO_API_MODE_ID: &str = "video-job";
@@ -720,16 +721,8 @@ impl AlibabaVideoModel {
             input: AlibabaVideoWireInput::from(&request),
             parameters: &request.parameters,
         };
-        let response = self
-            .runtime
-            .transport
-            .execute(
-                create_plan(&body).map_err(|error| self.contextualize(error))?,
-                options,
-            )
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        self.decode_job_response(response, None)
+        let plan = create_plan(&body).map_err(|error| self.contextualize(error))?;
+        self.execute_job(plan, options, None).await
     }
 
     pub async fn poll(
@@ -737,20 +730,14 @@ impl AlibabaVideoModel {
         job: &AlibabaVideoJob,
         options: CallOptions,
     ) -> Result<AlibabaVideoJob, Error> {
-        self.validate_job(job)?;
-        reject_provider_options(&options).map_err(|error| self.contextualize(error))?;
-        let target = task_target(job.id()).map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(
-                empty_plan(Method::GET, target, ReplaySafety::SemanticallyIdempotent)
-                    .map_err(|error| self.contextualize(error))?,
-                options,
-            )
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        self.decode_job_response(response, Some(job.id()))
+        self.update_job(
+            job,
+            options,
+            Method::GET,
+            "",
+            ReplaySafety::SemanticallyIdempotent,
+        )
+        .await
     }
 
     pub async fn cancel(
@@ -758,20 +745,8 @@ impl AlibabaVideoModel {
         job: &AlibabaVideoJob,
         options: CallOptions,
     ) -> Result<AlibabaVideoJob, Error> {
-        self.validate_job(job)?;
-        reject_provider_options(&options).map_err(|error| self.contextualize(error))?;
-        let target = cancel_target(job.id()).map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(
-                empty_plan(Method::POST, target, ReplaySafety::Never)
-                    .map_err(|error| self.contextualize(error))?,
-                options,
-            )
+        self.update_job(job, options, Method::POST, "/cancel", ReplaySafety::Never)
             .await
-            .map_err(|error| self.contextualize(error))?;
-        self.decode_job_response(response, Some(job.id()))
     }
 
     pub async fn materialize(
@@ -828,18 +803,53 @@ impl AlibabaVideoModel {
         Ok(())
     }
 
+    async fn update_job(
+        &self,
+        job: &AlibabaVideoJob,
+        options: CallOptions,
+        method: Method,
+        suffix: &str,
+        replay: ReplaySafety,
+    ) -> Result<AlibabaVideoJob, Error> {
+        self.validate_job(job)?;
+        let context = |error| self.contextualize(error);
+        reject_provider_options(&options).map_err(context)?;
+        let plan = RequestTarget::new(format!("tasks/{}{suffix}", job.id().as_str()))
+            .map_err(request_build_error)
+            .and_then(|target| empty_plan(method, target, replay))
+            .map_err(context)?;
+        self.execute_job(plan, options, Some(job.id())).await
+    }
+
+    async fn execute_job(
+        &self,
+        plan: RequestPlan,
+        options: CallOptions,
+        expected_job: Option<&AlibabaVideoJobId>,
+    ) -> Result<AlibabaVideoJob, Error> {
+        let response = execute(&self.runtime.transport, plan, options, |response| {
+            native_error::provider_status_error(
+                response,
+                "Alibaba rejected the native video request",
+                ErrorKind::Timeout,
+            )
+        })
+        .await
+        .map_err(|error| self.contextualize(error))?;
+        self.decode_job_response(response, expected_job)
+    }
+
     fn decode_job_response(
         &self,
         response: TransportResponse,
         expected_job: Option<&AlibabaVideoJobId>,
     ) -> Result<AlibabaVideoJob, Error> {
-        if !response.status().is_success() {
-            return Err(self.contextualize(provider_status_error(response)));
-        }
         let header_request_id = response_request_id(response.headers());
-        let decoded = serde_json::from_slice::<AlibabaVideoTaskResponse>(response.body())
-            .map_err(video_response_error)
-            .map_err(|error| self.contextualize(error))?;
+        let decoded: AlibabaVideoTaskResponse = decode_json(
+            response.body(),
+            "Alibaba returned an invalid native video response",
+        )
+        .map_err(|error| self.contextualize(error))?;
         let output = decoded.output.ok_or_else(|| {
             self.contextualize(Error::protocol_violation(
                 "Alibaba video response is missing task output",
@@ -958,18 +968,10 @@ struct AlibabaVideoTaskOutput {
 }
 
 fn create_plan(body: &impl Serialize) -> Result<RequestPlan, Error> {
-    let headers = RequestHeaders::new()
-        .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
+    let headers = accept_headers("application/json")
         .and_then(|headers| headers.try_insert(ASYNC_HEADER, HeaderValue::from_static("enable")))
         .map_err(request_build_error)?;
-    RequestPlan::new(
-        Method::POST,
-        RequestTarget::new(VIDEO_CREATE_TARGET).map_err(request_build_error)?,
-    )
-    .with_headers(headers)
-    .with_body(RequestBody::json(body).map_err(request_build_error)?)
-    .with_replay_safety(ReplaySafety::Never)
-    .map_err(request_build_error)
+    post_json(VIDEO_CREATE_TARGET, headers, body, ReplaySafety::Never).map_err(request_build_error)
 }
 
 fn empty_plan(
@@ -977,21 +979,11 @@ fn empty_plan(
     target: RequestTarget,
     replay_safety: ReplaySafety,
 ) -> Result<RequestPlan, Error> {
-    let headers = RequestHeaders::new()
-        .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-        .map_err(request_build_error)?;
+    let headers = accept_headers("application/json").map_err(request_build_error)?;
     RequestPlan::new(method, target)
         .with_headers(headers)
         .with_replay_safety(replay_safety)
         .map_err(request_build_error)
-}
-
-fn task_target(id: &AlibabaVideoJobId) -> Result<RequestTarget, Error> {
-    RequestTarget::new(format!("tasks/{}", id.as_str())).map_err(request_build_error)
-}
-
-fn cancel_target(id: &AlibabaVideoJobId) -> Result<RequestTarget, Error> {
-    RequestTarget::new(format!("tasks/{}/cancel", id.as_str())).map_err(request_build_error)
 }
 
 fn decode_status(value: Option<&str>, creation: bool) -> Result<AlibabaVideoJobStatus, Error> {
@@ -1035,14 +1027,6 @@ fn request_validation_error(source: AlibabaVideoRequestError) -> Error {
     Error::new(ErrorKind::InvalidInput, "Alibaba video request is invalid").with_source(source)
 }
 
-fn video_response_error(source: serde_json::Error) -> Error {
-    Error::new(
-        ErrorKind::Protocol,
-        "Alibaba returned an invalid native video response",
-    )
-    .with_source(source)
-}
-
 fn request_build_error(source: RequestBuildError) -> Error {
     Error::new(
         ErrorKind::InvalidInput,
@@ -1057,21 +1041,6 @@ fn resource_url_error(source: ResourceUrlError) -> Error {
         "Alibaba video materialization URL violates the configured resource policy",
     )
     .with_source(source)
-}
-
-fn provider_status_error(response: TransportResponse) -> Error {
-    native_error::provider_status_error(
-        response,
-        "Alibaba rejected the native video request",
-        |status| match status {
-            StatusCode::BAD_REQUEST => ErrorKind::InvalidInput,
-            StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-            StatusCode::FORBIDDEN => ErrorKind::Authorization,
-            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorKind::Timeout,
-            StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-            _ => ErrorKind::Provider,
-        },
-    )
 }
 
 #[cfg(test)]

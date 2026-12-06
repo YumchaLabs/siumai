@@ -1,24 +1,20 @@
 //! Portable buffered text-to-speech over Groq Orpheus.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{ACCEPT, HeaderValue};
-use http::{Method, StatusCode};
 use serde_json::Value;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelOperation, PublicDiagnosticText, ResponseDiagnostics, ResponseMetadata, SensitiveResponse,
-    SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, Usage,
+    CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse,
 };
-use siumai_transport::{
-    ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
-    ResponseHeaders, TransportResponse,
-};
+use siumai_transport::{ReplaySafety, RequestBuildError, RequestPlan};
 
-use crate::groq::provider::GroqSpeechRuntime;
+use crate::internal::media::{
+    MediaRuntime, accept_headers, buffered_speech_response, contextualize, execute, post_json,
+    response_request_id, status_error_kind, status_response_error,
+};
 
 pub const SPEECH_PROTOCOL_ID: &str = "groq-orpheus";
 pub const SPEECH_API_MODE_ID: &str = "audio-speech";
@@ -30,18 +26,13 @@ const MAX_TEXT_CHARACTERS: usize = 200;
 /// Lightweight buffered speech model over Groq's Orpheus API.
 #[derive(Clone)]
 pub struct GroqSpeechModel {
-    pub(crate) runtime: Arc<GroqSpeechRuntime>,
+    pub(crate) runtime: Arc<MediaRuntime>,
     descriptor: ModelDescriptor,
 }
 
 impl GroqSpeechModel {
-    pub(crate) fn new(runtime: Arc<GroqSpeechRuntime>, model: ModelId) -> Self {
-        let descriptor = ModelDescriptor::from_scope(
-            runtime.scope.clone(),
-            model,
-            ModelFamily::Speech,
-            runtime.instance_id.clone(),
-        );
+    pub(crate) fn new(runtime: Arc<MediaRuntime>, model: ModelId) -> Self {
+        let descriptor = runtime.descriptor(model, ModelFamily::Speech);
         Self {
             runtime,
             descriptor,
@@ -80,49 +71,18 @@ impl GroqSpeechModel {
                 "Groq Orpheus portable speech supports WAV output only",
             ));
         }
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("audio/wav"))
-            .map_err(request_build_error)?;
+        let headers = accept_headers("audio/wav").map_err(request_build_error)?;
         let body = serde_json::json!({
             "model": self.model_id().as_str(),
             "input": request.text(),
             "voice": voice,
             "response_format": "wav"
         });
-        RequestPlan::new(
-            Method::POST,
-            RequestTarget::new(SPEECH_TARGET).map_err(request_build_error)?,
-        )
-        .with_headers(headers)
-        .with_body(RequestBody::json(&body).map_err(request_build_error)?)
-        .with_replay_safety(ReplaySafety::Never)
-        .map_err(request_build_error)
-    }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::SynthesizeSpeech),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
+        post_json(SPEECH_TARGET, headers, &body, ReplaySafety::Never).map_err(request_build_error)
     }
 }
 
-impl fmt::Debug for GroqSpeechModel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("GroqSpeechModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for GroqSpeechModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(GroqSpeechModel);
 
 #[async_trait]
 impl SpeechModel for GroqSpeechModel {
@@ -139,105 +99,35 @@ impl SpeechModel for GroqSpeechModel {
         call: CallOptions,
     ) -> Result<SpeechResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let context =
+            |error| contextualize(error, ModelOperation::SynthesizeSpeech, &self.descriptor);
+        self.limits().validate(&request).map_err(context)?;
         let voice = request.voice().map(str::to_owned);
-        let plan = self
-            .plan(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(plan, call)
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(response_error(response)));
-        }
-        let attempts = response.attempts();
-        let (status, headers, audio) = response.into_parts();
-        debug_assert!(status.is_success());
+        let plan = self.plan(&request).map_err(context)?;
+        let response = execute(&self.runtime.transport, plan, call, |response| {
+            status_response_error(response, "Groq speech request failed", status_error_kind)
+        })
+        .await
+        .map_err(context)?;
         let mut provider = BTreeMap::new();
         provider.insert(
             "model".to_string(),
             Value::String(self.model_id().to_string()),
         );
         provider.insert("format".to_string(), Value::String("wav".to_string()));
-        provider.insert("transport_attempts".to_string(), Value::from(attempts));
         if let Some(voice) = voice {
             provider.insert("voice".to_string(), Value::String(voice));
         }
-        let response = SpeechResponse {
-            media_type: response_media_type(&headers),
-            audio,
-            duration_seconds: None,
-            sample_rate_hz: None,
-            metadata: ResponseMetadata {
-                response_id: None,
-                request_id: response_request_id(&headers),
-                model: Some(self.model_id().clone()),
-            },
-            usage: Usage::default(),
-            warnings: Vec::new(),
+        buffered_speech_response(
+            response,
+            self.model_id(),
+            "audio/wav",
+            None,
+            response_request_id,
             provider,
-        };
-        response
-            .validate()
-            .map_err(|error| self.contextualize(error))?;
-        Ok(response)
+        )
+        .map_err(context)
     }
-}
-
-fn response_media_type(headers: &ResponseHeaders) -> String {
-    headers
-        .get(&http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("audio/wav")
-        .to_string()
-}
-
-fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    ["x-request-id", "request-id"].into_iter().find_map(|name| {
-        headers
-            .get(&http::header::HeaderName::from_static(name))
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| PublicDiagnosticText::new(value.to_owned()).ok())
-            .map(|value| value.as_str().to_owned())
-    })
-}
-
-fn response_error(response: TransportResponse) -> Error {
-    let (status, headers, body) = response.into_parts();
-    let kind = match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
-        _ => ErrorKind::Provider,
-    };
-    let mut diagnostics = ResponseDiagnostics::default().with_status(status.as_u16());
-    if let Some(request_id) = response_request_id(&headers)
-        && let Ok(request_id) = PublicDiagnosticText::new(request_id)
-    {
-        diagnostics = diagnostics.with_request_id(request_id);
-    }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-        })
-        .collect();
-    Error::new(kind, "Groq speech request failed")
-        .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body.to_vec()))
 }
 
 fn request_build_error(source: RequestBuildError) -> Error {

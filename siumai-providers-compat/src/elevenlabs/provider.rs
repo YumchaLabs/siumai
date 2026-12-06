@@ -1,16 +1,20 @@
 use std::fmt;
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use siumai_core::{
     InvalidId, Model, ModelId, ModelLookupError, ProfileError, Provider, ProviderInstanceId,
-    ProviderOptionError, ProviderOptionSelection, ProviderOptions, ProviderRegistration,
-    ProviderRegistrationError, ProviderScope, SpeechLimits, SpeechModel, SpeechModelProvider,
-    TranscriptionModel, TranscriptionModelProvider, TypedProviderOptions,
+    ProviderOptionError, ProviderOptionSelection, ProviderRegistration, ProviderRegistrationError,
+    ProviderScope, SpeechLimits, SpeechModelProvider, TranscriptionModelProvider,
+    TypedProviderOptions,
 };
 use siumai_transport::{
     EndpointError, ProviderHttpTransportSettings, ProviderTransport, TransportConfigError,
 };
 use thiserror::Error;
+
+use crate::internal::env;
 
 use super::credentials::{ElevenLabsCredential, ElevenLabsCredentialError};
 use super::model::ElevenLabsSpeechModel;
@@ -30,8 +34,8 @@ pub struct ElevenLabsProvider {
 impl ElevenLabsProvider {
     /// Construct the default provider using `ELEVENLABS_API_KEY`.
     pub fn from_env() -> Result<Self, ElevenLabsConfigError> {
-        let key = crate::nonblank_env("ELEVENLABS_API_KEY")
-            .ok_or(ElevenLabsConfigError::MissingApiKey)?;
+        let key =
+            env::nonblank("ELEVENLABS_API_KEY").ok_or(ElevenLabsConfigError::MissingApiKey)?;
         Self::builder(
             ElevenLabsProfile::official()?,
             ElevenLabsCredential::api_key(key),
@@ -204,42 +208,41 @@ impl ElevenLabsProviderBuilder {
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
         let instance_id = ProviderInstanceId::new();
+        let transcription_scope = self.profile.transcription_scope_arc();
         let runtime = Arc::new(ProviderRuntime {
             scope: self.profile.scope_arc(),
             instance_id: instance_id.clone(),
-            profile: self.profile.clone(),
+            profile: self.profile,
             transport: transport.clone(),
             default_voice,
             default_options: self.default_options,
             speech_limits: self.speech_limits,
         });
         let transcription_runtime = Arc::new(TranscriptionRuntime {
-            scope: self.profile.transcription_scope_arc(),
+            scope: transcription_scope,
             instance_id,
             transport,
             default_options: self.default_transcription_options,
         });
-        let speech_registration = ProviderRegistration::from_speech(runtime.scope.clone(), {
-            let runtime = runtime.clone();
+        let speech = runtime.clone();
+        let transcription = transcription_runtime.clone();
+        let registration = ProviderRegistration::from_speech(
+            runtime.scope.clone(),
+            Arc::new(move |model| Ok(Arc::new(ElevenLabsSpeechModel::new(speech.clone(), model)))),
+        )
+        .bind_transcription(
+            transcription_runtime.scope.clone(),
             Arc::new(move |model| {
-                Ok(Arc::new(ElevenLabsSpeechModel::new(runtime.clone(), model))
-                    as Arc<dyn SpeechModel>)
-            })
-        });
-        let transcription_registration =
-            ProviderRegistration::from_transcription(transcription_runtime.scope.clone(), {
-                let runtime = transcription_runtime.clone();
-                Arc::new(move |model| {
-                    Ok(
-                        Arc::new(ElevenLabsTranscriptionModel::new(runtime.clone(), model))
-                            as Arc<dyn TranscriptionModel>,
-                    )
-                })
-            });
+                Ok(Arc::new(ElevenLabsTranscriptionModel::new(
+                    transcription.clone(),
+                    model,
+                )))
+            }),
+        )?;
         Ok(ElevenLabsProvider {
             runtime,
             transcription_runtime,
-            registration: speech_registration.merge(transcription_registration)?,
+            registration,
         })
     }
 }
@@ -268,7 +271,12 @@ impl TranscriptionRuntime {
         options: &siumai_core::CallOptions,
     ) -> Result<ElevenLabsTranscriptionOptions, ProviderOptionError> {
         let selection = options.provider_options_for(model)?;
-        merge_transcription_options(&self.default_options, &selection)
+        merge_options(
+            &self.default_options,
+            &selection,
+            "transcription",
+            ElevenLabsTranscriptionOptions::merge_from,
+        )
     }
 }
 
@@ -279,7 +287,12 @@ impl ProviderRuntime {
         options: &siumai_core::CallOptions,
     ) -> Result<ElevenLabsSpeechOptions, ProviderOptionError> {
         let selection = options.provider_options_for(model)?;
-        merge_speech_options(&self.default_options, &selection)
+        merge_options(
+            &self.default_options,
+            &selection,
+            "speech",
+            ElevenLabsSpeechOptions::merge_from,
+        )
     }
 
     pub(crate) fn speech_limits(&self, model: &ModelId) -> SpeechLimits {
@@ -301,66 +314,34 @@ impl fmt::Debug for ProviderRuntime {
     }
 }
 
-fn merge_transcription_options(
-    defaults: &ElevenLabsTranscriptionOptions,
+fn merge_options<T>(
+    defaults: &T,
     selection: &ProviderOptionSelection<'_>,
-) -> Result<ElevenLabsTranscriptionOptions, ProviderOptionError> {
+    mode: &str,
+    merge_patch: fn(&mut T, T),
+) -> Result<T, ProviderOptionError>
+where
+    T: Clone + DeserializeOwned + TypedProviderOptions,
+{
     let mut merged = defaults.clone();
     for options in selection.typed() {
-        let options = decode_transcription_options(options)?;
-        options.validate()?;
-        merged.merge_from(options);
+        let patch = serde_json::from_value::<T>(Value::Object(options.value().clone())).map_err(
+            |error| ProviderOptionError::Rejected {
+                path: "$".to_string(),
+                reason: format!("options do not match the ElevenLabs {mode} schema: {error}"),
+            },
+        )?;
+        patch.validate()?;
+        merge_patch(&mut merged, patch);
     }
     if selection.raw_override().is_some() {
         return Err(ProviderOptionError::Rejected {
             path: "$".to_string(),
-            reason: "ElevenLabs transcription only accepts typed provider options".to_string(),
+            reason: format!("ElevenLabs {mode} only accepts typed provider options"),
         });
     }
     merged.validate()?;
     Ok(merged)
-}
-
-fn merge_speech_options(
-    defaults: &ElevenLabsSpeechOptions,
-    selection: &ProviderOptionSelection<'_>,
-) -> Result<ElevenLabsSpeechOptions, ProviderOptionError> {
-    let mut merged = defaults.clone();
-    for options in selection.typed() {
-        let options = decode_options(options)?;
-        options.validate()?;
-        merged.merge_from(options);
-    }
-    if selection.raw_override().is_some() {
-        return Err(ProviderOptionError::Rejected {
-            path: "$".to_string(),
-            reason: "ElevenLabs speech only accepts typed provider options".to_string(),
-        });
-    }
-    merged.validate()?;
-    Ok(merged)
-}
-
-fn decode_options(
-    options: &ProviderOptions,
-) -> Result<ElevenLabsSpeechOptions, ProviderOptionError> {
-    serde_json::from_value(serde_json::Value::Object(options.value().clone())).map_err(|error| {
-        ProviderOptionError::Rejected {
-            path: "$".to_string(),
-            reason: format!("options do not match the ElevenLabs speech schema: {error}"),
-        }
-    })
-}
-
-fn decode_transcription_options(
-    options: &ProviderOptions,
-) -> Result<ElevenLabsTranscriptionOptions, ProviderOptionError> {
-    serde_json::from_value(serde_json::Value::Object(options.value().clone())).map_err(|error| {
-        ProviderOptionError::Rejected {
-            path: "$".to_string(),
-            reason: format!("options do not match the ElevenLabs transcription schema: {error}"),
-        }
-    })
 }
 
 pub(crate) fn normalized_voice_id(value: &str) -> Option<String> {
@@ -409,8 +390,10 @@ pub enum ElevenLabsConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siumai_core::{Model, ModelFamily, ProviderId};
+    use siumai_core::{CallOptions, Model, ModelFamily, ProviderId, SpeechModel};
     use siumai_transport::TransportLimits;
+
+    use crate::elevenlabs::ElevenLabsVoiceSettings;
 
     #[test]
     fn builder_applies_http_settings_to_speech_and_transcription() {
@@ -439,6 +422,37 @@ mod tests {
                 .limits()
                 .max_response_bytes,
             96 * 1024
+        );
+    }
+
+    #[test]
+    fn speech_options_replace_nested_defaults_and_preserve_other_defaults() {
+        let defaults = ElevenLabsSpeechOptions::new()
+            .with_voice_settings(ElevenLabsVoiceSettings::new().with_stability(0.4))
+            .with_logging(true)
+            .with_seed(7);
+        let provider = ElevenLabsProvider::builder(
+            ElevenLabsProfile::official().unwrap(),
+            ElevenLabsCredential::api_key("test-key"),
+        )
+        .with_default_options(defaults)
+        .build()
+        .unwrap();
+        let model = provider.speech(models::DEFAULT).unwrap();
+        let patch = ElevenLabsSpeechOptions::new()
+            .with_voice_settings(ElevenLabsVoiceSettings::new().with_style(0.5))
+            .with_logging(false);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &patch)
+            .unwrap();
+        let merged = provider.runtime.merge_options(&model, &call).unwrap();
+        assert_eq!(
+            serde_json::to_value(merged).unwrap(),
+            serde_json::json!({
+                "voice_settings": {"style": 0.5},
+                "enable_logging": false,
+                "seed": 7,
+            })
         );
     }
 

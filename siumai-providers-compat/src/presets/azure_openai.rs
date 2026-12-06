@@ -12,12 +12,12 @@ use siumai_core::{
 };
 use siumai_protocol_openai::embedding::{API_MODE_ID, PROTOCOL_ID};
 use siumai_transport::{
-    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, EndpointError,
+    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, EndpointConfig, EndpointError,
     ProviderHttpTransportSettings,
 };
 use url::Url;
 
-use crate::openai_compatible::{endpoint_for_url, instance_profile};
+use crate::openai_compatible::instance_profile;
 use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider};
 
 use super::{PresetConfigError, optional_env};
@@ -27,7 +27,6 @@ pub const ENV_API_KEY: &str = "AZURE_OPENAI_API_KEY";
 /// Environment variable declaring the caller's Azure OpenAI resource endpoint.
 pub const ENV_ENDPOINT: &str = "AZURE_OPENAI_ENDPOINT";
 const LEGACY_API_VERSION: &str = "2024-10-21";
-const MAX_API_KEY_BYTES: usize = 16 * 1024;
 
 mod embedding;
 pub use embedding::AzureOpenAiEmbeddingModel;
@@ -214,7 +213,7 @@ impl AzureOpenAiProviderBuilder {
             .api_key
             .ok_or(PresetConfigError::MissingSetting(ENV_API_KEY))?;
         let key = key.expose_secret();
-        if key.trim().is_empty() || key.len() > MAX_API_KEY_BYTES {
+        if key.trim().is_empty() || key.len() > crate::internal::auth::MAX_CREDENTIAL_BYTES {
             return Err(PresetConfigError::InvalidAzureApiKey);
         }
         let key = HeaderValue::from_str(key).map_err(|_| PresetConfigError::InvalidAzureApiKey)?;
@@ -222,7 +221,7 @@ impl AzureOpenAiProviderBuilder {
         let (url, fixed_deployment) = azure_base_url(endpoint.expose_secret())?;
         let profile = instance_profile(
             "azure-openai",
-            endpoint_for_url(url.as_str())?,
+            EndpointConfig::public_or_loopback(url.as_str())?,
             OpenAiCompatibleApiMode::ChatCompletions,
         )?
         .with_tool_suppression(true);

@@ -1,12 +1,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use secrecy::SecretString;
+use http::header::AUTHORIZATION;
+use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{
-    ApiStability, EmbeddingModel, EmbeddingModelProvider, InvalidId, ModelId, ModelLookupError,
+    ApiStability, EmbeddingModelProvider, ErrorKind, InvalidId, ModelId, ModelLookupError,
     NativeSupportScope, NativeSurfaceId, NativeSurfaceKind, NativeVerificationEvidence,
     OfficialSource, Provider, ProviderInstanceId, ProviderRegistration, ProviderRegistrationError,
-    ProviderScope, ProviderSupportManifest, RerankModel, RerankModelProvider, SupportManifestError,
+    ProviderScope, ProviderSupportManifest, RerankModelProvider, SupportManifestError,
     UpstreamLifecycle, UpstreamMaturity, UpstreamSupportStatus, VerificationDate, VerifiedFidelity,
     VerifiedNativeSupportClaim,
 };
@@ -16,7 +17,9 @@ use siumai_transport::{
 };
 use thiserror::Error;
 
-use super::auth::{CohereBearerAuth, validate_api_key};
+use crate::internal::auth::{HeaderAuth, MAX_CREDENTIAL_BYTES};
+use crate::internal::env;
+
 use super::model::{CohereEmbeddingModel, CohereRerankModel};
 use super::profile::{CohereProfile, CohereProfileError};
 use super::transcription::CohereTranscriptions;
@@ -37,7 +40,7 @@ pub struct CohereProvider {
 impl CohereProvider {
     /// Construct the default provider using `COHERE_API_KEY`.
     pub fn from_env() -> Result<Self, CohereConfigError> {
-        let key = crate::nonblank_env("COHERE_API_KEY").ok_or(CohereConfigError::MissingApiKey)?;
+        let key = env::nonblank("COHERE_API_KEY").ok_or(CohereConfigError::MissingApiKey)?;
         Self::builder(key).build()
     }
 
@@ -95,19 +98,19 @@ impl CohereProvider {
         ProviderRegistration::from_embedding(
             runtime.scope.clone(),
             Arc::new(move |model| {
-                Ok(
-                    Arc::new(CohereEmbeddingModel::new(embedding_runtime.clone(), model))
-                        as Arc<dyn EmbeddingModel>,
-                )
+                Ok(Arc::new(CohereEmbeddingModel::new(
+                    embedding_runtime.clone(),
+                    model,
+                )))
             }),
         )
         .bind_rerank(
             runtime.scope.clone(),
             Arc::new(move |model| {
-                Ok(
-                    Arc::new(CohereRerankModel::new(rerank_runtime.clone(), model))
-                        as Arc<dyn RerankModel>,
-                )
+                Ok(Arc::new(CohereRerankModel::new(
+                    rerank_runtime.clone(),
+                    model,
+                )))
             }),
         )
     }
@@ -166,7 +169,6 @@ impl fmt::Debug for CohereProvider {
 pub struct CohereProviderBuilder {
     api_key: SecretString,
     endpoint: Option<EndpointConfig>,
-    provider_selected_endpoint: bool,
     http_transport_settings: ProviderHttpTransportSettings,
 }
 
@@ -175,7 +177,6 @@ impl CohereProviderBuilder {
         Self {
             api_key: SecretString::from(api_key.into()),
             endpoint: None,
-            provider_selected_endpoint: true,
             http_transport_settings: ProviderHttpTransportSettings::default(),
         }
     }
@@ -183,7 +184,6 @@ impl CohereProviderBuilder {
     /// Replace the official endpoint with an explicitly validated endpoint.
     pub fn with_endpoint(mut self, endpoint: EndpointConfig) -> Self {
         self.endpoint = Some(endpoint);
-        self.provider_selected_endpoint = false;
         self
     }
 
@@ -195,14 +195,18 @@ impl CohereProviderBuilder {
 
     /// Validate static settings and build one shared transport runtime.
     pub fn build(self) -> Result<CohereProvider, CohereConfigError> {
-        if !validate_api_key(&self.api_key) {
+        let api_key = self.api_key.expose_secret();
+        if api_key.is_empty()
+            || api_key.len() > MAX_CREDENTIAL_BYTES
+            || !api_key.bytes().all(|byte| byte.is_ascii_graphic())
+        {
             return Err(CohereConfigError::InvalidApiKey);
         }
+        let verified_endpoint = self.endpoint.is_none();
         let endpoint = match self.endpoint {
             Some(endpoint) => endpoint,
             None => default_endpoint()?,
         };
-        let verified_endpoint = self.provider_selected_endpoint;
         let profile = if verified_endpoint {
             CohereProfile::current()?
         } else {
@@ -218,12 +222,20 @@ impl CohereProviderBuilder {
             },
         )?);
         let scope = profile.scope();
+        let auth = HeaderAuth {
+            name: AUTHORIZATION,
+            prefix: "Bearer ",
+            encoding_error: "Cohere API key could not be encoded as an authorization header",
+            conflict_kind: ErrorKind::Configuration,
+            conflict_error: "Cohere credential conflicts with the transport contract",
+        }
+        .into_applier(self.api_key);
         let transport = ProviderTransport::builder(endpoint)
-            .with_auth(Arc::new(CohereBearerAuth::new(self.api_key)))
+            .with_auth(auth)
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
         let runtime = Arc::new(CohereRuntime {
-            scope: scope.clone(),
+            scope,
             instance_id: ProviderInstanceId::new(),
             transport,
             replay_safety: ReplaySafety::Never,

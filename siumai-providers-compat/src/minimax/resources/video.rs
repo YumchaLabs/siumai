@@ -8,11 +8,13 @@ use serde_json::Value;
 use siumai_core::{CallOptions, Error, ErrorKind};
 use siumai_transport::{ReplaySafety, RequestBody};
 
-use super::common::{BaseResponse, NativeResponseEnvelope, NativeRuntime, execute_json, target};
+use super::common::{
+    BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
+};
+use super::validation::{invalid_input, is_bounded_trimmed, protocol_error, protocol_violation};
 
-const CREATE_TARGET: &str = "v2/video_generation";
+const GENERATION_TARGET: &str = "v2/video_generation";
 const QUERY_TARGET: &str = "v2/query/video_generation";
-const DELETE_TARGET: &str = "v2/video_generation";
 const MAX_MODEL_BYTES: usize = 256;
 const MAX_PROMPT_CHARACTERS: usize = 7_000;
 const MAX_TASK_ID_BYTES: usize = 256;
@@ -77,16 +79,16 @@ pub struct MinimaxVideoMediaSource(String);
 impl MinimaxVideoMediaSource {
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
-        validate_bounded_text(
-            &value,
-            MAX_MEDIA_REFERENCE_BYTES,
-            "MiniMax video media reference",
-        )?;
+        validate_bounded_text(&value, MAX_MEDIA_REFERENCE_BYTES)?;
         Ok(Self(value))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    fn wire(&self) -> MediaUrl<'_> {
+        MediaUrl { url: self.as_str() }
     }
 }
 
@@ -166,21 +168,12 @@ impl MinimaxVideoRequest {
 
     pub fn with_callback_url(mut self, callback_url: impl Into<String>) -> Result<Self, Error> {
         let callback_url = callback_url.into();
-        validate_bounded_text(
-            &callback_url,
-            MAX_CALLBACK_BYTES,
-            "MiniMax video callback URL",
-        )?;
+        validate_bounded_text(&callback_url, MAX_CALLBACK_BYTES)?;
         let parsed = url::Url::parse(&callback_url).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "MiniMax video callback URL is invalid",
-            )
-            .with_source(source)
+            invalid_input("MiniMax video callback URL is invalid").with_source(source)
         })?;
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "MiniMax video callback URL must be an absolute HTTP or HTTPS URL",
             ));
         }
@@ -217,19 +210,17 @@ impl MinimaxVideoRequest {
     }
 
     fn validate_basic(&self) -> Result<(), Error> {
-        validate_bounded_text(&self.model, MAX_MODEL_BYTES, "MiniMax video model")?;
+        validate_bounded_text(&self.model, MAX_MODEL_BYTES)?;
         if self.prompt.trim().is_empty()
             || self.prompt.chars().count() > MAX_PROMPT_CHARACTERS
             || self.prompt.chars().any(char::is_control)
         {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "MiniMax video prompt must be non-empty, printable, and at most 7000 characters",
             ));
         }
         if !(4..=15).contains(&self.duration_seconds) {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "MiniMax H3 video duration must be between 4 and 15 seconds",
             ));
         }
@@ -254,14 +245,12 @@ impl MinimaxVideoRequest {
         }
 
         if first_frames > 1 || last_frames > 1 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "MiniMax H3 accepts at most one first frame and one last frame",
             ));
         }
         if last_frames > 0 && first_frames == 0 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "MiniMax H3 requires a first frame when a last frame is supplied",
             ));
         }
@@ -269,8 +258,7 @@ impl MinimaxVideoRequest {
             || reference_videos > MAX_REFERENCE_VIDEOS
             || reference_audio > MAX_REFERENCE_AUDIO
         {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "MiniMax H3 reference input count exceeds the provider limit",
             ));
         }
@@ -278,8 +266,7 @@ impl MinimaxVideoRequest {
         let uses_frames = first_frames + last_frames > 0;
         let uses_references = reference_images + reference_videos + reference_audio > 0;
         if uses_frames && uses_references {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "MiniMax H3 frame inputs and reference inputs are mutually exclusive",
             ));
         }
@@ -288,21 +275,17 @@ impl MinimaxVideoRequest {
                 .ratio
                 .is_some_and(|ratio| ratio != MinimaxVideoRatio::Adaptive)
         {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "MiniMax H3 frame-based generation requires the adaptive ratio",
             ));
         }
-        if !uses_frames && !uses_references {
-            match self.ratio {
-                Some(MinimaxVideoRatio::Adaptive) | None => {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        "MiniMax H3 text-to-video requires a concrete aspect ratio",
-                    ));
-                }
-                Some(_) => {}
-            }
+        if !uses_frames
+            && !uses_references
+            && matches!(self.ratio, None | Some(MinimaxVideoRatio::Adaptive))
+        {
+            return Err(invalid_input(
+                "MiniMax H3 text-to-video requires a concrete aspect ratio",
+            ));
         }
         Ok(())
     }
@@ -314,33 +297,23 @@ impl MinimaxVideoRequest {
         for input in &self.inputs {
             content.push(match input {
                 MinimaxVideoInput::FirstFrame(source) => VideoContent::ImageUrl {
-                    image_url: MediaUrl {
-                        url: source.as_str(),
-                    },
+                    image_url: source.wire(),
                     role: "first_frame",
                 },
                 MinimaxVideoInput::LastFrame(source) => VideoContent::ImageUrl {
-                    image_url: MediaUrl {
-                        url: source.as_str(),
-                    },
+                    image_url: source.wire(),
                     role: "last_frame",
                 },
                 MinimaxVideoInput::ReferenceImage(source) => VideoContent::ImageUrl {
-                    image_url: MediaUrl {
-                        url: source.as_str(),
-                    },
+                    image_url: source.wire(),
                     role: "reference_image",
                 },
                 MinimaxVideoInput::ReferenceVideo(source) => VideoContent::VideoUrl {
-                    video_url: MediaUrl {
-                        url: source.as_str(),
-                    },
+                    video_url: source.wire(),
                     role: "reference_video",
                 },
                 MinimaxVideoInput::ReferenceAudio(source) => VideoContent::AudioUrl {
-                    audio_url: MediaUrl {
-                        url: source.as_str(),
-                    },
+                    audio_url: source.wire(),
                     role: "reference_audio",
                 },
             });
@@ -421,10 +394,7 @@ impl MinimaxVideoTaskId {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "MiniMax video task identifier is invalid",
-            ));
+            return Err(invalid_input("MiniMax video task identifier is invalid"));
         }
         Ok(Self(value))
     }
@@ -779,8 +749,7 @@ impl MinimaxVideoListQuery {
 
     pub fn with_page(mut self, page: u32, page_size: u32) -> Result<Self, Error> {
         if page == 0 || page_size == 0 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "MiniMax video list page and page size must be positive",
             ));
         }
@@ -807,7 +776,7 @@ impl MinimaxVideoListQuery {
 
     pub fn with_model(mut self, model: impl Into<String>) -> Result<Self, Error> {
         let model = model.into();
-        validate_bounded_text(&model, MAX_MODEL_BYTES, "MiniMax video model filter")?;
+        validate_bounded_text(&model, MAX_MODEL_BYTES)?;
         self.model = Some(model);
         Ok(self)
     }
@@ -960,22 +929,14 @@ impl MinimaxVideo {
         request: MinimaxVideoRequest,
         options: CallOptions,
     ) -> Result<MinimaxVideoCreateResult, Error> {
-        let body = RequestBody::json(&request.wire()?).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "MiniMax video request could not be encoded",
-            )
-            .with_source(source)
-        })?;
-        let response: CreateEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(CREATE_TARGET)?,
-            body,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let body = json_body(
+            &request.wire()?,
+            "MiniMax video request could not be encoded",
+        )?;
+        let response: CreateEnvelope = self
+            .runtime
+            .post_json(target(GENERATION_TARGET)?, body, options)
+            .await?;
         response.into_result()
     }
 
@@ -989,25 +950,16 @@ impl MinimaxVideo {
         task_id: &MinimaxVideoTaskId,
         options: CallOptions,
     ) -> Result<MinimaxVideoTask, Error> {
-        let response: QueryEnvelope = execute_json(
-            &self.runtime,
-            Method::GET,
-            task_target(QUERY_TARGET, task_id)?,
-            RequestBody::Empty,
-            ReplaySafety::SemanticallyIdempotent,
-            options,
-        )
-        .await?;
-        let task = response.task.ok_or_else(|| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax video query response omitted task",
-            )
-        })?;
+        let response: QueryEnvelope = self
+            .runtime
+            .get_json(task_target(QUERY_TARGET, task_id)?, options)
+            .await?;
+        let task = response
+            .task
+            .ok_or_else(|| protocol_error("MiniMax video query response omitted task"))?;
         let task = task.into_task()?;
         if task.id() != task_id {
-            return Err(Error::new(
-                ErrorKind::ProtocolViolation,
+            return Err(protocol_violation(
                 "MiniMax video query returned a different task identifier",
             ));
         }
@@ -1023,15 +975,7 @@ impl MinimaxVideo {
         query: &MinimaxVideoListQuery,
         options: CallOptions,
     ) -> Result<MinimaxVideoTaskList, Error> {
-        let response: ListEnvelope = execute_json(
-            &self.runtime,
-            Method::GET,
-            query.target()?,
-            RequestBody::Empty,
-            ReplaySafety::SemanticallyIdempotent,
-            options,
-        )
-        .await?;
+        let response: ListEnvelope = self.runtime.get_json(query.target()?, options).await?;
         let items = response
             .items
             .into_iter()
@@ -1061,15 +1005,16 @@ impl MinimaxVideo {
         task_id: &MinimaxVideoTaskId,
         options: CallOptions,
     ) -> Result<MinimaxVideoDeleteResult, Error> {
-        let response: DeleteEnvelope = execute_json(
-            &self.runtime,
-            Method::DELETE,
-            task_target(DELETE_TARGET, task_id)?,
-            RequestBody::Empty,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let response: DeleteEnvelope = self
+            .runtime
+            .execute_json(
+                Method::DELETE,
+                task_target(GENERATION_TARGET, task_id)?,
+                RequestBody::Empty,
+                ReplaySafety::Never,
+                options,
+            )
+            .await?;
         response.into_result(task_id)
     }
 }
@@ -1096,30 +1041,14 @@ struct CreateEnvelope {
 impl CreateEnvelope {
     fn into_result(mut self) -> Result<MinimaxVideoCreateResult, Error> {
         self.extra.remove("base_resp");
-        let task_id = self.task_id.ok_or_else(|| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax video create response omitted task_id",
-            )
-        })?;
         Ok(MinimaxVideoCreateResult {
-            task_id: MinimaxVideoTaskId::new(task_id).map_err(|error| {
-                Error::new(
-                    ErrorKind::Protocol,
-                    "MiniMax video create response contained an invalid task_id",
-                )
-                .with_source(error)
-            })?,
+            task_id: decode_task_id(
+                self.task_id,
+                "MiniMax video create response omitted task_id",
+                "MiniMax video create response contained an invalid task_id",
+            )?,
             extra: self.extra,
         })
-    }
-}
-
-impl NativeResponseEnvelope for CreateEnvelope {
-    const BASE_RESPONSE_REQUIRED: bool = false;
-
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
     }
 }
 
@@ -1133,14 +1062,6 @@ struct QueryEnvelope {
     _extra: BTreeMap<String, Value>,
 }
 
-impl NativeResponseEnvelope for QueryEnvelope {
-    const BASE_RESPONSE_REQUIRED: bool = false;
-
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
-
 #[derive(Deserialize)]
 struct ListEnvelope {
     #[serde(default)]
@@ -1151,14 +1072,6 @@ struct ListEnvelope {
     base_resp: Option<BaseResponse>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
-}
-
-impl NativeResponseEnvelope for ListEnvelope {
-    const BASE_RESPONSE_REQUIRED: bool = false;
-
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
 }
 
 #[derive(Deserialize)]
@@ -1181,31 +1094,19 @@ impl DeleteEnvelope {
         expected: &MinimaxVideoTaskId,
     ) -> Result<MinimaxVideoDeleteResult, Error> {
         self.extra.remove("base_resp");
-        let task_id = self.task_id.ok_or_else(|| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax video delete response omitted task_id",
-            )
-        })?;
-        let task_id = MinimaxVideoTaskId::new(task_id).map_err(|error| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax video delete response contained an invalid task_id",
-            )
-            .with_source(error)
-        })?;
+        let task_id = decode_task_id(
+            self.task_id,
+            "MiniMax video delete response omitted task_id",
+            "MiniMax video delete response contained an invalid task_id",
+        )?;
         if &task_id != expected {
-            return Err(Error::new(
-                ErrorKind::ProtocolViolation,
+            return Err(protocol_violation(
                 "MiniMax video delete response returned a different task identifier",
             ));
         }
-        let action = self.action.ok_or_else(|| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax video delete response omitted action",
-            )
-        })?;
+        let action = self
+            .action
+            .ok_or_else(|| protocol_error("MiniMax video delete response omitted action"))?;
         Ok(MinimaxVideoDeleteResult {
             task_id,
             action: MinimaxVideoDeleteAction::from_wire(action),
@@ -1215,13 +1116,7 @@ impl DeleteEnvelope {
     }
 }
 
-impl NativeResponseEnvelope for DeleteEnvelope {
-    const BASE_RESPONSE_REQUIRED: bool = false;
-
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
+native_responses!(false; CreateEnvelope, QueryEnvelope, ListEnvelope, DeleteEnvelope);
 
 #[derive(Deserialize)]
 struct WireTask {
@@ -1257,22 +1152,14 @@ struct WireTask {
 
 impl WireTask {
     fn into_task(self) -> Result<MinimaxVideoTask, Error> {
-        let id = self.id.ok_or_else(|| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax video task omitted its identifier",
-            )
-        })?;
-        let id = MinimaxVideoTaskId::new(id).map_err(|error| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax video task contained an invalid identifier",
-            )
-            .with_source(error)
-        })?;
-        let status = self.status.ok_or_else(|| {
-            Error::new(ErrorKind::Protocol, "MiniMax video task omitted its status")
-        })?;
+        let id = decode_task_id(
+            self.id,
+            "MiniMax video task omitted its identifier",
+            "MiniMax video task contained an invalid identifier",
+        )?;
+        let status = self
+            .status
+            .ok_or_else(|| protocol_error("MiniMax video task omitted its status"))?;
         Ok(MinimaxVideoTask {
             id,
             model: self.model,
@@ -1336,14 +1223,18 @@ fn task_target(
     target(format!("{base}/{}", task_id.as_str()))
 }
 
-fn validate_bounded_text(value: &str, maximum: usize, _field: &'static str) -> Result<(), Error> {
-    if value.trim().is_empty()
-        || value != value.trim()
-        || value.len() > maximum
-        || value.chars().any(char::is_control)
-    {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
+fn decode_task_id(
+    value: Option<String>,
+    missing: &'static str,
+    invalid: &'static str,
+) -> Result<MinimaxVideoTaskId, Error> {
+    let value = value.ok_or_else(|| protocol_error(missing))?;
+    MinimaxVideoTaskId::new(value).map_err(|source| protocol_error(invalid).with_source(source))
+}
+
+fn validate_bounded_text(value: &str, maximum: usize) -> Result<(), Error> {
+    if !is_bounded_trimmed(value, maximum) {
+        return Err(invalid_input(
             "MiniMax video text field is empty, malformed, or too large",
         ));
     }

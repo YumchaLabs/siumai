@@ -6,10 +6,13 @@
 
 mod common;
 mod files;
+mod id;
 mod image;
+mod media;
 mod music;
 mod responses;
 mod speech;
+mod validation;
 mod video;
 mod voice;
 
@@ -19,6 +22,7 @@ pub use files::{
     MinimaxFileIdError, MinimaxFileList, MinimaxFileListPurpose, MinimaxFileUpload,
     MinimaxFileUploadPurpose, MinimaxFiles,
 };
+pub(super) use image::MAX_IMAGE_COUNT;
 pub use image::{
     MinimaxImageAspectRatio, MinimaxImageDimensions, MinimaxImageGeneration, MinimaxImageMetadata,
     MinimaxImageRequest, MinimaxImageResponseFormat, MinimaxImageSize,
@@ -34,6 +38,7 @@ pub use responses::{
     MinimaxResponses, MinimaxResponsesInput, MinimaxResponsesInputTokenCount,
     MinimaxResponsesInputTokenRequest,
 };
+pub(super) use speech::SYNCHRONOUS_TEXT_LIMIT;
 pub use speech::{
     MinimaxAsyncSpeechInput, MinimaxAsyncSpeechRequest, MinimaxLanguageBoost,
     MinimaxPronunciationDictionary, MinimaxSoundEffect, MinimaxSpeech, MinimaxSpeechAudioFormat,

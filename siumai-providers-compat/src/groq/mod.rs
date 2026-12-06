@@ -44,3 +44,8 @@ pub use transcription::{
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn raw_request_id(headers: &siumai_transport::ResponseHeaders) -> Option<String> {
+    crate::internal::http::first_header_text(headers, &["x-request-id", "request-id"])
+        .map(str::to_owned)
+}

@@ -8,13 +8,14 @@ use siumai_core::{
     ModelId, ModelOperation, ProviderOptionError, ProviderScope, StreamTerminal, Warning,
 };
 use siumai_protocol_openai::chat_completions::ChatCompletionsDialect;
-use siumai_protocol_openai::responses::{RESPONSES_TARGET, validate_tools_disabled_input};
+use siumai_protocol_openai::responses::{
+    RESPONSES_TARGET, ResponsesWireDialect, validate_tools_disabled_input,
+};
 use siumai_transport::{RequestHeaders, RequestTarget};
 
-use super::codec_policy::{
-    ChatCodecPolicy, CompatibleStreamDecoder, PreparedChatCall, PreparedResponsesCall,
-    ResponsesCodecPolicy,
-};
+use crate::internal::http::language::{contextualize_terminal_error, model_error_context};
+
+use super::codec_policy::{ChatCodecPolicy, CompatibleStreamDecoder, ResponsesCodecPolicy};
 use super::execution::{
     DirectDecoder, DirectResponse, ExecutionContext, PreparedCall, PreparedJsonBody,
     SseStreamDecoder, StreamResponseContext, execute_direct, execute_sse,
@@ -54,143 +55,131 @@ impl OpenAiCompatibleLanguageModel {
         self.mode.api_mode()
     }
 
-    fn prepare_chat(
+    fn prepare_call(
         &self,
-        request: LanguageRequest,
-        extra: std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> Result<PreparedChatCall, Error> {
-        match &self.mode {
+        mut request: LanguageRequest,
+        options: &CallOptions,
+        stream: bool,
+    ) -> Result<(EncodedCall, CompatibleDecoder), Error> {
+        let tools_disabled = options.tools_disabled();
+        if tools_disabled {
+            if let Some(message) = self.runtime.profile.tool_suppression_error(self.model_id()) {
+                return Err(Error::unsupported(message));
+            }
+            suppress_tools(&mut request);
+        }
+        let mode = self.api_mode();
+        let model = self.model_id();
+        let CompatibleCallOptions { typed, raw } = self
+            .runtime
+            .options_for(self, mode, options)
+            .map_err(|source| option_error(mode, source))?;
+
+        let (target, body, headers, warnings, decoder) = match &self.mode {
             LanguageModeProfile::ChatCompletions {
+                scope,
                 dialect,
                 codec_policy,
-                ..
-            } => codec_policy.prepare(self.model_id(), request, dialect.clone(), extra),
-            LanguageModeProfile::Responses { .. } => Err(inconsistent_mode_error(
-                "Chat Completions preparation requires a Chat Completions model",
-            )),
-        }
+            } => {
+                let mut prepared = codec_policy.prepare(model, request, dialect.clone(), typed)?;
+                if tools_disabled {
+                    suppress_tools(&mut prepared.request);
+                    prepared.extra.retain(|field, _| !is_tool_option(field));
+                }
+                let mut body = codec_policy.encode_request(scope, model, &prepared, stream)?;
+                codec_policy
+                    .apply_raw_body_overlay(&mut body, raw.as_ref())
+                    .map_err(|source| option_error(mode, source))?;
+                if tools_disabled && let Some(body) = body.as_object_mut() {
+                    body.retain(|field, _| !is_tool_option(field));
+                }
+                (
+                    self.runtime.chat_target.clone(),
+                    body,
+                    prepared.headers,
+                    prepared.warnings,
+                    CompatibleDecoder::Chat {
+                        scope: scope.clone(),
+                        model: model.clone(),
+                        dialect: prepared.dialect,
+                        codec_policy: codec_policy.clone(),
+                    },
+                )
+            }
+            LanguageModeProfile::Responses {
+                scope,
+                wire_dialect,
+                codec_policy,
+            } => {
+                let mut prepared = codec_policy.prepare(model, request, typed)?;
+                if tools_disabled {
+                    suppress_tools(&mut prepared.request);
+                    prepared.extra.retain(|field, _| !is_tool_option(field));
+                    prepared.native_tools.clear();
+                    prepared.function_tools.clear();
+                }
+                let mut body = codec_policy.encode_request(scope, model, &prepared, stream)?;
+                codec_policy
+                    .apply_raw_body_overlay(&mut body, raw.as_ref())
+                    .map_err(|source| option_error(mode, source))?;
+                if tools_disabled && let Some(body) = body.as_object_mut() {
+                    body.retain(|field, _| !is_tool_option(field));
+                    if let Some(input) = body.get("input").and_then(serde_json::Value::as_array) {
+                        validate_tools_disabled_input(input)?;
+                    }
+                }
+                let target = RequestTarget::new(RESPONSES_TARGET)
+                    .map_err(|source| request_build_error(mode, source))?;
+                (
+                    target,
+                    body,
+                    prepared.headers,
+                    prepared.warnings,
+                    CompatibleDecoder::Responses {
+                        scope: scope.clone(),
+                        model: model.clone(),
+                        wire_dialect: *wire_dialect,
+                        codec_policy: codec_policy.clone(),
+                    },
+                )
+            }
+        };
+        Ok((
+            EncodedCall {
+                target,
+                body,
+                headers,
+                warnings,
+            },
+            decoder,
+        ))
     }
 
-    fn prepare_responses(
+    fn prepare<D>(
         &self,
         request: LanguageRequest,
-        extra: std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> Result<PreparedResponsesCall, Error> {
-        match &self.mode {
-            LanguageModeProfile::Responses { codec_policy, .. } => {
-                codec_policy.prepare(self.model_id(), request, extra)
-            }
-            LanguageModeProfile::ChatCompletions { .. } => Err(inconsistent_mode_error(
-                "Responses preparation requires a Responses model",
-            )),
-        }
-    }
-
-    fn encode_chat(
-        &self,
-        prepared: &mut PreparedChatCall,
-        raw: Option<&serde_json::Map<String, serde_json::Value>>,
-        stream: bool,
-        tools_disabled: bool,
-    ) -> Result<EncodedCall, Error> {
-        let LanguageModeProfile::ChatCompletions {
-            scope,
-            codec_policy,
-            ..
-        } = &self.mode
-        else {
-            return Err(inconsistent_mode_error(
-                "Chat Completions encoding requires a Chat Completions model",
-            ));
-        };
-        if tools_disabled {
-            suppress_tools(&mut prepared.request);
-            prepared.extra.retain(|field, _| !is_tool_option(field));
-        }
-        let mut body = codec_policy.encode_request(scope, self.model_id(), prepared, stream)?;
-        codec_policy
-            .apply_raw_body_overlay(&mut body, raw)
-            .map_err(|source| option_error(self.api_mode(), source))?;
-        if tools_disabled && let Some(body) = body.as_object_mut() {
-            body.retain(|field, _| !is_tool_option(field));
-        }
-        Ok(EncodedCall {
-            target: self.runtime.chat_target.clone(),
-            body,
-            headers: prepared.headers.clone(),
-            warnings: prepared.warnings.clone(),
-        })
-    }
-
-    fn encode_responses(
-        &self,
-        prepared: &mut PreparedResponsesCall,
-        raw: Option<&serde_json::Map<String, serde_json::Value>>,
-        stream: bool,
-        tools_disabled: bool,
-    ) -> Result<EncodedCall, Error> {
-        let LanguageModeProfile::Responses {
-            scope,
-            codec_policy,
-            ..
-        } = &self.mode
-        else {
-            return Err(inconsistent_mode_error(
-                "Responses encoding requires a Responses model",
-            ));
-        };
-        if tools_disabled {
-            suppress_tools(&mut prepared.request);
-            prepared.extra.retain(|field, _| !is_tool_option(field));
-            prepared.native_tools.clear();
-            prepared.function_tools.clear();
-        }
-        let mut body = codec_policy.encode_request(scope, self.model_id(), prepared, stream)?;
-        codec_policy
-            .apply_raw_body_overlay(&mut body, raw)
-            .map_err(|source| option_error(self.api_mode(), source))?;
-        if tools_disabled && let Some(body) = body.as_object_mut() {
-            body.retain(|field, _| !is_tool_option(field));
-            if let Some(input) = body.get("input").and_then(serde_json::Value::as_array) {
-                validate_tools_disabled_input(input)?;
-            }
-        }
-        Ok(EncodedCall {
-            target: RequestTarget::new(RESPONSES_TARGET)
-                .map_err(|source| request_build_error(self.api_mode(), source))?,
-            body,
-            headers: prepared.headers.clone(),
-            warnings: prepared.warnings.clone(),
-        })
-    }
-
-    fn contextualize(&self, operation: ModelOperation, error: Error) -> Error {
-        error.with_context(self.error_context(operation))
-    }
-
-    fn error_context(&self, operation: ModelOperation) -> ErrorContext {
-        ErrorContext {
-            operation: Some(operation),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        }
-    }
-
-    fn execution_context(&self, operation: ModelOperation) -> ExecutionContext {
-        execution_context(self.api_mode(), self.error_context(operation))
-    }
-
-    fn suppress_request_tools(
-        &self,
-        request: &mut LanguageRequest,
+        options: CallOptions,
         operation: ModelOperation,
-    ) -> Result<(), Error> {
-        if let Some(message) = self.runtime.profile.tool_suppression_error(self.model_id()) {
-            return Err(self.contextualize(operation, Error::unsupported(message)));
-        }
-        suppress_tools(request);
-        Ok(())
+        decoder: impl FnOnce(CompatibleDecoder) -> D,
+    ) -> Result<(PreparedCall<D>, CallOptions), Error> {
+        let context = model_error_context(operation, &self.descriptor);
+        let options = options
+            .resolve_deadline()
+            .map_err(Error::from)
+            .map_err(|error| error.with_context(context.clone()))?;
+        let (encoded, config) = self
+            .prepare_call(request, &options, operation == ModelOperation::Stream)
+            .map_err(|error| error.with_context(context.clone()))?;
+        let mode = self.api_mode();
+        let call = encoded
+            .into_prepared(
+                &self.runtime.transport,
+                self.runtime.replay_safety.clone(),
+                decoder(config),
+                execution_context(mode, context.clone()),
+            )
+            .map_err(|source| request_build_error(mode, source).with_context(context))?;
+        Ok((call, options))
     }
 }
 
@@ -221,79 +210,13 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
 
     async fn generate(
         &self,
-        mut request: LanguageRequest,
+        request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageResponse, LanguageCallError> {
-        let operation = ModelOperation::Generate;
-        let options = options
-            .resolve_deadline()
-            .map_err(Error::from)
-            .map_err(|error| self.contextualize(operation, error))?;
-        let tools_disabled = options.tools_disabled();
-        if tools_disabled {
-            self.suppress_request_tools(&mut request, operation)?;
-        }
-        let mode = self.api_mode();
-        let CompatibleCallOptions { typed, raw } =
-            self.runtime
-                .options_for(self, mode, &options)
-                .map_err(|source| self.contextualize(operation, option_error(mode, source)))?;
-        let context = self.execution_context(operation);
-        let call = match &self.mode {
-            LanguageModeProfile::ChatCompletions {
-                scope,
-                codec_policy,
-                ..
-            } => {
-                let mut prepared = self
-                    .prepare_chat(request, typed)
-                    .map_err(|error| self.contextualize(operation, error))?;
-                let encoded = self
-                    .encode_chat(&mut prepared, raw.as_ref(), false, tools_disabled)
-                    .map_err(|error| self.contextualize(operation, error))?;
-                encoded
-                    .into_prepared(
-                        &self.runtime.transport,
-                        self.runtime.replay_safety.clone(),
-                        CompatibleDirectDecoder::Chat {
-                            scope: scope.clone(),
-                            model: self.model_id().clone(),
-                            dialect: prepared.dialect,
-                            codec_policy: codec_policy.clone(),
-                        },
-                        context,
-                    )
-                    .map_err(|source| {
-                        self.contextualize(operation, request_build_error(mode, source))
-                    })?
-            }
-            LanguageModeProfile::Responses {
-                scope,
-                codec_policy,
-                ..
-            } => {
-                let mut prepared = self
-                    .prepare_responses(request, typed)
-                    .map_err(|error| self.contextualize(operation, error))?;
-                let encoded = self
-                    .encode_responses(&mut prepared, raw.as_ref(), false, tools_disabled)
-                    .map_err(|error| self.contextualize(operation, error))?;
-                encoded
-                    .into_prepared(
-                        &self.runtime.transport,
-                        self.runtime.replay_safety.clone(),
-                        CompatibleDirectDecoder::Responses {
-                            scope: scope.clone(),
-                            model: self.model_id().clone(),
-                            codec_policy: codec_policy.clone(),
-                        },
-                        context,
-                    )
-                    .map_err(|source| {
-                        self.contextualize(operation, request_build_error(mode, source))
-                    })?
-            }
-        };
+        let (call, options) =
+            self.prepare(request, options, ModelOperation::Generate, |decoder| {
+                decoder
+            })?;
         execute_direct(&self.runtime.transport, call, options)
             .await
             .map_err(LanguageCallError::from)?
@@ -301,80 +224,15 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
 
     async fn stream(
         &self,
-        mut request: LanguageRequest,
+        request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageStream, Error> {
-        let operation = ModelOperation::Stream;
-        let options = options
-            .resolve_deadline()
-            .map_err(Error::from)
-            .map_err(|error| self.contextualize(operation, error))?;
-        let tools_disabled = options.tools_disabled();
-        if tools_disabled {
-            self.suppress_request_tools(&mut request, operation)?;
-        }
-        let mode = self.api_mode();
-        let CompatibleCallOptions { typed, raw } =
-            self.runtime
-                .options_for(self, mode, &options)
-                .map_err(|source| self.contextualize(operation, option_error(mode, source)))?;
-        let context = self.execution_context(operation);
-        let call = match &self.mode {
-            LanguageModeProfile::ChatCompletions {
-                scope,
-                codec_policy,
-                ..
-            } => {
-                let mut prepared = self
-                    .prepare_chat(request, typed)
-                    .map_err(|error| self.contextualize(operation, error))?;
-                let encoded = self
-                    .encode_chat(&mut prepared, raw.as_ref(), true, tools_disabled)
-                    .map_err(|error| self.contextualize(operation, error))?;
-                let decoder = codec_policy.stream_decoder(
-                    scope.as_ref().clone(),
-                    self.model_id().clone(),
-                    prepared.dialect,
-                );
-                encoded
-                    .into_prepared(
-                        &self.runtime.transport,
-                        self.runtime.replay_safety.clone(),
-                        CompatibleSseDecoder::new(decoder),
-                        context,
-                    )
-                    .map_err(|source| {
-                        self.contextualize(operation, request_build_error(mode, source))
-                    })?
-            }
-            LanguageModeProfile::Responses {
-                scope,
-                wire_dialect,
-                codec_policy,
-            } => {
-                let mut prepared = self
-                    .prepare_responses(request, typed)
-                    .map_err(|error| self.contextualize(operation, error))?;
-                let encoded = self
-                    .encode_responses(&mut prepared, raw.as_ref(), true, tools_disabled)
-                    .map_err(|error| self.contextualize(operation, error))?;
-                let decoder = codec_policy.stream_decoder(
-                    scope.as_ref().clone(),
-                    self.model_id().clone(),
-                    *wire_dialect,
-                );
-                encoded
-                    .into_prepared(
-                        &self.runtime.transport,
-                        self.runtime.replay_safety.clone(),
-                        CompatibleSseDecoder::new(decoder),
-                        context,
-                    )
-                    .map_err(|source| {
-                        self.contextualize(operation, request_build_error(mode, source))
-                    })?
-            }
-        };
+        let (call, options) = self.prepare(
+            request,
+            options,
+            ModelOperation::Stream,
+            CompatibleDecoder::into_sse_decoder,
+        )?;
         let cancellation = options.cancellation().clone();
         let stream = execute_sse(&self.runtime.transport, call, options).await?;
         Ok(established_stream(cancellation, move |_| stream))
@@ -410,7 +268,7 @@ impl EncodedCall {
     }
 }
 
-enum CompatibleDirectDecoder {
+enum CompatibleDecoder {
     Chat {
         scope: Arc<ProviderScope>,
         model: ModelId,
@@ -420,11 +278,32 @@ enum CompatibleDirectDecoder {
     Responses {
         scope: Arc<ProviderScope>,
         model: ModelId,
+        wire_dialect: ResponsesWireDialect,
         codec_policy: Arc<dyn ResponsesCodecPolicy>,
     },
 }
 
-impl DirectDecoder for CompatibleDirectDecoder {
+impl CompatibleDecoder {
+    fn into_sse_decoder(self) -> CompatibleSseDecoder {
+        let decoder = match self {
+            Self::Chat {
+                scope,
+                model,
+                dialect,
+                codec_policy,
+            } => codec_policy.stream_decoder(scope.as_ref().clone(), model, dialect),
+            Self::Responses {
+                scope,
+                model,
+                wire_dialect,
+                codec_policy,
+            } => codec_policy.stream_decoder(scope.as_ref().clone(), model, wire_dialect),
+        };
+        CompatibleSseDecoder::new(decoder)
+    }
+}
+
+impl DirectDecoder for CompatibleDecoder {
     type Output = Result<LanguageResponse, LanguageCallError>;
 
     fn decode(self, response: DirectResponse<'_>) -> Result<Self::Output, Error> {
@@ -447,6 +326,7 @@ impl DirectDecoder for CompatibleDirectDecoder {
                 scope,
                 model,
                 codec_policy,
+                ..
             } => Ok(codec_policy
                 .decode_response(&scope, &model, response.headers(), response.body())
                 .map(|response_value| append_warnings(response_value, response.warnings()))
@@ -535,27 +415,9 @@ fn attach_warnings(event: &mut LanguageStreamEvent, warnings: &[Warning]) {
     }
 }
 
-fn contextualize_terminal_error(event: &mut LanguageStreamEvent, context: &ErrorContext) {
-    let LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. }) = event else {
-        return;
-    };
-    let original = std::mem::replace(
-        error,
-        Error::new(
-            ErrorKind::Internal,
-            "stream error context replacement failed",
-        ),
-    );
-    *error = original.with_context(context.clone());
-}
-
 fn contextualize_call_error(error: LanguageCallError, context: ErrorContext) -> LanguageCallError {
     let (error, partial) = error.into_parts();
     LanguageCallError::new(error.with_context(context), partial)
-}
-
-fn inconsistent_mode_error(message: &'static str) -> Error {
-    Error::new(ErrorKind::Internal, message)
 }
 
 fn option_error(mode: OpenAiCompatibleApiMode, source: ProviderOptionError) -> Error {

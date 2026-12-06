@@ -10,6 +10,10 @@ use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
 use siumai_protocol_openai::chat_completions::API_MODE_ID as CHAT_API_MODE_ID;
 use siumai_protocol_openai::responses::API_MODE_ID as RESPONSES_API_MODE_ID;
 
+use crate::internal::language_codec::{
+    option_value, rejected, validate_previous_response_id, validate_top_logprobs,
+};
+
 /// ARK Chat thinking mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -105,13 +109,11 @@ impl TypedProviderOptions for ArkChatOptions {
     const API_MODE: Option<&'static str> = Some(CHAT_API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
-        if self.top_logprobs.is_some_and(|value| value > 20) {
-            return Err(ProviderOptionError::Rejected {
-                path: "top_logprobs".to_string(),
-                reason: "ARK top_logprobs must not exceed 20".to_string(),
-            });
-        }
-        Ok(())
+        validate_top_logprobs(
+            self.top_logprobs.map(u32::from),
+            20,
+            "ARK top_logprobs must not exceed 20",
+        )
     }
 }
 
@@ -250,10 +252,10 @@ impl ArkMcpTool {
             || uri.as_ref().and_then(http::Uri::scheme_str) != Some("https")
             || uri.as_ref().and_then(http::Uri::host).is_none()
         {
-            return Err(ProviderOptionError::Rejected {
-                path: format!("native_tools[{index}]"),
-                reason: "ARK MCP requires a bounded label and an absolute HTTPS URL".to_string(),
-            });
+            return Err(rejected(
+                format!("native_tools[{index}]"),
+                "ARK MCP requires a bounded label and an absolute HTTPS URL",
+            ));
         }
         if self.allowed_tools.len() > 128
             || self.allowed_tools.iter().any(|tool| {
@@ -263,10 +265,10 @@ impl ArkMcpTool {
                     || tool.chars().any(char::is_control)
             })
         {
-            return Err(ProviderOptionError::Rejected {
-                path: format!("native_tools[{index}].allowed_tools"),
-                reason: "ARK MCP allowed tool names are invalid or excessive".to_string(),
-            });
+            return Err(rejected(
+                format!("native_tools[{index}].allowed_tools"),
+                "ARK MCP allowed tool names are invalid or excessive",
+            ));
         }
         Ok(())
     }
@@ -300,8 +302,7 @@ impl ArkResponsesTool {
     }
 
     pub fn as_value(&self) -> Result<Value, ProviderOptionError> {
-        serde_json::to_value(self)
-            .map_err(|error| ProviderOptionError::Serialization(error.to_string()))
+        option_value(self)
     }
 
     fn validate(&self, index: usize) -> Result<(), ProviderOptionError> {
@@ -312,11 +313,10 @@ impl ArkResponsesTool {
                 if max_keyword.is_some_and(|value| !(1..=50).contains(&value))
                     || limit.is_some_and(|value| !(1..=50).contains(&value))
                 {
-                    return Err(ProviderOptionError::Rejected {
-                        path: format!("native_tools[{index}]"),
-                        reason: "ARK web_search limits are outside the documented range"
-                            .to_string(),
-                    });
+                    return Err(rejected(
+                        format!("native_tools[{index}]"),
+                        "ARK web_search limits are outside the documented range",
+                    ));
                 }
             }
             Self::KnowledgeSearch {
@@ -327,11 +327,10 @@ impl ArkResponsesTool {
                 if knowledge_resource_id.trim().is_empty()
                     || dense_weight.is_some_and(|value| !(0.0..=1.0).contains(&value))
                 {
-                    return Err(ProviderOptionError::Rejected {
-                        path: format!("native_tools[{index}]"),
-                        reason: "ARK knowledge_search resource and dense_weight are invalid"
-                            .to_string(),
-                    });
+                    return Err(rejected(
+                        format!("native_tools[{index}]"),
+                        "ARK knowledge_search resource and dense_weight are invalid",
+                    ));
                 }
             }
             Self::Mcp(tool) => tool.validate(index)?,
@@ -416,36 +415,27 @@ impl TypedProviderOptions for ArkResponsesOptions {
     const API_MODE: Option<&'static str> = Some(RESPONSES_API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
-        if self
-            .previous_response_id
-            .as_deref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            return Err(ProviderOptionError::Rejected {
-                path: "previous_response_id".to_string(),
-                reason: "response id must not be empty".to_string(),
-            });
-        }
+        validate_previous_response_id(self.previous_response_id.as_deref())?;
         if self.expire_at.is_some_and(|value| value <= 0) {
-            return Err(ProviderOptionError::Rejected {
-                path: "expire_at".to_string(),
-                reason: "ARK expiration timestamp must be greater than zero".to_string(),
-            });
+            return Err(rejected(
+                "expire_at",
+                "ARK expiration timestamp must be greater than zero",
+            ));
         }
         if self.max_tool_calls.is_some_and(|value| value <= 0) {
-            return Err(ProviderOptionError::Rejected {
-                path: "max_tool_calls".to_string(),
-                reason: "ARK max_tool_calls must be greater than zero".to_string(),
-            });
+            return Err(rejected(
+                "max_tool_calls",
+                "ARK max_tool_calls must be greater than zero",
+            ));
         }
         if let Some(caching) = &self.caching
             && caching.r#type == ArkCachingType::Disabled
             && caching.prefix.is_some()
         {
-            return Err(ProviderOptionError::Rejected {
-                path: "caching.prefix".to_string(),
-                reason: "ARK disabled caching cannot declare a prefix".to_string(),
-            });
+            return Err(rejected(
+                "caching.prefix",
+                "ARK disabled caching cannot declare a prefix",
+            ));
         }
         for (index, tool) in self.native_tools.iter().enumerate() {
             tool.validate(index)?;

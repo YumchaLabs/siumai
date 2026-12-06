@@ -3,16 +3,24 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use http::HeaderValue;
+use http::header::AUTHORIZATION;
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{Error, ErrorKind};
 use siumai_transport::{
-    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, CredentialRevision, RequestBuildError,
+    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, CredentialRevision,
 };
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
-const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
+use crate::internal::auth::{HeaderAuth, valid_compatible_secret};
+
+const BEARER_HEADER: HeaderAuth = HeaderAuth {
+    name: AUTHORIZATION,
+    prefix: "Bearer ",
+    encoding_error: "credential could not be encoded as an authorization header",
+    conflict_kind: ErrorKind::Configuration,
+    conflict_error: "credential header conflicts with the transport contract",
+};
 const DEFAULT_EXPIRY_SKEW: Duration = Duration::from_secs(30);
 const DEFAULT_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -45,7 +53,9 @@ impl BearerCredential {
     }
 
     fn validate(&self) -> Result<(), CredentialSourceError> {
-        validate_secret(self.secret.expose_secret())?;
+        if !valid_compatible_secret(self.secret.expose_secret()) {
+            return Err(CredentialSourceError::invalid());
+        }
         if self
             .expires_at
             .is_some_and(|expiry| expiry <= Instant::now())
@@ -182,9 +192,9 @@ impl OpenAiCompatibleCredential {
     #[doc(hidden)]
     pub fn into_auth(self) -> Arc<dyn AuthApplier> {
         match self {
-            Self::Static(credential) => Arc::new(BearerAuth::Static(credential)),
+            Self::Static(credential) => BEARER_HEADER.into_applier(credential.secret),
             Self::Dynamic(source) => {
-                Arc::new(BearerAuth::Dynamic(DynamicCredentialManager::new(source)))
+                Arc::new(RefreshingBearerAuth(DynamicCredentialManager::new(source)))
             }
             Self::Unauthenticated => Arc::new(siumai_transport::NoAuth),
         }
@@ -204,15 +214,12 @@ impl fmt::Debug for OpenAiCompatibleCredential {
     }
 }
 
-enum BearerAuth {
-    Static(BearerCredential),
-    Dynamic(DynamicCredentialManager),
-}
+struct RefreshingBearerAuth(DynamicCredentialManager);
 
 #[async_trait]
-impl AuthApplier for BearerAuth {
+impl AuthApplier for RefreshingBearerAuth {
     fn supports_refresh(&self) -> bool {
-        matches!(self, Self::Dynamic(_))
+        true
     }
 
     async fn apply(
@@ -220,28 +227,10 @@ impl AuthApplier for BearerAuth {
         _context: AuthContext<'_>,
         refresh: AuthRefresh,
     ) -> Result<CredentialPatch, Error> {
-        let (credential, revision) = match self {
-            Self::Static(credential) => (credential.clone(), None),
-            Self::Dynamic(manager) => {
-                let versioned = manager.load(refresh).await.map_err(credential_error)?;
-                (versioned.credential, Some(versioned.revision))
-            }
-        };
-        let value = HeaderValue::from_str(&format!("Bearer {}", credential.secret.expose_secret()))
-            .map_err(|source| {
-                Error::new(
-                    ErrorKind::Authentication,
-                    "credential could not be encoded as an authorization header",
-                )
-                .with_source(source)
-            })?;
-        let patch = CredentialPatch::new()
-            .try_insert(http::header::AUTHORIZATION, value)
-            .map_err(request_build_error)?;
-        Ok(match revision {
-            Some(revision) => patch.with_revision(revision),
-            None => patch,
-        })
+        let versioned = self.0.load(refresh).await.map_err(credential_error)?;
+        Ok(BEARER_HEADER
+            .patch(&versioned.credential.secret)?
+            .with_revision(versioned.revision))
     }
 }
 
@@ -251,23 +240,6 @@ fn credential_error(source: CredentialSourceError) -> Error {
         "dynamic credential source failed",
     )
     .with_source(source)
-}
-
-fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::Configuration,
-        "credential header conflicts with the transport contract",
-    )
-    .with_source(source)
-}
-
-fn validate_secret(value: &str) -> Result<(), CredentialSourceError> {
-    if value.is_empty() || value.len() > MAX_CREDENTIAL_BYTES || value.chars().any(char::is_control)
-    {
-        Err(CredentialSourceError::invalid())
-    } else {
-        Ok(())
-    }
 }
 
 #[derive(Clone)]

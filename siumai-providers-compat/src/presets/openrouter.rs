@@ -2,9 +2,9 @@
 
 use http::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
-use siumai_transport::{ProviderHttpTransportSettings, RequestHeaders};
+use siumai_transport::{EndpointConfig, ProviderHttpTransportSettings, RequestHeaders};
 
-use crate::openai_compatible::{endpoint_for_url, instance_profile};
+use crate::openai_compatible::instance_profile;
 use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleProvider};
 
 use super::{PresetConfigError, optional_env};
@@ -87,7 +87,7 @@ impl OpenRouterProviderBuilder {
             .base_url
             .as_ref()
             .map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
-        let endpoint = endpoint_for_url(base_url)?;
+        let endpoint = EndpointConfig::public_or_loopback(base_url)?;
         let mut headers = RequestHeaders::new();
         let attribution = [
             (

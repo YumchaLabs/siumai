@@ -3,17 +3,17 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use http::header::{ACCEPT, HeaderValue};
-use http::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use siumai_core::{
-    CallOptions, Error, ErrorKind, ModelId, PublicDiagnosticText, ResponseDiagnostics,
-    ResponseMetadata, SensitiveResponse, Usage,
-};
+use siumai_core::{CallOptions, Error, ErrorKind, ModelId, ResponseMetadata, Usage};
 use siumai_transport::{
-    ProviderTransport, ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan,
-    RequestTarget, ResponseHeaders, TransportResponse,
+    ProviderTransport, ReplaySafety, RequestBuildError, RequestPlan, TransportResponse,
+};
+
+use crate::internal::http::decode_json;
+use crate::internal::media::{
+    accept_headers, execute, extended_status_error_kind, is_https_without_credentials, post_json,
+    response_request_id, status_response_error, validate_text,
 };
 
 const TRANSCRIPTIONS_TARGET: &str = "audio/transcriptions";
@@ -152,10 +152,14 @@ impl GroqAudio {
             ));
         }
         let plan = operation.plan(&request)?;
-        let response = self.transport.execute(plan, call).await?;
-        if !response.status().is_success() {
-            return Err(provider_response_error(operation, response));
-        }
+        let response = execute(&self.transport, plan, call, |response| {
+            status_response_error(
+                response,
+                operation.error_message(),
+                extended_status_error_kind,
+            )
+        })
+        .await?;
         decode_response(operation, request.model, response)
     }
 }
@@ -217,16 +221,13 @@ impl GroqAudioOperation {
         if let Some(temperature) = request.temperature {
             body.insert("temperature".to_string(), Value::from(temperature));
         }
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-            .map_err(request_build_error)?;
-        RequestPlan::new(
-            Method::POST,
-            RequestTarget::new(self.target()).map_err(request_build_error)?,
+        let headers = accept_headers("application/json").map_err(request_build_error)?;
+        post_json(
+            self.target(),
+            headers,
+            &Value::Object(body),
+            ReplaySafety::Never,
         )
-        .with_headers(headers)
-        .with_body(RequestBody::json(&Value::Object(body)).map_err(request_build_error)?)
-        .with_replay_safety(ReplaySafety::Never)
         .map_err(request_build_error)
     }
 }
@@ -253,13 +254,7 @@ fn decode_response(
 ) -> Result<GroqAudioResponse, Error> {
     let attempts = response.attempts();
     let (_, headers, body) = response.into_parts();
-    let wire: GroqAudioResponseWire = serde_json::from_slice(&body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "Groq returned malformed URL-audio JSON",
-        )
-        .with_source(source)
-    })?;
+    let wire: GroqAudioResponseWire = decode_json(&body, "Groq returned malformed URL-audio JSON")?;
     if wire.text.trim().is_empty()
         || wire
             .duration
@@ -313,66 +308,13 @@ fn validate_remote_url(value: &str) -> Result<(), Error> {
         )
         .with_source(source)
     })?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+    if !is_https_without_credentials(&url) {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "Groq audio URL must use HTTPS without embedded credentials",
         ));
     }
     Ok(())
-}
-
-fn validate_text(value: &str, maximum: usize, message: &'static str) -> Result<(), Error> {
-    if value.trim().is_empty() || value.len() > maximum || value.chars().any(char::is_control) {
-        return Err(Error::new(ErrorKind::InvalidInput, message));
-    }
-    Ok(())
-}
-
-fn provider_response_error(operation: GroqAudioOperation, response: TransportResponse) -> Error {
-    let (status, headers, body) = response.into_parts();
-    let kind = match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::PAYMENT_REQUIRED => ErrorKind::QuotaExceeded,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorKind::Timeout,
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
-        _ => ErrorKind::Provider,
-    };
-    let mut diagnostics = ResponseDiagnostics::default().with_status(status.as_u16());
-    if let Some(request_id) = response_request_id(&headers)
-        && let Ok(request_id) = PublicDiagnosticText::new(request_id)
-    {
-        diagnostics = diagnostics.with_request_id(request_id);
-    }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-        })
-        .collect();
-    Error::new(kind, operation.error_message())
-        .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body.to_vec()))
-}
-
-fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    ["x-request-id", "request-id"].into_iter().find_map(|name| {
-        headers
-            .get(&http::header::HeaderName::from_static(name))
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| PublicDiagnosticText::new(value.to_owned()).ok())
-            .map(|value| value.as_str().to_owned())
-    })
 }
 
 fn request_build_error(source: RequestBuildError) -> Error {

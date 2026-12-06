@@ -3,30 +3,28 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::internal::compat_delegate::{
+    delegate_language_model, resolve_replay_domain, with_chat_and_responses_defaults,
+};
+use crate::internal::media::MediaRuntime;
+use crate::internal::support::{MediaProfile, media_scope};
 use crate::openai_compatible::{
     CredentialSourceError, DynamicCredentialSource, OpenAiCompatibleApiMode,
     OpenAiCompatibleConfigError, OpenAiCompatibleCredential, OpenAiCompatibleLanguageModel,
     OpenAiCompatibleProvider,
 };
-use async_trait::async_trait;
 use chrono::NaiveDate;
-use serde::Serialize;
-use serde_json::{Map, Value};
 use siumai_core::{
-    ApiModeId, ApiStability, CallOptions, CatalogError, Error, GenericSupportClaim, InvalidId,
-    LanguageCallError, LanguageModel, LanguageModelProvider, LanguageRequest, LanguageResponse,
-    LanguageStream, Model, ModelCatalog, ModelDescriptor, ModelFamily, ModelId, ModelLifecycle,
-    ModelLookupError, ModelOperation, ModelProfile, NativeSupportScope, NativeSurfaceId,
-    NativeSurfaceKind, NativeVerificationEvidence, OfficialSource, PlatformId, ProfileError,
-    ProfileId, ProtocolContractId, ProtocolId, Provider, ProviderId, ProviderInstanceId,
-    ProviderOptionError, ProviderOptions, ProviderProfile, ProviderRegistration,
-    ProviderRegistrationError, ProviderScope, ProviderSupportManifest, ReplayDomain,
-    ReplayDomainId, SpeechModel, SpeechModelProvider, SupportManifestError, SupportScope,
-    TranscriptionModel, TranscriptionModelProvider, TypedProviderOptions, VerificationDate,
-    VerificationEvidence, VerifiedFidelity, VerifiedNativeSupportClaim, VerifiedSupportClaim,
+    ApiStability, CatalogError, InvalidId, LanguageModelProvider, Model, ModelFamily, ModelId,
+    ModelLookupError, ModelOperation, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
+    NativeVerificationEvidence, OfficialSource, PlatformId, ProfileError, Provider, ProviderId,
+    ProviderInstanceId, ProviderOptionError, ProviderOptions, ProviderRegistration,
+    ProviderRegistrationError, ProviderSupportManifest, ReplayDomain, SpeechModelProvider,
+    SupportManifestError, TranscriptionModelProvider, TypedProviderOptions, VerificationDate,
+    VerifiedFidelity, VerifiedNativeSupportClaim,
 };
 use siumai_transport::{
-    EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin, ProviderHttpTransportSettings,
+    EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
     ProviderTransport, TransportConfigError,
 };
 use thiserror::Error as ThisError;
@@ -113,7 +111,7 @@ pub struct GroqProvider {
     chat_registration: ProviderRegistration,
     default_registration: ProviderRegistration,
     transcription: Arc<GroqTranscriptionRuntime>,
-    speech: Arc<GroqSpeechRuntime>,
+    speech: Arc<MediaRuntime>,
     audio: GroqAudio,
     support_manifest: Arc<ProviderSupportManifest>,
 }
@@ -121,7 +119,8 @@ pub struct GroqProvider {
 impl GroqProvider {
     /// Construct the default provider using `GROQ_API_KEY`.
     pub fn from_env() -> Result<Self, GroqConfigError> {
-        let key = crate::nonblank_env("GROQ_API_KEY").ok_or(GroqConfigError::MissingApiKey)?;
+        let key =
+            crate::internal::env::nonblank("GROQ_API_KEY").ok_or(GroqConfigError::MissingApiKey)?;
         Self::from_api_key(key)
     }
 
@@ -219,26 +218,11 @@ impl GroqProvider {
     }
 
     pub fn transcription_registration(&self) -> ProviderRegistration {
-        let runtime = self.transcription.clone();
-        ProviderRegistration::from_transcription(
-            self.transcription.scope.clone(),
-            Arc::new(move |model| {
-                Ok(
-                    Arc::new(GroqTranscriptionModel::new(runtime.clone(), model))
-                        as Arc<dyn TranscriptionModel>,
-                )
-            }),
-        )
+        transcription_registration(&self.transcription)
     }
 
     pub fn speech_registration(&self) -> ProviderRegistration {
-        let runtime = self.speech.clone();
-        ProviderRegistration::from_speech(
-            self.speech.scope.clone(),
-            Arc::new(move |model| {
-                Ok(Arc::new(GroqSpeechModel::new(runtime.clone(), model)) as Arc<dyn SpeechModel>)
-            }),
-        )
+        speech_registration(&self.speech)
     }
 
     fn create_transcription_model(&self, model: ModelId) -> GroqTranscriptionModel {
@@ -378,8 +362,13 @@ impl GroqProviderBuilder {
         self.transcription_defaults.validate()?;
         let endpoint = self.endpoint?;
         let verified_endpoint = self.provider_selected_endpoint;
-        let replay_domain =
-            replay_domain_for_endpoint(self.replay_domain.clone(), verified_endpoint)?;
+        let replay_domain = resolve_replay_domain(
+            self.replay_domain,
+            verified_endpoint,
+            OFFICIAL_REPLAY_DOMAIN_ID,
+            GroqConfigError::CustomEndpointRequiresReplayDomain,
+            GroqConfigError::ReplayAudienceMismatch,
+        )?;
         if !self.credential.authenticated && verified_endpoint {
             return Err(GroqConfigError::OfficialEndpointRequiresCredential);
         }
@@ -390,25 +379,57 @@ impl GroqProviderBuilder {
             .with_auth(auth)
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
-        let mut language =
+        let language =
             OpenAiCompatibleProvider::builder_with_transport(profile, media_transport.clone())
                 .with_provider_instance(instance_id.clone());
-        for (name, value) in option_map(&self.chat_defaults)? {
-            language =
-                language.with_default_option(OpenAiCompatibleApiMode::ChatCompletions, name, value);
-        }
-        for (name, value) in option_map(&self.responses_defaults)? {
-            language =
-                language.with_default_option(OpenAiCompatibleApiMode::Responses, name, value);
-        }
-        let transcription_scope = Arc::new(transcription_scope(
+        let language = with_chat_and_responses_defaults(
+            language,
+            &self.chat_defaults,
+            &self.responses_defaults,
+            || GroqConfigError::InvalidDefaultsShape,
+        )?;
+        let transcription_scope = Arc::new(media_scope(
+            (PROVIDER_ID, PLATFORM_ID),
             &endpoint,
             replay_domain.clone(),
             verified_endpoint,
+            TRANSCRIPTION_PROTOCOL_ID,
+            TRANSCRIPTION_API_MODE_ID,
         )?);
-        let speech_scope = Arc::new(speech_scope(&endpoint, replay_domain, verified_endpoint)?);
-        let transcription_profile = transcription_profile(&transcription_scope, verified_endpoint)?;
-        let speech_profile = speech_profile(&speech_scope, verified_endpoint)?;
+        let speech_scope = Arc::new(media_scope(
+            (PROVIDER_ID, PLATFORM_ID),
+            &endpoint,
+            replay_domain,
+            verified_endpoint,
+            SPEECH_PROTOCOL_ID,
+            SPEECH_API_MODE_ID,
+        )?);
+        let transcription_profile = MediaProfile {
+            id: "groq-transcription",
+            operation: ModelOperation::Transcribe,
+            models: crate::groq::models::transcription::KNOWN,
+            source: TRANSCRIPTION_SOURCE,
+            verified_on: TRANSCRIPTION_VERIFIED_ON,
+            contract: "groq-audio-transcriptions-2026-08",
+        }
+        .build(
+            &transcription_scope,
+            verified_endpoint,
+            GroqConfigError::IncompleteTranscriptionScope,
+        )?;
+        let speech_profile = MediaProfile {
+            id: "groq-speech",
+            operation: ModelOperation::SynthesizeSpeech,
+            models: crate::groq::models::speech::KNOWN,
+            source: SPEECH_SOURCE,
+            verified_on: SPEECH_VERIFIED_ON,
+            contract: "groq-orpheus-speech-2026-08",
+        }
+        .build(
+            &speech_scope,
+            verified_endpoint,
+            GroqConfigError::IncompleteSpeechScope,
+        )?;
         let transcription_defaults = ProviderOptions::typed(&self.transcription_defaults)?;
         let language = language.build()?;
         let chat_registration = language
@@ -421,27 +442,13 @@ impl GroqProviderBuilder {
             transcription_defaults,
         ));
         let audio = GroqAudio::new(media_transport.clone());
-        let speech = Arc::new(GroqSpeechRuntime::new(
+        let speech = Arc::new(MediaRuntime {
             instance_id,
-            speech_scope,
-            media_transport,
-        ));
-        let transcription_registration =
-            ProviderRegistration::from_transcription(transcription.scope.clone(), {
-                let runtime = transcription.clone();
-                Arc::new(move |model| {
-                    Ok(
-                        Arc::new(GroqTranscriptionModel::new(runtime.clone(), model))
-                            as Arc<dyn TranscriptionModel>,
-                    )
-                })
-            });
-        let speech_registration = ProviderRegistration::from_speech(speech.scope.clone(), {
-            let runtime = speech.clone();
-            Arc::new(move |model| {
-                Ok(Arc::new(GroqSpeechModel::new(runtime.clone(), model)) as Arc<dyn SpeechModel>)
-            })
+            scope: speech_scope,
+            transport: media_transport,
         });
+        let transcription_registration = transcription_registration(&transcription);
+        let speech_registration = speech_registration(&speech);
         let default_registration = chat_registration
             .clone()
             .merge(transcription_registration)?
@@ -495,36 +502,7 @@ impl fmt::Debug for GroqProviderBuilder {
 #[derive(Clone)]
 pub struct GroqLanguageModel(OpenAiCompatibleLanguageModel);
 
-impl Model for GroqLanguageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        self.0.descriptor()
-    }
-}
-
-#[async_trait]
-impl LanguageModel for GroqLanguageModel {
-    fn supports_tool_suppression(&self) -> bool {
-        self.0.supports_tool_suppression()
-    }
-
-    async fn generate(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        self.0.generate(request, options).await
-    }
-
-    async fn stream(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageStream, Error> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        self.0.stream(request, options).await
-    }
-}
+delegate_language_model!(GroqLanguageModel, |this| &this.0);
 
 impl fmt::Debug for GroqLanguageModel {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -535,215 +513,31 @@ impl fmt::Debug for GroqLanguageModel {
     }
 }
 
-pub(crate) struct GroqSpeechRuntime {
-    pub(crate) instance_id: ProviderInstanceId,
-    pub(crate) scope: Arc<ProviderScope>,
-    pub(crate) transport: ProviderTransport,
+fn transcription_registration(runtime: &Arc<GroqTranscriptionRuntime>) -> ProviderRegistration {
+    let scope = runtime.scope.clone();
+    let runtime = runtime.clone();
+    ProviderRegistration::from_transcription(
+        scope,
+        Arc::new(move |model| {
+            Ok(Arc::new(GroqTranscriptionModel::new(
+                runtime.clone(),
+                model,
+            )))
+        }),
+    )
 }
 
-impl GroqSpeechRuntime {
-    fn new(
-        instance_id: ProviderInstanceId,
-        scope: Arc<ProviderScope>,
-        transport: ProviderTransport,
-    ) -> Self {
-        Self {
-            instance_id,
-            scope,
-            transport,
-        }
-    }
-}
-
-impl fmt::Debug for GroqSpeechRuntime {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("GroqSpeechRuntime")
-            .field("scope", &self.scope)
-            .field("transport", &"shared")
-            .finish()
-    }
+fn speech_registration(runtime: &Arc<MediaRuntime>) -> ProviderRegistration {
+    let scope = runtime.scope.clone();
+    let runtime = runtime.clone();
+    ProviderRegistration::from_speech(
+        scope,
+        Arc::new(move |model| Ok(Arc::new(GroqSpeechModel::new(runtime.clone(), model)))),
+    )
 }
 
 fn official_endpoint() -> Result<EndpointConfig, EndpointError> {
     EndpointConfig::official(DEFAULT_BASE_URL, OfficialOrigin::new(OFFICIAL_ORIGIN)?)
-}
-
-fn transcription_scope(
-    endpoint: &EndpointConfig,
-    replay_domain: ReplayDomain,
-    verified_endpoint: bool,
-) -> Result<ProviderScope, InvalidId> {
-    let platform = match (verified_endpoint, endpoint.policy()) {
-        (true, _) => PLATFORM_ID,
-        (false, EndpointPolicy::Official(_)) => "official-custom-endpoint",
-        (false, EndpointPolicy::PublicCustom) => "custom-endpoint",
-        (false, EndpointPolicy::LocalExplicit(_)) => "local",
-        (false, _) => "custom-endpoint",
-    };
-    Ok(ProviderScope::new(ProviderId::new(PROVIDER_ID)?)
-        .with_platform(PlatformId::new(platform)?)
-        .with_protocol(ProtocolId::new(TRANSCRIPTION_PROTOCOL_ID)?)
-        .with_api_mode(ApiModeId::new(TRANSCRIPTION_API_MODE_ID)?)
-        .with_replay_domain(replay_domain))
-}
-
-fn speech_scope(
-    endpoint: &EndpointConfig,
-    replay_domain: ReplayDomain,
-    verified_endpoint: bool,
-) -> Result<ProviderScope, InvalidId> {
-    let platform = match (verified_endpoint, endpoint.policy()) {
-        (true, _) => PLATFORM_ID,
-        (false, EndpointPolicy::Official(_)) => "official-custom-endpoint",
-        (false, EndpointPolicy::PublicCustom) => "custom-endpoint",
-        (false, EndpointPolicy::LocalExplicit(_)) => "local",
-        (false, _) => "custom-endpoint",
-    };
-    Ok(ProviderScope::new(ProviderId::new(PROVIDER_ID)?)
-        .with_platform(PlatformId::new(platform)?)
-        .with_protocol(ProtocolId::new(SPEECH_PROTOCOL_ID)?)
-        .with_api_mode(ApiModeId::new(SPEECH_API_MODE_ID)?)
-        .with_replay_domain(replay_domain))
-}
-
-fn replay_domain_for_endpoint(
-    configured: Option<ReplayDomain>,
-    verified_endpoint: bool,
-) -> Result<ReplayDomain, GroqConfigError> {
-    let replay_domain = match (configured, verified_endpoint) {
-        (Some(replay_domain), _) => replay_domain,
-        (None, true) => ReplayDomain::official(ReplayDomainId::new(OFFICIAL_REPLAY_DOMAIN_ID)?),
-        (None, false) => return Err(GroqConfigError::CustomEndpointRequiresReplayDomain),
-    };
-    if replay_domain.audience().is_official() != verified_endpoint {
-        return Err(GroqConfigError::ReplayAudienceMismatch);
-    }
-    Ok(replay_domain)
-}
-
-fn transcription_profile(
-    scope: &ProviderScope,
-    verified_endpoint: bool,
-) -> Result<ProviderProfile, GroqConfigError> {
-    let support_scope = SupportScope::new(
-        scope.provider_id().clone(),
-        scope
-            .platform()
-            .cloned()
-            .ok_or(GroqConfigError::IncompleteTranscriptionScope)?,
-        ModelFamily::Transcription,
-        scope
-            .protocol()
-            .cloned()
-            .ok_or(GroqConfigError::IncompleteTranscriptionScope)?,
-        scope
-            .api_mode()
-            .cloned()
-            .ok_or(GroqConfigError::IncompleteTranscriptionScope)?,
-    );
-    let profile_id = ProfileId::new("groq-transcription")?;
-    if !verified_endpoint {
-        return Ok(ProviderProfile::generic(
-            profile_id,
-            GenericSupportClaim::new(support_scope, ApiStability::Experimental),
-        ));
-    }
-
-    let verified_at = VerificationDate::new(NaiveDate::parse_from_str(
-        TRANSCRIPTION_VERIFIED_ON,
-        "%Y-%m-%d",
-    )?);
-    let evidence = VerificationEvidence::new(
-        OfficialSource::new(TRANSCRIPTION_SOURCE)?,
-        verified_at,
-        ProtocolContractId::new("groq-audio-transcriptions-2026-08")?,
-    );
-    let catalog = ModelCatalog::new(
-        crate::groq::models::transcription::KNOWN
-            .iter()
-            .map(|model| {
-                Ok(ModelProfile::new(
-                    ModelId::new(*model)?,
-                    support_scope.clone(),
-                    [ModelOperation::Transcribe],
-                    ModelLifecycle::Active,
-                    evidence.clone(),
-                )?)
-            })
-            .collect::<Result<Vec<_>, GroqConfigError>>()?,
-    )?;
-    Ok(ProviderProfile::verified(
-        profile_id,
-        vec![VerifiedSupportClaim::new(
-            support_scope,
-            VerifiedFidelity::Native,
-            ApiStability::Stable,
-            evidence,
-        )],
-        catalog,
-    )?)
-}
-
-fn speech_profile(
-    scope: &ProviderScope,
-    verified_endpoint: bool,
-) -> Result<ProviderProfile, GroqConfigError> {
-    let support_scope = SupportScope::new(
-        scope.provider_id().clone(),
-        scope
-            .platform()
-            .cloned()
-            .ok_or(GroqConfigError::IncompleteSpeechScope)?,
-        ModelFamily::Speech,
-        scope
-            .protocol()
-            .cloned()
-            .ok_or(GroqConfigError::IncompleteSpeechScope)?,
-        scope
-            .api_mode()
-            .cloned()
-            .ok_or(GroqConfigError::IncompleteSpeechScope)?,
-    );
-    let profile_id = ProfileId::new("groq-speech")?;
-    if !verified_endpoint {
-        return Ok(ProviderProfile::generic(
-            profile_id,
-            GenericSupportClaim::new(support_scope, ApiStability::Experimental),
-        ));
-    }
-
-    let verified_at =
-        VerificationDate::new(NaiveDate::parse_from_str(SPEECH_VERIFIED_ON, "%Y-%m-%d")?);
-    let evidence = VerificationEvidence::new(
-        OfficialSource::new(SPEECH_SOURCE)?,
-        verified_at,
-        ProtocolContractId::new("groq-orpheus-speech-2026-08")?,
-    );
-    let catalog = ModelCatalog::new(
-        crate::groq::models::speech::KNOWN
-            .iter()
-            .map(|model| {
-                Ok(ModelProfile::new(
-                    ModelId::new(*model)?,
-                    support_scope.clone(),
-                    [ModelOperation::SynthesizeSpeech],
-                    ModelLifecycle::Active,
-                    evidence.clone(),
-                )?)
-            })
-            .collect::<Result<Vec<_>, GroqConfigError>>()?,
-    )?;
-    Ok(ProviderProfile::verified(
-        profile_id,
-        vec![VerifiedSupportClaim::new(
-            support_scope,
-            VerifiedFidelity::Native,
-            ApiStability::Stable,
-            evidence,
-        )],
-        catalog,
-    )?)
 }
 
 fn audio_native_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GroqConfigError> {
@@ -778,13 +572,6 @@ fn audio_native_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GroqConfigEr
             NativeVerificationEvidence::new(source, verified_at),
         ),
     ])
-}
-
-fn option_map(options: &impl Serialize) -> Result<Map<String, Value>, GroqConfigError> {
-    match serde_json::to_value(options)? {
-        Value::Object(values) => Ok(values),
-        _ => Err(GroqConfigError::InvalidDefaultsShape),
-    }
 }
 
 #[derive(Debug, ThisError)]
@@ -839,8 +626,8 @@ mod tests {
     use std::time::Duration;
 
     use siumai_core::{
-        CallOptions, ErrorKind, LanguageModel, LanguageRequest, Message, ModelFamily, SpeechModel,
-        SpeechRequest, TranscriptionModel, TranscriptionRequest,
+        CallOptions, ErrorKind, LanguageModel, LanguageRequest, Message, ModelFamily,
+        ReplayDomainId, SpeechModel, SpeechRequest, TranscriptionModel, TranscriptionRequest,
     };
     use siumai_transport::TransportLimits;
 

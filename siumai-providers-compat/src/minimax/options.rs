@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::anthropic_compatible::MessagesCallOptions;
+use crate::internal::language_codec::rejected;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{ModelFamily, ProviderOptionError, ProviderOptions, TypedProviderOptions};
@@ -118,10 +119,6 @@ impl TypedProviderOptions for MinimaxMessagesOptions {
     const NAMESPACE: &'static str = PROVIDER_NAMESPACE;
     const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
     const API_MODE: Option<&'static str> = Some(MESSAGES_API_MODE);
-
-    fn validate(&self) -> Result<(), ProviderOptionError> {
-        Ok(())
-    }
 }
 
 /// Typed options for MiniMax OpenAI Chat Completions compatibility.
@@ -157,10 +154,6 @@ impl TypedProviderOptions for MinimaxChatCompletionsOptions {
     const NAMESPACE: &'static str = PROVIDER_NAMESPACE;
     const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
     const API_MODE: Option<&'static str> = Some(CHAT_API_MODE);
-
-    fn validate(&self) -> Result<(), ProviderOptionError> {
-        Ok(())
-    }
 }
 
 /// Typed options for the bounded MiniMax Responses-compatible subset.
@@ -237,12 +230,5 @@ impl TypedProviderOptions for MinimaxResponsesOptions {
             }
         }
         Ok(())
-    }
-}
-
-fn rejected(path: &str, reason: &str) -> ProviderOptionError {
-    ProviderOptionError::Rejected {
-        path: path.to_string(),
-        reason: reason.to_string(),
     }
 }

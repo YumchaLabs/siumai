@@ -1,9 +1,6 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
-use siumai_core::{
-    CallOptions, Model, ProviderOptionError, ProviderOptionSelection, ProviderOptions,
-    TypedProviderOptions,
-};
+use siumai_core::{CallOptions, Model, ProviderOptionError, ProviderOptions, TypedProviderOptions};
 
 use crate::cohere::provider_options::{CohereEmbeddingOptions, CohereRerankOptions};
 
@@ -11,32 +8,19 @@ pub(crate) fn embedding_options<M: Model + ?Sized>(
     call: &CallOptions,
     model: &M,
 ) -> Result<CohereEmbeddingOptions, ProviderOptionError> {
-    merge_options(
-        call,
-        model,
-        &["inputType", "truncate", "outputDimension"],
-        canonical_embedding_field,
-        "Cohere embedding",
-    )
+    merge_options(call, model, canonical_embedding_field, "Cohere embedding")
 }
 
 pub(crate) fn rerank_options<M: Model + ?Sized>(
     call: &CallOptions,
     model: &M,
 ) -> Result<CohereRerankOptions, ProviderOptionError> {
-    merge_options(
-        call,
-        model,
-        &["maxTokensPerDoc", "priority"],
-        canonical_rerank_field,
-        "Cohere rerank",
-    )
+    merge_options(call, model, canonical_rerank_field, "Cohere rerank")
 }
 
 fn merge_options<T, M>(
     call: &CallOptions,
     model: &M,
-    allowed: &'static [&'static str],
     canonicalize: fn(&str) -> Option<&'static str>,
     mode: &'static str,
 ) -> Result<T, ProviderOptionError>
@@ -45,21 +29,9 @@ where
     M: Model + ?Sized,
 {
     let selection = call.provider_options_for(model)?;
-    merge_selected(&selection, allowed, canonicalize, mode)
-}
-
-fn merge_selected<T>(
-    selection: &ProviderOptionSelection<'_>,
-    allowed: &'static [&'static str],
-    canonicalize: fn(&str) -> Option<&'static str>,
-    mode: &'static str,
-) -> Result<T, ProviderOptionError>
-where
-    T: DeserializeOwned + TypedProviderOptions,
-{
     let mut merged = Map::new();
     for options in selection.typed() {
-        let patch = canonicalize_patch(options, allowed, canonicalize)?;
+        let patch = canonicalize_patch(options, canonicalize)?;
         decode_and_validate::<T>(Value::Object(patch.clone()))?;
         merged.extend(patch);
     }
@@ -74,7 +46,6 @@ where
 
 fn canonicalize_patch(
     options: &ProviderOptions,
-    allowed: &'static [&'static str],
     canonicalize: fn(&str) -> Option<&'static str>,
 ) -> Result<Map<String, Value>, ProviderOptionError> {
     let mut patch = Map::new();
@@ -83,12 +54,6 @@ fn canonicalize_patch(
             path: field.clone(),
             reason: "field is not valid for this Cohere model family".to_string(),
         })?;
-        if !allowed.contains(&canonical) {
-            return Err(ProviderOptionError::Rejected {
-                path: field.clone(),
-                reason: "field is not valid for this Cohere model family".to_string(),
-            });
-        }
         patch.insert(canonical.to_string(), value.clone());
     }
     Ok(patch)

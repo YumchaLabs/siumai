@@ -7,24 +7,9 @@
 
 mod configured;
 
-#[cfg(feature = "alibaba")]
-pub(crate) use configured::instance_replay_domain;
-#[cfg(any(
-    feature = "ollama",
-    feature = "openrouter",
-    feature = "azure-openai",
-    feature = "mistral",
-    feature = "together",
-    feature = "fireworks",
-    feature = "perplexity",
-    feature = "cerebras",
-    feature = "deepinfra",
-    feature = "siliconflow",
-    feature = "nvidia",
-    feature = "lmstudio",
-    feature = "vllm",
-))]
-pub(crate) use configured::{endpoint_for_url, instance_profile};
+use rand::{TryRng, rngs::SysRng};
+use siumai_core::{ProviderId, ReplayDomain, ReplayDomainId};
+use siumai_transport::EndpointConfig;
 
 pub use configured::{
     BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
@@ -32,6 +17,24 @@ pub use configured::{
     OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile, OpenAiCompatibleProvider,
     OpenAiCompatibleProviderBuilder, ResponsesWireDialect,
 };
+
+pub(crate) fn instance_profile(
+    name: &str,
+    endpoint: EndpointConfig,
+    mode: OpenAiCompatibleApiMode,
+) -> Result<OpenAiCompatibleProfile, OpenAiCompatibleConfigError> {
+    let provider = ProviderId::new(name)?;
+    OpenAiCompatibleProfile::custom_endpoint(provider, endpoint, instance_replay_domain()?, mode)
+}
+
+pub(crate) fn instance_replay_domain() -> Result<ReplayDomain, OpenAiCompatibleConfigError> {
+    let mut bytes = [0; 16];
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(OpenAiCompatibleConfigError::ReplayIdentityUnavailable)?;
+    let audience = ReplayDomainId::new(format!("instance-{:032x}", u128::from_be_bytes(bytes)))?;
+    Ok(ReplayDomain::custom(audience))
+}
 
 /// Versioned, provider-neutral composition hooks for branded provider crates.
 ///

@@ -2,12 +2,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use siumai_core::{
-    CallOptions, InvalidId, LanguageModel, LanguageModelProvider, Model, ModelId, ModelLookupError,
-    Provider, ProviderInstanceId, ProviderOptionError, ProviderRegistration, ProviderScope,
+    CallOptions, InvalidId, LanguageModelProvider, Model, ModelId, ModelLookupError, Provider,
+    ProviderInstanceId, ProviderOptionError, ProviderRegistration, ProviderScope,
 };
-use siumai_transport::experimental::provider_author::{
-    ProviderTransportSource, ProviderTransportSourceError,
-};
+use siumai_transport::experimental::provider_author::ProviderTransportSourceError;
 use siumai_transport::{
     AuthApplier, EndpointError, ProviderHttpTransportSettings, ProviderTransport, ReplaySafety,
     TransportConfigError,
@@ -18,6 +16,7 @@ use crate::anthropic_compatible::auth::{AnthropicCompatibleCredential, Credentia
 use crate::anthropic_compatible::model::AnthropicCompatibleLanguageModel;
 use crate::anthropic_compatible::options::{MessagesCallOptions, MessagesOptionMerger};
 use crate::anthropic_compatible::profile::AnthropicCompatibleProfile;
+use crate::internal::configured::{TransportSource, language_registration};
 
 /// Long-lived, synchronously configured Anthropic Messages-compatible runtime.
 #[derive(Clone)]
@@ -30,7 +29,7 @@ impl AnthropicCompatibleProvider {
         profile: AnthropicCompatibleProfile,
         credential: AnthropicCompatibleCredential,
     ) -> AnthropicCompatibleProviderBuilder {
-        AnthropicCompatibleProviderBuilder::new(profile, credential)
+        AnthropicCompatibleProviderBuilder::new(profile, TransportSource::Credential(credential))
     }
 
     /// Configure an already implemented authentication source or request signer.
@@ -38,7 +37,7 @@ impl AnthropicCompatibleProvider {
         profile: AnthropicCompatibleProfile,
         auth: Arc<dyn AuthApplier>,
     ) -> AnthropicCompatibleProviderBuilder {
-        AnthropicCompatibleProviderBuilder::with_auth(profile, auth)
+        AnthropicCompatibleProviderBuilder::new(profile, TransportSource::Applied(auth))
     }
 
     /// Build a provider-author integration around an already configured transport.
@@ -51,7 +50,7 @@ impl AnthropicCompatibleProvider {
         profile: AnthropicCompatibleProfile,
         transport: ProviderTransport,
     ) -> AnthropicCompatibleProviderBuilder {
-        AnthropicCompatibleProviderBuilder::with_transport(profile, transport)
+        AnthropicCompatibleProviderBuilder::new(profile, TransportSource::Prebuilt(transport))
     }
 
     pub fn language(
@@ -71,12 +70,9 @@ impl AnthropicCompatibleProvider {
 
     pub fn registration(&self) -> ProviderRegistration {
         let provider = self.clone();
-        ProviderRegistration::from_language(
-            self.runtime.scope.clone(),
-            Arc::new(move |model| {
-                Ok(Arc::new(provider.create_language_model(model)?) as Arc<dyn LanguageModel>)
-            }),
-        )
+        language_registration(self.runtime.scope.clone(), move |model| {
+            provider.create_language_model(model)
+        })
     }
 
     pub fn profile(&self) -> &AnthropicCompatibleProfile {
@@ -122,7 +118,7 @@ impl fmt::Debug for AnthropicCompatibleProvider {
 /// Builder for one network-free configured runtime.
 pub struct AnthropicCompatibleProviderBuilder {
     profile: AnthropicCompatibleProfile,
-    transport_source: ConfiguredTransportSource,
+    transport_source: TransportSource<AnthropicCompatibleCredential>,
     instance_id: Option<ProviderInstanceId>,
     defaults: MessagesCallOptions,
     replay_safety: ReplaySafety,
@@ -130,36 +126,18 @@ pub struct AnthropicCompatibleProviderBuilder {
 }
 
 impl AnthropicCompatibleProviderBuilder {
-    fn new(profile: AnthropicCompatibleProfile, credential: AnthropicCompatibleCredential) -> Self {
+    fn new(
+        profile: AnthropicCompatibleProfile,
+        transport_source: TransportSource<AnthropicCompatibleCredential>,
+    ) -> Self {
+        let http_transport_settings = transport_source.default_settings();
         Self {
             profile,
-            transport_source: ConfiguredTransportSource::Credential(credential),
+            transport_source,
             instance_id: None,
             defaults: MessagesCallOptions::default(),
             replay_safety: ReplaySafety::Never,
-            http_transport_settings: Some(ProviderHttpTransportSettings::default()),
-        }
-    }
-
-    fn with_auth(profile: AnthropicCompatibleProfile, auth: Arc<dyn AuthApplier>) -> Self {
-        Self {
-            profile,
-            transport_source: ConfiguredTransportSource::Applied(auth),
-            instance_id: None,
-            defaults: MessagesCallOptions::default(),
-            replay_safety: ReplaySafety::Never,
-            http_transport_settings: Some(ProviderHttpTransportSettings::default()),
-        }
-    }
-
-    fn with_transport(profile: AnthropicCompatibleProfile, transport: ProviderTransport) -> Self {
-        Self {
-            profile,
-            transport_source: ConfiguredTransportSource::Prebuilt(transport),
-            instance_id: None,
-            defaults: MessagesCallOptions::default(),
-            replay_safety: ReplaySafety::Never,
-            http_transport_settings: None,
+            http_transport_settings,
         }
     }
 
@@ -194,42 +172,16 @@ impl AnthropicCompatibleProviderBuilder {
             .replay_domain()
             .ok_or(AnthropicCompatibleConfigError::MissingReplayDomain)?;
         let option_merger = MessagesOptionMerger::new(self.defaults)?;
-        let transport = match self.transport_source {
-            ConfiguredTransportSource::Credential(credential) => {
+        let transport = self.transport_source.resolve(
+            self.profile.endpoint(),
+            self.http_transport_settings,
+            AnthropicCompatibleConfigError::MissingTransportSettings,
+            |credential| {
                 credential.validate()?;
-                let settings = self
-                    .http_transport_settings
-                    .ok_or(AnthropicCompatibleConfigError::MissingTransportSettings)?;
-                resolve_transport_source(
-                    ProviderTransportSource::configured(
-                        ProviderTransport::builder(self.profile.endpoint().clone())
-                            .with_auth(credential.into_auth()),
-                    )
-                    .with_http_transport_settings(settings),
-                    self.profile.endpoint(),
-                )?
-            }
-            ConfiguredTransportSource::Applied(auth) => {
-                let settings = self
-                    .http_transport_settings
-                    .ok_or(AnthropicCompatibleConfigError::MissingTransportSettings)?;
-                resolve_transport_source(
-                    ProviderTransportSource::configured(
-                        ProviderTransport::builder(self.profile.endpoint().clone()).with_auth(auth),
-                    )
-                    .with_http_transport_settings(settings),
-                    self.profile.endpoint(),
-                )?
-            }
-            ConfiguredTransportSource::Prebuilt(transport) => {
-                let source = ProviderTransportSource::prebuilt(transport);
-                let source = match self.http_transport_settings {
-                    Some(settings) => source.with_http_transport_settings(settings),
-                    None => source,
-                };
-                resolve_transport_source(source, self.profile.endpoint())?
-            }
-        };
+                Ok(credential.into_auth())
+            },
+            transport_source_error,
+        )?;
         let scope = self.profile.scope_arc();
         let instance_id = self.instance_id.unwrap_or_default();
         Ok(AnthropicCompatibleProvider {
@@ -245,17 +197,8 @@ impl AnthropicCompatibleProviderBuilder {
     }
 }
 
-enum ConfiguredTransportSource {
-    Credential(AnthropicCompatibleCredential),
-    Applied(Arc<dyn AuthApplier>),
-    Prebuilt(ProviderTransport),
-}
-
-fn resolve_transport_source(
-    source: ProviderTransportSource,
-    expected: &siumai_transport::EndpointConfig,
-) -> Result<ProviderTransport, AnthropicCompatibleConfigError> {
-    source.resolve(expected).map_err(|error| match error {
+fn transport_source_error(source: ProviderTransportSourceError) -> AnthropicCompatibleConfigError {
+    match source {
         ProviderTransportSourceError::SettingsConflict => {
             AnthropicCompatibleConfigError::PrebuiltTransportSettingsConflict
         }
@@ -265,7 +208,7 @@ fn resolve_transport_source(
         ProviderTransportSourceError::Transport(error) => {
             AnthropicCompatibleConfigError::Transport(error)
         }
-    })
+    }
 }
 
 pub(crate) struct ProviderRuntime {

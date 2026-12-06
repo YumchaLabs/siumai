@@ -1,17 +1,23 @@
 use std::fmt;
-use std::time::Duration;
 
-use http::header::{ACCEPT, HeaderValue, RETRY_AFTER};
 use http::{Method, StatusCode};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siumai_core::{
     CallOptions, Error, ErrorKind, ProviderInstanceId, PublicDiagnosticText, ResponseDiagnostics,
-    SensitiveResponse,
 };
 use siumai_transport::{
-    MultipartBody, ProviderTransport, ReplaySafety, RequestBody, RequestHeaders, RequestPlan,
-    RequestTarget, ResponseHeaders, TransportResponse,
+    ProviderTransport, ReplaySafety, RequestBody, RequestTarget, TransportResponse,
 };
+
+use crate::internal::http::{
+    decode_json, diagnostic_header, request_plan, retry_delay, sensitive_response,
+};
+
+use crate::internal::media::{accept_headers, execute};
+
+use super::validation::{invalid_input, protocol_error};
+
+const ERROR_BODY_LIMIT: usize = 64 * 1024;
 
 /// Shared runtime for MiniMax provider-native resources.
 ///
@@ -37,6 +43,101 @@ impl NativeRuntime {
     pub(crate) fn max_response_bytes(&self) -> usize {
         self.transport.limits().max_response_bytes
     }
+
+    pub(super) async fn get_json<T: NativeResponseEnvelope>(
+        &self,
+        target: RequestTarget,
+        options: CallOptions,
+    ) -> Result<T, Error> {
+        self.execute_json(
+            Method::GET,
+            target,
+            RequestBody::Empty,
+            ReplaySafety::SemanticallyIdempotent,
+            options,
+        )
+        .await
+    }
+
+    /// Execute a non-replayable POST and decode its JSON response.
+    pub(super) async fn post_json<T: NativeResponseEnvelope>(
+        &self,
+        target: RequestTarget,
+        body: RequestBody,
+        options: CallOptions,
+    ) -> Result<T, Error> {
+        self.execute_json(Method::POST, target, body, ReplaySafety::Never, options)
+            .await
+    }
+
+    pub(super) async fn execute_json<T: NativeResponseEnvelope>(
+        &self,
+        method: Method,
+        target: RequestTarget,
+        body: RequestBody,
+        replay: ReplaySafety,
+        options: CallOptions,
+    ) -> Result<T, Error> {
+        let response = self
+            .send(method, target, body, replay, "application/json", options)
+            .await?;
+        let decoded: T = decode_json(
+            response.body(),
+            "MiniMax resource response was not valid JSON",
+        )
+        .map_err(|error| attach_response(error, &response))?;
+        let base = decoded.base_response();
+        if T::BASE_RESPONSE_REQUIRED || base.is_some() {
+            validate_base_response(base).map_err(|error| attach_response(error, &response))?;
+        }
+        Ok(decoded)
+    }
+
+    pub(super) async fn download(
+        &self,
+        target: RequestTarget,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, Error> {
+        let response = self
+            .send(
+                Method::GET,
+                target,
+                RequestBody::Empty,
+                ReplaySafety::SemanticallyIdempotent,
+                "application/octet-stream",
+                options,
+            )
+            .await?;
+        validate_body_size(response.body().len(), self.max_response_bytes())?;
+        Ok(response.body().to_vec())
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        target: RequestTarget,
+        body: RequestBody,
+        replay: ReplaySafety,
+        accept: &'static str,
+        options: CallOptions,
+    ) -> Result<TransportResponse, Error> {
+        let headers = accept_headers(accept).map_err(|source| {
+            Error::new(
+                ErrorKind::Configuration,
+                "failed to build MiniMax resource headers",
+            )
+            .with_source(source)
+        })?;
+        let plan = request_plan(
+            method,
+            target,
+            headers,
+            body,
+            replay,
+            "MiniMax resource request is not replay-safe",
+        )?;
+        execute(&self.transport, plan, options, rejected_response).await
+    }
 }
 
 impl fmt::Debug for NativeRuntime {
@@ -51,100 +152,45 @@ impl fmt::Debug for NativeRuntime {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct BaseResponse {
-    pub(crate) status_code: i64,
+pub(super) struct BaseResponse {
+    status_code: i64,
     #[serde(default, rename = "status_msg")]
     _status_message: Option<String>,
 }
 
-pub(crate) trait NativeResponseEnvelope {
-    const BASE_RESPONSE_REQUIRED: bool = true;
+pub(super) trait NativeResponseEnvelope: DeserializeOwned {
+    const BASE_RESPONSE_REQUIRED: bool;
 
     fn base_response(&self) -> Option<&BaseResponse>;
 }
 
-pub(crate) fn target(value: impl Into<String>) -> Result<RequestTarget, Error> {
-    RequestTarget::new(value.into()).map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "MiniMax resource target is invalid",
-        )
-        .with_source(source)
-    })
-}
+// Keep each wire struct's serde layout and declare its base_resp policy alongside it.
+macro_rules! native_responses {
+    ($required:literal; $($envelope:ty),+ $(,)?) => {
+        $(impl NativeResponseEnvelope for $envelope {
+            const BASE_RESPONSE_REQUIRED: bool = $required;
 
-pub(crate) async fn execute_json<T>(
-    runtime: &NativeRuntime,
-    method: Method,
-    target: RequestTarget,
-    body: RequestBody,
-    replay_safety: ReplaySafety,
-    options: CallOptions,
-) -> Result<T, Error>
-where
-    T: DeserializeOwned + NativeResponseEnvelope,
-{
-    let plan = RequestPlan::new(method, target)
-        .with_headers(accept_header("application/json")?)
-        .with_body(body)
-        .with_replay_safety(replay_safety)
-        .map_err(|source| request_error("MiniMax resource request is not replay-safe", source))?;
-    let response = runtime.transport.execute(plan, options).await?;
-    let (status, headers, body) = ensure_http_success(response)?;
-    let decoded = serde_json::from_slice::<T>(&body).map_err(|source| {
-        attach_response(
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax resource response was not valid JSON",
-            )
-            .with_source(source),
-            status,
-            &headers,
-            &body,
-        )
-    })?;
-    match decoded.base_response() {
-        Some(base) => {
-            if let Err(error) = validate_base_response(Some(base)) {
-                return Err(attach_response(error, status, &headers, &body));
+            fn base_response(&self) -> Option<&BaseResponse> {
+                self.base_resp.as_ref()
             }
-        }
-        None if T::BASE_RESPONSE_REQUIRED => {
-            return Err(attach_response(
-                Error::new(
-                    ErrorKind::Protocol,
-                    "MiniMax resource response omitted base_resp",
-                ),
-                status,
-                &headers,
-                &body,
-            ));
-        }
-        None => {}
-    }
-    Ok(decoded)
+        })+
+    };
+}
+pub(super) use native_responses;
+
+pub(super) fn target(value: impl Into<String>) -> Result<RequestTarget, Error> {
+    RequestTarget::new(value)
+        .map_err(|source| invalid_input("MiniMax resource target is invalid").with_source(source))
 }
 
-pub(crate) async fn execute_download(
-    runtime: &NativeRuntime,
-    target: RequestTarget,
-    options: CallOptions,
-) -> Result<Vec<u8>, Error> {
-    let plan = RequestPlan::new(Method::GET, target)
-        .with_headers(accept_header("application/octet-stream")?)
-        .with_replay_safety(ReplaySafety::SemanticallyIdempotent)
-        .map_err(|source| request_error("MiniMax resource request is not replay-safe", source))?;
-    let response = runtime.transport.execute(plan, options).await?;
-    let (_status, _headers, body) = ensure_http_success(response)?;
-    validate_body_size(body.len(), runtime.max_response_bytes())?;
-    Ok(body)
+pub(super) fn json_body(
+    value: &impl Serialize,
+    message: &'static str,
+) -> Result<RequestBody, Error> {
+    RequestBody::json(value).map_err(|source| invalid_input(message).with_source(source))
 }
 
-pub(crate) fn multipart_body(body: MultipartBody) -> RequestBody {
-    RequestBody::multipart(body)
-}
-
-pub(crate) fn validate_body_size(actual: usize, maximum: usize) -> Result<(), Error> {
+fn validate_body_size(actual: usize, maximum: usize) -> Result<(), Error> {
     if actual > maximum {
         return Err(Error::new(
             ErrorKind::ResponseLimit,
@@ -154,34 +200,17 @@ pub(crate) fn validate_body_size(actual: usize, maximum: usize) -> Result<(), Er
     Ok(())
 }
 
-pub(crate) fn validate_base_response(base: Option<&BaseResponse>) -> Result<(), Error> {
-    let Some(base) = base else {
-        return Err(Error::new(
-            ErrorKind::Protocol,
-            "MiniMax resource response omitted base_resp",
-        ));
-    };
+pub(super) fn validate_base_response(base: Option<&BaseResponse>) -> Result<(), Error> {
+    let base = base.ok_or_else(|| protocol_error("MiniMax resource response omitted base_resp"))?;
     if base.status_code == 0 {
         return Ok(());
     }
     Err(base_response_error(base.status_code))
 }
 
-fn accept_header(accept: &'static str) -> Result<RequestHeaders, Error> {
-    RequestHeaders::new()
-        .try_insert(ACCEPT, HeaderValue::from_static(accept))
-        .map_err(|source| request_error("failed to build MiniMax resource headers", source))
-}
-
-fn ensure_http_success(
-    response: TransportResponse,
-) -> Result<(StatusCode, ResponseHeaders, Vec<u8>), Error> {
-    let (status, headers, body) = response.into_parts();
-    if status.is_success() {
-        return Ok((status, headers, body.to_vec()));
-    }
-
-    let error = serde_json::from_slice::<BaseResponseErrorEnvelope>(&body)
+fn rejected_response(response: TransportResponse) -> Error {
+    let status = response.status();
+    let error = serde_json::from_slice::<BaseResponseErrorEnvelope>(response.body())
         .ok()
         .and_then(|envelope| envelope.base_resp)
         .filter(|base| base.status_code != 0)
@@ -194,7 +223,7 @@ fn ensure_http_success(
             },
             |base| base_response_error(base.status_code),
         );
-    Err(attach_response(error, status, &headers, &body))
+    attach_response(error, &response)
 }
 
 #[derive(Deserialize)]
@@ -223,7 +252,6 @@ fn classify_base_response(code: i64) -> ErrorKind {
         1004 | 2049 => ErrorKind::Authentication,
         1008 => ErrorKind::QuotaExceeded,
         1026 | 2013 => ErrorKind::InvalidInput,
-        1000 | 1013 | 1027 => ErrorKind::Provider,
         _ => ErrorKind::Provider,
     }
 }
@@ -236,68 +264,30 @@ fn classify_http_error(status: StatusCode) -> ErrorKind {
         408 | 504 => ErrorKind::Timeout,
         413 => ErrorKind::LimitExceeded,
         429 => ErrorKind::RateLimited,
-        500..=599 => ErrorKind::Provider,
         _ => ErrorKind::Provider,
     }
 }
 
-fn attach_response(
-    error: Error,
-    status: StatusCode,
-    headers: &ResponseHeaders,
-    body: &[u8],
-) -> Error {
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
-    let sensitive = SensitiveResponse::new(raw_headers, body.to_vec());
+fn attach_response(error: Error, response: &TransportResponse) -> Error {
+    let headers = response.headers();
+    let sensitive = sensitive_response(headers, response.body(), ERROR_BODY_LIMIT);
     let mut diagnostics = error
         .diagnostics()
         .cloned()
         .unwrap_or_default()
-        .with_status(status.as_u16())
+        .with_status(response.status().as_u16())
         .with_body_truncated(sensitive.was_truncated());
-    if let Some(request_id) = response_header_text(headers, "request-id")
-        .or_else(|| response_header_text(headers, "x-request-id"))
+    if let Some(request_id) = diagnostic_header(headers, "request-id")
+        .or_else(|| diagnostic_header(headers, "x-request-id"))
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
-    if let Some(retry_after) = headers
-        .get(&RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-    {
+    if let Some(retry_after) = retry_delay(headers) {
         diagnostics = diagnostics.with_retry_after(retry_after);
     }
     error
         .with_diagnostics(diagnostics)
         .with_sensitive_response(sensitive)
-}
-
-fn request_error<E>(message: &'static str, source: E) -> Error
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    Error::new(ErrorKind::Configuration, message).with_source(source)
-}
-
-fn response_header_text(
-    headers: &ResponseHeaders,
-    name: &'static str,
-) -> Option<PublicDiagnosticText> {
-    headers
-        .expose()
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| PublicDiagnosticText::new(value.to_string()).ok())
 }
 
 #[cfg(test)]

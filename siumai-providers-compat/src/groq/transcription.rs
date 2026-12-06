@@ -5,24 +5,27 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{ACCEPT, HeaderName, HeaderValue};
-use http::{Method, StatusCode};
+use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelOperation, ProviderInstanceId, ProviderOptionError, ProviderOptionSelection,
-    ProviderOptions, ProviderScope, PublicDiagnosticText, ResponseMetadata, SensitiveResponse,
-    TranscriptSegment, TranscriptionLimits, TranscriptionModel, TranscriptionRequest,
-    TranscriptionResponse, TypedProviderOptions, Usage,
+    CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    ProviderInstanceId, ProviderOptionError, ProviderOptionSelection, ProviderOptions,
+    ProviderScope, PublicDiagnosticText, ResponseMetadata, SensitiveResponse, TranscriptSegment,
+    TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse,
+    TypedProviderOptions, Usage,
 };
 use siumai_transport::{
-    MultipartBody, MultipartPart, ProviderTransport, ReplaySafety, RequestBody, RequestBuildError,
-    RequestHeaders, RequestPlan, RequestTarget, ResponseHeaders, TransportResponse,
+    ProviderTransport, RequestBuildError, RequestPlan, ResponseHeaders, TransportResponse,
 };
 
 use crate::groq::options::{
     GroqTimestampGranularity, GroqTranscriptionOptions, GroqTranscriptionResponseFormat,
+};
+use crate::internal::http::{ErrorCodeAndType, checked_request_id, decode_json, diagnostic_value};
+use crate::internal::media::{
+    accept_headers, audio_file_part, capture_response, contextualize, execute,
+    extended_status_error_kind, multipart_text, post_multipart,
 };
 
 pub const TRANSCRIPTION_PROTOCOL_ID: &str = "groq-audio-transcriptions";
@@ -30,6 +33,7 @@ pub const TRANSCRIPTION_API_MODE_ID: &str = "audio-transcriptions";
 pub const TRANSCRIPTION_SOURCE: &str = "https://console.groq.com/docs/speech-to-text";
 
 const TRANSCRIPTION_TARGET: &str = "audio/transcriptions";
+const REQUEST_ERROR: &str = "Groq transcription request violates the transport contract";
 
 /// Lightweight Groq transcription model over one shared provider runtime.
 #[derive(Clone)]
@@ -57,21 +61,13 @@ impl GroqTranscriptionModel {
         request: &TranscriptionRequest,
         options: &GroqTranscriptionOptions,
     ) -> Result<RequestPlan, Error> {
-        let content_type = HeaderValue::from_str(request.media_type()).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "transcription media type cannot be encoded as a multipart content type",
-            )
-            .with_source(source)
-        })?;
+        let text_part = |name: &str, value: &str| multipart_text(name, value, REQUEST_ERROR);
         let mut parts = vec![
-            MultipartPart::file(
-                "file",
-                audio_file_name(request.media_type()),
-                content_type,
-                request.audio().clone(),
-            )
-            .map_err(request_build_error)?,
+            audio_file_part(
+                request,
+                "transcription media type cannot be encoded as a multipart content type",
+                REQUEST_ERROR,
+            )?,
             text_part("model", self.model_id().as_str())?,
             text_part(
                 "response_format",
@@ -85,7 +81,7 @@ impl GroqTranscriptionModel {
             parts.push(text_part("prompt", prompt)?);
         }
         if let Some(temperature) = options.temperature {
-            parts.push(text_part("temperature", temperature.to_string())?);
+            parts.push(text_part("temperature", &temperature.to_string())?);
         }
         for granularity in &options.timestamp_granularities {
             parts.push(text_part(
@@ -93,51 +89,17 @@ impl GroqTranscriptionModel {
                 timestamp_granularity(*granularity),
             )?);
         }
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-            .map_err(request_build_error)?;
-        RequestPlan::new(
-            Method::POST,
-            RequestTarget::new(TRANSCRIPTION_TARGET).map_err(request_build_error)?,
-        )
-        .with_headers(headers)
-        .with_body(RequestBody::multipart(MultipartBody::new(parts)))
-        .with_replay_safety(ReplaySafety::Never)
-        .map_err(request_build_error)
-    }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::Transcribe),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
+        let headers = accept_headers("application/json").map_err(request_build_error)?;
+        post_multipart(TRANSCRIPTION_TARGET, headers, parts).map_err(request_build_error)
     }
 }
 
-impl fmt::Debug for GroqTranscriptionModel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("GroqTranscriptionModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for GroqTranscriptionModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(GroqTranscriptionModel);
 
 #[async_trait]
 impl TranscriptionModel for GroqTranscriptionModel {
     fn limits(&self) -> TranscriptionLimits {
-        TranscriptionLimits {
-            max_audio_bytes: Some(self.runtime.transport.limits().max_request_bytes),
-            max_duration_seconds: None,
-        }
+        crate::internal::media::transcription_limits(&self.runtime.transport)
     }
 
     async fn transcribe(
@@ -146,29 +108,19 @@ impl TranscriptionModel for GroqTranscriptionModel {
         call: CallOptions,
     ) -> Result<TranscriptionResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let context = |error| contextualize(error, ModelOperation::Transcribe, &self.descriptor);
+        self.limits().validate(&request).map_err(context)?;
         let options = self
             .runtime
             .options(self, &call)
             .map_err(option_error)
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(context)?;
         let response_format = options.response_format.unwrap_or_default();
-        let plan = self
-            .plan(&request, &options)
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(plan, call)
+        let plan = self.plan(&request, &options).map_err(context)?;
+        let response = execute(&self.runtime.transport, plan, call, provider_response_error)
             .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(provider_response_error(response)));
-        }
-        decode_response(self.model_id(), response, response_format)
-            .map_err(|error| self.contextualize(error))
+            .map_err(context)?;
+        decode_response(self.model_id(), response, response_format).map_err(context)
     }
 }
 
@@ -246,10 +198,6 @@ fn decode_options(
     })
 }
 
-fn text_part(name: &str, value: impl AsRef<str>) -> Result<MultipartPart, Error> {
-    MultipartPart::field(name, value.as_ref().as_bytes().to_vec()).map_err(request_build_error)
-}
-
 fn response_format(format: GroqTranscriptionResponseFormat) -> &'static str {
     match format {
         GroqTranscriptionResponseFormat::Json => "json",
@@ -262,17 +210,6 @@ fn timestamp_granularity(granularity: GroqTimestampGranularity) -> &'static str 
     match granularity {
         GroqTimestampGranularity::Segment => "segment",
         GroqTimestampGranularity::Word => "word",
-    }
-}
-
-fn audio_file_name(media_type: &str) -> &'static str {
-    match media_type.to_ascii_lowercase().as_str() {
-        "audio/mpeg" | "audio/mp3" => "audio.mp3",
-        "audio/mp4" | "audio/x-m4a" => "audio.m4a",
-        "audio/ogg" => "audio.ogg",
-        "audio/flac" => "audio.flac",
-        "audio/webm" => "audio.webm",
-        _ => "audio.wav",
     }
 }
 
@@ -294,21 +231,18 @@ fn decode_response_parts(
     if format == GroqTranscriptionResponseFormat::Text {
         return decode_text_response(requested_model, headers, body);
     }
-    let wire = serde_json::from_slice::<GroqTranscriptionWire>(body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "Groq returned malformed transcription JSON",
-        )
-        .with_source(source)
-        .with_sensitive_response(SensitiveResponse::new(BTreeMap::new(), body.to_vec()))
-    })?;
-    let request_id = checked_identifier(
+    let wire: GroqTranscriptionWire =
+        decode_json(body, "Groq returned malformed transcription JSON").map_err(|error| {
+            error.with_sensitive_response(SensitiveResponse::new(BTreeMap::new(), body.to_vec()))
+        })?;
+    let request_id = checked_request_id(
         wire.x_groq
             .as_ref()
             .and_then(|value| value.get("id"))
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .or_else(|| headers.and_then(response_request_id)),
+            .or_else(|| headers.and_then(super::raw_request_id)),
+        "Groq response contains an invalid request identifier",
     )?;
     let mut segments = wire
         .segments
@@ -399,7 +333,10 @@ fn decode_text_response(
         .with_source(source)
         .with_sensitive_response(SensitiveResponse::new(BTreeMap::new(), body.to_vec()))
     })?;
-    let request_id = checked_identifier(headers.and_then(response_request_id))?;
+    let request_id = checked_request_id(
+        headers.and_then(super::raw_request_id),
+        "Groq response contains an invalid request identifier",
+    )?;
     let provider = request_id
         .as_ref()
         .map_or_else(BTreeMap::new, |request_id| {
@@ -475,122 +412,59 @@ fn option_error(source: ProviderOptionError) -> Error {
 }
 
 fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::InvalidInput,
-        "Groq transcription request violates the transport contract",
-    )
-    .with_source(source)
+    Error::new(ErrorKind::InvalidInput, REQUEST_ERROR).with_source(source)
 }
 
 fn provider_response_error(response: TransportResponse) -> Error {
     let (status, headers, body) = response.into_parts();
-    let parsed = serde_json::from_slice::<GroqErrorWire>(&body).ok();
-    let request_id = parsed
-        .as_ref()
-        .and_then(|error| error.request_id.clone())
-        .or_else(|| response_request_id(&headers));
-    let provider_code = parsed
-        .as_ref()
-        .and_then(|error| error.error.as_ref())
-        .and_then(|error| error.code.as_ref())
-        .and_then(value_text);
-    let provider_type = parsed
-        .as_ref()
-        .and_then(|error| error.error.as_ref())
-        .and_then(|error| error.kind.clone());
+    let GroqErrorWire { request_id, error } = serde_json::from_slice(&body).unwrap_or_default();
+    let request_id = request_id.or_else(|| super::raw_request_id(&headers));
     let mut diagnostics = headers.diagnostics().with_status(status.as_u16());
     if let Some(value) = request_id.and_then(public_text) {
         diagnostics = diagnostics.with_request_id(value);
     }
-    if let Some(value) = provider_code.and_then(public_text) {
-        diagnostics = diagnostics.with_provider_code(value);
+    if let Some(error) = error {
+        if let Some(value) = error
+            .code
+            .as_ref()
+            .and_then(diagnostic_value)
+            .and_then(public_text)
+        {
+            diagnostics = diagnostics.with_provider_code(value);
+        }
+        if let Some(value) = error.kind.and_then(public_text) {
+            diagnostics = diagnostics.with_provider_type(value);
+        }
     }
-    if let Some(value) = provider_type.and_then(public_text) {
-        diagnostics = diagnostics.with_provider_type(value);
-    }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
     Error::new(status_error_kind(status), "Groq rejected transcription")
         .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body.to_vec()))
+        .with_sensitive_response(capture_response(&headers, &body))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Deserialize)]
 struct GroqErrorWire {
     #[serde(default)]
-    error: Option<GroqNestedError>,
+    error: Option<ErrorCodeAndType>,
     #[serde(default)]
     request_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GroqNestedError {
-    #[serde(default)]
-    code: Option<Value>,
-    #[serde(default, rename = "type")]
-    kind: Option<String>,
-}
-
-fn value_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(value) => Some(value.clone()),
-        Value::Number(value) => Some(value.to_string()),
-        _ => None,
-    }
 }
 
 fn public_text(value: String) -> Option<PublicDiagnosticText> {
     PublicDiagnosticText::new(value).ok()
 }
 
-fn checked_identifier(value: Option<String>) -> Result<Option<String>, Error> {
-    value
-        .map(|value| {
-            PublicDiagnosticText::new(value.clone())
-                .map(|_| value)
-                .map_err(|source| {
-                    Error::protocol_violation(
-                        "Groq response contains an invalid request identifier",
-                    )
-                    .with_source(source)
-                })
-        })
-        .transpose()
-}
-
 fn status_error_kind(status: StatusCode) -> ErrorKind {
     match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::PAYMENT_REQUIRED => ErrorKind::QuotaExceeded,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorKind::Timeout,
-        _ => ErrorKind::Provider,
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::Provider,
+        _ => extended_status_error_kind(status),
     }
-}
-
-fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    ["x-request-id", "request-id"].into_iter().find_map(|name| {
-        let name = HeaderName::from_static(name);
-        headers
-            .get(&name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
     use siumai_core::{ApiModeId, ProtocolId, ProviderId};
+    use siumai_transport::{ReplaySafety, RequestBody};
 
     use super::*;
 
@@ -665,5 +539,46 @@ mod tests {
         assert_eq!(decoded.text, "hello world\n");
         assert!(decoded.segments.is_empty());
         assert_eq!(decoded.usage, Usage::default());
+    }
+
+    #[test]
+    fn multipart_transcription_preserves_provider_status_classifications() {
+        for status in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
+            assert_eq!(status_error_kind(status), ErrorKind::Provider);
+        }
+        assert_eq!(
+            status_error_kind(StatusCode::PAYMENT_REQUIRED),
+            ErrorKind::QuotaExceeded
+        );
+        assert_eq!(
+            status_error_kind(StatusCode::GATEWAY_TIMEOUT),
+            ErrorKind::Timeout
+        );
+    }
+
+    #[test]
+    fn malformed_transcription_json_keeps_bounded_sensitive_body_and_source() {
+        let limit = 64 * 1024;
+        let body = vec![b'x'; limit + 1];
+        let error = decode_response_parts(
+            &ModelId::new("whisper-large-v3-turbo").unwrap(),
+            None,
+            &body,
+            GroqTranscriptionResponseFormat::VerboseJson,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert_eq!(
+            error.message(),
+            "Groq returned malformed transcription JSON"
+        );
+        assert!(error.sensitive_source().is_some());
+        assert!(error.diagnostics().is_none());
+        let sensitive = error.sensitive_response().unwrap();
+        assert!(sensitive.was_truncated());
+        let (headers, captured) = sensitive.expose();
+        assert!(headers.is_empty());
+        assert_eq!(captured, &body[..limit]);
     }
 }

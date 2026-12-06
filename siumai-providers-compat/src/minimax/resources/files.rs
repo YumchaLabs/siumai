@@ -3,25 +3,30 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use http::Method;
 use http::header::HeaderValue;
-use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use siumai_core::{CallOptions, Error, ErrorKind};
-use siumai_transport::{MultipartBody, MultipartPart, ReplaySafety, RequestBody};
+use siumai_transport::{MultipartBody, MultipartPart, RequestBody};
 use thiserror::Error as ThisError;
 
 use super::common::{
-    BaseResponse, NativeResponseEnvelope, NativeRuntime, execute_download, execute_json,
-    multipart_body, target,
+    BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
 };
+use super::id::PositiveIdCodec;
+use super::validation::{invalid_input, is_bounded_nonblank, protocol_error, protocol_violation};
 
 const FILE_UPLOAD_TARGET: &str = "v1/files/upload";
 const FILE_LIST_TARGET: &str = "v1/files/list";
 const FILE_RETRIEVE_TARGET: &str = "v1/files/retrieve";
 const FILE_DOWNLOAD_TARGET: &str = "v1/files/retrieve_content";
 const FILE_DELETE_TARGET: &str = "v1/files/delete";
+const FILE_ID_CODEC: PositiveIdCodec<MinimaxFileIdError> = PositiveIdCodec {
+    expectation: "a positive signed 64-bit MiniMax file identifier",
+    zero: MinimaxFileIdError::Zero,
+    out_of_range: MinimaxFileIdError::OutOfRange,
+    invalid_decimal: MinimaxFileIdError::InvalidDecimal,
+};
 
 /// A validated MiniMax file identifier.
 ///
@@ -33,13 +38,7 @@ pub struct MinimaxFileId(u64);
 
 impl MinimaxFileId {
     pub fn new(value: u64) -> Result<Self, MinimaxFileIdError> {
-        if value == 0 {
-            return Err(MinimaxFileIdError::Zero);
-        }
-        if value > i64::MAX as u64 {
-            return Err(MinimaxFileIdError::OutOfRange);
-        }
-        Ok(Self(value))
+        FILE_ID_CODEC.validate_unsigned(value).map(Self)
     }
 
     pub const fn get(self) -> u64 {
@@ -66,13 +65,7 @@ impl FromStr for MinimaxFileId {
     type Err = MinimaxFileIdError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(MinimaxFileIdError::InvalidDecimal);
-        }
-        let value = value
-            .parse::<u64>()
-            .map_err(|_| MinimaxFileIdError::OutOfRange)?;
-        Self::new(value)
+        FILE_ID_CODEC.parse(value).map(Self)
     }
 }
 
@@ -88,8 +81,7 @@ impl TryFrom<i64> for MinimaxFileId {
     type Error = MinimaxFileIdError;
 
     fn try_from(value: i64) -> Result<Self, Self::Error> {
-        let value = u64::try_from(value).map_err(|_| MinimaxFileIdError::OutOfRange)?;
-        Self::new(value)
+        FILE_ID_CODEC.validate_signed(value).map(Self)
     }
 }
 
@@ -107,38 +99,7 @@ impl<'de> Deserialize<'de> for MinimaxFileId {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(MinimaxFileIdVisitor)
-    }
-}
-
-struct MinimaxFileIdVisitor;
-
-impl Visitor<'_> for MinimaxFileIdVisitor {
-    type Value = MinimaxFileId;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a positive signed 64-bit MiniMax file identifier")
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        MinimaxFileId::new(value).map_err(E::custom)
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        MinimaxFileId::try_from(value).map_err(E::custom)
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        MinimaxFileId::from_str(value).map_err(E::custom)
+        deserializer.deserialize_any(&FILE_ID_CODEC).map(Self)
     }
 }
 
@@ -257,13 +218,15 @@ impl MinimaxFileUpload {
         let filename = filename.into();
         let media_type = media_type.into();
         let data = data.into();
-        validate_filename(&filename)?;
-        validate_media_type(&media_type)?;
+        if !is_bounded_nonblank(&filename, 1_024) {
+            return Err(invalid_input("MiniMax file name is invalid"));
+        }
+        if !is_bounded_nonblank(&media_type, 256) {
+            return Err(invalid_input("MiniMax file media type is invalid"));
+        }
+        media_type_header(&media_type)?;
         if data.is_empty() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "MiniMax file upload body must not be empty",
-            ));
+            return Err(invalid_input("MiniMax file upload body must not be empty"));
         }
         Ok(Self {
             purpose,
@@ -471,34 +434,21 @@ impl MinimaxFiles {
             media_type,
             data,
         } = upload;
-        let media_type = HeaderValue::from_str(&media_type).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "MiniMax file media type is invalid",
-            )
-            .with_source(source)
+        let media_type = media_type_header(&media_type)?;
+        let purpose = MultipartPart::field("purpose", purpose.as_str()).map_err(|source| {
+            invalid_input("MiniMax file upload purpose is invalid").with_source(source)
         })?;
-        let purpose =
-            MultipartPart::field("purpose", purpose.as_str().to_owned()).map_err(|source| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "MiniMax file upload purpose is invalid",
-                )
-                .with_source(source)
-            })?;
         let file = MultipartPart::file("file", filename, media_type, data).map_err(|source| {
-            Error::new(ErrorKind::InvalidInput, "MiniMax file upload is invalid")
-                .with_source(source)
+            invalid_input("MiniMax file upload is invalid").with_source(source)
         })?;
-        let response: FileEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(FILE_UPLOAD_TARGET)?,
-            multipart_body(MultipartBody::new(vec![purpose, file])),
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let response: FileEnvelope = self
+            .runtime
+            .post_json(
+                target(FILE_UPLOAD_TARGET)?,
+                RequestBody::multipart(MultipartBody::new(vec![purpose, file])),
+                options,
+            )
+            .await?;
         response.into_file()
     }
 
@@ -512,15 +462,10 @@ impl MinimaxFiles {
         purpose: MinimaxFileListPurpose,
         options: CallOptions,
     ) -> Result<MinimaxFileList, Error> {
-        let response: FileListEnvelope = execute_json(
-            &self.runtime,
-            Method::GET,
-            list_target(purpose)?,
-            RequestBody::Empty,
-            ReplaySafety::SemanticallyIdempotent,
-            options,
-        )
-        .await?;
+        let response: FileListEnvelope = self
+            .runtime
+            .get_json(list_target(purpose)?, options)
+            .await?;
         Ok(MinimaxFileList {
             files: response.files,
             extra: response.extra,
@@ -537,15 +482,10 @@ impl MinimaxFiles {
         file_id: MinimaxFileId,
         options: CallOptions,
     ) -> Result<MinimaxFile, Error> {
-        let response: FileEnvelope = execute_json(
-            &self.runtime,
-            Method::GET,
-            file_target(FILE_RETRIEVE_TARGET, file_id)?,
-            RequestBody::Empty,
-            ReplaySafety::SemanticallyIdempotent,
-            options,
-        )
-        .await?;
+        let response: FileEnvelope = self
+            .runtime
+            .get_json(file_target(FILE_RETRIEVE_TARGET, file_id)?, options)
+            .await?;
         response.into_file()
     }
 
@@ -559,12 +499,9 @@ impl MinimaxFiles {
         file_id: MinimaxFileId,
         options: CallOptions,
     ) -> Result<Vec<u8>, Error> {
-        execute_download(
-            &self.runtime,
-            file_target(FILE_DOWNLOAD_TARGET, file_id)?,
-            options,
-        )
-        .await
+        self.runtime
+            .download(file_target(FILE_DOWNLOAD_TARGET, file_id)?, options)
+            .await
     }
 
     /// Delete a file with an explicit operation-specific purpose.
@@ -586,26 +523,16 @@ impl MinimaxFiles {
         purpose: MinimaxFileDeletePurpose,
         options: CallOptions,
     ) -> Result<MinimaxFileDeleteResult, Error> {
-        let body =
-            RequestBody::json(&DeleteFileRequest { file_id, purpose }).map_err(|source| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "MiniMax file delete request is invalid",
-                )
-                .with_source(source)
-            })?;
-        let response: DeleteFileEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(FILE_DELETE_TARGET)?,
-            body,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let body = json_body(
+            &DeleteFileRequest { file_id, purpose },
+            "MiniMax file delete request is invalid",
+        )?;
+        let response: DeleteFileEnvelope = self
+            .runtime
+            .post_json(target(FILE_DELETE_TARGET)?, body, options)
+            .await?;
         if response.file_id.is_some_and(|returned| returned != file_id) {
-            return Err(Error::new(
-                ErrorKind::ProtocolViolation,
+            return Err(protocol_violation(
                 "MiniMax file delete response returned a different file identifier",
             ));
         }
@@ -635,18 +562,8 @@ struct FileEnvelope {
 
 impl FileEnvelope {
     fn into_file(self) -> Result<MinimaxFile, Error> {
-        self.file.ok_or_else(|| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax file response omitted file metadata",
-            )
-        })
-    }
-}
-
-impl NativeResponseEnvelope for FileEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
+        self.file
+            .ok_or_else(|| protocol_error("MiniMax file response omitted file metadata"))
     }
 }
 
@@ -660,12 +577,6 @@ struct FileListEnvelope {
     extra: BTreeMap<String, Value>,
 }
 
-impl NativeResponseEnvelope for FileListEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
-
 #[derive(Deserialize)]
 struct DeleteFileEnvelope {
     #[serde(default)]
@@ -676,11 +587,7 @@ struct DeleteFileEnvelope {
     extra: BTreeMap<String, Value>,
 }
 
-impl NativeResponseEnvelope for DeleteFileEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
+native_responses!(true; FileEnvelope, FileListEnvelope, DeleteFileEnvelope);
 
 #[derive(Serialize)]
 struct DeleteFileRequest {
@@ -710,37 +617,9 @@ fn list_target(purpose: MinimaxFileListPurpose) -> Result<siumai_transport::Requ
     target(format!("{FILE_LIST_TARGET}?purpose={}", purpose.as_str()))
 }
 
-fn validate_filename(filename: &str) -> Result<(), Error> {
-    if filename.trim().is_empty()
-        || filename.len() > 1_024
-        || filename.chars().any(char::is_control)
-    {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "MiniMax file name is invalid",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_media_type(media_type: &str) -> Result<(), Error> {
-    if media_type.trim().is_empty()
-        || media_type.len() > 256
-        || media_type.chars().any(char::is_control)
-    {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "MiniMax file media type is invalid",
-        ));
-    }
-    HeaderValue::from_str(media_type).map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "MiniMax file media type is invalid",
-        )
-        .with_source(source)
-    })?;
-    Ok(())
+fn media_type_header(media_type: &str) -> Result<HeaderValue, Error> {
+    HeaderValue::from_str(media_type)
+        .map_err(|source| invalid_input("MiniMax file media type is invalid").with_source(source))
 }
 
 #[cfg(test)]

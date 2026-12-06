@@ -3,24 +3,27 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use http::Method;
-use http::header::{ACCEPT, HeaderValue, RETRY_AFTER};
+use http::header::HeaderValue;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use siumai_core::{
-    CallOptions, Error, ErrorKind, PublicDiagnosticText, ResponseDiagnostics, SensitiveResponse,
-};
-use siumai_protocol_openai::openai_error::{classify_http_error, decode_error_metadata};
+use siumai_core::{CallOptions, Error, ErrorKind};
 use siumai_transport::{
-    MultipartBody, MultipartPart, ProviderTransport, ReplaySafety, RequestBody, RequestHeaders,
-    RequestPlan, RequestTarget, ResponseHeaders, TransportResponse,
+    MultipartBody, MultipartPart, ProviderTransport, ReplaySafety, RequestBody, RequestPlan,
+    RequestTarget, TransportResponse,
+};
+
+use crate::internal::http::{decode_json, request_plan};
+use crate::internal::media::{
+    accept_headers, execute, is_trimmed_text, multipart_content_type, multipart_text,
+    openai_resource_error, validate_resource_id,
 };
 
 const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
 const MAX_FILE_NAME_BYTES: usize = 1_024;
 const MAX_FILE_ID_BYTES: usize = 512;
+const MULTIPART_ERROR: &str = "Kimi file multipart body is invalid";
 
 /// Purpose accepted by Kimi's current Files upload endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -87,11 +90,7 @@ impl KimiFileUpload {
     }
 
     fn validate(&self) -> Result<HeaderValue, Error> {
-        if self.filename.trim().is_empty()
-            || self.filename != self.filename.trim()
-            || self.filename.len() > MAX_FILE_NAME_BYTES
-            || self.filename.chars().any(char::is_control)
-        {
+        if !is_trimmed_text(&self.filename, MAX_FILE_NAME_BYTES) {
             return Err(invalid("Kimi upload filename is invalid"));
         }
         if self.data.is_empty() || self.data.len() > MAX_FILE_BYTES {
@@ -100,8 +99,7 @@ impl KimiFileUpload {
                 "Kimi upload must contain between 1 byte and 100 MiB",
             ));
         }
-        HeaderValue::from_str(&self.media_type)
-            .map_err(|source| invalid("Kimi upload media type is invalid").with_source(source))
+        multipart_content_type(&self.media_type, "Kimi upload media type is invalid")
     }
 }
 
@@ -189,15 +187,11 @@ impl KimiFiles {
     ) -> Result<KimiFile, Error> {
         let media_type = upload.validate()?;
         let parts = vec![
-            MultipartPart::file("file", upload.filename, media_type, upload.data).map_err(
-                |source| invalid("Kimi file multipart body is invalid").with_source(source),
-            )?,
-            MultipartPart::field("purpose", upload.purpose.as_str().as_bytes().to_vec()).map_err(
-                |source| invalid("Kimi file multipart body is invalid").with_source(source),
-            )?,
+            MultipartPart::file("file", upload.filename, media_type, upload.data)
+                .map_err(|source| invalid(MULTIPART_ERROR).with_source(source))?,
+            multipart_text("purpose", upload.purpose.as_str(), MULTIPART_ERROR)?,
         ];
-        execute_json(
-            &self.runtime.transport,
+        self.execute_json(
             Method::POST,
             target("files")?,
             RequestBody::multipart(MultipartBody::new(parts)),
@@ -212,8 +206,7 @@ impl KimiFiles {
     }
 
     pub async fn list_with_options(&self, options: CallOptions) -> Result<KimiFileList, Error> {
-        execute_json(
-            &self.runtime.transport,
+        self.execute_json(
             Method::GET,
             target("files")?,
             RequestBody::Empty,
@@ -233,11 +226,9 @@ impl KimiFiles {
         file_id: &str,
         options: CallOptions,
     ) -> Result<KimiFile, Error> {
-        validate_file_id(file_id)?;
-        execute_json(
-            &self.runtime.transport,
+        self.execute_json(
             Method::GET,
-            target(format!("files/{file_id}"))?,
+            file_target(file_id, "")?,
             RequestBody::Empty,
             ReplaySafety::SemanticallyIdempotent,
             options,
@@ -255,17 +246,14 @@ impl KimiFiles {
         file_id: &str,
         options: CallOptions,
     ) -> Result<String, Error> {
-        validate_file_id(file_id)?;
-        let response = execute(
-            &self.runtime.transport,
+        let plan = plan(
             Method::GET,
-            target(format!("files/{file_id}/content"))?,
+            file_target(file_id, "/content")?,
             RequestBody::Empty,
             ReplaySafety::SemanticallyIdempotent,
             "text/plain",
-            options,
-        )
-        .await?;
+        )?;
+        let response = self.execute(plan, options).await?;
         String::from_utf8(response.body().to_vec()).map_err(|source| {
             Error::new(ErrorKind::Protocol, "Kimi file content was not UTF-8 text")
                 .with_source(source)
@@ -282,15 +270,37 @@ impl KimiFiles {
         file_id: &str,
         options: CallOptions,
     ) -> Result<KimiFileDeleteResult, Error> {
-        validate_file_id(file_id)?;
-        execute_json(
-            &self.runtime.transport,
+        self.execute_json(
             Method::DELETE,
-            target(format!("files/{file_id}"))?,
+            file_target(file_id, "")?,
             RequestBody::Empty,
             ReplaySafety::SemanticallyIdempotent,
             options,
         )
+        .await
+    }
+
+    async fn execute_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        target: RequestTarget,
+        body: RequestBody,
+        replay_safety: ReplaySafety,
+        options: CallOptions,
+    ) -> Result<T, Error> {
+        let plan = plan(method, target, body, replay_safety, "application/json")?;
+        let response = self.execute(plan, options).await?;
+        decode_json(response.body(), "Kimi Files response was not valid JSON")
+    }
+
+    async fn execute(
+        &self,
+        plan: RequestPlan,
+        options: CallOptions,
+    ) -> Result<TransportResponse, Error> {
+        execute(&self.runtime.transport, plan, options, |response| {
+            openai_resource_error(response, "Kimi Files request was rejected")
+        })
         .await
     }
 }
@@ -304,159 +314,42 @@ impl fmt::Debug for KimiFiles {
     }
 }
 
-async fn execute_json<T: DeserializeOwned>(
-    transport: &ProviderTransport,
-    method: Method,
-    target: RequestTarget,
-    body: RequestBody,
-    replay_safety: ReplaySafety,
-    options: CallOptions,
-) -> Result<T, Error> {
-    let response = execute(
-        transport,
-        method,
-        target,
-        body,
-        replay_safety,
-        "application/json",
-        options,
-    )
-    .await?;
-    serde_json::from_slice(response.body()).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "Kimi Files response was not valid JSON",
-        )
-        .with_source(source)
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute(
-    transport: &ProviderTransport,
+fn plan(
     method: Method,
     target: RequestTarget,
     body: RequestBody,
     replay_safety: ReplaySafety,
     accept: &'static str,
-    options: CallOptions,
-) -> Result<TransportResponse, Error> {
-    let headers = RequestHeaders::new()
-        .try_insert(ACCEPT, HeaderValue::from_static(accept))
-        .map_err(|source| {
-            Error::new(
-                ErrorKind::Configuration,
-                "Kimi Files request headers are invalid",
-            )
-            .with_source(source)
-        })?;
-    let plan = RequestPlan::new(method, target)
-        .with_headers(headers)
-        .with_body(body)
-        .with_replay_safety(replay_safety)
-        .map_err(|source| {
-            Error::new(
-                ErrorKind::Configuration,
-                "Kimi Files request is not replay-safe",
-            )
-            .with_source(source)
-        })?;
-    let response = transport.execute(plan, options).await?;
-    if response.status().is_success() {
-        Ok(response)
-    } else {
-        Err(resource_error(response))
-    }
-}
-
-fn resource_error(response: TransportResponse) -> Error {
-    let (status, headers, body) = response.into_parts();
-    let metadata = decode_error_metadata(&body);
-    let kind = classify_http_error(
-        status.as_u16(),
-        metadata.as_ref().and_then(|value| value.code()),
-        metadata.as_ref().and_then(|value| value.error_type()),
-    );
-    let sensitive = SensitiveResponse::new(
-        headers
-            .expose()
-            .iter()
-            .filter_map(|(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|value| (name.to_string(), value.to_string()))
-            })
-            .collect(),
-        body.to_vec(),
-    );
-    let mut diagnostics = ResponseDiagnostics::default()
-        .with_status(status.as_u16())
-        .with_body_truncated(sensitive.was_truncated());
-    if let Some(metadata) = metadata {
-        if let Some(code) = metadata
-            .code()
-            .and_then(|value| PublicDiagnosticText::new(value.to_string()).ok())
-        {
-            diagnostics = diagnostics.with_provider_code(code);
-        }
-        if let Some(error_type) = metadata
-            .error_type()
-            .and_then(|value| PublicDiagnosticText::new(value.to_string()).ok())
-        {
-            diagnostics = diagnostics.with_provider_type(error_type);
-        }
-        if let Some(param) = metadata
-            .param()
-            .and_then(|value| PublicDiagnosticText::new(value.to_string()).ok())
-        {
-            diagnostics = diagnostics.with_provider_param(param);
-        }
-    }
-    if let Some(request_id) = response_header_text(&headers, "x-request-id")
-        .or_else(|| response_header_text(&headers, "request-id"))
-    {
-        diagnostics = diagnostics.with_request_id(request_id);
-    }
-    if let Some(retry_after) = headers
-        .get(&RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-    {
-        diagnostics = diagnostics.with_retry_after(retry_after);
-    }
-    Error::new(kind, "Kimi Files request was rejected")
-        .with_diagnostics(diagnostics)
-        .with_sensitive_response(sensitive)
-}
-
-fn response_header_text(
-    headers: &ResponseHeaders,
-    name: &'static str,
-) -> Option<PublicDiagnosticText> {
-    headers
-        .expose()
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| PublicDiagnosticText::new(value.to_string()).ok())
+) -> Result<RequestPlan, Error> {
+    let headers = accept_headers(accept).map_err(|source| {
+        Error::new(
+            ErrorKind::Configuration,
+            "Kimi Files request headers are invalid",
+        )
+        .with_source(source)
+    })?;
+    request_plan(
+        method,
+        target,
+        headers,
+        body,
+        replay_safety,
+        "Kimi Files request is not replay-safe",
+    )
 }
 
 fn target(value: impl Into<String>) -> Result<RequestTarget, Error> {
-    RequestTarget::new(value.into())
+    RequestTarget::new(value)
         .map_err(|source| invalid("Kimi Files target is invalid").with_source(source))
 }
 
-fn validate_file_id(file_id: &str) -> Result<(), Error> {
-    if file_id.trim().is_empty()
-        || file_id != file_id.trim()
-        || file_id.len() > MAX_FILE_ID_BYTES
-        || file_id.chars().any(char::is_control)
-        || file_id.contains('/')
-    {
-        return Err(invalid("Kimi file identifier is invalid"));
-    }
-    Ok(())
+fn file_target(file_id: &str, suffix: &str) -> Result<RequestTarget, Error> {
+    validate_resource_id(
+        file_id,
+        MAX_FILE_ID_BYTES,
+        "Kimi file identifier is invalid",
+    )?;
+    target(format!("files/{file_id}{suffix}"))
 }
 
 fn invalid(message: &'static str) -> Error {

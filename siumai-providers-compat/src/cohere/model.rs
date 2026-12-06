@@ -2,21 +2,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{ACCEPT, HeaderName, HeaderValue};
-use http::{Method, StatusCode};
+use http::StatusCode;
 use siumai_core::{
     CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
-    ErrorContext, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
-    ProviderOptionError, PublicDiagnosticText, RerankLimits, RerankModel, RerankRequest,
-    RerankResponse, RerankResult, ResponseMetadata, SensitiveResponse, Usage, UsageValue,
+    ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
+    RerankLimits, RerankModel, RerankRequest, RerankResponse, RerankResult, ResponseMetadata,
+    Usage, UsageValue,
 };
-use siumai_transport::{
-    RequestBody, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget, ResponseHeaders,
-    TransportResponse,
-};
+use siumai_transport::{ReplaySafety, RequestBuildError, RequestPlan, TransportResponse};
 
 use crate::cohere::provider_options::CohereEmbeddingInputType;
 use crate::cohere::provider_options::cohere::VALID_OUTPUT_DIMENSIONS;
+use crate::internal::http::{decode_json, diagnostic_header, sensitive_response};
+use crate::internal::media::{accept_headers, contextualize, execute, post_json};
+
+pub(crate) use crate::internal::http::nonempty_request_id as response_request_id;
 
 use super::options::{embedding_options, rerank_options};
 use super::provider::CohereRuntime;
@@ -50,31 +50,9 @@ impl CohereEmbeddingModel {
             descriptor,
         }
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::Embed),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
-    }
 }
 
-impl std::fmt::Debug for CohereEmbeddingModel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CohereEmbeddingModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for CohereEmbeddingModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(CohereEmbeddingModel);
 
 #[async_trait]
 impl EmbeddingModel for CohereEmbeddingModel {
@@ -91,14 +69,13 @@ impl EmbeddingModel for CohereEmbeddingModel {
         options: CallOptions,
     ) -> Result<EmbeddingResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let with_context = |error| contextualize(error, ModelOperation::Embed, &self.descriptor);
+        self.limits().validate(&request).map_err(with_context)?;
         let provider_options = embedding_options(&options, self)
             .map_err(option_error)
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(with_context)?;
         let dimensions = resolve_dimensions(&request, provider_options.output_dimension)
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(with_context)?;
         let wire = EmbeddingWireRequest {
             model: self.model_id().as_str(),
             embedding_types: ["float"],
@@ -109,22 +86,22 @@ impl EmbeddingModel for CohereEmbeddingModel {
             truncate: provider_options.truncate,
             output_dimension: dimensions,
         };
-        let response = self
-            .runtime
-            .transport
-            .execute(
-                json_plan(EMBEDDING_TARGET, &wire, self.runtime.replay_safety.clone())
-                    .map_err(|error| self.contextualize(error))?,
-                options,
-            )
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(provider_status_error(response)));
-        }
+        let plan = json_plan(EMBEDDING_TARGET, &wire, self.runtime.replay_safety.clone())
+            .map_err(with_context)?;
+        let response = execute(
+            &self.runtime.transport,
+            plan,
+            options,
+            provider_status_error,
+        )
+        .await
+        .map_err(with_context)?;
         let request_id = response_request_id(response.headers());
-        let decoded =
-            decode_embedding(response.body()).map_err(|error| self.contextualize(error))?;
+        let decoded: EmbeddingWireResponse = decode_json(
+            response.body(),
+            "Cohere returned an invalid embedding response",
+        )
+        .map_err(with_context)?;
         let result = EmbeddingResponse {
             embeddings: decoded.embeddings.float,
             metadata: ResponseMetadata {
@@ -136,8 +113,7 @@ impl EmbeddingModel for CohereEmbeddingModel {
             warnings: Vec::new(),
             provider: provider_metadata(&decoded.meta),
         };
-        validate_embedding_response(&result, &request, dimensions)
-            .map_err(|error| self.contextualize(error))?;
+        validate_embedding_response(&result, &request, dimensions).map_err(with_context)?;
         Ok(result)
     }
 }
@@ -162,31 +138,9 @@ impl CohereRerankModel {
             descriptor,
         }
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::Rerank),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
-    }
 }
 
-impl std::fmt::Debug for CohereRerankModel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CohereRerankModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for CohereRerankModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(CohereRerankModel);
 
 #[async_trait]
 impl RerankModel for CohereRerankModel {
@@ -202,12 +156,11 @@ impl RerankModel for CohereRerankModel {
         options: CallOptions,
     ) -> Result<RerankResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let with_context = |error| contextualize(error, ModelOperation::Rerank, &self.descriptor);
+        self.limits().validate(&request).map_err(with_context)?;
         let provider_options = rerank_options(&options, self)
             .map_err(option_error)
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(with_context)?;
         let wire = RerankWireRequest {
             model: self.model_id().as_str(),
             query: request.query(),
@@ -220,21 +173,22 @@ impl RerankModel for CohereRerankModel {
             max_tokens_per_doc: provider_options.max_tokens_per_doc,
             priority: provider_options.priority,
         };
-        let response = self
-            .runtime
-            .transport
-            .execute(
-                json_plan(RERANK_TARGET, &wire, self.runtime.replay_safety.clone())
-                    .map_err(|error| self.contextualize(error))?,
-                options,
-            )
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(provider_status_error(response)));
-        }
+        let plan = json_plan(RERANK_TARGET, &wire, self.runtime.replay_safety.clone())
+            .map_err(with_context)?;
+        let response = execute(
+            &self.runtime.transport,
+            plan,
+            options,
+            provider_status_error,
+        )
+        .await
+        .map_err(with_context)?;
         let request_id = response_request_id(response.headers());
-        let decoded = decode_rerank(response.body()).map_err(|error| self.contextualize(error))?;
+        let decoded: RerankWireResponse = decode_json(
+            response.body(),
+            "Cohere returned an invalid rerank response",
+        )
+        .map_err(with_context)?;
         let mut results = Vec::with_capacity(decoded.results.len());
         for result in decoded.results {
             let candidate_id = request
@@ -244,7 +198,7 @@ impl RerankModel for CohereRerankModel {
                 .map(str::to_owned);
             results.push(
                 RerankResult::new(result.index, result.relevance_score, candidate_id)
-                    .map_err(|error| self.contextualize(error))?,
+                    .map_err(with_context)?,
             );
         }
         let result = RerankResponse {
@@ -258,9 +212,7 @@ impl RerankModel for CohereRerankModel {
             warnings: Vec::new(),
             provider: provider_metadata(&decoded.meta),
         };
-        result
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        result.validate(&request).map_err(with_context)?;
         Ok(result)
     }
 }
@@ -268,19 +220,10 @@ impl RerankModel for CohereRerankModel {
 fn json_plan(
     target: &str,
     body: &impl serde::Serialize,
-    replay_safety: siumai_transport::ReplaySafety,
+    replay_safety: ReplaySafety,
 ) -> Result<RequestPlan, Error> {
-    let headers = RequestHeaders::new()
-        .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-        .map_err(request_build_error)?;
-    RequestPlan::new(
-        Method::POST,
-        RequestTarget::new(target).map_err(request_build_error)?,
-    )
-    .with_headers(headers)
-    .with_body(RequestBody::json(body).map_err(request_build_error)?)
-    .with_replay_safety(replay_safety)
-    .map_err(request_build_error)
+    let headers = accept_headers("application/json").map_err(request_build_error)?;
+    post_json(target, headers, body, replay_safety).map_err(request_build_error)
 }
 
 fn resolve_dimensions(
@@ -327,26 +270,6 @@ fn validate_embedding_response(
     Ok(())
 }
 
-fn decode_embedding(body: &[u8]) -> Result<EmbeddingWireResponse, Error> {
-    serde_json::from_slice(body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "Cohere returned an invalid embedding response",
-        )
-        .with_source(source)
-    })
-}
-
-fn decode_rerank(body: &[u8]) -> Result<RerankWireResponse, Error> {
-    serde_json::from_slice(body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "Cohere returned an invalid rerank response",
-        )
-        .with_source(source)
-    })
-}
-
 fn embedding_usage(meta: &serde_json::Value) -> Usage {
     Usage::default().with_input_tokens(usage_value(
         meta.get("billed_units")
@@ -377,14 +300,6 @@ fn provider_metadata(meta: &serde_json::Value) -> BTreeMap<String, serde_json::V
     BTreeMap::from([("cohere".to_string(), meta.clone())])
 }
 
-pub(crate) fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    headers
-        .get(&HeaderName::from_static("x-request-id"))
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
 pub(crate) fn provider_status_error(response: TransportResponse) -> Error {
     let (status, headers, body) = response.into_parts();
     let kind = match status {
@@ -393,32 +308,18 @@ pub(crate) fn provider_status_error(response: TransportResponse) -> Error {
         StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
         _ => ErrorKind::Provider,
     };
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect::<BTreeMap<_, _>>();
     let mut diagnostics = headers
         .diagnostics()
         .with_status(status.as_u16())
         .with_body_truncated(body.len() > ERROR_CAPTURE_BYTES);
-    if let Some(request_id) = response_request_id(&headers)
-        && let Ok(request_id) = PublicDiagnosticText::new(request_id)
+    if let Some(request_id) = diagnostic_header(&headers, "x-request-id")
+        .filter(|request_id| !request_id.as_str().is_empty())
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
     Error::new(kind, "Cohere rejected the provider request")
         .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::with_limit(
-            raw_headers,
-            body.to_vec(),
-            ERROR_CAPTURE_BYTES,
-        ))
+        .with_sensitive_response(sensitive_response(&headers, &body, ERROR_CAPTURE_BYTES))
 }
 
 fn option_error(source: ProviderOptionError) -> Error {

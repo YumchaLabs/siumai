@@ -5,16 +5,18 @@ use std::fmt;
 use http::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use siumai_core::{
-    CallOptions, Error, ErrorKind, ModelId, PublicDiagnosticText, ResponseDiagnostics,
-    SensitiveResponse,
-};
+use siumai_core::{CallOptions, Error, ErrorKind, ModelId, PublicDiagnosticText};
 use siumai_transport::{
-    ProviderTransport, ReplaySafety, RequestBody, RequestBuildError, RequestPlan, RequestTarget,
-    ResponseHeaders, TransportResponse,
+    ProviderTransport, ReplaySafety, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
+    TransportResponse,
 };
 
 use super::files::XaiFileId;
+use crate::internal::http::decode_json;
+use crate::internal::media::{
+    execute, is_https_without_credentials, post_json, status_error_kind, status_response_error,
+    validate_ascii_id, validate_text,
+};
 
 pub const VIDEO_SOURCE: &str = "https://docs.x.ai/developers/model-capabilities/video/generation";
 pub const VIDEO_VERIFIED_ON: &str = "2026-08-09";
@@ -127,17 +129,7 @@ pub struct XaiVideoJobId(String);
 impl XaiVideoJobId {
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
-        if value.is_empty()
-            || value.len() > 256
-            || value.chars().any(|character| {
-                !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_')
-            })
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "xAI video request ID is invalid",
-            ));
-        }
+        validate_ascii_id(&value, 256, "xAI video request ID is invalid")?;
         Ok(Self(value))
     }
 
@@ -206,18 +198,14 @@ impl XaiVideoJobs {
         call: CallOptions,
     ) -> Result<XaiVideoJob, Error> {
         let plan = create_plan(request)?;
-        let response = self.transport.execute(plan, call).await?;
-        if !response.status().is_success() {
-            return Err(response_error("xAI video creation failed", response));
-        }
-        let (_, _, body) = response.into_parts();
-        let wire: CreateResponseWire = serde_json::from_slice(&body).map_err(|source| {
-            Error::new(
-                ErrorKind::Protocol,
-                "xAI returned malformed video creation JSON",
-            )
-            .with_source(source)
-        })?;
+        let response = execute(&self.transport, plan, call, |response| {
+            status_response_error(response, "xAI video creation failed", status_error_kind)
+        })
+        .await?;
+        let wire: CreateResponseWire = decode_json(
+            response.body(),
+            "xAI returned malformed video creation JSON",
+        )?;
         Ok(XaiVideoJob {
             id: XaiVideoJobId::new(wire.request_id)?,
         })
@@ -234,10 +222,14 @@ impl XaiVideoJobs {
         )
         .with_replay_safety(ReplaySafety::SemanticallyIdempotent)
         .map_err(request_build_error)?;
-        let response = self.transport.execute(plan, call).await?;
-        if !response.status().is_success() {
-            return Err(response_error("xAI video status request failed", response));
-        }
+        let response = execute(&self.transport, plan, call, |response| {
+            status_response_error(
+                response,
+                "xAI video status request failed",
+                status_error_kind,
+            )
+        })
+        .await?;
         decode_state(response)
     }
 }
@@ -301,12 +293,12 @@ fn create_plan(request: XaiVideoCreateRequest) -> Result<RequestPlan, Error> {
             },
         );
     }
-    RequestPlan::new(
-        Method::POST,
-        RequestTarget::new(CREATE_TARGET).map_err(request_build_error)?,
+    post_json(
+        CREATE_TARGET,
+        RequestHeaders::new(),
+        &Value::Object(body),
+        ReplaySafety::Never,
     )
-    .with_body(RequestBody::json(&Value::Object(body)).map_err(request_build_error)?)
-    .with_replay_safety(ReplaySafety::Never)
     .map_err(request_build_error)
 }
 
@@ -351,18 +343,11 @@ struct ErrorWire {
 }
 
 fn decode_state(response: TransportResponse) -> Result<XaiVideoJobState, Error> {
-    let status_code = response.status();
-    let (_, _, body) = response.into_parts();
-    if status_code == StatusCode::ACCEPTED && body.iter().all(u8::is_ascii_whitespace) {
+    let body = response.body();
+    if response.status() == StatusCode::ACCEPTED && body.iter().all(u8::is_ascii_whitespace) {
         return Ok(XaiVideoJobState::Pending { progress: None });
     }
-    let wire: StatusResponseWire = serde_json::from_slice(&body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "xAI returned malformed video status JSON",
-        )
-        .with_source(source)
-    })?;
+    let wire: StatusResponseWire = decode_json(body, "xAI returned malformed video status JSON")?;
     if wire
         .progress
         .is_some_and(|progress| !progress.is_finite() || progress < 0.0)
@@ -413,13 +398,6 @@ fn public_code(value: String) -> Option<String> {
     PublicDiagnosticText::new(value.clone()).ok().map(|_| value)
 }
 
-fn validate_text(value: &str, maximum: usize, message: &'static str) -> Result<(), Error> {
-    if value.trim().is_empty() || value.len() > maximum || value.chars().any(char::is_control) {
-        return Err(Error::new(ErrorKind::InvalidInput, message));
-    }
-    Ok(())
-}
-
 fn validate_remote_url(value: &str) -> Result<(), Error> {
     if value.len() > 4_096 || value.chars().any(char::is_control) {
         return Err(Error::new(
@@ -430,56 +408,12 @@ fn validate_remote_url(value: &str) -> Result<(), Error> {
     let url = url::Url::parse(value).map_err(|source| {
         Error::new(ErrorKind::Protocol, "xAI video URL is invalid").with_source(source)
     })?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
+    if !is_https_without_credentials(&url) {
         return Err(Error::protocol_violation(
             "xAI video URL must be HTTPS without embedded credentials",
         ));
     }
     Ok(())
-}
-
-fn response_error(message: &'static str, response: TransportResponse) -> Error {
-    let (status, headers, body) = response.into_parts();
-    let kind = match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
-        _ => ErrorKind::Provider,
-    };
-    let mut diagnostics = ResponseDiagnostics::default().with_status(status.as_u16());
-    if let Some(request_id) = response_request_id(&headers)
-        && let Ok(request_id) = PublicDiagnosticText::new(request_id)
-    {
-        diagnostics = diagnostics.with_request_id(request_id);
-    }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-        })
-        .collect();
-    Error::new(kind, message)
-        .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body.to_vec()))
-}
-
-fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    ["x-request-id", "request-id"].into_iter().find_map(|name| {
-        headers
-            .get(&http::header::HeaderName::from_static(name))
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| PublicDiagnosticText::new(value.to_owned()).ok())
-            .map(|value| value.as_str().to_owned())
-    })
 }
 
 fn request_build_error(source: RequestBuildError) -> Error {

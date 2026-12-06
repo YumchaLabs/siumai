@@ -9,6 +9,9 @@ use siumai_protocol_openai::responses::API_MODE_ID as RESPONSES_API_MODE_ID;
 
 use crate::groq::tools::GroqRemoteMcpTool;
 use crate::groq::transcription::TRANSCRIPTION_API_MODE_ID;
+use crate::internal::language_codec::{
+    blank_or_control, rejected, validate_top_logprobs, validate_user,
+};
 
 /// Groq processing tier for one language request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,23 +149,22 @@ impl GroqLanguageOptions {
         self.browser_search = Some(enabled);
         self
     }
+}
 
-    fn validate_values(&self) -> Result<(), ProviderOptionError> {
-        if self.top_logprobs.is_some_and(|count| count > 20) {
-            return Err(rejected("top_logprobs", "must be between zero and 20"));
-        }
+impl TypedProviderOptions for GroqLanguageOptions {
+    const NAMESPACE: &'static str = "groq";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+    const API_MODE: Option<&'static str> = Some(CHAT_API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        validate_top_logprobs(self.top_logprobs, 20, "must be between zero and 20")?;
         if self.top_logprobs.is_some() && self.logprobs == Some(false) {
             return Err(rejected(
                 "top_logprobs",
                 "cannot be requested when logprobs is disabled",
             ));
         }
-        if self.user.as_deref().is_some_and(invalid_text) {
-            return Err(rejected(
-                "user",
-                "must not be empty or contain control characters",
-            ));
-        }
+        validate_user(self.user.as_deref())?;
         if self.structured_outputs == Some(false) && self.strict_json_schema == Some(true) {
             return Err(rejected(
                 "strict_json_schema",
@@ -176,16 +178,6 @@ impl GroqLanguageOptions {
             ));
         }
         Ok(())
-    }
-}
-
-impl TypedProviderOptions for GroqLanguageOptions {
-    const NAMESPACE: &'static str = "groq";
-    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
-    const API_MODE: Option<&'static str> = Some(CHAT_API_MODE_ID);
-
-    fn validate(&self) -> Result<(), ProviderOptionError> {
-        self.validate_values()
     }
 }
 
@@ -286,27 +278,28 @@ impl GroqResponsesOptions {
         self.remote_mcp_tools.push(tool);
         self
     }
+}
 
-    fn validate_values(&self) -> Result<(), ProviderOptionError> {
+impl TypedProviderOptions for GroqResponsesOptions {
+    const NAMESPACE: &'static str = "groq";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+    const API_MODE: Option<&'static str> = Some(RESPONSES_API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
         if self.background == Some(true) {
             return Err(rejected(
                 "background",
                 "Groq Responses does not support background execution",
             ));
         }
-        if self.user.as_deref().is_some_and(invalid_text) {
-            return Err(rejected(
-                "user",
-                "must not be empty or contain control characters",
-            ));
-        }
+        validate_user(self.user.as_deref())?;
         if self.metadata.len() > 16 {
             return Err(rejected("metadata", "must contain at most 16 entries"));
         }
         if self
             .metadata
             .iter()
-            .any(|(key, value)| invalid_text(key) || value.chars().any(char::is_control))
+            .any(|(key, value)| blank_or_control(key) || value.chars().any(char::is_control))
         {
             return Err(rejected(
                 "metadata",
@@ -321,19 +314,9 @@ impl GroqResponsesOptions {
         }
         for (index, tool) in self.remote_mcp_tools.iter().enumerate() {
             tool.validate(index)
-                .map_err(|reason| rejected("remote_mcp_tools", &reason))?;
+                .map_err(|reason| rejected("remote_mcp_tools", reason))?;
         }
         Ok(())
-    }
-}
-
-impl TypedProviderOptions for GroqResponsesOptions {
-    const NAMESPACE: &'static str = "groq";
-    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
-    const API_MODE: Option<&'static str> = Some(RESPONSES_API_MODE_ID);
-
-    fn validate(&self) -> Result<(), ProviderOptionError> {
-        self.validate_values()
     }
 }
 
@@ -391,8 +374,14 @@ impl GroqTranscriptionOptions {
         self.timestamp_granularities = granularities.into_iter().collect();
         self
     }
+}
 
-    fn validate_values(&self) -> Result<(), ProviderOptionError> {
+impl TypedProviderOptions for GroqTranscriptionOptions {
+    const NAMESPACE: &'static str = "groq";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Transcription;
+    const API_MODE: Option<&'static str> = Some(TRANSCRIPTION_API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
         if self
             .temperature
             .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
@@ -411,27 +400,6 @@ impl GroqTranscriptionOptions {
             ));
         }
         Ok(())
-    }
-}
-
-impl TypedProviderOptions for GroqTranscriptionOptions {
-    const NAMESPACE: &'static str = "groq";
-    const MODEL_FAMILY: ModelFamily = ModelFamily::Transcription;
-    const API_MODE: Option<&'static str> = Some(TRANSCRIPTION_API_MODE_ID);
-
-    fn validate(&self) -> Result<(), ProviderOptionError> {
-        self.validate_values()
-    }
-}
-
-fn invalid_text(value: &str) -> bool {
-    value.trim().is_empty() || value.chars().any(char::is_control)
-}
-
-fn rejected(path: &str, reason: &str) -> ProviderOptionError {
-    ProviderOptionError::Rejected {
-        path: path.to_string(),
-        reason: reason.to_string(),
     }
 }
 

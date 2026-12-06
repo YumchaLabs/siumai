@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,19 +6,32 @@ use base64::Engine as _;
 use serde_json::Value;
 use siumai_core::{
     CallOptions, Error, ErrorContext, ErrorKind, ImageArtifact, ImageLimits, ImageModel,
-    ImageRequest, ImageResponse, MediaData, Model, ModelDescriptor, ModelOperation,
-    ResponseMetadata, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, Usage,
+    ImageRequest, ImageResponse, MediaData, Model, ModelDescriptor, ModelFamily, ModelId,
+    ModelOperation, ProviderScope, ResponseMetadata, SpeechLimits, SpeechModel, SpeechRequest,
+    SpeechResponse, Usage,
 };
 
 use crate::minimax::resources::{
-    MinimaxImageDimensions, MinimaxImageRequest, MinimaxImageResponseFormat, MinimaxImages,
-    MinimaxSpeech, MinimaxSpeechAudioFormat, MinimaxSpeechAudioSettings, MinimaxSpeechOutput,
-    MinimaxSpeechOutputFormat, MinimaxSpeechSpeed, MinimaxSpeechSynthesisRequest, MinimaxVoiceId,
-    MinimaxVoiceSettings, NativeRuntime,
+    MAX_IMAGE_COUNT, MinimaxImageDimensions, MinimaxImageRequest, MinimaxImageResponseFormat,
+    MinimaxImages, MinimaxSpeech, MinimaxSpeechAudioFormat, MinimaxSpeechAudioSettings,
+    MinimaxSpeechOutput, MinimaxSpeechOutputFormat, MinimaxSpeechResponse, MinimaxSpeechSpeed,
+    MinimaxSpeechSynthesisRequest, MinimaxVoiceId, MinimaxVoiceSettings, NativeRuntime,
+    SYNCHRONOUS_TEXT_LIMIT,
 };
 
-const MAX_IMAGE_OUTPUTS: u32 = 9;
-const MAX_SPEECH_TEXT_CHARACTERS: usize = 9_999;
+fn contextualize(
+    model: &ModelDescriptor,
+    operation: ModelOperation,
+) -> impl Fn(Error) -> Error + Copy + '_ {
+    move |error| {
+        error.with_context(ErrorContext {
+            operation: Some(operation),
+            provider: Some(model.provider().clone()),
+            route: None,
+            model: Some(model.model().clone()),
+        })
+    }
+}
 
 /// Portable image-generation adapter over MiniMax's provider-native Image API.
 #[derive(Clone)]
@@ -29,7 +41,17 @@ pub struct MinimaxImageModel {
 }
 
 impl MinimaxImageModel {
-    pub(crate) fn new(runtime: Arc<NativeRuntime>, descriptor: ModelDescriptor) -> Self {
+    pub(crate) fn new(
+        runtime: Arc<NativeRuntime>,
+        scope: Arc<ProviderScope>,
+        model: ModelId,
+    ) -> Self {
+        let descriptor = ModelDescriptor::from_scope(
+            scope,
+            model,
+            ModelFamily::Image,
+            runtime.instance_id.clone(),
+        );
         Self {
             images: MinimaxImages::new(runtime),
             descriptor,
@@ -72,37 +94,15 @@ impl MinimaxImageModel {
         }
         Ok(native)
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::GenerateImage),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
-    }
 }
 
-impl fmt::Debug for MinimaxImageModel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MinimaxImageModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for MinimaxImageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(MinimaxImageModel);
 
 #[async_trait]
 impl ImageModel for MinimaxImageModel {
     fn limits(&self) -> ImageLimits {
         ImageLimits {
-            max_outputs_per_call: Some(MAX_IMAGE_OUTPUTS),
+            max_outputs_per_call: Some(u32::from(MAX_IMAGE_COUNT)),
         }
     }
 
@@ -112,17 +112,14 @@ impl ImageModel for MinimaxImageModel {
         call: CallOptions,
     ) -> Result<ImageResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let native = self
-            .request(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let contextualize = contextualize(&self.descriptor, ModelOperation::GenerateImage);
+        self.limits().validate(&request).map_err(contextualize)?;
+        let native = self.request(&request).map_err(contextualize)?;
         let generation = self
             .images
             .generate_with_options(native, call)
             .await
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(contextualize)?;
         let image_metadata = generation.metadata();
         let mut provider = BTreeMap::new();
         if let Some(value) = image_metadata.success_count() {
@@ -146,9 +143,7 @@ impl ImageModel for MinimaxImageModel {
             warnings: Vec::new(),
             provider,
         };
-        response
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        response.validate(&request).map_err(contextualize)?;
         Ok(response)
     }
 }
@@ -196,7 +191,17 @@ pub struct MinimaxSpeechModel {
 }
 
 impl MinimaxSpeechModel {
-    pub(crate) fn new(runtime: Arc<NativeRuntime>, descriptor: ModelDescriptor) -> Self {
+    pub(crate) fn new(
+        runtime: Arc<NativeRuntime>,
+        scope: Arc<ProviderScope>,
+        model: ModelId,
+    ) -> Self {
+        let descriptor = ModelDescriptor::from_scope(
+            scope,
+            model,
+            ModelFamily::Speech,
+            runtime.instance_id.clone(),
+        );
         Self {
             speech: MinimaxSpeech::new(runtime),
             descriptor,
@@ -237,38 +242,16 @@ impl MinimaxSpeechModel {
                 .with_output_format(MinimaxSpeechOutputFormat::Hex);
         Ok((native, format))
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::SynthesizeSpeech),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
-    }
 }
 
-impl fmt::Debug for MinimaxSpeechModel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MinimaxSpeechModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for MinimaxSpeechModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(MinimaxSpeechModel);
 
 #[async_trait]
 impl SpeechModel for MinimaxSpeechModel {
     fn limits(&self) -> SpeechLimits {
         SpeechLimits {
             max_text_bytes: None,
-            max_text_chars: Some(MAX_SPEECH_TEXT_CHARACTERS),
+            max_text_chars: Some(SYNCHRONOUS_TEXT_LIMIT),
         }
     }
 
@@ -278,27 +261,26 @@ impl SpeechModel for MinimaxSpeechModel {
         call: CallOptions,
     ) -> Result<SpeechResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let (native, format) = self
-            .request(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let generated = self
+        let contextualize = contextualize(&self.descriptor, ModelOperation::SynthesizeSpeech);
+        self.limits().validate(&request).map_err(contextualize)?;
+        let (native, format) = self.request(&request).map_err(contextualize)?;
+        let MinimaxSpeechResponse {
+            output,
+            trace_id,
+            info,
+            ..
+        } = self
             .speech
             .synthesize_with_options(native, call)
             .await
-            .map_err(|error| self.contextualize(error))?;
-        let audio = match generated.output() {
-            MinimaxSpeechOutput::Audio(audio) => audio.clone(),
-            MinimaxSpeechOutput::Url(_) => {
-                return Err(self.contextualize(Error::new(
-                    ErrorKind::Protocol,
-                    "MiniMax portable speech received a URL instead of buffered audio",
-                )));
-            }
+            .map_err(contextualize)?;
+        let MinimaxSpeechOutput::Audio(audio) = output else {
+            return Err(contextualize(Error::new(
+                ErrorKind::Protocol,
+                "MiniMax portable speech received a URL instead of buffered audio",
+            )));
         };
-        let info = generated.info();
+        let info = info.as_ref();
         let duration_seconds = info
             .and_then(|info| info.duration_millis())
             .map(|duration| duration as f64 / 1_000.0);
@@ -307,7 +289,7 @@ impl SpeechModel for MinimaxSpeechModel {
             .map(u32::try_from)
             .transpose()
             .map_err(|source| {
-                self.contextualize(
+                contextualize(
                     Error::new(
                         ErrorKind::Protocol,
                         "MiniMax speech sample rate exceeds the portable range",
@@ -326,16 +308,14 @@ impl SpeechModel for MinimaxSpeechModel {
             sample_rate_hz,
             metadata: ResponseMetadata {
                 response_id: None,
-                request_id: generated.trace_id().map(str::to_owned),
+                request_id: trace_id,
                 model: Some(self.model_id().clone()),
             },
             usage,
             warnings: Vec::new(),
             provider: BTreeMap::new(),
         };
-        response
-            .validate()
-            .map_err(|error| self.contextualize(error))?;
+        response.validate().map_err(contextualize)?;
         Ok(response)
     }
 }

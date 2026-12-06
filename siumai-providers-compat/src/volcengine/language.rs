@@ -7,6 +7,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::internal::compat_delegate::chat_and_responses_profile;
+use crate::internal::language_codec::{
+    chat_call, encode_native_tools, invalid, option_header, parse_options, responses_call,
+};
+use crate::internal::support::{
+    chat_and_responses_scopes, language_model_profile, protocol_evidence,
+    verified_profile as build_verified_profile,
+};
 use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
@@ -15,20 +23,15 @@ use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use siumai_core::{
-    ApiModeId, ApiStability, CatalogError, Error, ErrorKind, LanguageRequest, ModelCatalog,
-    ModelFamily, ModelId, ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId,
-    ProfileError, ProfileId, ProtocolContractId, ProtocolId, ProviderId, ProviderProfile,
-    ReplayDomain, SupportScope, TypedProviderOptions, VerificationDate, VerificationEvidence,
-    VerifiedFidelity, VerifiedSupportClaim, Warning,
+    ApiStability, CatalogError, Error, LanguageRequest, ModelCatalog, ModelId, ModelLifecycle,
+    ModelProfile, PlatformId, ProfileError, ProfileId, ProviderId, ProviderProfile, ReplayDomain,
+    SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity, Warning,
 };
 use siumai_protocol_openai::chat_completions::{
-    API_MODE_ID as CHAT_API_MODE_ID, ChatCompletionsDialect, DialectError,
-    PROTOCOL_ID as CHAT_PROTOCOL_ID, WireFieldName,
+    ChatCompletionsDialect, DialectError, WireFieldName,
 };
-use siumai_protocol_openai::responses::{
-    API_MODE_ID as RESPONSES_API_MODE_ID, OPENAI_RESPONSES_PROTOCOL, ResponsesWireDialect,
-};
-use siumai_transport::{EndpointConfig, RequestHeaders};
+use siumai_protocol_openai::responses::ResponsesWireDialect;
+use siumai_transport::EndpointConfig;
 use thiserror::Error as ThisError;
 
 use crate::volcengine::models::{
@@ -58,21 +61,13 @@ pub(crate) fn profile(
     let dialect = ChatCompletionsDialect::generic()
         .with_reasoning_input_field(reasoning.clone())
         .with_reasoning_output_field(reasoning);
-    let profile = if verified_endpoint {
-        OpenAiCompatibleProfile::verified_chat_and_responses(
-            verified_profile()?,
-            endpoint,
-            dialect,
-        )?
-        .with_replay_domain(replay_domain)?
-    } else {
-        OpenAiCompatibleProfile::custom_chat_and_responses(
-            ProviderId::new(PROVIDER_ID)?,
-            endpoint,
-            replay_domain,
-            dialect,
-        )?
-    };
+    let profile = chat_and_responses_profile(
+        ProviderId::new(PROVIDER_ID)?,
+        endpoint,
+        replay_domain,
+        dialect,
+        verified_endpoint.then_some(verified_profile),
+    )?;
 
     Ok(profile
         .with_tool_suppression(true)
@@ -81,60 +76,38 @@ pub(crate) fn profile(
         .with_responses_wire_dialect(ResponsesWireDialect::openai()))
 }
 
-fn verified_profile() -> Result<ProviderProfile, VolcengineProfileError> {
-    let provider = ProviderId::new(PROVIDER_ID)?;
+fn verified_profile(provider: ProviderId) -> Result<ProviderProfile, VolcengineProfileError> {
     let platform = PlatformId::new(PLATFORM_ID)?;
-    let chat_scope = SupportScope::new(
-        provider.clone(),
-        platform.clone(),
-        ModelFamily::Language,
-        ProtocolId::new(CHAT_PROTOCOL_ID)?,
-        ApiModeId::new(CHAT_API_MODE_ID)?,
-    );
-    let responses_scope = SupportScope::new(
-        provider,
-        platform,
-        ModelFamily::Language,
-        ProtocolId::new(OPENAI_RESPONSES_PROTOCOL)?,
-        ApiModeId::new(RESPONSES_API_MODE_ID)?,
-    );
+    let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
     let verified_at = VerificationDate::new(NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")?);
-    let chat_evidence = VerificationEvidence::new(
-        OfficialSource::new(CHAT_SOURCE)?,
+    let chat_evidence = protocol_evidence::<VolcengineProfileError>(
+        CHAT_SOURCE,
         verified_at,
-        ProtocolContractId::new("ark-openai-chat-2026-08")?,
-    );
-    let responses_evidence = VerificationEvidence::new(
-        OfficialSource::new(RESPONSES_SOURCE)?,
+        "ark-openai-chat-2026-08",
+    )?;
+    let responses_evidence = protocol_evidence::<VolcengineProfileError>(
+        RESPONSES_SOURCE,
         verified_at,
-        ProtocolContractId::new("ark-openai-responses-2026-08")?,
-    );
-    let model_evidence = VerificationEvidence::new(
-        OfficialSource::new(MODEL_SOURCE)?,
+        "ark-openai-responses-2026-08",
+    )?;
+    let model_evidence = protocol_evidence::<VolcengineProfileError>(
+        MODEL_SOURCE,
         verified_at,
-        ProtocolContractId::new("ark-model-catalog-2026-08")?,
-    );
+        "ark-model-catalog-2026-08",
+    )?;
     let catalog = ModelCatalog::new(current_models(
         &chat_scope,
         &responses_scope,
         &model_evidence,
     )?)?;
 
-    Ok(ProviderProfile::verified(
+    Ok(build_verified_profile(
         ProfileId::new("volcengine-ark")?,
-        vec![
-            VerifiedSupportClaim::new(
-                chat_scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Stable,
-                chat_evidence,
-            ),
-            VerifiedSupportClaim::new(
-                responses_scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Stable,
-                responses_evidence,
-            ),
+        VerifiedFidelity::Compatible,
+        ApiStability::Stable,
+        [
+            (chat_scope, chat_evidence),
+            (responses_scope, responses_evidence),
         ],
         catalog,
     )?)
@@ -156,21 +129,14 @@ fn current_models(
     ];
     let mut models = Vec::with_capacity(entries.len() * 2);
     for (model, lifecycle) in entries {
-        let model = ModelId::new(model)?;
-        models.push(ModelProfile::new(
-            model.clone(),
-            chat_scope.clone(),
-            [ModelOperation::Generate, ModelOperation::Stream],
-            lifecycle.clone(),
-            evidence.clone(),
-        )?);
-        models.push(ModelProfile::new(
-            model,
-            responses_scope.clone(),
-            [ModelOperation::Generate, ModelOperation::Stream],
-            lifecycle,
-            evidence.clone(),
-        )?);
+        for scope in [chat_scope, responses_scope] {
+            models.push(language_model_profile::<VolcengineProfileError>(
+                model,
+                scope,
+                lifecycle.clone(),
+                evidence.clone(),
+            )?);
+        }
     }
     Ok(models)
 }
@@ -190,18 +156,12 @@ impl ChatCodecPolicy for ArkChatCodecPolicy {
         dialect: ChatCompletionsDialect,
         extra: BTreeMap<String, Value>,
     ) -> Result<PreparedChatCall, Error> {
-        let options: ArkChatOptions = parse_options(&extra, "ARK Chat options are invalid")?;
-        options.validate().map_err(|source| {
-            Error::new(ErrorKind::InvalidInput, "ARK Chat options are invalid").with_source(source)
-        })?;
-        Ok(PreparedChatCall {
-            request,
-            dialect,
-            extra,
-            headers: RequestHeaders::new(),
-            prompt_cache_resolver: None,
-            warnings: Vec::new(),
-        })
+        parse_options::<ArkChatOptions>(
+            &extra,
+            "ARK Chat options are invalid",
+            "ARK Chat options are invalid",
+        )?;
+        Ok(chat_call(request, dialect, extra))
     }
 }
 
@@ -219,12 +179,11 @@ impl ResponsesCodecPolicy for ArkResponsesCodecPolicy {
         request: LanguageRequest,
         mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedResponsesCall, Error> {
-        let options: ArkResponsesOptions =
-            parse_options(&extra, "ARK Responses options are invalid")?;
-        options.validate().map_err(|source| {
-            Error::new(ErrorKind::InvalidInput, "ARK Responses options are invalid")
-                .with_source(source)
-        })?;
+        let options: ArkResponsesOptions = parse_options(
+            &extra,
+            "ARK Responses options are invalid",
+            "ARK Responses options are invalid",
+        )?;
         let caching_enabled = options
             .caching
             .as_ref()
@@ -239,81 +198,39 @@ impl ResponsesCodecPolicy for ArkResponsesCodecPolicy {
                 "ARK Responses caching cannot be combined with provider built-in tools",
             ));
         }
-        let native_tools = options
-            .native_tools
-            .iter()
-            .map(ArkResponsesTool::as_value)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "ARK Responses tool options are invalid",
-                )
-                .with_source(source)
-            })?;
-        let mut headers = RequestHeaders::new();
-        let uses_image_process = native_tools
-            .iter()
-            .any(|tool| tool.get("type").and_then(Value::as_str) == Some("image_process"));
-        let uses_knowledge_search = native_tools
-            .iter()
-            .any(|tool| tool.get("type").and_then(Value::as_str) == Some("knowledge_search"));
-        let uses_mcp = native_tools
-            .iter()
-            .any(|tool| tool.get("type").and_then(Value::as_str) == Some("mcp"));
-        if uses_image_process {
-            headers = beta_header(headers, ARK_BETA_IMAGE_PROCESS_HEADER)?;
-        }
-        if uses_knowledge_search {
-            headers = beta_header(headers, ARK_BETA_KNOWLEDGE_SEARCH_HEADER)?;
-        }
-        if uses_mcp {
-            headers = beta_header(headers, ARK_BETA_MCP_HEADER)?;
-        }
+        let native_tools = encode_native_tools(
+            &options.native_tools,
+            ArkResponsesTool::as_value,
+            "ARK Responses tool options are invalid",
+        )?;
         extra.remove("native_tools");
-        let mut warnings = Vec::new();
-        if uses_image_process || uses_knowledge_search || uses_mcp {
-            warnings.push(Warning::provider(
+        let mut prepared = responses_call(request, extra, native_tools);
+        for (tool_type, header) in [
+            ("image_process", ARK_BETA_IMAGE_PROCESS_HEADER),
+            ("knowledge_search", ARK_BETA_KNOWLEDGE_SEARCH_HEADER),
+            ("mcp", ARK_BETA_MCP_HEADER),
+        ] {
+            if prepared
+                .native_tools
+                .iter()
+                .any(|tool| tool.get("type").and_then(Value::as_str) == Some(tool_type))
+            {
+                prepared.headers = option_header(
+                    prepared.headers,
+                    HeaderName::from_static(header),
+                    HeaderValue::from_static("true"),
+                    "ARK beta request header is invalid",
+                )?;
+            }
+        }
+        if prepared.headers.iter().next().is_some() {
+            prepared.warnings.push(Warning::provider(
                 "experimental_provider_tool",
                 "ARK beta provider tool behavior may change",
             ));
         }
-        Ok(PreparedResponsesCall {
-            request,
-            extra,
-            headers,
-            native_tools,
-            function_tools: BTreeMap::new(),
-            warnings,
-        })
+        Ok(prepared)
     }
-}
-
-fn parse_options<T: serde::de::DeserializeOwned>(
-    extra: &BTreeMap<String, Value>,
-    message: &'static str,
-) -> Result<T, Error> {
-    serde_json::from_value(Value::Object(extra.clone().into_iter().collect()))
-        .map_err(|source| Error::new(ErrorKind::InvalidInput, message).with_source(source))
-}
-
-fn beta_header(headers: RequestHeaders, name: &'static str) -> Result<RequestHeaders, Error> {
-    headers
-        .try_insert(
-            HeaderName::from_static(name),
-            HeaderValue::from_static("true"),
-        )
-        .map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "ARK beta request header is invalid",
-            )
-            .with_source(source)
-        })
-}
-
-fn invalid(message: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidInput, message)
 }
 
 #[derive(Debug, ThisError)]
@@ -337,7 +254,7 @@ pub enum VolcengineProfileError {
 mod tests {
     use super::*;
     use crate::volcengine::options::ArkCaching;
-    use siumai_core::{Message, MessageRole, ProviderOptions};
+    use siumai_core::{ErrorKind, Message, MessageRole, ProviderOptions};
 
     #[test]
     fn responses_cache_rejects_instructions_before_transport() {

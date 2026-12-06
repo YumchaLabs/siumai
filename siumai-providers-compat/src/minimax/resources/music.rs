@@ -2,17 +2,21 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{CallOptions, Error, ErrorKind};
-use siumai_transport::{ReplaySafety, RequestBody};
 
 use crate::minimax::models::music::{
     MUSIC_2_6, MUSIC_2_6_FREE, MUSIC_3_0, MUSIC_3_0_FREE, MUSIC_COVER, MUSIC_COVER_FREE,
 };
 
-use super::common::{BaseResponse, NativeResponseEnvelope, NativeRuntime, execute_json, target};
+use super::common::{
+    BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
+};
+use super::media::decode_hex_audio;
+use super::validation::{
+    invalid_input, protocol_violation, validate_character_count, validate_non_empty,
+};
 
 const MUSIC_GENERATION_TARGET: &str = "v1/music_generation";
 
@@ -201,18 +205,15 @@ impl MinimaxMusicCoverSource {
 
 impl fmt::Debug for MinimaxMusicCoverSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.kind {
-            MinimaxMusicCoverSourceKind::Url => formatter
-                .debug_struct("MinimaxMusicCoverSource::Url")
-                .field("value", &"redacted")
-                .field("bytes", &self.value.len())
-                .finish(),
-            MinimaxMusicCoverSourceKind::Base64 => formatter
-                .debug_struct("MinimaxMusicCoverSource::Base64")
-                .field("value", &"redacted")
-                .field("bytes", &self.value.len())
-                .finish(),
-        }
+        let name = match self.kind {
+            MinimaxMusicCoverSourceKind::Url => "MinimaxMusicCoverSource::Url",
+            MinimaxMusicCoverSourceKind::Base64 => "MinimaxMusicCoverSource::Base64",
+        };
+        formatter
+            .debug_struct(name)
+            .field("value", &"redacted")
+            .field("bytes", &self.value.len())
+            .finish()
     }
 }
 
@@ -241,17 +242,13 @@ pub struct MinimaxMusicRequest {
 impl MinimaxMusicRequest {
     /// Create vocal music from caller-provided lyrics.
     pub fn from_lyrics(model: impl Into<String>, lyrics: impl Into<String>) -> Result<Self, Error> {
-        let request = Self {
-            model: model.into(),
-            input: MinimaxMusicInput::Lyrics {
+        Self::new(
+            model.into(),
+            MinimaxMusicInput::Lyrics {
                 prompt: None,
                 lyrics: lyrics.into(),
             },
-            output_format: MinimaxMusicOutputFormat::default(),
-            audio_setting: None,
-        };
-        request.validate()?;
-        Ok(request)
+        )
     }
 
     /// Create vocal music whose lyrics are generated from the prompt.
@@ -259,16 +256,12 @@ impl MinimaxMusicRequest {
         model: impl Into<String>,
         prompt: impl Into<String>,
     ) -> Result<Self, Error> {
-        let request = Self {
-            model: model.into(),
-            input: MinimaxMusicInput::GeneratedLyrics {
+        Self::new(
+            model.into(),
+            MinimaxMusicInput::GeneratedLyrics {
                 prompt: prompt.into(),
             },
-            output_format: MinimaxMusicOutputFormat::default(),
-            audio_setting: None,
-        };
-        request.validate()?;
-        Ok(request)
+        )
     }
 
     /// Create instrumental music from a style and scenario prompt.
@@ -276,16 +269,12 @@ impl MinimaxMusicRequest {
         model: impl Into<String>,
         prompt: impl Into<String>,
     ) -> Result<Self, Error> {
-        let request = Self {
-            model: model.into(),
-            input: MinimaxMusicInput::Instrumental {
+        Self::new(
+            model.into(),
+            MinimaxMusicInput::Instrumental {
                 prompt: prompt.into(),
             },
-            output_format: MinimaxMusicOutputFormat::default(),
-            audio_setting: None,
-        };
-        request.validate()?;
-        Ok(request)
+        )
     }
 
     /// Create a one-step cover request from a URL or base64 reference.
@@ -294,18 +283,14 @@ impl MinimaxMusicRequest {
         prompt: impl Into<String>,
         source: MinimaxMusicCoverSource,
     ) -> Result<Self, Error> {
-        let request = Self {
-            model: model.into(),
-            input: MinimaxMusicInput::Cover {
+        Self::new(
+            model.into(),
+            MinimaxMusicInput::Cover {
                 prompt: prompt.into(),
                 reference: MinimaxMusicCoverReference::Direct(source),
                 lyrics: None,
             },
-            output_format: MinimaxMusicOutputFormat::default(),
-            audio_setting: None,
-        };
-        request.validate()?;
-        Ok(request)
+        )
     }
 
     /// Create a two-step cover request from a preprocessed feature ID.
@@ -322,13 +307,20 @@ impl MinimaxMusicRequest {
             &feature_id,
             "MiniMax cover feature identifier must not be empty",
         )?;
-        let request = Self {
-            model: model.into(),
-            input: MinimaxMusicInput::Cover {
+        Self::new(
+            model.into(),
+            MinimaxMusicInput::Cover {
                 prompt: prompt.into(),
                 reference: MinimaxMusicCoverReference::FeatureId(feature_id),
                 lyrics: Some(lyrics.into()),
             },
+        )
+    }
+
+    fn new(model: String, input: MinimaxMusicInput) -> Result<Self, Error> {
+        let request = Self {
+            model,
+            input,
             output_format: MinimaxMusicOutputFormat::default(),
             audio_setting: None,
         };
@@ -440,15 +432,13 @@ impl MinimaxMusicRequest {
             MinimaxMusicInput::Lyrics { prompt, lyrics } => {
                 validate_character_count(
                     lyrics,
-                    1,
-                    3_500,
+                    1..=3_500,
                     "MiniMax music lyrics must contain between 1 and 3500 characters",
                 )?;
                 if let Some(prompt) = prompt {
                     validate_character_count(
                         prompt,
-                        0,
-                        2_000,
+                        0..=2_000,
                         "MiniMax music prompt must contain at most 2000 characters",
                     )?;
                 }
@@ -456,8 +446,7 @@ impl MinimaxMusicRequest {
             MinimaxMusicInput::GeneratedLyrics { prompt }
             | MinimaxMusicInput::Instrumental { prompt } => validate_character_count(
                 prompt,
-                1,
-                2_000,
+                1..=2_000,
                 "MiniMax music prompt must contain between 1 and 2000 characters",
             )?,
             MinimaxMusicInput::Cover {
@@ -467,8 +456,7 @@ impl MinimaxMusicRequest {
             } => {
                 validate_character_count(
                     prompt,
-                    10,
-                    300,
+                    10..=300,
                     "MiniMax cover prompt must contain between 10 and 300 characters",
                 )?;
                 match reference {
@@ -484,8 +472,7 @@ impl MinimaxMusicRequest {
                 if let Some(lyrics) = lyrics {
                     validate_character_count(
                         lyrics,
-                        10,
-                        1_000,
+                        10..=1_000,
                         "MiniMax cover lyrics must contain between 10 and 1000 characters",
                     )?;
                 } else if matches!(reference, MinimaxMusicCoverReference::FeatureId(_)) {
@@ -499,55 +486,21 @@ impl MinimaxMusicRequest {
     }
 
     fn wire(&self) -> MusicRequestWire<'_> {
-        let mut wire = MusicRequestWire {
+        let cover_source = self.cover_source();
+        MusicRequestWire {
             model: &self.model,
-            prompt: None,
-            lyrics: None,
+            prompt: self.prompt(),
+            lyrics: self.lyrics(),
             stream: false,
             output_format: self.output_format.as_str(),
             audio_setting: self.audio_setting.map(MusicAudioSettingWire::from),
-            lyrics_optimizer: None,
-            is_instrumental: None,
-            audio_url: None,
-            audio_base64: None,
-            cover_feature_id: None,
-        };
-        match &self.input {
-            MinimaxMusicInput::Lyrics { prompt, lyrics } => {
-                wire.prompt = prompt.as_deref();
-                wire.lyrics = Some(lyrics);
-            }
-            MinimaxMusicInput::GeneratedLyrics { prompt } => {
-                wire.prompt = Some(prompt);
-                wire.lyrics_optimizer = Some(true);
-            }
-            MinimaxMusicInput::Instrumental { prompt } => {
-                wire.prompt = Some(prompt);
-                wire.is_instrumental = Some(true);
-            }
-            MinimaxMusicInput::Cover {
-                prompt,
-                reference,
-                lyrics,
-            } => {
-                wire.prompt = Some(prompt);
-                wire.lyrics = lyrics.as_deref();
-                match reference {
-                    MinimaxMusicCoverReference::Direct(source) => match source.kind {
-                        MinimaxMusicCoverSourceKind::Url => {
-                            wire.audio_url = Some(&source.value);
-                        }
-                        MinimaxMusicCoverSourceKind::Base64 => {
-                            wire.audio_base64 = Some(&source.value);
-                        }
-                    },
-                    MinimaxMusicCoverReference::FeatureId(value) => {
-                        wire.cover_feature_id = Some(value);
-                    }
-                }
-            }
+            lyrics_optimizer: (self.kind() == MinimaxMusicRequestKind::GeneratedLyrics)
+                .then_some(true),
+            is_instrumental: (self.kind() == MinimaxMusicRequestKind::Instrumental).then_some(true),
+            audio_url: cover_source.and_then(MinimaxMusicCoverSource::as_url),
+            audio_base64: cover_source.and_then(MinimaxMusicCoverSource::as_base64),
+            cover_feature_id: self.cover_feature_id(),
         }
-        wire
     }
 }
 
@@ -557,8 +510,14 @@ impl fmt::Debug for MinimaxMusicRequest {
             .debug_struct("MinimaxMusicRequest")
             .field("model", &self.model)
             .field("kind", &self.input.kind())
-            .field("prompt_characters", &self.input.prompt_characters())
-            .field("lyrics_characters", &self.input.lyrics_characters())
+            .field(
+                "prompt_characters",
+                &self.prompt().map(|value| value.chars().count()),
+            )
+            .field(
+                "lyrics_characters",
+                &self.lyrics().map(|value| value.chars().count()),
+            )
             .field("cover_reference", &self.input.cover_reference_kind())
             .field("output_format", &self.output_format)
             .field("audio_setting", &self.audio_setting)
@@ -595,47 +554,17 @@ impl MinimaxMusicInput {
         }
     }
 
-    fn prompt_characters(&self) -> Option<usize> {
-        match self {
-            Self::Lyrics { prompt, .. } => prompt.as_ref().map(|value| value.chars().count()),
-            Self::GeneratedLyrics { prompt }
-            | Self::Instrumental { prompt }
-            | Self::Cover { prompt, .. } => Some(prompt.chars().count()),
-        }
-    }
-
-    fn lyrics_characters(&self) -> Option<usize> {
-        match self {
-            Self::Lyrics { lyrics, .. } => Some(lyrics.chars().count()),
-            Self::Cover { lyrics, .. } => lyrics.as_ref().map(|value| value.chars().count()),
-            Self::GeneratedLyrics { .. } | Self::Instrumental { .. } => None,
-        }
-    }
-
     const fn cover_reference_kind(&self) -> Option<&'static str> {
-        match self {
-            Self::Cover {
-                reference:
-                    MinimaxMusicCoverReference::Direct(MinimaxMusicCoverSource {
-                        kind: MinimaxMusicCoverSourceKind::Url,
-                        ..
-                    }),
-                ..
-            } => Some("url"),
-            Self::Cover {
-                reference:
-                    MinimaxMusicCoverReference::Direct(MinimaxMusicCoverSource {
-                        kind: MinimaxMusicCoverSourceKind::Base64,
-                        ..
-                    }),
-                ..
-            } => Some("base64"),
-            Self::Cover {
-                reference: MinimaxMusicCoverReference::FeatureId(_),
-                ..
-            } => Some("feature_id"),
-            _ => None,
-        }
+        let Self::Cover { reference, .. } = self else {
+            return None;
+        };
+        Some(match reference {
+            MinimaxMusicCoverReference::Direct(source) => match source.kind {
+                MinimaxMusicCoverSourceKind::Url => "url",
+                MinimaxMusicCoverSourceKind::Base64 => "base64",
+            },
+            MinimaxMusicCoverReference::FeatureId(_) => "feature_id",
+        })
     }
 }
 
@@ -888,19 +817,11 @@ impl MinimaxMusic {
     ) -> Result<MinimaxMusicGeneration, Error> {
         request.validate()?;
         let expected_format = request.output_format;
-        let body = RequestBody::json(&request.wire()).map_err(|source| {
-            Error::new(ErrorKind::InvalidInput, "MiniMax music request is invalid")
-                .with_source(source)
-        })?;
-        let response: MusicResponseEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(MUSIC_GENERATION_TARGET)?,
-            body,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let body = json_body(&request.wire(), "MiniMax music request is invalid")?;
+        let response: MusicResponseEnvelope = self
+            .runtime
+            .post_json(target(MUSIC_GENERATION_TARGET)?, body, options)
+            .await?;
         response.into_generation(expected_format)
     }
 }
@@ -935,25 +856,18 @@ impl MusicResponseEnvelope {
         self,
         expected_format: MinimaxMusicOutputFormat,
     ) -> Result<MinimaxMusicGeneration, Error> {
-        let data = self.data.ok_or_else(|| {
-            Error::new(
-                ErrorKind::ProtocolViolation,
-                "MiniMax music response omitted generation data",
-            )
-        })?;
+        let data = self
+            .data
+            .ok_or_else(|| protocol_violation("MiniMax music response omitted generation data"))?;
         let status = data.status.map(MinimaxMusicStatus::from).ok_or_else(|| {
-            Error::new(
-                ErrorKind::ProtocolViolation,
-                "MiniMax music response omitted generation status",
-            )
+            protocol_violation("MiniMax music response omitted generation status")
         })?;
         let output = data
             .audio
             .map(|audio| decode_music_output(expected_format, audio))
             .transpose()?;
         if status == MinimaxMusicStatus::Completed && output.is_none() {
-            return Err(Error::new(
-                ErrorKind::ProtocolViolation,
+            return Err(protocol_violation(
                 "MiniMax completed music response omitted generated audio",
             ));
         }
@@ -973,11 +887,7 @@ impl MusicResponseEnvelope {
     }
 }
 
-impl NativeResponseEnvelope for MusicResponseEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
+native_responses!(true; MusicResponseEnvelope);
 
 #[derive(Deserialize)]
 struct MusicDataWire {
@@ -1020,49 +930,19 @@ fn decode_music_output(
     value: String,
 ) -> Result<MinimaxMusicOutput, Error> {
     if value.is_empty() {
-        return Err(Error::new(
-            ErrorKind::ProtocolViolation,
+        return Err(protocol_violation(
             "MiniMax music response returned empty generated audio",
         ));
     }
     match expected_format {
         MinimaxMusicOutputFormat::Url => Ok(MinimaxMusicOutput::Url(value)),
-        MinimaxMusicOutputFormat::Hex => {
-            decode_hex(value.as_bytes()).map(MinimaxMusicOutput::Audio)
-        }
+        MinimaxMusicOutputFormat::Hex => decode_hex_audio(
+            &value,
+            ErrorKind::ProtocolViolation,
+            "MiniMax music response returned invalid hexadecimal audio",
+        )
+        .map(MinimaxMusicOutput::Audio),
     }
-}
-
-fn decode_hex(value: &[u8]) -> Result<Vec<u8>, Error> {
-    if !value.len().is_multiple_of(2) {
-        return Err(invalid_music_hex());
-    }
-    value
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let high = decode_hex_digit(pair[0]).ok_or_else(invalid_music_hex)?;
-            let low = decode_hex_digit(pair[1]).ok_or_else(invalid_music_hex)?;
-            Ok((high << 4) | low)
-        })
-        .collect()
-}
-
-const fn decode_hex_digit(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn invalid_music_hex() -> Error {
-    Error::new(
-        ErrorKind::ProtocolViolation,
-        "MiniMax music response returned invalid hexadecimal audio",
-    )
 }
 
 fn validate_model_workflow(model: &str, kind: MinimaxMusicRequestKind) -> Result<(), Error> {
@@ -1088,30 +968,6 @@ fn is_known_text_music_model(model: &str) -> bool {
 
 fn is_known_cover_model(model: &str) -> bool {
     matches!(model, MUSIC_COVER | MUSIC_COVER_FREE)
-}
-
-fn validate_character_count(
-    value: &str,
-    minimum: usize,
-    maximum: usize,
-    message: &'static str,
-) -> Result<(), Error> {
-    let count = value.chars().count();
-    if !(minimum..=maximum).contains(&count) {
-        return Err(invalid_input(message));
-    }
-    Ok(())
-}
-
-fn validate_non_empty(value: &str, message: &'static str) -> Result<(), Error> {
-    if value.trim().is_empty() {
-        return Err(invalid_input(message));
-    }
-    Ok(())
-}
-
-fn invalid_input(message: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidInput, message)
 }
 
 #[cfg(test)]

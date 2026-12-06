@@ -3,30 +3,26 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::openai_compatible::{
-    CredentialSourceError, DynamicCredentialSource, OpenAiCompatibleApiMode,
-    OpenAiCompatibleConfigError, OpenAiCompatibleCredential, OpenAiCompatibleLanguageModel,
-    OpenAiCompatibleProvider,
+use crate::internal::compat_delegate::{
+    branded_credential, delegate_language_model, resolve_replay_domain,
+    with_chat_and_responses_defaults,
 };
-use async_trait::async_trait;
-use chrono::NaiveDate;
-use serde::Serialize;
-use serde_json::{Map, Value};
+use crate::internal::media::MediaRuntime;
+use crate::internal::support::{MediaProfile, media_scope, native_claim};
+use crate::openai_compatible::{
+    CredentialSourceError, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
+    OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider,
+};
 use siumai_core::{
-    ApiModeId, ApiStability, CallOptions, CatalogError, Error, GenericSupportClaim, ImageModel,
-    ImageModelProvider, InvalidId, LanguageCallError, LanguageModel, LanguageModelProvider,
-    LanguageRequest, LanguageResponse, LanguageStream, Model, ModelCatalog, ModelDescriptor,
-    ModelFamily, ModelId, ModelLifecycle, ModelLookupError, ModelOperation, ModelProfile,
-    NativeSupportScope, NativeSurfaceId, NativeSurfaceKind, NativeVerificationEvidence,
-    OfficialSource, PlatformId, ProfileError, ProfileId, ProtocolContractId, ProtocolId, Provider,
+    ApiStability, CatalogError, ImageModel, ImageModelProvider, InvalidId, LanguageModelProvider,
+    Model, ModelId, ModelLookupError, ModelOperation, NativeSurfaceKind, ProfileError, Provider,
     ProviderId, ProviderInstanceId, ProviderOptionError, ProviderProfile, ProviderRegistration,
-    ProviderRegistrationError, ProviderScope, ProviderSupportManifest, ReplayDomain,
-    ReplayDomainId, SpeechModel, SpeechModelProvider, SupportManifestError, SupportScope,
-    TranscriptionModel, TranscriptionModelProvider, TypedProviderOptions, VerificationDate,
-    VerificationEvidence, VerifiedFidelity, VerifiedNativeSupportClaim, VerifiedSupportClaim,
+    ProviderRegistrationError, ProviderSupportManifest, ReplayDomain, SpeechModel,
+    SpeechModelProvider, SupportManifestError, TranscriptionModel, TranscriptionModelProvider,
+    TypedProviderOptions,
 };
 use siumai_transport::{
-    EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin, ProviderHttpTransportSettings,
+    EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
     ProviderTransport, TransportConfigError,
 };
 use thiserror::Error as ThisError;
@@ -40,8 +36,7 @@ use super::language::{
 use super::media::{
     IMAGE_API_MODE_ID, IMAGE_PROTOCOL_ID, IMAGE_SOURCE, MEDIA_VERIFIED_ON, SPEECH_API_MODE_ID,
     SPEECH_PROTOCOL_ID, SPEECH_SOURCE, TRANSCRIPTION_API_MODE_ID, TRANSCRIPTION_PROTOCOL_ID,
-    TRANSCRIPTION_SOURCE, XaiImageModel, XaiImageRuntime, XaiSpeechModel, XaiSpeechRuntime,
-    XaiTranscriptionModel, XaiTranscriptionRuntime,
+    TRANSCRIPTION_SOURCE, XaiImageModel, XaiSpeechModel, XaiTranscriptionModel,
 };
 use super::models;
 use super::video::{VIDEO_SOURCE, VIDEO_VERIFIED_ON, XaiVideoJobs};
@@ -66,32 +61,10 @@ impl From<XaiLanguageApi> for OpenAiCompatibleApiMode {
     }
 }
 
-/// xAI credential used by the configured language provider.
-#[derive(Clone)]
-pub struct XaiCredential(OpenAiCompatibleCredential);
-
-impl XaiCredential {
-    pub fn api_key(value: impl Into<String>) -> Self {
-        Self(OpenAiCompatibleCredential::api_key(value))
-    }
-
-    pub fn dynamic(source: Arc<dyn DynamicCredentialSource>) -> Self {
-        Self(OpenAiCompatibleCredential::dynamic(source))
-    }
-
-    pub fn unauthenticated() -> Self {
-        Self(OpenAiCompatibleCredential::unauthenticated())
-    }
-}
-
-impl fmt::Debug for XaiCredential {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("XaiCredential")
-            .field(&"[REDACTED]")
-            .finish()
-    }
-}
+branded_credential!(
+    /// xAI credential used by the configured language provider.
+    XaiCredential
+);
 
 /// Long-lived, model-independent xAI language provider.
 #[derive(Clone)]
@@ -99,9 +72,9 @@ pub struct XaiProvider {
     language: OpenAiCompatibleProvider,
     responses_registration: ProviderRegistration,
     chat_registration: ProviderRegistration,
-    image: Arc<XaiImageRuntime>,
-    speech: Arc<XaiSpeechRuntime>,
-    transcription: Arc<XaiTranscriptionRuntime>,
+    image: Arc<MediaRuntime>,
+    speech: Arc<MediaRuntime>,
+    transcription: Arc<MediaRuntime>,
     files: XaiFiles,
     video_jobs: XaiVideoJobs,
     support_manifest: Arc<ProviderSupportManifest>,
@@ -110,7 +83,8 @@ pub struct XaiProvider {
 impl XaiProvider {
     /// Construct the default provider using `XAI_API_KEY`.
     pub fn from_env() -> Result<Self, XaiConfigError> {
-        let key = crate::nonblank_env("XAI_API_KEY").ok_or(XaiConfigError::MissingApiKey)?;
+        let key =
+            crate::internal::env::nonblank("XAI_API_KEY").ok_or(XaiConfigError::MissingApiKey)?;
         Self::builder(XaiCredential::api_key(key)).build()
     }
 
@@ -360,7 +334,13 @@ impl XaiProviderBuilder {
 
         let endpoint = self.endpoint?;
         let verified_endpoint = self.provider_selected_endpoint;
-        let replay_domain = replay_domain_for_endpoint(self.replay_domain, verified_endpoint)?;
+        let replay_domain = resolve_replay_domain(
+            self.replay_domain,
+            verified_endpoint,
+            OFFICIAL_REPLAY_DOMAIN_ID,
+            XaiConfigError::CustomEndpointRequiresReplayDomain,
+            XaiConfigError::ReplayAudienceMismatch,
+        )?;
         let auth = self.credential.0.into_auth();
         let instance_id = ProviderInstanceId::new();
         let language_profile = profile(endpoint.clone(), replay_domain.clone(), verified_endpoint)?;
@@ -368,68 +348,79 @@ impl XaiProviderBuilder {
             .with_auth(auth)
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
-        let mut builder = OpenAiCompatibleProvider::builder_with_transport(
+        let builder = OpenAiCompatibleProvider::builder_with_transport(
             language_profile,
             media_transport.clone(),
         )
         .with_provider_instance(instance_id.clone());
-        for (name, value) in option_map(&self.chat_defaults)? {
-            builder =
-                builder.with_default_option(OpenAiCompatibleApiMode::ChatCompletions, name, value);
-        }
-        for (name, value) in option_map(&self.responses_defaults)? {
-            builder = builder.with_default_option(OpenAiCompatibleApiMode::Responses, name, value);
-        }
+        let builder = with_chat_and_responses_defaults(
+            builder,
+            &self.chat_defaults,
+            &self.responses_defaults,
+            || XaiConfigError::InvalidDefaultsShape,
+        )?;
         let image_scope = Arc::new(media_scope(
+            (PROVIDER_ID, PLATFORM_ID),
             &endpoint,
             replay_domain.clone(),
             verified_endpoint,
-            ModelFamily::Image,
             IMAGE_PROTOCOL_ID,
             IMAGE_API_MODE_ID,
         )?);
         let speech_scope = Arc::new(media_scope(
+            (PROVIDER_ID, PLATFORM_ID),
             &endpoint,
             replay_domain.clone(),
             verified_endpoint,
-            ModelFamily::Speech,
             SPEECH_PROTOCOL_ID,
             SPEECH_API_MODE_ID,
         )?);
         let transcription_scope = Arc::new(media_scope(
+            (PROVIDER_ID, PLATFORM_ID),
             &endpoint,
             replay_domain,
             verified_endpoint,
-            ModelFamily::Transcription,
             TRANSCRIPTION_PROTOCOL_ID,
             TRANSCRIPTION_API_MODE_ID,
         )?);
-        let image_profile = media_profile(
+        let image_profile = MediaProfile {
+            id: "xai-image",
+            operation: ModelOperation::GenerateImage,
+            models: models::image::HINTS,
+            source: IMAGE_SOURCE,
+            verified_on: MEDIA_VERIFIED_ON,
+            contract: "xai-image-generations-2026-08",
+        }
+        .build(
             &image_scope,
             verified_endpoint,
-            "xai-image",
-            IMAGE_SOURCE,
-            "xai-image-generations-2026-08",
-            ModelOperation::GenerateImage,
-            models::image::HINTS,
+            XaiConfigError::IncompleteMediaScope,
         )?;
-        let speech_profile = media_profile(
+        let speech_profile = MediaProfile {
+            id: "xai-speech",
+            operation: ModelOperation::SynthesizeSpeech,
+            models: &[models::speech::TTS],
+            source: SPEECH_SOURCE,
+            verified_on: MEDIA_VERIFIED_ON,
+            contract: "xai-tts-2026-08",
+        }
+        .build(
             &speech_scope,
             verified_endpoint,
-            "xai-speech",
-            SPEECH_SOURCE,
-            "xai-tts-2026-08",
-            ModelOperation::SynthesizeSpeech,
-            &[models::speech::TTS],
+            XaiConfigError::IncompleteMediaScope,
         )?;
-        let transcription_profile = media_profile(
+        let transcription_profile = MediaProfile {
+            id: "xai-transcription",
+            operation: ModelOperation::Transcribe,
+            models: &[models::transcription::STT],
+            source: TRANSCRIPTION_SOURCE,
+            verified_on: MEDIA_VERIFIED_ON,
+            contract: "xai-stt-2026-08",
+        }
+        .build(
             &transcription_scope,
             verified_endpoint,
-            "xai-transcription",
-            TRANSCRIPTION_SOURCE,
-            "xai-stt-2026-08",
-            ModelOperation::Transcribe,
-            &[models::transcription::STT],
+            XaiConfigError::IncompleteMediaScope,
         )?;
 
         let language = builder.build()?;
@@ -439,21 +430,21 @@ impl XaiProviderBuilder {
         let language_chat_registration = language.chat_completions_registration().ok_or(
             XaiConfigError::MissingLanguageRegistration(XaiLanguageApi::ChatCompletions),
         )?;
-        let image = Arc::new(XaiImageRuntime::new(
-            instance_id.clone(),
-            image_scope,
-            media_transport.clone(),
-        ));
-        let speech = Arc::new(XaiSpeechRuntime::new(
-            instance_id.clone(),
-            speech_scope,
-            media_transport.clone(),
-        ));
-        let transcription = Arc::new(XaiTranscriptionRuntime::new(
+        let image = Arc::new(MediaRuntime {
+            instance_id: instance_id.clone(),
+            scope: image_scope,
+            transport: media_transport.clone(),
+        });
+        let speech = Arc::new(MediaRuntime {
+            instance_id: instance_id.clone(),
+            scope: speech_scope,
+            transport: media_transport.clone(),
+        });
+        let transcription = Arc::new(MediaRuntime {
             instance_id,
-            transcription_scope,
-            media_transport.clone(),
-        ));
+            scope: transcription_scope,
+            transport: media_transport.clone(),
+        });
         let video_jobs = XaiVideoJobs::new(media_transport.clone());
         let files = XaiFiles::new(media_transport);
         let image_registration = ProviderRegistration::from_image(image.scope.clone(), {
@@ -485,7 +476,24 @@ impl XaiProviderBuilder {
             language_responses_registration.merge(media_registration.clone())?;
         let chat_registration = language_chat_registration.merge(media_registration)?;
         let native_claims = if verified_endpoint {
-            vec![files_support_claim()?, video_support_claim()?]
+            vec![
+                native_claim::<XaiConfigError>(
+                    (PROVIDER_ID, PLATFORM_ID),
+                    "files-lifecycle",
+                    NativeSurfaceKind::Resource,
+                    ApiStability::Stable,
+                    FILES_SOURCE,
+                    FILES_VERIFIED_ON,
+                )?,
+                native_claim::<XaiConfigError>(
+                    (PROVIDER_ID, PLATFORM_ID),
+                    "video-generation-jobs",
+                    NativeSurfaceKind::Job,
+                    ApiStability::Stable,
+                    VIDEO_SOURCE,
+                    VIDEO_VERIFIED_ON,
+                )?,
+            ]
         } else {
             Vec::new()
         };
@@ -518,36 +526,7 @@ impl XaiProviderBuilder {
 #[derive(Clone)]
 pub struct XaiLanguageModel(OpenAiCompatibleLanguageModel);
 
-impl Model for XaiLanguageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        self.0.descriptor()
-    }
-}
-
-#[async_trait]
-impl LanguageModel for XaiLanguageModel {
-    fn supports_tool_suppression(&self) -> bool {
-        self.0.supports_tool_suppression()
-    }
-
-    async fn generate(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        self.0.generate(request, options).await
-    }
-
-    async fn stream(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageStream, Error> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        self.0.stream(request, options).await
-    }
-}
+delegate_language_model!(XaiLanguageModel, |this| &this.0);
 
 impl fmt::Debug for XaiLanguageModel {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -560,151 +539,6 @@ impl fmt::Debug for XaiLanguageModel {
 
 fn official_endpoint() -> Result<EndpointConfig, EndpointError> {
     EndpointConfig::official(DEFAULT_BASE_URL, OfficialOrigin::new(OFFICIAL_ORIGIN)?)
-}
-
-fn replay_domain_for_endpoint(
-    configured: Option<ReplayDomain>,
-    verified_endpoint: bool,
-) -> Result<ReplayDomain, XaiConfigError> {
-    let replay_domain = match (configured, verified_endpoint) {
-        (Some(replay_domain), _) => replay_domain,
-        (None, true) => ReplayDomain::official(ReplayDomainId::new(OFFICIAL_REPLAY_DOMAIN_ID)?),
-        (None, false) => return Err(XaiConfigError::CustomEndpointRequiresReplayDomain),
-    };
-    if replay_domain.audience().is_official() != verified_endpoint {
-        return Err(XaiConfigError::ReplayAudienceMismatch);
-    }
-    Ok(replay_domain)
-}
-
-fn media_scope(
-    endpoint: &EndpointConfig,
-    replay_domain: ReplayDomain,
-    verified_endpoint: bool,
-    _family: ModelFamily,
-    protocol: &str,
-    api_mode: &str,
-) -> Result<ProviderScope, InvalidId> {
-    let platform = match (verified_endpoint, endpoint.policy()) {
-        (true, _) => PLATFORM_ID,
-        (false, EndpointPolicy::Official(_)) => "official-custom-endpoint",
-        (false, EndpointPolicy::PublicCustom) => "custom-endpoint",
-        (false, EndpointPolicy::LocalExplicit(_)) => "local",
-        (false, _) => "custom-endpoint",
-    };
-    Ok(ProviderScope::new(ProviderId::new(PROVIDER_ID)?)
-        .with_platform(PlatformId::new(platform)?)
-        .with_protocol(ProtocolId::new(protocol)?)
-        .with_api_mode(ApiModeId::new(api_mode)?)
-        .with_replay_domain(replay_domain))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn media_profile(
-    scope: &ProviderScope,
-    verified_endpoint: bool,
-    profile_id: &str,
-    source: &str,
-    contract: &str,
-    operation: ModelOperation,
-    models: &[&str],
-) -> Result<ProviderProfile, XaiConfigError> {
-    let family = operation.family();
-    let support_scope = SupportScope::new(
-        scope.provider_id().clone(),
-        scope
-            .platform()
-            .cloned()
-            .ok_or(XaiConfigError::IncompleteMediaScope)?,
-        family,
-        scope
-            .protocol()
-            .cloned()
-            .ok_or(XaiConfigError::IncompleteMediaScope)?,
-        scope
-            .api_mode()
-            .cloned()
-            .ok_or(XaiConfigError::IncompleteMediaScope)?,
-    );
-    let profile_id = ProfileId::new(profile_id)?;
-    if !verified_endpoint {
-        return Ok(ProviderProfile::generic(
-            profile_id,
-            GenericSupportClaim::new(support_scope, ApiStability::Experimental),
-        ));
-    }
-    let verified_at =
-        VerificationDate::new(NaiveDate::parse_from_str(MEDIA_VERIFIED_ON, "%Y-%m-%d")?);
-    let evidence = VerificationEvidence::new(
-        OfficialSource::new(source)?,
-        verified_at,
-        ProtocolContractId::new(contract)?,
-    );
-    let catalog = ModelCatalog::new(
-        models
-            .iter()
-            .map(|model| {
-                Ok(ModelProfile::new(
-                    ModelId::new(*model)?,
-                    support_scope.clone(),
-                    [operation],
-                    ModelLifecycle::Active,
-                    evidence.clone(),
-                )?)
-            })
-            .collect::<Result<Vec<_>, XaiConfigError>>()?,
-    )?;
-    Ok(ProviderProfile::verified(
-        profile_id,
-        vec![VerifiedSupportClaim::new(
-            support_scope,
-            VerifiedFidelity::Native,
-            ApiStability::Stable,
-            evidence,
-        )],
-        catalog,
-    )?)
-}
-
-fn files_support_claim() -> Result<VerifiedNativeSupportClaim, XaiConfigError> {
-    Ok(VerifiedNativeSupportClaim::new(
-        NativeSupportScope::surface(
-            ProviderId::new(PROVIDER_ID)?,
-            PlatformId::new(PLATFORM_ID)?,
-            NativeSurfaceKind::Resource,
-            NativeSurfaceId::new("files-lifecycle")?,
-        ),
-        VerifiedFidelity::Native,
-        ApiStability::Stable,
-        NativeVerificationEvidence::new(
-            OfficialSource::new(FILES_SOURCE)?,
-            VerificationDate::new(NaiveDate::parse_from_str(FILES_VERIFIED_ON, "%Y-%m-%d")?),
-        ),
-    ))
-}
-
-fn video_support_claim() -> Result<VerifiedNativeSupportClaim, XaiConfigError> {
-    Ok(VerifiedNativeSupportClaim::new(
-        NativeSupportScope::surface(
-            ProviderId::new(PROVIDER_ID)?,
-            PlatformId::new(PLATFORM_ID)?,
-            NativeSurfaceKind::Job,
-            NativeSurfaceId::new("video-generation-jobs")?,
-        ),
-        VerifiedFidelity::Native,
-        ApiStability::Stable,
-        NativeVerificationEvidence::new(
-            OfficialSource::new(VIDEO_SOURCE)?,
-            VerificationDate::new(NaiveDate::parse_from_str(VIDEO_VERIFIED_ON, "%Y-%m-%d")?),
-        ),
-    ))
-}
-
-fn option_map(options: &impl Serialize) -> Result<Map<String, Value>, XaiConfigError> {
-    match serde_json::to_value(options)? {
-        Value::Object(values) => Ok(values),
-        _ => Err(XaiConfigError::InvalidDefaultsShape),
-    }
 }
 
 #[derive(Debug, ThisError)]
@@ -753,7 +587,7 @@ pub enum XaiConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siumai_core::ModelFamily;
+    use siumai_core::{ModelFamily, ReplayDomainId};
     use siumai_transport::TransportLimits;
 
     #[test]

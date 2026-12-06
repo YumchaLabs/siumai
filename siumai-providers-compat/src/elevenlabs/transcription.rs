@@ -4,26 +4,31 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{ACCEPT, HeaderName, HeaderValue};
-use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelOperation, ProviderOptionError, PublicDiagnosticText, ResponseDiagnostics,
-    ResponseMetadata, SensitiveResponse, TranscriptSegment, TranscriptionLimits,
-    TranscriptionModel, TranscriptionRequest, TranscriptionResponse, TypedProviderOptions, Usage,
+    CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    ProviderOptionError, PublicDiagnosticText, ResponseDiagnostics, ResponseMetadata,
+    TranscriptSegment, TranscriptionLimits, TranscriptionModel, TranscriptionRequest,
+    TranscriptionResponse, TypedProviderOptions, Usage,
 };
 use siumai_transport::{
-    MultipartBody, MultipartPart, ReplaySafety, RequestBody, RequestBuildError, RequestHeaders,
-    RequestPlan, RequestTarget, ResponseHeaders, TransportResponse,
+    MultipartPart, RequestBuildError, RequestPlan, ResponseHeaders, TransportResponse,
+};
+
+use crate::internal::http::{decode_json, first_header_text, sensitive_response};
+use crate::internal::media::{
+    accept_headers, contextualize, execute, multipart_content_type, multipart_text, post_multipart,
 };
 
 use super::models;
 use super::profile::TRANSCRIPTION_API_MODE_ID;
 use super::provider::TranscriptionRuntime;
+use super::{REQUEST_ID_HEADERS, SENSITIVE_BODY_LIMIT, native_status_error_kind};
 
 const TARGET: &str = "v1/speech-to-text";
+const REQUEST_BUILD_ERROR: &str =
+    "ElevenLabs transcription request violates the transport contract";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -117,21 +122,11 @@ impl ElevenLabsTranscriptionOptions {
     }
 
     pub(crate) fn merge_from(&mut self, other: Self) {
-        if other.tag_audio_events.is_some() {
-            self.tag_audio_events = other.tag_audio_events;
-        }
-        if other.num_speakers.is_some() {
-            self.num_speakers = other.num_speakers;
-        }
-        if other.timestamps_granularity.is_some() {
-            self.timestamps_granularity = other.timestamps_granularity;
-        }
-        if other.diarize.is_some() {
-            self.diarize = other.diarize;
-        }
-        if other.file_format.is_some() {
-            self.file_format = other.file_format;
-        }
+        self.tag_audio_events = other.tag_audio_events.or(self.tag_audio_events);
+        self.num_speakers = other.num_speakers.or(self.num_speakers);
+        self.timestamps_granularity = other.timestamps_granularity.or(self.timestamps_granularity);
+        self.diarize = other.diarize.or(self.diarize);
+        self.file_format = other.file_format.or(self.file_format);
     }
 }
 
@@ -192,13 +187,10 @@ impl ElevenLabsTranscriptionModel {
                 "ElevenLabs final-result transcription does not support prompt guidance",
             ));
         }
-        let content_type = HeaderValue::from_str(request.media_type()).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "ElevenLabs transcription media type cannot be encoded",
-            )
-            .with_source(source)
-        })?;
+        let content_type = multipart_content_type(
+            request.media_type(),
+            "ElevenLabs transcription media type cannot be encoded",
+        )?;
         let mut parts = vec![
             MultipartPart::file(
                 "file",
@@ -207,14 +199,14 @@ impl ElevenLabsTranscriptionModel {
                 request.audio().clone(),
             )
             .map_err(request_build_error)?,
-            MultipartPart::field("model_id", self.model_id().as_str().as_bytes().to_vec())
-                .map_err(request_build_error)?,
+            multipart_text("model_id", self.model_id().as_str(), REQUEST_BUILD_ERROR)?,
         ];
         if let Some(language) = request.language() {
-            parts.push(
-                MultipartPart::field("language_code", language.as_bytes().to_vec())
-                    .map_err(request_build_error)?,
-            );
+            parts.push(multipart_text(
+                "language_code",
+                language,
+                REQUEST_BUILD_ERROR,
+            )?);
         }
         for (name, value) in [
             (
@@ -243,51 +235,17 @@ impl ElevenLabsTranscriptionModel {
                 );
             }
         }
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-            .map_err(request_build_error)?;
-        RequestPlan::new(
-            Method::POST,
-            RequestTarget::new(TARGET).map_err(request_build_error)?,
-        )
-        .with_headers(headers)
-        .with_body(RequestBody::multipart(MultipartBody::new(parts)))
-        .with_replay_safety(ReplaySafety::Never)
-        .map_err(request_build_error)
-    }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::Transcribe),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
+        let headers = accept_headers("application/json").map_err(request_build_error)?;
+        post_multipart(TARGET, headers, parts).map_err(request_build_error)
     }
 }
 
-impl std::fmt::Debug for ElevenLabsTranscriptionModel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ElevenLabsTranscriptionModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for ElevenLabsTranscriptionModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(ElevenLabsTranscriptionModel);
 
 #[async_trait]
 impl TranscriptionModel for ElevenLabsTranscriptionModel {
     fn limits(&self) -> TranscriptionLimits {
-        TranscriptionLimits {
-            max_audio_bytes: Some(self.runtime.transport.limits().max_request_bytes),
-            max_duration_seconds: None,
-        }
+        crate::internal::media::transcription_limits(&self.runtime.transport)
     }
 
     async fn transcribe(
@@ -296,27 +254,19 @@ impl TranscriptionModel for ElevenLabsTranscriptionModel {
         call: CallOptions,
     ) -> Result<TranscriptionResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let with_context =
+            |error| contextualize(error, ModelOperation::Transcribe, &self.descriptor);
+        self.limits().validate(&request).map_err(with_context)?;
         let options = self
             .runtime
             .merge_options(self, &call)
             .map_err(option_error)
-            .map_err(|error| self.contextualize(error))?;
-        let plan = self
-            .plan(&request, &options)
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(plan, call)
+            .map_err(with_context)?;
+        let plan = self.plan(&request, &options).map_err(with_context)?;
+        let response = execute(&self.runtime.transport, plan, call, response_error)
             .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(response_error(response)));
-        }
-        decode_response(self.model_id(), response).map_err(|error| self.contextualize(error))
+            .map_err(with_context)?;
+        decode_response(self.model_id(), response).map_err(with_context)
     }
 }
 
@@ -346,13 +296,8 @@ fn decode_response(
 ) -> Result<TranscriptionResponse, Error> {
     let attempts = response.attempts();
     let (_, headers, body) = response.into_parts();
-    let wire: TranscriptionWire = serde_json::from_slice(&body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "ElevenLabs returned malformed transcription JSON",
-        )
-        .with_source(source)
-    })?;
+    let wire: TranscriptionWire =
+        decode_json(&body, "ElevenLabs returned malformed transcription JSON")?;
     let mut duration = None;
     let segments = wire
         .words
@@ -398,15 +343,15 @@ fn decode_response(
     Ok(response)
 }
 
-fn audio_file_name(media_type: &str) -> Result<String, Error> {
-    let extension = match media_type.split(';').next().map(str::trim) {
-        Some("audio/mpeg" | "audio/mp3") => "mp3",
-        Some("audio/wav" | "audio/x-wav") => "wav",
-        Some("audio/flac") => "flac",
-        Some("audio/ogg") => "ogg",
-        Some("audio/mp4" | "video/mp4") => "mp4",
-        Some("audio/webm" | "video/webm") => "webm",
-        Some("audio/pcm" | "audio/L16") => "pcm",
+fn audio_file_name(media_type: &str) -> Result<&'static str, Error> {
+    let file_name = match media_type.split(';').next().map(str::trim) {
+        Some("audio/mpeg" | "audio/mp3") => "audio.mp3",
+        Some("audio/wav" | "audio/x-wav") => "audio.wav",
+        Some("audio/flac") => "audio.flac",
+        Some("audio/ogg") => "audio.ogg",
+        Some("audio/mp4" | "video/mp4") => "audio.mp4",
+        Some("audio/webm" | "video/webm") => "audio.webm",
+        Some("audio/pcm" | "audio/L16") => "audio.pcm",
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -414,49 +359,27 @@ fn audio_file_name(media_type: &str) -> Result<String, Error> {
             ));
         }
     };
-    Ok(format!("audio.{extension}"))
+    Ok(file_name)
 }
 
 fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    ["request-id", "x-request-id"].into_iter().find_map(|name| {
-        headers
-            .get(&HeaderName::from_static(name))
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-    })
+    first_header_text(headers, &REQUEST_ID_HEADERS).map(str::to_owned)
 }
 
 fn response_error(response: TransportResponse) -> Error {
     let (status, headers, body) = response.into_parts();
-    let kind = match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::PAYMENT_REQUIRED => ErrorKind::QuotaExceeded,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
-            ErrorKind::InvalidInput
-        }
-        _ => ErrorKind::Provider,
-    };
     let mut diagnostics = ResponseDiagnostics::default().with_status(status.as_u16());
     if let Some(request_id) =
         response_request_id(&headers).and_then(|value| PublicDiagnosticText::new(value).ok())
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-        })
-        .collect();
-    Error::new(kind, "ElevenLabs transcription request failed")
-        .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body.to_vec()))
+    Error::new(
+        native_status_error_kind(status),
+        "ElevenLabs transcription request failed",
+    )
+    .with_diagnostics(diagnostics)
+    .with_sensitive_response(sensitive_response(&headers, &body, SENSITIVE_BODY_LIMIT))
 }
 
 fn option_error(source: ProviderOptionError) -> Error {
@@ -468,11 +391,7 @@ fn option_error(source: ProviderOptionError) -> Error {
 }
 
 fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::InvalidInput,
-        "ElevenLabs transcription request violates the transport contract",
-    )
-    .with_source(source)
+    Error::new(ErrorKind::InvalidInput, REQUEST_BUILD_ERROR).with_source(source)
 }
 
 #[cfg(test)]

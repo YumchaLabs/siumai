@@ -2,7 +2,7 @@ macro_rules! bearer_preset {
     ($(#[$doc:meta])* $provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal $(, $chat_target:literal)?) => {
         use siumai_transport::ProviderHttpTransportSettings;
 
-        use crate::openai_compatible::{endpoint_for_url, instance_profile};
+        use crate::openai_compatible::instance_profile;
         use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleProvider};
         use super::{PresetConfigError, optional_env};
 
@@ -66,7 +66,7 @@ macro_rules! bearer_preset {
                 let base_url = self.base_url.as_ref().map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
                 let profile = instance_profile(
                     $name,
-                    endpoint_for_url(base_url)?,
+                    siumai_transport::EndpointConfig::public_or_loopback(base_url)?,
                     OpenAiCompatibleApiMode::ChatCompletions,
                 )?
                 .with_tool_suppression($tool_suppression && base_url == DEFAULT_BASE_URL);

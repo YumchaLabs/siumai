@@ -4,7 +4,7 @@ use secrecy::{ExposeSecret, SecretString};
 use siumai_transport::{EndpointError, ProviderHttpTransportSettings};
 use url::Url;
 
-use crate::openai_compatible::{endpoint_for_url, instance_profile};
+use crate::openai_compatible::instance_profile;
 use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleProvider};
 
 use super::{PresetConfigError, optional_env};
@@ -84,7 +84,7 @@ impl OllamaProviderBuilder {
             .map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
         let profile = instance_profile(
             "ollama",
-            endpoint_for_url(base_url)?,
+            siumai_transport::EndpointConfig::public_or_loopback(base_url)?,
             OpenAiCompatibleApiMode::ChatCompletions,
         )?
         .with_tool_suppression(base_url == DEFAULT_BASE_URL);
