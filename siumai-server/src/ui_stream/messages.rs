@@ -75,7 +75,7 @@ pub enum UiMessagePart {
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
-    /// A `tool-<name>` or `dynamic-tool` part with a local tool invocation.
+    /// A `tool-<name>` or `dynamic-tool` part with a tool invocation.
     #[serde(untagged)]
     Tool {
         #[serde(rename = "type")]
@@ -86,6 +86,9 @@ pub enum UiMessagePart {
         tool_call_id: String,
         #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
         provider_executed: Option<bool>,
+        /// Optional approval metadata, boxed to keep ordinary message parts small.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        approval: Option<Box<UiToolApproval>>,
         #[serde(flatten)]
         state: UiToolState,
     },
@@ -104,12 +107,54 @@ impl fmt::Debug for UiMessagePart {
     }
 }
 
+/// The approval data carried by a `useChat` tool part.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiToolApproval {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl fmt::Debug for UiToolApproval {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UiToolApproval")
+            .finish_non_exhaustive()
+    }
+}
+
+/// An untrusted approval decision submitted by the browser.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UiApprovalDecision {
+    pub approval_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub approved: bool,
+    pub reason: Option<String>,
+}
+
+impl fmt::Debug for UiApprovalDecision {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UiApprovalDecision")
+            .finish_non_exhaustive()
+    }
+}
+
 /// States of a local tool invocation carried in UI history.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum UiToolState {
     InputStreaming,
     InputAvailable {
+        input: Value,
+    },
+    ApprovalRequested {
+        input: Value,
+    },
+    ApprovalResponded {
         input: Value,
     },
     OutputAvailable {
@@ -131,6 +176,8 @@ impl fmt::Debug for UiToolState {
         formatter.write_str(match self {
             Self::InputStreaming => "InputStreaming",
             Self::InputAvailable { .. } => "InputAvailable",
+            Self::ApprovalRequested { .. } => "ApprovalRequested",
+            Self::ApprovalResponded { .. } => "ApprovalResponded",
             Self::OutputAvailable { .. } => "OutputAvailable",
             Self::OutputError { .. } => "OutputError",
             Self::OutputDenied { .. } => "OutputDenied",
@@ -143,6 +190,8 @@ impl UiToolState {
         match self {
             Self::InputStreaming => None,
             Self::InputAvailable { input }
+            | Self::ApprovalRequested { input }
+            | Self::ApprovalResponded { input }
             | Self::OutputAvailable { input, .. }
             | Self::OutputError { input, .. }
             | Self::OutputDenied { input } => Some(input),
@@ -151,7 +200,10 @@ impl UiToolState {
 
     fn outcome(&self) -> Option<ToolOutcome> {
         match self {
-            Self::InputStreaming | Self::InputAvailable { .. } => None,
+            Self::InputStreaming
+            | Self::InputAvailable { .. }
+            | Self::ApprovalRequested { .. }
+            | Self::ApprovalResponded { .. } => None,
             Self::OutputAvailable { output, .. } => Some(ToolOutcome::Success {
                 value: output.clone(),
             }),
@@ -193,6 +245,11 @@ pub enum UiMessageError {
         #[source]
         source: InvalidToolCall,
     },
+    #[error("UI message {message_index} has invalid approval data at part index {part_index}")]
+    InvalidApproval {
+        message_index: usize,
+        part_index: usize,
+    },
     #[error("UI message {message_index} violates the model message contract")]
     InvalidModelMessage {
         message_index: usize,
@@ -201,12 +258,81 @@ pub enum UiMessageError {
     },
 }
 
+/// Extract local `approval-responded` decisions in message and part order.
+///
+/// History receives the same size and nesting checks as model conversion. The
+/// host must bind each decision to its pending tool call and authenticate the
+/// actor with a [`crate::ServerTrustContext`] and [`crate::TrustedApprovalDecider`]
+/// before honoring it. Use the host's frozen tool input for execution.
+///
+/// ```
+/// use siumai_server::{UiMessage, extract_ui_approval_decisions};
+///
+/// let history: Vec<UiMessage> = serde_json::from_str(r#"[{
+///     "id": "msg-1", "role": "assistant", "parts": [{
+///         "type": "tool-lookup", "state": "approval-responded",
+///         "toolCallId": "call-1", "input": {},
+///         "approval": {"id": "call-1", "approved": true}
+///     }]
+/// }]"#)?;
+/// let decisions = extract_ui_approval_decisions(&history)?;
+/// assert!(decisions[0].approved);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn extract_ui_approval_decisions(
+    messages: &[UiMessage],
+) -> Result<Vec<UiApprovalDecision>, UiMessageError> {
+    validate_history_limits(messages)?;
+    let mut decisions = Vec::new();
+    let mut approval_ids = BTreeSet::new();
+    for (message_index, message) in messages.iter().enumerate() {
+        let mut call_ids = BTreeSet::new();
+        for (part_index, part) in message.parts.iter().enumerate() {
+            let UiMessagePart::Tool {
+                kind,
+                tool_name,
+                tool_call_id,
+                provider_executed,
+                approval,
+                state: UiToolState::ApprovalRequested { .. } | UiToolState::ApprovalResponded { .. },
+            } = part
+            else {
+                continue;
+            };
+            let invalid = || UiMessageError::InvalidApproval {
+                message_index,
+                part_index,
+            };
+            let approval = approval.as_ref().ok_or_else(invalid)?;
+            let name = tool_part_name(kind, tool_name.as_deref()).ok_or_else(invalid)?;
+            if message.role != UiMessageRole::Assistant
+                || *provider_executed == Some(true)
+                || !approval_ids.insert(&approval.id)
+                || !call_ids.insert(tool_call_id)
+            {
+                return Err(invalid());
+            }
+            ToolCall::local(tool_call_id, name, Value::Null).map_err(|_| invalid())?;
+            if let Some(approved) = approval.approved {
+                decisions.push(UiApprovalDecision {
+                    approval_id: approval.id.clone(),
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: name.to_owned(),
+                    approved,
+                    reason: approval.reason.clone(),
+                });
+            }
+        }
+    }
+    Ok(decisions)
+}
+
 /// Convert `useChat` history into canonical messages under the default request byte limit.
 ///
 /// Assistant steps preserve tool calls and put their results in separate tool messages.
-/// Citations and in-progress tool inputs are display-only. Provider-executed tools
-/// require provider-native history and cannot be converted here. This conversion
-/// prepares model history. The caller decides which client history it trusts.
+/// Approval states carry the same model history as `input-available`. Citations
+/// and in-progress tool inputs are display-only. Provider-executed tools require
+/// provider-native history. The caller decides which client history it trusts.
 pub fn convert_ui_messages_to_model_messages(
     messages: &[UiMessage],
 ) -> Result<Vec<Message>, UiMessageError> {
@@ -286,12 +412,9 @@ pub fn convert_ui_messages_to_model_messages(
                     tool_call_id,
                     provider_executed,
                     state,
+                    ..
                 } if role == MessageRole::Assistant => {
-                    let name = match kind.as_str() {
-                        "dynamic-tool" => tool_name.as_deref(),
-                        tag => tag.strip_prefix("tool-"),
-                    }
-                    .ok_or(invalid_part)?;
+                    let name = tool_part_name(kind, tool_name.as_deref()).ok_or(invalid_part)?;
                     let Some(input) = state.input() else { continue };
                     if *provider_executed == Some(true) {
                         return Err(UiMessageError::InvalidPart {
@@ -322,6 +445,13 @@ pub fn convert_ui_messages_to_model_messages(
         append_block(role, &mut content, &mut results, &mut output, message_index)?;
     }
     Ok(output)
+}
+
+fn tool_part_name<'a>(kind: &'a str, name: Option<&'a str>) -> Option<&'a str> {
+    match kind {
+        "dynamic-tool" => name,
+        tag => tag.strip_prefix("tool-"),
+    }
 }
 
 fn append_block(
@@ -365,8 +495,32 @@ fn validate_history_limits(messages: &[UiMessage]) -> Result<(), UiMessageError>
         if message.parts.len() > MAX_PARTS_PER_MESSAGE {
             return Err(UiMessageError::TooManyParts { message_index });
         }
-        for part in &message.parts {
-            if let UiMessagePart::Tool { state, .. } = part {
+        for (part_index, part) in message.parts.iter().enumerate() {
+            if let UiMessagePart::Tool {
+                state, approval, ..
+            } = part
+            {
+                let valid_state = match state {
+                    UiToolState::ApprovalRequested { .. } => {
+                        approval.as_ref().is_some_and(|a| a.approved.is_none())
+                    }
+                    UiToolState::ApprovalResponded { .. } => {
+                        approval.as_ref().is_some_and(|a| a.approved.is_some())
+                    }
+                    _ => true,
+                };
+                if !valid_state
+                    || approval.as_ref().is_some_and(|a| {
+                        a.id.len() > MAX_MESSAGE_ID_BYTES
+                            || a.id.trim().is_empty()
+                            || a.id.chars().any(char::is_control)
+                    })
+                {
+                    return Err(UiMessageError::InvalidApproval {
+                        message_index,
+                        part_index,
+                    });
+                }
                 let output = match state {
                     UiToolState::OutputAvailable { output, .. } => Some(output),
                     _ => None,

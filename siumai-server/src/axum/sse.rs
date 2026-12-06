@@ -11,7 +11,11 @@ use crate::{GatewayEvent, GatewayPolicy, GatewayProjectionError, ServerTrustCont
 
 use super::response::apply_gateway_headers;
 
-#[cfg(any(feature = "openai-sse", feature = "ui-stream"))]
+#[cfg(any(
+    feature = "anthropic-sse",
+    feature = "openai-sse",
+    feature = "ui-stream"
+))]
 pub(crate) fn data_sse_response(body: Body) -> Response {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 

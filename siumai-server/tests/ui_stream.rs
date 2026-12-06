@@ -417,3 +417,194 @@ async fn ui_response_projects_repaired_structured_output_before_finish() {
         ]
     );
 }
+
+#[tokio::test]
+async fn agent_run_suspends_into_ui_tool_approval_request_and_finishes_step() {
+    use siumai_runtime::Agent;
+    use siumai_server::{
+        UiMessage, extract_ui_approval_decisions, into_run_ui_message_sse_response,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let call = ToolCall::local("call-approval", "lookup", json!({"city":"Oslo"})).unwrap();
+    let terminal = LanguageResponse::completed(
+        vec![ContentPart::ToolCall(call.clone())],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    // The runtime receives a terminal-only tool call, and the projector must
+    // publish the input before its approval request.
+    let model = ScriptedModel::new([vec![Ok(completed(terminal))]]);
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let tool_invocations = invocations.clone();
+    let tool = Tool::dynamic_with_validator(
+        "lookup",
+        "Look up a city",
+        json!({"type":"object"}),
+        |_| Ok(()),
+        move |_, _| {
+            let invocations = tool_invocations.clone();
+            async move {
+                invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutput::value(json!({"found":true})))
+            }
+        },
+    )
+    .needs_approval();
+    let agent = Agent::builder(model).tool(tool).build().unwrap();
+    let stream = agent.stream("Find Oslo").await.unwrap();
+    let http = into_run_ui_message_sse_response(stream, UiStreamOptions::default());
+    assert_eq!(http.status(), StatusCode::OK);
+    assert_eq!(http.headers()[UI_MESSAGE_STREAM_HEADER], "v1");
+    let body = http.into_body().collect().await.unwrap().to_bytes();
+    let chunks = decode_body(std::str::from_utf8(&body).unwrap());
+    assert_eq!(
+        chunks,
+        [
+            json!({"type":"start"}),
+            json!({"type":"start-step"}),
+            json!({"type":"tool-input-available", "toolCallId":"call-approval", "toolName":"lookup", "input":{"city":"Oslo"}, "providerExecuted":false}),
+            json!({"type":"tool-approval-request", "approvalId":"call-approval", "toolCallId":"call-approval"}),
+            json!({"type":"finish-step"}),
+            json!({"type":"finish", "finishReason":"tool-calls"}),
+        ]
+    );
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
+    let submitted: Vec<UiMessage> = serde_json::from_value(json!([{
+        "id":"assistant-approval", "role":"assistant", "parts":[{
+            "type":"tool-lookup", "toolCallId":chunks[3]["toolCallId"], "state":"approval-responded",
+            "input":chunks[2]["input"], "approval":{"id":chunks[3]["approvalId"], "approved":true},
+        }]
+    }])).unwrap();
+    let decisions = extract_ui_approval_decisions(&submitted).unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].approval_id, call.id());
+    assert!(decisions[0].approved);
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn trusted_gateway_projects_approved_and_denied_tool_outcomes() {
+    use siumai_core::{Message, RouteId};
+    use siumai_runtime::tool::{
+        ApprovalDecision, ApprovalDecisionFuture, ApprovalPolicyFingerprint, ApprovalRequest,
+        ToolSetBuilder,
+    };
+    use siumai_runtime::{IntoTool, approval::TrustIdentity};
+    use siumai_server::{
+        ServerGateway, ServerTrustContext, TrustedApprovalDecider, into_run_ui_message_sse_response,
+    };
+    use std::sync::Arc;
+
+    struct HostApproval {
+        approved: bool,
+        fingerprint: ApprovalPolicyFingerprint,
+    }
+    impl TrustedApprovalDecider for HostApproval {
+        fn decide<'a>(
+            &'a self,
+            trust: &'a ServerTrustContext,
+            request: &'a ApprovalRequest,
+        ) -> ApprovalDecisionFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(trust.identity().subject(), "fixture-user");
+                assert_eq!(request.call().arguments(), &json!({"city":"Oslo"}));
+                if self.approved {
+                    Ok(ApprovalDecision::Approve)
+                } else {
+                    ApprovalDecision::deny("PRIVATE_HOST_REASON")
+                }
+            })
+        }
+        fn fingerprint(&self) -> &ApprovalPolicyFingerprint {
+            &self.fingerprint
+        }
+    }
+
+    for approved in [true, false] {
+        let call = ToolCall::local("call-0", "lookup", json!({"city":"Oslo"})).unwrap();
+        let first = LanguageResponse::completed(
+            vec![ContentPart::ToolCall(call.clone())],
+            LanguageCompletionReason::ToolCalls,
+            Usage::default(),
+        )
+        .unwrap();
+        let second = LanguageResponse::completed(
+            vec![ContentPart::text("Found it")],
+            LanguageCompletionReason::Stop,
+            Usage::default(),
+        )
+        .unwrap();
+        let model = ScriptedModel::new([
+            vec![
+                Ok(LanguageStreamEvent::ToolInputStart {
+                    id: call.id().into(),
+                    name: call.name().into(),
+                    owner: ExecutionOwner::Local,
+                }),
+                Ok(LanguageStreamEvent::ToolCall(call)),
+                Ok(completed(first)),
+            ],
+            vec![Ok(completed(second))],
+        ]);
+        let tool = Tool::dynamic_with_validator(
+            "lookup",
+            "Look up a city",
+            json!({"type":"object"}),
+            |_| Ok(()),
+            |_, _| async { Ok(ToolOutput::value(json!({"found":true}))) },
+        )
+        .needs_approval();
+        let tools = ToolSetBuilder::default()
+            .with_binding(tool.into_tool().unwrap())
+            .unwrap()
+            .build();
+        let route = RouteId::new("fixture-route").unwrap();
+        let trust = ServerTrustContext::new(
+            TrustIdentity::new("issuer", "audience", "fixture-user", "tenant").unwrap(),
+            route.clone(),
+        );
+        let gateway = ServerGateway::new(Arc::new(model)).enable_local_tools(
+            route,
+            tools,
+            Arc::new(HostApproval {
+                approved,
+                fingerprint: ApprovalPolicyFingerprint::new("fixture-approval").unwrap(),
+            }),
+        );
+        let stream = gateway
+            .run_stream(
+                &trust,
+                LanguageRequest::new(vec![Message::user("Find Oslo")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        let http = into_run_ui_message_sse_response(stream, UiStreamOptions::default());
+        let body = http.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(!body.contains("PRIVATE_HOST_REASON"));
+        let chunks = decode_body(body);
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|c| c["type"] == "tool-input-available")
+                .count(),
+            1
+        );
+        assert!(!chunks.iter().any(|c| c["type"] == "tool-approval-request"));
+        if approved {
+            assert!(chunks.contains(&json!({"type":"tool-output-available", "toolCallId":"call-0", "output":{"found":true}})));
+            assert!(
+                chunks
+                    .iter()
+                    .any(|c| c["type"] == "text-delta" && c["delta"] == "Found it")
+            );
+        } else {
+            assert!(chunks.contains(&json!({"type":"tool-output-denied", "toolCallId":"call-0"})));
+        }
+        assert_eq!(chunks.last().unwrap()["type"], "finish");
+    }
+}

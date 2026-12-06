@@ -21,6 +21,48 @@ fn scope() -> ProviderScope {
         ))
 }
 
+#[test]
+fn unsigned_thinking_is_display_content_in_json_and_streams() {
+    let model = model();
+    let start = json!({
+        "id": "msg_gateway", "type": "message", "role": "assistant", "model": model.as_str(),
+        "content": []
+    });
+    let block = json!({"type":"thinking", "thinking":"considering"});
+    let expected = [ContentPart::Reasoning {
+        text: "considering".into(),
+    }];
+    let mut body = start.clone();
+    body["content"] = json!([block]);
+    body["stop_reason"] = json!("end_turn");
+    assert_eq!(
+        decode_response(body.to_string().as_bytes(), &scope(), &model)
+            .unwrap()
+            .content(),
+        expected
+    );
+    body["content"][0]["signature"] = json!("");
+    assert!(decode_response(body.to_string().as_bytes(), &scope(), &model).is_err());
+
+    let mut decoder = MessagesStreamDecoder::new(scope(), model);
+    let mut events = Vec::new();
+    for frame in [
+        json!({"type":"message_start", "message":start}),
+        json!({"type":"content_block_start", "index":0, "content_block":{"type":"thinking", "thinking":""}}),
+        json!({"type":"content_block_delta", "index":0, "delta":{"type":"thinking_delta", "thinking":"considering"}}),
+        json!({"type":"content_block_stop", "index":0}),
+        json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"}}),
+        json!({"type":"message_stop"}),
+    ] {
+        events.extend(decoder.decode(&frame.to_string()).unwrap());
+    }
+    assert!(matches!(
+        events.last(),
+        Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+            if response.content() == expected
+    ));
+}
+
 fn scoped_replay_domain(caller_scope: &str) -> ProviderScope {
     ProviderScope::new(ProviderId::new("anthropic").expect("valid provider"))
         .with_platform(PlatformId::new("anthropic-api").expect("valid platform"))

@@ -22,16 +22,18 @@ http-body-util = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 siumai-core.workspace = true
+siumai-protocol-anthropic = { workspace = true, default-features = false, optional = true }
 siumai-protocol-openai = { workspace = true, default-features = false, optional = true }
 siumai-runtime.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 
 [features]
-default = ["axum", "ui-stream", "openai-sse"]
+default = ["axum", "ui-stream", "openai-sse", "anthropic-sse"]
 axum = ["dep:async-stream", "dep:axum", "dep:http-body-util", "dep:tokio"]
 ui-stream = ["dep:async-stream", "dep:base64", "dep:bytes"]
 openai-sse = ["dep:siumai-protocol-openai", "dep:bytes", "dep:async-stream"]
+anthropic-sse = ["dep:siumai-protocol-anthropic", "dep:bytes", "dep:async-stream"]
 
 [dev-dependencies]
 async-trait.workspace = true

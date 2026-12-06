@@ -13,6 +13,9 @@ use super::wire::{MessageResponseWire, UsageWire};
 use super::{MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND, PROTOCOL_ID};
 
 /// Decode one terminal Anthropic Messages response into the canonical response.
+///
+/// A signed thinking block retains its native replay state. An unsigned
+/// thinking block from a downstream projection carries display reasoning only.
 pub fn decode_response(
     body: &[u8],
     scope: &ProviderScope,
@@ -137,13 +140,17 @@ pub(crate) fn decode_content_block(
         "text" => decode_text_block(object),
         "thinking" => {
             let thinking = required_string(object, "thinking")?;
-            required_non_empty_string(object, "signature")?;
-            Ok(vec![
-                ContentPart::Reasoning {
-                    text: thinking.to_string(),
-                },
-                ContentPart::ProviderOpaque(retain_native_block(block, scope, model)?),
-            ])
+            let mut parts = vec![ContentPart::Reasoning {
+                text: thinking.to_string(),
+            }];
+            // A downstream gateway can display canonical reasoning without a replay signature.
+            if object.contains_key("signature") {
+                required_non_empty_string(object, "signature")?;
+                parts.push(ContentPart::ProviderOpaque(retain_native_block(
+                    block, scope, model,
+                )?));
+            }
+            Ok(parts)
         }
         "redacted_thinking" => {
             required_non_empty_string(object, "data")?;
@@ -543,7 +550,6 @@ pub(crate) fn decode_refusal_reason(
     Ok(object
         .get("explanation")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
         .map(ToString::to_string))
 }
 
