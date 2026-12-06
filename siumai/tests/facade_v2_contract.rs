@@ -1465,3 +1465,87 @@ async fn facade_server_exposes_anthropic_sse_and_ui_approval_streaming() {
     assert_eq!(decisions[0].tool_name, "deploy");
     assert!(decisions[0].approved);
 }
+
+#[cfg(feature = "aws-bedrock")]
+#[test]
+fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
+    use siumai::prelude::*;
+    use siumai::providers::aws_bedrock::{BedrockCredential, models};
+    use std::{env, process::Command};
+
+    const CHILD: &str = "SIUMAI_FACADE_AWS_BEDROCK_TEST";
+    if env::var_os(CHILD).is_none() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot",
+            ])
+            .env(CHILD, "1")
+            .env("AWS_REGION", "us-east-1")
+            .env("AWS_BEARER_TOKEN_BEDROCK", "offline-bedrock-token")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    let hub = Siumai::builder()
+        .aws_bedrock()
+        .configure(|b| {
+            b.with_region("us-east-1")
+                .with_credential(BedrockCredential::api_key("offline-bedrock-token"))
+        })
+        .build()
+        .unwrap();
+    let lang = hub.language(models::AMAZON_NOVA_LITE).unwrap();
+    let emb = hub.embedding(models::AMAZON_TITAN_EMBED_TEXT_V2).unwrap();
+    let img = hub.image(models::AMAZON_NOVA_CANVAS).unwrap();
+    assert_eq!(lang.provider_id(), emb.provider_id());
+    assert_eq!(lang.provider_id(), img.provider_id());
+    assert!(lang.supports_tool_suppression());
+
+    let env_lang = bedrock(models::AMAZON_NOVA_LITE).resolve().unwrap();
+    let env_emb = bedrock_embedding(models::AMAZON_TITAN_EMBED_TEXT_V2)
+        .resolve()
+        .unwrap();
+    let env_img = bedrock_image(models::AMAZON_NOVA_CANVAS).resolve().unwrap();
+    assert_eq!(
+        env_lang.descriptor().instance_id(),
+        env_emb.descriptor().instance_id()
+    );
+    assert_eq!(
+        env_lang.descriptor().instance_id(),
+        env_img.descriptor().instance_id()
+    );
+
+    #[cfg(feature = "registry")]
+    {
+        let mut registry = RegistryBuilder::new();
+        registry
+            .register_provider("bedrock", hub.provider())
+            .unwrap();
+        let built = registry.build().unwrap();
+        assert!(
+            built
+                .language_model(format!("bedrock:{}", models::AMAZON_NOVA_LITE))
+                .is_ok()
+        );
+        assert!(
+            built
+                .embedding_model(format!("bedrock:{}", models::AMAZON_TITAN_EMBED_TEXT_V2))
+                .is_ok()
+        );
+        assert!(
+            built
+                .image_model(format!("bedrock:{}", models::AMAZON_NOVA_CANVAS))
+                .is_ok()
+        );
+    }
+}

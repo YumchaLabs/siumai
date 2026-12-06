@@ -92,6 +92,8 @@ pub use self::selectors::vllm;
 pub use self::selectors::{alibaba, alibaba_embedding};
 #[cfg(feature = "azure-openai")]
 pub use self::selectors::{azure_openai, azure_openai_embedding};
+#[cfg(feature = "aws-bedrock")]
+pub use self::selectors::{bedrock, bedrock_embedding, bedrock_image};
 #[cfg(feature = "cohere")]
 pub use self::selectors::{cohere_embedding, cohere_rerank};
 #[cfg(feature = "deepgram")]

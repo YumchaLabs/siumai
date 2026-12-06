@@ -407,6 +407,52 @@ impl SiumaiBuilder {
     }
 }
 
+#[cfg(feature = "aws-bedrock")]
+impl SiumaiBuilder {
+    /// Build an Amazon Bedrock hub directly from AWS environment variables
+    /// (`AWS_REGION`/`AWS_DEFAULT_REGION` plus `AWS_BEARER_TOKEN_BEDROCK` or
+    /// `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` + optional `AWS_SESSION_TOKEN`).
+    pub fn aws_bedrock_from_env(
+        self,
+    ) -> Result<
+        Siumai<siumai_provider_bedrock::BedrockProvider>,
+        siumai_provider_bedrock::BedrockConfigError,
+    > {
+        siumai_provider_bedrock::BedrockProvider::from_env().map(Siumai::from_provider)
+    }
+
+    /// Start configuring an Amazon Bedrock hub from AWS environment variables.
+    pub fn aws_bedrock_env_builder(
+        self,
+    ) -> Result<
+        SiumaiProviderBuilder<
+            siumai_provider_bedrock::BedrockProviderBuilder,
+            siumai_provider_bedrock::BedrockProvider,
+            siumai_provider_bedrock::BedrockConfigError,
+        >,
+        siumai_provider_bedrock::BedrockConfigError,
+    > {
+        Ok(SiumaiProviderBuilder::new(
+            siumai_provider_bedrock::BedrockProviderBuilder::from_env()?,
+            siumai_provider_bedrock::BedrockProviderBuilder::build,
+        ))
+    }
+
+    /// Start configuring an Amazon Bedrock hub explicitly.
+    pub fn aws_bedrock(
+        self,
+    ) -> SiumaiProviderBuilder<
+        siumai_provider_bedrock::BedrockProviderBuilder,
+        siumai_provider_bedrock::BedrockProvider,
+        siumai_provider_bedrock::BedrockConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_provider_bedrock::BedrockProvider::builder(),
+            siumai_provider_bedrock::BedrockProviderBuilder::build,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OpenAI-compatible custom endpoints and presets
 // ---------------------------------------------------------------------------

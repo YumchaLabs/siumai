@@ -47,6 +47,7 @@ siumai-server = { workspace = true, default-features = false, optional = true }
 siumai-provider-openai = { workspace = true, default-features = false, optional = true }
 siumai-provider-anthropic = { workspace = true, default-features = false, optional = true }
 siumai-provider-gemini = { workspace = true, default-features = false, optional = true }
+siumai-provider-bedrock = { workspace = true, default-features = false, optional = true }
 siumai-providers-compat = { workspace = true, default-features = false, optional = true }
 
 [features]
@@ -69,6 +70,7 @@ anthropic = ["dep:siumai-provider-anthropic", "transport"]
 google-vertex-anthropic = ["dep:siumai-provider-anthropic", "siumai-provider-anthropic/vertex", "transport"]
 google = ["dep:siumai-provider-gemini", "transport"]
 google-vertex-gemini = ["dep:siumai-provider-gemini", "siumai-provider-gemini/vertex", "transport"]
+aws-bedrock = ["dep:siumai-provider-bedrock", "transport"]
 
 # Compatible engines & presets (via siumai-providers-compat)
 openai-compatible = ["dep:siumai-providers-compat", "siumai-providers-compat/openai-compatible", "transport"]
@@ -105,6 +107,7 @@ all-providers = [
     "google-vertex-anthropic",
     "google",
     "google-vertex-gemini",
+    "aws-bedrock",
     "openai-compatible",
     "anthropic-compatible",
     "ollama",

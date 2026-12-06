@@ -1,0 +1,31 @@
+//! Curated Amazon Bedrock provider facade.
+
+pub use siumai_provider_bedrock::{
+    BEDROCK_CONVERSE_API_MODE_ID, BEDROCK_INVOKE_API_MODE_ID, BEDROCK_PROVIDER_ID,
+    BedrockCachePoint, BedrockCacheTtl, BedrockConfigError, BedrockConverseOptions,
+    BedrockCredential, BedrockCredentialError, BedrockCredentialSource, BedrockEmbeddingInputType,
+    BedrockEmbeddingModel, BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
+    BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
+    BedrockImageModel, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle,
+    BedrockLanguageModel, BedrockPerformanceLatency, BedrockProvider, BedrockProviderBuilder,
+    BedrockReasoningConfig, BedrockReasoningEffort, BedrockServiceTier, BedrockSigV4Credentials,
+    BedrockToolResultContent,
+};
+
+pub mod models {
+    pub use siumai_provider_bedrock::models::*;
+}
+
+pub mod options {
+    pub use siumai_provider_bedrock::{
+        BedrockConverseOptions, BedrockEmbeddingInputType, BedrockEmbeddingOptions,
+        BedrockEmbeddingTruncate, BedrockEmbeddingType, BedrockGuardrailConfig,
+        BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace, BedrockImageOptions,
+        BedrockImageQuality, BedrockImageStyle, BedrockPerformanceLatency, BedrockReasoningConfig,
+        BedrockReasoningEffort, BedrockServiceTier,
+    };
+}
+
+pub mod annotations {
+    pub use siumai_provider_bedrock::{BedrockCachePoint, BedrockCacheTtl};
+}

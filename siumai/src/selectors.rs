@@ -200,6 +200,16 @@ define_env_selector!(
 );
 
 define_env_selector!(
+    /// Select an Amazon Bedrock Converse language model using AWS environment variables
+    /// (`AWS_REGION`/`AWS_DEFAULT_REGION` plus `AWS_BEARER_TOKEN_BEDROCK` or AWS SigV4 keys).
+    "aws-bedrock",
+    bedrock,
+    "aws-bedrock",
+    AWS_BEDROCK_SLOT,
+    siumai_provider_bedrock::BedrockProvider
+);
+
+define_env_selector!(
     /// Select a local or configured Ollama language model (`OLLAMA_BASE_URL`/`OLLAMA_HOST`, defaults to `http://127.0.0.1:11434/v1`).
     "ollama",
     ollama,
@@ -459,6 +469,8 @@ define_family_selectors! {
     "google", google_embedding, GOOGLE_SLOT, siumai_provider_gemini::GeminiProvider;
     /// Select a Google Vertex AI Gemini text embedding model using the shared Vertex Gemini provider.
     "google-vertex-gemini", vertex_gemini_embedding, VERTEX_GEMINI_SLOT, siumai_provider_gemini::vertex::VertexGeminiProvider;
+    /// Select an Amazon Bedrock text embedding model using the shared Bedrock provider.
+    "aws-bedrock", bedrock_embedding, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
     /// Select an Azure OpenAI embedding deployment using `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`.
     "azure-openai", azure_openai_embedding, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
     /// Select an Alibaba Model Studio embedding model using `DASHSCOPE_API_KEY` and `DASHSCOPE_BASE_URL`.
@@ -477,6 +489,8 @@ define_family_selectors! {
     "google", google_image, GOOGLE_SLOT, siumai_provider_gemini::GeminiProvider;
     /// Select a Google Vertex AI Imagen model using the shared Vertex Gemini provider.
     "google-vertex-gemini", vertex_gemini_image, VERTEX_GEMINI_SLOT, siumai_provider_gemini::vertex::VertexGeminiProvider;
+    /// Select an Amazon Bedrock image generation model using the shared Bedrock provider.
+    "aws-bedrock", bedrock_image, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
     /// Select an xAI image model using `XAI_API_KEY`.
     "xai", xai_image, XAI_SLOT, siumai_providers_compat::XaiProvider;
     /// Select a Volcengine ARK image model using `ARK_API_KEY`.

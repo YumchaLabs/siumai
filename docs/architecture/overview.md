@@ -1,7 +1,7 @@
 # Architecture Overview
 
 Status is current for the V2 source tree. The workspace manifest defines crate membership and the
-minimum supported Rust version. The 15 crates compose provider-neutral contracts, provider-owned
+minimum supported Rust version. The 16 crates compose provider-neutral contracts, provider-owned
 execution, and application assembly. [Workspace manifest](../../Cargo.toml)
 
 ## Layer map
@@ -11,7 +11,7 @@ execution, and application assembly. [Workspace manifest](../../Cargo.toml)
 | Shared contracts | `siumai-core` | The object-safe `LanguageModel`, `EmbeddingModel`, `ImageModel`, `SpeechModel`, `TranscriptionModel`, and `RerankModel` traits. Canonical messages, stream events and terminal outcomes, model identity, typed options, redacted errors and partial output, `GenerationConfig` with portable `ReasoningEffort`, and `Usage` with explicit unknown counts. Includes language middleware and all six offline model mocks. Core has no production Tokio dependency. |
 | Transport | `siumai-transport` | Endpoints and credential audiences, HTTP framing and bounds, cancellation, admission, authenticated submission, and replay-aware retries. `SystemProxy` is the default HTTP route. `strict_direct()` and explicit trusted CONNECT provide other routing policies. WebSocket support is opt-in through `websocket`. |
 | Wire protocols | `siumai-protocol-openai`, `siumai-protocol-anthropic`, `siumai-protocol-gemini` | HTTP-independent wire mapping, SSE decoding, and protocol-specific stream state machines. The OpenAI and Anthropic codecs also encode downstream Chat Completions SSE and Messages JSON/SSE. |
-| Native providers | `siumai-provider-openai`, `siumai-provider-anthropic`, `siumai-provider-gemini` | Configured credentials and endpoints, typed options and annotations, dated model advice, model handles, and native resources. The Anthropic and Gemini crates each provide their Google Vertex AI surface through a `vertex` feature. |
+| Native providers | `siumai-provider-openai`, `siumai-provider-anthropic`, `siumai-provider-gemini`, `siumai-provider-bedrock` | Configured credentials and endpoints, typed options and annotations, dated model advice, model handles, and native resources (OpenAI Responses/Files/Vector Stores/Conversations/Batches, Anthropic Messages/Files/Batches/Vertex Claude, Gemini Interactions/GenerateContent/Files/CachedContents/Veo/Vertex Gemini, and Amazon Bedrock Converse/ConverseStream/EventStream/SigV4/Embeddings/Images). |
 | Compatible providers | `siumai-providers-compat` | OpenAI-compatible and Anthropic-compatible execution engines, 13 compatible presets, and 10 focused vendor modules, all behind additive features with an empty default set. |
 | Runtime and macros | `siumai-runtime`, `siumai-macros` | In-memory text and tool loops, typed output with local validation and wire schema lowering, bounded partial JSON and array element streaming, `Agent`, delegation, `Conversation`, SmoothStream, and `#[siumai::tool]` with host-injected `#[state]`. |
 | Registry | `siumai-registry` | Immutable `route:model` lookup over configured registrations, with one binding per family in each registration and canonical route identity on the resolved handle. |

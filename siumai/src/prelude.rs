@@ -80,6 +80,8 @@ pub use crate::vllm;
 pub use crate::{alibaba, alibaba_embedding};
 #[cfg(feature = "azure-openai")]
 pub use crate::{azure_openai, azure_openai_embedding};
+#[cfg(feature = "aws-bedrock")]
+pub use crate::{bedrock, bedrock_embedding, bedrock_image};
 #[cfg(feature = "cohere")]
 pub use crate::{cohere_embedding, cohere_rerank};
 #[cfg(feature = "deepgram")]

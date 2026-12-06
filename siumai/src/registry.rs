@@ -97,6 +97,15 @@ impl_direct_registration!(
     "google-vertex-gemini",
     siumai_provider_gemini::vertex::VertexGeminiProvider
 );
+
+#[cfg(feature = "aws-bedrock")]
+impl ProviderRegistrationSource for siumai_provider_bedrock::BedrockProvider {
+    fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
+        Ok(self
+            .registration()
+            .expect("Bedrock language, embedding, and image scopes share one provider ID"))
+    }
+}
 impl_direct_registration!(
     "openai-compatible",
     siumai_providers_compat::OpenAiCompatibleProvider

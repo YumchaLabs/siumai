@@ -65,6 +65,15 @@ pub mod audio {
 }
 
 pub mod resources {
+    pub mod batches {
+        pub use siumai_provider_openai::{
+            OpenAiBatch, OpenAiBatchCompletionWindow, OpenAiBatchCreateRequest,
+            OpenAiBatchEndpoint, OpenAiBatchError, OpenAiBatchErrors, OpenAiBatchInputTokenDetails,
+            OpenAiBatchListOptions, OpenAiBatchOutputTokenDetails, OpenAiBatchRequestCounts,
+            OpenAiBatchStatus, OpenAiBatchUsage, OpenAiBatches,
+        };
+    }
+
     pub mod conversations {
         pub use siumai_provider_openai::{
             OpenAiConversation, OpenAiConversationCreateRequest, OpenAiConversationDeleted,
