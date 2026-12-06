@@ -17,6 +17,7 @@ use crate::provider_deferred::ProviderDeferredStep;
 use crate::selection::{
     PreparedStepModel, SelectedStepModel, prepare_selected_step_model, select_step_model,
 };
+use crate::tool::Delegation;
 use crate::tool::{
     ApprovalDecider, PreparedVisibleToolCatalog, ToolSet, VisibleToolCatalogError,
     prepare_visible_tool_catalog,
@@ -51,6 +52,7 @@ pub(crate) struct StepEngine {
     projection_policy: ProjectionPolicy,
     tool_handling: ToolHandling,
     budget: RunBudget,
+    delegation: Delegation,
     cancellation: Cancellation,
     target: ModelTarget,
     total_deadline: Instant,
@@ -180,6 +182,7 @@ impl StepEngine {
         request.tools = visible_tools.specs().to_vec();
 
         let budget = runtime.run_budget().clone();
+        let delegation = Delegation::root(budget.max_model_steps(), report.budget().model_steps());
         let cancellation = options.cancellation().child();
         let total_deadline = budget.deadline_from(Instant::now(), options.deadline());
         let call_options = options
@@ -217,6 +220,7 @@ impl StepEngine {
             projection_policy,
             tool_handling,
             budget,
+            delegation,
             cancellation,
             target: target.clone(),
             total_deadline,
@@ -226,7 +230,7 @@ impl StepEngine {
             pending,
         };
 
-        if let Err(error) = engine.report.budget_mut().charge_model_step(&engine.budget) {
+        if let Err(error) = engine.charge_model_step() {
             if establishment_failure_as_terminal {
                 engine.queue_terminal(RunTerminal::BudgetExceeded {
                     error,
@@ -359,7 +363,7 @@ impl StepEngine {
                 return;
             }
         }
-        if let Err(error) = self.report.budget_mut().charge_model_step(&self.budget) {
+        if let Err(error) = self.charge_model_step() {
             self.queue_terminal(RunTerminal::BudgetExceeded {
                 error,
                 report: Box::new(self.report.clone()),
@@ -724,6 +728,7 @@ impl StepEngine {
                 cancellation: &self.cancellation,
                 total_deadline: self.total_deadline,
                 outcome_policy: self.outcome_policy,
+                delegation: &self.delegation,
             },
             requests,
             results,
@@ -816,6 +821,11 @@ impl StepEngine {
     fn settle_model_usage(&mut self, usage: Usage) -> Result<(), crate::BudgetError> {
         self.report.accumulate_usage(&usage);
         self.report.budget_mut().charge_usage(&usage, &self.budget)
+    }
+
+    fn charge_model_step(&mut self) -> Result<(), crate::BudgetError> {
+        self.delegation.budget.charge_step()?;
+        self.report.budget_mut().charge_model_step(&self.budget)
     }
 
     fn finish_step(&mut self, response: LanguageResponse, results: Vec<ToolResult>) {

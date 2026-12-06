@@ -15,6 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use `Conversation` for serializable multi-turn history and `smooth_text_stream` for paced text chunks.
 - Compose `StopWhen` conditions with `all`, `token_budget`, and `no_tool_calls`. Exhaustive matches
   on `StopWhen` must handle the corresponding new variants.
+- Set a binding revision with `Tool::with_revision` or `#[tool(revision = "...")]`. Bump the
+  revision when changing injected state or a delegated agent so previous approvals cannot be reused.
+- Use `#[tool(blocking)]` to run synchronous blocking I/O and CPU work on a bounded blocking pool.
+
+### Changed
+
+- Delegated runs share the parent run's model-step budget and allow up to eight levels of
+  delegation. Only a clean final stop returns text as a successful tool result. Interrupted
+  side effects retain the child tool's binding fingerprint and call ID for host inspection.
+- `Conversation::to_json` and `Conversation::from_json` report `ConversationError`. Import defaults
+  to 4 MiB and 2,048 messages. To persist URL-backed media deliberately, use
+  `Conversation::to_json_allowing_media_urls` with URLs safe to store.
 
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 

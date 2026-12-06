@@ -1,10 +1,69 @@
 //! Validated limits and accounting for one high-level run.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use siumai_core::{Usage, UsageValue};
 use thiserror::Error;
+
+const MAX_DELEGATION_DEPTH: u8 = 8;
+
+/// A step budget for a run and all its descendants. Siblings share the same ancestor limits.
+#[derive(Clone)]
+pub(crate) struct DelegationBudget(Arc<DelegationScope>);
+
+struct DelegationScope {
+    parent: Option<DelegationBudget>,
+    depth: u8,
+    max_steps: u32,
+    remaining: Mutex<u32>,
+}
+
+impl DelegationBudget {
+    pub(crate) fn root(max_steps: u32, steps_used: u32) -> Self {
+        Self(Arc::new(DelegationScope {
+            parent: None,
+            depth: 0,
+            max_steps,
+            remaining: Mutex::new(max_steps.saturating_sub(steps_used)),
+        }))
+    }
+
+    pub(crate) fn child(&self, max_steps: u32) -> Option<Self> {
+        (self.0.depth < MAX_DELEGATION_DEPTH).then(|| {
+            Self(Arc::new(DelegationScope {
+                parent: Some(self.clone()),
+                depth: self.0.depth + 1,
+                max_steps,
+                remaining: Mutex::new(max_steps),
+            }))
+        })
+    }
+
+    pub(crate) fn charge_step(&self) -> Result<(), BudgetError> {
+        // Lock only from the current run toward the root. Charge each ancestor exactly once
+        // and leave every counter unchanged if any limit is exhausted.
+        let mut remaining = self
+            .0
+            .remaining
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if *remaining == 0 {
+            let maximum = u64::from(self.0.max_steps);
+            return Err(BudgetError::Exceeded {
+                kind: BudgetKind::ModelSteps,
+                actual: maximum + 1,
+                maximum,
+            });
+        }
+        if let Some(parent) = &self.0.parent {
+            parent.charge_step()?;
+        }
+        *remaining -= 1;
+        Ok(())
+    }
+}
 
 /// The bounded resource that stopped a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

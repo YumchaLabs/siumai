@@ -4,22 +4,30 @@ use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 use siumai_core::{
-    CallOptions, Error, GenerationConfig, LanguageInput, LanguageModel, LanguageRequest, Message,
-    MessageRole, ReasoningEffort, ToolChoice, TypedProviderOptions,
+    CallOptions, ContentPart, Error, ErrorKind, GenerationConfig, LanguageCompletionReason,
+    LanguageInput, LanguageModel, LanguageRequest, LanguageTermination,
+    MAX_PROVIDER_OPTION_ENTRIES, Message, MessageRole, ProviderOptionError, ReasoningEffort,
+    ToolChoice, ToolOutcome, TypedProviderOptions,
 };
 use thiserror::Error;
 
+use crate::options::{PendingProviderOption, invalid_provider_option};
+use crate::schema_dialect::schema_for;
 use crate::sdk::{
-    DEFAULT_MAX_STEPS, FinishEvent, GenerateTextCall, ModelSource, OnFinishFn, OnStepFinishFn,
-    PrepareStepContext, PrepareStepFn, PrepareStepResult, StopWhen, StreamTextCall, generate_text,
-    merge_generation, stream_text,
+    DEFAULT_MAX_STEPS, FinishEvent, GenerateTextCall, GenerateTextResult, ModelSource, OnFinishFn,
+    OnStepFinishFn, PrepareStepContext, PrepareStepFn, PrepareStepResult, StopWhen, StreamTextCall,
+    generate_text, merge_generation, stream_text,
 };
-use crate::tool::{ApprovalDecider, ToolBinding, ToolSet, ToolSetBuildError, ToolSetBuilder};
+use crate::tool::{
+    ApprovalDecider, EffectCertainty, ToolArgumentError, ToolBinding, ToolExecutionError, ToolSet,
+    ToolSetBuildError, ToolSetBuilder,
+};
 use crate::typed_tool::{IntoTool, Tool, ToolContext, ToolOutput};
 use crate::{
-    ProjectionPolicy, RunBudget, RunStream, RunTerminal, Runtime, StepModelSelector, StepRecord,
-    ToolLoop,
+    IndeterminateEffect, ProjectionPolicy, RunBudget, RunStream, RunTerminal, Runtime,
+    StepModelSelector, StepRecord, ToolLoop,
 };
 
 #[derive(Deserialize, JsonSchema)]
@@ -66,7 +74,7 @@ pub struct AgentBuilder {
     tool_set: Option<ToolSet>,
     generation: GenerationConfig,
     tool_choice: Option<ToolChoice>,
-    call_options: Result<CallOptions, Error>,
+    provider_options: Result<Vec<PendingProviderOption>, Error>,
     stop_when: StopWhen,
     approval_decider: Option<Arc<dyn ApprovalDecider>>,
     prepare_step: Option<PrepareStepFn>,
@@ -119,12 +127,19 @@ impl AgentBuilder {
 
     /// Set a typed provider option for [`Agent::generate`] and [`Agent::stream_text`].
     ///
-    /// [`Self::build`] returns the first provider-option validation or serialization error.
+    /// Options are validated here and bound to the configured model by [`Self::build`],
+    /// which returns the first configuration error.
     pub fn with_provider_option<T: TypedProviderOptions>(mut self, option: &T) -> Self {
-        self.call_options = self.call_options.and_then(|options| {
-            options
-                .with_provider_options(option)
-                .map_err(|err| Error::invalid_input("invalid provider option").with_source(err))
+        self.provider_options = self.provider_options.and_then(|mut options| {
+            if options.len() >= MAX_PROVIDER_OPTION_ENTRIES {
+                return Err(invalid_provider_option(
+                    ProviderOptionError::TooManyEntries {
+                        maximum: MAX_PROVIDER_OPTION_ENTRIES,
+                    },
+                ));
+            }
+            options.push(PendingProviderOption::new(option)?);
+            Ok(options)
         });
         self
     }
@@ -189,8 +204,13 @@ impl AgentBuilder {
 
     /// Build the reusable [`Agent`].
     pub fn build(self) -> Result<Agent, Error> {
-        let call_options = Arc::new(self.call_options?);
+        let pending_options = self.provider_options?;
         let model = (self.model_resolver)()?;
+        let call_options = pending_options
+            .into_iter()
+            .try_fold(CallOptions::default(), |call_options, option| {
+                option.bind(model.as_ref(), call_options)
+            })?;
         let mut builder = ToolSetBuilder::default();
         if let Some(existing) = self.tool_set {
             for binding in existing.bindings() {
@@ -213,7 +233,7 @@ impl AgentBuilder {
             instructions: Arc::from(self.instructions),
             generation: self.generation,
             tool_choice: self.tool_choice,
-            call_options,
+            call_options: Arc::new(call_options),
             stop_when: self.stop_when,
             prepare_step: self.prepare_step,
             on_step_finish: self.on_step_finish,
@@ -232,7 +252,7 @@ impl Agent {
             tool_set: None,
             generation: GenerationConfig::default(),
             tool_choice: None,
-            call_options: Ok(CallOptions::default()),
+            provider_options: Ok(Vec::new()),
             stop_when: StopWhen::step_count(DEFAULT_MAX_STEPS),
             approval_decider: None,
             prepare_step: None,
@@ -371,26 +391,80 @@ impl Agent {
 
     /// Expose this agent as a local tool that accepts a `prompt` and returns the agent's text.
     ///
-    /// Each invocation starts an independent run and inherits cancellation from the calling tool.
-    /// The prompt schema and argument checks are available with every feature configuration.
+    /// Each invocation inherits cancellation and shares model-step limits with its ancestors.
+    /// A run permits at most eight levels of delegation. A delegate returns text only after a
+    /// clean stop with all local tool calls settled successfully.
+    ///
+    /// Registration rejects agents that use a model selector or non-strict history projection.
+    /// Set [`Tool::with_revision`] when replacing the delegated agent to invalidate frozen calls
+    /// and approvals for the previous target.
+    ///
     /// Use [`Tool::needs_approval`] to require host approval for delegation. Agents whose tools
     /// are all read-only can opt in to parallel dispatch with [`Tool::read_only`].
     pub fn as_tool(&self, name: impl Into<String>, description: impl Into<String>) -> Tool {
+        if let Err(error) = self.tool_loop.validate_sdk_policy() {
+            return Tool::unsupported("agent is incompatible with tool delegation", error);
+        }
         let agent = self.clone();
-        Tool::typed_with_context(
+        Tool::dynamic_with_validator(
             name,
             description,
-            move |input: AgentToolInput, ctx: ToolContext| {
+            schema_for::<AgentToolInput>(),
+            |arguments| decode_agent_tool_input(arguments).map(|_| ()),
+            move |arguments, ctx| {
                 let agent = agent.clone();
-                async move {
-                    agent
-                        .generate(input.prompt)
-                        .cancellation(ctx.cancellation().child())
-                        .await
-                        .map(|result| ToolOutput::text(result.text))
-                }
+                async move { agent.delegate(arguments, ctx).await }
             },
         )
+    }
+
+    async fn delegate(
+        &self,
+        arguments: Value,
+        ctx: ToolContext,
+    ) -> Result<ToolOutput, ToolExecutionError> {
+        let input = decode_agent_tool_input(&arguments).map_err(|error| {
+            ToolExecutionError::executor_failed(
+                ctx.tool_name(),
+                error.message(),
+                false,
+                EffectCertainty::NotDispatched,
+            )
+        })?;
+        let cap = self
+            .stop_when
+            .hard_step_cap()
+            .min(self.tool_loop.runtime().run_budget().max_model_steps());
+        let Some(delegation) = ctx.child_delegation(cap) else {
+            return Ok(ToolOutput::recoverable_error(
+                "agent delegation depth limit reached",
+            ));
+        };
+        match self
+            .generate(input.prompt)
+            .cancellation(ctx.cancellation().child())
+            .with_delegation(delegation)
+            .await
+        {
+            Ok(result) if delegation_completed(&result) => Ok(ToolOutput::text(result.text)),
+            Ok(_) => Ok(ToolOutput::recoverable_error(
+                "delegated agent did not complete cleanly",
+            )),
+            Err(error) => {
+                if let Some(effect) = IndeterminateEffect::from_dispatch_error(&error) {
+                    return Err(ToolExecutionError::indeterminate_delegation(
+                        effect.clone(),
+                        error,
+                    ));
+                }
+                let message = if error.kind() == ErrorKind::LimitExceeded {
+                    "delegated agent exceeded its run budget"
+                } else {
+                    "tool execution failed"
+                };
+                Ok(ToolOutput::recoverable_error(message))
+            }
+        }
     }
 
     /// Stream one independent run with default call options and a step-count limit.
@@ -464,6 +538,42 @@ impl Agent {
         }
         request
     }
+}
+
+fn decode_agent_tool_input(arguments: &Value) -> Result<AgentToolInput, ToolArgumentError> {
+    let invalid =
+        || ToolArgumentError::new("agent tool arguments must be an object with a string prompt");
+    if !arguments.is_object() {
+        return Err(invalid());
+    }
+    AgentToolInput::deserialize(arguments).map_err(|_| invalid())
+}
+
+fn delegation_completed(result: &GenerateTextResult) -> bool {
+    matches!(
+        result.finish_reason(),
+        LanguageTermination::Completed(LanguageCompletionReason::Stop)
+    ) && result.steps().iter().all(|step| {
+        crate::output::permits_local_tools(step.response())
+            && step
+                .tool_results()
+                .iter()
+                .all(|result| matches!(result.outcome, ToolOutcome::Success { .. }))
+            && step.response().content().iter().all(|part| match part {
+                ContentPart::ToolResult(result) => {
+                    matches!(result.outcome, ToolOutcome::Success { .. })
+                }
+                ContentPart::ToolCall(call) => step
+                    .tool_results()
+                    .iter()
+                    .any(|result| result.call_id == call.id()),
+                ContentPart::ProviderOpaque(item) => {
+                    crate::history::classify_opaque_loss(item).1
+                        != crate::ProjectionSeverity::Blocking
+                }
+                _ => true,
+            })
+    })
 }
 
 fn build_tool_loop(

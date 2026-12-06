@@ -51,7 +51,7 @@ impl fmt::Debug for ToolBinding {
         formatter
             .debug_struct("ToolBinding")
             .field("identity", &self.inner.identity)
-            .field("revision", &self.inner.revision)
+            .field("revision_bytes", &self.inner.revision.len())
             .field("effect", &self.inner.effect)
             .field("concurrency", &self.inner.concurrency)
             .field("approval_policy", &self.inner.approval_policy)
@@ -123,6 +123,21 @@ impl ToolBinding {
             self.inner.recovery_policy,
             self.inner.idempotency_key_provider.clone(),
         )
+    }
+
+    pub(crate) fn with_revision(self, revision: String) -> Result<Self, ToolBindingConfigError> {
+        let revision = validate_revision(revision)?;
+        Ok(Self::from_parts(
+            self.inner.spec.clone(),
+            revision,
+            Arc::clone(&self.inner.validator),
+            Arc::clone(&self.inner.executor),
+            self.inner.effect,
+            self.inner.concurrency,
+            self.inner.approval_policy,
+            self.inner.recovery_policy,
+            self.inner.idempotency_key_provider.clone(),
+        ))
     }
 
     pub fn with_concurrency(self, concurrency: ToolConcurrency) -> Self {

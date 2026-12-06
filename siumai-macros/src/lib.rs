@@ -21,9 +21,11 @@ use syn::{
 struct ToolAttrArgs {
     name: Option<String>,
     description: Option<String>,
+    revision: Option<String>,
     read_only: bool,
     parallel_safe: bool,
     needs_approval: bool,
+    blocking: bool,
     runtime_crate: Option<Path>,
 }
 
@@ -44,10 +46,12 @@ impl Parse for ToolAttrArgs {
                         args.parallel_safe = true;
                     } else if path.is_ident("needs_approval") {
                         args.needs_approval = true;
+                    } else if path.is_ident("blocking") {
+                        args.blocking = true;
                     } else {
                         return Err(syn::Error::new_spanned(
                             path,
-                            "unsupported #[tool] flag; expected `read_only`, `parallel_safe`, or `needs_approval`",
+                            "unsupported #[tool] flag; expected `read_only`, `parallel_safe`, `needs_approval`, or `blocking`",
                         ));
                     }
                 }
@@ -56,13 +60,15 @@ impl Parse for ToolAttrArgs {
                         args.name = Some(expect_string_lit(&nv.value)?);
                     } else if nv.path.is_ident("description") {
                         args.description = Some(expect_string_lit(&nv.value)?);
+                    } else if nv.path.is_ident("revision") {
+                        args.revision = Some(expect_string_lit(&nv.value)?);
                     } else if nv.path.is_ident("crate") {
                         let raw = expect_string_lit(&nv.value)?;
                         args.runtime_crate = Some(syn::parse_str::<Path>(&raw)?);
                     } else {
                         return Err(syn::Error::new_spanned(
                             nv.path,
-                            "unsupported #[tool] argument; expected `name`, `description`, or `crate`",
+                            "unsupported #[tool] argument; expected `name`, `description`, `revision`, or `crate`",
                         ));
                     }
                 }
@@ -181,7 +187,13 @@ fn parameter_type(mut ty: &Type) -> &Type {
 /// values per invocation and excludes them from the model-visible schema.
 ///
 /// The implementation may return a serializable value, `ToolOutput`, or `Result` with either
-/// success type. Synchronous implementations run on the calling async task.
+/// success type. Use `#[tool(blocking)]` for synchronous blocking I/O or heavy CPU work. The
+/// runtime bounds the number of blocking jobs across callers. Running synchronous code can use
+/// `ToolContext::cancellation()` to stop cooperatively after a timeout or cancellation.
+/// Plain synchronous tools run directly on the calling async task.
+///
+/// When changing injected state, construct the replacement tool with a new non-secret revision
+/// using `.with_revision(...)`. Frozen calls and approvals are scoped to that revision.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -220,12 +232,21 @@ fn parameter_type(mut ty: &Type) -> &Type {
 /// unsafe fn unsafe_tool() {}
 /// ```
 ///
+/// ```compile_fail
+/// use siumai_macros::tool;
+///
+/// #[tool(blocking)]
+/// async fn async_tool() {}
+/// ```
+///
 /// # Attributes
 /// - `description = "..."` — tool description (defaults to the function's `///` doc comments)
 /// - `name = "..."` — wire tool name (defaults to the Rust function name)
 /// - `read_only` — marks the tool as read-only and parallel-safe
 /// - `parallel_safe` — allows concurrent execution across tool calls
 /// - `needs_approval` — requires explicit host approval before execution
+/// - `blocking` — runs a synchronous function on a bounded Tokio blocking pool
+/// - `revision = "..."` — sets the host-controlled binding revision (defaults to `"v1"`)
 /// - `crate = "path::to::siumai_runtime"` — override runtime crate path
 #[proc_macro_attribute]
 pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -249,6 +270,14 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
         return Err(syn::Error::new_spanned(
             &func.sig.generics,
             "#[tool] does not support generic parameters; use Tool::typed directly",
+        ));
+    }
+    if args.blocking
+        && let Some(asyncness) = func.sig.asyncness
+    {
+        return Err(syn::Error::new_spanned(
+            asyncness,
+            "#[tool(blocking)] requires a synchronous function",
         ));
     }
 
@@ -376,14 +405,24 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
     if args.needs_approval {
         modifiers.extend(quote! { .needs_approval() });
     }
+    if let Some(revision) = args.revision {
+        modifiers.extend(quote! { .with_revision(#revision) });
+    }
 
-    let (constructor, context_param) = if has_context {
+    let (constructor, context_param, invoke_expr) = if args.blocking {
+        (
+            quote!(typed_with_execution_context),
+            quote!(, #context: #rt_path::ToolContext),
+            quote!(#rt_path::Tool::run_blocking_tool(#context.clone(), move || { #invoke_expr }).await),
+        )
+    } else if has_context {
         (
             quote!(typed_with_context),
             quote!(, #context: #rt_path::ToolContext),
+            invoke_expr,
         )
     } else {
-        (quote!(typed), TokenStream2::new())
+        (quote!(typed), TokenStream2::new(), invoke_expr)
     };
 
     Ok(quote! {
@@ -420,6 +459,24 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
 mod tests {
     use super::*;
     use syn::{Item, Stmt, parse_quote};
+
+    #[test]
+    fn parses_blocking_and_revision_and_rejects_async_blocking_tools() {
+        let args: ToolAttrArgs = parse_quote!(blocking, revision = "v2", read_only);
+        assert!(args.blocking && args.read_only);
+        assert_eq!(args.revision.as_deref(), Some("v2"));
+        let error = expand_tool(
+            args,
+            parse_quote!(
+                async fn example() {}
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "#[tool(blocking)] requires a synchronous function"
+        );
+    }
 
     #[test]
     fn rejects_unsupported_tool_signatures() {

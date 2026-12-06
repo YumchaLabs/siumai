@@ -1,5 +1,6 @@
 //! Presentation adapter for incrementally emitted text.
 
+use std::future::{Future, pending};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
@@ -70,35 +71,101 @@ where
 {
     async_stream::try_stream! {
         let mut stream = std::pin::pin!(stream);
-        let mut buffer = String::new();
+        let mut buffer = TextBuffer::default();
+        let mut scanned = 0;
         while let Some(chunk) = stream.next().await {
-            for ch in chunk?.chars() {
-                let cjk = options.chunking == SmoothChunking::Word && is_cjk(ch);
-                if !buffer.is_empty() && (cjk || buffer.len() + ch.len_utf8() > MAX_BUFFERED_BYTES) {
-                    yield paced_chunk(&mut buffer, options.delay).await;
-                }
-                buffer.push(ch);
-                let complete = match options.chunking {
-                    SmoothChunking::Word => ch.is_whitespace() || cjk,
-                    SmoothChunking::Line => ch == '\n',
-                    SmoothChunking::Char => true,
-                };
-                if complete || buffer.len() == MAX_BUFFERED_BYTES {
-                    yield paced_chunk(&mut buffer, options.delay).await;
-                }
+            buffer.append(chunk?);
+            while let Some(end) = buffer.chunk_end(options.chunking, &mut scanned, false) {
+                wait_for_chunk(options.delay, pending()).await;
+                scanned = 0;
+                yield buffer.take_prefix(end);
             }
         }
-        if !buffer.is_empty() {
-            yield paced_chunk(&mut buffer, options.delay).await;
+        if let Some(tail) = buffer.take_remaining() {
+            wait_for_chunk(options.delay, pending()).await;
+            yield tail;
         }
     }
 }
 
-async fn paced_chunk(buffer: &mut String, delay: Option<Duration>) -> String {
-    if let Some(delay) = delay {
-        tokio::time::sleep(delay).await;
+#[derive(Default)]
+pub(crate) struct TextBuffer {
+    text: String,
+    start: usize,
+}
+
+impl TextBuffer {
+    pub(crate) fn append(&mut self, delta: String) {
+        if self.start == self.text.len() {
+            self.text = delta;
+        } else {
+            self.text.drain(..self.start);
+            self.text.push_str(&delta);
+        }
+        self.start = 0;
     }
-    std::mem::take(buffer)
+
+    pub(crate) fn chunk_end(
+        &self,
+        chunking: SmoothChunking,
+        scanned: &mut usize,
+        eof: bool,
+    ) -> Option<usize> {
+        let pending = &self.text[self.start..];
+        for (offset, ch) in pending[*scanned..].char_indices() {
+            let start = *scanned + offset;
+            let end = start + ch.len_utf8();
+            let cjk = chunking == SmoothChunking::Word && is_cjk(ch);
+            if start != 0 && (cjk || end > MAX_BUFFERED_BYTES) {
+                return Some(start);
+            }
+            let complete = match chunking {
+                SmoothChunking::Word => ch.is_whitespace() || cjk,
+                SmoothChunking::Line => ch == '\n',
+                SmoothChunking::Char => true,
+            };
+            if complete || end == MAX_BUFFERED_BYTES {
+                return Some(end);
+            }
+        }
+        *scanned = pending.len();
+        (eof && !pending.is_empty()).then_some(pending.len())
+    }
+
+    pub(crate) fn take_prefix(&mut self, bytes: usize) -> String {
+        let end = self.start + bytes;
+        if self.start == 0 && end == self.text.len() {
+            return std::mem::take(&mut self.text);
+        }
+        let chunk = self.text[self.start..end].to_owned();
+        if end == self.text.len() {
+            *self = Self::default();
+        } else {
+            self.start = end;
+        }
+        chunk
+    }
+
+    pub(crate) fn take_remaining(&mut self) -> Option<String> {
+        let bytes = self.text.len() - self.start;
+        (bytes > 0).then(|| self.take_prefix(bytes))
+    }
+}
+
+pub(crate) async fn wait_for_chunk(
+    delay: Option<Duration>,
+    cancelled: impl Future<Output = ()>,
+) -> bool {
+    let pacing = async {
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => false,
+        () = pacing => true,
+    }
 }
 
 fn is_cjk(ch: char) -> bool {
