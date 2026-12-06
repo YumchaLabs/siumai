@@ -16,7 +16,8 @@ use crate::{
     GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentGoogleSearchConfig,
     GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
     GeminiGenerateContentOptions, GeminiGenerateContentPhishBlockThreshold,
-    GeminiGenerateContentSafetySetting, GeminiGenerateContentThinking,
+    GeminiGenerateContentSafetySetting, GeminiGenerateContentSearchTypes,
+    GeminiGenerateContentThinking,
 };
 
 use super::{endpoint::model_target, profile::VERTEX_GEMINI_PROVIDER_ID};
@@ -29,8 +30,9 @@ pub struct VertexGeminiGenerateContentOptions {
     pub top_k: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<GeminiGenerateContentThinking>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hosted_tools: Vec<GeminiGenerateContentHostedTool>,
+    /// Inherit provider defaults with `None`. Set an empty list to clear them for this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_tools: Option<Vec<GeminiGenerateContentHostedTool>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safety_settings: Vec<GeminiGenerateContentSafetySetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,7 +46,7 @@ impl VertexGeminiGenerateContentOptions {
         Self {
             top_k: None,
             thinking: None,
-            hosted_tools: Vec::new(),
+            hosted_tools: None,
             safety_settings: Vec::new(),
             media_resolution: None,
             cached_content: None,
@@ -63,6 +65,13 @@ impl VertexGeminiGenerateContentOptions {
 
     pub fn with_google_search(self) -> Self {
         self.with_hosted_tool(GeminiGenerateContentHostedTool::google_search())
+    }
+
+    /// Enable Google Search with the selected result types on Vertex v1.
+    pub fn with_google_search_types(self, search_types: GeminiGenerateContentSearchTypes) -> Self {
+        self.with_hosted_tool(GeminiGenerateContentHostedTool::GoogleSearch(
+            GeminiGenerateContentGoogleSearchConfig::SearchTypes { search_types },
+        ))
     }
 
     /// Enable Vertex Google Search with a minimum confidence for blocking risky links.
@@ -86,7 +95,16 @@ impl VertexGeminiGenerateContentOptions {
     }
 
     pub fn with_hosted_tool(mut self, tool: GeminiGenerateContentHostedTool) -> Self {
-        self.hosted_tools.push(tool);
+        self.hosted_tools.get_or_insert_with(Vec::new).push(tool);
+        self
+    }
+
+    /// Override default hosted tools with the supplied list, which may be empty.
+    pub fn with_hosted_tools(
+        mut self,
+        tools: impl IntoIterator<Item = GeminiGenerateContentHostedTool>,
+    ) -> Self {
+        self.hosted_tools = Some(tools.into_iter().collect());
         self
     }
 
@@ -104,10 +122,23 @@ impl VertexGeminiGenerateContentOptions {
     }
 
     /// Reference a Vertex `projects/{project}/locations/{location}/cachedContents/{id}` resource.
+    /// Use [`Self::with_hosted_tools`] with an empty list to clear hosted tool defaults.
     /// Tool-disabled calls omit the reference because a cache may contain tools.
     pub fn with_cached_content(mut self, name: impl Into<String>) -> Self {
         self.cached_content = Some(name.into());
         self
+    }
+
+    pub(crate) fn into_shared(self) -> GeminiGenerateContentOptions {
+        GeminiGenerateContentOptions {
+            top_k: self.top_k,
+            thinking: self.thinking,
+            hosted_tools: self.hosted_tools,
+            safety_settings: self.safety_settings,
+            media_resolution: self.media_resolution,
+            cached_content: self.cached_content,
+            ..GeminiGenerateContentOptions::default()
+        }
     }
 }
 
@@ -134,7 +165,7 @@ impl TypedProviderOptions for VertexGeminiGenerateContentOptions {
         validate_controls(
             self.top_k,
             self.thinking,
-            &self.hosted_tools,
+            self.hosted_tools.as_deref().unwrap_or_default(),
             &self.safety_settings,
             self.cached_content.as_deref(),
             true,
@@ -151,15 +182,7 @@ pub(crate) fn decode_language_options(
             reason: "options do not match the Vertex Generate Content language schema".to_owned(),
         })?;
     options.validate()?;
-    Ok(GeminiGenerateContentOptions {
-        top_k: options.top_k,
-        thinking: options.thinking,
-        hosted_tools: options.hosted_tools,
-        safety_settings: options.safety_settings,
-        media_resolution: options.media_resolution,
-        cached_content: options.cached_content,
-        ..GeminiGenerateContentOptions::default()
-    })
+    Ok(options.into_shared())
 }
 
 pub(crate) fn language_target(
@@ -218,20 +241,6 @@ pub(crate) fn encode_vertex_language_request(
     }
     if let Some(format) = body.pointer_mut("/generationConfig/responseFormat") {
         *format = Value::Array(vec![format.take()]);
-    }
-    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
-        for tool in tools {
-            if let Some(declarations) = tool
-                .get_mut("functionDeclarations")
-                .and_then(Value::as_array_mut)
-            {
-                for declaration in declarations.iter_mut().filter_map(Value::as_object_mut) {
-                    if let Some(schema) = declaration.remove("parameters") {
-                        declaration.insert("parametersJsonSchema".to_owned(), schema);
-                    }
-                }
-            }
-        }
     }
     Ok(body)
 }

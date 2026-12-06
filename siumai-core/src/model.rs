@@ -1,6 +1,7 @@
 //! The six stable, object-safe model family contracts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
@@ -263,11 +264,22 @@ where
 }
 
 /// Lightweight identifiers returned with a provider operation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponseMetadata {
     pub response_id: Option<String>,
     pub request_id: Option<String>,
     pub model: Option<ModelId>,
+}
+
+impl fmt::Debug for ResponseMetadata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResponseMetadata")
+            .field("response_id_present", &self.response_id.is_some())
+            .field("request_id_present", &self.request_id.is_some())
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 /// Published limits for one embedding model and API mode.

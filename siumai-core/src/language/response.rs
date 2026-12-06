@@ -176,7 +176,7 @@ impl Warning {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct LanguageResponse {
     id: Option<String>,
     model: Option<ModelId>,
@@ -187,6 +187,21 @@ pub struct LanguageResponse {
     warnings: Vec<Warning>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     provider: BTreeMap<String, Value>,
+}
+
+impl fmt::Debug for LanguageResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LanguageResponse")
+            .field("id_present", &self.id.is_some())
+            .field("model", &self.model)
+            .field("termination", &self.termination)
+            .field("content", &self.content)
+            .field("usage", &self.usage)
+            .field("warnings", &self.warnings)
+            .field("provider_entries", &self.provider.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -310,6 +325,7 @@ impl LanguageResponse {
         &self.warnings
     }
 
+    /// Borrow native provider data, which may contain private fields or signed URLs.
     pub fn provider_metadata(&self) -> &BTreeMap<String, Value> {
         &self.provider
     }

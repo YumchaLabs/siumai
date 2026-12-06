@@ -107,7 +107,12 @@ impl InteractionsStreamDecoder {
                 "Gemini Interactions stream emitted interaction.created more than once",
             ));
         }
-        if event.interaction.status != InteractionStatus::InProgress {
+        if event
+            .interaction
+            .status
+            .unwrap_or(InteractionStatus::InProgress)
+            != InteractionStatus::InProgress
+        {
             return Err(Error::protocol_violation(
                 "Gemini interaction.created event carried a non-starting status",
             ));
@@ -258,6 +263,9 @@ impl InteractionsStreamDecoder {
             })?;
         let id = checked_id(event.interaction.id)?;
         self.ensure_interaction_id(&id)?;
+        let status = event.interaction.status.ok_or_else(|| {
+            Error::protocol_violation("Gemini interaction.completed event omitted its status")
+        })?;
         let model = checked_model(event.interaction.model, &self.requested_model)?;
         if let Some(existing) = &self.response_model
             && existing != &model
@@ -276,7 +284,7 @@ impl InteractionsStreamDecoder {
             let streamed = project_interaction(
                 InteractionWire {
                     id: Some(id.clone()),
-                    status: event.interaction.status,
+                    status,
                     model: Some(model.as_str().to_string()),
                     steps: reconstructed,
                     usage: event
@@ -294,7 +302,7 @@ impl InteractionsStreamDecoder {
             let terminal = project_interaction(
                 InteractionWire {
                     id: Some(id.clone()),
-                    status: event.interaction.status,
+                    status,
                     model: Some(model.as_str().to_string()),
                     steps: steps.clone(),
                     usage: event
@@ -320,7 +328,7 @@ impl InteractionsStreamDecoder {
         let mut response = project_interaction(
             InteractionWire {
                 id: Some(id.clone()),
-                status: event.interaction.status,
+                status,
                 model: Some(model.as_str().to_string()),
                 steps,
                 usage: terminal_usage.clone(),
@@ -1175,7 +1183,7 @@ struct InteractionLifecycleEvent {
 struct PartialInteractionWire {
     #[serde(default)]
     id: Option<String>,
-    status: InteractionStatus,
+    status: Option<InteractionStatus>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -1253,6 +1261,55 @@ mod tests {
                 ReplayDomainId::new("google-gemini-api").unwrap(),
             ));
         InteractionsStreamDecoder::new(scope, ModelId::new("gemini-3.6-flash").unwrap())
+    }
+
+    #[test]
+    fn created_accepts_partial_interaction_without_status() {
+        let mut decoder = decoder();
+        let started = decoder
+            .decode(
+                r#"{
+            "event_type":"interaction.created",
+            "interaction":{"id":"interaction-lite","model":"gemini-3.5-flash-lite"}
+        }"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            started.as_slice(),
+            [LanguageStreamEvent::Started { id: Some(id), model: Some(model) }]
+                if id == "interaction-lite" && model.as_str() == "gemini-3.5-flash-lite"
+        ));
+        let terminal = decoder.decode(r#"{
+            "event_type":"interaction.completed",
+            "interaction":{"id":"interaction-lite","model":"gemini-3.5-flash-lite","status":"completed"}
+        }"#).unwrap();
+        assert!(matches!(
+            terminal.as_slice(),
+            [LanguageStreamEvent::Terminal(
+                StreamTerminal::Completed { .. }
+            )]
+        ));
+        assert!(decoder.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lifecycle_rejects_non_starting_created_status_and_missing_terminal_status() {
+        for (event_type, interaction) in [
+            (
+                "interaction.created",
+                json!({"id":"interaction-1","status":"completed"}),
+            ),
+            (
+                "interaction.created",
+                json!({"id":"interaction-1","status":"failed"}),
+            ),
+            ("interaction.completed", json!({"id":"interaction-1"})),
+        ] {
+            let error = decoder()
+                .decode(&json!({"event_type":event_type,"interaction":interaction}).to_string())
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+        }
     }
 
     #[test]

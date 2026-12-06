@@ -7,7 +7,7 @@ use siumai_core::{
 };
 
 use super::language::{
-    UsageMetadataWire, is_code_part, normalize_response_parts, partial_output,
+    UsageMetadataWire, encoded_json_size, is_code_part, normalize_response_parts, partial_output,
     project_response_part, project_response_value, valid_bounded_text,
 };
 
@@ -28,6 +28,8 @@ pub struct GenerateContentStreamDecoder {
     prompt_feedback: Option<Value>,
     usage_metadata: Option<Value>,
     candidate_metadata: Map<String, Value>,
+    candidate_metadata_bytes: usize,
+    grounding: Option<GroundingMetadata>,
     parts: Vec<Value>,
     finish_reason: Option<String>,
     prompt_blocked: bool,
@@ -66,6 +68,8 @@ impl GenerateContentStreamDecoder {
             prompt_feedback: None,
             usage_metadata: None,
             candidate_metadata: Map::new(),
+            candidate_metadata_bytes: 2,
+            grounding: None,
             parts: Vec::new(),
             finish_reason: None,
             prompt_blocked: false,
@@ -278,24 +282,34 @@ impl GenerateContentStreamDecoder {
             if matches!(key.as_str(), "content" | "finishReason" | "index") {
                 continue;
             }
-            if key == "groundingMetadata"
-                && let Some(previous) = self
-                    .candidate_metadata
-                    .get_mut(key)
-                    .and_then(Value::as_object_mut)
-                && let Some(latest) = value.as_object()
-            {
-                // Use the latest snapshot of each field to retain grounding chunk indices
-                // when the provider supplies other fields in separate frames.
-                previous.extend(latest.clone());
-            } else {
-                self.candidate_metadata.insert(key.clone(), value.clone());
+            if key == "groundingMetadata" {
+                if !value.is_null() {
+                    let fields = value.as_object().ok_or_else(|| {
+                        Error::protocol_violation(
+                            "Gemini streamed grounding metadata was not an object",
+                        )
+                    })?;
+                    self.grounding
+                        .get_or_insert_with(GroundingMetadata::new)
+                        .record(fields)?;
+                }
+                continue;
             }
+            self.candidate_metadata.insert(key.clone(), value.clone());
             metadata_updated = true;
         }
         if metadata_updated {
-            ensure_value_limit(&self.candidate_metadata, MAX_STREAM_METADATA_BYTES)?;
+            self.candidate_metadata_bytes = encoded_len(&self.candidate_metadata)?;
         }
+        let grounding_bytes = self.grounding.as_ref().map_or(0, |grounding| {
+            grounding.encoded_bytes
+                + r#""groundingMetadata":"#.len()
+                + usize::from(!self.candidate_metadata.is_empty())
+        });
+        ensure_size_limit(
+            self.candidate_metadata_bytes + grounding_bytes,
+            MAX_STREAM_METADATA_BYTES,
+        )?;
         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
             if !valid_bounded_text(reason, 128) {
                 return Err(Error::protocol_violation(
@@ -490,6 +504,12 @@ impl GenerateContentStreamDecoder {
 
         if let Some(finish_reason) = &self.finish_reason {
             let mut candidate = self.candidate_metadata.clone();
+            if let Some(grounding) = &self.grounding {
+                candidate.insert(
+                    "groundingMetadata".to_string(),
+                    Value::Object(grounding.fields.clone()),
+                );
+            }
             candidate.insert("index".to_string(), Value::from(0));
             candidate.insert(
                 "content".to_string(),
@@ -630,6 +650,56 @@ struct OpenText {
     part_index: usize,
 }
 
+struct GroundingMetadata {
+    fields: Map<String, Value>,
+    encoded_bytes: usize,
+}
+
+impl GroundingMetadata {
+    fn new() -> Self {
+        Self {
+            fields: Map::new(),
+            encoded_bytes: 2,
+        }
+    }
+
+    fn record(&mut self, fields: &Map<String, Value>) -> Result<(), Error> {
+        for (key, value) in fields {
+            if matches!(key.as_str(), "groundingChunks" | "groundingSupports") {
+                if value.is_null() {
+                    continue;
+                }
+                let delta = value.as_array().ok_or_else(|| {
+                    Error::protocol_violation(
+                        "Gemini streamed grounding chunks and supports must be arrays",
+                    )
+                })?;
+                if let Some(Value::Array(previous)) = self.fields.get_mut(key) {
+                    if !delta.is_empty() {
+                        // Add the new elements without re-encoding accumulated chunks.
+                        let added_bytes =
+                            encoded_len(value)? - 2 + usize::from(!previous.is_empty());
+                        let total = self.encoded_bytes + added_bytes;
+                        ensure_size_limit(total, MAX_STREAM_METADATA_BYTES)?;
+                        previous.extend(delta.iter().cloned());
+                        self.encoded_bytes = total;
+                    }
+                    continue;
+                }
+            }
+            let total = self.encoded_bytes + encoded_len(value)?;
+            let total = match self.fields.get(key) {
+                Some(previous) => total - encoded_len(previous)?,
+                None => total + encoded_len(key)? + 1 + usize::from(!self.fields.is_empty()),
+            };
+            ensure_size_limit(total, MAX_STREAM_METADATA_BYTES)?;
+            self.fields.insert(key.clone(), value.clone());
+            self.encoded_bytes = total;
+        }
+        Ok(())
+    }
+}
+
 fn terminal_event(response: Result<LanguageResponse, LanguageCallError>) -> StreamTerminal {
     match response {
         Ok(response) => StreamTerminal::Completed {
@@ -650,15 +720,20 @@ fn terminal_event(response: Result<LanguageResponse, LanguageCallError>) -> Stre
 }
 
 fn ensure_value_limit(value: &impl Serialize, maximum: usize) -> Result<(), Error> {
-    let length = serde_json::to_vec(value)
-        .map_err(|source| {
-            Error::new(
-                ErrorKind::Internal,
-                "Gemini stream value could not be measured",
-            )
-            .with_source(source)
-        })?
-        .len();
+    ensure_size_limit(encoded_len(value)?, maximum)
+}
+
+fn encoded_len(value: &impl Serialize) -> Result<usize, Error> {
+    encoded_json_size(value).map_err(|source| {
+        Error::new(
+            ErrorKind::Internal,
+            "Gemini stream value could not be measured",
+        )
+        .with_source(source)
+    })
+}
+
+fn ensure_size_limit(length: usize, maximum: usize) -> Result<(), Error> {
     if length > maximum {
         Err(Error::new(
             ErrorKind::ResponseLimit,
@@ -774,12 +849,20 @@ mod tests {
         let mut decoder = decoder();
         let code = json!({"executableCode": {"language": "PYTHON", "code": "print(2 + 2)"}, "thoughtSignature": "c2ln"});
         let result = json!({"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "4\n"}});
-        let chunks = json!([{"web": {"uri": "https://example.test", "title": "Example"}}, {"web": {"uri": "https://example.test"}}]);
-        let supports = json!([{"groundingChunkIndices": [0]}]);
+        let signed_uri = "https://example.test?token=secret-canary";
+        let web = json!({"web": {"uri": signed_uri, "title": "Example"}});
+        let maps = json!({"maps": {"uri": "https://maps.example.test/place", "title": "Cafe", "placeId": "places/example"}});
+        let duplicate_web = json!({"web": {"uri": signed_uri}});
+        let first_support = json!({"groundingChunkIndices": [1]});
+        let second_support = json!({"groundingChunkIndices": [0, 2]});
+        let grounding = json!({
+            "groundingChunks": [web, maps, duplicate_web],
+            "groundingSupports": [first_support, second_support],
+        });
         let usage = json!({"totalTokenCount": 12});
         let frames = [
-            json!({"candidates": [{"content": {"role": "model", "parts": [code]}, "groundingMetadata": {"groundingChunks": chunks}}]}),
-            json!({"candidates": [{"content": {"role": "model", "parts": [result, {"text": "4"}]}, "finishReason": "STOP", "groundingMetadata": {"groundingSupports": supports}}]}),
+            json!({"candidates": [{"content": {"role": "model", "parts": [code]}, "groundingMetadata": {"groundingChunks": [web], "groundingSupports": [first_support]}}]}),
+            json!({"candidates": [{"content": {"role": "model", "parts": [result, {"text": "4"}]}, "finishReason": "STOP", "groundingMetadata": {"groundingChunks": [maps, duplicate_web], "groundingSupports": [second_support]}}]}),
             json!({"usageMetadata": usage}),
         ];
         let events: Vec<_> = frames
@@ -805,16 +888,27 @@ mod tests {
         let settled = decoder.finish().unwrap();
         let [
             LanguageStreamEvent::Citation(citation),
+            LanguageStreamEvent::Citation(map_citation),
             LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }),
         ] = settled.as_slice()
         else {
-            panic!("expected one deduplicated citation and one terminal");
+            panic!("expected two deduplicated citations and one terminal");
         };
         assert_eq!(citation.title.as_deref(), Some("Example"));
+        assert_eq!(citation.url(), Some(signed_uri));
+        assert_eq!(citation.source_id, "gemini-grounding-web-0");
+        assert_eq!(map_citation.url(), Some("https://maps.example.test/place"));
+        assert_eq!(map_citation.title.as_deref(), Some("Cafe"));
+        assert_eq!(map_citation.source_id, "gemini-grounding-maps-1");
+        assert_eq!(
+            response.provider_metadata()["google.generate_content.candidate"]["groundingMetadata"],
+            grounding
+        );
+        assert!(!format!("{settled:?}").contains("?token=secret-canary"));
         assert_eq!(response.output_text().as_deref(), Some("4"));
         assert_eq!(response.usage().total_tokens, UsageValue::Known(12));
         assert!(response.warnings().is_empty());
-        let direct_body = json!({"candidates": [{"index": 0, "content": {"role": "model", "parts": [code, result, {"text": "4"}]}, "finishReason": "STOP", "groundingMetadata": {"groundingChunks": chunks, "groundingSupports": supports}}], "usageMetadata": usage});
+        let direct_body = json!({"candidates": [{"index": 0, "content": {"role": "model", "parts": [code, result, {"text": "4"}]}, "finishReason": "STOP", "groundingMetadata": grounding}], "usageMetadata": usage});
         let direct = decode_language_response(
             direct_body.to_string().as_bytes(),
             &decoder.scope,
@@ -826,15 +920,45 @@ mod tests {
 
     #[test]
     fn stream_bounds_grounding_metadata_across_frames() {
-        let mut decoder = decoder();
         let large = "x".repeat(MAX_STREAM_METADATA_BYTES / 2);
-        let first = json!({"candidates": [{"groundingMetadata": {"firstField": large}}]});
-        let second = json!({"candidates": [{"groundingMetadata": {"secondField": large}}]});
-        decoder.decode(&first.to_string()).unwrap();
-        assert_eq!(
-            decoder.decode(&second.to_string()).unwrap_err().kind(),
-            ErrorKind::ResponseLimit,
-        );
+        for grounding in [
+            [json!({"firstField": large}), json!({"secondField": large})],
+            [
+                json!({"groundingChunks": [{"web": {"title": large}}]}),
+                json!({"groundingChunks": [{"maps": {"title": large}}]}),
+            ],
+        ] {
+            let mut decoder = decoder();
+            let [first, second] = grounding.map(|metadata| {
+                json!({"candidates": [{"groundingMetadata": metadata}]}).to_string()
+            });
+            decoder.decode(&first).unwrap();
+            assert_eq!(
+                decoder.decode(&second).unwrap_err().kind(),
+                ErrorKind::ResponseLimit
+            );
+        }
+    }
+
+    #[test]
+    fn stream_validates_grounding_citation_indices_against_all_chunks_at_eof() {
+        for invalid_index in [json!(-1), json!(2), json!("1")] {
+            let mut decoder = decoder();
+            let frames = [
+                json!({"candidates": [{"groundingMetadata": {"groundingChunks": [{"web": {"uri": "https://first.test"}}]}}]}),
+                json!({"candidates": [{"finishReason": "STOP", "groundingMetadata": {
+                    "groundingChunks": [{"web": {"uri": "https://second.test"}}],
+                    "groundingSupports": [{"groundingChunkIndices": [0, invalid_index]}],
+                }}]}),
+            ];
+            for frame in frames {
+                decoder.decode(&frame.to_string()).unwrap();
+            }
+            assert_eq!(
+                decoder.finish().unwrap_err().kind(),
+                ErrorKind::ProtocolViolation
+            );
+        }
     }
 
     #[test]

@@ -89,6 +89,9 @@ impl Drop for LanguageStream {
 }
 
 /// Events emitted after a language stream has been established.
+///
+/// Debug formatting uses the redacted representations of citations, usage,
+/// provider opaque items, and terminal responses.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LanguageStreamEvent {

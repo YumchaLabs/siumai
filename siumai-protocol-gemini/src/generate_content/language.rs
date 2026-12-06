@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{self, Write};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,6 @@ const MAX_PROVIDER_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_MODALITY_ENTRIES: usize = 32;
 const MAX_MODALITY_BYTES: usize = 64;
 const MAX_STOP_SEQUENCES: usize = 5;
-const MAX_GROUNDING_CITATIONS: usize = 128;
 const MAX_GROUNDING_URI_BYTES: usize = 16 * 1024;
 
 /// Service tier accepted by stable v1 Generate Content requests.
@@ -323,7 +323,13 @@ pub fn encode_language_request(
         } else {
             request
         };
-    let mut body = encode_context(request, model, scope, config.hosted_tools())?;
+    let mut body = encode_context(
+        request,
+        model,
+        scope,
+        config.hosted_tools(),
+        &mut InlineMedia::Base64,
+    )?;
 
     if !body.contains_key("contents") {
         return Err(Error::invalid_input(
@@ -391,12 +397,64 @@ pub fn encode_cached_content_context(
     tools: Vec<ToolSpec>,
     hosted_tools: &[GenerateContentHostedTool],
 ) -> Result<Map<String, Value>, Error> {
+    encode_cached_context(model, scope, messages, tools, hosted_tools, None)
+}
+
+/// Encode a cached content context within a compact JSON byte budget.
+///
+/// Reserve space for resource fields such as `model` before choosing the budget.
+/// Inline base64 data are allocated only after the context fits.
+pub fn encode_cached_content_context_with_limit(
+    model: &ModelId,
+    scope: &ProviderScope,
+    messages: Vec<Message>,
+    tools: Vec<ToolSpec>,
+    hosted_tools: &[GenerateContentHostedTool],
+    max_bytes: usize,
+) -> Result<Map<String, Value>, Error> {
+    encode_cached_context(model, scope, messages, tools, hosted_tools, Some(max_bytes))
+}
+
+fn encode_cached_context(
+    model: &ModelId,
+    scope: &ProviderScope,
+    messages: Vec<Message>,
+    tools: Vec<ToolSpec>,
+    hosted_tools: &[GenerateContentHostedTool],
+    max_bytes: Option<usize>,
+) -> Result<Map<String, Value>, Error> {
     let request = LanguageRequest::new(messages).with_tools(tools);
-    let body = encode_context(&request, model, scope, hosted_tools)?;
+    let mut media = if max_bytes.is_some() {
+        InlineMedia::Measure(0)
+    } else {
+        InlineMedia::Base64
+    };
+    let body = encode_context(&request, model, scope, hosted_tools, &mut media)?;
     if body.is_empty() {
         return Err(Error::invalid_input(
             "Gemini cached content requires content, instructions, or tools",
         ));
+    }
+    if let (Some(max_bytes), InlineMedia::Measure(base64_bytes)) = (max_bytes, media) {
+        let json_bytes = encoded_json_size(&body).map_err(|source| {
+            Error::invalid_input("Gemini cached content context could not be measured")
+                .with_source(source)
+        })?;
+        if json_bytes.saturating_add(base64_bytes) > max_bytes {
+            return Err(Error::invalid_input(
+                "Gemini cached content request exceeded the configured body limit",
+            ));
+        }
+        if base64_bytes != 0 {
+            drop(body);
+            return encode_context(
+                &request,
+                model,
+                scope,
+                hosted_tools,
+                &mut InlineMedia::Base64,
+            );
+        }
     }
     Ok(body)
 }
@@ -406,11 +464,12 @@ fn encode_context(
     model: &ModelId,
     scope: &ProviderScope,
     hosted_tools: &[GenerateContentHostedTool],
+    media: &mut InlineMedia,
 ) -> Result<Map<String, Value>, Error> {
     request.validate().map_err(|source| {
         Error::invalid_input("Gemini language context is invalid").with_source(source)
     })?;
-    let (system_instruction, contents) = encode_messages(&request.messages, scope, model)?;
+    let (system_instruction, contents) = encode_messages(&request.messages, scope, model, media)?;
     if contents.len() > MAX_CONTENTS
         || system_instruction
             .as_ref()
@@ -440,6 +499,9 @@ fn encode_context(
 }
 
 /// Decode one complete stable v1 Generate Content language response.
+///
+/// Web and Maps grounding sources with citable URIs become portable citations.
+/// Original grounding attribution remains available in the response's provider metadata.
 pub fn decode_language_response(
     body: &[u8],
     scope: &ProviderScope,
@@ -587,6 +649,7 @@ fn encode_messages(
     messages: &[Message],
     scope: &ProviderScope,
     model: &ModelId,
+    inline_media: &mut InlineMedia,
 ) -> Result<(Option<Vec<Value>>, Vec<Value>), Error> {
     let mut system_parts = Vec::new();
     let mut contents = Vec::new();
@@ -621,7 +684,7 @@ fn encode_messages(
                     .iter()
                     .map(|part| match part.content() {
                         ContentPart::Text { text } => Ok(json!({"text": text})),
-                        ContentPart::Media(media) => encode_media(media),
+                        ContentPart::Media(media) => encode_media(media, inline_media),
                         _ => Err(Error::new(
                             ErrorKind::InvalidInput,
                             "Gemini user content contains an unsupported part",
@@ -631,7 +694,7 @@ fn encode_messages(
                 push_content(&mut contents, "user", parts)?;
             }
             MessageRole::Assistant => {
-                let assistant = encode_assistant_message(message, scope, model)?;
+                let assistant = encode_assistant_message(message, scope, model, inline_media)?;
                 push_content(&mut contents, "model", assistant.parts)?;
                 preceding_calls = Some(assistant.calls);
             }
@@ -703,6 +766,7 @@ fn encode_assistant_message<'a>(
     message: &'a Message,
     scope: &ProviderScope,
     model: &ModelId,
+    inline_media: &mut InlineMedia,
 ) -> Result<AssistantTurn<'a>, Error> {
     let mut assistant = AssistantTurn::default();
     let mut suppressed = BTreeSet::new();
@@ -797,7 +861,7 @@ fn encode_assistant_message<'a>(
         let wire = match part.content() {
             ContentPart::Text { text } => json!({"text": text}),
             ContentPart::Reasoning { text } => json!({"text": text, "thought": true}),
-            ContentPart::Media(media) => encode_media(media)?,
+            ContentPart::Media(media) => encode_media(media, inline_media)?,
             ContentPart::ToolCall(call) => {
                 if !call.arguments().is_object() {
                     return Err(Error::new(
@@ -856,7 +920,12 @@ fn validate_replay_item(
     Ok(())
 }
 
-fn encode_media(media: &MediaPart) -> Result<Value, Error> {
+enum InlineMedia {
+    Base64,
+    Measure(usize),
+}
+
+fn encode_media(media: &MediaPart, inline_media: &mut InlineMedia) -> Result<Value, Error> {
     if media.name.is_some() {
         return Err(Error::new(
             ErrorKind::Unsupported,
@@ -877,10 +946,17 @@ fn encode_media(media: &MediaPart) -> Result<Value, Error> {
                     "Gemini inline media violated the protocol media limit",
                 ));
             }
+            let data = match inline_media {
+                InlineMedia::Base64 => base64::engine::general_purpose::STANDARD.encode(bytes),
+                InlineMedia::Measure(encoded_bytes) => {
+                    *encoded_bytes = encoded_bytes.saturating_add(bytes.len().div_ceil(3) * 4);
+                    String::new()
+                }
+            };
             Ok(json!({
                 "inlineData": {
                     "mimeType": media.media_type,
-                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                    "data": data,
                 }
             }))
         }
@@ -1026,7 +1102,10 @@ fn encode_tools(
             if let Some(description) = tool.description().filter(|text| !text.trim().is_empty()) {
                 declaration.insert("description".to_string(), Value::from(description));
             }
-            declaration.insert("parameters".to_string(), tool.input_schema().clone());
+            declaration.insert(
+                "parametersJsonSchema".to_string(),
+                tool.input_schema().clone(),
+            );
             Ok(Value::Object(declaration))
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -1073,17 +1152,65 @@ fn encode_tool_config(
     Ok((!config.is_empty()).then_some(Value::Object(config)))
 }
 
-fn grounding_citations(metadata: Option<&Value>) -> impl Iterator<Item = Citation> {
+fn validate_grounding_indices(metadata: &Value) -> Result<(), Error> {
+    if !metadata.is_object() {
+        return Err(Error::protocol_violation(
+            "Gemini grounding metadata was not an object",
+        ));
+    }
+    let chunk_count = grounding_array(metadata, "groundingChunks")?.len();
+    for support in grounding_array(metadata, "groundingSupports")? {
+        if !support.is_object() {
+            return Err(Error::protocol_violation(
+                "Gemini grounding support was not an object",
+            ));
+        }
+        if grounding_array(support, "groundingChunkIndices")?
+            .iter()
+            .any(|index| {
+                index
+                    .as_u64()
+                    .is_none_or(|index| index >= chunk_count as u64)
+            })
+        {
+            return Err(Error::protocol_violation(
+                "Gemini grounding support contained an invalid grounding chunk index",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn grounding_array<'a>(parent: &'a Value, field: &str) -> Result<&'a [Value], Error> {
+    match parent.get(field) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(values)) => Ok(values),
+        _ => Err(Error::protocol_violation(
+            "Gemini grounding metadata contained an invalid array",
+        )),
+    }
+}
+
+fn grounding_citations(metadata: &Value) -> impl Iterator<Item = Citation> {
     let mut seen = HashSet::new();
     metadata
-        .and_then(|value| value.get("groundingChunks"))
+        .get("groundingChunks")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .enumerate()
         .filter_map(move |(index, chunk)| {
-            let web = chunk.get("web")?;
-            let uri = web.get("uri")?.as_str()?;
+            let (kind, source) = chunk
+                .get("web")
+                .and_then(Value::as_object)
+                .map(|web| ("web", web))
+                .or_else(|| {
+                    chunk
+                        .get("maps")
+                        .and_then(Value::as_object)
+                        .map(|maps| ("maps", maps))
+                })?;
+            let uri = source.get("uri")?.as_str()?;
             if !valid_bounded_text(uri, MAX_GROUNDING_URI_BYTES)
                 || uri.chars().any(char::is_whitespace)
                 || !["https://", "http://"].iter().any(|prefix| {
@@ -1094,12 +1221,12 @@ fn grounding_citations(metadata: Option<&Value>) -> impl Iterator<Item = Citatio
             {
                 return None;
             }
-            let title = web
+            let title = source
                 .get("title")
                 .and_then(Value::as_str)
                 .filter(|title| valid_bounded_text(title, MAX_METADATA_TEXT_BYTES));
             Some(Citation {
-                source_id: format!("gemini-grounding-web-{index}"),
+                source_id: format!("gemini-grounding-{kind}-{index}"),
                 title: title.map(str::to_owned),
                 url: Some(uri.to_owned()),
                 start: None,
@@ -1107,7 +1234,6 @@ fn grounding_citations(metadata: Option<&Value>) -> impl Iterator<Item = Citatio
                 provider: BTreeMap::new(),
             })
         })
-        .take(MAX_GROUNDING_CITATIONS)
 }
 
 pub(crate) fn project_response_value(
@@ -1204,9 +1330,10 @@ pub(crate) fn project_response_value(
             "google.generate_content.candidate",
             Some(&metadata),
         )?;
-        projected.extend(
-            grounding_citations(candidate.grounding_metadata.as_ref()).map(ContentPart::Citation),
-        );
+        if let Some(grounding) = &candidate.grounding_metadata {
+            validate_grounding_indices(grounding)?;
+            projected.extend(grounding_citations(grounding).map(ContentPart::Citation));
+        }
         (terminal, projected, warnings)
     } else if prompt_block_reason(wire.prompt_feedback.as_ref())?.is_some() {
         (
@@ -1810,20 +1937,38 @@ fn ensure_encoded_value_limit(
     maximum: usize,
     message: &'static str,
 ) -> Result<(), Error> {
-    let length = serde_json::to_vec(value)
-        .map_err(|source| {
-            Error::new(
-                ErrorKind::Internal,
-                "Gemini protocol value could not be measured",
-            )
-            .with_source(source)
-        })?
-        .len();
+    let length = encoded_json_size(value).map_err(|source| {
+        Error::new(
+            ErrorKind::Internal,
+            "Gemini protocol value could not be measured",
+        )
+        .with_source(source)
+    })?;
     if length > maximum {
         Err(Error::new(ErrorKind::ResponseLimit, message))
     } else {
         Ok(())
     }
+}
+
+pub(super) fn encoded_json_size(value: &impl Serialize) -> Result<usize, serde_json::Error> {
+    #[derive(Default)]
+    struct ByteCounter(usize);
+
+    impl Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2013,7 +2158,7 @@ mod tests {
             assert_eq!(
                 body["tools"],
                 json!([
-                    {"functionDeclarations": [{"name": "lookup", "parameters": {"type": "object"}}]},
+                    {"functionDeclarations": [{"name": "lookup", "parametersJsonSchema": {"type": "object"}}]},
                     {"googleSearch": {}}, {"codeExecution": {}}, {"urlContext": {}}, {"googleMaps": {"enableWidget": true}}
                 ])
             );
@@ -2148,19 +2293,20 @@ mod tests {
     }
 
     #[test]
-    fn grounding_projects_bounded_web_citations_and_retains_native_metadata() {
+    fn grounding_projects_citable_web_and_maps_uris_and_retains_native_metadata() {
         let model = ModelId::new("future-id").unwrap();
         let mut chunks = vec![
             json!({"web": {"uri": "https://example.test/first", "title": "First"}}),
             json!({"web": {"uri": "https://example.test/first", "title": "Repeated"}}),
-            json!({"maps": {"uri": "https://example.test/map"}}),
+            json!({"web": null, "maps": {"uri": "https://example.test/map", "title": "Place", "placeId": "places/123"}}),
+            json!({"maps": {"placeId": "places/456"}}),
             json!({"web": {"uri": "javascript:ignored"}}),
             json!({"web": {"uri": format!("https://example.test/{}", "a".repeat(MAX_GROUNDING_URI_BYTES))}}),
             json!({"web": {"uri": "https://example.test/missing-title"}}),
             json!({"web": {"uri": "https://example.test/long-title", "title": "t".repeat(MAX_METADATA_TEXT_BYTES + 1)}}),
         ];
         chunks.extend(
-            (0..MAX_GROUNDING_CITATIONS)
+            (0..129)
                 .map(|index| json!({ "web": {"uri": format!("https://example.test/{index}")} })),
         );
         let metadata = json!({"groundingChunks": chunks, "groundingSupports": [{"groundingChunkIndices": [0]}], "future": {"value": true}});
@@ -2176,22 +2322,22 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(citations.len(), MAX_GROUNDING_CITATIONS);
+        assert_eq!(citations.len(), 133);
         assert_eq!(citations[0].title.as_deref(), Some("First"));
         assert_eq!(
             citations[0].url.as_deref(),
             Some("https://example.test/first")
         );
         assert_eq!(citations[0].source_id, "gemini-grounding-web-0");
+        assert_eq!(citations[1].source_id, "gemini-grounding-maps-2");
+        assert_eq!(citations[1].url(), Some("https://example.test/map"));
+        assert_eq!(citations[1].title.as_deref(), Some("Place"));
         assert_eq!(
-            citations[1].url.as_deref(),
+            citations[2].url(),
             Some("https://example.test/missing-title")
         );
-        assert_eq!(
-            citations[2].url.as_deref(),
-            Some("https://example.test/long-title")
-        );
-        assert!(citations[1].title.is_none() && citations[2].title.is_none());
+        assert_eq!(citations[3].url(), Some("https://example.test/long-title"));
+        assert!(citations[2].title.is_none() && citations[3].title.is_none());
         assert_eq!(
             response.provider_metadata()["google.generate_content.candidate"]["groundingMetadata"],
             metadata
@@ -2584,7 +2730,11 @@ mod tests {
     #[test]
     fn descriptions_are_optional_and_parameter_schemas_must_be_objects() {
         let model = ModelId::new("gemini-3.6-flash").unwrap();
-        let schema = json!({"type": "object", "properties": {"key": {"type": "string"}}});
+        let schema = json!({
+            "type": "object",
+            "properties": {"key": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
+            "additionalProperties": false,
+        });
         let encode = |tool| {
             encode_language_request(
                 &LanguageRequest::new(vec![Message::user("lookup x")]).with_tools([tool]),
@@ -2598,7 +2748,7 @@ mod tests {
             assert_eq!(
                 encode(tool).unwrap()["tools"],
                 json!([{
-                    "functionDeclarations": [{"name": "lookup", "parameters": schema}]
+                    "functionDeclarations": [{"name": "lookup", "parametersJsonSchema": schema}]
                 }])
             );
         }
