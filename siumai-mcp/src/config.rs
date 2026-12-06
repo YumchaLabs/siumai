@@ -215,7 +215,7 @@ impl McpClientConfig {
         self
     }
 
-    /// Select Direct or one explicit trusted CONNECT route for Streamable HTTP MCP.
+    /// Select SystemProxy (default), Direct, or one explicit trusted CONNECT route for Streamable HTTP MCP.
     ///
     /// This changes network reachability only. MCP endpoint policy, bearer
     /// authentication, message limits, session lifecycle, and replay behavior
@@ -274,10 +274,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_route_defaults_to_direct_and_can_be_replaced_explicitly() {
+    fn http_route_defaults_to_system_proxy_and_can_be_replaced_explicitly() {
         let config = McpClientConfig::default();
         assert!(matches!(
             config.http_transport_route(),
+            HttpTransportRoute::SystemProxy
+        ));
+
+        let direct = config
+            .clone()
+            .with_http_transport_route(HttpTransportRoute::Direct);
+        assert!(matches!(
+            direct.http_transport_route(),
             HttpTransportRoute::Direct
         ));
 

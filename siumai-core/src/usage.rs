@@ -121,11 +121,12 @@ impl Usage {
     /// Return known non-cached input tokens when both total input and cache read are known.
     pub const fn no_cache_input_tokens(&self) -> UsageValue {
         match (self.input_tokens, self.cache_read_tokens) {
-            (UsageValue::Known(total), UsageValue::Known(cached)) => match total.checked_sub(cached)
-            {
-                Some(value) => UsageValue::Known(value),
-                None => UsageValue::Unknown,
-            },
+            (UsageValue::Known(total), UsageValue::Known(cached)) => {
+                match total.checked_sub(cached) {
+                    Some(value) => UsageValue::Known(value),
+                    None => UsageValue::Unknown,
+                }
+            }
             _ => UsageValue::Unknown,
         }
     }

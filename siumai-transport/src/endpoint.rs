@@ -315,6 +315,7 @@ impl EndpointConfig {
         Ok(url)
     }
 
+    #[cfg(any(test, feature = "websocket"))]
     pub(crate) async fn validated_addresses<R: Resolver + ?Sized>(
         &self,
         resolver: &R,

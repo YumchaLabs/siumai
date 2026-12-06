@@ -7,8 +7,6 @@ use serde_json::Value;
 use siumai_core::{ExecutionOwner, ToolBindingIdentity, ToolCall, ToolResult, ToolSpec};
 use thiserror::Error;
 
-use crate::approval::{ApprovalClaimField, VerifiedApproval};
-
 use super::binding::ToolBinding;
 use super::binding::canonical_arguments_digest;
 
@@ -159,10 +157,6 @@ impl ToolExecutionAttempt {
 
     pub fn get(self) -> u32 {
         self.0
-    }
-
-    pub(crate) fn next(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
     }
 }
 
@@ -370,87 +364,11 @@ impl ToolExecutionRequest {
     pub(crate) fn authorize_host_auto_approved(self) -> AuthorizedToolCall {
         AuthorizedToolCall::new(self, AuthorizationEvidence::HostAutoApproved)
     }
-
-    /// Bind a consumed external approval to this exact frozen request.
-    pub(crate) fn authorize_verified(
-        self,
-        approval: VerifiedApproval,
-    ) -> Result<AuthorizedToolCall, ToolAuthorizationError> {
-        let claims = approval.claims();
-        require_approval_field(
-            claims.execution_owner() == self.owner(),
-            ApprovalClaimField::ExecutionOwner,
-        )?;
-        require_approval_field(
-            claims.binding_identity() == self.binding_identity(),
-            ApprovalClaimField::BindingIdentity,
-        )?;
-        require_approval_field(
-            claims.tool_call_id() == self.call_id(),
-            ApprovalClaimField::ToolCallId,
-        )?;
-        require_approval_field(
-            claims.canonical_arguments_digest() == self.canonical_arguments_digest(),
-            ApprovalClaimField::CanonicalArgumentsDigest,
-        )?;
-        Ok(AuthorizedToolCall::new(
-            self,
-            AuthorizationEvidence::Verified(Box::new(approval)),
-        ))
-    }
-
-    /// Create the next attempt without changing the frozen binding, call, key,
-    /// or recovery contract.
-    pub(crate) fn next_attempt(
-        &self,
-        certainty: EffectCertainty,
-    ) -> Result<Self, ToolAuthorizationError> {
-        if !self.permits_retry(certainty) {
-            return Err(ToolAuthorizationError::RecoveryNotPermitted {
-                call_id: self.call.id().to_owned(),
-                tool: self.call.name().to_owned(),
-                certainty,
-            });
-        }
-        let attempt =
-            self.attempt
-                .next()
-                .ok_or_else(|| ToolAuthorizationError::AttemptOverflow {
-                    call_id: self.call.id().to_owned(),
-                    tool: self.call.name().to_owned(),
-                })?;
-        let mut next = self.clone();
-        next.attempt = attempt;
-        Ok(next)
-    }
-}
-
-fn require_approval_field(
-    matches: bool,
-    field: ApprovalClaimField,
-) -> Result<(), ToolAuthorizationError> {
-    if matches {
-        Ok(())
-    } else {
-        Err(ToolAuthorizationError::VerifiedApprovalMismatch { field })
-    }
 }
 
 enum AuthorizationEvidence {
     NotRequired,
     HostAutoApproved,
-    Verified(Box<VerifiedApproval>),
-}
-
-impl AuthorizationEvidence {
-    /// Consume the single-use proof exactly when dispatch crosses the trusted
-    /// executor boundary. Verified claims remain owned by the permit until
-    /// this point and cannot be reused to construct another permit.
-    fn consume(self) {
-        if let Self::Verified(approval) = self {
-            let _ = (*approval).into_claims();
-        }
-    }
 }
 
 impl std::fmt::Debug for AuthorizationEvidence {
@@ -458,7 +376,6 @@ impl std::fmt::Debug for AuthorizationEvidence {
         formatter.write_str(match self {
             Self::NotRequired => "NotRequired",
             Self::HostAutoApproved => "HostAutoApproved",
-            Self::Verified(_) => "Verified",
         })
     }
 }
@@ -493,28 +410,17 @@ impl AuthorizedToolCall {
 
     /// Consume the permit and dispatch the already-frozen executor directly.
     pub(crate) async fn dispatch(self) -> Result<ToolResult, ToolExecutionError> {
-        let Self { request, evidence } = self;
-        evidence.consume();
+        let Self { request, .. } = self;
         request.execute().await
     }
 }
 
-/// Failure to authorize or recover a frozen local tool call.
+/// Failure to authorize a frozen local tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub(crate) enum ToolAuthorizationError {
     #[error("tool `{tool}` requires approval before dispatch")]
     ApprovalRequired { call_id: String, tool: String },
-    #[error("verified approval does not match frozen field {field:?}")]
-    VerifiedApprovalMismatch { field: ApprovalClaimField },
-    #[error("tool `{tool}` cannot recover from effect certainty {certainty:?}")]
-    RecoveryNotPermitted {
-        call_id: String,
-        tool: String,
-        certainty: EffectCertainty,
-    },
-    #[error("tool `{tool}` execution attempt overflowed")]
-    AttemptOverflow { call_id: String, tool: String },
 }
 
 /// Failure to resolve, validate, or dispatch a local tool call.

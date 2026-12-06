@@ -12,8 +12,6 @@ use siumai_core::{
 };
 
 use crate::provider_deferred::{ProviderDeferredLedger, ProviderDeferredObservation};
-use crate::snapshot::ToolExecutionLog;
-use crate::tool::ToolJournal;
 use crate::{
     BudgetError, BudgetLedger, ModelTarget, ProjectionLoss, ProjectionPolicy, ProjectionScope,
 };
@@ -173,7 +171,7 @@ impl StepRecord {
     }
 }
 
-/// Durable, provider-neutral trace accumulated before a run terminal.
+/// Provider-neutral trace accumulated during a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunReport {
@@ -184,7 +182,6 @@ pub struct RunReport {
     usage: Usage,
     usage_settled: bool,
     budget: BudgetLedger,
-    tool_journal: ToolJournal,
     provider_deferred: ProviderDeferredLedger,
 }
 
@@ -198,7 +195,6 @@ impl RunReport {
             usage: Usage::default(),
             usage_settled: false,
             budget: BudgetLedger::default(),
-            tool_journal: ToolJournal::default(),
             provider_deferred: ProviderDeferredLedger::default(),
         }
     }
@@ -231,16 +227,8 @@ impl RunReport {
         &self.usage
     }
 
-    pub(crate) fn usage_is_settled(&self) -> bool {
-        self.usage_settled
-    }
-
     pub fn budget(&self) -> &BudgetLedger {
         &self.budget
-    }
-
-    pub fn execution_log(&self) -> &ToolExecutionLog {
-        self.tool_journal.view()
     }
 
     pub fn provider_deferred(&self) -> &[ProviderDeferredObservation] {
@@ -278,18 +266,6 @@ impl RunReport {
 
     pub(crate) fn budget_mut(&mut self) -> &mut BudgetLedger {
         &mut self.budget
-    }
-
-    pub(crate) fn tool_journal(&self) -> &ToolJournal {
-        &self.tool_journal
-    }
-
-    pub(crate) fn tool_journal_mut(&mut self) -> &mut ToolJournal {
-        &mut self.tool_journal
-    }
-
-    pub(crate) fn replace_tool_journal(&mut self, journal: ToolJournal) {
-        self.tool_journal = journal;
     }
 
     pub(crate) fn provider_deferred_ledger(&self) -> &ProviderDeferredLedger {

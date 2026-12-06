@@ -1,8 +1,7 @@
 //! Runtime-owned provider-deferred continuation state.
 //!
-//! Provider-deferred observations are not durable merely because they were
-//! seen on an established stream. A model call stages them here and only an
-//! authoritative completed terminal may commit the staged batch.
+//! Provider-deferred observations are staged during a model call and committed
+//! only when an authoritative completed terminal arrives.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -12,10 +11,8 @@ use siumai_core::{OpaqueProviderItem, ProviderScope};
 use thiserror::Error;
 
 use crate::ModelTarget;
-use crate::snapshot::ProviderStateSnapshot;
 
 const MAX_CORRELATION_ID_BYTES: usize = 1_024;
-const PROVIDER_STATE_ENCODING: &str = "application/json";
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ProviderDeferredKey {
@@ -37,29 +34,9 @@ impl ProviderDeferredKey {
             observation.correlation_id.clone(),
         )
     }
-
-    pub(crate) fn correlation_id(&self) -> &str {
-        &self.correlation_id
-    }
-
-    fn namespace(&self) -> Result<String, ProviderDeferredError> {
-        let protocol = self
-            .scope
-            .protocol()
-            .ok_or(ProviderDeferredError::MissingProtocol)?;
-        Ok(format!(
-            "provider-deferred:{}:{protocol}",
-            self.scope.provider_id()
-        ))
-    }
 }
 
-/// One provider-deferred observation retained in a durable run report.
-///
-/// Serialized snapshots are sensitive replay state and retain the exact
-/// correlation identity and provider payload. Default diagnostics expose only
-/// structure. A resolved observation remains in the ledger as monotonic proof
-/// that the same key cannot be reopened by a later snapshot.
+/// One provider-deferred observation retained in a run report.
 #[derive(Clone, PartialEq, Serialize)]
 pub struct ProviderDeferredObservation {
     correlation_id: String,
@@ -120,50 +97,27 @@ impl fmt::Debug for ProviderDeferredObservation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ProviderDeferredObservation")
-            .field("correlation_id", &"<redacted>")
-            .field("item", &self.item)
+            .field("scope", self.item.provenance().scope())
             .field("resolved", &self.resolved)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum ProviderDeferredError {
-    #[error("provider-deferred correlation identifier is invalid")]
+    #[error("provider-deferred correlation id is empty, untrimmed, or exceeds limit")]
     InvalidCorrelationId,
-    #[error("provider-deferred observation scope does not match the active model target")]
+    #[error("provider-deferred observation scope does not match active model scope")]
     ScopeMismatch,
-    #[error("provider-deferred replay scope requires a protocol identity")]
-    MissingProtocol,
-    #[error("a resolved provider-deferred key cannot be observed again")]
-    ResolvedKeyReopened,
-    #[error("provider-deferred state could not be encoded for a durable checkpoint")]
-    Encoding,
-    #[error("provider-deferred durable keys must be unique")]
+    #[error("provider-deferred ledger contains duplicate correlation key")]
     DuplicateKey,
+    #[error("provider-deferred key cannot be reopened after resolution")]
+    ResolvedKeyReopened,
 }
 
-/// Monotonic provider-owned continuation ledger.
-#[derive(Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub(crate) struct ProviderDeferredLedger {
     observations: Vec<ProviderDeferredObservation>,
-}
-
-impl fmt::Debug for ProviderDeferredLedger {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ProviderDeferredLedger")
-            .field("observations", &self.observations.len())
-            .field(
-                "pending",
-                &self
-                    .observations
-                    .iter()
-                    .filter(|observation| !observation.resolved)
-                    .count(),
-            )
-            .finish()
-    }
 }
 
 #[derive(Deserialize)]
@@ -200,59 +154,11 @@ impl ProviderDeferredLedger {
         }
     }
 
-    pub(crate) fn has_unresolved(&self) -> bool {
+    pub(crate) fn pending_count(&self, scope: &ProviderScope) -> usize {
         self.observations
             .iter()
-            .any(|observation| !observation.resolved)
-    }
-
-    pub(crate) fn pending_projection(
-        &self,
-        scope: &ProviderScope,
-    ) -> Result<Vec<ProviderStateSnapshot>, ProviderDeferredError> {
-        self.observations
-            .iter()
-            .filter(|observation| {
-                !observation.resolved && observation.item.provenance().scope() == scope
-            })
-            .map(provider_state_from_observation)
-            .collect()
-    }
-
-    pub(crate) fn validate_pending_projection(
-        &self,
-        scope: &ProviderScope,
-        actual: &[ProviderStateSnapshot],
-    ) -> Result<(), ProviderDeferredError> {
-        if self.observations.iter().any(|observation| {
-            !observation.resolved && observation.item.provenance().scope() != scope
-        }) {
-            return Err(ProviderDeferredError::ScopeMismatch);
-        }
-        let expected = self.pending_projection(scope)?;
-        if expected == actual {
-            Ok(())
-        } else {
-            Err(ProviderDeferredError::Encoding)
-        }
-    }
-
-    pub(crate) fn validate_successor(&self, successor: &Self) -> bool {
-        successor.observations.len() >= self.observations.len()
-            && self
-                .observations
-                .iter()
-                .zip(&successor.observations)
-                .all(|(previous, next)| {
-                    if previous.key() != next.key() {
-                        return false;
-                    }
-                    if previous.resolved {
-                        previous == next
-                    } else {
-                        true
-                    }
-                })
+            .filter(|obs| !obs.resolved && obs.item.provenance().scope() == scope)
+            .count()
     }
 
     fn validate(&self) -> Result<(), ProviderDeferredError> {
@@ -370,12 +276,12 @@ impl ProviderDeferredStep {
             }
         }
         ledger.validate()?;
-        let pending = ledger.pending_projection(&self.target_scope)?;
+        let pending_count = ledger.pending_count(&self.target_scope);
         Ok(ProviderDeferredCommit {
             ledger,
             step: self.step,
             target_scope: self.target_scope,
-            pending,
+            pending_count,
         })
     }
 }
@@ -385,45 +291,18 @@ pub(crate) struct ProviderDeferredCommit {
     ledger: ProviderDeferredLedger,
     step: u32,
     target_scope: ProviderScope,
-    pending: Vec<ProviderStateSnapshot>,
+    pending_count: usize,
 }
 
 impl ProviderDeferredCommit {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        ProviderDeferredLedger,
-        u32,
-        ProviderScope,
-        Vec<ProviderStateSnapshot>,
-    ) {
-        (self.ledger, self.step, self.target_scope, self.pending)
+    pub(crate) fn into_parts(self) -> (ProviderDeferredLedger, u32, ProviderScope, usize) {
+        (
+            self.ledger,
+            self.step,
+            self.target_scope,
+            self.pending_count,
+        )
     }
-
-    #[cfg(test)]
-    pub(crate) fn into_ledger(self) -> ProviderDeferredLedger {
-        self.ledger
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending(&self) -> &[ProviderStateSnapshot] {
-        &self.pending
-    }
-}
-
-fn provider_state_from_observation(
-    observation: &ProviderDeferredObservation,
-) -> Result<ProviderStateSnapshot, ProviderDeferredError> {
-    let key = observation.key();
-    let payload =
-        serde_json::to_vec(&observation.item).map_err(|_| ProviderDeferredError::Encoding)?;
-    Ok(ProviderStateSnapshot::new(
-        key.namespace()?,
-        observation.item.provenance().scope().clone(),
-        key.correlation_id().to_string(),
-        PROVIDER_STATE_ENCODING.to_string(),
-        payload,
-    ))
 }
 
 fn validate_correlation_id(value: &str) -> Result<(), ProviderDeferredError> {
@@ -435,126 +314,4 @@ fn validate_correlation_id(value: &str) -> Result<(), ProviderDeferredError> {
         return Err(ProviderDeferredError::InvalidCorrelationId);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-    use siumai_core::{
-        ApiModeId, ModelDescriptor, ModelFamily, ModelId, PlatformId, ProtocolId, ProviderId,
-        ProviderProvenance, ReplayDomain, ReplayDomainId,
-    };
-
-    use super::*;
-
-    fn target(scope_suffix: &str) -> ModelTarget {
-        let descriptor = ModelDescriptor::new(
-            ProviderId::new("provider").unwrap(),
-            ModelId::new("model").unwrap(),
-            ModelFamily::Language,
-        )
-        .with_platform(PlatformId::new(format!("platform-{scope_suffix}")).unwrap())
-        .with_protocol(ProtocolId::new("protocol").unwrap())
-        .with_api_mode(ApiModeId::new("responses").unwrap())
-        .with_replay_domain(ReplayDomain::custom(
-            ReplayDomainId::new(format!("domain-{scope_suffix}")).unwrap(),
-        ));
-        ModelTarget::new(descriptor.provider().clone(), descriptor.model().clone())
-            .with_platform(descriptor.scope().platform().unwrap().clone())
-            .with_protocol(descriptor.scope().protocol().unwrap().clone())
-            .with_api_mode(descriptor.scope().api_mode().unwrap().clone())
-            .with_replay_domain(descriptor.scope().replay_domain().unwrap().clone())
-    }
-
-    fn item(target: &ModelTarget, status: &str) -> OpaqueProviderItem {
-        OpaqueProviderItem::new(
-            ProviderProvenance::from_scope(target.scope(), target.model().clone()).unwrap(),
-            "provider.deferred",
-            json!({ "status": status }),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn ordered_upsert_and_resolution_are_monotonic() {
-        let target = target("a");
-        let ledger = ProviderDeferredLedger::default();
-        let mut step = ledger.begin_step(0, &target);
-        step.observe("a", &item(&target, "queued"));
-        step.observe("b", &item(&target, "queued"));
-        step.observe("a", &item(&target, "in_progress"));
-        step.resolve_provider_result("a");
-        let commit = step.finish_completed(&ledger).unwrap();
-        let observations = commit.ledger.observations();
-        assert_eq!(observations.len(), 2);
-        assert_eq!(observations[0].correlation_id(), "a");
-        assert_eq!(observations[0].item().data()["status"], "in_progress");
-        assert!(observations[0].is_resolved());
-        assert_eq!(observations[1].correlation_id(), "b");
-        assert!(!observations[1].is_resolved());
-        assert_eq!(commit.pending().len(), 1);
-    }
-
-    #[test]
-    fn resolving_an_unknown_key_does_not_resolve_a_later_observation() {
-        let target = target("a");
-        let ledger = ProviderDeferredLedger::default();
-        let mut step = ledger.begin_step(0, &target);
-        step.resolve_provider_result("state");
-        step.observe("state", &item(&target, "queued"));
-
-        // A resolution only has authority over state present when it arrives;
-        // it cannot resolve a later observation for the same key.
-        let commit = step.finish_completed(&ledger).unwrap();
-        let observation = &commit.ledger.observations()[0];
-        assert_eq!(observation.correlation_id(), "state");
-        assert!(!observation.is_resolved());
-        assert_eq!(commit.pending().len(), 1);
-    }
-
-    #[test]
-    fn same_step_observation_after_resolution_fails_closed() {
-        let target = target("a");
-        let ledger = ProviderDeferredLedger::default();
-        let mut step = ledger.begin_step(0, &target);
-        step.observe("state", &item(&target, "queued"));
-        step.resolve_provider_result("state");
-        step.observe("state", &item(&target, "reopened"));
-
-        assert_eq!(
-            step.finish_completed(&ledger).unwrap_err(),
-            ProviderDeferredError::ResolvedKeyReopened
-        );
-    }
-
-    #[test]
-    fn exact_scope_keeps_equal_correlations_distinct() {
-        let first = target("a");
-        let second = target("b");
-        let mut ledger = ProviderDeferredLedger::default();
-        ledger
-            .apply_observation("shared".to_string(), item(&first, "queued"))
-            .unwrap();
-        ledger
-            .apply_observation("shared".to_string(), item(&second, "queued"))
-            .unwrap();
-        assert_eq!(ledger.observations().len(), 2);
-    }
-
-    #[test]
-    fn resolved_keys_cannot_reopen() {
-        let target = target("a");
-        let mut first = ProviderDeferredLedger::default().begin_step(0, &target);
-        first.observe("state", &item(&target, "queued"));
-        first.resolve_provider_result("state");
-        let base = ProviderDeferredLedger::default();
-        let committed = first.finish_completed(&base).unwrap().into_ledger();
-
-        let mut next = committed.begin_step(1, &target);
-        next.observe("state", &item(&target, "reopened"));
-        assert_eq!(
-            next.finish_completed(&committed).unwrap_err(),
-            ProviderDeferredError::ResolvedKeyReopened
-        );
-    }
 }

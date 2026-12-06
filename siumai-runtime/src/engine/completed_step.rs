@@ -9,10 +9,8 @@ use siumai_core::{
 };
 
 use crate::provider_deferred::{ProviderDeferredCommit, ProviderDeferredLedger};
-use crate::snapshot::{PreparedToolSnapshot, ProviderStateSnapshot};
 use crate::tool::{
-    ApprovalDecider, ApprovalDecision, ApprovalPolicy, ApprovalRequest, ToolExecutionError,
-    ToolJournal, ToolJournalError, ToolSet,
+    ApprovalDecider, ApprovalDecision, ApprovalPolicy, ApprovalRequest, ToolExecutionError, ToolSet,
 };
 use crate::tool_loop::{ToolOutcomeAction, ToolOutcomePolicy};
 use crate::{BudgetError, BudgetLedger, ModelTarget, RunBudget, RunEvent, RunTimeoutKind};
@@ -26,10 +24,8 @@ pub(super) struct CompletedStepPlan {
     pub(super) response: LanguageResponse,
     pub(super) assistant_message: Option<Message>,
     pub(super) budget: BudgetLedger,
-    pub(super) journal: Option<ToolJournal>,
     pub(super) provider_ledger: ProviderDeferredLedger,
-    pub(super) provider_pending: Vec<ProviderStateSnapshot>,
-    pub(super) prepared: Vec<PreparedToolSnapshot>,
+    pub(super) provider_pending_count: usize,
     pub(super) requests: Vec<IndexedAuthorizedCall>,
     pub(super) immediate_results: Vec<IndexedResult>,
     pub(super) pending_approvals: Vec<PendingApprovalCall>,
@@ -47,7 +43,6 @@ pub(super) struct CompletedStepContext<'a> {
     pub(super) deadline: Instant,
     pub(super) budget_limits: &'a RunBudget,
     pub(super) current_budget: &'a BudgetLedger,
-    pub(super) current_journal: &'a ToolJournal,
     pub(super) outcome_policy: ToolOutcomePolicy,
 }
 
@@ -73,18 +68,15 @@ pub(super) async fn plan_completed_step(
         deadline,
         budget_limits,
         current_budget,
-        current_journal,
         outcome_policy,
     } = context;
-    let (provider_ledger, provider_step, provider_scope, provider_pending) =
+    let (provider_ledger, provider_step, provider_scope, provider_pending_count) =
         provider_commit.into_parts();
     debug_assert_eq!(provider_step, step);
     debug_assert_eq!(&provider_scope, target.scope());
 
     let assistant_message = response.project_assistant_history().into_message();
     let mut budget = current_budget.clone();
-    let mut journal = None;
-    let mut prepared = Vec::new();
     let mut requests = Vec::new();
     let mut immediate_results = Vec::new();
     let mut pending_approvals = Vec::new();
@@ -96,10 +88,8 @@ pub(super) async fn plan_completed_step(
             response,
             assistant_message,
             budget,
-            journal,
             provider_ledger,
-            provider_pending,
-            prepared,
+            provider_pending_count,
             requests,
             immediate_results,
             pending_approvals,
@@ -119,8 +109,6 @@ pub(super) async fn plan_completed_step(
     let mut call_ids = BTreeSet::new();
     let mut resolved = Vec::with_capacity(calls.len());
 
-    // Resolve and validate the whole local-call batch before requesting any
-    // approval or writing a durable journal event.
     for (ordinal, call) in calls.into_iter().enumerate() {
         if !call_ids.insert(call.id().to_string()) {
             return Err(CompletedStepPlanningError::Failed(Error::new(
@@ -166,10 +154,8 @@ pub(super) async fn plan_completed_step(
             response,
             assistant_message,
             budget,
-            journal,
             provider_ledger,
-            provider_pending,
-            prepared,
+            provider_pending_count,
             requests,
             immediate_results,
             pending_approvals,
@@ -186,10 +172,6 @@ pub(super) async fn plan_completed_step(
         budget
             .charge_tool_call(argument_bytes, budget_limits)
             .map_err(CompletedStepPlanningError::Budget)?;
-        let prepared_tool = staged_journal(&mut journal, current_journal)
-            .prepare(step, ordinal, &request)
-            .map_err(planning_journal_error)?;
-        prepared.push(prepared_tool);
         events.push(RunEvent::ToolPrepared {
             step,
             ordinal,
@@ -229,9 +211,6 @@ pub(super) async fn plan_completed_step(
                             },
                         };
                         charge_result(&mut budget, budget_limits, &result)?;
-                        staged_journal(&mut journal, current_journal)
-                            .complete(&request, &result)
-                            .map_err(planning_journal_error)?;
                         events.push(RunEvent::ToolCompleted {
                             step,
                             ordinal,
@@ -273,10 +252,8 @@ pub(super) async fn plan_completed_step(
         response,
         assistant_message,
         budget,
-        journal,
         provider_ledger,
-        provider_pending,
-        prepared,
+        provider_pending_count,
         requests,
         immediate_results,
         pending_approvals,
@@ -285,28 +262,11 @@ pub(super) async fn plan_completed_step(
     })
 }
 
-fn staged_journal<'a>(
-    staged: &'a mut Option<ToolJournal>,
-    current: &ToolJournal,
-) -> &'a mut ToolJournal {
-    staged.get_or_insert_with(|| current.clone())
-}
-
 fn planning_tool_error(error: ToolExecutionError) -> CompletedStepPlanningError {
     CompletedStepPlanningError::Failed(
         Error::new(
             ErrorKind::InvalidInput,
             "completed model step contains invalid local tool work",
-        )
-        .with_source(error),
-    )
-}
-
-fn planning_journal_error(error: ToolJournalError) -> CompletedStepPlanningError {
-    CompletedStepPlanningError::Failed(
-        Error::new(
-            ErrorKind::Internal,
-            "completed model step could not be journaled",
         )
         .with_source(error),
     )

@@ -362,22 +362,12 @@ impl fmt::Display for CatalogFingerprint {
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedVisibleToolCatalog {
     specs: Arc<[ToolSpec]>,
-    fingerprint: CatalogFingerprint,
 }
 
 impl PreparedVisibleToolCatalog {
     pub(crate) fn specs(&self) -> &[ToolSpec] {
         &self.specs
     }
-
-    pub(crate) fn fingerprint(&self) -> &CatalogFingerprint {
-        &self.fingerprint
-    }
-}
-
-pub(crate) enum VisibleToolCatalogSource {
-    Caller(Vec<ToolSpec>),
-    Canonical(Vec<ToolSpec>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -386,8 +376,6 @@ pub(crate) enum VisibleToolCatalogError {
     DuplicateName { name: String },
     #[error("model-visible tool `{name}` conflicts with a trusted local binding")]
     TrustedBindingCollision { name: String },
-    #[error("restored model-visible tool catalog does not contain the exact local binding suffix")]
-    LocalCatalogMismatch,
 }
 
 #[derive(Debug)]
@@ -447,10 +435,6 @@ impl ToolSet {
 
     pub fn fingerprint(&self) -> &CatalogFingerprint {
         &self.inner.fingerprint
-    }
-
-    fn fingerprint_visible_catalog(&self, specs: &[ToolSpec]) -> CatalogFingerprint {
-        catalog_fingerprint(specs, self.inner.bindings.values())
     }
 
     /// Resolve a validated local call and freeze the exact selected binding.
@@ -542,14 +526,9 @@ impl ToolSetBuilder {
 }
 
 pub(crate) fn prepare_visible_tool_catalog(
-    source: VisibleToolCatalogSource,
+    mut specs: Vec<ToolSpec>,
     tools: &ToolSet,
 ) -> Result<PreparedVisibleToolCatalog, VisibleToolCatalogError> {
-    let (mut specs, restored) = match source {
-        VisibleToolCatalogSource::Caller(specs) => (specs, false),
-        VisibleToolCatalogSource::Canonical(specs) => (specs, true),
-    };
-
     let mut names = BTreeSet::new();
     for spec in &specs {
         if !names.insert(spec.name()) {
@@ -559,26 +538,18 @@ pub(crate) fn prepare_visible_tool_catalog(
         }
     }
 
-    if restored {
-        if !specs.ends_with(tools.specs()) {
-            return Err(VisibleToolCatalogError::LocalCatalogMismatch);
+    for spec in tools.specs() {
+        if names.contains(spec.name()) {
+            return Err(VisibleToolCatalogError::TrustedBindingCollision {
+                name: spec.name().to_owned(),
+            });
         }
-    } else {
-        for spec in tools.specs() {
-            if names.contains(spec.name()) {
-                return Err(VisibleToolCatalogError::TrustedBindingCollision {
-                    name: spec.name().to_owned(),
-                });
-            }
-        }
-        drop(names);
-        specs.extend_from_slice(tools.specs());
     }
+    drop(names);
+    specs.extend_from_slice(tools.specs());
 
-    let fingerprint = tools.fingerprint_visible_catalog(&specs);
     Ok(PreparedVisibleToolCatalog {
         specs: specs.into(),
-        fingerprint,
     })
 }
 

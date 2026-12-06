@@ -223,8 +223,10 @@ impl BoundedHttpClient {
         let mut builder = builder
             .redirect(redirect::Policy::none())
             .referer(false)
-            .no_proxy()
             .retry(reqwest::retry::never());
+        if !matches!(route, HttpTransportRoute::SystemProxy) {
+            builder = builder.no_proxy();
+        }
         if let Some(endpoint) = &network_endpoint {
             builder = builder.dns_resolver(McpGuardedDnsResolver {
                 endpoint: endpoint.clone(),

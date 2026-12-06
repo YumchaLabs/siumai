@@ -314,7 +314,8 @@ impl LanguageModelMiddleware for DefaultSettingsMiddleware {
         if request.generation.top_p.is_none() {
             request.generation.top_p = self.generation.top_p;
         }
-        if request.generation.stop_sequences.is_empty() && !self.generation.stop_sequences.is_empty()
+        if request.generation.stop_sequences.is_empty()
+            && !self.generation.stop_sequences.is_empty()
         {
             request.generation.stop_sequences = self.generation.stop_sequences.clone();
         }
@@ -655,7 +656,10 @@ impl LanguageModelMiddleware for SimulateStreamingMiddleware {
         next: NextStream<'a>,
     ) -> Result<LanguageStream, Error> {
         let cancel = options.cancellation().child();
-        let response = next.run_generate(request, options).await.map_err(Error::from)?;
+        let response = next
+            .run_generate(request, options)
+            .await
+            .map_err(Error::from)?;
         Ok(established_stream(cancel, move |_| {
             async_stream::stream! {
                 yield Ok(LanguageStreamEvent::Started {
@@ -1084,7 +1088,9 @@ mod tests {
             Ok(LanguageResponse::new(
                 crate::LanguageTermination::Completed(LanguageCompletionReason::Stop),
                 vec![ContentPart::Text { text }],
-                Usage::default().with_input_tokens(10).with_output_tokens(20),
+                Usage::default()
+                    .with_input_tokens(10)
+                    .with_output_tokens(20),
             )
             .unwrap())
         }
@@ -1097,34 +1103,37 @@ mod tests {
             let chunks = self.chunks.clone();
             let full = self.response_text.clone();
             let fail = self.fail_stream;
-            Ok(established_stream(options.cancellation().child(), move |_| {
-                async_stream::stream! {
-                    yield Ok(LanguageStreamEvent::TextStart { id: "t0".into() });
-                    for chunk in chunks {
-                        yield Ok(LanguageStreamEvent::TextDelta {
-                            id: "t0".into(),
-                            delta: chunk,
-                        });
-                    }
-                    if fail {
-                        yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                            error: Error::new(ErrorKind::Unavailable, "upstream failed mid-stream"),
-                            partial: None,
+            Ok(established_stream(
+                options.cancellation().child(),
+                move |_| {
+                    async_stream::stream! {
+                        yield Ok(LanguageStreamEvent::TextStart { id: "t0".into() });
+                        for chunk in chunks {
+                            yield Ok(LanguageStreamEvent::TextDelta {
+                                id: "t0".into(),
+                                delta: chunk,
+                            });
+                        }
+                        if fail {
+                            yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                                error: Error::new(ErrorKind::Unavailable, "upstream failed mid-stream"),
+                                partial: None,
+                            }));
+                            return;
+                        }
+                        yield Ok(LanguageStreamEvent::TextEnd { id: "t0".into() });
+                        let resp = LanguageResponse::new(
+                            crate::LanguageTermination::Completed(LanguageCompletionReason::Stop),
+                            vec![ContentPart::Text { text: full }],
+                            Usage::default(),
+                        )
+                        .unwrap();
+                        yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                            response: Box::new(resp),
                         }));
-                        return;
                     }
-                    yield Ok(LanguageStreamEvent::TextEnd { id: "t0".into() });
-                    let resp = LanguageResponse::new(
-                        crate::LanguageTermination::Completed(LanguageCompletionReason::Stop),
-                        vec![ContentPart::Text { text: full }],
-                        Usage::default(),
-                    )
-                    .unwrap();
-                    yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
-                        response: Box::new(resp),
-                    }));
-                }
-            }))
+                },
+            ))
         }
     }
 

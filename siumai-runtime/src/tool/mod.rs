@@ -7,7 +7,6 @@
 mod approval;
 mod binding;
 mod execution;
-mod journal;
 
 pub use approval::{
     ApprovalDecider, ApprovalDecision, ApprovalDecisionError, ApprovalDecisionFuture,
@@ -18,8 +17,7 @@ pub use binding::{
     ToolSetBuilder, canonical_arguments_digest,
 };
 pub(crate) use binding::{
-    PreparedVisibleToolCatalog, VisibleToolCatalogError, VisibleToolCatalogSource,
-    prepare_visible_tool_catalog,
+    PreparedVisibleToolCatalog, VisibleToolCatalogError, prepare_visible_tool_catalog,
 };
 pub(crate) use execution::AuthorizedToolCall;
 pub use execution::{
@@ -28,4 +26,3 @@ pub use execution::{
     ToolExecutionRequest, ToolExecutor, ToolIdempotencyKey, ToolIdempotencyKeyError,
     ToolIdempotencyKeyProvider,
 };
-pub(crate) use journal::{ToolJournal, ToolJournalError};

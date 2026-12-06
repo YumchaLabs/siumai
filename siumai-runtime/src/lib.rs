@@ -2,20 +2,18 @@
 //!
 //! [`Runtime::generate`] and [`Runtime::stream`] perform exactly one model
 //! call. Explicit multi-step tool execution is owned by the runtime's
-//! tool-loop APIs.
+//! tool-loop and high-level SDK APIs.
 
 #![deny(unsafe_code)]
 
 pub mod approval;
 #[cfg(feature = "json-schema")]
 pub mod json_schema;
-pub mod snapshot;
 pub mod tool;
 
 mod agent;
 mod budget;
 mod call;
-mod durable;
 mod engine;
 mod history;
 mod options;
@@ -30,10 +28,6 @@ mod usage;
 
 pub use agent::{Agent, AgentConfigError};
 pub use budget::{BudgetError, BudgetKind, BudgetLedger, RunBudget, RunBudgetBuilder, RunTimeouts};
-pub use durable::{
-    DurableApproval, DurableResume, DurableRun, DurableRunError, DurableToolLoop,
-    IndeterminateRecoveryPolicy,
-};
 pub use history::{
     HistoryProjectionError, ProjectedHistory, ProjectionLocation, ProjectionLoss,
     ProjectionLossReason, ProjectionPolicy, ProjectionScope, ProjectionSeverity, project_history,
@@ -54,9 +48,7 @@ pub use run::{
     IndeterminateEffect, ModelTransitionOutcome, ModelTransitionRecord, RunEvent, RunReport,
     RunStopReason, RunStream, RunTerminal, RunTimeoutKind, StepRecord, SuspensionReason,
 };
-pub use selection::{
-    StepModelContext, StepModelSelector, StepModelSelectorIdentity, VersionedStepModelSelector,
-};
+pub use selection::{StepModelContext, StepModelSelector};
 pub use structured_run::{
     StructuredOutputRunError, StructuredOutputRunResult, StructuredOutputRunner,
 };

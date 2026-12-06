@@ -9,6 +9,8 @@ use futures_util::StreamExt;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 use siumai_core::{CallOptions, Cancellation, Error, ErrorKind};
+#[cfg(feature = "websocket")]
+use siumai_transport::WebSocketEndpoint;
 use siumai_transport::{
     AttemptLoopOutcome, AuthApplier, AuthContext, AuthRefresh, CredentialPatch, CredentialRevision,
     EndpointConfig, EndpointError, EndpointPolicy, HttpTransportRoute, IdempotencyHeader,
@@ -18,8 +20,6 @@ use siumai_transport::{
     ResourceDownloader, ResourceUrl, RetryClassifier, RetryLimit, RetryPolicy, RetryReason,
     TransportConfigError, TransportEvent, TransportLimits, TransportObserver,
 };
-#[cfg(feature = "websocket")]
-use siumai_transport::WebSocketEndpoint;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

@@ -766,7 +766,10 @@ mod redaction_tests {
 
         let dbg = format!("{err:?}");
         let disp = format!("{err}");
-        assert!(!dbg.contains(secret), "Debug leaked raw model payload: {dbg}");
+        assert!(
+            !dbg.contains(secret),
+            "Debug leaked raw model payload: {dbg}"
+        );
         assert!(
             !disp.contains(secret),
             "Display leaked raw model payload: {disp}"
