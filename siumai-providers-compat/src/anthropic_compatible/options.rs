@@ -139,6 +139,15 @@ impl MessagesCallOptions {
         self
     }
 
+    pub(crate) fn set_reasoning(
+        &mut self,
+        thinking: Option<ThinkingConfig>,
+        output_effort: Option<OutputEffort>,
+    ) {
+        self.thinking = thinking;
+        self.output_effort = output_effort;
+    }
+
     pub const fn with_task_budget(mut self, task_budget: TokenTaskBudget) -> Self {
         self.task_budget = Some(task_budget);
         self
@@ -255,6 +264,27 @@ impl MessagesCallOptions {
         Ok(())
     }
 
+    pub(crate) fn suppress_tools(&mut self) {
+        self.mcp_servers = None;
+        if let Some(MessagesContainer::Configured { id, skills }) = &mut self.container
+            && !skills.is_empty()
+        {
+            skills.clear();
+            if id.is_none() {
+                self.container = None;
+            }
+        }
+        for fields in [&mut self.extra, &mut self.raw_body_overlay] {
+            fields.retain(|name, _| !is_tool_option(name));
+            if let Some(container) = fields.get_mut("container").and_then(Value::as_object_mut)
+                && container.remove("skills").is_some()
+                && container.is_empty()
+            {
+                fields.remove("container");
+            }
+        }
+    }
+
     fn apply(&mut self, patch: OptionsPatch) {
         if let Some(metadata) = patch.metadata {
             self.metadata = metadata;
@@ -323,28 +353,27 @@ impl MessagesOptionMerger {
     pub(crate) fn merge_selected(
         &self,
         selection: &ProviderOptionSelection<'_>,
+        tools_disabled: bool,
     ) -> Result<MessagesCallOptions, ProviderOptionError> {
         let mut merged = self.defaults.clone();
-        for options in selection.typed() {
-            self.validate_options(options)?;
-            merged.apply(parse_patch(options)?);
+        for options in selection.typed().chain(selection.raw_override()) {
+            let patch = parse_patch(options, tools_disabled)?;
+            let mut layer = MessagesCallOptions::default();
+            layer.apply(patch.clone());
+            if tools_disabled {
+                layer.suppress_tools();
+            }
+            layer.validate_static()?;
+            merged.apply(patch);
         }
-        if let Some(options) = selection.raw_override() {
-            self.validate_options(options)?;
-            merged.apply(parse_patch(options)?);
+        if tools_disabled {
+            merged.suppress_tools();
         }
         Ok(merged)
     }
-
-    fn validate_options(&self, options: &ProviderOptions) -> Result<(), ProviderOptionError> {
-        let patch = parse_patch(options)?;
-        let mut layer = MessagesCallOptions::default();
-        layer.apply(patch);
-        layer.validate_static()
-    }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct OptionsPatch {
     metadata: Option<Option<MessagesMetadata>>,
     thinking: Option<Option<ThinkingConfig>>,
@@ -363,9 +392,15 @@ struct OptionsPatch {
     raw_body_overlay: BTreeMap<String, Value>,
 }
 
-fn parse_patch(options: &ProviderOptions) -> Result<OptionsPatch, ProviderOptionError> {
+fn parse_patch(
+    options: &ProviderOptions,
+    tools_disabled: bool,
+) -> Result<OptionsPatch, ProviderOptionError> {
     let mut patch = OptionsPatch::default();
     for (name, value) in options.value() {
+        if tools_disabled && is_tool_option(name) {
+            continue;
+        }
         if options.is_raw() {
             validate_body_field(name, name)?;
             insert_extra(&mut patch.raw_body_overlay, name, value)?;
@@ -419,6 +454,9 @@ fn parse_patch(options: &ProviderOptions) -> Result<OptionsPatch, ProviderOption
                     )
                 })?;
                 for (extra_name, extra_value) in object {
+                    if tools_disabled && is_tool_option(extra_name) {
+                        continue;
+                    }
                     validate_body_field(extra_name, extra_name)?;
                     insert_extra(&mut patch.extra, extra_name, extra_value)?;
                 }
@@ -531,6 +569,28 @@ fn validate_body_field(name: &str, path: &str) -> Result<(), ProviderOptionError
     Ok(())
 }
 
+fn is_tool_option(name: &str) -> bool {
+    matches!(
+        compact_name(name).as_str(),
+        "tools"
+            | "toolchoice"
+            | "paralleltoolcalls"
+            | "toolconfig"
+            | "nativetools"
+            | "servertools"
+            | "anthropictool"
+            | "anthropictools"
+            | "mcpservers"
+            | "websearch"
+            | "websearchoptions"
+            | "webfetch"
+            | "bash"
+            | "texteditor"
+            | "computeruse"
+            | "codeexecution"
+    )
+}
+
 fn compact_name(name: &str) -> String {
     name.trim()
         .chars()
@@ -603,7 +663,7 @@ mod tests {
         )
         .expect("raw options");
         let mut options = MessagesCallOptions::new();
-        options.apply(parse_patch(&raw).expect("raw patch"));
+        options.apply(parse_patch(&raw, false).expect("raw patch"));
         let mut body = json!({"model": "future-model", "messages": []});
 
         options
@@ -621,7 +681,7 @@ mod tests {
             json!({"model": "override"}),
         )
         .expect("bounded raw options");
-        assert!(parse_patch(&canonical).is_err());
+        assert!(parse_patch(&canonical, false).is_err());
 
         let nested_secret = ProviderOptions::checked_raw(
             ProviderId::new("anthropic").expect("provider"),
@@ -636,7 +696,7 @@ mod tests {
         )
         .expect("bounded raw options");
         let mut options = MessagesCallOptions::new();
-        options.apply(parse_patch(&nested_secret).expect("nested provider data"));
+        options.apply(parse_patch(&nested_secret, false).expect("nested provider data"));
         let mut body = json!({"model": "future-model", "messages": []});
         options
             .apply_raw_body_overlay(&mut body)
@@ -663,7 +723,7 @@ mod tests {
             json!({"future_feature": {"authorization_token": "raw-overlay-canary"}}),
         )
         .expect("bounded raw options");
-        options.apply(parse_patch(&raw).expect("raw patch"));
+        options.apply(parse_patch(&raw, false).expect("raw patch"));
 
         let debug = format!("{options:?}");
         assert!(debug.contains("extra_field_count: 1"));

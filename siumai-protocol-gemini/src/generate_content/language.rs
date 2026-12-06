@@ -372,65 +372,43 @@ fn encode_generation_config(
         }
         wire.insert("topK".to_string(), Value::from(top_k));
     }
-    if let Some(thinking) = &config.thinking {
-        if thinking.budget.is_some() && thinking.level.is_some() {
-            return Err(Error::new(
-                ErrorKind::Configuration,
-                "Gemini thinking budget and thinking level are mutually exclusive",
+    let mut thinking = config.thinking.unwrap_or_default();
+    if let Some(reasoning) = generation.reasoning {
+        if thinking.budget.is_some() || thinking.level.is_some() {
+            return Err(Error::configuration(
+                "Gemini thinking budget or level conflicts with the unified reasoning effort",
             ));
         }
-        let mut value = Map::new();
-        if let Some(include) = thinking.include_thoughts {
-            value.insert("includeThoughts".to_string(), Value::Bool(include));
-        }
-        if let Some(budget) = thinking.budget {
-            value.insert("thinkingBudget".to_string(), Value::from(budget));
-        }
-        if let Some(level) = thinking.level {
-            value.insert(
-                "thinkingLevel".to_string(),
-                Value::String(level.as_wire().to_string()),
-            );
-        }
-        if !value.is_empty() {
-            wire.insert("thinkingConfig".to_string(), Value::Object(value));
-        }
-    } else if let Some(reasoning) = generation.reasoning {
-        let mut value = Map::new();
-        match reasoning {
-            siumai_core::ReasoningEffort::None => {
-                value.insert("thinkingBudget".to_string(), Value::from(0));
-            }
-            siumai_core::ReasoningEffort::Minimal => {
-                value.insert(
-                    "thinkingLevel".to_string(),
-                    Value::String(GenerateContentThinkingLevel::Minimal.as_wire().to_string()),
-                );
-            }
-            siumai_core::ReasoningEffort::Low => {
-                value.insert(
-                    "thinkingLevel".to_string(),
-                    Value::String(GenerateContentThinkingLevel::Low.as_wire().to_string()),
-                );
-            }
-            siumai_core::ReasoningEffort::Medium => {
-                value.insert(
-                    "thinkingLevel".to_string(),
-                    Value::String(GenerateContentThinkingLevel::Medium.as_wire().to_string()),
-                );
-            }
-            siumai_core::ReasoningEffort::High => {
-                value.insert(
-                    "thinkingLevel".to_string(),
-                    Value::String(GenerateContentThinkingLevel::High.as_wire().to_string()),
-                );
-            }
+        use siumai_core::ReasoningEffort;
+        thinking = match reasoning {
+            ReasoningEffort::None => thinking.with_budget(0),
+            ReasoningEffort::Minimal => thinking.with_level(GenerateContentThinkingLevel::Minimal),
+            ReasoningEffort::Low => thinking.with_level(GenerateContentThinkingLevel::Low),
+            ReasoningEffort::Medium => thinking.with_level(GenerateContentThinkingLevel::Medium),
+            ReasoningEffort::High => thinking.with_level(GenerateContentThinkingLevel::High),
             _ => {
                 return Err(Error::unsupported(
                     "Gemini Generate Content does not define xhigh/max thinking levels",
                 ));
             }
-        }
+        };
+    }
+    if thinking.budget.is_some() && thinking.level.is_some() {
+        return Err(Error::configuration(
+            "Gemini thinking budget and thinking level are mutually exclusive",
+        ));
+    }
+    let mut value = Map::new();
+    if let Some(include) = thinking.include_thoughts {
+        value.insert("includeThoughts".to_string(), Value::Bool(include));
+    }
+    if let Some(budget) = thinking.budget {
+        value.insert("thinkingBudget".to_string(), Value::from(budget));
+    }
+    if let Some(level) = thinking.level {
+        value.insert("thinkingLevel".to_string(), Value::from(level.as_wire()));
+    }
+    if !value.is_empty() {
         wire.insert("thinkingConfig".to_string(), Value::Object(value));
     }
     if let Some(structured) = &request.structured_output {
@@ -1334,7 +1312,13 @@ pub(crate) fn decode_usage(wire: Option<UsageMetadataWire>) -> Result<Usage, Err
         .or(sum_all_modalities(wire.cache_tokens_details.as_deref())?);
     let mut usage = Usage::default()
         .with_input_tokens(wire.prompt_token_count)
+        .with_no_cache_input_tokens(
+            wire.prompt_token_count
+                .zip(cached)
+                .and_then(|(prompt, cached)| prompt.checked_sub(cached)),
+        )
         .with_output_tokens(wire.candidates_token_count)
+        .with_text_output_tokens(wire.candidates_token_count)
         .with_total_tokens(wire.total_token_count)
         .with_reasoning_tokens(wire.thoughts_token_count)
         .with_cache_read_tokens(cached)
@@ -1671,6 +1655,71 @@ mod tests {
             .with_replay_domain(ReplayDomain::official(
                 ReplayDomainId::new("google-gemini-api").unwrap(),
             ))
+    }
+
+    #[test]
+    fn usage_keeps_candidate_and_thought_output_separate() {
+        use siumai_core::UsageValue;
+
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        for (cached, no_cache) in [(Some(4), UsageValue::Known(6)), (None, UsageValue::Unknown)] {
+            let body = serde_json::to_vec(&json!({
+                "candidates": [{
+                    "index": 0,
+                    "content": {"role": "model", "parts": [{"text": "result"}]},
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "cachedContentTokenCount": cached,
+                    "candidatesTokenCount": 20,
+                    "thoughtsTokenCount": 7
+                }
+            }))
+            .unwrap();
+            let decoded = decode_language_response(&body, &scope(), &model).unwrap();
+            let usage = decoded.portable().unwrap().usage();
+            assert_eq!(usage.no_cache_input_tokens(), no_cache);
+            assert_eq!(usage.text_output_tokens(), UsageValue::Known(20));
+            assert_eq!(usage.reasoning_tokens, UsageValue::Known(7));
+        }
+    }
+
+    #[test]
+    fn thinking_options_merge_include_thoughts_with_unified_reasoning() {
+        use siumai_core::ReasoningEffort;
+
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        let mut request = LanguageRequest::new(vec![Message::user("hello")]);
+        let thinking = GenerateContentThinkingConfig::new().with_include_thoughts(true);
+        let config = GenerateContentLanguageConfig::new().with_thinking(thinking);
+        for (effort, expected) in [
+            (
+                ReasoningEffort::High,
+                json!({"includeThoughts": true, "thinkingLevel": "HIGH"}),
+            ),
+            (
+                ReasoningEffort::None,
+                json!({"includeThoughts": true, "thinkingBudget": 0}),
+            ),
+        ] {
+            request.generation.reasoning = Some(effort);
+            let body = encode_language_request(&request, &model, &scope(), &config).unwrap();
+            assert_eq!(body["generationConfig"]["thinkingConfig"], expected);
+        }
+        for conflict in [
+            thinking.with_budget(1024),
+            thinking.with_level(GenerateContentThinkingLevel::Low),
+        ] {
+            let error = encode_language_request(
+                &request,
+                &model,
+                &scope(),
+                &config.with_thinking(conflict),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Configuration);
+        }
     }
 
     #[test]

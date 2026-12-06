@@ -85,6 +85,38 @@ fn response_with_content(content: serde_json::Value, stop_reason: &str) -> Vec<u
 }
 
 #[test]
+fn messages_usage_distinguishes_uncached_input_and_non_thinking_output() {
+    for (thinking, text_output) in [
+        (Some(7), UsageValue::Known(13)),
+        (None, UsageValue::Unknown),
+        (Some(21), UsageValue::Unknown),
+    ] {
+        let response = json!({
+            "id": "msg_usage",
+            "type": "message",
+            "role": "assistant",
+            "model": model().as_str(),
+            "content": [{"type": "text", "text": "result"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 4,
+                "cache_creation_input_tokens": 2,
+                "output_tokens": 20,
+                "output_tokens_details": {"thinking_tokens": thinking}
+            }
+        });
+        let response =
+            decode_response(&serde_json::to_vec(&response).unwrap(), &scope(), &model()).unwrap();
+        assert_eq!(
+            response.usage().no_cache_input_tokens(),
+            UsageValue::Known(10)
+        );
+        assert_eq!(response.usage().text_output_tokens(), text_output);
+    }
+}
+
+#[test]
 fn direct_hosted_tools_remain_provider_owned_and_replay_exactly_in_scope() {
     let source_scope = scoped_replay_domain("workspace-a");
     let blocks = json!([

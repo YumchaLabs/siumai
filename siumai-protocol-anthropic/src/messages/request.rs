@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    ContentPart, ExecutionOwner, LanguageRequest, MediaData, MediaPart, Message, MessageRole,
-    ModelId, OpaqueProviderItem, ProviderScope, ToolChoice, ToolOutcome, ToolResult, ToolSpec,
+    ContentPart, Error, ExecutionOwner, LanguageRequest, MediaData, MediaPart, Message,
+    MessageRole, ModelId, OpaqueProviderItem, ProviderScope, ReasoningEffort, ToolChoice,
+    ToolOutcome, ToolResult, ToolSpec,
 };
 
 use super::annotations::{
@@ -364,6 +365,34 @@ fn validate_count_tokens_generation_fields(
     Ok(())
 }
 
+/// Resolve portable reasoning into Messages controls for encoding and provider policy checks.
+///
+/// Explicit native thinking or output effort takes precedence over portable reasoning.
+pub fn resolve_effective_reasoning(
+    generation_reasoning: Option<ReasoningEffort>,
+    native_thinking: Option<ThinkingConfig>,
+    native_effort: Option<OutputEffort>,
+) -> Result<(Option<ThinkingConfig>, Option<OutputEffort>), Error> {
+    if native_thinking.is_some() || native_effort.is_some() {
+        return Ok((native_thinking, native_effort));
+    }
+    let effort = match generation_reasoning {
+        None => None,
+        Some(ReasoningEffort::None) => return Ok((Some(ThinkingConfig::Disabled), None)),
+        Some(ReasoningEffort::Low) => Some(OutputEffort::Low),
+        Some(ReasoningEffort::Medium) => Some(OutputEffort::Medium),
+        Some(ReasoningEffort::High) => Some(OutputEffort::High),
+        Some(ReasoningEffort::XHigh) => Some(OutputEffort::XHigh),
+        Some(ReasoningEffort::Max) => Some(OutputEffort::Max),
+        Some(_) => {
+            return Err(Error::unsupported(
+                "Anthropic Messages cannot encode the requested reasoning effort",
+            ));
+        }
+    };
+    Ok((None, effort))
+}
+
 fn encode_request_with_optional_scope(
     scope: Option<&ProviderScope>,
     model: &ModelId,
@@ -482,38 +511,12 @@ fn encode_request_with_optional_scope(
     if let Some(tool_choice) = &request.tool_choice {
         body.insert("tool_choice".to_string(), encode_tool_choice(tool_choice)?);
     }
-    let mut effective_output_effort = options.output_effort;
-    let mut effective_thinking = options.thinking;
-    if let Some(reasoning) = request.generation.reasoning
-        && effective_output_effort.is_none()
-        && effective_thinking.is_none()
-    {
-        match reasoning {
-            siumai_core::ReasoningEffort::None => {
-                effective_thinking = Some(ThinkingConfig::Disabled);
-            }
-            siumai_core::ReasoningEffort::Low => {
-                effective_output_effort = Some(OutputEffort::Low);
-            }
-            siumai_core::ReasoningEffort::Medium => {
-                effective_output_effort = Some(OutputEffort::Medium);
-            }
-            siumai_core::ReasoningEffort::High => {
-                effective_output_effort = Some(OutputEffort::High);
-            }
-            siumai_core::ReasoningEffort::XHigh => {
-                effective_output_effort = Some(OutputEffort::XHigh);
-            }
-            siumai_core::ReasoningEffort::Max => {
-                effective_output_effort = Some(OutputEffort::Max);
-            }
-            _ => {
-                return Err(MessagesCodecError::Unsupported {
-                    feature: "minimal reasoning effort in Anthropic Messages",
-                });
-            }
-        }
-    }
+    let (effective_thinking, effective_output_effort) = resolve_effective_reasoning(
+        request.generation.reasoning,
+        options.thinking,
+        options.output_effort,
+    )
+    .map_err(|error| MessagesCodecError::UnsupportedReasoning(Box::new(error)))?;
     if let Some(output_config) = encode_output_config(
         effective_output_effort,
         request.structured_output.as_ref(),

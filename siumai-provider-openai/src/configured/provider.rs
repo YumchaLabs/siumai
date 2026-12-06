@@ -522,17 +522,7 @@ impl OpenAiProviderBuilder {
         credential.validate()?;
         let mut builder = Self::new(credential);
         if let Some(base_url) = read_optional("OPENAI_BASE_URL")? {
-            let endpoint = match EndpointConfig::local_explicit(&base_url) {
-                Ok(endpoint)
-                    if matches!(
-                        endpoint.audience().host(),
-                        "127.0.0.1" | "localhost" | "[::1]"
-                    ) =>
-                {
-                    endpoint
-                }
-                _ => EndpointConfig::public_custom(&base_url)?,
-            };
+            let endpoint = EndpointConfig::public_or_loopback(&base_url)?;
             builder = builder.with_endpoint(endpoint);
         }
         builder.organization = read_optional("OPENAI_ORGANIZATION")?;
@@ -1139,7 +1129,7 @@ impl OpenAiRuntime {
             OpenAiApiMode::Responses => &self.responses_options,
             OpenAiApiMode::ChatCompletions => &self.chat_completions_options,
         };
-        merger.merge_selected(&selection)
+        merger.merge_selected(&selection, options.tools_disabled())
     }
 }
 
@@ -1236,17 +1226,38 @@ impl OpenAiOptionMerger {
     fn merge_selected(
         &self,
         selection: &ProviderOptionSelection<'_>,
+        tools_disabled: bool,
     ) -> Result<OpenAiMergedOptions, ProviderOptionError> {
         let mut typed = self.defaults.clone();
         for options in selection.typed() {
-            self.validate_typed(options.value())?;
-            merge_typed_layer(&mut typed, options.value());
+            let filtered;
+            let layer = if tools_disabled {
+                filtered = options
+                    .value()
+                    .iter()
+                    .filter(|(field, _)| !is_tool_option(field))
+                    .map(|(field, value)| (field.clone(), value.clone()))
+                    .collect();
+                &filtered
+            } else {
+                options.value()
+            };
+            self.validate_typed(layer)?;
+            merge_typed_layer(&mut typed, layer);
         }
-        let raw = selection.raw_override().map(|options| options.value());
-        if let Some(raw) = raw {
+        let mut raw = selection
+            .raw_override()
+            .map(|options| options.value().clone());
+        if tools_disabled {
+            typed.retain(|field, _| !is_tool_option(field));
+            if let Some(raw) = &mut raw {
+                raw.retain(|field, _| !is_tool_option(field));
+            }
+        }
+        if let Some(raw) = &raw {
             self.validate_raw(raw)?;
         }
-        self.finish_merge(typed, raw)
+        self.finish_merge(typed, raw.as_ref())
     }
 
     fn finish_merge(
@@ -1559,12 +1570,32 @@ fn rejected_wire(path: impl Into<String>, reason: impl Into<String>) -> Provider
     }
 }
 
-fn is_protected_field(mode: OptionMode, field: &str) -> bool {
-    let field = field
+fn option_field_name(field: &str) -> String {
+    field
         .chars()
         .filter(|character| character.is_ascii_alphanumeric())
         .flat_map(char::to_lowercase)
-        .collect::<String>();
+        .collect()
+}
+
+fn is_tool_option(field: &str) -> bool {
+    matches!(
+        option_field_name(field).as_str(),
+        "tools"
+            | "toolchoice"
+            | "paralleltoolcalls"
+            | "nativetools"
+            | "functiontools"
+            | "functiontooloptions"
+            | "maxtoolcalls"
+            | "websearchoptions"
+            | "functions"
+            | "functioncall"
+    )
+}
+
+fn is_protected_field(mode: OptionMode, field: &str) -> bool {
+    let field = option_field_name(field);
     let common = [
         "model",
         "stream",
@@ -1748,6 +1779,33 @@ mod environment_tests {
     use siumai_core::{LanguageRequest, Message};
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn environment_checks_loopback_addresses_and_rejects_spoofed_authorities() {
+        let from_env = |url: &str| {
+            OpenAiProviderBuilder::from_env_with(|name| match name {
+                "OPENAI_API_KEY" => Ok("offline-test-key".to_owned()),
+                "OPENAI_BASE_URL" => Ok(url.to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+        };
+        assert!(
+            from_env("http://127.0.0.2:11434/v1")
+                .unwrap()
+                .build()
+                .is_ok()
+        );
+        assert!(matches!(
+            from_env("http://localhost.evil.test/v1"),
+            Err(OpenAiConfigError::Endpoint(EndpointError::SchemeNotAllowed))
+        ));
+        assert!(matches!(
+            from_env("http://user:pass@127.0.0.1:11434/v1"),
+            Err(OpenAiConfigError::Endpoint(
+                EndpointError::UserInfoNotAllowed
+            ))
+        ));
+    }
 
     #[test]
     fn missing_and_blank_api_keys_return_typed_errors() {

@@ -299,6 +299,7 @@ pub(crate) fn decode_usage(
     usage.audio_output_tokens =
         usage_value(completion_details.and_then(|details| details.audio_tokens));
     usage.provider = provider;
+    crate::usage::record_token_breakdown(&mut usage);
     Ok(usage)
 }
 
@@ -320,6 +321,7 @@ pub(crate) fn merge_usage(current: &mut Usage, update: Usage) {
     update_known!(audio_output_tokens);
     update_known!(orchestration_tokens);
     current.provider.extend(update.provider);
+    crate::usage::record_token_breakdown(current);
 }
 
 fn usage_value(value: Option<u64>) -> UsageValue {
@@ -482,6 +484,55 @@ mod tests {
             "index": 0,
             "text": "inspect the weather tool"
         }])
+    }
+
+    #[test]
+    fn openai_usage_subtracts_known_cache_and_reasoning_from_inclusive_totals() {
+        for (cached, reasoning, no_cache, text) in [
+            (
+                Some(30),
+                Some(20),
+                UsageValue::Known(70),
+                UsageValue::Known(30),
+            ),
+            (
+                Some(0),
+                Some(0),
+                UsageValue::Known(100),
+                UsageValue::Known(50),
+            ),
+            (None, None, UsageValue::Unknown, UsageValue::Unknown),
+            (
+                Some(101),
+                Some(51),
+                UsageValue::Unknown,
+                UsageValue::Unknown,
+            ),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "result"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "prompt_tokens_details": {"cached_tokens": cached},
+                    "completion_tokens": 50,
+                    "completion_tokens_details": {"reasoning_tokens": reasoning}
+                }
+            }))
+            .unwrap();
+            let response = decode_response(
+                &scope(),
+                &ModelId::new("test-model").unwrap(),
+                &body,
+                &ChatCompletionsDialect::generic(),
+            )
+            .unwrap();
+            assert_eq!(response.usage().no_cache_input_tokens(), no_cache);
+            assert_eq!(response.usage().text_output_tokens(), text);
+        }
     }
 
     #[test]

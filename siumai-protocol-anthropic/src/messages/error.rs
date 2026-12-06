@@ -16,6 +16,8 @@ pub enum MessagesCodecError {
     InvalidLanguageRequest(#[source] LanguageRequestError),
     #[error("Anthropic Messages cannot encode {feature}")]
     Unsupported { feature: &'static str },
+    #[error("Anthropic Messages cannot encode the requested reasoning effort")]
+    UnsupportedReasoning(#[source] Box<Error>),
     #[error("Anthropic Messages option contains protected field `{path}`")]
     ProtectedOptionField { path: String },
     #[error("Anthropic Messages option `{field}` is invalid: {reason}")]
@@ -68,7 +70,7 @@ impl MessagesCodecError {
             | Self::InvalidCacheTtlOrder
             | Self::ConflictingCacheAnnotation
             | Self::InvalidProvenance(_) => ErrorKind::InvalidInput,
-            Self::Unsupported { .. } => ErrorKind::Unsupported,
+            Self::Unsupported { .. } | Self::UnsupportedReasoning(_) => ErrorKind::Unsupported,
             Self::ProtocolViolation { .. }
             | Self::JsonDecode(_)
             | Self::InvalidCanonicalResponse(_)
@@ -85,6 +87,9 @@ impl MessagesCodecError {
         match self {
             Self::InvalidLanguageRequest(_) => "language request is invalid",
             Self::Unsupported { .. } => "request uses an unsupported Anthropic Messages feature",
+            Self::UnsupportedReasoning(_) => {
+                "Anthropic Messages cannot encode the requested reasoning effort"
+            }
             Self::ProtectedOptionField { .. } => {
                 "Anthropic Messages options contain a protected field"
             }

@@ -488,6 +488,7 @@ pub(crate) fn decode_usage(wire: &ResponseUsageWire) -> Usage {
     if orchestration > 0 {
         usage = usage.with_orchestration_tokens(orchestration);
     }
+    crate::usage::record_token_breakdown(&mut usage);
     usage
 }
 

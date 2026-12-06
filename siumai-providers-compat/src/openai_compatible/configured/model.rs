@@ -21,7 +21,7 @@ use super::execution::{
 };
 use super::mode::OpenAiCompatibleApiMode;
 use super::profile::LanguageModeProfile;
-use super::provider::{CompatibleCallOptions, ProviderRuntime};
+use super::provider::{CompatibleCallOptions, ProviderRuntime, is_tool_option};
 
 /// Lightweight language model handle sharing one configured provider runtime.
 #[derive(Clone)]
@@ -88,9 +88,10 @@ impl OpenAiCompatibleLanguageModel {
 
     fn encode_chat(
         &self,
-        prepared: &PreparedChatCall,
+        prepared: &mut PreparedChatCall,
         raw: Option<&serde_json::Map<String, serde_json::Value>>,
         stream: bool,
+        tools_disabled: bool,
     ) -> Result<EncodedCall, Error> {
         let LanguageModeProfile::ChatCompletions {
             scope,
@@ -102,10 +103,17 @@ impl OpenAiCompatibleLanguageModel {
                 "Chat Completions encoding requires a Chat Completions model",
             ));
         };
+        if tools_disabled {
+            suppress_tools(&mut prepared.request);
+            prepared.extra.retain(|field, _| !is_tool_option(field));
+        }
         let mut body = codec_policy.encode_request(scope, self.model_id(), prepared, stream)?;
         codec_policy
             .apply_raw_body_overlay(&mut body, raw)
             .map_err(|source| option_error(self.api_mode(), source))?;
+        if tools_disabled && let Some(body) = body.as_object_mut() {
+            body.retain(|field, _| !is_tool_option(field));
+        }
         Ok(EncodedCall {
             target: self.runtime.chat_target.clone(),
             body,
@@ -116,9 +124,10 @@ impl OpenAiCompatibleLanguageModel {
 
     fn encode_responses(
         &self,
-        prepared: &PreparedResponsesCall,
+        prepared: &mut PreparedResponsesCall,
         raw: Option<&serde_json::Map<String, serde_json::Value>>,
         stream: bool,
+        tools_disabled: bool,
     ) -> Result<EncodedCall, Error> {
         let LanguageModeProfile::Responses {
             scope,
@@ -130,10 +139,19 @@ impl OpenAiCompatibleLanguageModel {
                 "Responses encoding requires a Responses model",
             ));
         };
+        if tools_disabled {
+            suppress_tools(&mut prepared.request);
+            prepared.extra.retain(|field, _| !is_tool_option(field));
+            prepared.native_tools.clear();
+            prepared.function_tools.clear();
+        }
         let mut body = codec_policy.encode_request(scope, self.model_id(), prepared, stream)?;
         codec_policy
             .apply_raw_body_overlay(&mut body, raw)
             .map_err(|source| option_error(self.api_mode(), source))?;
+        if tools_disabled && let Some(body) = body.as_object_mut() {
+            body.retain(|field, _| !is_tool_option(field));
+        }
         Ok(EncodedCall {
             target: RequestTarget::new(RESPONSES_TARGET)
                 .map_err(|source| request_build_error(self.api_mode(), source))?,
@@ -179,9 +197,13 @@ impl Model for OpenAiCompatibleLanguageModel {
 
 #[async_trait]
 impl LanguageModel for OpenAiCompatibleLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
-        request: LanguageRequest,
+        mut request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageResponse, LanguageCallError> {
         let operation = ModelOperation::Generate;
@@ -194,6 +216,10 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
             self.runtime
                 .options_for(self, mode, &options)
                 .map_err(|source| self.contextualize(operation, option_error(mode, source)))?;
+        let tools_disabled = options.tools_disabled();
+        if tools_disabled {
+            suppress_tools(&mut request);
+        }
         let context = self.execution_context(operation);
         let call = match &self.mode {
             LanguageModeProfile::ChatCompletions {
@@ -201,11 +227,11 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
                 codec_policy,
                 ..
             } => {
-                let prepared = self
+                let mut prepared = self
                     .prepare_chat(request, typed)
                     .map_err(|error| self.contextualize(operation, error))?;
                 let encoded = self
-                    .encode_chat(&prepared, raw.as_ref(), false)
+                    .encode_chat(&mut prepared, raw.as_ref(), false, tools_disabled)
                     .map_err(|error| self.contextualize(operation, error))?;
                 encoded
                     .into_prepared(
@@ -228,11 +254,11 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
                 codec_policy,
                 ..
             } => {
-                let prepared = self
+                let mut prepared = self
                     .prepare_responses(request, typed)
                     .map_err(|error| self.contextualize(operation, error))?;
                 let encoded = self
-                    .encode_responses(&prepared, raw.as_ref(), false)
+                    .encode_responses(&mut prepared, raw.as_ref(), false, tools_disabled)
                     .map_err(|error| self.contextualize(operation, error))?;
                 encoded
                     .into_prepared(
@@ -257,7 +283,7 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
 
     async fn stream(
         &self,
-        request: LanguageRequest,
+        mut request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageStream, Error> {
         let operation = ModelOperation::Stream;
@@ -270,6 +296,10 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
             self.runtime
                 .options_for(self, mode, &options)
                 .map_err(|source| self.contextualize(operation, option_error(mode, source)))?;
+        let tools_disabled = options.tools_disabled();
+        if tools_disabled {
+            suppress_tools(&mut request);
+        }
         let context = self.execution_context(operation);
         let call = match &self.mode {
             LanguageModeProfile::ChatCompletions {
@@ -277,11 +307,11 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
                 codec_policy,
                 ..
             } => {
-                let prepared = self
+                let mut prepared = self
                     .prepare_chat(request, typed)
                     .map_err(|error| self.contextualize(operation, error))?;
                 let encoded = self
-                    .encode_chat(&prepared, raw.as_ref(), true)
+                    .encode_chat(&mut prepared, raw.as_ref(), true, tools_disabled)
                     .map_err(|error| self.contextualize(operation, error))?;
                 let decoder = codec_policy.stream_decoder(
                     scope.as_ref().clone(),
@@ -304,11 +334,11 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
                 wire_dialect,
                 codec_policy,
             } => {
-                let prepared = self
+                let mut prepared = self
                     .prepare_responses(request, typed)
                     .map_err(|error| self.contextualize(operation, error))?;
                 let encoded = self
-                    .encode_responses(&prepared, raw.as_ref(), true)
+                    .encode_responses(&mut prepared, raw.as_ref(), true, tools_disabled)
                     .map_err(|error| self.contextualize(operation, error))?;
                 let decoder = codec_policy.stream_decoder(
                     scope.as_ref().clone(),
@@ -331,6 +361,11 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
         let stream = execute_sse(&self.runtime.transport, call, options).await?;
         Ok(established_stream(cancellation, move |_| stream))
     }
+}
+
+fn suppress_tools(request: &mut LanguageRequest) {
+    request.tools.clear();
+    request.tool_choice = None;
 }
 
 struct EncodedCall {

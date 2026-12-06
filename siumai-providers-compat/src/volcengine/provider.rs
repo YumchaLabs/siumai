@@ -425,6 +425,10 @@ impl Model for VolcengineLanguageModel {
 
 #[async_trait]
 impl LanguageModel for VolcengineLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,

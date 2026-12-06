@@ -1,5 +1,36 @@
 use serde::{Deserialize, Serialize};
-use siumai_core::{ModelFamily, TypedProviderOptions};
+use siumai_core::{ModelFamily, ProviderOptionSelection, TypedProviderOptions};
+
+pub(crate) fn has_raw_language_options(
+    selection: &ProviderOptionSelection<'_>,
+    tools_disabled: bool,
+) -> bool {
+    selection.raw_override().is_some_and(|options| {
+        !tools_disabled || options.value().keys().any(|field| !is_tool_option(field))
+    })
+}
+
+fn is_tool_option(field: &str) -> bool {
+    let name: String = field
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    matches!(
+        name.as_str(),
+        "tools"
+            | "toolchoice"
+            | "toolconfig"
+            | "functiondeclarations"
+            | "functioncallingconfig"
+            | "googlesearch"
+            | "googlesearchretrieval"
+            | "googlemaps"
+            | "codeexecution"
+            | "urlcontext"
+            | "filesearch"
+    )
+}
 
 /// Whether one Gemini Interactions call may be stored by the provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -42,7 +42,7 @@ pub use request::{
     encode_count_tokens_request_with_resolver_and_rules, encode_request, encode_request_for_scope,
     encode_request_for_scope_with_resolver, encode_request_for_scope_with_resolver_and_rules,
     encode_request_with_resolver, encode_request_with_resolver_and_rules,
-    encode_request_with_rules, is_protected_option_field,
+    encode_request_with_rules, is_protected_option_field, resolve_effective_reasoning,
 };
 pub use response::decode_response;
 pub use rules::{

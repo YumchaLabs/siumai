@@ -908,6 +908,10 @@ impl Model for AlibabaLanguageModel {
 
 #[async_trait]
 impl LanguageModel for AlibabaLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,

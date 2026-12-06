@@ -5,7 +5,7 @@ use base64::Engine;
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, Error, ErrorKind, LanguageRequest, MediaData, Message, MessageRole, ModelId,
-    ProviderScope, ReasoningEffort, ToolChoice, ToolOutcome,
+    ProviderScope, ToolChoice, ToolOutcome,
 };
 
 use crate::{NoPromptCacheAnnotations, PromptCacheAnnotationResolver};
@@ -158,22 +158,9 @@ pub fn encode_request_with_options_and_resolver(
     if let Some(reasoning) = request.generation.reasoning
         && !options.extra.contains_key("reasoning_effort")
     {
-        let effort = match reasoning {
-            ReasoningEffort::None
-            | ReasoningEffort::Minimal
-            | ReasoningEffort::Low
-            | ReasoningEffort::Medium
-            | ReasoningEffort::High
-            | ReasoningEffort::XHigh => reasoning.as_str(),
-            _ => {
-                return Err(Error::unsupported(
-                    "Chat Completions does not define a `max` reasoning_effort; use `xhigh`",
-                ));
-            }
-        };
         body.insert(
             "reasoning_effort".to_string(),
-            Value::String(effort.to_string()),
+            Value::from(reasoning.as_str()),
         );
     }
     if !request.generation.stop_sequences.is_empty() {

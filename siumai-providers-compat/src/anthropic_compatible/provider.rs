@@ -284,7 +284,8 @@ impl ProviderRuntime {
         options: &CallOptions,
     ) -> Result<MessagesCallOptions, ProviderOptionError> {
         let selection = options.provider_options_for(model)?;
-        self.option_merger.merge_selected(&selection)
+        self.option_merger
+            .merge_selected(&selection, options.tools_disabled())
     }
 }
 

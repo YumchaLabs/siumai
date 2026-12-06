@@ -235,6 +235,10 @@ impl Model for GoogleVertexAnthropicLanguageModel {
 
 #[async_trait]
 impl LanguageModel for GoogleVertexAnthropicLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,

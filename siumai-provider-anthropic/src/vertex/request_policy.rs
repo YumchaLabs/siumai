@@ -1,7 +1,9 @@
 use siumai_core::{
     ContentPart, Error, ErrorKind, LanguageRequest, MediaData, MessageRole, ModelId,
 };
-use siumai_protocol_anthropic::messages::{OutputEffort, ThinkingConfig};
+use siumai_protocol_anthropic::messages::{
+    OutputEffort, ThinkingConfig, resolve_effective_reasoning,
+};
 use siumai_providers_compat::anthropic_compatible::{
     MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
 };
@@ -71,7 +73,12 @@ fn validate_model_request(
         }
     }
 
-    validate_model_options(model.as_str(), options.thinking(), options.output_effort())?;
+    let (thinking, effort) = resolve_effective_reasoning(
+        request.generation.reasoning,
+        options.thinking(),
+        options.output_effort(),
+    )?;
+    validate_model_options(model.as_str(), thinking, effort)?;
     validate_output_limit(model.as_str(), request.generation.max_output_tokens)
 }
 

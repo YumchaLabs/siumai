@@ -2,7 +2,7 @@
 
 use http::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
-use siumai_transport::RequestHeaders;
+use siumai_transport::{ProviderHttpTransportSettings, RequestHeaders};
 
 use crate::openai_compatible::{endpoint_for_url, instance_profile};
 use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleProvider};
@@ -35,6 +35,7 @@ impl OpenRouterProvider {
 pub struct OpenRouterProviderBuilder {
     base_url: Option<SecretString>,
     api_key: Option<SecretString>,
+    http_transport_settings: ProviderHttpTransportSettings,
     site_url: Option<SecretString>,
     app_name: Option<SecretString>,
 }
@@ -67,6 +68,12 @@ impl OpenRouterProviderBuilder {
     /// Send the application name in the `X-Title` header.
     pub fn with_app_name(mut self, app_name: impl Into<String>) -> Self {
         self.app_name = Some(SecretString::from(app_name.into()));
+        self
+    }
+
+    /// Apply settings to the provider's shared stateless HTTP transport.
+    pub fn with_http_transport_settings(mut self, settings: ProviderHttpTransportSettings) -> Self {
+        self.http_transport_settings = settings;
         self
     }
 
@@ -107,7 +114,9 @@ impl OpenRouterProviderBuilder {
         .with_chat_headers(headers);
         let credential = OpenAiCompatibleCredential::api_key(api_key.expose_secret());
         Ok(OpenRouterProvider(
-            OpenAiCompatibleProvider::builder(profile, credential).build()?,
+            OpenAiCompatibleProvider::builder(profile, credential)
+                .with_http_transport_settings(self.http_transport_settings)
+                .build()?,
         ))
     }
 }
