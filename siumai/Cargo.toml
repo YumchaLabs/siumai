@@ -127,22 +127,22 @@ path = "tests/facade_v2_contract.rs"
 [[example]]
 name = "quickstart"
 path = "examples/quickstart.rs"
-required-features = ["openai"]
+required-features = ["openai", "runtime"]
 
 [[example]]
 name = "structured_and_tools"
 path = "examples/structured_and_tools.rs"
-required-features = ["openai", "macros"]
+required-features = ["openai", "runtime", "json-schema", "macros"]
 
 [[example]]
 name = "ollama_local"
 path = "examples/ollama_local.rs"
-required-features = ["ollama"]
+required-features = ["ollama", "runtime"]
 
 [[example]]
 name = "provider_switching"
 path = "examples/provider_switching.rs"
-required-features = ["openai", "anthropic", "google"]
+required-features = ["openai", "anthropic", "google", "runtime"]
 
 [[example]]
 name = "registry_and_builder"
@@ -153,6 +153,11 @@ required-features = ["openai", "ollama", "registry"]
 name = "axum_ui_stream"
 path = "examples/axum_ui_stream.rs"
 required-features = ["openai", "server"]
+
+[[example]]
+name = "multimodal_and_embeddings"
+path = "examples/multimodal_and_embeddings.rs"
+required-features = ["openai", "runtime"]
 
 [dev-dependencies]
 axum.workspace = true

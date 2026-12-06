@@ -370,6 +370,16 @@ pub struct EmbeddingResponse {
 }
 
 impl EmbeddingResponse {
+    /// Borrow the first embedding vector, when present.
+    pub fn first(&self) -> Option<&[f32]> {
+        self.embeddings.first().map(Vec::as_slice)
+    }
+
+    /// Consume the response and return the first embedding vector, when present.
+    pub fn into_first(self) -> Option<Vec<f32>> {
+        self.embeddings.into_iter().next()
+    }
+
     pub fn validate(&self, request: &EmbeddingRequest) -> Result<(), Error> {
         if self.embeddings.len() != request.inputs.len() {
             return Err(Error::protocol_violation(
@@ -390,6 +400,37 @@ impl EmbeddingResponse {
         }
         Ok(())
     }
+}
+
+/// Compute the cosine similarity between two equal-length finite embedding vectors.
+///
+/// Returns `None` when the slices are empty, differ in length, contain non-finite
+/// values (`NaN`/`Inf`), or when either vector has zero magnitude.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let x = f64::from(x);
+        let y = f64::from(y);
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
+    if norm_a == 0.0 || norm_b == 0.0 || !norm_a.is_finite() || !norm_b.is_finite() {
+        return None;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
+        return None;
+    }
+    Some((dot / denom).clamp(-1.0, 1.0) as f32)
 }
 
 #[async_trait]
@@ -1512,5 +1553,17 @@ mod tests {
         let returned = std::thread::spawn(move || cloned).join().unwrap();
 
         assert_eq!(returned, original);
+    }
+
+    #[test]
+    fn cosine_similarity_handles_normal_and_degenerate_vectors() {
+        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]).unwrap() - 1.0).abs() < 1e-6);
+        assert!((cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).unwrap() - 0.0).abs() < 1e-6);
+        assert!((cosine_similarity(&[1.0, 2.0], &[-1.0, -2.0]).unwrap() + 1.0).abs() < 1e-6);
+        assert_eq!(cosine_similarity(&[], &[]), None);
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 2.0]), None);
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), None);
+        assert_eq!(cosine_similarity(&[f32::NAN, 1.0], &[1.0, 1.0]), None);
+        assert_eq!(cosine_similarity(&[f32::INFINITY, 1.0], &[1.0, 1.0]), None);
     }
 }

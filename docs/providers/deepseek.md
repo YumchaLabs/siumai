@@ -5,7 +5,7 @@
 - Language modes: Chat Completions, Responses, and Anthropic-compatible Messages
 - Protocol evidence refreshed: 2026-08-14
 - Latest model-ID evidence: 2026-10-25
-- Provider crate: `siumai-provider-deepseek`
+- Owning crate: `siumai-providers-compat` (feature `deepseek`, facade feature `deepseek`)
 
 DeepSeek model identifiers are open caller input. Known model constants and profile catalog entries
 are dated advisories, not runtime allowlists. Future, private, and routed model identifiers remain

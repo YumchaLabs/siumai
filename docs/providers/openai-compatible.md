@@ -1,38 +1,22 @@
 # OpenAI-compatible endpoints
 
-## Trusted provider configuration (beta.12)
+## Trusted provider configuration (V2 / `0.11.0-beta.12+`)
 
-`OpenAiCompatibleProfile::custom(...)` and the facade's `.unauthenticated()` convenience method
-are available starting with `0.11.0-beta.12`. Enable the `openai-compatible` facade feature
-explicitly; `all-providers` does not include it. For `0.11.0-beta.11`, use the compatibility
-example below.
+Enable the `openai-compatible` facade feature (or use a dedicated preset such as `ollama`,
+`openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, or `cerebras`).
+The underlying compatibility engine lives in `siumai-providers-compat` (`feature = "openai-compatible"`).
 
-Use `custom` for a developer-controlled or independently validated provider origin. It accepts
-HTTP or HTTPS without requiring the caller to classify its network addresses: public HTTP
-domains or IP literals, LAN services, loopback, and HTTPS gateways all use the same constructor.
-This is explicit trust in one configured origin, not a global `allow_http` switch.
-
-Use a generic profile rather than treating a self-hosted service or relay as the official
-OpenAI API:
+For local Ollama, use the zero-ceremony preset directly (`Siumai::builder().ollama().build()?` or
+`ollama("llama3.3")`). For any other self-hosted OpenAI-compatible server (vLLM, LM Studio,
+LiteLLM, llama.cpp, corporate gateway), use the 1-line trusted origin constructor:
 
 ```rust,no_run
-use siumai::providers::openai_compatible::{
-    OpenAiCompatibleApiMode, OpenAiCompatibleProfile,
-};
-use siumai::{ProviderId, ReplayDomainId, Siumai};
+use siumai::Siumai;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let profile = OpenAiCompatibleProfile::custom(
-        ProviderId::new("self-hosted")?,
-        "http://127.0.0.1:11434/v1",
-        ReplayDomainId::new("self-hosted")?,
-        OpenAiCompatibleApiMode::ChatCompletions,
-    )?;
     let ai = Siumai::builder()
-        .openai_compatible()
-        .profile(profile)
-        .unauthenticated()
+        .openai_compatible("self-hosted", "http://127.0.0.1:8000/v1")?
         .build()?;
     let client = ai.language("your-served-model")?;
     let response = client.generate("Hello").await?;
@@ -40,6 +24,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+Use `custom` for a developer-controlled or independently validated provider origin. It accepts
+HTTP or HTTPS without requiring the caller to classify its network addresses: public HTTP
+domains or IP literals, LAN services, loopback, and HTTPS gateways all use the same constructor.
+This is explicit trust in one configured origin, not a global `allow_http` switch.
 
 Replace the model ID with one actually served by the endpoint. Siumai does not download models,
 discover a local inventory, or require a known model constant. The endpoint must implement the
@@ -50,9 +39,9 @@ or `https://gateway.example/v1`; no separate local-network switch is needed. Nev
 unchecked tenant or user URL to this trusted constructor. A URL supplied by a tenant is not
 trusted merely because it is syntactically valid.
 
-If the service requires authentication, replace `.unauthenticated()` with `.api_key(...)` or
-`.credential(...)`. Do not supply a dummy key to an unauthenticated service. Existing credential
-paths and defaults are unchanged.
+If the service requires authentication, pass `.with_api_key(...)` on
+`OpenAiCompatibleProvider::custom(name, url)?` or use `Siumai::builder().openai_compatible_with_key(...)`.
+Do not supply a dummy key to an unauthenticated service.
 
 The same client exposes `client.stream("Hello").await?`. Select
 `OpenAiCompatibleApiMode::Responses` only when the server implements that API; Siumai does not

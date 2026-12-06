@@ -47,6 +47,32 @@ pub struct MediaPart {
     pub name: Option<String>,
 }
 
+impl MediaPart {
+    /// Construct a media attachment from inline bytes and a MIME media type.
+    pub fn bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: MediaData::Bytes(data.into()),
+            name: None,
+        }
+    }
+
+    /// Construct a media attachment referencing a URL and a MIME media type.
+    pub fn url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: MediaData::Url(url.into()),
+            name: None,
+        }
+    }
+
+    /// Attach an optional display filename for this media part.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Citation {
     pub source_id: String,
@@ -69,6 +95,48 @@ pub enum ContentPart {
     ToolCall(ToolCall),
     ToolResult(ToolResult),
     ProviderOpaque(OpaqueProviderItem),
+}
+
+impl ContentPart {
+    /// Construct a portable text content part.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    /// Construct an inline image attachment from bytes (e.g. `"image/png"`, `"image/jpeg"`).
+    pub fn image_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::Media(MediaPart::bytes(media_type, data))
+    }
+
+    /// Construct an image attachment from a URL and MIME media type.
+    pub fn image_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::Media(MediaPart::url(media_type, url))
+    }
+
+    /// Construct an inline audio attachment from bytes (e.g. `"audio/wav"`, `"audio/mpeg"`).
+    pub fn audio_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::Media(MediaPart::bytes(media_type, data))
+    }
+
+    /// Construct an inline file attachment from bytes and MIME media type.
+    pub fn file_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::Media(MediaPart::bytes(media_type, data))
+    }
+
+    /// Construct a file attachment referencing a URL and MIME media type.
+    pub fn file_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::Media(MediaPart::url(media_type, url))
+    }
+
+    /// Construct an inline PDF document attachment (`application/pdf`).
+    pub fn pdf_bytes(data: impl Into<Bytes>) -> Self {
+        Self::Media(MediaPart::bytes("application/pdf", data))
+    }
+
+    /// Construct a PDF document attachment referencing a URL (`application/pdf`).
+    pub fn pdf_url(url: impl Into<String>) -> Self {
+        Self::Media(MediaPart::url("application/pdf", url))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,6 +178,41 @@ impl MessagePart {
 
     pub fn text(text: impl Into<String>) -> Self {
         Self::new(ContentPart::Text { text: text.into() })
+    }
+
+    /// Construct a message part carrying inline image bytes.
+    pub fn image_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::new(ContentPart::image_bytes(media_type, data))
+    }
+
+    /// Construct a message part carrying an image URL.
+    pub fn image_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::new(ContentPart::image_url(media_type, url))
+    }
+
+    /// Construct a message part carrying inline audio bytes.
+    pub fn audio_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::new(ContentPart::audio_bytes(media_type, data))
+    }
+
+    /// Construct a message part carrying inline file bytes.
+    pub fn file_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::new(ContentPart::file_bytes(media_type, data))
+    }
+
+    /// Construct a message part carrying a file URL.
+    pub fn file_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::new(ContentPart::file_url(media_type, url))
+    }
+
+    /// Construct a message part carrying an inline PDF document (`application/pdf`).
+    pub fn pdf_bytes(data: impl Into<Bytes>) -> Self {
+        Self::new(ContentPart::pdf_bytes(data))
+    }
+
+    /// Construct a message part carrying a PDF document URL (`application/pdf`).
+    pub fn pdf_url(url: impl Into<String>) -> Self {
+        Self::new(ContentPart::pdf_url(url))
     }
 
     pub fn content(&self) -> &ContentPart {

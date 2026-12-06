@@ -4,7 +4,7 @@
 - Technical platform: `vertex-ai`
 - Language mode: Anthropic Messages through Vertex `rawPredict` and `streamRawPredict`
 - Evidence refreshed: 2026-08-14
-- Provider crate: `siumai-provider-google-vertex`
+- Owning crate: `siumai-provider-anthropic` (feature `vertex`, module `vertex`, facade feature `google-vertex-anthropic`)
 
 The provider accepts open Claude model identifiers. Its dated model catalog describes verified
 models and exact known quirks, but it does not decide account, organization, project, region, or

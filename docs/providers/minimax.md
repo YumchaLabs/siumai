@@ -5,7 +5,7 @@
 - Protocol evidence verified: 2026-09-03
 - Latest model-ID evidence: 2026-10-25
 - Facade feature: `minimax`
-- Owning crate: `siumai-provider-minimax`
+- Owning crate: `siumai-providers-compat` (feature `minimax`)
 
 This document records the capabilities implemented by the current MiniMax provider. It describes
 technical protocol and resource support, not account entitlement, pricing, quota, region-specific

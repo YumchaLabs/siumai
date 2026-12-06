@@ -4,6 +4,39 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+### Added
+
+- *(runtime/macros/facade)* **V2 high-level AI SDK & Agent runtime**:
+  - Unified `generate_text`, `stream_text`, `generate_object`, `stream_object`, `Output::{text, json, object, array, choice}`, `StopWhen`, `prepare_step`, and `Agent::builder(...)` combining multi-step tool execution, final structured outputs, and one-shot tool-free `repair_once()` in one loop.
+  - Added `siumai-macros` (`#[siumai::tool]`) for zero-boilerplate strongly-typed async tools with automatic Draft 2020-12 JSON Schema generation, type-system `Result` alias dispatch, and compile-time rejection of `unsafe async fn`.
+  - Added two-stage `SchemaDialect` (`OpenAiStrict`, `Anthropic`, `Gemini`, `Generic`) with `$defs` hoisting, `$ref` rewriting, synthesized-optional null restoration, and iterative pre-clone depth/node bounds, plus O(N) incremental partial JSON & array-element streaming (`partial_output_stream`, `typed_partial_stream`, `element_stream`).
+- *(facade/core)* **Zero-ceremony selectors, multimodal helpers & embeddings**:
+  - Added process-shared lazy model selectors (`openai("gpt-5")`, `anthropic(...)`, `google(...)`/`gemini(...)`, `ollama("llama3.3")`, `openrouter(...)`, `azure_openai(...)`, `mistral(...)`, `together(...)`, `fireworks(...)`, `perplexity(...)`, `cerebras(...)`, `deepseek(...)`, `groq(...)`, `xai(...)`, `alibaba(...)`, `moonshotai(...)`, `volcengine(...)`, `minimax(...)`) and shared-pool embedding selectors (`openai_embedding`, `google_embedding`/`gemini_embedding`, `azure_openai_embedding`, `alibaba_embedding`, `cohere_embedding`).
+  - Added ergonomic `embed_text`, `embed_many`, `cosine_similarity`, and `MediaPart` / `ContentPart` / `MessagePart` helpers (`text`, `image_bytes`, `image_url`, `audio_bytes`, `file_bytes`, `file_url`, `pdf_bytes`, `pdf_url`).
+- *(core)* **Composable middleware & unified reasoning**:
+  - Added `LanguageModelMiddleware`, `wrap_language_model`, `DefaultSettingsMiddleware`, `ExtractReasoningMiddleware`, `ExtractJsonMiddleware`, `SimulateStreamingMiddleware`, and `TracingMiddleware`.
+  - Added portable `ReasoningEffort` on `GenerationConfig` with orthogonal native option merging across OpenAI, Anthropic (including Vertex capability checks), and Gemini, plus protocol-owned `Usage::no_cache_input_tokens` and `Usage::text_output_tokens`.
+- *(providers)* **8 new compatible presets & `from_env()` across all providers**:
+  - Added `OllamaProvider`, `OpenRouterProvider`, `AzureOpenAiProvider` (with resource `/openai/v1` and legacy deployment validation), `MistralProvider`, `TogetherProvider`, `FireworksProvider`, `PerplexityProvider`, and `CerebrasProvider` inside `siumai-providers-compat`.
+- *(server/mcp)* **Full-stack streaming & MCP quickstarts**:
+  - Added Vercel AI SDK UI Message Stream Protocol v1 (`x-vercel-ai-ui-message-stream: v1`, `UiMessage` conversion with bounded inline `data:` URL decoding, Axum SSE helper) and OpenAI `/v1/chat/completions` SSE projection to `siumai-server`.
+  - Added `McpClient::{stdio, stdio_trusted, http, http_with_bearer, tools, tool_set, into_tools, into_tool_set}` quickstarts to `siumai-mcp`.
+
+### Changed
+
+- *(workspace)* [**breaking**] Consolidated the workspace from 26 crates to **15 crates**:
+  - Merged `siumai-openai-compatible`, `siumai-anthropic-compatible`, and 10 focused vendor crates (`deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs`) behind additive Cargo features in `siumai-providers-compat`.
+  - Absorbed `siumai-provider-google-vertex` into `siumai-provider-anthropic` behind feature `vertex`.
+  - Removed production `tokio` dependency from `siumai-core` and gated `tokio-tungstenite` behind `siumai-transport/websocket`.
+- *(facade)* [**breaking**] Kept and upgraded `Siumai::builder()` (`SiumaiProviderBuilder`, 1-line `*_from_env()`, `.ollama()`, `.openai_compatible(name, url)?`), deleting 15 duplicated typestate files and 36 `*Stage` root exports.
+- *(runtime)* [**breaking**] Removed the v8 durable snapshot, CAS `RunStore`, tool journal, and HMAC approval crypto engine (-14,216 lines) from `siumai-runtime`.
+- *(transport)* [**breaking**] Defaulted `HttpTransportRoute` to `SystemProxy` (honoring `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` when configured, and enforcing full `EndpointConfig` DNS and peer validation whenever connecting directly). Hardened multi-tenant deployments use `ProviderHttpTransportSettings::strict_direct()` (`Direct`) or `TrustedConnect`. Added `with_client_customizer(...)` (enforcing no-redirect/no-retry/DNS guards last) and rejected combining unmanaged `with_custom_client(...)` with `Direct` or `TrustedConnect`.
+- *(dependencies)* Upgraded `jsonschema` to `0.64`, `rmcp` to `3.12`, and `schemars` to `1.2`.
+
+### Fixed
+
+- *(security/runtime/protocols)* Hardened per-step active tool enforcement, duplicate tool-call ID rejection, sequential barriers & per-binding concurrency limits, shared call deadlines & parent cancellation across approvals/tools/repair, provider-enforced tool suppression (`CallOptions::with_tools_disabled`) during structured-output repair, redacted `Debug` across runtime/middleware/error types, single-owner `partial` between `Error` and `LanguageCallError`, and `EndpointConfig::public_or_loopback` across all loopback IP ranges (`127.0.0.0/8`, `::1`, `localhost`). See [the V2 migration guide](docs/migration/siumai-next.md).
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Added

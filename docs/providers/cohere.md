@@ -7,7 +7,7 @@
 - Primary API mode: native v2
 - Embedding evidence verified: 2026-08-14
 - Audio transcription evidence verified: 2026-08-15
-- Provider crate: `siumai-provider-cohere`
+- Owning crate: `siumai-providers-compat` (feature `cohere`, facade feature `cohere`)
 
 Known model constants and the provider profile catalog are dated ergonomic hints, not execution
 allowlists. Private, proxied, and future model identifiers remain valid when their requests can be

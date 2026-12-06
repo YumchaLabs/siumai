@@ -43,7 +43,8 @@ pub mod __private {
     pub use siumai_runtime::__private::{schemars, serde, serde_json};
 }
 
-pub use self::selectors::ModelSelector;
+pub use self::embedding::{EmbedResult, EmbeddingModelSource, embed_many, embed_text};
+pub use self::selectors::{EmbeddingSelector, ModelSelector};
 pub use self::siumai::{
     EmbeddingClient, ImageClient, LanguageClient, RerankClient, Siumai, SiumaiBuilder,
     SiumaiProviderBuilder, SpeechClient, TranscriptionClient,
@@ -87,6 +88,18 @@ pub use self::selectors::xai;
 #[cfg(feature = "google")]
 pub use self::selectors::{gemini, google};
 
+// Re-export feature-gated lazy embedding selectors directly at crate root.
+#[cfg(feature = "alibaba")]
+pub use self::selectors::alibaba_embedding;
+#[cfg(feature = "azure-openai")]
+pub use self::selectors::azure_openai_embedding;
+#[cfg(feature = "cohere")]
+pub use self::selectors::cohere_embedding;
+#[cfg(feature = "openai")]
+pub use self::selectors::openai_embedding;
+#[cfg(feature = "google")]
+pub use self::selectors::{gemini_embedding, google_embedding};
+
 // Re-export high-level runtime primitives & `#[tool]` macro directly at crate root.
 #[cfg(feature = "runtime")]
 pub use self::runtime::{
@@ -129,4 +142,5 @@ pub use siumai_core::{
     ToolInput, ToolOutcome, ToolResult, ToolSpec, TranscriptSegment, TranscriptionLimits,
     TranscriptionModel, TranscriptionModelProvider, TranscriptionRequest, TranscriptionResponse,
     TypedProviderOptions, Usage, UsageUpdate, UsageUpdateKind, UsageValue, Warning, WarningKind,
+    cosine_similarity,
 };

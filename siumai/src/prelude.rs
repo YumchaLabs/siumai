@@ -1,23 +1,25 @@
 //! Common imports for the flagship Siumai surface.
 
+pub use crate::embedding::{EmbedResult, EmbeddingModelSource, embed_many, embed_text};
 pub use crate::middleware::{
     DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
     LanguageModelMiddleware, SimulateStreamingMiddleware, TracingMiddleware, WrappedLanguageModel,
     wrap_language_model, wrap_shared_language_model,
 };
-pub use crate::selectors::ModelSelector;
+pub use crate::selectors::{EmbeddingSelector, ModelSelector};
 pub use crate::{
     CallOptions, Cancellation, ContentPart, EmbeddingClient, EmbeddingModel, EmbeddingRequest,
     EmbeddingResponse, Error, GenerationConfig, ImageClient, ImageModel, ImageRequest,
     ImageResponse, LanguageCallError, LanguageClient, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageInput, LanguageModel, LanguageRequest, LanguageResponse,
-    LanguageStream, LanguageStreamEvent, LanguageTermination, Message, MessagePart, MessageRole,
-    Model, ModelDescriptor, ModelFamily, ModelId, PartialLanguageOutput, Provider, ProviderId,
-    ReasoningEffort, RerankCandidate, RerankClient, RerankModel, RerankRequest, RerankResponse,
-    RetryIntent, Siumai, SiumaiBuilder, SiumaiProviderBuilder, SpeechClient, SpeechModel,
-    SpeechRequest, SpeechResponse, StreamTerminal, ToolChoice, ToolSpec, TranscriptionClient,
-    TranscriptionModel, TranscriptionRequest, TranscriptionResponse, Usage, UsageUpdate,
-    UsageUpdateKind,
+    LanguageStream, LanguageStreamEvent, LanguageTermination, MediaData, MediaPart, Message,
+    MessagePart, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, PartialLanguageOutput,
+    Provider, ProviderId, ReasoningEffort, RerankCandidate, RerankClient, RerankModel,
+    RerankRequest, RerankResponse, ResponseMetadata, RetryIntent, Siumai, SiumaiBuilder,
+    SiumaiProviderBuilder, SpeechClient, SpeechModel, SpeechRequest, SpeechResponse,
+    StreamTerminal, ToolChoice, ToolSpec, TranscriptionClient, TranscriptionModel,
+    TranscriptionRequest, TranscriptionResponse, Usage, UsageUpdate, UsageUpdateKind,
+    cosine_similarity,
 };
 pub use crate::{embedding, image, language, rerank, speech, transcription};
 
@@ -76,3 +78,15 @@ pub use crate::selectors::volcengine;
 pub use crate::selectors::xai;
 #[cfg(feature = "google")]
 pub use crate::selectors::{gemini, google};
+
+// Feature-gated lazy embedding selectors
+#[cfg(feature = "alibaba")]
+pub use crate::selectors::alibaba_embedding;
+#[cfg(feature = "azure-openai")]
+pub use crate::selectors::azure_openai_embedding;
+#[cfg(feature = "cohere")]
+pub use crate::selectors::cohere_embedding;
+#[cfg(feature = "openai")]
+pub use crate::selectors::openai_embedding;
+#[cfg(feature = "google")]
+pub use crate::selectors::{gemini_embedding, google_embedding};

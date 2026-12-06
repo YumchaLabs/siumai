@@ -285,3 +285,85 @@ async fn end_to_end_wiremock_tool_loop_structured_output_and_ui_stream() {
     assert!(collected.contains("\"delta\":\"world!\""));
     assert!(collected.contains("data: [DONE]"));
 }
+
+#[tokio::test]
+async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
+    use std::sync::Arc;
+
+    use siumai::prelude::*;
+
+    // Multimodal part constructors build valid portable user messages.
+    let msg = Message::user_parts([
+        ContentPart::text("Inspect these attachments"),
+        ContentPart::image_bytes("image/png", b"\x89PNG".as_slice()),
+        ContentPart::image_url("image/jpeg", "https://example.test/photo.jpg"),
+        ContentPart::pdf_bytes(b"%PDF-1.4".as_slice()),
+    ])
+    .expect("multimodal user message validates");
+    assert_eq!(msg.content().len(), 4);
+
+    // Stub EmbeddingModel proving embed_text, embed_many, cosine_similarity, and redacted Debug.
+    struct StubEmbedder(ModelDescriptor);
+
+    impl Model for StubEmbedder {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.0
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingModel for StubEmbedder {
+        async fn embed(
+            &self,
+            request: EmbeddingRequest,
+            _options: CallOptions,
+        ) -> Result<EmbeddingResponse, Error> {
+            let embeddings = request
+                .inputs()
+                .iter()
+                .map(|input| {
+                    if input.contains("rust") {
+                        vec![1.0_f32, 0.0]
+                    } else {
+                        vec![0.0_f32, 1.0]
+                    }
+                })
+                .collect();
+            Ok(EmbeddingResponse {
+                embeddings,
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default().with_input_tokens(4),
+                warnings: Vec::new(),
+                provider: Default::default(),
+            })
+        }
+    }
+
+    let embedder = Arc::new(StubEmbedder(ModelDescriptor::new(
+        ProviderId::new("stub").unwrap(),
+        ModelId::new("stub-embed").unwrap(),
+        ModelFamily::Embedding,
+    )));
+
+    let single = embed_text(Arc::clone(&embedder), "rust async")
+        .await
+        .expect("embed_text succeeds");
+    assert_eq!(single.embedding, vec![1.0, 0.0]);
+    let debug = format!("{single:?}");
+    assert!(debug.contains("dimensions: 2"));
+    assert!(!debug.contains("1.0"));
+
+    let batch = embed_many(embedder, ["rust tokio", "banana bread"])
+        .await
+        .expect("embed_many succeeds");
+    assert_eq!(batch.embeddings.len(), 2);
+    assert!(
+        (cosine_similarity(&single.embedding, &batch.embeddings[0]).unwrap() - 1.0).abs() < 1e-6
+    );
+    assert!(
+        cosine_similarity(&single.embedding, &batch.embeddings[1])
+            .unwrap()
+            .abs()
+            < 1e-6
+    );
+}

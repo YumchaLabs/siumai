@@ -55,7 +55,7 @@ pub use model::{
     ModelDescriptor, ModelFamily, RerankCandidate, RerankLimits, RerankModel, RerankRequest,
     RerankResponse, RerankResult, ResponseMetadata, SpeechLimits, SpeechModel, SpeechRequest,
     SpeechResponse, TranscriptSegment, TranscriptionLimits, TranscriptionModel,
-    TranscriptionRequest, TranscriptionResponse,
+    TranscriptionRequest, TranscriptionResponse, cosine_similarity,
 };
 pub use options::{
     CallOptions, CallOptionsError, Cancellation, MAX_PROVIDER_OPTION_ENTRIES,

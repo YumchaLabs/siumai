@@ -9,7 +9,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use siumai_core::middleware::{LanguageModelMiddleware, wrap_shared_language_model};
-use siumai_core::{Error, LanguageModel, LanguageModelProvider, ModelId};
+use siumai_core::{
+    EmbeddingModel, EmbeddingModelProvider, Error, LanguageModel, LanguageModelProvider, ModelId,
+};
 
 #[allow(dead_code)]
 struct RetryableSlot<P> {
@@ -321,4 +323,139 @@ define_env_selector!(
     "minimax",
     MINIMAX_SLOT,
     siumai_providers_compat::MinimaxProvider
+);
+
+// ---------------------------------------------------------------------------
+// Process-shared lazy embedding selectors (reusing the same provider pools)
+// ---------------------------------------------------------------------------
+
+type EmbeddingSelectorResolver =
+    Box<dyn FnOnce(ModelId) -> Result<Arc<dyn EmbeddingModel>, Error> + Send>;
+
+/// Owned lazy embedding model handle returned by ergonomic selectors such as
+/// `openai_embedding("text-embedding-3-small")`.
+///
+/// Shares the exact same process-wide retryable provider slot (HTTP pool and
+/// admission bounds) as the corresponding language selector.
+pub struct EmbeddingSelector {
+    provider_name: &'static str,
+    model_id: String,
+    resolver: EmbeddingSelectorResolver,
+}
+
+impl fmt::Debug for EmbeddingSelector {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EmbeddingSelector")
+            .field("provider", &self.provider_name)
+            .field("model", &self.model_id)
+            .finish()
+    }
+}
+
+impl EmbeddingSelector {
+    #[allow(dead_code)]
+    fn new<F>(provider_name: &'static str, model_id: String, resolver: F) -> Self
+    where
+        F: FnOnce(ModelId) -> Result<Arc<dyn EmbeddingModel>, Error> + Send + 'static,
+    {
+        Self {
+            provider_name,
+            model_id,
+            resolver: Box::new(resolver),
+        }
+    }
+
+    /// Resolve the cached provider and bind the requested embedding model ID.
+    pub fn resolve(self) -> Result<Arc<dyn EmbeddingModel>, Error> {
+        let model_id = ModelId::new(self.model_id).map_err(|err| {
+            Error::invalid_input("invalid embedding model identifier for selector").with_source(err)
+        })?;
+        (self.resolver)(model_id)
+    }
+}
+
+#[allow(dead_code)]
+fn resolve_embedding_from_slot<P, E>(
+    slot: &'static RetryableSlot<P>,
+    init: fn() -> Result<P, E>,
+    model_id: ModelId,
+) -> Result<Arc<dyn EmbeddingModel>, Error>
+where
+    P: EmbeddingModelProvider + Send + Sync + 'static,
+    P::Model: EmbeddingModel + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let provider = slot.get_or_init(init)?;
+    let model = provider.embedding_model(model_id).map_err(|err| {
+        Error::invalid_input("provider could not construct requested embedding model")
+            .with_source(err)
+    })?;
+    Ok(Arc::new(model))
+}
+
+macro_rules! define_embedding_selector {
+    ($(#[$meta:meta])* $feature:literal, $fn_name:ident, $provider_label:literal, $slot_name:ident, $provider_ty:path) => {
+        #[cfg(feature = $feature)]
+        $(#[$meta])*
+        pub fn $fn_name(model: impl Into<String>) -> EmbeddingSelector {
+            EmbeddingSelector::new($provider_label, model.into(), |model_id| {
+                resolve_embedding_from_slot(&$slot_name, <$provider_ty>::from_env, model_id)
+            })
+        }
+    };
+}
+
+define_embedding_selector!(
+    /// Select an OpenAI embedding model using the shared `OpenAiProvider::from_env()` pool.
+    "openai",
+    openai_embedding,
+    "openai",
+    OPENAI_SLOT,
+    siumai_provider_openai::OpenAiProvider
+);
+
+define_embedding_selector!(
+    /// Select a Google Gemini embedding model using the shared `GeminiProvider::from_env()` pool.
+    "google",
+    google_embedding,
+    "google",
+    GOOGLE_SLOT,
+    siumai_provider_gemini::GeminiProvider
+);
+
+/// Alias for [`google_embedding`] selecting a Google Gemini embedding model from the environment.
+#[cfg(feature = "google")]
+pub fn gemini_embedding(model: impl Into<String>) -> EmbeddingSelector {
+    google_embedding(model)
+}
+
+define_embedding_selector!(
+    /// Select an Azure OpenAI embedding deployment using `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`.
+    "azure-openai",
+    azure_openai_embedding,
+    "azure-openai",
+    AZURE_OPENAI_SLOT,
+    siumai_providers_compat::AzureOpenAiProvider
+);
+
+define_embedding_selector!(
+    /// Select an Alibaba Model Studio embedding model using `DASHSCOPE_API_KEY` and `DASHSCOPE_BASE_URL`.
+    "alibaba",
+    alibaba_embedding,
+    "alibaba",
+    ALIBABA_SLOT,
+    siumai_providers_compat::AlibabaProvider
+);
+
+#[cfg(feature = "cohere")]
+static COHERE_SLOT: RetryableSlot<siumai_providers_compat::CohereProvider> = RetryableSlot::new();
+
+define_embedding_selector!(
+    /// Select a Cohere embedding model using `COHERE_API_KEY`.
+    "cohere",
+    cohere_embedding,
+    "cohere",
+    COHERE_SLOT,
+    siumai_providers_compat::CohereProvider
 );
