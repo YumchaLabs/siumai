@@ -3,8 +3,8 @@
 //! Named SSE events and stop details follow the Claude Messages API reference:
 //! <https://platform.claude.com/docs/en/build-with-claude/streaming>
 //! and <https://platform.claude.com/docs/en/api/messages/create> (checked 2026-12-06).
-//! Canonical-only projections omit unknown usage and cannot supply native
-//! replay signatures without an authenticated replay scope.
+//! Canonical-only projections require the wire token counts and reject
+//! reasoning without an authenticated native replay scope.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -13,32 +13,37 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind, ExecutionOwner,
     LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageStreamEvent,
     LanguageTermination, ModelId, StreamTerminal, ToolCall, Usage, UsageUpdate, UsageUpdateKind,
 };
 
+use super::PROTOCOL_ID;
+
 const MAX_ID_BYTES: usize = 512;
 const MAX_BLOCKS: usize = 256;
 const MAX_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EVENTS_BEFORE_START: usize = 8192;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_REFUSAL_BYTES: usize = 64 * 1024;
+// Bound the single metadata value copied into the public terminal frame.
+const MAX_STOP_SEQUENCE_BYTES: usize = 4096;
 static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Project a canonical response onto Anthropic's Messages JSON shape.
 ///
-/// The caller selects the public model ID. Unknown usage counts are omitted.
-/// Reasoning is display content without a native replay signature. Provider
-/// opaque blocks require a scoped native projection and are rejected here.
+/// The caller selects the public model ID. Input and output token counts must
+/// be known, and optional breakdowns are included when available. Reasoning
+/// and provider-opaque blocks require a scoped native projection.
 pub fn encode_messages_response(
     response: &LanguageResponse,
     model: &ModelId,
 ) -> Result<Value, Error> {
     let projection = ResponseContent::new(response)?;
     let id = response_id(response.id())?;
-    let mut message = message(&id, model, UsageProjection::from(response.usage()));
+    let mut message = message(&id, model, UsageProjection::from(response.usage()).value()?);
     message["content"] = Value::Array(
         projection
             .blocks
@@ -47,6 +52,7 @@ pub fn encode_messages_response(
             .collect(),
     );
     message["stop_reason"] = json!(projection.stop_reason);
+    message["stop_sequence"] = json!(projection.stop_sequence);
     if let Some(Some(reason)) = projection.refusal {
         message["stop_details"] = refusal_details(reason);
     }
@@ -55,16 +61,17 @@ pub fn encode_messages_response(
 
 /// Stateful downstream encoder for one Anthropic Messages SSE stream.
 ///
-/// Supply a `Started` event before incremental events. If its model ID is
-/// absent, content is buffered until the completed response supplies it.
-/// A terminal-only response can supply its own model ID. Each returned buffer
-/// contains one complete named SSE frame. Overlapping canonical parts are
-/// buffered in start order until the earlier wire block can close. A failed
-/// or cancelled stream emits one `error` frame with a public message and ends
-/// immediately.
+/// Supply `Started` before incremental events. The encoder buffers up to 8,192
+/// events and 8 MiB of content while waiting for the model ID and required token
+/// counts. A terminal-only response can supply both. Each returned buffer is one
+/// named SSE frame. Overlapping parts are buffered in start order, and tool
+/// input is withheld until its call is complete. Failures and cancellations
+/// emit one sanitized `error` frame.
 #[derive(Default)]
 pub struct MessagesSseEncoder {
     identity: Option<(Option<String>, Option<ModelId>)>,
+    started_usage: Option<UsageProjection>,
+    events_before_start: usize,
     blocks: Vec<SentBlock>,
     next_block: usize,
     open: bool,
@@ -106,18 +113,8 @@ impl MessagesSseEncoder {
                 if let Some(id) = id {
                     validate_id(id)?;
                 }
-                let frames = if let Some(model) = model {
-                    vec![message_start(
-                        &response_id(id.as_deref())?,
-                        model,
-                        self.usage,
-                    )?]
-                } else {
-                    // Defer message_start until the public model is known.
-                    Vec::new()
-                };
                 self.identity = Some((id.clone(), model.clone()));
-                Ok(frames)
+                Ok(Vec::new())
             }
             LanguageStreamEvent::Terminal(terminal) => {
                 let frames = match terminal {
@@ -134,6 +131,28 @@ impl MessagesSseEncoder {
             _ if self.identity.is_none() => Err(protocol(
                 "Anthropic Messages content arrived before Started",
             )),
+            _ => {
+                let waiting = self.started_usage.is_none();
+                if waiting
+                    && self.events_before_start == MAX_EVENTS_BEFORE_START
+                    && !matches!(event, LanguageStreamEvent::Usage(_))
+                {
+                    return Err(limit(
+                        "Anthropic Messages exceeded the event limit before message_start",
+                    ));
+                }
+                let frames = self.incremental(event)?;
+                if waiting {
+                    self.events_before_start =
+                        (self.events_before_start + 1).min(MAX_EVENTS_BEFORE_START);
+                }
+                Ok(frames)
+            }
+        }
+    }
+
+    fn incremental(&mut self, event: &LanguageStreamEvent) -> Result<Vec<Bytes>, Error> {
+        match event {
             LanguageStreamEvent::Refusal { reason } => {
                 if let Some(reason) = reason {
                     let existing = self.refusal.as_ref().and_then(Option::as_ref);
@@ -152,19 +171,25 @@ impl MessagesSseEncoder {
                 Ok(Vec::new())
             }
             LanguageStreamEvent::Usage(update) => {
-                self.usage.record(update)?;
-                Ok(Vec::new())
+                let mut usage = self.usage;
+                usage.record(update)?;
+                let frames = self.flush_ready(usage)?;
+                if self.started_usage.is_none()
+                    && self.events_before_start == MAX_EVENTS_BEFORE_START
+                {
+                    return Err(limit(
+                        "Anthropic Messages exceeded the event limit before message_start",
+                    ));
+                }
+                self.usage = usage;
+                Ok(frames)
             }
-            LanguageStreamEvent::TextStart { id } => self.start_text(TextKind::Text, id),
-            LanguageStreamEvent::TextDelta { id, delta } => {
-                self.text_delta(TextKind::Text, id, delta)
-            }
-            LanguageStreamEvent::TextEnd { id } => self.end_text(TextKind::Text, id),
-            LanguageStreamEvent::ReasoningStart { id } => self.start_text(TextKind::Thinking, id),
-            LanguageStreamEvent::ReasoningDelta { id, delta } => {
-                self.text_delta(TextKind::Thinking, id, delta)
-            }
-            LanguageStreamEvent::ReasoningEnd { id } => self.end_text(TextKind::Thinking, id),
+            LanguageStreamEvent::TextStart { id } => self.start_text(id),
+            LanguageStreamEvent::TextDelta { id, delta } => self.text_delta(id, delta),
+            LanguageStreamEvent::TextEnd { id } => self.end_text(id),
+            LanguageStreamEvent::ReasoningStart { .. }
+            | LanguageStreamEvent::ReasoningDelta { .. }
+            | LanguageStreamEvent::ReasoningEnd { .. } => Err(unsigned_reasoning()),
             LanguageStreamEvent::ToolInputStart { id, name, owner } => {
                 self.start_tool(id, name, owner)
             }
@@ -190,21 +215,20 @@ impl MessagesSseEncoder {
         }
     }
 
-    fn start_text(&mut self, kind: TextKind, id: &str) -> Result<Vec<Bytes>, Error> {
+    fn start_text(&mut self, id: &str) -> Result<Vec<Bytes>, Error> {
         validate_id(id)?;
-        if self.blocks.iter().any(|block| block.is_text(kind, id)) {
+        if self.blocks.iter().any(|block| block.is_text(id)) {
             return Err(protocol("Anthropic Messages text block ID was reused"));
         }
         self.push_block(SentBlock::Text {
-            kind,
             id: id.to_owned(),
             text: String::new(),
             ended: false,
         })
     }
 
-    fn text_delta(&mut self, kind: TextKind, id: &str, delta: &str) -> Result<Vec<Bytes>, Error> {
-        let index = self.text_index(kind, id)?;
+    fn text_delta(&mut self, id: &str, delta: &str) -> Result<Vec<Bytes>, Error> {
+        let index = self.text_index(id)?;
         let open = self.is_open(index);
         let SentBlock::Text { text, ended, .. } = &mut self.blocks[index] else {
             return Err(unmatched_block());
@@ -216,14 +240,14 @@ impl MessagesSseEncoder {
             return Ok(Vec::new());
         }
         let bytes = content_size(self.content_bytes, delta.len())?;
-        let frame = kind.delta_frame(index, delta)?;
+        let frame = text_delta_frame(index, delta)?;
         text.push_str(delta);
         self.content_bytes = bytes;
         Ok(open.then_some(frame).into_iter().collect())
     }
 
-    fn end_text(&mut self, kind: TextKind, id: &str) -> Result<Vec<Bytes>, Error> {
-        let index = self.text_index(kind, id)?;
+    fn end_text(&mut self, id: &str) -> Result<Vec<Bytes>, Error> {
+        let index = self.text_index(id)?;
         let SentBlock::Text { ended, .. } = &mut self.blocks[index] else {
             return Err(unmatched_block());
         };
@@ -231,7 +255,7 @@ impl MessagesSseEncoder {
             return Err(unmatched_block());
         }
         *ended = true;
-        let result = self.flush_ready(Vec::new());
+        let result = self.flush_ready(self.usage);
         if result.is_err()
             && let SentBlock::Text { ended, .. } = &mut self.blocks[index]
         {
@@ -240,10 +264,10 @@ impl MessagesSseEncoder {
         result
     }
 
-    fn text_index(&self, kind: TextKind, id: &str) -> Result<usize, Error> {
+    fn text_index(&self, id: &str) -> Result<usize, Error> {
         self.blocks
             .iter()
-            .position(|block| block.is_text(kind, id))
+            .position(|block| block.is_text(id))
             .ok_or_else(unmatched_block)
     }
 
@@ -273,7 +297,6 @@ impl MessagesSseEncoder {
 
     fn tool_delta(&mut self, id: &str, delta: &str) -> Result<Vec<Bytes>, Error> {
         let index = self.tool_index(id).ok_or_else(unmatched_block)?;
-        let open = self.is_open(index);
         let SentBlock::ToolInput { json, .. } = &mut self.blocks[index] else {
             return Err(unmatched_block());
         };
@@ -286,10 +309,9 @@ impl MessagesSseEncoder {
             ));
         }
         let bytes = content_size(self.content_bytes, delta.len())?;
-        let frame = tool_delta_frame(index, delta)?;
         json.push_str(delta);
         self.content_bytes = bytes;
-        Ok(open.then_some(frame).into_iter().collect())
+        Ok(Vec::new())
     }
 
     fn tool_call(&mut self, call: &ToolCall) -> Result<Vec<Bytes>, Error> {
@@ -306,16 +328,11 @@ impl MessagesSseEncoder {
         validate_tool_completion(name, json, call)?;
         let bytes = content_size(
             self.content_bytes - json.len(),
-            json.len().max(call.input().encoded_json_bytes()),
+            call.input().encoded_json_bytes(),
         )?;
-        let frames = if self.is_open(index) && json.is_empty() {
-            tool_input_frames(index, call)?
-        } else {
-            Vec::new()
-        };
         let previous =
             std::mem::replace(&mut self.blocks[index], SentBlock::ToolCall(call.clone()));
-        match self.flush_ready(frames) {
+        match self.flush_ready(self.usage) {
             Ok(frames) => {
                 self.content_bytes = bytes;
                 Ok(frames)
@@ -332,7 +349,7 @@ impl MessagesSseEncoder {
             return Err(limit("Anthropic Messages exceeded the content block limit"));
         }
         self.blocks.push(block);
-        let result = self.flush_ready(Vec::new());
+        let result = self.flush_ready(self.usage);
         if result.is_err() {
             self.blocks.pop();
         }
@@ -345,19 +362,28 @@ impl MessagesSseEncoder {
 
     // Publish queued parts in order, stopping at the first unfinished block.
     // Commit the wire cursor only after all the returned frames are encoded.
-    fn flush_ready(&mut self, frames: Vec<Bytes>) -> Result<Vec<Bytes>, Error> {
-        if self
-            .identity
-            .as_ref()
-            .is_none_or(|(_, model)| model.is_none())
-        {
-            return Ok(Vec::new());
-        }
+    fn flush_ready(&mut self, usage: UsageProjection) -> Result<Vec<Bytes>, Error> {
         let mut batch = FrameBatch::new();
-        batch.extend(frames)?;
+        let mut started_usage = self.started_usage;
+        if started_usage.is_none() {
+            let (Some((id, Some(model))), Some(input_tokens), Some(output_tokens)) =
+                (&self.identity, usage.input_tokens(), usage.output)
+            else {
+                return Ok(Vec::new());
+            };
+            batch.push(message_start(
+                &response_id(id.as_deref())?,
+                model,
+                usage.value_with_counts(input_tokens, output_tokens),
+            )?)?;
+            started_usage = Some(usage);
+        }
         let mut next = self.next_block;
         let mut open = self.open;
         for block in &self.blocks[next..] {
+            if matches!(block, SentBlock::ToolInput { .. }) {
+                break;
+            }
             if !open {
                 batch.extend(block.initial_frames(next)?)?;
             }
@@ -369,6 +395,7 @@ impl MessagesSseEncoder {
             next += 1;
             open = false;
         }
+        self.started_usage = started_usage;
         self.next_block = next;
         self.open = open;
         Ok(batch.frames)
@@ -412,6 +439,17 @@ impl MessagesSseEncoder {
 
         let mut usage = self.usage;
         usage.overlay(UsageProjection::from(response.usage()));
+        let input_tokens = usage.required_input_tokens()?;
+        if self
+            .started_usage
+            .and_then(UsageProjection::input_tokens)
+            .is_some_and(|start| input_tokens < start)
+        {
+            return Err(protocol(
+                "Anthropic Messages input usage changed after message_start",
+            ));
+        }
+        let output_tokens = usage.required_output_tokens()?;
         let mut batch = FrameBatch::new();
         if let Some((id, model)) = &self.identity
             && (id
@@ -427,31 +465,52 @@ impl MessagesSseEncoder {
                 "Anthropic Messages identity changed at completion",
             ));
         }
-        if self
-            .identity
-            .as_ref()
-            .is_none_or(|(_, model)| model.is_none())
-        {
-            let id = response_id(
-                response
-                    .id()
-                    .or_else(|| self.identity.as_ref().and_then(|(id, _)| id.as_deref())),
-            )?;
+        if self.started_usage.is_none() {
+            let (start_id, start_model) = self
+                .identity
+                .as_ref()
+                .map_or((None, None), |(id, model)| (id.as_deref(), model.as_ref()));
+            let id = response_id(response.id().or(start_id))?;
             batch.push(message_start(
                 &id,
-                required_model(response.model())?,
-                usage,
+                required_model(start_model.or(response.model()))?,
+                usage.value_with_counts(input_tokens, output_tokens),
             )?)?;
         }
-        self.append_terminal_blocks(&projection.blocks, &mut batch)?;
+        if matches!(
+            response.termination(),
+            LanguageTermination::Completed(LanguageCompletionReason::Refusal)
+        ) {
+            // This terminal explicitly invalidates all provisional output.
+            if self.open {
+                batch.push(block_stop(self.next_block)?)?;
+            }
+            let first_index = self.next_block + usize::from(self.open);
+            // Refusal details carry the explanation even when the wire block
+            // budget has already been consumed by provisional output.
+            for (index, block) in projection
+                .blocks
+                .iter()
+                .take(MAX_BLOCKS - first_index)
+                .enumerate()
+            {
+                batch.extend(block.frames(first_index + index)?)?;
+            }
+        } else {
+            self.append_terminal_blocks(
+                &projection.blocks,
+                matches!(projection.stop_reason, "refusal" | "max_tokens"),
+                &mut batch,
+            )?;
+        }
 
-        let mut delta = json!({"stop_reason": projection.stop_reason, "stop_sequence": null});
+        let mut delta = json!({"stop_reason": projection.stop_reason, "stop_sequence": projection.stop_sequence});
         if let Some(Some(reason)) = projection.refusal {
             delta["stop_details"] = refusal_details(reason);
         }
         batch.push(frame(
             "message_delta",
-            json!({"delta": delta, "usage": usage.value()}),
+            json!({"delta": delta, "usage": usage.delta_value(input_tokens, output_tokens, self.started_usage)}),
         )?)?;
         batch.push(frame("message_stop", json!({}))?)?;
         Ok(batch.frames)
@@ -460,14 +519,20 @@ impl MessagesSseEncoder {
     fn append_terminal_blocks(
         &self,
         blocks: &[OutputBlock<'_>],
+        discard_pending: bool,
         batch: &mut FrameBatch,
     ) -> Result<(), Error> {
+        let mut retained = Vec::with_capacity(self.blocks.len());
         let mut bytes = self.content_bytes;
-        for (index, block) in self.blocks.iter().enumerate().skip(self.next_block) {
-            if !self.is_open(index) {
-                batch.extend(block.initial_frames(index)?)?;
+        for block in &self.blocks {
+            if discard_pending && let SentBlock::ToolInput { json, .. } = block {
+                bytes -= json.len();
+            } else {
+                retained.push(block);
             }
-            if let SentBlock::ToolInput { id, name, json } = block {
+        }
+        for (index, block) in retained.iter().enumerate().skip(self.next_block) {
+            if let SentBlock::ToolInput { id, name, json } = *block {
                 let call = blocks
                     .iter()
                     .find_map(|block| match block {
@@ -476,33 +541,39 @@ impl MessagesSseEncoder {
                     })
                     .ok_or_else(|| protocol("Anthropic Messages tool input is unfinished"))?;
                 validate_tool_completion(name, json, call)?;
-                bytes = content_size(
-                    bytes - json.len(),
-                    json.len().max(call.input().encoded_json_bytes()),
-                )?;
-                if json.is_empty() {
-                    batch.extend(tool_input_frames(index, call)?)?;
-                }
+                bytes = content_size(bytes - json.len(), call.input().encoded_json_bytes())?;
+                batch.extend(tool_start_frames(index, call)?)?;
+            } else if !self.is_open(index) {
+                batch.extend(block.initial_frames(index)?)?;
             }
             batch.push(block_stop(index)?)?;
         }
 
         let mut next_sent = 0;
         let mut skipped = Vec::new();
-        let mut next_index = self.blocks.len();
+        let mut next_index = retained.len();
         for block in blocks {
-            if let Some(offset) = self.blocks[next_sent..]
+            if discard_pending
+                && let OutputBlock::Tool(call) = block
+                && self
+                    .tool_index(call.id())
+                    .is_some_and(|index| matches!(self.blocks[index], SentBlock::ToolInput { .. }))
+            {
+                continue;
+            }
+            if let Some(offset) = retained[next_sent..]
                 .iter()
                 .position(|sent| sent.matches_part(*block))
             {
-                if next_index != self.blocks.len() {
+                if next_index != retained.len() {
                     return Err(protocol(
                         "Anthropic Messages terminal content reordered a streamed block",
                     ));
                 }
                 let matched = next_sent + offset;
-                skipped.extend(&self.blocks[next_sent..matched]);
-                let sent = &self.blocks[matched];
+                ensure_no_omitted_tools(&retained[next_sent..matched])?;
+                skipped.extend_from_slice(&retained[next_sent..matched]);
+                let sent = retained[matched];
                 match (sent, block) {
                     (SentBlock::ToolCall(previous), OutputBlock::Tool(call))
                         if previous != *call =>
@@ -511,7 +582,7 @@ impl MessagesSseEncoder {
                             "Anthropic Messages tool call changed at completion",
                         ));
                     }
-                    (SentBlock::Text { text, .. }, OutputBlock::Text(_, terminal_text))
+                    (SentBlock::Text { text, .. }, OutputBlock::Text(terminal_text))
                         if text != *terminal_text =>
                     {
                         return Err(protocol("Anthropic Messages text changed at completion"));
@@ -533,13 +604,21 @@ impl MessagesSseEncoder {
             batch.extend(block.frames(next_index)?)?;
             next_index += 1;
         }
-        Ok(())
+        ensure_no_omitted_tools(&retained[next_sent..])
     }
+}
+
+fn ensure_no_omitted_tools(blocks: &[&SentBlock]) -> Result<(), Error> {
+    if blocks.iter().any(|block| block.tool_id().is_some()) {
+        return Err(protocol(
+            "Anthropic Messages terminal omitted or reordered a streamed tool call",
+        ));
+    }
+    Ok(())
 }
 
 enum SentBlock {
     Text {
-        kind: TextKind,
         id: String,
         text: String,
         ended: bool,
@@ -563,20 +642,14 @@ impl SentBlock {
 
     fn initial_frames(&self, index: usize) -> Result<Vec<Bytes>, Error> {
         match self {
-            Self::Text { kind, text, .. } => kind.initial_frames(index, text),
-            Self::ToolInput { id, name, json } => {
-                let mut frames = vec![block_start(index, tool_block(id, name, &json!({})))?];
-                frames.extend(chunked_deltas(json, |delta| {
-                    tool_delta_frame(index, delta)
-                })?);
-                Ok(frames)
-            }
+            Self::Text { text, .. } => text_start_frames(index, text),
+            Self::ToolInput { .. } => Err(protocol("Anthropic Messages tool input is unfinished")),
             Self::ToolCall(call) => tool_start_frames(index, call),
         }
     }
 
-    fn is_text(&self, kind: TextKind, id: &str) -> bool {
-        matches!(self, Self::Text { kind: sent_kind, id: sent_id, .. } if *sent_kind == kind && sent_id == id)
+    fn is_text(&self, id: &str) -> bool {
+        matches!(self, Self::Text { id: sent_id, .. } if sent_id == id)
     }
 
     fn tool_id(&self) -> Option<&str> {
@@ -589,7 +662,7 @@ impl SentBlock {
 
     fn matches_part(&self, block: OutputBlock<'_>) -> bool {
         match (self, block) {
-            (Self::Text { kind, .. }, OutputBlock::Text(block_kind, _)) => *kind == block_kind,
+            (Self::Text { .. }, OutputBlock::Text(_)) => true,
             (_, OutputBlock::Tool(call)) => self.tool_id() == Some(call.id()),
             _ => false,
         }
@@ -597,49 +670,15 @@ impl SentBlock {
 
     fn matches_value(&self, block: OutputBlock<'_>) -> bool {
         match (self, block) {
-            (Self::Text { kind, text, .. }, OutputBlock::Text(block_kind, block_text)) => {
-                *kind == block_kind && text == block_text
-            }
+            (Self::Text { text, .. }, OutputBlock::Text(block_text)) => text == block_text,
             _ => self.matches_part(block),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TextKind {
-    Text,
-    Thinking,
-}
-
-impl TextKind {
-    fn block(self, text: &str) -> Value {
-        match self {
-            Self::Text => json!({"type": "text", "text": text}),
-            Self::Thinking => json!({"type": "thinking", "thinking": text}),
-        }
-    }
-
-    fn delta_frame(self, index: usize, text: &str) -> Result<Bytes, Error> {
-        ensure_frame_payload(text)?;
-        let delta = match self {
-            Self::Text => json!({"type": "text_delta", "text": text}),
-            Self::Thinking => json!({"type": "thinking_delta", "thinking": text}),
-        };
-        block_delta(index, delta)
-    }
-
-    fn initial_frames(self, index: usize, text: &str) -> Result<Vec<Bytes>, Error> {
-        let mut frames = vec![block_start(index, self.block(""))?];
-        frames.extend(chunked_deltas(text, |delta| {
-            self.delta_frame(index, delta)
-        })?);
-        Ok(frames)
-    }
-}
-
 #[derive(Clone, Copy)]
 enum OutputBlock<'a> {
-    Text(TextKind, &'a str),
+    Text(&'a str),
     Refusal(&'a str),
     Tool(&'a ToolCall),
 }
@@ -647,23 +686,21 @@ enum OutputBlock<'a> {
 impl OutputBlock<'_> {
     fn len(self) -> usize {
         match self {
-            Self::Text(_, text) | Self::Refusal(text) => text.len(),
+            Self::Text(text) | Self::Refusal(text) => text.len(),
             Self::Tool(call) => call.input().encoded_json_bytes(),
         }
     }
 
     fn value(self) -> Value {
         match self {
-            Self::Text(kind, text) => kind.block(text),
-            Self::Refusal(text) => TextKind::Text.block(text),
+            Self::Text(text) | Self::Refusal(text) => text_block(text),
             Self::Tool(call) => tool_block(call.id(), call.name(), call.arguments()),
         }
     }
 
     fn frames(self, index: usize) -> Result<Vec<Bytes>, Error> {
         let mut frames = match self {
-            Self::Text(kind, text) => kind.initial_frames(index, text)?,
-            Self::Refusal(text) => TextKind::Text.initial_frames(index, text)?,
+            Self::Text(text) | Self::Refusal(text) => text_start_frames(index, text)?,
             Self::Tool(call) => tool_start_frames(index, call)?,
         };
         frames.push(block_stop(index)?);
@@ -674,18 +711,53 @@ impl OutputBlock<'_> {
 struct ResponseContent<'a> {
     blocks: Vec<OutputBlock<'a>>,
     stop_reason: &'static str,
+    stop_sequence: Option<&'a str>,
     refusal: Option<Option<&'a str>>,
 }
 
 impl<'a> ResponseContent<'a> {
     fn new(response: &'a LanguageResponse) -> Result<Self, Error> {
+        if response.content().len() > MAX_BLOCKS {
+            return Err(limit("Anthropic Messages exceeded the content block limit"));
+        }
+        let mut stop_sequence = None;
         let stop_reason = match response.termination() {
-            LanguageTermination::Completed(LanguageCompletionReason::Stop) => "end_turn",
+            LanguageTermination::Completed(LanguageCompletionReason::Stop) => {
+                if response
+                    .content()
+                    .iter()
+                    .any(|part| matches!(part, ContentPart::Refusal { .. }))
+                    && response.content().iter().all(|part| match part {
+                        ContentPart::Refusal { .. } => true,
+                        ContentPart::Text { text } => text.is_empty(),
+                        _ => false,
+                    })
+                {
+                    "refusal"
+                } else {
+                    stop_sequence = projected_stop_sequence(response)?;
+                    if stop_sequence.is_some() {
+                        "stop_sequence"
+                    } else {
+                        "end_turn"
+                    }
+                }
+            }
             LanguageTermination::Completed(LanguageCompletionReason::ToolCalls) => "tool_use",
             LanguageTermination::Completed(LanguageCompletionReason::Refusal)
             | LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter) => "refusal",
             LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens) => {
                 "max_tokens"
+            }
+            LanguageTermination::Incomplete(LanguageIncompleteReason::Other(reason))
+                if reason == "model_context_window_exceeded" =>
+            {
+                "model_context_window_exceeded"
+            }
+            LanguageTermination::Incomplete(LanguageIncompleteReason::Other(reason))
+                if reason == "pause_turn" =>
+            {
+                "pause_turn"
             }
             _ => {
                 return Err(unsupported(
@@ -693,17 +765,17 @@ impl<'a> ResponseContent<'a> {
                 ));
             }
         };
-        if response.content().len() > MAX_BLOCKS {
-            return Err(limit("Anthropic Messages exceeded the content block limit"));
-        }
         let mut blocks = Vec::new();
         let mut tool_ids = BTreeSet::new();
         let mut refusal = None;
         let mut bytes = 0;
         for part in response.content() {
             let block = match part {
-                ContentPart::Text { text } => OutputBlock::Text(TextKind::Text, text),
-                ContentPart::Reasoning { text } => OutputBlock::Text(TextKind::Thinking, text),
+                ContentPart::Reasoning { .. } => return Err(unsigned_reasoning()),
+                ContentPart::Text { .. } | ContentPart::ToolCall(_) if stop_reason == "refusal" => {
+                    continue;
+                }
+                ContentPart::Text { text } => OutputBlock::Text(text),
                 ContentPart::ToolCall(call) => {
                     validate_tool(call)?;
                     if !tool_ids.insert(call.id()) {
@@ -733,53 +805,134 @@ impl<'a> ResponseContent<'a> {
         Ok(Self {
             blocks,
             stop_reason,
+            stop_sequence,
             refusal,
         })
     }
 }
 
+fn projected_stop_sequence(response: &LanguageResponse) -> Result<Option<&str>, Error> {
+    let Some(value) = response
+        .provider_metadata()
+        .get(PROTOCOL_ID)
+        .and_then(|metadata| metadata.get("stop_sequence"))
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let sequence = value
+        .as_str()
+        .filter(|sequence| !sequence.is_empty())
+        .ok_or_else(|| protocol("Anthropic Messages stop_sequence must be a non-empty string"))?;
+    if sequence.len() > MAX_STOP_SEQUENCE_BYTES {
+        return Err(limit(
+            "Anthropic Messages stop_sequence exceeded the byte limit",
+        ));
+    }
+    Ok(Some(sequence))
+}
+
 #[derive(Clone, Copy, Default)]
-struct UsageProjection([Option<u64>; 5]);
+struct UsageProjection {
+    input: Option<u64>,
+    uncached_input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    reasoning: Option<u64>,
+}
 
 impl From<&Usage> for UsageProjection {
     fn from(usage: &Usage) -> Self {
-        Self([
-            usage
-                .no_cache_input_tokens()
-                .value()
-                .or(usage.input_tokens_opt()),
-            usage.output_tokens_opt(),
-            usage.cache_read_tokens_opt(),
-            usage.cache_write_tokens_opt(),
-            usage.reasoning_tokens_opt(),
-        ])
+        Self {
+            input: usage.input_tokens_opt(),
+            uncached_input: usage.no_cache_input_tokens().value(),
+            output: usage.output_tokens_opt(),
+            cache_read: usage.cache_read_tokens_opt(),
+            cache_write: usage.cache_write_tokens_opt(),
+            reasoning: usage.reasoning_tokens_opt(),
+        }
     }
 }
 
 impl UsageProjection {
-    fn value(self) -> Value {
-        let [input, output, cache_read, cache_write, reasoning] = self.0;
-        let mut usage = Value::Object(
-            [
-                ("input_tokens", input),
-                ("output_tokens", output),
-                ("cache_read_input_tokens", cache_read),
-                ("cache_creation_input_tokens", cache_write),
-            ]
-            .into_iter()
-            .filter_map(|(key, count)| Some((key.to_owned(), Value::from(count?))))
-            .collect(),
-        );
-        if let Some(reasoning) = reasoning {
-            usage["output_tokens_details"] = json!({"thinking_tokens": reasoning});
+    fn input_tokens(self) -> Option<u64> {
+        self.uncached_input.or_else(|| {
+            let input = self.input?;
+            match (self.cache_read, self.cache_write) {
+                (None, None) => Some(input),
+                (Some(read), Some(write)) => input.checked_sub(read)?.checked_sub(write),
+                _ => None,
+            }
+        })
+    }
+
+    fn required_input_tokens(self) -> Result<u64, Error> {
+        self.input_tokens().ok_or_else(|| {
+            protocol("Anthropic Messages requires known, unambiguous uncached input_tokens")
+        })
+    }
+
+    fn value(self) -> Result<Value, Error> {
+        Ok(self.value_with_counts(
+            self.required_input_tokens()?,
+            self.required_output_tokens()?,
+        ))
+    }
+
+    fn required_output_tokens(self) -> Result<u64, Error> {
+        self.output
+            .ok_or_else(|| protocol("Anthropic Messages requires known output_tokens"))
+    }
+
+    fn value_with_counts(self, input: u64, output: u64) -> Value {
+        self.wire_fields(Some(input), output, self.cache_read, self.cache_write)
+    }
+
+    fn delta_value(self, input: u64, output: u64, started: Option<Self>) -> Value {
+        let start = started.unwrap_or(self);
+        self.wire_fields(
+            Some(input).filter(|count| Some(*count) != start.input_tokens()),
+            output,
+            self.cache_read
+                .filter(|read| Some(*read) != start.cache_read),
+            self.cache_write
+                .filter(|write| Some(*write) != start.cache_write),
+        )
+    }
+
+    fn wire_fields(
+        self,
+        input: Option<u64>,
+        output: u64,
+        read: Option<u64>,
+        write: Option<u64>,
+    ) -> Value {
+        let mut usage = [
+            ("input_tokens", input),
+            ("output_tokens", Some(output)),
+            ("cache_read_input_tokens", read),
+            ("cache_creation_input_tokens", write),
+        ]
+        .into_iter()
+        .filter_map(|(key, count)| Some((key.to_owned(), Value::from(count?))))
+        .collect::<Map<_, _>>();
+        if let Some(reasoning) = self.reasoning {
+            usage.insert(
+                "output_tokens_details".to_owned(),
+                json!({"thinking_tokens": reasoning}),
+            );
         }
-        usage
+        Value::Object(usage)
     }
 
     fn overlay(&mut self, newer: Self) {
-        for (known, observed) in self.0.iter_mut().zip(newer.0) {
-            *known = observed.or(*known);
-        }
+        self.input = self.input.max(newer.input);
+        self.uncached_input = self.uncached_input.max(newer.uncached_input);
+        self.output = self.output.max(newer.output);
+        self.cache_read = self.cache_read.max(newer.cache_read);
+        self.cache_write = self.cache_write.max(newer.cache_write);
+        self.reasoning = self.reasoning.max(newer.reasoning);
     }
 
     fn record(&mut self, update: &UsageUpdate) -> Result<(), Error> {
@@ -787,19 +940,32 @@ impl UsageProjection {
         match update.kind() {
             UsageUpdateKind::Snapshot => self.overlay(projection),
             UsageUpdateKind::Delta => {
-                let mut counts = self.0;
-                for (count, delta) in counts.iter_mut().zip(projection.0) {
-                    if let Some(delta) = delta {
-                        *count = Some(count.unwrap_or_default().checked_add(delta).ok_or_else(
-                            || protocol("Anthropic Messages usage delta overflowed"),
-                        )?);
-                    }
-                }
-                self.0 = counts;
+                *self = Self {
+                    input: add_usage_delta(self.input, projection.input)?,
+                    uncached_input: add_usage_delta(
+                        self.uncached_input,
+                        projection.uncached_input,
+                    )?,
+                    output: add_usage_delta(self.output, projection.output)?,
+                    cache_read: add_usage_delta(self.cache_read, projection.cache_read)?,
+                    cache_write: add_usage_delta(self.cache_write, projection.cache_write)?,
+                    reasoning: add_usage_delta(self.reasoning, projection.reasoning)?,
+                };
             }
             _ => return Err(unsupported("unsupported Anthropic Messages usage update")),
         }
         Ok(())
+    }
+}
+
+fn add_usage_delta(count: Option<u64>, delta: Option<u64>) -> Result<Option<u64>, Error> {
+    match delta {
+        Some(delta) => count
+            .unwrap_or_default()
+            .checked_add(delta)
+            .map(Some)
+            .ok_or_else(|| protocol("Anthropic Messages usage delta overflowed")),
+        None => Ok(count),
     }
 }
 
@@ -823,16 +989,33 @@ fn response_id(id: Option<&str>) -> Result<String, Error> {
     ))
 }
 
-fn message(id: &str, model: &ModelId, usage: UsageProjection) -> Value {
+fn message(id: &str, model: &ModelId, usage: Value) -> Value {
     json!({"id": id, "type": "message", "role": "assistant", "model": model.as_str(),
-        "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage.value()})
+        "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage})
 }
 
-fn message_start(id: &str, model: &ModelId, usage: UsageProjection) -> Result<Bytes, Error> {
+fn message_start(id: &str, model: &ModelId, usage: Value) -> Result<Bytes, Error> {
     frame(
         "message_start",
         json!({"message": message(id, model, usage)}),
     )
+}
+
+fn text_block(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+fn text_delta_frame(index: usize, text: &str) -> Result<Bytes, Error> {
+    ensure_frame_payload(text)?;
+    block_delta(index, json!({"type": "text_delta", "text": text}))
+}
+
+fn text_start_frames(index: usize, text: &str) -> Result<Vec<Bytes>, Error> {
+    let mut frames = vec![block_start(index, text_block(""))?];
+    frames.extend(chunked_deltas(text, |delta| {
+        text_delta_frame(index, delta)
+    })?);
+    Ok(frames)
 }
 
 fn refusal_details(reason: &str) -> Value {
@@ -1054,6 +1237,10 @@ fn limit(message: &'static str) -> Error {
 
 fn unsupported(message: &'static str) -> Error {
     Error::unsupported(message)
+}
+
+fn unsigned_reasoning() -> Error {
+    unsupported("Anthropic Messages thinking requires a native signature")
 }
 
 fn serialization_error(source: serde_json::Error) -> Error {

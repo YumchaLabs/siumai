@@ -22,7 +22,7 @@ fn scope() -> ProviderScope {
 }
 
 #[test]
-fn unsigned_thinking_is_display_content_in_json_and_streams() {
+fn thinking_requires_a_signature_in_json_and_at_stream_block_stop() {
     let model = model();
     let start = json!({
         "id": "msg_gateway", "type": "message", "role": "assistant", "model": model.as_str(),
@@ -35,32 +35,50 @@ fn unsigned_thinking_is_display_content_in_json_and_streams() {
     let mut body = start.clone();
     body["content"] = json!([block]);
     body["stop_reason"] = json!("end_turn");
-    assert_eq!(
-        decode_response(body.to_string().as_bytes(), &scope(), &model)
-            .unwrap()
-            .content(),
-        expected
-    );
-    body["content"][0]["signature"] = json!("");
     assert!(decode_response(body.to_string().as_bytes(), &scope(), &model).is_err());
-
-    let mut decoder = MessagesStreamDecoder::new(scope(), model);
-    let mut events = Vec::new();
-    for frame in [
-        json!({"type":"message_start", "message":start}),
-        json!({"type":"content_block_start", "index":0, "content_block":{"type":"thinking", "thinking":""}}),
-        json!({"type":"content_block_delta", "index":0, "delta":{"type":"thinking_delta", "thinking":"considering"}}),
-        json!({"type":"content_block_stop", "index":0}),
-        json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"}}),
-        json!({"type":"message_stop"}),
-    ] {
-        events.extend(decoder.decode(&frame.to_string()).unwrap());
+    for invalid in [json!(""), json!(null), json!(123)] {
+        body["content"][0]["signature"] = invalid;
+        assert!(decode_response(body.to_string().as_bytes(), &scope(), &model).is_err());
     }
+    body["content"][0]["signature"] = json!("native-signature");
+    let signed = decode_response(body.to_string().as_bytes(), &scope(), &model).unwrap();
+    assert_eq!(&signed.content()[..1], &expected);
     assert!(matches!(
-        events.last(),
-        Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
-            if response.content() == expected
+        signed.content()[1],
+        ContentPart::ProviderOpaque(_)
     ));
+
+    for signed in [false, true] {
+        let mut decoder = MessagesStreamDecoder::new(scope(), model.clone());
+        for frame in [
+            json!({"type":"message_start", "message":start}),
+            json!({"type":"content_block_start", "index":0, "content_block":{"type":"thinking", "thinking":"", "signature":""}}),
+            json!({"type":"content_block_delta", "index":0, "delta":{"type":"thinking_delta", "thinking":"considering"}}),
+        ] {
+            decoder.decode(&frame.to_string()).unwrap();
+        }
+        if signed {
+            decoder.decode(&json!({"type":"content_block_delta", "index":0, "delta":{"type":"signature_delta", "signature":"native-signature"}}).to_string()).unwrap();
+        }
+        let stopped = decoder.decode(r#"{"type":"content_block_stop","index":0}"#);
+        if signed {
+            assert!(
+                stopped
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, LanguageStreamEvent::ProviderOpaque(_)))
+            );
+            decoder
+                .decode(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#)
+                .unwrap();
+            let terminal = decoder.decode(r#"{"type":"message_stop"}"#).unwrap();
+            assert!(
+                matches!(terminal.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) if &response.content()[..1] == expected.as_slice())
+            );
+        } else {
+            assert_eq!(stopped.unwrap_err().kind(), ErrorKind::Protocol);
+        }
+    }
 }
 
 fn scoped_replay_domain(caller_scope: &str) -> ProviderScope {

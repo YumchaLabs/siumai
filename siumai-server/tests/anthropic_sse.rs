@@ -7,11 +7,11 @@ use siumai_core::stream::established_stream;
 use siumai_core::{
     Cancellation, ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
     LanguageResponse, LanguageStream, LanguageStreamEvent, ModelId, PartialLanguageOutput,
-    PartialLanguageOutputPart, SensitiveResponse, StreamTerminal, ToolCall, Usage,
+    PartialLanguageOutputPart, SensitiveResponse, StreamTerminal, ToolCall, Usage, UsageUpdate,
 };
 use siumai_server::{
-    DEFAULT_SSE_EVENT_LIMIT_BYTES, encode_language_response_as_anthropic_json,
-    encode_language_stream_as_anthropic_sse,
+    DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_SSE_EVENT_LIMIT_BYTES,
+    encode_language_response_as_anthropic_json, encode_language_stream_as_anthropic_sse,
 };
 
 fn response(parts: Vec<ContentPart>, reason: LanguageCompletionReason) -> LanguageResponse {
@@ -22,6 +22,12 @@ fn response(parts: Vec<ContentPart>, reason: LanguageCompletionReason) -> Langua
     )
     .unwrap()
     .with_model(ModelId::new("upstream-model").unwrap())
+}
+
+fn observed_usage() -> LanguageStreamEvent {
+    LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+        Usage::default().with_input_tokens(7).with_output_tokens(0),
+    ))
 }
 
 fn complete(response: LanguageResponse) -> LanguageStreamEvent {
@@ -49,14 +55,11 @@ fn decode_frame(frame: &[u8]) -> Value {
 }
 
 #[tokio::test]
-async fn incremental_messages_stream_preserves_text_thinking_tool_input_and_public_model() {
+async fn incremental_messages_stream_preserves_text_tool_input_and_public_model() {
     let call = ToolCall::local("call-0", "lookup", json!({"city":"Oslo"})).unwrap();
     let terminal = response(
         vec![
             ContentPart::text("Hello"),
-            ContentPart::Reasoning {
-                text: "Consider".into(),
-            },
             ContentPart::ToolCall(call.clone()),
         ],
         LanguageCompletionReason::ToolCalls,
@@ -67,6 +70,7 @@ async fn incremental_messages_stream_preserves_text_thinking_tool_input_and_publ
             id: Some("msg_fixture".into()),
             model: terminal.model().cloned(),
         },
+        observed_usage(),
         LanguageStreamEvent::TextStart {
             id: "text-0".into(),
         },
@@ -76,16 +80,6 @@ async fn incremental_messages_stream_preserves_text_thinking_tool_input_and_publ
         },
         LanguageStreamEvent::TextEnd {
             id: "text-0".into(),
-        },
-        LanguageStreamEvent::ReasoningStart {
-            id: "thinking-0".into(),
-        },
-        LanguageStreamEvent::ReasoningDelta {
-            id: "thinking-0".into(),
-            delta: "Consider".into(),
-        },
-        LanguageStreamEvent::ReasoningEnd {
-            id: "thinking-0".into(),
         },
         LanguageStreamEvent::ToolInputStart {
             id: call.id().into(),
@@ -107,6 +101,10 @@ async fn incremental_messages_stream_preserves_text_thinking_tool_input_and_publ
     assert_eq!(chunks[0]["message"]["id"], "msg_fixture");
     assert_eq!(chunks[0]["message"]["model"], "public-model");
     assert_eq!(
+        chunks[0]["message"]["usage"],
+        json!({"input_tokens":7,"output_tokens":0})
+    );
+    assert_eq!(
         chunks[1]["content_block"],
         json!({"type":"text", "text":""})
     );
@@ -116,24 +114,16 @@ async fn incremental_messages_stream_preserves_text_thinking_tool_input_and_publ
     );
     assert_eq!(
         chunks[4]["content_block"],
-        json!({"type":"thinking", "thinking":""})
-    );
-    assert_eq!(
-        chunks[5]["delta"],
-        json!({"type":"thinking_delta", "thinking":"Consider"})
-    );
-    assert_eq!(
-        chunks[7]["content_block"],
         json!({"type":"tool_use", "id":"call-0", "name":"lookup", "input":{}})
     );
     assert_eq!(
-        chunks[8]["delta"],
+        chunks[5]["delta"],
         json!({"type":"input_json_delta", "partial_json":"{\"city\":\"Oslo\"}"})
     );
-    assert_eq!(chunks[10]["delta"]["stop_reason"], "tool_use");
-    assert_eq!(chunks[10]["usage"]["output_tokens"], 3);
-    assert_eq!(chunks[11], json!({"type":"message_stop"}));
-    assert_eq!(chunks.len(), 12);
+    assert_eq!(chunks[7]["delta"]["stop_reason"], "tool_use");
+    assert_eq!(chunks[7]["usage"]["output_tokens"], 3);
+    assert_eq!(chunks[8], json!({"type":"message_stop"}));
+    assert_eq!(chunks.len(), 9);
 }
 
 #[tokio::test]
@@ -186,6 +176,7 @@ async fn errors_and_cancellations_after_text_use_sanitized_named_error_frames() 
     ] {
         let frames: Vec<_> = encode_language_stream_as_anthropic_sse(
             source(vec![
+                observed_usage(),
                 LanguageStreamEvent::TextStart {
                     id: "text-0".into(),
                 },
@@ -213,9 +204,6 @@ async fn errors_and_cancellations_after_text_use_sanitized_named_error_frames() 
 fn non_streaming_json_uses_public_model_ordered_blocks_and_usage() {
     let terminal = response(
         vec![
-            ContentPart::Reasoning {
-                text: "Consider".into(),
-            },
             ContentPart::text("Hello"),
             ContentPart::ToolCall(ToolCall::local("call-0", "lookup", json!({})).unwrap()),
         ],
@@ -227,11 +215,25 @@ fn non_streaming_json_uses_public_model_ordered_blocks_and_usage() {
         value,
         json!({
             "id":"msg_fixture", "type":"message", "role":"assistant", "model":"public-model",
-            "content":[{"type":"thinking","thinking":"Consider"}, {"type":"text","text":"Hello"},
+            "content":[{"type":"text","text":"Hello"},
                 {"type":"tool_use","id":"call-0","name":"lookup","input":{}}],
             "stop_reason":"tool_use", "stop_sequence":null, "usage":{"input_tokens":7,"output_tokens":3}
         })
     );
+}
+
+#[test]
+fn standalone_json_rejects_escaping_expansion_beyond_the_response_limit() {
+    let terminal = response(
+        vec![ContentPart::text(format!(
+            "PRIVATE_TEXT{}",
+            "\0".repeat(DEFAULT_JSON_RESPONSE_LIMIT_BYTES / 6 + 1)
+        ))],
+        LanguageCompletionReason::Stop,
+    );
+    let error = encode_language_response_as_anthropic_json(&terminal, "public-model").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+    assert!(!format!("{error:?} {error}").contains("PRIVATE_TEXT"));
 }
 
 #[tokio::test]

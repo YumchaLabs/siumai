@@ -125,6 +125,7 @@ fn every_chunk_matches_the_v1_sse_schema() {
             },
             json!({"type": "finish", "finishReason": "tool-calls", "messageMetadata": null}),
         ),
+        (UiMessageChunk::Abort, json!({"type": "abort"})),
         (
             UiMessageChunk::Error {
                 error_text: "Stream failed".to_owned(),
@@ -213,6 +214,7 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
         reason: Some(marker.to_owned()),
     };
     assert_eq!(format!("{approval:?}"), "ToolApprovalRequest");
+    assert_eq!(format!("{:?}", UiMessageChunk::Abort), "Abort");
 }
 
 #[test]
@@ -388,11 +390,109 @@ fn ui_tool_approvals_round_trip_and_extract_only_submitted_decisions() {
     }
     let model = convert_ui_messages_to_model_messages(&messages).unwrap();
     assert_eq!(model.len(), 2);
-    assert_eq!(model[0].content().len(), 5);
-    assert_eq!(model[1].content().len(), 1);
+    let calls: Vec<_> = model[0]
+        .content()
+        .iter()
+        .filter_map(|part| match part.content() {
+            ContentPart::ToolCall(call) => Some(call.id()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, ["call-0", "call-2", "call-3", "call-4"]);
+    assert_eq!(model[1].role(), MessageRole::Tool);
+    assert_eq!(model[1].content().len(), 2);
     assert!(
-        matches!(model[1].content()[0].content(), ContentPart::ToolResult(result) if result.call_id == "call-4")
+        matches!(model[1].content()[0].content(), ContentPart::ToolResult(result)
+            if result.call_id == "call-2" && result.outcome == ToolOutcome::Denied { reason: "Tool execution was denied.".into() })
     );
+    assert!(
+        matches!(model[1].content()[1].content(), ContentPart::ToolResult(result) if result.call_id == "call-4")
+    );
+}
+
+#[test]
+fn pending_approvals_are_omitted_even_when_superseded_by_a_user_turn() {
+    let history: Vec<UiMessage> = serde_json::from_value(json!([
+        {"id":"a", "role":"assistant", "parts":[
+            {"type":"text", "text":"Let me check."},
+            {"type":"tool-lookup", "state":"approval-requested", "toolCallId":"pending", "input":{"private":"PRIVATE_INPUT"}, "approval":{"id":"approval-a"}}
+        ]},
+        {"id":"u", "role":"user", "parts":[{"type":"text", "text":"Use a different city."}]}
+    ])).unwrap();
+    let expected = [
+        Message::assistant("Let me check."),
+        Message::user("Use a different city."),
+    ];
+    assert_eq!(
+        convert_ui_messages_to_model_messages(&history).unwrap(),
+        expected
+    );
+    assert_eq!(
+        convert_ui_messages_to_model_messages(&history[..1]).unwrap(),
+        expected[..1]
+    );
+}
+
+#[test]
+fn approval_decisions_allow_reused_call_ids_across_steps() {
+    let history: Vec<UiMessage> = serde_json::from_value(json!([{
+        "id":"a", "role":"assistant", "parts":[
+            {"type":"tool-lookup", "state":"approval-responded", "toolCallId":"reused", "input":{}, "approval":{"id":"approval-a", "approved":true}},
+            {"type":"step-start"},
+            {"type":"tool-lookup", "state":"approval-responded", "toolCallId":"reused", "input":{}, "approval":{"id":"approval-b", "approved":false}}
+        ]
+    }])).unwrap();
+    let decisions = extract_ui_approval_decisions(&history).unwrap();
+    assert_eq!(
+        decisions
+            .iter()
+            .map(|decision| decision.approval_id.as_str())
+            .collect::<Vec<_>>(),
+        ["approval-a", "approval-b"]
+    );
+    assert!(
+        decisions
+            .iter()
+            .all(|decision| decision.tool_call_id == "reused")
+    );
+}
+
+#[test]
+fn contradictory_tool_approvals_are_rejected_by_history_entry_points() {
+    let marker = "PRIVATE_APPROVAL";
+    for (state, approved) in [
+        ("output-available", Some(false)),
+        ("output-available", None),
+        ("output-error", Some(false)),
+        ("output-denied", Some(true)),
+        ("output-denied", None),
+        ("input-available", Some(true)),
+    ] {
+        let mut approval = json!({"id":"approval-a", "reason":marker});
+        if let Some(approved) = approved {
+            approval["approved"] = json!(approved);
+        }
+        let history: Vec<UiMessage> = serde_json::from_value(json!([{
+            "id":"a", "role":"assistant", "parts":[{
+                "type":"tool-lookup", "state":state, "toolCallId":"tool-a", "input":marker,
+                "output":marker, "errorText":marker, "approval":approval
+            }]
+        }]))
+        .unwrap();
+        for error in [
+            convert_ui_messages_to_model_messages(&history).unwrap_err(),
+            extract_ui_approval_decisions(&history).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                UiMessageError::InvalidApproval {
+                    message_index: 0,
+                    part_index: 0
+                }
+            ));
+            assert!(!format!("{error:?} {error}").contains(marker));
+        }
+    }
 }
 
 #[test]

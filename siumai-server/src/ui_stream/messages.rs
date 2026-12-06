@@ -18,6 +18,7 @@ const MAX_MESSAGES: usize = 1024;
 const MAX_PARTS_PER_MESSAGE: usize = 256;
 const MAX_MESSAGE_ID_BYTES: usize = 512;
 const MAX_INLINE_DATA_BYTES: usize = DEFAULT_REQUEST_BODY_LIMIT_BYTES;
+const TOOL_EXECUTION_DENIED_TEXT: &str = "Tool execution was denied.";
 
 /// A message submitted by `useChat`. Additional UI metadata is ignored.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -198,8 +199,9 @@ impl UiToolState {
         }
     }
 
-    fn outcome(&self) -> Option<ToolOutcome> {
+    fn outcome(&self, approved: Option<bool>) -> Option<ToolOutcome> {
         match self {
+            Self::ApprovalResponded { .. } if approved == Some(false) => Some(denied_outcome()),
             Self::InputStreaming
             | Self::InputAvailable { .. }
             | Self::ApprovalRequested { .. }
@@ -212,10 +214,14 @@ impl UiToolState {
                 retryable: false,
                 details: None,
             }),
-            Self::OutputDenied { .. } => Some(ToolOutcome::Denied {
-                reason: "The tool execution was denied.".to_owned(),
-            }),
+            Self::OutputDenied { .. } => Some(denied_outcome()),
         }
+    }
+}
+
+fn denied_outcome() -> ToolOutcome {
+    ToolOutcome::Denied {
+        reason: TOOL_EXECUTION_DENIED_TEXT.to_owned(),
     }
 }
 
@@ -261,9 +267,10 @@ pub enum UiMessageError {
 /// Extract local `approval-responded` decisions in message and part order.
 ///
 /// History receives the same size and nesting checks as model conversion. The
-/// host must bind each decision to its pending tool call and authenticate the
-/// actor with a [`crate::ServerTrustContext`] and [`crate::TrustedApprovalDecider`]
-/// before honoring it. Use the host's frozen tool input for execution.
+/// host must associate each emitted approval ID with its pending run, step,
+/// and frozen call. Verify the association and authenticate the actor with a
+/// [`crate::ServerTrustContext`] and [`crate::TrustedApprovalDecider`] before
+/// honoring a decision. Use the host's frozen tool input for execution.
 ///
 /// ```
 /// use siumai_server::{UiMessage, extract_ui_approval_decisions};
@@ -272,7 +279,7 @@ pub enum UiMessageError {
 ///     "id": "msg-1", "role": "assistant", "parts": [{
 ///         "type": "tool-lookup", "state": "approval-responded",
 ///         "toolCallId": "call-1", "input": {},
-///         "approval": {"id": "call-1", "approved": true}
+///         "approval": {"id": "approval-1", "approved": true}
 ///     }]
 /// }]"#)?;
 /// let decisions = extract_ui_approval_decisions(&history)?;
@@ -288,6 +295,10 @@ pub fn extract_ui_approval_decisions(
     for (message_index, message) in messages.iter().enumerate() {
         let mut call_ids = BTreeSet::new();
         for (part_index, part) in message.parts.iter().enumerate() {
+            if matches!(part, UiMessagePart::StepStart) {
+                call_ids.clear();
+                continue;
+            }
             let UiMessagePart::Tool {
                 kind,
                 tool_name,
@@ -330,9 +341,11 @@ pub fn extract_ui_approval_decisions(
 /// Convert `useChat` history into canonical messages under the default request byte limit.
 ///
 /// Assistant steps preserve tool calls and put their results in separate tool messages.
-/// Approval states carry the same model history as `input-available`. Citations
-/// and in-progress tool inputs are display-only. Provider-executed tools require
-/// provider-native history. The caller decides which client history it trusts.
+/// Pending approvals are omitted. Denied approvals produce a tool result
+/// with a fixed public reason.
+/// Citations and in-progress tool inputs are display-only. Provider-executed
+/// tools require provider-native history. The caller decides which client
+/// history it trusts.
 pub fn convert_ui_messages_to_model_messages(
     messages: &[UiMessage],
 ) -> Result<Vec<Message>, UiMessageError> {
@@ -411,11 +424,15 @@ pub fn convert_ui_messages_to_model_messages(
                     tool_name,
                     tool_call_id,
                     provider_executed,
+                    approval,
                     state,
-                    ..
                 } if role == MessageRole::Assistant => {
                     let name = tool_part_name(kind, tool_name.as_deref()).ok_or(invalid_part)?;
                     let Some(input) = state.input() else { continue };
+                    let approved = approval.as_ref().and_then(|approval| approval.approved);
+                    if matches!(state, UiToolState::ApprovalRequested { .. }) {
+                        continue;
+                    }
                     if *provider_executed == Some(true) {
                         return Err(UiMessageError::InvalidPart {
                             message_index,
@@ -430,7 +447,7 @@ pub fn convert_ui_messages_to_model_messages(
                                 source,
                             }
                         })?;
-                    if let Some(outcome) = state.outcome() {
+                    if let Some(outcome) = state.outcome(approved) {
                         results.push(ToolResult {
                             call_id: tool_call_id.clone(),
                             name: name.to_owned(),
@@ -501,13 +518,21 @@ fn validate_history_limits(messages: &[UiMessage]) -> Result<(), UiMessageError>
             } = part
             {
                 let valid_state = match state {
+                    UiToolState::InputStreaming | UiToolState::InputAvailable { .. } => {
+                        approval.is_none()
+                    }
                     UiToolState::ApprovalRequested { .. } => {
                         approval.as_ref().is_some_and(|a| a.approved.is_none())
                     }
                     UiToolState::ApprovalResponded { .. } => {
                         approval.as_ref().is_some_and(|a| a.approved.is_some())
                     }
-                    _ => true,
+                    UiToolState::OutputAvailable { .. } | UiToolState::OutputError { .. } => {
+                        approval.as_ref().is_none_or(|a| a.approved == Some(true))
+                    }
+                    UiToolState::OutputDenied { .. } => {
+                        approval.as_ref().is_none_or(|a| a.approved == Some(false))
+                    }
                 };
                 if !valid_state
                     || approval.as_ref().is_some_and(|a| {
