@@ -219,58 +219,83 @@ pub fn project_stream_text_to_ui_chunks<O: Send + 'static>(
             message_metadata: options.message_metadata,
         };
         let mut saw_error = false;
+        let mut refusal_seq: usize = 0;
         {
             let mut parts = std::pin::pin!(stream.full_stream());
 
             while let Some(part) = parts.next().await {
-                let chunk = match part {
-                    StreamPart::StepStart { .. } => UiMessageChunk::StartStep,
-                    StreamPart::TextStart { id } => UiMessageChunk::TextStart { id },
-                    StreamPart::TextDelta { id, delta } => UiMessageChunk::TextDelta { id, delta },
-                    StreamPart::TextEnd { id } => UiMessageChunk::TextEnd { id },
-                    StreamPart::ReasoningStart { id } => UiMessageChunk::ReasoningStart { id },
-                    StreamPart::ReasoningDelta { id, delta } => {
-                        UiMessageChunk::ReasoningDelta { id, delta }
+                match part {
+                    StreamPart::Refusal { reason } => {
+                        let id = format!("refusal-{refusal_seq}");
+                        refusal_seq += 1;
+                        let text = reason
+                            .filter(|r| !r.trim().is_empty())
+                            .unwrap_or_else(|| "The model refused to respond.".to_owned());
+                        yield UiMessageChunk::TextStart { id: id.clone() };
+                        yield UiMessageChunk::TextDelta {
+                            id: id.clone(),
+                            delta: text,
+                        };
+                        yield UiMessageChunk::TextEnd { id };
+                        continue;
                     }
-                    StreamPart::ReasoningEnd { id } => UiMessageChunk::ReasoningEnd { id },
-                    StreamPart::ToolInputStart { id, name, owner } => {
-                        UiMessageChunk::ToolInputStart {
-                            tool_call_id: id,
-                            tool_name: name,
-                            provider_executed: provider_executed(&owner),
-                        }
-                    }
-                    StreamPart::ToolInputDelta { id, delta } => UiMessageChunk::ToolInputDelta {
-                        tool_call_id: id,
-                        input_text_delta: delta,
-                    },
-                    StreamPart::ToolCall(call) => {
-                        let call = call.into_parts();
-                        UiMessageChunk::ToolInputAvailable {
-                            tool_call_id: call.id,
-                            tool_name: call.name,
-                            input: call.input.into_value(),
-                            provider_executed: provider_executed(&call.owner),
-                        }
-                    }
-                    StreamPart::ToolResult(result) => tool_result_chunk(result),
-                    StreamPart::Citation(citation) => {
-                        let Some(url) = citation.url else { continue };
-                        UiMessageChunk::SourceUrl {
-                            source_id: citation.source_id,
-                            url,
-                            title: citation.title,
-                        }
-                    }
-                    StreamPart::StepFinish { .. } => UiMessageChunk::FinishStep,
                     StreamPart::Error(_) => {
                         saw_error = true;
                         yield stream_error_chunk();
                         break;
                     }
-                    _ => continue,
-                };
-                yield chunk;
+                    other => {
+                        let chunk = match other {
+                            StreamPart::StepStart { .. } => UiMessageChunk::StartStep,
+                            StreamPart::TextStart { id } => UiMessageChunk::TextStart { id },
+                            StreamPart::TextDelta { id, delta } => {
+                                UiMessageChunk::TextDelta { id, delta }
+                            }
+                            StreamPart::TextEnd { id } => UiMessageChunk::TextEnd { id },
+                            StreamPart::ReasoningStart { id } => {
+                                UiMessageChunk::ReasoningStart { id }
+                            }
+                            StreamPart::ReasoningDelta { id, delta } => {
+                                UiMessageChunk::ReasoningDelta { id, delta }
+                            }
+                            StreamPart::ReasoningEnd { id } => UiMessageChunk::ReasoningEnd { id },
+                            StreamPart::ToolInputStart { id, name, owner } => {
+                                UiMessageChunk::ToolInputStart {
+                                    tool_call_id: id,
+                                    tool_name: name,
+                                    provider_executed: provider_executed(&owner),
+                                }
+                            }
+                            StreamPart::ToolInputDelta { id, delta } => {
+                                UiMessageChunk::ToolInputDelta {
+                                    tool_call_id: id,
+                                    input_text_delta: delta,
+                                }
+                            }
+                            StreamPart::ToolCall(call) => {
+                                let call = call.into_parts();
+                                UiMessageChunk::ToolInputAvailable {
+                                    tool_call_id: call.id,
+                                    tool_name: call.name,
+                                    input: call.input.into_value(),
+                                    provider_executed: provider_executed(&call.owner),
+                                }
+                            }
+                            StreamPart::ToolResult(result) => tool_result_chunk(result),
+                            StreamPart::Citation(citation) => {
+                                let Some(url) = citation.url else { continue };
+                                UiMessageChunk::SourceUrl {
+                                    source_id: citation.source_id,
+                                    url,
+                                    title: citation.title,
+                                }
+                            }
+                            StreamPart::StepFinish { .. } => UiMessageChunk::FinishStep,
+                            _ => continue,
+                        };
+                        yield chunk;
+                    }
+                }
             }
         }
 
@@ -368,6 +393,7 @@ fn ui_finish_reason(reason: &LanguageTermination) -> &'static str {
     match reason {
         LanguageTermination::Completed(LanguageCompletionReason::Stop) => "stop",
         LanguageTermination::Completed(LanguageCompletionReason::ToolCalls) => "tool-calls",
+        LanguageTermination::Completed(LanguageCompletionReason::Refusal) => "content-filter",
         LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens) => "length",
         LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter) => {
             "content-filter"

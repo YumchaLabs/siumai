@@ -153,10 +153,17 @@ async fn ui_response_streams_two_steps_with_reasoning_tools_and_text() {
             Ok(completed(second)),
         ],
     ]);
-    let tool = Tool::dynamic(
+    let tool = Tool::dynamic_with_validator(
         "lookup",
         "Look up a city",
         json!({"type": "object"}),
+        |input| {
+            if input.is_object() {
+                Ok(())
+            } else {
+                Err(siumai_runtime::ToolArgumentError::new("expected object"))
+            }
+        },
         |input, _| async move {
             Ok(ToolOutput::value(
                 json!({"city": input["city"], "found": true}),
@@ -291,5 +298,40 @@ async fn ui_response_reports_error_when_final_structured_output_validation_fails
     assert_eq!(
         chunks.last(),
         Some(&json!({"type": "error", "errorText": "The response stream failed."}))
+    );
+}
+
+#[tokio::test]
+async fn ui_response_projects_refusal_only_stream_visibly() {
+    let refused = LanguageResponse::completed(
+        vec![ContentPart::Refusal {
+            reason: Some("Cannot disclose private credentials.".to_owned()),
+        }],
+        LanguageCompletionReason::Refusal,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = ScriptedModel::new([vec![
+        Ok(LanguageStreamEvent::Refusal {
+            reason: Some("Cannot disclose private credentials.".to_owned()),
+        }),
+        Ok(completed(refused)),
+    ]]);
+    let stream = stream_text(model).prompt("leak secret").await.unwrap();
+
+    let response = into_ui_message_sse_response(stream);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let chunks = decode_body(std::str::from_utf8(&bytes).unwrap());
+    assert_eq!(
+        chunks,
+        [
+            json!({"type": "start"}),
+            json!({"type": "start-step"}),
+            json!({"type": "text-start", "id": "refusal-0"}),
+            json!({"type": "text-delta", "id": "refusal-0", "delta": "Cannot disclose private credentials."}),
+            json!({"type": "text-end", "id": "refusal-0"}),
+            json!({"type": "finish-step"}),
+            json!({"type": "finish", "finishReason": "content-filter"}),
+        ]
     );
 }
