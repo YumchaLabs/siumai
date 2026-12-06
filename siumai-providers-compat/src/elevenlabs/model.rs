@@ -2,24 +2,26 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
-use http::{Method, StatusCode};
+use http::StatusCode;
 use serde_json::{Map, Value};
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelOperation, ProviderOptionError, PublicDiagnosticText, ResponseDiagnostics,
-    ResponseMetadata, SensitiveResponse, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse,
-    Usage,
+    CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    ProviderOptionError, PublicDiagnosticText, ResponseDiagnostics, SpeechLimits, SpeechModel,
+    SpeechRequest, SpeechResponse,
 };
 use siumai_transport::{
-    ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
-    ResponseHeaders, TransportResponse,
+    ReplaySafety, RequestBuildError, RequestPlan, ResponseHeaders, TransportResponse,
+};
+
+use crate::internal::http::sensitive_response;
+use crate::internal::media::{
+    accept_headers, buffered_speech_response, contextualize, execute, post_json,
 };
 
 use super::options::ElevenLabsSpeechOptions;
 use super::provider::{ProviderRuntime, normalized_voice_id};
 
-const ERROR_CAPTURE_BYTES: usize = 64 * 1024;
+use super::{REQUEST_ID_HEADERS, SENSITIVE_BODY_LIMIT, native_status_error_kind};
 const DEFAULT_OUTPUT_FORMAT: &str = "mp3_44100_128";
 
 /// Lightweight ElevenLabs speech model sharing one configured provider runtime.
@@ -48,11 +50,8 @@ impl ElevenLabsSpeechModel {
         request: &SpeechRequest,
         options: &ElevenLabsSpeechOptions,
     ) -> Result<PreparedSpeechRequest, Error> {
-        let voice = request
-            .voice()
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.runtime.default_voice.clone());
-        let voice = normalized_voice_id(&voice).ok_or_else(|| {
+        let voice = request.voice().unwrap_or(&self.runtime.default_voice);
+        let voice = normalized_voice_id(voice).ok_or_else(|| {
             Error::new(
                 ErrorKind::InvalidInput,
                 "ElevenLabs voice ID contains invalid path characters",
@@ -96,17 +95,9 @@ impl ElevenLabsSpeechModel {
             target.push_str("&enable_logging=");
             target.push_str(if enable_logging { "true" } else { "false" });
         }
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("audio/*"))
+        let headers = accept_headers("audio/*").map_err(request_build_error)?;
+        let plan = post_json(&target, headers, &Value::Object(body), ReplaySafety::Never)
             .map_err(request_build_error)?;
-        let plan = RequestPlan::new(
-            Method::POST,
-            RequestTarget::new(target).map_err(request_build_error)?,
-        )
-        .with_headers(headers)
-        .with_body(RequestBody::json(&Value::Object(body)).map_err(request_build_error)?)
-        .with_replay_safety(ReplaySafety::Never)
-        .map_err(request_build_error)?;
 
         Ok(PreparedSpeechRequest {
             plan,
@@ -114,31 +105,9 @@ impl ElevenLabsSpeechModel {
             output_format,
         })
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::SynthesizeSpeech),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
-    }
 }
 
-impl std::fmt::Debug for ElevenLabsSpeechModel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ElevenLabsSpeechModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for ElevenLabsSpeechModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(ElevenLabsSpeechModel);
 
 #[async_trait]
 impl SpeechModel for ElevenLabsSpeechModel {
@@ -152,57 +121,41 @@ impl SpeechModel for ElevenLabsSpeechModel {
         options: CallOptions,
     ) -> Result<SpeechResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let with_context =
+            |error| contextualize(error, ModelOperation::SynthesizeSpeech, &self.descriptor);
+        self.limits().validate(&request).map_err(with_context)?;
         let provider_options = self
             .runtime
             .merge_options(self, &options)
             .map_err(option_error)
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(with_context)?;
         let prepared = self
             .plan(&request, &provider_options)
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(prepared.plan, options)
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(response_error(response)));
-        }
+            .map_err(with_context)?;
+        let response = execute(
+            &self.runtime.transport,
+            prepared.plan,
+            options,
+            response_error,
+        )
+        .await
+        .map_err(with_context)?;
 
-        let attempts = response.attempts();
-        let (status, headers, audio) = response.into_parts();
-        debug_assert!(status.is_success());
-        let request_id = response_request_id(&headers);
-        let media_type = response_media_type(&headers, &prepared.output_format);
         let mut provider = BTreeMap::new();
         provider.insert(
             "output_format".to_string(),
             Value::String(prepared.output_format.clone()),
         );
         provider.insert("voice_id".to_string(), Value::String(prepared.voice));
-        provider.insert("transport_attempts".to_string(), Value::from(attempts));
-        let response = SpeechResponse {
-            media_type,
-            audio,
-            duration_seconds: None,
-            sample_rate_hz: sample_rate(&prepared.output_format),
-            metadata: ResponseMetadata {
-                response_id: None,
-                request_id,
-                model: Some(self.model_id().clone()),
-            },
-            usage: Usage::default(),
-            warnings: Vec::new(),
+        buffered_speech_response(
+            response,
+            self.model_id(),
+            inferred_media_type(&prepared.output_format),
+            sample_rate(&prepared.output_format),
+            response_request_id,
             provider,
-        };
-        response
-            .validate()
-            .map_err(|error| self.contextualize(error))?;
-        Ok(response)
+        )
+        .map_err(with_context)
     }
 }
 
@@ -236,17 +189,6 @@ fn normalize_output_format(format: Option<&str>) -> Result<String, Error> {
         ));
     }
     Ok(mapped.to_string())
-}
-
-fn response_media_type(headers: &ResponseHeaders, output_format: &str) -> String {
-    headers
-        .get(&CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| inferred_media_type(output_format).to_string())
 }
 
 fn inferred_media_type(output_format: &str) -> &'static str {
@@ -299,17 +241,12 @@ fn response_error(response: TransportResponse) -> Error {
         (_, Some("too_many_concurrent_requests")) | (StatusCode::TOO_MANY_REQUESTS, _) => {
             ErrorKind::RateLimited
         }
-        (StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY, _) => {
-            ErrorKind::InvalidInput
-        }
-        (StatusCode::UNAUTHORIZED, _) => ErrorKind::Authentication,
-        (StatusCode::FORBIDDEN, _) => ErrorKind::Authorization,
-        _ => ErrorKind::Provider,
+        _ => native_status_error_kind(status),
     };
     let request_id = response_request_id(&headers);
     let mut diagnostics = ResponseDiagnostics::default()
         .with_status(status.as_u16())
-        .with_body_truncated(body.len() > ERROR_CAPTURE_BYTES);
+        .with_body_truncated(body.len() > SENSITIVE_BODY_LIMIT);
     if let Some(code) = provider_code.and_then(|code| PublicDiagnosticText::new(code).ok()) {
         diagnostics = diagnostics.with_provider_code(code);
     }
@@ -318,23 +255,9 @@ fn response_error(response: TransportResponse) -> Error {
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
     Error::new(kind, "ElevenLabs rejected the speech synthesis request")
         .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::with_limit(
-            raw_headers,
-            body.to_vec(),
-            ERROR_CAPTURE_BYTES,
-        ))
+        .with_sensitive_response(sensitive_response(&headers, &body, SENSITIVE_BODY_LIMIT))
 }
 
 fn provider_error_code(body: &[u8]) -> Option<String> {
@@ -348,15 +271,12 @@ fn provider_error_code(body: &[u8]) -> Option<String> {
 }
 
 fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    [
-        HeaderName::from_static("request-id"),
-        HeaderName::from_static("x-request-id"),
-    ]
-    .iter()
-    .find_map(|name| headers.get(name))
-    .and_then(|value| value.to_str().ok())
-    .filter(|value| !value.is_empty() && value.len() <= 1024)
-    .map(str::to_owned)
+    REQUEST_ID_HEADERS
+        .into_iter()
+        .find_map(|name| headers.expose().get(name))
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty() && value.len() <= 1024)
+        .map(str::to_owned)
 }
 
 #[cfg(test)]

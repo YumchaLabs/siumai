@@ -5,29 +5,26 @@ use std::time::Duration;
 use crate::anthropic_compatible::{
     AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProvider,
 };
-use crate::openai_compatible::{
-    CredentialSourceError, DynamicCredentialSource, OpenAiCompatibleApiMode,
-    OpenAiCompatibleConfigError, OpenAiCompatibleCredential, OpenAiCompatibleLanguageModel,
-    OpenAiCompatibleProvider, instance_replay_domain,
+use crate::internal::compat_delegate::{
+    DualLanguageModel, branded_credential, delegate_language_model, resolve_replay_domain,
+    with_chat_and_responses_defaults,
 };
-use async_trait::async_trait;
-use chrono::NaiveDate;
-use serde::Serialize;
-use serde_json::{Map, Value};
+use crate::internal::configured::SharedTransports;
+use crate::internal::support::native_claim;
+use crate::openai_compatible::{
+    CredentialSourceError, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
+    OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider, instance_replay_domain,
+};
 use siumai_core::{
-    ApiModeId, ApiStability, CallOptions, EmbeddingModel, EmbeddingModelProvider, Error, ErrorKind,
-    InvalidId, LanguageCallError, LanguageModel, LanguageModelProvider, LanguageRequest,
-    LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelLookupError, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
-    NativeVerificationEvidence, OfficialSource, PlatformId, ProfileError, ProtocolId, Provider,
-    ProviderId, ProviderInstanceId, ProviderRegistration, ProviderRegistrationError, ProviderScope,
-    ProviderSupportManifest, ReplayDomain, ReplayDomainId, SupportManifestError, VerificationDate,
-    VerifiedFidelity, VerifiedNativeSupportClaim,
+    ApiModeId, ApiStability, EmbeddingModel, EmbeddingModelProvider, Error, ErrorKind, InvalidId,
+    LanguageModelProvider, Model, ModelFamily, ModelId, ModelLookupError, NativeSurfaceKind,
+    PlatformId, ProfileError, ProtocolId, Provider, ProviderId, ProviderInstanceId,
+    ProviderRegistration, ProviderRegistrationError, ProviderScope, ProviderSupportManifest,
+    ReplayDomain, SupportManifestError,
 };
 use siumai_transport::{
-    AuthApplier, EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin,
-    ProviderHttpTransportSettings, ProviderTransport, ReplaySafety, ResourceDownloader,
-    TransportConfigError, TransportLimits,
+    EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin, ProviderHttpTransportSettings,
+    ReplaySafety, ResourceDownloader, TransportConfigError, TransportLimits,
 };
 use thiserror::Error as ThisError;
 
@@ -132,31 +129,7 @@ pub enum AlibabaLanguageApi {
     Messages,
 }
 
-#[derive(Clone)]
-pub struct AlibabaCredential(OpenAiCompatibleCredential);
-
-impl AlibabaCredential {
-    pub fn api_key(value: impl Into<String>) -> Self {
-        Self(OpenAiCompatibleCredential::api_key(value))
-    }
-
-    pub fn dynamic(source: Arc<dyn DynamicCredentialSource>) -> Self {
-        Self(OpenAiCompatibleCredential::dynamic(source))
-    }
-
-    pub fn unauthenticated() -> Self {
-        Self(OpenAiCompatibleCredential::unauthenticated())
-    }
-}
-
-impl fmt::Debug for AlibabaCredential {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("AlibabaCredential")
-            .field(&"[REDACTED]")
-            .finish()
-    }
-}
+branded_credential!(AlibabaCredential);
 
 #[derive(Clone)]
 pub struct AlibabaProvider {
@@ -175,7 +148,7 @@ impl AlibabaProvider {
     /// on the same origin under `/api/v1`. Set `DASHSCOPE_NATIVE_BASE_URL` to supply an explicit
     /// HTTPS native base for this provider, including when the language endpoint is custom.
     pub fn from_env() -> Result<Self, AlibabaConfigError> {
-        Self::from_env_lookup(crate::nonblank_env)
+        Self::from_env_lookup(crate::internal::env::nonblank)
     }
 
     fn from_env_lookup(
@@ -590,73 +563,47 @@ impl AlibabaProviderBuilder {
             .as_ref()
             .map(|configured| {
                 let provider_owned = configured.source == EndpointSource::ProviderOwned;
-                let replay_domain = match (self.replay_domain.clone(), provider_owned) {
-                    (Some(replay_domain), _) => replay_domain,
-                    (None, true) => ReplayDomain::official(ReplayDomainId::new(
-                        LEGACY_SINGAPORE_LANGUAGE_REPLAY_DOMAIN,
-                    )?),
-                    (None, false) => {
-                        return Err(AlibabaConfigError::CustomLanguageEndpointRequiresReplayDomain);
-                    }
-                };
-                if replay_domain.audience().is_official() != provider_owned {
-                    return Err(AlibabaConfigError::ReplayAudienceMismatch);
-                }
-                Ok(replay_domain)
+                resolve_replay_domain(
+                    self.replay_domain.clone(),
+                    provider_owned,
+                    LEGACY_SINGAPORE_LANGUAGE_REPLAY_DOMAIN,
+                    AlibabaConfigError::CustomLanguageEndpointRequiresReplayDomain,
+                    AlibabaConfigError::ReplayAudienceMismatch,
+                )
             })
             .transpose()?;
         let messages_replay_domain = messages_endpoint
             .as_ref()
             .map(|configured| {
                 let provider_owned = configured.source == EndpointSource::ProviderOwned;
-                let replay_domain = match (self.messages_replay_domain.clone(), provider_owned) {
-                    (Some(replay_domain), _) => replay_domain,
-                    (None, true) => ReplayDomain::official(ReplayDomainId::new(
-                        LEGACY_SINGAPORE_MESSAGES_REPLAY_DOMAIN,
-                    )?),
-                    (None, false) => {
-                        return Err(AlibabaConfigError::CustomMessagesEndpointRequiresReplayDomain);
-                    }
-                };
-                if replay_domain.audience().is_official() != provider_owned {
-                    return Err(AlibabaConfigError::MessagesReplayAudienceMismatch);
-                }
-                Ok(replay_domain)
+                resolve_replay_domain(
+                    self.messages_replay_domain.clone(),
+                    provider_owned,
+                    LEGACY_SINGAPORE_MESSAGES_REPLAY_DOMAIN,
+                    AlibabaConfigError::CustomMessagesEndpointRequiresReplayDomain,
+                    AlibabaConfigError::MessagesReplayAudienceMismatch,
+                )
             })
             .transpose()?;
         self.credential.0.validate_static()?;
         let auth = self.credential.0.into_auth();
         let instance_id = ProviderInstanceId::new();
-        let mut transports = Vec::new();
+        let mut transports = SharedTransports::new(auth, &self.http_transport_settings);
         let language = language_endpoint
             .zip(language_replay_domain)
             .map(|(configured, replay_domain)| {
                 let verified_endpoint = configured.source == EndpointSource::ProviderOwned;
                 let endpoint = configured.endpoint;
-                let transport = shared_provider_transport(
-                    &mut transports,
-                    endpoint.clone(),
-                    auth.clone(),
-                    &self.http_transport_settings,
-                )?;
+                let transport = transports.get_or_build(endpoint.clone())?;
                 let profile = profile(endpoint, verified_endpoint, replay_domain)?;
-                let mut builder =
-                    OpenAiCompatibleProvider::builder_with_transport(profile, transport)
-                        .with_provider_instance(instance_id.clone());
-                for (name, value) in option_map(&self.chat_defaults)? {
-                    builder = builder.with_default_option(
-                        OpenAiCompatibleApiMode::ChatCompletions,
-                        name,
-                        value,
-                    );
-                }
-                for (name, value) in option_map(&self.responses_defaults)? {
-                    builder = builder.with_default_option(
-                        OpenAiCompatibleApiMode::Responses,
-                        name,
-                        value,
-                    );
-                }
+                let builder = OpenAiCompatibleProvider::builder_with_transport(profile, transport)
+                    .with_provider_instance(instance_id.clone());
+                let builder = with_chat_and_responses_defaults(
+                    builder,
+                    &self.chat_defaults,
+                    &self.responses_defaults,
+                    || AlibabaConfigError::InvalidDefaultsShape,
+                )?;
                 Ok::<_, AlibabaConfigError>(builder.build()?)
             })
             .transpose()?;
@@ -665,12 +612,7 @@ impl AlibabaProviderBuilder {
             .map(|(configured, replay_domain)| {
                 let verified_endpoint = configured.source == EndpointSource::ProviderOwned;
                 let endpoint = configured.endpoint;
-                let transport = shared_provider_transport(
-                    &mut transports,
-                    endpoint.clone(),
-                    auth.clone(),
-                    &self.http_transport_settings,
-                )?;
+                let transport = transports.get_or_build(endpoint.clone())?;
                 let profile = messages_profile(endpoint, verified_endpoint, replay_domain)?;
                 let builder =
                     AnthropicCompatibleProvider::builder_with_transport(profile, transport)
@@ -690,12 +632,7 @@ impl AlibabaProviderBuilder {
                     verified_endpoint,
                 )?);
                 let profile = support_profile(&scope, verified_endpoint)?;
-                let transport = shared_provider_transport(
-                    &mut transports,
-                    endpoint,
-                    auth.clone(),
-                    &self.http_transport_settings,
-                )?;
+                let transport = transports.get_or_build(endpoint)?;
                 Ok::<_, AlibabaConfigError>((
                     Arc::new(AlibabaEmbeddingRuntime {
                         scope,
@@ -718,12 +655,7 @@ impl AlibabaProviderBuilder {
                     VIDEO_API_MODE_ID,
                     verified_endpoint,
                 )?);
-                let transport = shared_provider_transport(
-                    &mut transports,
-                    endpoint,
-                    auth.clone(),
-                    &self.http_transport_settings,
-                )?;
+                let transport = transports.get_or_build(endpoint)?;
                 let mut downloader =
                     ResourceDownloader::builder().with_limits(self.video_download_limits.clone());
                 if let Some(timeout) = self.video_download_connect_timeout {
@@ -751,7 +683,16 @@ impl AlibabaProviderBuilder {
         let video_claim = video
             .as_ref()
             .and_then(|(_, verified_endpoint)| verified_endpoint.then_some(()))
-            .map(|()| video_support_claim())
+            .map(|()| {
+                native_claim::<AlibabaConfigError>(
+                    (PROVIDER_ID, PLATFORM_ID),
+                    "video-tasks",
+                    NativeSurfaceKind::Job,
+                    ApiStability::Experimental,
+                    VIDEO_TEXT_SOURCE,
+                    SUPPORT_VERIFIED_ON,
+                )
+            })
             .transpose()?;
         let video = video.map(|(runtime, _)| runtime);
         let mut profiles = Vec::new();
@@ -889,27 +830,21 @@ impl AlibabaVideoProviderBuilderExt for AlibabaProviderBuilder {
 #[derive(Clone)]
 pub struct AlibabaLanguageModel {
     api: AlibabaLanguageApi,
-    inner: AlibabaLanguageModelInner,
-}
-
-#[derive(Clone)]
-enum AlibabaLanguageModelInner {
-    OpenAi(OpenAiCompatibleLanguageModel),
-    Messages(AnthropicCompatibleLanguageModel),
+    inner: DualLanguageModel,
 }
 
 impl AlibabaLanguageModel {
     fn openai(api: AlibabaLanguageApi, inner: OpenAiCompatibleLanguageModel) -> Self {
         Self {
             api,
-            inner: AlibabaLanguageModelInner::OpenAi(inner),
+            inner: DualLanguageModel::OpenAi(inner),
         }
     }
 
     fn messages(inner: AnthropicCompatibleLanguageModel) -> Self {
         Self {
             api: AlibabaLanguageApi::Messages,
-            inner: AlibabaLanguageModelInner::Messages(inner),
+            inner: DualLanguageModel::Messages(inner),
         }
     }
 
@@ -918,48 +853,7 @@ impl AlibabaLanguageModel {
     }
 }
 
-impl Model for AlibabaLanguageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        match &self.inner {
-            AlibabaLanguageModelInner::OpenAi(model) => model.descriptor(),
-            AlibabaLanguageModelInner::Messages(model) => model.descriptor(),
-        }
-    }
-}
-
-#[async_trait]
-impl LanguageModel for AlibabaLanguageModel {
-    fn supports_tool_suppression(&self) -> bool {
-        match &self.inner {
-            AlibabaLanguageModelInner::OpenAi(model) => model.supports_tool_suppression(),
-            AlibabaLanguageModelInner::Messages(model) => model.supports_tool_suppression(),
-        }
-    }
-
-    async fn generate(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        match &self.inner {
-            AlibabaLanguageModelInner::OpenAi(model) => model.generate(request, options).await,
-            AlibabaLanguageModelInner::Messages(model) => model.generate(request, options).await,
-        }
-    }
-
-    async fn stream(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageStream, Error> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        match &self.inner {
-            AlibabaLanguageModelInner::OpenAi(model) => model.stream(request, options).await,
-            AlibabaLanguageModelInner::Messages(model) => model.stream(request, options).await,
-        }
-    }
-}
+delegate_language_model!(AlibabaLanguageModel, |this| this.inner.as_model());
 
 impl fmt::Debug for AlibabaLanguageModel {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1024,23 +918,6 @@ fn native_scope(
         .with_api_mode(ApiModeId::new(api_mode)?))
 }
 
-fn video_support_claim() -> Result<VerifiedNativeSupportClaim, AlibabaConfigError> {
-    Ok(VerifiedNativeSupportClaim::new(
-        NativeSupportScope::surface(
-            ProviderId::new(PROVIDER_ID)?,
-            PlatformId::new(PLATFORM_ID)?,
-            NativeSurfaceKind::Job,
-            NativeSurfaceId::new("video-tasks")?,
-        ),
-        VerifiedFidelity::Native,
-        ApiStability::Experimental,
-        NativeVerificationEvidence::new(
-            OfficialSource::new(VIDEO_TEXT_SOURCE)?,
-            VerificationDate::new(NaiveDate::parse_from_str(SUPPORT_VERIFIED_ON, "%Y-%m-%d")?),
-        ),
-    ))
-}
-
 fn embedding_registration(runtime: Arc<AlibabaEmbeddingRuntime>) -> ProviderRegistration {
     ProviderRegistration::from_embedding(
         runtime.scope.clone(),
@@ -1049,33 +926,6 @@ fn embedding_registration(runtime: Arc<AlibabaEmbeddingRuntime>) -> ProviderRegi
                 as Arc<dyn EmbeddingModel>)
         }),
     )
-}
-
-fn shared_provider_transport(
-    transports: &mut Vec<ProviderTransport>,
-    endpoint: EndpointConfig,
-    auth: Arc<dyn AuthApplier>,
-    settings: &ProviderHttpTransportSettings,
-) -> Result<ProviderTransport, TransportConfigError> {
-    if let Some(transport) = transports.iter().find(|transport| {
-        transport.endpoint().expose_base_url() == endpoint.expose_base_url()
-            && transport.endpoint().policy() == endpoint.policy()
-    }) {
-        return Ok(transport.clone());
-    }
-    let transport = ProviderTransport::builder(endpoint)
-        .with_auth(auth)
-        .with_http_transport_settings(settings.clone())
-        .build()?;
-    transports.push(transport.clone());
-    Ok(transport)
-}
-
-fn option_map(options: &impl Serialize) -> Result<Map<String, Value>, AlibabaConfigError> {
-    match serde_json::to_value(options)? {
-        Value::Object(values) => Ok(values),
-        _ => Err(AlibabaConfigError::InvalidDefaultsShape),
-    }
 }
 
 #[derive(Debug, ThisError)]
@@ -1223,15 +1073,16 @@ mod tests {
             EndpointConfig::local_explicit("http://127.0.0.1:9/api/v1").expect("local endpoint");
         let other_endpoint = EndpointConfig::local_explicit("http://127.0.0.1:10/api/v1")
             .expect("other local endpoint");
-        let mut transports = Vec::new();
+        let mut transports = SharedTransports::new(auth, &settings);
 
-        shared_provider_transport(&mut transports, endpoint.clone(), auth.clone(), &settings)
+        transports
+            .get_or_build(endpoint.clone())
             .expect("first transport");
-        shared_provider_transport(&mut transports, endpoint, auth.clone(), &settings)
-            .expect("shared transport");
+        transports.get_or_build(endpoint).expect("shared transport");
         assert_eq!(transports.len(), 1);
 
-        shared_provider_transport(&mut transports, other_endpoint, auth, &settings)
+        transports
+            .get_or_build(other_endpoint)
             .expect("isolated transport");
         assert_eq!(transports.len(), 2);
     }

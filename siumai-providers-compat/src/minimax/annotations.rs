@@ -1,37 +1,31 @@
-use serde::{Deserialize, Serialize};
+use crate::internal::language_codec::{annotation_marker, project_messages_cache};
 use siumai_core::{
     ContentAnnotationTarget, ContentAnnotations, MessageAnnotationTarget, MessageAnnotations,
-    ProviderAnnotationError, ToolAnnotationTarget, ToolAnnotations, TypedProviderAnnotation,
+    ToolAnnotationTarget, ToolAnnotations,
 };
 use siumai_protocol_anthropic::messages::{
-    API_MODE_ID, CacheControl, CacheTtl, ContentNodeOptions, MessageNodeOptions,
-    MessagesAnnotationResolver, MessagesCodecError, ToolNodeOptions,
+    API_MODE_ID, ContentNodeOptions, MessageNodeOptions, MessagesAnnotationResolver,
+    MessagesCodecError, ToolNodeOptions,
 };
 
-macro_rules! cache_marker {
-    ($name:ident, $target:ty) => {
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct $name {}
-
-        impl $name {
-            pub const fn new() -> Self {
-                Self {}
-            }
-        }
-
-        impl TypedProviderAnnotation for $name {
-            type Target = $target;
-
-            const NAMESPACE: &'static str = "minimax";
-            const API_MODE: Option<&'static str> = Some(API_MODE_ID);
-        }
-    };
-}
-
-cache_marker!(MinimaxMessageCache, MessageAnnotationTarget);
-cache_marker!(MinimaxContentCache, ContentAnnotationTarget);
-cache_marker!(MinimaxToolCache, ToolAnnotationTarget);
+annotation_marker!(
+    MinimaxMessageCache,
+    MessageAnnotationTarget,
+    "minimax",
+    Some(API_MODE_ID)
+);
+annotation_marker!(
+    MinimaxContentCache,
+    ContentAnnotationTarget,
+    "minimax",
+    Some(API_MODE_ID)
+);
+annotation_marker!(
+    MinimaxToolCache,
+    ToolAnnotationTarget,
+    "minimax",
+    Some(API_MODE_ID)
+);
 
 /// Strict projection from typed MiniMax cache markers to Messages wire controls.
 ///
@@ -46,53 +40,32 @@ impl MessagesAnnotationResolver for MinimaxAnnotationResolver {
         &self,
         annotations: &MessageAnnotations,
     ) -> Result<MessageNodeOptions, MessagesCodecError> {
-        resolve::<MinimaxMessageCache, _>(annotations, "message").map(|marker| {
-            marker.map_or_else(MessageNodeOptions::default, |_| {
-                MessageNodeOptions::default().with_cache_control(fixed_cache())
-            })
-        })
+        project_messages_cache::<MinimaxMessageCache, _, _>(
+            annotations,
+            "message",
+            MessageNodeOptions::with_cache_control,
+        )
     }
 
     fn resolve_content(
         &self,
         annotations: &ContentAnnotations,
     ) -> Result<ContentNodeOptions, MessagesCodecError> {
-        resolve::<MinimaxContentCache, _>(annotations, "content").map(|marker| {
-            marker.map_or_else(ContentNodeOptions::default, |_| {
-                ContentNodeOptions::default().with_cache_control(fixed_cache())
-            })
-        })
+        project_messages_cache::<MinimaxContentCache, _, _>(
+            annotations,
+            "content",
+            ContentNodeOptions::with_cache_control,
+        )
     }
 
     fn resolve_tool(
         &self,
         annotations: &ToolAnnotations,
     ) -> Result<ToolNodeOptions, MessagesCodecError> {
-        resolve::<MinimaxToolCache, _>(annotations, "tool").map(|marker| {
-            marker.map_or_else(ToolNodeOptions::default, |_| {
-                ToolNodeOptions::default().with_cache_control(fixed_cache())
-            })
-        })
+        project_messages_cache::<MinimaxToolCache, _, _>(
+            annotations,
+            "tool",
+            ToolNodeOptions::with_cache_control,
+        )
     }
-}
-
-fn resolve<T, Target>(
-    annotations: &siumai_core::ProviderAnnotations<Target>,
-    node: &'static str,
-) -> Result<Option<T>, MessagesCodecError>
-where
-    T: serde::de::DeserializeOwned + TypedProviderAnnotation<Target = Target>,
-    Target: siumai_core::ProviderAnnotationTarget,
-{
-    annotations
-        .decode::<T>()
-        .map_err(|source| invalid_annotation(node, source))
-}
-
-fn invalid_annotation(node: &'static str, source: ProviderAnnotationError) -> MessagesCodecError {
-    MessagesCodecError::InvalidAnnotation { node, source }
-}
-
-const fn fixed_cache() -> CacheControl {
-    CacheControl::new(CacheTtl::FiveMinutes)
 }

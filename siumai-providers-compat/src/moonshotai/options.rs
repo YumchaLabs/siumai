@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
 use siumai_protocol_openai::chat_completions::API_MODE_ID;
 
+use crate::internal::language_codec::rejected;
+
 /// Kimi K3 reasoning effort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -122,10 +124,7 @@ impl TypedProviderOptions for KimiLanguageOptions {
             ("safety_identifier", self.safety_identifier.as_deref()),
         ] {
             if value.is_some_and(|value| value.trim().is_empty()) {
-                return Err(ProviderOptionError::Rejected {
-                    path: path.to_string(),
-                    reason: "must not be empty".to_string(),
-                });
+                return Err(rejected(path, "must not be empty"));
             }
         }
         Ok(())

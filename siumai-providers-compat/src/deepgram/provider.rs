@@ -18,6 +18,7 @@ use crate::deepgram::model::DeepgramTranscriptionModel;
 use crate::deepgram::options::DeepgramTranscriptionOptions;
 use crate::deepgram::profile::{DeepgramProfile, DeepgramProfileError};
 use crate::deepgram::speech::DeepgramSpeechModel;
+use crate::internal::media::MediaRuntime;
 
 const DEEPGRAM_ORIGIN: &str = "https://api.deepgram.com";
 
@@ -25,7 +26,7 @@ const DEEPGRAM_ORIGIN: &str = "https://api.deepgram.com";
 #[derive(Clone)]
 pub struct DeepgramProvider {
     pub(crate) runtime: Arc<ProviderRuntime>,
-    pub(crate) speech_runtime: Arc<DeepgramSpeechRuntime>,
+    pub(crate) speech_runtime: Arc<MediaRuntime>,
     registration: ProviderRegistration,
     profile: DeepgramProfile,
 }
@@ -132,7 +133,6 @@ impl fmt::Debug for DeepgramProvider {
 pub struct DeepgramProviderBuilder {
     credential: DeepgramCredential,
     endpoint: Option<EndpointConfig>,
-    provider_selected_endpoint: bool,
     http_transport_settings: ProviderHttpTransportSettings,
     default_options: DeepgramTranscriptionOptions,
 }
@@ -142,7 +142,6 @@ impl DeepgramProviderBuilder {
         Self {
             credential,
             endpoint: None,
-            provider_selected_endpoint: true,
             http_transport_settings: ProviderHttpTransportSettings::default(),
             default_options: DeepgramTranscriptionOptions::new(),
         }
@@ -151,7 +150,6 @@ impl DeepgramProviderBuilder {
     /// Select a statically validated endpoint, including an explicit local grant for tests.
     pub fn with_endpoint(mut self, endpoint: EndpointConfig) -> Self {
         self.endpoint = Some(endpoint);
-        self.provider_selected_endpoint = false;
         self
     }
 
@@ -169,8 +167,8 @@ impl DeepgramProviderBuilder {
     /// Validate static settings and create one shared provider runtime without I/O.
     pub fn build(self) -> Result<DeepgramProvider, DeepgramConfigError> {
         self.credential.validate()?;
-        self.default_options.validate()?;
         let default_options = ProviderOptions::typed(&self.default_options)?;
+        let verified_endpoint = self.endpoint.is_none();
         let endpoint = match self.endpoint {
             Some(endpoint) => endpoint,
             None => official_endpoint()?,
@@ -180,7 +178,6 @@ impl DeepgramProviderBuilder {
         {
             return Err(DeepgramConfigError::OfficialEndpointRequiresCredential);
         }
-        let verified_endpoint = self.provider_selected_endpoint;
         let profile = if verified_endpoint {
             DeepgramProfile::current()?
         } else {
@@ -198,33 +195,30 @@ impl DeepgramProviderBuilder {
             transport: transport.clone(),
             default_options,
         });
-        let speech_runtime = Arc::new(DeepgramSpeechRuntime {
+        let speech_runtime = Arc::new(MediaRuntime {
             scope: profile.speech_scope(),
             instance_id,
             transport,
         });
-        let transcription_registration =
-            ProviderRegistration::from_transcription(runtime.scope.clone(), {
-                let runtime = runtime.clone();
-                Arc::new(move |model| {
-                    Ok(
-                        Arc::new(DeepgramTranscriptionModel::new(runtime.clone(), model))
-                            as Arc<dyn siumai_core::TranscriptionModel>,
-                    )
-                })
-            });
-        let speech_registration =
-            ProviderRegistration::from_speech(speech_runtime.scope.clone(), {
-                let runtime = speech_runtime.clone();
-                Arc::new(move |model| {
-                    Ok(Arc::new(DeepgramSpeechModel::new(runtime.clone(), model))
-                        as Arc<dyn siumai_core::SpeechModel>)
-                })
-            });
+        let transcription = runtime.clone();
+        let speech = speech_runtime.clone();
+        let registration = ProviderRegistration::from_transcription(
+            runtime.scope.clone(),
+            Arc::new(move |model| {
+                Ok(Arc::new(DeepgramTranscriptionModel::new(
+                    transcription.clone(),
+                    model,
+                )))
+            }),
+        )
+        .bind_speech(
+            speech_runtime.scope.clone(),
+            Arc::new(move |model| Ok(Arc::new(DeepgramSpeechModel::new(speech.clone(), model)))),
+        )?;
         Ok(DeepgramProvider {
             runtime,
             speech_runtime,
-            registration: transcription_registration.merge(speech_registration)?,
+            registration,
             profile,
         })
     }
@@ -236,10 +230,7 @@ impl fmt::Debug for DeepgramProviderBuilder {
             .debug_struct("DeepgramProviderBuilder")
             .field("credential", &self.credential)
             .field("endpoint", &self.endpoint)
-            .field(
-                "provider_selected_endpoint",
-                &self.provider_selected_endpoint,
-            )
+            .field("provider_selected_endpoint", &self.endpoint.is_none())
             .field("http_transport_settings", &self.http_transport_settings)
             .field("default_options", &self.default_options)
             .finish()
@@ -251,12 +242,6 @@ pub(crate) struct ProviderRuntime {
     pub(crate) instance_id: ProviderInstanceId,
     pub(crate) transport: ProviderTransport,
     default_options: ProviderOptions,
-}
-
-pub(crate) struct DeepgramSpeechRuntime {
-    pub(crate) scope: Arc<ProviderScope>,
-    pub(crate) instance_id: ProviderInstanceId,
-    pub(crate) transport: ProviderTransport,
 }
 
 impl ProviderRuntime {
@@ -287,7 +272,7 @@ fn merge_options(
 ) -> Result<DeepgramTranscriptionOptions, ProviderOptionError> {
     let mut merged = defaults.value().clone();
     for options in selection.typed() {
-        decode_options(options.value())?.validate()?;
+        decode_options(options.value().clone())?.validate()?;
         merged.extend(options.value().clone());
     }
     if selection.raw_override().is_some() {
@@ -297,19 +282,17 @@ fn merge_options(
                 .to_string(),
         });
     }
-    let options = decode_options(&merged)?;
+    let options = decode_options(merged)?;
     options.validate()?;
     Ok(options)
 }
 
 fn decode_options(
-    options: &Map<String, Value>,
+    options: Map<String, Value>,
 ) -> Result<DeepgramTranscriptionOptions, ProviderOptionError> {
-    serde_json::from_value(Value::Object(options.clone())).map_err(|error| {
-        ProviderOptionError::Rejected {
-            path: "$".to_string(),
-            reason: error.to_string(),
-        }
+    serde_json::from_value(Value::Object(options)).map_err(|error| ProviderOptionError::Rejected {
+        path: "$".to_string(),
+        reason: error.to_string(),
     })
 }
 

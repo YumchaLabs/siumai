@@ -3,6 +3,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::internal::compat_delegate::chat_and_responses_profile;
+use crate::internal::language_codec::{
+    chat_call, encode_native_tools, invalid, option_header, parse_options, project_typed_reasoning,
+    responses_call,
+};
+use crate::internal::support::{
+    chat_and_responses_scopes, language_model_profile, protocol_evidence,
+    verified_profile as build_verified_profile,
+};
 use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
@@ -11,22 +20,15 @@ use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::{Map, Value};
 use siumai_core::{
-    ApiModeId, ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageCallError,
-    LanguageRequest, LanguageResponse, ModelCatalog, ModelFamily, ModelId, ModelLifecycle,
-    ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError, ProfileId,
-    ProtocolContractId, ProtocolId, ProviderId, ProviderProfile, ReplayDomain, SupportScope,
-    TypedProviderOptions, VerificationDate, VerificationEvidence, VerifiedFidelity,
-    VerifiedSupportClaim,
+    ApiStability, CatalogError, Error, InvalidId, LanguageRequest, ModelCatalog, ModelId,
+    ModelLifecycle, ModelProfile, PlatformId, ProfileError, ProfileId, ProviderId, ReplayDomain,
+    SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity,
 };
 use siumai_protocol_openai::chat_completions::{
-    API_MODE_ID as CHAT_API_MODE_ID, ChatCompletionsDialect, DialectError,
-    PROTOCOL_ID as CHAT_PROTOCOL_ID, WireFieldName,
+    ChatCompletionsDialect, DialectError, WireFieldName,
 };
-use siumai_protocol_openai::responses::{
-    API_MODE_ID as RESPONSES_API_MODE_ID, OPENAI_RESPONSES_PROTOCOL, ResponsesWireDialect,
-    decode_response as decode_responses_response,
-};
-use siumai_transport::{EndpointConfig, RequestHeaders, ResponseHeaders};
+use siumai_protocol_openai::responses::ResponsesWireDialect;
+use siumai_transport::EndpointConfig;
 use thiserror::Error as ThisError;
 
 use crate::xai::provider_options::{XaiChatOptions, XaiResponsesOptions};
@@ -54,16 +56,13 @@ pub(crate) fn profile(
         .with_reasoning_input_field(reasoning.clone())
         .with_reasoning_output_field(reasoning);
 
-    let profile = if verified_endpoint {
-        verified_profile(provider, endpoint, replay_domain, dialect)?
-    } else {
-        OpenAiCompatibleProfile::custom_chat_and_responses(
-            provider,
-            endpoint,
-            replay_domain,
-            dialect,
-        )?
-    };
+    let profile = chat_and_responses_profile(
+        provider,
+        endpoint,
+        replay_domain,
+        dialect,
+        verified_endpoint.then_some(verified_profile),
+    )?;
 
     Ok(profile
         .with_tool_suppression(true)
@@ -72,27 +71,9 @@ pub(crate) fn profile(
         .with_responses_wire_dialect(ResponsesWireDialect::compatible()))
 }
 
-fn verified_profile(
-    provider: ProviderId,
-    endpoint: EndpointConfig,
-    replay_domain: ReplayDomain,
-    dialect: ChatCompletionsDialect,
-) -> Result<OpenAiCompatibleProfile, XaiProfileError> {
+fn verified_profile(provider: ProviderId) -> Result<siumai_core::ProviderProfile, XaiProfileError> {
     let platform = PlatformId::new(PLATFORM_ID)?;
-    let chat_scope = SupportScope::new(
-        provider.clone(),
-        platform.clone(),
-        ModelFamily::Language,
-        ProtocolId::new(CHAT_PROTOCOL_ID)?,
-        ApiModeId::new(CHAT_API_MODE_ID)?,
-    );
-    let responses_scope = SupportScope::new(
-        provider,
-        platform,
-        ModelFamily::Language,
-        ProtocolId::new(OPENAI_RESPONSES_PROTOCOL)?,
-        ApiModeId::new(RESPONSES_API_MODE_ID)?,
-    );
+    let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
     let verified_at = VerificationDate::new(
         NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")
             .map_err(|_| XaiProfileError::InvalidVerificationDate)?,
@@ -101,54 +82,42 @@ fn verified_profile(
         NaiveDate::parse_from_str(models::VERIFIED_ON, "%Y-%m-%d")
             .map_err(|_| XaiProfileError::InvalidVerificationDate)?,
     );
-    let chat_evidence = VerificationEvidence::new(
-        OfficialSource::new(CHAT_SOURCE)?,
+    let chat_evidence = protocol_evidence::<XaiProfileError>(
+        CHAT_SOURCE,
         verified_at,
-        ProtocolContractId::new("xai-chat-completions-2026-08")?,
-    );
-    let responses_evidence = VerificationEvidence::new(
-        OfficialSource::new(RESPONSES_SOURCE)?,
+        "xai-chat-completions-2026-08",
+    )?;
+    let responses_evidence = protocol_evidence::<XaiProfileError>(
+        RESPONSES_SOURCE,
         verified_at,
-        ProtocolContractId::new("xai-responses-2026-08")?,
-    );
-    let chat_model_evidence = VerificationEvidence::new(
-        OfficialSource::new(models::OFFICIAL_SOURCE)?,
+        "xai-responses-2026-08",
+    )?;
+    let chat_model_evidence = protocol_evidence::<XaiProfileError>(
+        models::OFFICIAL_SOURCE,
         models_verified_at,
-        ProtocolContractId::new("xai-chat-model-catalog-2026-08")?,
-    );
-    let responses_model_evidence = VerificationEvidence::new(
-        OfficialSource::new(models::OFFICIAL_SOURCE)?,
+        "xai-chat-model-catalog-2026-08",
+    )?;
+    let responses_model_evidence = protocol_evidence::<XaiProfileError>(
+        models::OFFICIAL_SOURCE,
         models_verified_at,
-        ProtocolContractId::new("xai-responses-model-catalog-2026-08")?,
-    );
+        "xai-responses-model-catalog-2026-08",
+    )?;
     let catalog = model_catalog(
         &chat_scope,
         &responses_scope,
         &chat_model_evidence,
         &responses_model_evidence,
     )?;
-    let provider_profile = ProviderProfile::verified(
+    Ok(build_verified_profile(
         ProfileId::new(PROVIDER_ID)?,
-        vec![
-            VerifiedSupportClaim::new(
-                chat_scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Stable,
-                chat_evidence,
-            ),
-            VerifiedSupportClaim::new(
-                responses_scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Stable,
-                responses_evidence,
-            ),
+        VerifiedFidelity::Compatible,
+        ApiStability::Stable,
+        [
+            (chat_scope, chat_evidence),
+            (responses_scope, responses_evidence),
         ],
         catalog,
-    )?;
-    Ok(
-        OpenAiCompatibleProfile::verified_chat_and_responses(provider_profile, endpoint, dialect)?
-            .with_replay_domain(replay_domain)?,
-    )
+    )?)
 }
 
 fn model_catalog(
@@ -197,10 +166,9 @@ fn add_model_profiles(
     evidence: &VerificationEvidence,
 ) -> Result<(), XaiProfileError> {
     for model in models {
-        entries.push(ModelProfile::new(
-            ModelId::new(*model)?,
-            scope.clone(),
-            [ModelOperation::Generate, ModelOperation::Stream],
+        entries.push(language_model_profile::<XaiProfileError>(
+            model,
+            scope,
             lifecycle.clone(),
             evidence.clone(),
         )?);
@@ -240,47 +208,35 @@ impl ChatCodecPolicy for XaiChatCodecPolicy {
         dialect: ChatCompletionsDialect,
         mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedChatCall, Error> {
-        normalize_alias(&mut extra, "reasoningEffort", "reasoning_effort");
-        normalize_alias(&mut extra, "topLogprobs", "top_logprobs");
-        normalize_alias(&mut extra, "parallelToolCalls", "parallel_tool_calls");
+        normalize_language_aliases(&mut extra);
         normalize_alias(&mut extra, "searchParameters", "search_parameters");
-        normalize_alias(&mut extra, "promptCacheKey", "prompt_cache_key");
         if let Some(search) = extra.get_mut("search_parameters") {
             normalize_search_parameters(search)?;
         }
-        let options = parse_options::<XaiChatOptions>(&extra, "Chat Completions")?;
-        options.validate().map_err(option_error)?;
-        let mut headers = RequestHeaders::new();
+        let options: XaiChatOptions = parse_options(
+            &extra,
+            "xAI Chat Completions options have an invalid shape",
+            "xAI provider options are invalid",
+        )?;
+        let mut prepared = chat_call(request, dialect, extra);
         if let Some(prompt_cache_key) = options.prompt_cache_key.as_deref() {
             let value = HeaderValue::from_str(prompt_cache_key).map_err(|source| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "xAI prompt cache key is not a valid HTTP header value",
-                )
-                .with_source(source)
+                invalid("xAI prompt cache key is not a valid HTTP header value").with_source(source)
             })?;
-            headers = headers
-                .try_insert(XAI_CONVERSATION_ID_HEADER, value)
-                .map_err(|source| {
-                    Error::new(
-                        ErrorKind::InvalidInput,
-                        "xAI prompt cache header could not be constructed",
-                    )
-                    .with_source(source)
-                })?;
+            prepared.headers = option_header(
+                prepared.headers,
+                XAI_CONVERSATION_ID_HEADER,
+                value,
+                "xAI prompt cache header could not be constructed",
+            )?;
         }
-        extra.remove("prompt_cache_key");
+        prepared.extra.remove("prompt_cache_key");
         if options.top_logprobs.is_some() {
-            extra.insert("logprobs".to_string(), Value::Bool(true));
+            prepared
+                .extra
+                .insert("logprobs".to_string(), Value::Bool(true));
         }
-        Ok(PreparedChatCall {
-            request,
-            dialect,
-            extra,
-            headers,
-            prompt_cache_resolver: None,
-            warnings: Vec::new(),
-        })
+        Ok(prepared)
     }
 }
 
@@ -298,89 +254,51 @@ impl ResponsesCodecPolicy for XaiResponsesCodecPolicy {
         request: LanguageRequest,
         mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedResponsesCall, Error> {
-        normalize_alias(&mut extra, "reasoningEffort", "reasoning_effort");
+        normalize_language_aliases(&mut extra);
         normalize_alias(&mut extra, "reasoningSummary", "reasoning_summary");
-        normalize_alias(&mut extra, "topLogprobs", "top_logprobs");
-        normalize_alias(&mut extra, "parallelToolCalls", "parallel_tool_calls");
         normalize_alias(&mut extra, "previousResponseId", "previous_response_id");
-        normalize_alias(&mut extra, "promptCacheKey", "prompt_cache_key");
-        let options = parse_options::<XaiResponsesOptions>(&extra, "Responses")?;
-        options.validate().map_err(option_error)?;
+        let options: XaiResponsesOptions = parse_options(
+            &extra,
+            "xAI Responses options have an invalid shape",
+            "xAI provider options are invalid",
+        )?;
 
-        let mut reasoning = Map::new();
-        if let Some(effort) = &options.reasoning_effort {
-            reasoning.insert(
-                "effort".to_string(),
-                Value::String(effort.as_str().to_string()),
-            );
-        }
-        if let Some(summary) = &options.reasoning_summary {
-            reasoning.insert(
-                "summary".to_string(),
-                Value::String(summary.as_str().to_string()),
-            );
-        }
-        if !reasoning.is_empty() {
-            if extra.contains_key("reasoning") {
-                return Err(invalid(
-                    "xAI typed reasoning options cannot be combined with a raw reasoning object",
-                ));
-            }
-            extra.insert("reasoning".to_string(), Value::Object(reasoning));
-        }
+        project_typed_reasoning(
+            &mut extra,
+            options
+                .reasoning_effort
+                .as_ref()
+                .map(|effort| effort.as_str()),
+            options
+                .reasoning_summary
+                .as_ref()
+                .map(|summary| summary.as_str()),
+            "xAI typed reasoning options cannot be combined with a raw reasoning object",
+        )?;
         if options.top_logprobs.is_some() {
             extra.insert("logprobs".to_string(), Value::Bool(true));
         }
         for field in ["reasoning_effort", "reasoning_summary", "native_tools"] {
             extra.remove(field);
         }
-        let native_tools = options
-            .native_tools
-            .into_iter()
-            .map(|tool| {
-                tool.as_value().map_err(|source| {
-                    Error::new(
-                        ErrorKind::InvalidInput,
-                        "xAI hosted tool could not be serialized",
-                    )
-                    .with_source(source)
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(PreparedResponsesCall {
-            request,
-            extra,
-            headers: RequestHeaders::new(),
-            native_tools,
-            function_tools: BTreeMap::new(),
-            warnings: Vec::new(),
-        })
-    }
-
-    fn decode_response(
-        &self,
-        scope: &siumai_core::ProviderScope,
-        model: &ModelId,
-        _headers: &ResponseHeaders,
-        body: &[u8],
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let decoded = decode_responses_response(body, scope, model)?;
-        decoded.into_result()
+        let native_tools = encode_native_tools(
+            &options.native_tools,
+            crate::xai::tools::XaiResponsesTool::as_value,
+            "xAI hosted tool could not be serialized",
+        )?;
+        Ok(responses_call(request, extra, native_tools))
     }
 }
 
-fn parse_options<T>(extra: &BTreeMap<String, Value>, mode: &str) -> Result<T, Error>
-where
-    T: serde::de::DeserializeOwned,
-{
-    serde_json::from_value(Value::Object(extra.clone().into_iter().collect())).map_err(|source| {
-        let message = match mode {
-            "Chat Completions" => "xAI Chat Completions options have an invalid shape",
-            "Responses" => "xAI Responses options have an invalid shape",
-            _ => "xAI options have an invalid shape",
-        };
-        Error::new(ErrorKind::InvalidInput, message).with_source(source)
-    })
+fn normalize_language_aliases(extra: &mut BTreeMap<String, Value>) {
+    for (alias, wire) in [
+        ("reasoningEffort", "reasoning_effort"),
+        ("topLogprobs", "top_logprobs"),
+        ("parallelToolCalls", "parallel_tool_calls"),
+        ("promptCacheKey", "prompt_cache_key"),
+    ] {
+        normalize_alias(extra, alias, wire);
+    }
 }
 
 fn normalize_alias(extra: &mut BTreeMap<String, Value>, alias: &str, wire: &str) {
@@ -426,14 +344,6 @@ fn normalize_map_alias(object: &mut Map<String, Value>, alias: &str, wire: &str)
     if let Some(value) = object.remove(alias) {
         object.entry(wire.to_string()).or_insert(value);
     }
-}
-
-fn option_error(source: siumai_core::ProviderOptionError) -> Error {
-    Error::new(ErrorKind::InvalidInput, "xAI provider options are invalid").with_source(source)
-}
-
-fn invalid(message: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidInput, message)
 }
 
 #[cfg(test)]

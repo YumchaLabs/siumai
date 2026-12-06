@@ -3,23 +3,19 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::openai_compatible::{
-    CredentialSourceError, DynamicCredentialSource, OpenAiCompatibleApiMode,
-    OpenAiCompatibleConfigError, OpenAiCompatibleCredential, OpenAiCompatibleLanguageModel,
-    OpenAiCompatibleProvider,
+use crate::internal::compat_delegate::{
+    branded_credential, delegate_language_model, resolve_replay_domain, with_mode_defaults,
 };
-use async_trait::async_trait;
-use chrono::NaiveDate;
-use serde::Serialize;
-use serde_json::{Map, Value};
+use crate::internal::support::native_claim;
+use crate::openai_compatible::{
+    CredentialSourceError, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
+    OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider,
+};
 use siumai_core::{
-    ApiStability, CallOptions, Error, InvalidId, LanguageCallError, LanguageModel,
-    LanguageModelProvider, LanguageRequest, LanguageResponse, LanguageStream, Model,
-    ModelDescriptor, ModelId, ModelLookupError, NativeSupportScope, NativeSurfaceId,
-    NativeSurfaceKind, NativeVerificationEvidence, OfficialSource, ProfileError, Provider,
-    ProviderInstanceId, ProviderOptionError, ProviderRegistration, ProviderSupportManifest,
-    ReplayDomain, ReplayDomainId, SupportManifestError, TypedProviderOptions, VerificationDate,
-    VerifiedFidelity, VerifiedNativeSupportClaim,
+    ApiStability, InvalidId, LanguageModelProvider, Model, ModelId, ModelLookupError,
+    NativeSurfaceKind, ProfileError, Provider, ProviderInstanceId, ProviderOptionError,
+    ProviderRegistration, ProviderSupportManifest, ReplayDomain, SupportManifestError,
+    TypedProviderOptions,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
@@ -36,32 +32,10 @@ const OFFICIAL_REPLAY_DOMAIN: &str = "moonshotai-kimi-public-api";
 const FILES_SOURCE: &str = "https://platform.kimi.ai/docs/api/files";
 const FILES_VERIFIED_ON: &str = "2026-08-08";
 
-/// Moonshot AI credential source.
-#[derive(Clone)]
-pub struct MoonshotCredential(OpenAiCompatibleCredential);
-
-impl MoonshotCredential {
-    pub fn api_key(value: impl Into<String>) -> Self {
-        Self(OpenAiCompatibleCredential::api_key(value))
-    }
-
-    pub fn dynamic(source: Arc<dyn DynamicCredentialSource>) -> Self {
-        Self(OpenAiCompatibleCredential::dynamic(source))
-    }
-
-    pub fn unauthenticated() -> Self {
-        Self(OpenAiCompatibleCredential::unauthenticated())
-    }
-}
-
-impl fmt::Debug for MoonshotCredential {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("MoonshotCredential")
-            .field(&"[REDACTED]")
-            .finish()
-    }
-}
+branded_credential!(
+    /// Moonshot AI credential source.
+    MoonshotCredential
+);
 
 /// Long-lived, model-independent Moonshot AI provider for the Kimi product surface.
 #[derive(Clone)]
@@ -75,8 +49,8 @@ pub struct MoonshotProvider {
 impl MoonshotProvider {
     /// Construct the default provider using `MOONSHOT_API_KEY`.
     pub fn from_env() -> Result<Self, MoonshotConfigError> {
-        let key =
-            crate::nonblank_env("MOONSHOT_API_KEY").ok_or(MoonshotConfigError::MissingApiKey)?;
+        let key = crate::internal::env::nonblank("MOONSHOT_API_KEY")
+            .ok_or(MoonshotConfigError::MissingApiKey)?;
         Self::from_api_key(key)
     }
 
@@ -213,20 +187,26 @@ impl MoonshotProviderBuilder {
         self.language_defaults.validate()?;
         let endpoint = self.endpoint?;
         let verified_endpoint = self.provider_selected_endpoint;
-        let replay_domain = match (self.replay_domain, verified_endpoint) {
-            (Some(replay_domain), _) => replay_domain,
-            (None, true) => ReplayDomain::official(ReplayDomainId::new(OFFICIAL_REPLAY_DOMAIN)?),
-            (None, false) => return Err(MoonshotConfigError::CustomEndpointRequiresReplayDomain),
-        };
-        if replay_domain.audience().is_official() != verified_endpoint {
-            return Err(MoonshotConfigError::ReplayAudienceMismatch);
-        }
+        let replay_domain = resolve_replay_domain(
+            self.replay_domain,
+            verified_endpoint,
+            OFFICIAL_REPLAY_DOMAIN,
+            MoonshotConfigError::CustomEndpointRequiresReplayDomain,
+            MoonshotConfigError::ReplayAudienceMismatch,
+        )?;
 
         self.credential.0.validate_static()?;
         let auth = self.credential.0.into_auth();
         let profile = profile(endpoint.clone(), replay_domain, verified_endpoint)?;
         let native_claims = if verified_endpoint {
-            vec![files_support_claim()?]
+            vec![native_claim::<MoonshotConfigError>(
+                (PROVIDER_ID, "kimi-public-api"),
+                "files-basic-lifecycle",
+                NativeSurfaceKind::Resource,
+                ApiStability::Stable,
+                FILES_SOURCE,
+                FILES_VERIFIED_ON,
+            )?]
         } else {
             Vec::new()
         };
@@ -240,13 +220,14 @@ impl MoonshotProviderBuilder {
             .with_auth(auth)
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
-        let mut builder =
-            OpenAiCompatibleProvider::builder_with_transport(profile, transport.clone())
-                .with_provider_instance(instance_id);
-        for (name, value) in option_map(&self.language_defaults)? {
-            builder =
-                builder.with_default_option(OpenAiCompatibleApiMode::ChatCompletions, name, value);
-        }
+        let builder = OpenAiCompatibleProvider::builder_with_transport(profile, transport.clone())
+            .with_provider_instance(instance_id);
+        let builder = with_mode_defaults(
+            builder,
+            OpenAiCompatibleApiMode::ChatCompletions,
+            &self.language_defaults,
+            MoonshotConfigError::InvalidDefaultsShape,
+        )?;
 
         let language = builder.build()?;
         let native = Arc::new(MoonshotNativeRuntime::new(transport));
@@ -268,36 +249,7 @@ pub struct MoonshotLanguageModel {
     inner: OpenAiCompatibleLanguageModel,
 }
 
-impl Model for MoonshotLanguageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        self.inner.descriptor()
-    }
-}
-
-#[async_trait]
-impl LanguageModel for MoonshotLanguageModel {
-    fn supports_tool_suppression(&self) -> bool {
-        self.inner.supports_tool_suppression()
-    }
-
-    async fn generate(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        self.inner.generate(request, options).await
-    }
-
-    async fn stream(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageStream, Error> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        self.inner.stream(request, options).await
-    }
-}
+delegate_language_model!(MoonshotLanguageModel, |this| &this.inner);
 
 impl fmt::Debug for MoonshotLanguageModel {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -310,30 +262,6 @@ impl fmt::Debug for MoonshotLanguageModel {
 
 fn official_endpoint() -> Result<EndpointConfig, EndpointError> {
     EndpointConfig::official(DEFAULT_BASE_URL, OfficialOrigin::new(OFFICIAL_ORIGIN)?)
-}
-
-fn files_support_claim() -> Result<VerifiedNativeSupportClaim, MoonshotConfigError> {
-    Ok(VerifiedNativeSupportClaim::new(
-        NativeSupportScope::surface(
-            siumai_core::ProviderId::new(PROVIDER_ID)?,
-            siumai_core::PlatformId::new("kimi-public-api")?,
-            NativeSurfaceKind::Resource,
-            NativeSurfaceId::new("files-basic-lifecycle")?,
-        ),
-        VerifiedFidelity::Native,
-        ApiStability::Stable,
-        NativeVerificationEvidence::new(
-            OfficialSource::new(FILES_SOURCE)?,
-            VerificationDate::new(NaiveDate::parse_from_str(FILES_VERIFIED_ON, "%Y-%m-%d")?),
-        ),
-    ))
-}
-
-fn option_map(options: &impl Serialize) -> Result<Map<String, Value>, MoonshotConfigError> {
-    match serde_json::to_value(options)? {
-        Value::Object(values) => Ok(values),
-        _ => Err(MoonshotConfigError::InvalidDefaultsShape),
-    }
 }
 
 #[derive(Debug, ThisError)]
@@ -378,7 +306,7 @@ pub enum MoonshotConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siumai_core::{ApiModeId, ModelFamily, Provider};
+    use siumai_core::{ApiModeId, ModelFamily, Provider, ReplayDomainId};
     use siumai_transport::EndpointPolicy;
 
     #[test]

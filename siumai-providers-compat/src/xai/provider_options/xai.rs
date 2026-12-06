@@ -9,6 +9,7 @@ use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
 use siumai_protocol_openai::chat_completions::API_MODE_ID as CHAT_API_MODE_ID;
 use siumai_protocol_openai::responses::API_MODE_ID as RESPONSES_API_MODE_ID;
 
+use crate::internal::language_codec::{rejected, validate_top_logprobs};
 use crate::xai::tools::XaiResponsesTool;
 
 macro_rules! xai_string_enum {
@@ -366,10 +367,7 @@ impl TypedProviderOptions for XaiResponsesOptions {
         validate_non_empty_id("prompt_cache_key", self.prompt_cache_key.as_deref())?;
         for (index, tool) in self.native_tools.iter().enumerate() {
             tool.validate(index)
-                .map_err(|reason| ProviderOptionError::Rejected {
-                    path: format!("native_tools[{index}]"),
-                    reason,
-                })?;
+                .map_err(|reason| rejected(format!("native_tools[{index}]"), reason))?;
         }
         Ok(())
     }
@@ -426,18 +424,15 @@ impl XaiSearchParameters {
 
     fn validate(&self, path: &str) -> Result<(), ProviderOptionError> {
         if self.max_search_results == Some(0) {
-            return Err(ProviderOptionError::Rejected {
-                path: format!("{path}.max_search_results"),
-                reason: "maximum search results must be greater than zero".to_string(),
-            });
+            return Err(rejected(
+                format!("{path}.max_search_results"),
+                "maximum search results must be greater than zero",
+            ));
         }
         let from = parse_optional_date(self.from_date.as_deref(), path, "from_date")?;
         let to = parse_optional_date(self.to_date.as_deref(), path, "to_date")?;
         if from.zip(to).is_some_and(|(from, to)| from > to) {
-            return Err(ProviderOptionError::Rejected {
-                path: path.to_string(),
-                reason: "from_date must not be later than to_date".to_string(),
-            });
+            return Err(rejected(path, "from_date must not be later than to_date"));
         }
         for (index, source) in self.sources.iter().flatten().enumerate() {
             source.validate(path, index)?;
@@ -505,10 +500,10 @@ impl SearchSource {
                         .as_ref()
                         .is_some_and(|v| !v.is_empty()) =>
             {
-                Err(ProviderOptionError::Rejected {
-                    path: source_path,
-                    reason: "web source cannot combine allowed and excluded websites".to_string(),
-                })
+                Err(rejected(
+                    source_path,
+                    "web source cannot combine allowed and excluded websites",
+                ))
             }
             Self::X(source)
                 if source
@@ -520,15 +515,15 @@ impl SearchSource {
                         .as_ref()
                         .is_some_and(|v| !v.is_empty()) =>
             {
-                Err(ProviderOptionError::Rejected {
-                    path: source_path,
-                    reason: "X source cannot combine included and excluded handles".to_string(),
-                })
+                Err(rejected(
+                    source_path,
+                    "X source cannot combine included and excluded handles",
+                ))
             }
-            Self::Rss(source) if source.links.is_empty() => Err(ProviderOptionError::Rejected {
-                path: source_path,
-                reason: "RSS source must include at least one link".to_string(),
-            }),
+            Self::Rss(source) if source.links.is_empty() => Err(rejected(
+                source_path,
+                "RSS source must include at least one link",
+            )),
             Self::Web(_) | Self::News(_) | Self::X(_) | Self::Rss(_) => Ok(()),
         }
     }
@@ -665,91 +660,50 @@ impl Serialize for SearchSource {
         S: Serializer,
     {
         match self {
-            SearchSource::Web(source) => {
-                let mut field_count = 1;
-                if source.country.is_some() {
-                    field_count += 1;
-                }
-                if source.allowed_websites.is_some() {
-                    field_count += 1;
-                }
-                if source.excluded_websites.is_some() {
-                    field_count += 1;
-                }
-                if source.safe_search.is_some() {
-                    field_count += 1;
-                }
-
-                let mut map = serializer.serialize_map(Some(field_count))?;
-                map.serialize_entry("type", "web")?;
-                if let Some(country) = &source.country {
-                    map.serialize_entry("country", country)?;
-                }
-                if let Some(allowed_websites) = &source.allowed_websites {
-                    map.serialize_entry("allowedWebsites", allowed_websites)?;
-                }
-                if let Some(excluded_websites) = &source.excluded_websites {
-                    map.serialize_entry("excludedWebsites", excluded_websites)?;
-                }
-                if let Some(safe_search) = source.safe_search {
-                    map.serialize_entry("safeSearch", &safe_search)?;
-                }
-                map.end()
-            }
-            SearchSource::News(source) => {
-                let mut field_count = 1;
-                if source.country.is_some() {
-                    field_count += 1;
-                }
-                if source.excluded_websites.is_some() {
-                    field_count += 1;
-                }
-                if source.safe_search.is_some() {
-                    field_count += 1;
-                }
-
-                let mut map = serializer.serialize_map(Some(field_count))?;
-                map.serialize_entry("type", "news")?;
-                if let Some(country) = &source.country {
-                    map.serialize_entry("country", country)?;
-                }
-                if let Some(excluded_websites) = &source.excluded_websites {
-                    map.serialize_entry("excludedWebsites", excluded_websites)?;
-                }
-                if let Some(safe_search) = source.safe_search {
-                    map.serialize_entry("safeSearch", &safe_search)?;
-                }
-                map.end()
-            }
+            SearchSource::Web(source) => serialize_web_or_news(
+                serializer,
+                "web",
+                source.country.as_ref(),
+                source.allowed_websites.as_ref(),
+                source.excluded_websites.as_ref(),
+                source.safe_search,
+            ),
+            SearchSource::News(source) => serialize_web_or_news(
+                serializer,
+                "news",
+                source.country.as_ref(),
+                None,
+                source.excluded_websites.as_ref(),
+                source.safe_search,
+            ),
             SearchSource::X(source) => {
-                let mut field_count = 1;
-                if source.excluded_x_handles.is_some() {
-                    field_count += 1;
-                }
-                if source.included_x_handles.is_some() {
-                    field_count += 1;
-                }
-                if source.post_favorite_count.is_some() {
-                    field_count += 1;
-                }
-                if source.post_view_count.is_some() {
-                    field_count += 1;
-                }
-
+                let field_count = 1
+                    + usize::from(source.excluded_x_handles.is_some())
+                    + usize::from(source.included_x_handles.is_some())
+                    + usize::from(source.post_favorite_count.is_some())
+                    + usize::from(source.post_view_count.is_some());
                 let mut map = serializer.serialize_map(Some(field_count))?;
                 map.serialize_entry("type", "x")?;
-                if let Some(excluded_x_handles) = &source.excluded_x_handles {
-                    map.serialize_entry("excludedXHandles", excluded_x_handles)?;
-                }
-                if let Some(included_x_handles) = &source.included_x_handles {
-                    map.serialize_entry("includedXHandles", included_x_handles)?;
-                }
-                if let Some(post_favorite_count) = source.post_favorite_count {
-                    map.serialize_entry("postFavoriteCount", &post_favorite_count)?;
-                }
-                if let Some(post_view_count) = source.post_view_count {
-                    map.serialize_entry("postViewCount", &post_view_count)?;
-                }
+                serialize_optional_entry(
+                    &mut map,
+                    "excludedXHandles",
+                    source.excluded_x_handles.as_ref(),
+                )?;
+                serialize_optional_entry(
+                    &mut map,
+                    "includedXHandles",
+                    source.included_x_handles.as_ref(),
+                )?;
+                serialize_optional_entry(
+                    &mut map,
+                    "postFavoriteCount",
+                    source.post_favorite_count.as_ref(),
+                )?;
+                serialize_optional_entry(
+                    &mut map,
+                    "postViewCount",
+                    source.post_view_count.as_ref(),
+                )?;
                 map.end()
             }
             SearchSource::Rss(source) => {
@@ -760,6 +714,39 @@ impl Serialize for SearchSource {
             }
         }
     }
+}
+
+fn serialize_web_or_news<S: Serializer>(
+    serializer: S,
+    kind: &'static str,
+    country: Option<&String>,
+    allowed_websites: Option<&Vec<String>>,
+    excluded_websites: Option<&Vec<String>>,
+    safe_search: Option<bool>,
+) -> Result<S::Ok, S::Error> {
+    let field_count = 1
+        + usize::from(country.is_some())
+        + usize::from(allowed_websites.is_some())
+        + usize::from(excluded_websites.is_some())
+        + usize::from(safe_search.is_some());
+    let mut map = serializer.serialize_map(Some(field_count))?;
+    map.serialize_entry("type", kind)?;
+    serialize_optional_entry(&mut map, "country", country)?;
+    serialize_optional_entry(&mut map, "allowedWebsites", allowed_websites)?;
+    serialize_optional_entry(&mut map, "excludedWebsites", excluded_websites)?;
+    serialize_optional_entry(&mut map, "safeSearch", safe_search.as_ref())?;
+    map.end()
+}
+
+fn serialize_optional_entry<M: SerializeMap, T: Serialize>(
+    map: &mut M,
+    name: &str,
+    value: Option<&T>,
+) -> Result<(), M::Error> {
+    if let Some(value) = value {
+        map.serialize_entry(name, value)?;
+    }
+    Ok(())
 }
 
 impl<'de> Deserialize<'de> for SearchSource {
@@ -844,27 +831,26 @@ fn validate_logprobs(
     logprobs: Option<bool>,
     top_logprobs: Option<u32>,
 ) -> Result<(), ProviderOptionError> {
-    if top_logprobs.is_some_and(|count| count > 8) {
-        return Err(ProviderOptionError::Rejected {
-            path: "top_logprobs".to_string(),
-            reason: "top_logprobs must be between zero and eight".to_string(),
-        });
-    }
+    validate_top_logprobs(
+        top_logprobs,
+        8,
+        "top_logprobs must be between zero and eight",
+    )?;
     if top_logprobs.is_some() && logprobs == Some(false) {
-        return Err(ProviderOptionError::Rejected {
-            path: "logprobs".to_string(),
-            reason: "logprobs cannot be false when top_logprobs is present".to_string(),
-        });
+        return Err(rejected(
+            "logprobs",
+            "logprobs cannot be false when top_logprobs is present",
+        ));
     }
     Ok(())
 }
 
 fn validate_non_empty_id(path: &str, value: Option<&str>) -> Result<(), ProviderOptionError> {
     if value.is_some_and(|value| value.trim().is_empty() || value.len() > 1024) {
-        return Err(ProviderOptionError::Rejected {
-            path: path.to_string(),
-            reason: "value must be non-empty and at most 1024 bytes".to_string(),
-        });
+        return Err(rejected(
+            path,
+            "value must be non-empty and at most 1024 bytes",
+        ));
     }
     Ok(())
 }
@@ -876,12 +862,8 @@ fn parse_optional_date(
 ) -> Result<Option<chrono::NaiveDate>, ProviderOptionError> {
     value
         .map(|value| {
-            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| {
-                ProviderOptionError::Rejected {
-                    path: format!("{path}.{field}"),
-                    reason: "date must use YYYY-MM-DD format".to_string(),
-                }
-            })
+            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .map_err(|_| rejected(format!("{path}.{field}"), "date must use YYYY-MM-DD format"))
         })
         .transpose()
 }

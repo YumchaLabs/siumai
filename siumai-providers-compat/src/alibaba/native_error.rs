@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
-
 use http::StatusCode;
-use http::header::HeaderName;
 use serde::Deserialize;
-use siumai_core::{Error, ErrorKind, PublicDiagnosticText, SensitiveResponse};
-use siumai_transport::{ResponseHeaders, TransportResponse};
+use siumai_core::{Error, ErrorKind, PublicDiagnosticText};
+use siumai_transport::TransportResponse;
+
+use crate::internal::{http::sensitive_response, media::status_error_kind};
+
+pub(crate) use crate::internal::http::nonempty_request_id as response_request_id;
 
 const ERROR_CAPTURE_BYTES: usize = 64 * 1024;
 
@@ -19,19 +20,14 @@ struct AlibabaErrorWire {
 pub(crate) fn provider_status_error(
     response: TransportResponse,
     message: &'static str,
-    classify_status: impl FnOnce(StatusCode) -> ErrorKind,
+    timeout_kind: ErrorKind,
 ) -> Error {
     let (status, headers, body) = response.into_parts();
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect::<BTreeMap<_, _>>();
+    let kind = match status {
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => timeout_kind,
+        StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::Provider,
+        _ => status_error_kind(status),
+    };
     let error_body = serde_json::from_slice::<AlibabaErrorWire>(&body).ok();
     let mut diagnostics = headers
         .diagnostics()
@@ -50,19 +46,7 @@ pub(crate) fn provider_status_error(
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
-    Error::new(classify_status(status), message)
+    Error::new(kind, message)
         .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::with_limit(
-            raw_headers,
-            body.to_vec(),
-            ERROR_CAPTURE_BYTES,
-        ))
-}
-
-pub(crate) fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    headers
-        .get(&HeaderName::from_static("x-request-id"))
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+        .with_sensitive_response(sensitive_response(&headers, &body, ERROR_CAPTURE_BYTES))
 }

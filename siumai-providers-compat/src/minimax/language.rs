@@ -6,6 +6,14 @@ use crate::anthropic_compatible::{
     MessagesRequestPolicy, MessagesRequestProjection, MessagesRequestProjectionContext,
     MessagesRequestRequirements, ProjectedMessagesRequest,
 };
+use crate::internal::compat_delegate::chat_and_responses_profile;
+use crate::internal::language_codec::{
+    chat_call, has_extended_messages_options, invalid, media_parts, responses_call,
+};
+use crate::internal::support::{
+    chat_and_responses_scopes, language_model_profile, protocol_evidence, scope as support_scope,
+    verified_profile as build_verified_profile,
+};
 use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
@@ -13,23 +21,21 @@ use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProf
 use chrono::NaiveDate;
 use serde_json::Value;
 use siumai_core::{
-    ApiModeId, ApiStability, CatalogError, ContentPart, Error, ErrorKind, InvalidId,
-    LanguageRequest, MessageRole, ModelCatalog, ModelFamily, ModelId, ModelLifecycle,
-    ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError, ProfileId,
-    ProtocolContractId, ProtocolId, ProviderId, ProviderProfile, ReplayDomain, SupportScope,
-    ToolChoice, VerificationDate, VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim,
+    ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, MessageRole,
+    ModelCatalog, ModelFamily, ModelId, ModelLifecycle, ModelProfile, PlatformId, ProfileError,
+    ProfileId, ProviderId, ReplayDomain, SupportScope, ToolChoice, VerificationDate,
+    VerificationEvidence, VerifiedFidelity,
 };
 use siumai_protocol_anthropic::messages::{
     API_MODE_ID as MESSAGES_API_MODE_ID, CacheControlWireStyle, MessagesEncodingRules,
     PROTOCOL_ID as MESSAGES_PROTOCOL_ID, TemperatureEncodingRule, ThinkingConfig,
 };
 use siumai_protocol_openai::chat_completions::{
-    API_MODE_ID as CHAT_API_MODE_ID, ChatCompletionsDialect, ChatCompletionsStreamEndPolicy,
-    DialectError, MaxOutputTokensField, PROTOCOL_ID as CHAT_PROTOCOL_ID, WireFieldName,
+    ChatCompletionsDialect, ChatCompletionsStreamEndPolicy, DialectError, MaxOutputTokensField,
+    WireFieldName,
 };
 use siumai_protocol_openai::responses::{
-    API_MODE_ID as RESPONSES_API_MODE_ID, OPENAI_RESPONSES_PROTOCOL, RequestEncodingOptions,
-    ResponsesMediaDialect, ResponsesWireDialect,
+    RequestEncodingOptions, ResponsesMediaDialect, ResponsesWireDialect,
     encode_request_with_options as encode_responses_request,
 };
 use siumai_transport::{EndpointConfig, RequestHeaders};
@@ -37,7 +43,9 @@ use thiserror::Error as ThisError;
 
 use crate::minimax::MinimaxAnnotationResolver;
 use crate::minimax::models::{ALL_LANGUAGE, MINIMAX_M3_1_FLASH, MODEL_CATALOG_VERIFIED_ON};
-use crate::minimax::options::{MINIMAX_MESSAGES_SERVICE_TIER_OPTION, MinimaxResponsesReasoning};
+use crate::minimax::options::{
+    MINIMAX_MESSAGES_SERVICE_TIER_OPTION, MinimaxResponsesReasoning, MinimaxThinking,
+};
 
 pub(crate) const PROVIDER_ID: &str = "minimax";
 pub(crate) const PLATFORM_ID: &str = "minimax-api";
@@ -100,16 +108,13 @@ pub(crate) fn openai_profile(
         .with_max_output_tokens_field(MaxOutputTokensField::MaxCompletionTokens)
         .with_stream_usage(true)
         .with_stream_end_policy(ChatCompletionsStreamEndPolicy::DoneOrCleanEofAfterFinishReason);
-    let profile = if verified_endpoint {
-        verified_openai_profile(provider, endpoint, dialect)?.with_replay_domain(replay_domain)?
-    } else {
-        OpenAiCompatibleProfile::custom_chat_and_responses(
-            provider,
-            endpoint,
-            replay_domain,
-            dialect,
-        )?
-    };
+    let profile = chat_and_responses_profile(
+        provider,
+        endpoint,
+        replay_domain,
+        dialect,
+        verified_endpoint.then_some(verified_openai_profile),
+    )?;
     Ok(profile
         .with_tool_suppression(true)
         .with_chat_codec_policy(Arc::new(MinimaxChatPolicy { reasoning_details }))
@@ -125,6 +130,7 @@ fn verified_messages_profile(
     let scope = support_scope(
         provider,
         platform,
+        ModelFamily::Language,
         MESSAGES_PROTOCOL_ID,
         MESSAGES_API_MODE_ID,
     )?;
@@ -135,14 +141,11 @@ fn verified_messages_profile(
             .map(|model| model_profile(model, &scope, &evidence))
             .collect::<Result<Vec<_>, _>>()?,
     )?;
-    let provider_profile = ProviderProfile::verified(
+    let provider_profile = build_verified_profile(
         ProfileId::new(MESSAGES_PROFILE_ID)?,
-        vec![VerifiedSupportClaim::new(
-            scope,
-            VerifiedFidelity::Compatible,
-            ApiStability::Stable,
-            evidence,
-        )],
+        VerifiedFidelity::Compatible,
+        ApiStability::Stable,
+        [(scope, evidence)],
         catalog,
     )?;
     Ok(AnthropicCompatibleProfile::verified(
@@ -154,22 +157,9 @@ fn verified_messages_profile(
 
 fn verified_openai_profile(
     provider: ProviderId,
-    endpoint: EndpointConfig,
-    dialect: ChatCompletionsDialect,
-) -> Result<OpenAiCompatibleProfile, MinimaxLanguageProfileError> {
+) -> Result<siumai_core::ProviderProfile, MinimaxLanguageProfileError> {
     let platform = PlatformId::new(PLATFORM_ID)?;
-    let chat_scope = support_scope(
-        provider.clone(),
-        platform.clone(),
-        CHAT_PROTOCOL_ID,
-        CHAT_API_MODE_ID,
-    )?;
-    let responses_scope = support_scope(
-        provider,
-        platform,
-        OPENAI_RESPONSES_PROTOCOL,
-        RESPONSES_API_MODE_ID,
-    )?;
+    let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
     let chat_evidence = evidence_on(CHAT_SOURCE, CHAT_VERIFIED_ON, "minimax-openai-chat-2026-09")?;
     let responses_evidence = evidence(RESPONSES_SOURCE, "minimax-responses-2026-08")?;
     let mut profiles = Vec::with_capacity(ALL_LANGUAGE.len() * 2);
@@ -177,44 +167,16 @@ fn verified_openai_profile(
         profiles.push(model_profile(model, &chat_scope, &chat_evidence)?);
         profiles.push(model_profile(model, &responses_scope, &responses_evidence)?);
     }
-    let provider_profile = ProviderProfile::verified(
+    Ok(build_verified_profile(
         ProfileId::new(OPENAI_PROFILE_ID)?,
-        vec![
-            VerifiedSupportClaim::new(
-                chat_scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Experimental,
-                chat_evidence,
-            ),
-            VerifiedSupportClaim::new(
-                responses_scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Experimental,
-                responses_evidence,
-            ),
+        VerifiedFidelity::Compatible,
+        ApiStability::Experimental,
+        [
+            (chat_scope, chat_evidence),
+            (responses_scope, responses_evidence),
         ],
         ModelCatalog::new(profiles)?,
-    )?;
-    Ok(OpenAiCompatibleProfile::verified_chat_and_responses(
-        provider_profile,
-        endpoint,
-        dialect,
     )?)
-}
-
-fn support_scope(
-    provider: ProviderId,
-    platform: PlatformId,
-    protocol: &str,
-    api_mode: &str,
-) -> Result<SupportScope, InvalidId> {
-    Ok(SupportScope::new(
-        provider,
-        platform,
-        ModelFamily::Language,
-        ProtocolId::new(protocol)?,
-        ApiModeId::new(api_mode)?,
-    ))
 }
 
 fn evidence(
@@ -233,11 +195,7 @@ fn evidence_on(
         NaiveDate::parse_from_str(verified_on, "%Y-%m-%d")
             .map_err(MinimaxLanguageProfileError::VerificationDate)?,
     );
-    Ok(VerificationEvidence::new(
-        OfficialSource::new(source)?,
-        verified_at,
-        ProtocolContractId::new(contract)?,
-    ))
+    protocol_evidence::<MinimaxLanguageProfileError>(source, verified_at, contract)
 }
 
 fn model_profile(
@@ -254,13 +212,7 @@ fn model_profile(
     } else {
         evidence.clone()
     };
-    Ok(ModelProfile::new(
-        ModelId::new(model)?,
-        scope.clone(),
-        [ModelOperation::Generate, ModelOperation::Stream],
-        ModelLifecycle::Active,
-        evidence,
-    )?)
+    language_model_profile(model, scope, ModelLifecycle::Active, evidence)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -331,14 +283,7 @@ impl MessagesRequestPolicy for MinimaxMessagesPolicy {
                 "Anthropic service-tier preferences are not MiniMax service tiers",
             ));
         }
-        if options.task_budget().is_some()
-            || options.cache_control().is_some()
-            || options.speed().is_some()
-            || options.inference_geo().is_some()
-            || options.container().is_some()
-            || options.context_management().is_some()
-            || options.mcp_servers().is_some()
-        {
+        if has_extended_messages_options(options) {
             return Err(unsupported(
                 "MiniMax Messages does not support Anthropic request controls",
             ));
@@ -406,14 +351,7 @@ impl ChatCodecPolicy for MinimaxChatPolicy {
                 )
                 .with_source(source)
             })?;
-        Ok(PreparedChatCall {
-            request,
-            dialect,
-            extra,
-            headers: RequestHeaders::new(),
-            prompt_cache_resolver: None,
-            warnings: Vec::new(),
-        })
+        Ok(chat_call(request, dialect, extra))
     }
 }
 
@@ -448,14 +386,7 @@ impl ResponsesCodecPolicy for MinimaxResponsesPolicy {
         }
         validate_tool_choice(request.tool_choice.as_ref(), true)?;
         validate_openai_extra(&extra, true)?;
-        Ok(PreparedResponsesCall {
-            request,
-            extra,
-            headers: RequestHeaders::new(),
-            native_tools: Vec::new(),
-            function_tools: BTreeMap::new(),
-            warnings: Vec::new(),
-        })
+        Ok(responses_call(request, extra, Vec::new()))
     }
 
     fn encode_request(
@@ -528,15 +459,7 @@ fn validate_common_request(request: &LanguageRequest) -> Result<(), Error> {
             "MiniMax language APIs do not support developer messages",
         ));
     }
-    for media in request.messages.iter().flat_map(|message| {
-        message
-            .content()
-            .iter()
-            .filter_map(|part| match part.content() {
-                ContentPart::Media(media) => Some(media),
-                _ => None,
-            })
-    }) {
+    for media in media_parts(request) {
         if !media.media_type.starts_with("image/") && !media.media_type.starts_with("video/") {
             return Err(unsupported(
                 "MiniMax language APIs accept image or video media input only",
@@ -571,19 +494,18 @@ fn validate_openai_extra(extra: &BTreeMap<String, Value>, responses: bool) -> Re
     for (name, value) in extra {
         match name.as_str() {
             "thinking" if !responses => {
-                serde_json::from_value::<crate::minimax::options::MinimaxThinking>(value.clone())
-                    .map_err(|source| invalid_source("invalid MiniMax thinking option", source))?;
+                serde_json::from_value::<MinimaxThinking>(value.clone()).map_err(|source| {
+                    invalid("invalid MiniMax thinking option").with_source(source)
+                })?;
             }
             "reasoning" if responses => {
-                let reasoning = serde_json::from_value::<
-                    crate::minimax::options::MinimaxResponsesReasoning,
-                >(value.clone())
-                .map_err(|source| invalid_source("invalid MiniMax reasoning option", source))?;
-                let _ = reasoning;
+                serde_json::from_value::<MinimaxResponsesReasoning>(value.clone()).map_err(
+                    |source| invalid("invalid MiniMax reasoning option").with_source(source),
+                )?;
             }
             "service_tier" => validate_service_tier(value)?,
-            "prompt_cache_key" if responses => validate_string(value, "prompt_cache_key")?,
-            "metadata" if responses => validate_string_map(value, "metadata")?,
+            "prompt_cache_key" if responses => validate_cache_key(value)?,
+            "metadata" if responses => validate_metadata(value)?,
             _ => {
                 return Err(unsupported(
                     "MiniMax accepts only typed, mode-specific provider options",
@@ -602,23 +524,21 @@ fn validate_service_tier(value: &Value) -> Result<(), Error> {
     }
 }
 
-fn validate_string(value: &Value, field: &'static str) -> Result<(), Error> {
+fn validate_cache_key(value: &Value) -> Result<(), Error> {
     if value.as_str().is_some_and(|value| !value.is_empty()) {
         Ok(())
     } else {
-        Err(invalid(match field {
-            "prompt_cache_key" => "MiniMax prompt_cache_key must be a non-empty string",
-            _ => "MiniMax option must be a non-empty string",
-        }))
+        Err(invalid(
+            "MiniMax prompt_cache_key must be a non-empty string",
+        ))
     }
 }
 
-fn validate_string_map(value: &Value, field: &'static str) -> Result<(), Error> {
+fn validate_metadata(value: &Value) -> Result<(), Error> {
     let Some(object) = value.as_object() else {
-        return Err(invalid(match field {
-            "metadata" => "MiniMax metadata must be a string-to-string object",
-            _ => "MiniMax option must be an object",
-        }));
+        return Err(invalid(
+            "MiniMax metadata must be a string-to-string object",
+        ));
     };
     if object.values().all(Value::is_string) {
         Ok(())
@@ -627,16 +547,8 @@ fn validate_string_map(value: &Value, field: &'static str) -> Result<(), Error> 
     }
 }
 
-fn invalid(message: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidInput, message)
-}
-
 fn unsupported(message: &'static str) -> Error {
     Error::new(ErrorKind::Unsupported, message)
-}
-
-fn invalid_source(message: &'static str, source: serde_json::Error) -> Error {
-    Error::new(ErrorKind::InvalidInput, message).with_source(source)
 }
 
 #[derive(Debug, ThisError)]

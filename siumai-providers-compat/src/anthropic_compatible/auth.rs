@@ -1,17 +1,29 @@
 use std::fmt;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use http::header::{AUTHORIZATION, HeaderName};
 use secrecy::{ExposeSecret, SecretString};
-use siumai_core::{Error, ErrorKind};
-use siumai_transport::{
-    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, NoAuth, RequestBuildError,
-};
+use siumai_core::ErrorKind;
+use siumai_transport::{AuthApplier, NoAuth};
 use thiserror::Error as ThisError;
 
-const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
-const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+use crate::internal::auth::{HeaderAuth, valid_compatible_secret};
+
+const API_KEY_HEADER: HeaderAuth = HeaderAuth {
+    name: HeaderName::from_static("x-api-key"),
+    prefix: "",
+    encoding_error: "credential could not be encoded as a request header",
+    conflict_kind: ErrorKind::Configuration,
+    conflict_error: "credential header conflicts with the transport contract",
+};
+
+const BEARER_HEADER: HeaderAuth = HeaderAuth {
+    name: AUTHORIZATION,
+    prefix: "Bearer ",
+    encoding_error: "credential could not be encoded as a request header",
+    conflict_kind: ErrorKind::Configuration,
+    conflict_error: "credential header conflicts with the transport contract",
+};
 
 /// Explicit authentication strategy for one compatible endpoint.
 #[derive(Clone)]
@@ -36,21 +48,19 @@ impl AnthropicCompatibleCredential {
 
     pub(crate) fn validate(&self) -> Result<(), CredentialError> {
         match self {
-            Self::ApiKey(value) | Self::Bearer(value) => validate_secret(value.expose_secret()),
+            Self::ApiKey(value) | Self::Bearer(value) => {
+                valid_compatible_secret(value.expose_secret())
+                    .then_some(())
+                    .ok_or(CredentialError)
+            }
             Self::Unauthenticated => Ok(()),
         }
     }
 
     pub(crate) fn into_auth(self) -> Arc<dyn AuthApplier> {
         match self {
-            Self::ApiKey(value) => Arc::new(StaticHeaderAuth {
-                scheme: StaticAuthScheme::ApiKey,
-                value,
-            }),
-            Self::Bearer(value) => Arc::new(StaticHeaderAuth {
-                scheme: StaticAuthScheme::Bearer,
-                value,
-            }),
+            Self::ApiKey(value) => API_KEY_HEADER.into_applier(value),
+            Self::Bearer(value) => BEARER_HEADER.into_applier(value),
             Self::Unauthenticated => Arc::new(NoAuth),
         }
     }
@@ -66,74 +76,6 @@ impl fmt::Debug for AnthropicCompatibleCredential {
                 Self::Unauthenticated => "Unauthenticated",
             })
             .finish()
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum StaticAuthScheme {
-    ApiKey,
-    Bearer,
-}
-
-struct StaticHeaderAuth {
-    scheme: StaticAuthScheme,
-    value: SecretString,
-}
-
-impl fmt::Debug for StaticHeaderAuth {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("StaticHeaderAuth")
-            .field("scheme", &self.scheme)
-            .field("value", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[async_trait]
-impl AuthApplier for StaticHeaderAuth {
-    async fn apply(
-        &self,
-        _context: AuthContext<'_>,
-        _refresh: AuthRefresh,
-    ) -> Result<CredentialPatch, Error> {
-        let value = match self.scheme {
-            StaticAuthScheme::ApiKey => HeaderValue::from_str(self.value.expose_secret()),
-            StaticAuthScheme::Bearer => {
-                HeaderValue::from_str(&format!("Bearer {}", self.value.expose_secret()))
-            }
-        }
-        .map_err(|source| {
-            Error::new(
-                ErrorKind::Authentication,
-                "credential could not be encoded as a request header",
-            )
-            .with_source(source)
-        })?;
-        let name = match self.scheme {
-            StaticAuthScheme::ApiKey => X_API_KEY,
-            StaticAuthScheme::Bearer => AUTHORIZATION,
-        };
-        CredentialPatch::new()
-            .try_insert(name, value)
-            .map_err(request_build_error)
-    }
-}
-
-fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::Configuration,
-        "credential header conflicts with the transport contract",
-    )
-    .with_source(source)
-}
-
-fn validate_secret(value: &str) -> Result<(), CredentialError> {
-    if value.is_empty() || value.len() > MAX_CREDENTIAL_BYTES || value.chars().any(char::is_control)
-    {
-        Err(CredentialError)
-    } else {
-        Ok(())
     }
 }
 

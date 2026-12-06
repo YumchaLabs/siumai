@@ -6,17 +6,22 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use serde_json::Value;
 use siumai_core::{
-    ApiModeId, ApiStability, ContentPart, Error, ErrorKind, LanguageRequest, MediaData,
-    MessageRole, ModelCatalog, ModelFamily, ModelId, ModelLifecycle, ModelOperation, ModelProfile,
-    OfficialSource, PlatformId, ProfileId, ProtocolContractId, ProtocolId, ProviderId,
-    ProviderProfile, ReplayDomain, SupportScope, TypedProviderOptions, VerificationDate,
-    VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim,
+    ApiStability, ContentPart, Error, LanguageRequest, MediaData, Message, ModelCatalog,
+    ModelFamily, ModelId, ModelLifecycle, PlatformId, ProfileId, ProviderId, ProviderProfile,
+    ReplayDomain, VerificationDate, VerifiedFidelity,
 };
 use siumai_protocol_openai::chat_completions::{
     API_MODE_ID, ChatCompletionsDialect, MaxOutputTokensField, PROTOCOL_ID, WireFieldName,
 };
 use siumai_transport::EndpointConfig;
 
+use crate::internal::language_codec::{
+    AssistantPrefill, chat_call, invalid, media_parts, parse_options,
+};
+use crate::internal::support::{
+    language_model_profile, protocol_evidence, scope as support_scope,
+    verified_profile as build_verified_profile,
+};
 use crate::openai_compatible::OpenAiCompatibleProfile;
 use crate::openai_compatible::extension::v1::{ChatCodecPolicy, PreparedChatCall};
 
@@ -86,33 +91,27 @@ pub(crate) fn profile(
 }
 
 fn verified_profile() -> Result<ProviderProfile, MoonshotConfigError> {
-    let scope = SupportScope::new(
+    let scope = support_scope(
         ProviderId::new(PROVIDER_ID)?,
         PlatformId::new(PLATFORM_ID)?,
         ModelFamily::Language,
-        ProtocolId::new(PROTOCOL_ID)?,
-        ApiModeId::new(API_MODE_ID)?,
-    );
+        PROTOCOL_ID,
+        API_MODE_ID,
+    )?;
     let verified_at = VerificationDate::new(NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")?);
-    let claim_evidence = VerificationEvidence::new(
-        OfficialSource::new(OFFICIAL_SOURCE)?,
+    let claim_evidence = protocol_evidence::<MoonshotConfigError>(
+        OFFICIAL_SOURCE,
         verified_at,
-        ProtocolContractId::new("moonshotai-kimi-openai-chat-2026-08")?,
-    );
-    let model_evidence = VerificationEvidence::new(
-        OfficialSource::new(MODEL_SOURCE)?,
+        "moonshotai-kimi-openai-chat-2026-08",
+    )?;
+    let model_evidence = protocol_evidence::<MoonshotConfigError>(
+        MODEL_SOURCE,
         verified_at,
-        ProtocolContractId::new("moonshotai-kimi-model-lifecycle-2026-08")?,
-    );
+        "moonshotai-kimi-model-lifecycle-2026-08",
+    )?;
     let replacement = ModelId::new(KIMI_K3)?;
     let model = |id: &str, lifecycle: ModelLifecycle| -> Result<_, MoonshotConfigError> {
-        Ok(ModelProfile::new(
-            ModelId::new(id)?,
-            scope.clone(),
-            [ModelOperation::Generate, ModelOperation::Stream],
-            lifecycle,
-            model_evidence.clone(),
-        )?)
+        language_model_profile(id, &scope, lifecycle, model_evidence.clone())
     };
     let mut models = vec![
         model(KIMI_K3, ModelLifecycle::Active)?,
@@ -145,14 +144,11 @@ fn verified_profile() -> Result<ProviderProfile, MoonshotConfigError> {
             },
         )?);
     }
-    Ok(ProviderProfile::verified(
+    Ok(build_verified_profile(
         ProfileId::new("moonshotai-kimi")?,
-        vec![VerifiedSupportClaim::new(
-            scope,
-            VerifiedFidelity::Compatible,
-            ApiStability::Stable,
-            claim_evidence,
-        )],
+        VerifiedFidelity::Compatible,
+        ApiStability::Stable,
+        [(scope, claim_evidence)],
         ModelCatalog::new(models)?,
     )?)
 }
@@ -176,23 +172,20 @@ impl ChatCodecPolicy for KimiChatCodecPolicy {
     ) -> Result<PreparedChatCall, Error> {
         validate_api_limits(&request)?;
         validate_media_sources(&request)?;
-        kimi_partial_index(&request)?;
+        has_kimi_partial(&request)?;
         validate_schema_annotations(&request)?;
-        parse_options(&extra)?;
+        parse_options::<KimiLanguageOptions>(
+            &extra,
+            "Kimi provider options have an invalid wire shape",
+            "Kimi provider options are invalid",
+        )?;
         let dialect = dialect
             .with_video_input(true)
             .with_reasoning_input_field(self.reasoning.clone())
             .with_reasoning_output_field(self.reasoning.clone())
             .with_function_tool_strict(true);
 
-        Ok(PreparedChatCall {
-            request,
-            dialect,
-            extra,
-            headers: siumai_transport::RequestHeaders::new(),
-            prompt_cache_resolver: None,
-            warnings: Vec::new(),
-        })
+        Ok(chat_call(request, dialect, extra))
     }
 
     fn encode_request(
@@ -203,92 +196,36 @@ impl ChatCodecPolicy for KimiChatCodecPolicy {
         stream: bool,
     ) -> Result<Value, Error> {
         let mut body = prepared.encode(scope, model, stream)?;
-        if kimi_partial_index(&prepared.request)?.is_some() {
-            mark_kimi_partial(&mut body)?;
+        if has_kimi_partial(&prepared.request)? {
+            PARTIAL_MODE.mark(&mut body)?;
         }
         Ok(body)
     }
 }
 
-fn kimi_partial_index(request: &LanguageRequest) -> Result<Option<usize>, Error> {
-    let mut partial_index = None;
-    for (index, message) in request.messages.iter().enumerate() {
-        let annotation = message
-            .annotations()
-            .decode::<KimiAssistantPartial>()
-            .map_err(|source| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "Kimi Partial Mode annotation is invalid",
-                )
-                .with_source(source)
-            })?;
-        if annotation.is_none() {
-            continue;
-        }
-        if partial_index.replace(index).is_some() {
-            return Err(invalid(
-                "Kimi Partial Mode accepts exactly one annotated assistant message",
-            ));
-        }
-        if message.role() != MessageRole::Assistant {
-            return Err(invalid(
-                "Kimi Partial Mode must annotate an assistant message",
-            ));
-        }
-        if message.content().len() != 1
-            || !matches!(message.content()[0].content(), ContentPart::Text { text } if !text.is_empty())
-        {
-            return Err(invalid(
-                "Kimi Partial Mode requires one non-empty assistant text prefix",
-            ));
-        }
-    }
-    if partial_index.is_some_and(|index| index + 1 != request.messages.len()) {
-        return Err(invalid("Kimi Partial Mode must annotate the final message"));
-    }
-    Ok(partial_index)
+const PARTIAL_MODE: AssistantPrefill = AssistantPrefill {
+    wire_flag: "partial",
+    invalid_annotation: "Kimi Partial Mode annotation is invalid",
+    duplicate: "Kimi Partial Mode accepts exactly one annotated assistant message",
+    wrong_role: "Kimi Partial Mode must annotate an assistant message",
+    not_final: "Kimi Partial Mode must annotate the final message",
+    missing_wire_message: "Kimi Chat encoding omitted the final Partial Mode message",
+    wrong_wire_role: "Kimi Chat encoding changed the Partial Mode message role",
+};
+
+fn has_kimi_partial(request: &LanguageRequest) -> Result<bool, Error> {
+    PARTIAL_MODE.validate::<KimiAssistantPartial>(request, validate_partial_content)
 }
 
-fn mark_kimi_partial(body: &mut Value) -> Result<(), Error> {
-    let message = body
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .and_then(|messages| messages.last_mut())
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::Internal,
-                "Kimi Chat encoding omitted the final Partial Mode message",
-            )
-        })?;
-    if message.get("role").and_then(Value::as_str) != Some("assistant") {
-        return Err(Error::new(
-            ErrorKind::Internal,
-            "Kimi Chat encoding changed the Partial Mode message role",
-        ));
+fn validate_partial_content(message: &Message) -> Result<(), Error> {
+    if matches!(message.content(), [part] if matches!(part.content(), ContentPart::Text { text } if !text.is_empty()))
+    {
+        Ok(())
+    } else {
+        Err(invalid(
+            "Kimi Partial Mode requires one non-empty assistant text prefix",
+        ))
     }
-    message.insert("partial".to_string(), Value::Bool(true));
-    Ok(())
-}
-
-fn parse_options(extra: &BTreeMap<String, Value>) -> Result<KimiLanguageOptions, Error> {
-    let object = extra
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    let options: KimiLanguageOptions =
-        serde_json::from_value(Value::Object(object)).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "Kimi provider options have an invalid wire shape",
-            )
-            .with_source(source)
-        })?;
-    options.validate().map_err(|source| {
-        Error::new(ErrorKind::InvalidInput, "Kimi provider options are invalid").with_source(source)
-    })?;
-    Ok(options)
 }
 
 fn validate_api_limits(request: &LanguageRequest) -> Result<(), Error> {
@@ -352,15 +289,7 @@ fn is_valid_kimi_tool_name(name: &str) -> bool {
 }
 
 fn validate_media_sources(request: &LanguageRequest) -> Result<(), Error> {
-    for media in request.messages.iter().flat_map(|message| {
-        message
-            .content()
-            .iter()
-            .filter_map(|part| match part.content() {
-                ContentPart::Media(media) => Some(media),
-                _ => None,
-            })
-    }) {
+    for media in media_parts(request) {
         if let MediaData::Url(url) = &media.data
             && !url.starts_with("data:")
             && !url.starts_with("ms://")
@@ -390,8 +319,4 @@ fn validate_schema_annotations(request: &LanguageRequest) -> Result<(), Error> {
         ));
     }
     Ok(())
-}
-
-fn invalid(message: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidInput, message)
 }

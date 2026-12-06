@@ -3,12 +3,11 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use http::{Method, Uri};
-use serde::de::{self, Visitor};
+use http::Uri;
+use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use siumai_core::{CallOptions, Error, ErrorKind, ModelId};
-use siumai_transport::{ReplaySafety, RequestBody};
 use thiserror::Error as ThisError;
 
 use crate::minimax::models::speech::{
@@ -17,16 +16,31 @@ use crate::minimax::models::speech::{
 #[cfg(test)]
 use crate::minimax::models::speech::{SPEECH_2_8_HD, SPEECH_2_8_TURBO};
 
-use super::common::{BaseResponse, NativeResponseEnvelope, NativeRuntime, execute_json, target};
+use super::common::{
+    BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
+};
 use super::files::MinimaxFileId;
+use super::id::PositiveIdCodec;
+use super::media::decode_hex_audio;
+use super::validation::{
+    invalid_input, is_bounded_control_free, is_bounded_nonblank, is_bounded_trimmed,
+    protocol_error, protocol_violation, validated_model_id,
+};
 
 const SYNTHESIS_TARGET: &str = "v1/t2a_v2";
 const ASYNC_SUBMIT_TARGET: &str = "v1/t2a_async_v2";
 const ASYNC_QUERY_TARGET: &str = "v1/query/t2a_async_query_v2";
-const SYNCHRONOUS_TEXT_LIMIT: usize = 9_999;
+pub(in crate::minimax) const SYNCHRONOUS_TEXT_LIMIT: usize = 9_999;
 const ASYNC_TEXT_LIMIT: usize = 50_000;
 const MAX_PRONUNCIATION_RULES: usize = 1_024;
 const MAX_PRONUNCIATION_RULE_BYTES: usize = 4_096;
+const SPEECH_TASK_ID_CODEC: PositiveIdCodec<MinimaxSpeechTaskIdError> = PositiveIdCodec {
+    expectation: "a positive signed 64-bit MiniMax speech task identifier",
+    zero: MinimaxSpeechTaskIdError::Zero,
+    out_of_range: MinimaxSpeechTaskIdError::OutOfRange,
+    invalid_decimal: MinimaxSpeechTaskIdError::InvalidDecimal,
+};
+const SPEECH_REQUEST_ENCODING_ERROR: &str = "MiniMax speech request could not be encoded";
 
 /// Official MiniMax synchronous Speech API reference used by this module.
 pub const SPEECH_HTTP_API_SOURCE: &str =
@@ -71,11 +85,7 @@ pub struct MinimaxVoiceId(String);
 impl MinimaxVoiceId {
     pub fn new(value: impl Into<String>) -> Result<Self, MinimaxSpeechValueError> {
         let value = value.into();
-        if value.trim().is_empty()
-            || value != value.trim()
-            || value.len() > 2_048
-            || value.chars().any(char::is_control)
-        {
+        if !is_bounded_trimmed(&value, 2_048) {
             return Err(MinimaxSpeechValueError::InvalidVoiceId);
         }
         Ok(Self(value))
@@ -278,11 +288,7 @@ pub struct MinimaxLanguageBoost(String);
 impl MinimaxLanguageBoost {
     pub fn new(value: impl Into<String>) -> Result<Self, MinimaxSpeechValueError> {
         let value = value.into();
-        if value.trim().is_empty()
-            || value != value.trim()
-            || value.len() > 256
-            || value.chars().any(char::is_control)
-        {
+        if !is_bounded_trimmed(&value, 256) {
             return Err(MinimaxSpeechValueError::InvalidLanguageBoost);
         }
         Ok(Self(value))
@@ -334,11 +340,10 @@ impl MinimaxPronunciationDictionary {
         if rules.len() > MAX_PRONUNCIATION_RULES {
             return Err(MinimaxSpeechValueError::TooManyPronunciationRules);
         }
-        if rules.iter().any(|rule| {
-            rule.trim().is_empty()
-                || rule.len() > MAX_PRONUNCIATION_RULE_BYTES
-                || rule.chars().any(char::is_control)
-        }) {
+        if rules
+            .iter()
+            .any(|rule| !is_bounded_nonblank(rule, MAX_PRONUNCIATION_RULE_BYTES))
+        {
             return Err(MinimaxSpeechValueError::InvalidPronunciationRule);
         }
         Ok(Self { rules })
@@ -659,6 +664,37 @@ pub enum MinimaxSubtitleGranularity {
     Word,
 }
 
+#[derive(Clone, PartialEq)]
+struct SpeechSettings {
+    model: ModelId,
+    voice: MinimaxVoiceSettings,
+    audio: MinimaxSpeechAudioSettings,
+    pronunciation: Option<MinimaxPronunciationDictionary>,
+    language_boost: Option<MinimaxLanguageBoost>,
+    voice_effects: Option<MinimaxVoiceEffects>,
+    latex_read: Option<bool>,
+}
+
+impl SpeechSettings {
+    fn new(model: impl Into<String>, voice: MinimaxVoiceSettings) -> Result<Self, Error> {
+        Ok(Self {
+            model: validated_model_id(model, "MiniMax speech model identifier is invalid")?,
+            voice,
+            audio: MinimaxSpeechAudioSettings::default(),
+            pronunciation: None,
+            language_boost: None,
+            voice_effects: None,
+            latex_read: None,
+        })
+    }
+
+    fn validate(&self, operation: SpeechOperation) -> Result<(), Error> {
+        validate_voice_for_model(&self.model, &self.voice)?;
+        validate_latex_language(self.latex_read, self.language_boost.as_ref())?;
+        validate_audio(&self.audio, operation, self.voice_effects.as_ref())
+    }
+}
+
 /// Buffered synchronous MiniMax speech request.
 ///
 /// This type deliberately represents `stream=false`. HTTP streaming has a
@@ -667,17 +703,11 @@ pub enum MinimaxSubtitleGranularity {
 /// buffered synthesis or the asynchronous task API below.
 #[derive(Clone, PartialEq)]
 pub struct MinimaxSpeechSynthesisRequest {
-    model: ModelId,
+    settings: SpeechSettings,
     text: String,
-    voice: MinimaxVoiceSettings,
-    audio: MinimaxSpeechAudioSettings,
     output_format: MinimaxSpeechOutputFormat,
-    pronunciation: Option<MinimaxPronunciationDictionary>,
-    language_boost: Option<MinimaxLanguageBoost>,
-    voice_effects: Option<MinimaxVoiceEffects>,
     subtitles: Option<MinimaxSubtitleGranularity>,
     text_normalization: Option<bool>,
-    latex_read: Option<bool>,
 }
 
 impl MinimaxSpeechSynthesisRequest {
@@ -687,24 +717,18 @@ impl MinimaxSpeechSynthesisRequest {
         voice: MinimaxVoiceSettings,
     ) -> Result<Self, Error> {
         let text = text.into();
-        validate_text(&text, SYNCHRONOUS_TEXT_LIMIT, "synchronous")?;
+        validate_text(&text, SYNCHRONOUS_TEXT_LIMIT)?;
         Ok(Self {
-            model: validated_model(model)?,
+            settings: SpeechSettings::new(model, voice)?,
             text,
-            voice,
-            audio: MinimaxSpeechAudioSettings::default(),
             output_format: MinimaxSpeechOutputFormat::Hex,
-            pronunciation: None,
-            language_boost: None,
-            voice_effects: None,
             subtitles: None,
             text_normalization: None,
-            latex_read: None,
         })
     }
 
     pub fn with_audio(mut self, audio: MinimaxSpeechAudioSettings) -> Self {
-        self.audio = audio;
+        self.settings.audio = audio;
         self
     }
 
@@ -714,17 +738,17 @@ impl MinimaxSpeechSynthesisRequest {
     }
 
     pub fn with_pronunciation(mut self, pronunciation: MinimaxPronunciationDictionary) -> Self {
-        self.pronunciation = Some(pronunciation);
+        self.settings.pronunciation = Some(pronunciation);
         self
     }
 
     pub fn with_language_boost(mut self, language_boost: MinimaxLanguageBoost) -> Self {
-        self.language_boost = Some(language_boost);
+        self.settings.language_boost = Some(language_boost);
         self
     }
 
     pub fn with_voice_effects(mut self, voice_effects: MinimaxVoiceEffects) -> Self {
-        self.voice_effects = (!voice_effects.is_empty()).then_some(voice_effects);
+        self.settings.voice_effects = (!voice_effects.is_empty()).then_some(voice_effects);
         self
     }
 
@@ -739,12 +763,12 @@ impl MinimaxSpeechSynthesisRequest {
     }
 
     pub fn with_latex_reading(mut self, enabled: bool) -> Self {
-        self.latex_read = Some(enabled);
+        self.settings.latex_read = Some(enabled);
         self
     }
 
     pub fn model(&self) -> &ModelId {
-        &self.model
+        &self.settings.model
     }
 
     pub fn text(&self) -> &str {
@@ -752,11 +776,11 @@ impl MinimaxSpeechSynthesisRequest {
     }
 
     pub fn voice(&self) -> &MinimaxVoiceSettings {
-        &self.voice
+        &self.settings.voice
     }
 
     pub const fn audio(&self) -> &MinimaxSpeechAudioSettings {
-        &self.audio
+        &self.settings.audio
     }
 
     pub const fn output_format(&self) -> MinimaxSpeechOutputFormat {
@@ -764,13 +788,7 @@ impl MinimaxSpeechSynthesisRequest {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        validate_voice_for_model(&self.model, &self.voice)?;
-        validate_latex_language(self.latex_read, self.language_boost.as_ref())?;
-        validate_audio(
-            &self.audio,
-            SpeechOperation::Synchronous,
-            self.voice_effects.as_ref(),
-        )
+        self.settings.validate(SpeechOperation::Synchronous)
     }
 }
 
@@ -778,17 +796,20 @@ impl fmt::Debug for MinimaxSpeechSynthesisRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MinimaxSpeechSynthesisRequest")
-            .field("model", &self.model)
+            .field("model", &self.settings.model)
             .field("text_chars", &self.text.chars().count())
-            .field("voice", &self.voice)
-            .field("audio", &self.audio)
+            .field("voice", &self.settings.voice)
+            .field("audio", &self.settings.audio)
             .field("output_format", &self.output_format)
-            .field("pronunciation_present", &self.pronunciation.is_some())
-            .field("language_boost", &self.language_boost)
-            .field("voice_effects", &self.voice_effects)
+            .field(
+                "pronunciation_present",
+                &self.settings.pronunciation.is_some(),
+            )
+            .field("language_boost", &self.settings.language_boost)
+            .field("voice_effects", &self.settings.voice_effects)
             .field("subtitles", &self.subtitles)
             .field("text_normalization", &self.text_normalization)
-            .field("latex_read", &self.latex_read)
+            .field("latex_read", &self.settings.latex_read)
             .finish()
     }
 }
@@ -808,7 +829,7 @@ enum AsyncSpeechInputKind {
 impl MinimaxAsyncSpeechInput {
     pub fn text(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
-        validate_text(&value, ASYNC_TEXT_LIMIT, "asynchronous")?;
+        validate_text(&value, ASYNC_TEXT_LIMIT)?;
         Ok(Self {
             kind: AsyncSpeechInputKind::Text(value),
         })
@@ -852,15 +873,9 @@ impl fmt::Debug for MinimaxAsyncSpeechInput {
 /// Request for `/v1/t2a_async_v2`.
 #[derive(Clone, PartialEq)]
 pub struct MinimaxAsyncSpeechRequest {
-    model: ModelId,
+    settings: SpeechSettings,
     input: MinimaxAsyncSpeechInput,
-    voice: MinimaxVoiceSettings,
-    audio: MinimaxSpeechAudioSettings,
-    pronunciation: Option<MinimaxPronunciationDictionary>,
-    language_boost: Option<MinimaxLanguageBoost>,
-    voice_effects: Option<MinimaxVoiceEffects>,
     english_normalization: Option<bool>,
-    latex_read: Option<bool>,
 }
 
 impl MinimaxAsyncSpeechRequest {
@@ -870,35 +885,29 @@ impl MinimaxAsyncSpeechRequest {
         voice: MinimaxVoiceSettings,
     ) -> Result<Self, Error> {
         Ok(Self {
-            model: validated_model(model)?,
+            settings: SpeechSettings::new(model, voice)?,
             input,
-            voice,
-            audio: MinimaxSpeechAudioSettings::default(),
-            pronunciation: None,
-            language_boost: None,
-            voice_effects: None,
             english_normalization: None,
-            latex_read: None,
         })
     }
 
     pub fn with_audio(mut self, audio: MinimaxSpeechAudioSettings) -> Self {
-        self.audio = audio;
+        self.settings.audio = audio;
         self
     }
 
     pub fn with_pronunciation(mut self, pronunciation: MinimaxPronunciationDictionary) -> Self {
-        self.pronunciation = Some(pronunciation);
+        self.settings.pronunciation = Some(pronunciation);
         self
     }
 
     pub fn with_language_boost(mut self, language_boost: MinimaxLanguageBoost) -> Self {
-        self.language_boost = Some(language_boost);
+        self.settings.language_boost = Some(language_boost);
         self
     }
 
     pub fn with_voice_effects(mut self, voice_effects: MinimaxVoiceEffects) -> Self {
-        self.voice_effects = (!voice_effects.is_empty()).then_some(voice_effects);
+        self.settings.voice_effects = (!voice_effects.is_empty()).then_some(voice_effects);
         self
     }
 
@@ -908,12 +917,12 @@ impl MinimaxAsyncSpeechRequest {
     }
 
     pub fn with_latex_reading(mut self, enabled: bool) -> Self {
-        self.latex_read = Some(enabled);
+        self.settings.latex_read = Some(enabled);
         self
     }
 
     pub fn model(&self) -> &ModelId {
-        &self.model
+        &self.settings.model
     }
 
     pub fn input(&self) -> &MinimaxAsyncSpeechInput {
@@ -921,21 +930,15 @@ impl MinimaxAsyncSpeechRequest {
     }
 
     pub fn voice(&self) -> &MinimaxVoiceSettings {
-        &self.voice
+        &self.settings.voice
     }
 
     pub const fn audio(&self) -> &MinimaxSpeechAudioSettings {
-        &self.audio
+        &self.settings.audio
     }
 
     fn validate(&self) -> Result<(), Error> {
-        validate_voice_for_model(&self.model, &self.voice)?;
-        validate_latex_language(self.latex_read, self.language_boost.as_ref())?;
-        validate_audio(
-            &self.audio,
-            SpeechOperation::Asynchronous,
-            self.voice_effects.as_ref(),
-        )
+        self.settings.validate(SpeechOperation::Asynchronous)
     }
 }
 
@@ -943,15 +946,18 @@ impl fmt::Debug for MinimaxAsyncSpeechRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MinimaxAsyncSpeechRequest")
-            .field("model", &self.model)
+            .field("model", &self.settings.model)
             .field("input", &self.input)
-            .field("voice", &self.voice)
-            .field("audio", &self.audio)
-            .field("pronunciation_present", &self.pronunciation.is_some())
-            .field("language_boost", &self.language_boost)
-            .field("voice_effects", &self.voice_effects)
+            .field("voice", &self.settings.voice)
+            .field("audio", &self.settings.audio)
+            .field(
+                "pronunciation_present",
+                &self.settings.pronunciation.is_some(),
+            )
+            .field("language_boost", &self.settings.language_boost)
+            .field("voice_effects", &self.settings.voice_effects)
             .field("english_normalization", &self.english_normalization)
-            .field("latex_read", &self.latex_read)
+            .field("latex_read", &self.settings.latex_read)
             .finish()
     }
 }
@@ -962,13 +968,7 @@ pub struct MinimaxSpeechTaskId(u64);
 
 impl MinimaxSpeechTaskId {
     pub fn new(value: u64) -> Result<Self, MinimaxSpeechTaskIdError> {
-        if value == 0 {
-            return Err(MinimaxSpeechTaskIdError::Zero);
-        }
-        if value > i64::MAX as u64 {
-            return Err(MinimaxSpeechTaskIdError::OutOfRange);
-        }
-        Ok(Self(value))
+        SPEECH_TASK_ID_CODEC.validate_unsigned(value).map(Self)
     }
 
     pub const fn get(self) -> u64 {
@@ -995,13 +995,7 @@ impl FromStr for MinimaxSpeechTaskId {
     type Err = MinimaxSpeechTaskIdError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(MinimaxSpeechTaskIdError::InvalidDecimal);
-        }
-        let value = value
-            .parse::<u64>()
-            .map_err(|_| MinimaxSpeechTaskIdError::OutOfRange)?;
-        Self::new(value)
+        SPEECH_TASK_ID_CODEC.parse(value).map(Self)
     }
 }
 
@@ -1019,40 +1013,9 @@ impl<'de> Deserialize<'de> for MinimaxSpeechTaskId {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(MinimaxSpeechTaskIdVisitor)
-    }
-}
-
-struct MinimaxSpeechTaskIdVisitor;
-
-impl Visitor<'_> for MinimaxSpeechTaskIdVisitor {
-    type Value = MinimaxSpeechTaskId;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a positive signed 64-bit MiniMax speech task identifier")
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        MinimaxSpeechTaskId::new(value).map_err(E::custom)
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        let value =
-            u64::try_from(value).map_err(|_| E::custom(MinimaxSpeechTaskIdError::OutOfRange))?;
-        MinimaxSpeechTaskId::new(value).map_err(E::custom)
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        MinimaxSpeechTaskId::from_str(value).map_err(E::custom)
+        deserializer
+            .deserialize_any(&SPEECH_TASK_ID_CODEC)
+            .map(Self)
     }
 }
 
@@ -1172,7 +1135,7 @@ impl<'de> Deserialize<'de> for MinimaxSpeechTaskStatus {
         D: Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+        if value.is_empty() || !is_bounded_control_free(&value, 128) {
             return Err(de::Error::custom(
                 "MiniMax speech task status is empty, too large, or contains control characters",
             ));
@@ -1244,18 +1207,13 @@ impl MinimaxSpeechDownloadUrl {
     }
 
     pub(crate) fn from_provider(value: String) -> Result<Self, Error> {
-        if value.len() > 16_384 || value.chars().any(char::is_control) {
-            return Err(protocol_error(
-                "MiniMax speech response returned an invalid URL",
-            ));
+        let invalid = || protocol_error("MiniMax speech response returned an invalid URL");
+        if !is_bounded_control_free(&value, 16_384) {
+            return Err(invalid());
         }
-        let uri = Uri::from_str(&value).map_err(|source| {
-            protocol_error("MiniMax speech response returned an invalid URL").with_source(source)
-        })?;
+        let uri = Uri::from_str(&value).map_err(|source| invalid().with_source(source))?;
         if !matches!(uri.scheme_str(), Some("https") | Some("http")) || uri.authority().is_none() {
-            return Err(protocol_error(
-                "MiniMax speech response returned an invalid URL",
-            ));
+            return Err(invalid());
         }
         Ok(Self(value))
     }
@@ -1391,10 +1349,10 @@ impl fmt::Debug for MinimaxSpeechInfo {
 /// Buffered synchronous speech response.
 #[derive(Clone, PartialEq)]
 pub struct MinimaxSpeechResponse {
-    output: MinimaxSpeechOutput,
+    pub(in crate::minimax) output: MinimaxSpeechOutput,
     subtitle_url: Option<MinimaxSpeechDownloadUrl>,
-    trace_id: Option<String>,
-    info: Option<MinimaxSpeechInfo>,
+    pub(in crate::minimax) trace_id: Option<String>,
+    pub(in crate::minimax) info: Option<MinimaxSpeechInfo>,
     extra: BTreeMap<String, Value>,
 }
 
@@ -1460,16 +1418,14 @@ impl MinimaxSpeech {
     ) -> Result<MinimaxSpeechResponse, Error> {
         request.validate()?;
         let output_format = request.output_format;
-        let body = request_body(&SynchronousWireRequest::from(&request), "synthesis")?;
-        let response: SynchronousEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(SYNTHESIS_TARGET)?,
-            body,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let body = json_body(
+            &SynchronousWireRequest::from(&request),
+            SPEECH_REQUEST_ENCODING_ERROR,
+        )?;
+        let response: SynchronousEnvelope = self
+            .runtime
+            .post_json(target(SYNTHESIS_TARGET)?, body, options)
+            .await?;
         response.into_response(output_format)
     }
 
@@ -1488,16 +1444,14 @@ impl MinimaxSpeech {
         options: CallOptions,
     ) -> Result<MinimaxSpeechSubmission, Error> {
         request.validate()?;
-        let body = request_body(&AsyncWireRequest::from(&request), "asynchronous synthesis")?;
-        let response: AsyncSubmissionEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(ASYNC_SUBMIT_TARGET)?,
-            body,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let body = json_body(
+            &AsyncWireRequest::from(&request),
+            SPEECH_REQUEST_ENCODING_ERROR,
+        )?;
+        let response: AsyncSubmissionEnvelope = self
+            .runtime
+            .post_json(target(ASYNC_SUBMIT_TARGET)?, body, options)
+            .await?;
         response.into_submission()
     }
 
@@ -1516,15 +1470,13 @@ impl MinimaxSpeech {
         task_id: MinimaxSpeechTaskId,
         options: CallOptions,
     ) -> Result<MinimaxSpeechTask, Error> {
-        let response: AsyncQueryEnvelope = execute_json(
-            &self.runtime,
-            Method::GET,
-            target(format!("{ASYNC_QUERY_TARGET}?task_id={task_id}"))?,
-            RequestBody::Empty,
-            ReplaySafety::SemanticallyIdempotent,
-            options,
-        )
-        .await?;
+        let response: AsyncQueryEnvelope = self
+            .runtime
+            .get_json(
+                target(format!("{ASYNC_QUERY_TARGET}?task_id={task_id}"))?,
+                options,
+            )
+            .await?;
         response.into_task(task_id)
     }
 }
@@ -1544,7 +1496,7 @@ struct SynchronousWireRequest<'a> {
     text: &'a str,
     stream: bool,
     voice_setting: VoiceWireSettings<'a>,
-    audio_setting: SynchronousAudioWireSettings,
+    audio_setting: AudioWireSettings,
     output_format: MinimaxSpeechOutputFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     pronunciation_dict: Option<&'a MinimaxPronunciationDictionary>,
@@ -1559,16 +1511,17 @@ struct SynchronousWireRequest<'a> {
 
 impl<'a> From<&'a MinimaxSpeechSynthesisRequest> for SynchronousWireRequest<'a> {
     fn from(request: &'a MinimaxSpeechSynthesisRequest) -> Self {
+        let settings = &request.settings;
         Self {
-            model: &request.model,
+            model: &settings.model,
             text: &request.text,
             stream: false,
-            voice_setting: VoiceWireSettings::synchronous(request),
-            audio_setting: SynchronousAudioWireSettings::from(&request.audio),
+            voice_setting: VoiceWireSettings::new(settings, request.text_normalization, None),
+            audio_setting: AudioWireSettings::new(&settings.audio, SpeechOperation::Synchronous),
             output_format: request.output_format,
-            pronunciation_dict: request.pronunciation.as_ref(),
-            language_boost: request.language_boost.as_ref(),
-            voice_modify: request.voice_effects.as_ref(),
+            pronunciation_dict: settings.pronunciation.as_ref(),
+            language_boost: settings.language_boost.as_ref(),
+            voice_modify: settings.voice_effects.as_ref(),
             subtitle_enable: request.subtitles.is_some(),
             subtitle_type: request.subtitles,
         }
@@ -1583,7 +1536,7 @@ struct AsyncWireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     text_file_id: Option<MinimaxFileId>,
     voice_setting: VoiceWireSettings<'a>,
-    audio_setting: AsyncAudioWireSettings,
+    audio_setting: AudioWireSettings,
     #[serde(skip_serializing_if = "Option::is_none")]
     pronunciation_dict: Option<&'a MinimaxPronunciationDictionary>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1594,19 +1547,16 @@ struct AsyncWireRequest<'a> {
 
 impl<'a> From<&'a MinimaxAsyncSpeechRequest> for AsyncWireRequest<'a> {
     fn from(request: &'a MinimaxAsyncSpeechRequest) -> Self {
-        let (text, text_file_id) = match &request.input.kind {
-            AsyncSpeechInputKind::Text(text) => (Some(text.as_str()), None),
-            AsyncSpeechInputKind::TextFile(file_id) => (None, Some(*file_id)),
-        };
+        let settings = &request.settings;
         Self {
-            model: &request.model,
-            text,
-            text_file_id,
-            voice_setting: VoiceWireSettings::asynchronous(request),
-            audio_setting: AsyncAudioWireSettings::from(&request.audio),
-            pronunciation_dict: request.pronunciation.as_ref(),
-            language_boost: request.language_boost.as_ref(),
-            voice_modify: request.voice_effects.as_ref(),
+            model: &settings.model,
+            text: request.input.as_text(),
+            text_file_id: request.input.file_id(),
+            voice_setting: VoiceWireSettings::new(settings, None, request.english_normalization),
+            audio_setting: AudioWireSettings::new(&settings.audio, SpeechOperation::Asynchronous),
+            pronunciation_dict: settings.pronunciation.as_ref(),
+            language_boost: settings.language_boost.as_ref(),
+            voice_modify: settings.voice_effects.as_ref(),
         }
     }
 }
@@ -1631,30 +1581,12 @@ struct VoiceWireSettings<'a> {
 }
 
 impl<'a> VoiceWireSettings<'a> {
-    fn synchronous(request: &'a MinimaxSpeechSynthesisRequest) -> Self {
-        Self::new(
-            &request.voice,
-            request.text_normalization,
-            None,
-            request.latex_read,
-        )
-    }
-
-    fn asynchronous(request: &'a MinimaxAsyncSpeechRequest) -> Self {
-        Self::new(
-            &request.voice,
-            None,
-            request.english_normalization,
-            request.latex_read,
-        )
-    }
-
     fn new(
-        voice: &'a MinimaxVoiceSettings,
+        settings: &'a SpeechSettings,
         text_normalization: Option<bool>,
         english_normalization: Option<bool>,
-        latex_read: Option<bool>,
     ) -> Self {
+        let voice = &settings.voice;
         Self {
             voice_id: &voice.voice_id,
             speed: voice.speed.map(MinimaxSpeechSpeed::get),
@@ -1663,36 +1595,16 @@ impl<'a> VoiceWireSettings<'a> {
             emotion: voice.emotion,
             text_normalization,
             english_normalization,
-            latex_read,
+            latex_read: settings.latex_read,
         }
     }
 }
 
 #[derive(Serialize)]
-struct SynchronousAudioWireSettings {
+struct AudioWireSettings {
     format: MinimaxSpeechAudioFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     sample_rate: Option<MinimaxSpeechSampleRate>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bitrate: Option<MinimaxSpeechBitrate>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    channel: Option<MinimaxSpeechChannels>,
-}
-
-impl From<&MinimaxSpeechAudioSettings> for SynchronousAudioWireSettings {
-    fn from(audio: &MinimaxSpeechAudioSettings) -> Self {
-        Self {
-            format: audio.format,
-            sample_rate: audio.sample_rate,
-            bitrate: audio.bitrate,
-            channel: audio.channels,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct AsyncAudioWireSettings {
-    format: MinimaxSpeechAudioFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio_sample_rate: Option<MinimaxSpeechSampleRate>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1701,11 +1613,16 @@ struct AsyncAudioWireSettings {
     channel: Option<MinimaxSpeechChannels>,
 }
 
-impl From<&MinimaxSpeechAudioSettings> for AsyncAudioWireSettings {
-    fn from(audio: &MinimaxSpeechAudioSettings) -> Self {
+impl AudioWireSettings {
+    fn new(audio: &MinimaxSpeechAudioSettings, operation: SpeechOperation) -> Self {
+        let (sample_rate, audio_sample_rate) = match operation {
+            SpeechOperation::Synchronous => (audio.sample_rate, None),
+            SpeechOperation::Asynchronous => (None, audio.sample_rate),
+        };
         Self {
             format: audio.format,
-            audio_sample_rate: audio.sample_rate,
+            sample_rate,
+            audio_sample_rate,
             bitrate: audio.bitrate,
             channel: audio.channels,
         }
@@ -1731,19 +1648,21 @@ impl SynchronousEnvelope {
         self,
         output_format: MinimaxSpeechOutputFormat,
     ) -> Result<MinimaxSpeechResponse, Error> {
-        let data = self.data.ok_or_else(|| {
-            protocol_error("MiniMax synchronous speech response omitted generated audio")
-        })?;
+        let missing_audio =
+            || protocol_error("MiniMax synchronous speech response omitted generated audio");
+        let data = self.data.ok_or_else(missing_audio)?;
         if data.status.is_some_and(|status| status != 2) {
             return Err(protocol_error(
                 "MiniMax non-streaming speech response was not complete",
             ));
         }
-        let audio = data.audio.ok_or_else(|| {
-            protocol_error("MiniMax synchronous speech response omitted generated audio")
-        })?;
+        let audio = data.audio.ok_or_else(missing_audio)?;
         let output = match output_format {
-            MinimaxSpeechOutputFormat::Hex => MinimaxSpeechOutput::Audio(decode_hex_audio(&audio)?),
+            MinimaxSpeechOutputFormat::Hex => MinimaxSpeechOutput::Audio(decode_hex_audio(
+                &audio,
+                ErrorKind::Protocol,
+                "MiniMax speech response contained invalid hexadecimal audio",
+            )?),
             MinimaxSpeechOutputFormat::Url => {
                 MinimaxSpeechOutput::Url(MinimaxSpeechDownloadUrl::from_provider(audio)?)
             }
@@ -1759,12 +1678,6 @@ impl SynchronousEnvelope {
             info: self.extra_info,
             extra: self.extra,
         })
-    }
-}
-
-impl NativeResponseEnvelope for SynchronousEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
     }
 }
 
@@ -1802,7 +1715,7 @@ impl AsyncSubmissionEnvelope {
         let task_token = self
             .task_token
             .map(|value| {
-                if value.is_empty() || value.len() > 16_384 || value.chars().any(char::is_control) {
+                if value.is_empty() || !is_bounded_control_free(&value, 16_384) {
                     Err(protocol_error(
                         "MiniMax asynchronous speech response returned an invalid task token",
                     ))
@@ -1818,12 +1731,6 @@ impl AsyncSubmissionEnvelope {
             usage_characters: self.usage_characters,
             extra: self.extra,
         })
-    }
-}
-
-impl NativeResponseEnvelope for AsyncSubmissionEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
     }
 }
 
@@ -1847,8 +1754,7 @@ impl AsyncQueryEnvelope {
             .task_id
             .ok_or_else(|| protocol_error("MiniMax speech query response omitted task_id"))?;
         if task_id != expected {
-            return Err(Error::new(
-                ErrorKind::ProtocolViolation,
+            return Err(protocol_violation(
                 "MiniMax speech query response returned a different task identifier",
             ));
         }
@@ -1869,11 +1775,7 @@ impl AsyncQueryEnvelope {
     }
 }
 
-impl NativeResponseEnvelope for AsyncQueryEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
+native_responses!(true; SynchronousEnvelope, AsyncSubmissionEnvelope, AsyncQueryEnvelope);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpeechOperation {
@@ -1881,25 +1783,11 @@ enum SpeechOperation {
     Asynchronous,
 }
 
-fn validated_model(model: impl Into<String>) -> Result<ModelId, Error> {
-    ModelId::new(model.into()).map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "MiniMax speech model identifier is invalid",
-        )
-        .with_source(source)
-    })
-}
-
-fn validate_text(text: &str, limit: usize, _operation: &'static str) -> Result<(), Error> {
-    let count = text.chars().count();
-    if count == 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "MiniMax speech input text must not be empty",
-        ));
+fn validate_text(text: &str, limit: usize) -> Result<(), Error> {
+    if text.is_empty() {
+        return Err(invalid_input("MiniMax speech input text must not be empty"));
     }
-    if count > limit {
+    if text.chars().count() > limit {
         return Err(Error::new(
             ErrorKind::LimitExceeded,
             "MiniMax speech text exceeds the provider character limit",
@@ -1914,8 +1802,7 @@ fn validate_voice_for_model(model: &ModelId, voice: &MinimaxVoiceSettings) -> Re
         Some(MinimaxSpeechEmotion::Fluent | MinimaxSpeechEmotion::Whisper)
     );
     if restricted_emotion && is_known_legacy_speech_model(model.as_str()) {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "MiniMax fluent and whisper emotion overrides are not supported by legacy speech-01 or speech-02 models",
         ));
     }
@@ -1936,8 +1823,7 @@ fn validate_latex_language(
     if latex_read == Some(true)
         && language_boost.is_some_and(|language| language.as_str() != "Chinese")
     {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "MiniMax LaTeX reading requires Chinese language boost when one is explicit",
         ));
     }
@@ -1950,8 +1836,7 @@ fn validate_audio(
     effects: Option<&MinimaxVoiceEffects>,
 ) -> Result<(), Error> {
     if audio.bitrate.is_some() && audio.format != MinimaxSpeechAudioFormat::Mp3 {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "MiniMax speech bitrate is only valid for MP3 output",
         ));
     }
@@ -1963,8 +1848,7 @@ fn validate_audio(
                 | MinimaxSpeechAudioFormat::Flac
         )
     {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "MiniMax voice effects require MP3, WAV, or FLAC output",
         ));
     }
@@ -2000,58 +1884,11 @@ fn validate_audio(
         ),
     };
     if !supported {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "MiniMax speech sample rate is incompatible with the selected operation and format",
         ));
     }
     Ok(())
-}
-
-fn request_body<T>(value: &T, _operation: &'static str) -> Result<RequestBody, Error>
-where
-    T: Serialize,
-{
-    RequestBody::json(value).map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "MiniMax speech request could not be encoded",
-        )
-        .with_source(source)
-    })
-}
-
-fn protocol_error(message: &'static str) -> Error {
-    Error::new(ErrorKind::Protocol, message)
-}
-
-fn decode_hex_audio(value: &str) -> Result<Vec<u8>, Error> {
-    if value.is_empty() || !value.len().is_multiple_of(2) {
-        return Err(protocol_error(
-            "MiniMax speech response contained invalid hexadecimal audio",
-        ));
-    }
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        let high = decode_hex_digit(pair[0]).ok_or_else(|| {
-            protocol_error("MiniMax speech response contained invalid hexadecimal audio")
-        })?;
-        let low = decode_hex_digit(pair[1]).ok_or_else(|| {
-            protocol_error("MiniMax speech response contained invalid hexadecimal audio")
-        })?;
-        decoded.push((high << 4) | low);
-    }
-    Ok(decoded)
-}
-
-const fn decode_hex_digit(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

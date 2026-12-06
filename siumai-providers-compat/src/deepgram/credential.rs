@@ -1,16 +1,14 @@
 use std::fmt;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use http::header::{AUTHORIZATION, HeaderValue};
+use http::header::AUTHORIZATION;
 use secrecy::{ExposeSecret, SecretString};
-use siumai_core::{Error, ErrorKind};
-use siumai_transport::{
-    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, NoAuth, RequestBuildError,
-};
+use siumai_core::ErrorKind;
+use siumai_transport::{AuthApplier, NoAuth};
 use thiserror::Error;
 
-const MAX_API_KEY_BYTES: usize = 16 * 1024;
+use crate::internal::auth::{HeaderAuth, MAX_CREDENTIAL_BYTES};
+use crate::internal::env;
 
 /// Authentication selected for one configured Deepgram provider.
 #[derive(Clone)]
@@ -31,9 +29,11 @@ impl DeepgramCredential {
     }
 
     pub fn from_env() -> Result<Self, DeepgramCredentialError> {
-        std::env::var("DEEPGRAM_API_KEY")
+        env::read("DEEPGRAM_API_KEY")
+            .ok()
+            .flatten()
             .map(Self::api_key)
-            .map_err(|_| DeepgramCredentialError::MissingEnvironmentVariable)
+            .ok_or(DeepgramCredentialError::MissingEnvironmentVariable)
     }
 
     pub(crate) fn validate(&self) -> Result<(), DeepgramCredentialError> {
@@ -49,7 +49,14 @@ impl DeepgramCredential {
 
     pub(crate) fn into_auth(self) -> Arc<dyn AuthApplier> {
         match self {
-            Self::ApiKey(value) => Arc::new(TokenAuth(value)),
+            Self::ApiKey(value) => HeaderAuth {
+                name: AUTHORIZATION,
+                prefix: "Token ",
+                encoding_error: "Deepgram credential could not be encoded as an authorization header",
+                conflict_kind: ErrorKind::Configuration,
+                conflict_error: "Deepgram credential conflicts with the transport contract",
+            }
+            .into_applier(value),
             Self::Unauthenticated => Arc::new(NoAuth),
         }
     }
@@ -78,48 +85,16 @@ pub enum DeepgramCredentialError {
     ApiKeyTooLarge { maximum: usize },
 }
 
-struct TokenAuth(SecretString);
-
-#[async_trait]
-impl AuthApplier for TokenAuth {
-    async fn apply(
-        &self,
-        _context: AuthContext<'_>,
-        _refresh: AuthRefresh,
-    ) -> Result<CredentialPatch, Error> {
-        let value = HeaderValue::from_str(&format!("Token {}", self.0.expose_secret())).map_err(
-            |source| {
-                Error::new(
-                    ErrorKind::Authentication,
-                    "Deepgram credential could not be encoded as an authorization header",
-                )
-                .with_source(source)
-            },
-        )?;
-        CredentialPatch::new()
-            .try_insert(AUTHORIZATION, value)
-            .map_err(request_build_error)
-    }
-}
-
 fn validate_api_key(value: &str) -> Result<(), DeepgramCredentialError> {
-    if value.len() > MAX_API_KEY_BYTES {
+    if value.len() > MAX_CREDENTIAL_BYTES {
         return Err(DeepgramCredentialError::ApiKeyTooLarge {
-            maximum: MAX_API_KEY_BYTES,
+            maximum: MAX_CREDENTIAL_BYTES,
         });
     }
     if value.is_empty() || value != value.trim() || value.chars().any(char::is_control) {
         return Err(DeepgramCredentialError::InvalidApiKey);
     }
     Ok(())
-}
-
-fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::Configuration,
-        "Deepgram credential conflicts with the transport contract",
-    )
-    .with_source(source)
 }
 
 #[cfg(test)]

@@ -4,39 +4,36 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{ACCEPT, HeaderValue};
-use http::{Method, StatusCode};
 use serde_json::Value;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelOperation, PublicDiagnosticText, ResponseDiagnostics, ResponseMetadata, SensitiveResponse,
-    SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, Usage,
+    CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    PublicDiagnosticText, ResponseDiagnostics, SpeechLimits, SpeechModel, SpeechRequest,
+    SpeechResponse,
 };
 use siumai_transport::{
-    ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
-    ResponseHeaders, TransportResponse,
+    ReplaySafety, RequestBuildError, RequestPlan, ResponseHeaders, TransportResponse,
 };
 
-use crate::deepgram::provider::DeepgramSpeechRuntime;
+use crate::internal::http::{first_header_text, sensitive_response};
+use crate::internal::media::{
+    MediaRuntime, accept_headers, buffered_speech_response, contextualize, execute, post_json,
+    status_error_kind,
+};
 
 const SPEAK_TARGET: &str = "v1/speak";
 const MAX_TEXT_CHARACTERS: usize = 2_000;
+const SENSITIVE_BODY_LIMIT: usize = 64 * 1024;
 
 /// Lightweight buffered speech model over the Deepgram Aura API.
 #[derive(Clone)]
 pub struct DeepgramSpeechModel {
-    pub(crate) runtime: Arc<DeepgramSpeechRuntime>,
+    pub(crate) runtime: Arc<MediaRuntime>,
     descriptor: ModelDescriptor,
 }
 
 impl DeepgramSpeechModel {
-    pub(crate) fn new(runtime: Arc<DeepgramSpeechRuntime>, model: ModelId) -> Self {
-        let descriptor = ModelDescriptor::from_scope(
-            runtime.scope.clone(),
-            model,
-            ModelFamily::Speech,
-            runtime.instance_id.clone(),
-        );
+    pub(crate) fn new(runtime: Arc<MediaRuntime>, model: ModelId) -> Self {
+        let descriptor = runtime.descriptor(model, ModelFamily::Speech);
         Self {
             runtime,
             descriptor,
@@ -77,50 +74,22 @@ impl DeepgramSpeechModel {
             }
             query.append_pair("speed", &speed.to_string());
         }
-        let target = RequestTarget::new(format!("{SPEAK_TARGET}?{}", query.finish()))
-            .map_err(request_build_error)?;
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("audio/*"))
-            .map_err(request_build_error)?;
+        let target = format!("{SPEAK_TARGET}?{}", query.finish());
+        let headers = accept_headers("audio/*").map_err(request_build_error)?;
         let body = serde_json::json!({ "text": request.text() });
-        let plan = RequestPlan::new(Method::POST, target)
-            .with_headers(headers)
-            .with_body(RequestBody::json(&body).map_err(request_build_error)?)
-            .with_replay_safety(ReplaySafety::Never)
-            .map_err(request_build_error)?;
+        let plan =
+            post_json(&target, headers, &body, ReplaySafety::Never).map_err(request_build_error)?;
         Ok(PreparedSpeechRequest {
             plan,
-            media_type: output.media_type.to_string(),
+            media_type: output.media_type,
             sample_rate_hz: output.sample_rate,
             model: model.to_string(),
             format: format.to_string(),
         })
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::SynthesizeSpeech),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
-    }
 }
 
-impl std::fmt::Debug for DeepgramSpeechModel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("DeepgramSpeechModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for DeepgramSpeechModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(DeepgramSpeechModel);
 
 #[async_trait]
 impl SpeechModel for DeepgramSpeechModel {
@@ -137,56 +106,34 @@ impl SpeechModel for DeepgramSpeechModel {
         call: CallOptions,
     ) -> Result<SpeechResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let prepared = self
-            .plan(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(prepared.plan, call)
+        let with_context =
+            |error| contextualize(error, ModelOperation::SynthesizeSpeech, &self.descriptor);
+        self.limits().validate(&request).map_err(with_context)?;
+        let prepared = self.plan(&request).map_err(with_context)?;
+        let response = execute(&self.runtime.transport, prepared.plan, call, response_error)
             .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(response_error(response)));
-        }
-        let attempts = response.attempts();
-        let (status, headers, audio) = response.into_parts();
-        debug_assert!(status.is_success());
-        let request_id = response_request_id(&headers);
+            .map_err(with_context)?;
         let mut provider = BTreeMap::new();
         provider.insert("model".to_string(), Value::String(prepared.model));
         provider.insert("format".to_string(), Value::String(prepared.format));
-        provider.insert("transport_attempts".to_string(), Value::from(attempts));
-        if let Some(characters) = response_header_u64(&headers, "dg-char-count") {
+        if let Some(characters) = response_header_u64(response.headers(), "dg-char-count") {
             provider.insert("input_characters".to_string(), Value::from(characters));
         }
-        let response = SpeechResponse {
-            media_type: response_media_type(&headers, &prepared.media_type),
-            audio,
-            duration_seconds: None,
-            sample_rate_hz: prepared.sample_rate_hz,
-            metadata: ResponseMetadata {
-                response_id: None,
-                request_id,
-                model: Some(self.model_id().clone()),
-            },
-            usage: Usage::default(),
-            warnings: Vec::new(),
+        buffered_speech_response(
+            response,
+            self.model_id(),
+            prepared.media_type,
+            prepared.sample_rate_hz,
+            response_request_id,
             provider,
-        };
-        response
-            .validate()
-            .map_err(|error| self.contextualize(error))?;
-        Ok(response)
+        )
+        .map_err(with_context)
     }
 }
 
 struct PreparedSpeechRequest {
     plan: RequestPlan,
-    media_type: String,
+    media_type: &'static str,
     sample_rate_hz: Option<u32>,
     model: String,
     format: String,
@@ -263,26 +210,8 @@ impl OutputFormat {
     }
 }
 
-fn response_media_type(headers: &ResponseHeaders, fallback: &str) -> String {
-    headers
-        .get(&http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(fallback)
-        .to_string()
-}
-
 fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    ["dg-request-id", "x-dg-request-id"]
-        .into_iter()
-        .find_map(|name| {
-            headers
-                .get(&http::header::HeaderName::from_static(name))
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        })
+    first_header_text(headers, &["dg-request-id", "x-dg-request-id"]).map(str::to_owned)
 }
 
 fn response_header_u64(headers: &ResponseHeaders, name: &'static str) -> Option<u64> {
@@ -294,32 +223,15 @@ fn response_header_u64(headers: &ResponseHeaders, name: &'static str) -> Option<
 
 fn response_error(response: TransportResponse) -> Error {
     let (status, headers, body) = response.into_parts();
-    let kind = match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
-        _ => ErrorKind::Provider,
-    };
     let mut diagnostics = ResponseDiagnostics::default().with_status(status.as_u16());
     if let Some(request_id) =
         response_request_id(&headers).and_then(|value| PublicDiagnosticText::new(value).ok())
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-        })
-        .collect();
-    Error::new(kind, "Deepgram speech request failed")
+    Error::new(status_error_kind(status), "Deepgram speech request failed")
         .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body.to_vec()))
+        .with_sensitive_response(sensitive_response(&headers, &body, SENSITIVE_BODY_LIMIT))
 }
 
 fn request_build_error(source: RequestBuildError) -> Error {

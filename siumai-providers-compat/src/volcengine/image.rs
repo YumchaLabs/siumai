@@ -4,19 +4,18 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use async_trait::async_trait;
-use base64::Engine as _;
-use bytes::Bytes;
 use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, ImageArtifact, ImageLimits, ImageModel,
-    ImageRequest, ImageResponse, MediaData, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelOperation, ProviderOptionError, ProviderOptionSelection, ProviderOptions,
-    ResponseMetadata, TypedProviderOptions, Usage,
+    CallOptions, Error, ErrorKind, ImageArtifact, ImageLimits, ImageModel, ImageRequest,
+    ImageResponse, MediaData, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    ProviderOptionError, ProviderOptionSelection, ProviderOptions, ResponseMetadata,
+    TypedProviderOptions, Usage,
 };
 use siumai_transport::{ReplaySafety, RequestBody};
 
+use crate::internal::media::{contextualize, decode_base64, is_trimmed_text};
 use crate::volcengine::native::{SharedArkNativeRuntime, execute_json, target};
 
 pub const ARK_IMAGE_API_MODE: &str = "images-generations";
@@ -203,11 +202,7 @@ impl ArkImageRequest {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        if self.prompt.trim().is_empty()
-            || self.prompt != self.prompt.trim()
-            || self.prompt.len() > MAX_PROMPT_BYTES
-            || self.prompt.chars().any(char::is_control)
-        {
+        if !is_trimmed_text(&self.prompt, MAX_PROMPT_BYTES) {
             return Err(invalid("ARK image prompt is invalid"));
         }
         if self.inputs.len() > MAX_IMAGE_INPUTS {
@@ -219,11 +214,10 @@ impl ArkImageRequest {
         for input in &self.inputs {
             validate_image_source(input.as_str(), matches!(input, ArkImageInput::Url(_)))?;
         }
-        if let Some(size) = self.size.as_deref()
-            && (size.trim().is_empty()
-                || size != size.trim()
-                || size.len() > 64
-                || size.chars().any(char::is_control))
+        if self
+            .size
+            .as_deref()
+            .is_some_and(|size| !is_trimmed_text(size, 64))
         {
             return Err(invalid("ARK image size is invalid"));
         }
@@ -466,9 +460,16 @@ pub struct ArkImageModel {
 impl ArkImageModel {
     pub(crate) fn new(
         runtime: SharedArkNativeRuntime,
-        descriptor: ModelDescriptor,
+        scope: std::sync::Arc<siumai_core::ProviderScope>,
+        model: ModelId,
         defaults: ArkImageOptions,
     ) -> Self {
+        let descriptor = ModelDescriptor::from_scope(
+            scope,
+            model,
+            ModelFamily::Image,
+            runtime.instance_id.clone(),
+        );
         Self {
             images: ArkImages::new(runtime),
             descriptor,
@@ -480,22 +481,9 @@ impl ArkImageModel {
         let selection = call.provider_options_for(self).map_err(option_error)?;
         merge_options(&self.defaults, &selection).map_err(option_error)
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::GenerateImage),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
-    }
 }
 
-impl Model for ArkImageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(ArkImageModel);
 
 #[async_trait]
 impl ImageModel for ArkImageModel {
@@ -511,26 +499,23 @@ impl ImageModel for ArkImageModel {
         call: CallOptions,
     ) -> Result<ImageResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let options = self
-            .options(&call)
-            .map_err(|error| self.contextualize(error))?;
+        let context = |error| contextualize(error, ModelOperation::GenerateImage, &self.descriptor);
+        self.limits().validate(&request).map_err(context)?;
+        let options = self.options(&call).map_err(context)?;
         let output_format = request
             .format()
             .map(parse_portable_format)
             .transpose()
-            .map_err(|error| self.contextualize(error))?
+            .map_err(context)?
             .unwrap_or(ArkImageOutputFormat::Jpeg);
         let mut native = ArkImageRequest::new(self.model_id().to_string(), request.prompt())
-            .map_err(|error| self.contextualize(error))?
+            .map_err(context)?
             .with_output_format(output_format)
             .with_response_format(ArkImageResponseFormat::B64Json);
         if let Some(size) = request.size() {
             native = native
                 .with_size(format!("{}x{}", size.width(), size.height()))
-                .map_err(|error| self.contextualize(error))?;
+                .map_err(context)?;
         }
         if let Some(watermark) = options.watermark {
             native = native.with_watermark(watermark);
@@ -542,13 +527,13 @@ impl ImageModel for ArkImageModel {
             .images
             .generate_with_options(native, call)
             .await
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(context)?;
         let images = response
             .data
             .into_iter()
             .map(|image| decode_portable_image(image, output_format))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(context)?;
         let output = ImageResponse {
             images,
             metadata: ResponseMetadata {
@@ -560,19 +545,8 @@ impl ImageModel for ArkImageModel {
             warnings: Vec::new(),
             provider: response.extra,
         };
-        output
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        output.validate(&request).map_err(context)?;
         Ok(output)
-    }
-}
-
-impl fmt::Debug for ArkImageModel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ArkImageModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
     }
 }
 
@@ -620,15 +594,10 @@ fn decode_portable_image(
             "ARK portable image response omitted b64_json",
         )
     })?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|source| {
-            Error::new(
-                ErrorKind::Protocol,
-                "ARK portable image response contained invalid base64",
-            )
-            .with_source(source)
-        })?;
+    let bytes = decode_base64(
+        &encoded,
+        "ARK portable image response contained invalid base64",
+    )?;
     if bytes.is_empty() {
         return Err(Error::new(
             ErrorKind::Protocol,
@@ -637,7 +606,7 @@ fn decode_portable_image(
     }
     Ok(ImageArtifact {
         media_type: format.media_type().to_string(),
-        data: MediaData::Bytes(Bytes::from(bytes)),
+        data: MediaData::Bytes(bytes),
         revised_prompt: None,
     })
 }
@@ -654,11 +623,7 @@ fn parse_portable_format(format: &str) -> Result<ArkImageOutputFormat, Error> {
 }
 
 fn validate_image_source(value: &str, remote: bool) -> Result<(), Error> {
-    if value.trim().is_empty()
-        || value != value.trim()
-        || value.len() > MAX_IMAGE_SOURCE_BYTES
-        || value.chars().any(char::is_control)
-    {
+    if !is_trimmed_text(value, MAX_IMAGE_SOURCE_BYTES) {
         return Err(invalid("ARK image source is invalid"));
     }
     let valid_prefix = if remote {

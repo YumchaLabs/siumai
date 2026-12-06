@@ -1,29 +1,29 @@
 //! Portable xAI image, speech, and final transcription adapters.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine as _;
-use http::header::{ACCEPT, HeaderValue};
-use http::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, ImageArtifact, ImageLimits, ImageModel,
-    ImageRequest, ImageResponse, MediaData, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelLookupError, ModelOperation, ProviderInstanceId, PublicDiagnosticText,
-    ResponseDiagnostics, ResponseMetadata, SensitiveResponse, SpeechLimits, SpeechModel,
-    SpeechRequest, SpeechResponse, TranscriptSegment, TranscriptionLimits, TranscriptionModel,
-    TranscriptionRequest, TranscriptionResponse, Usage,
+    CallOptions, Error, ErrorKind, ImageArtifact, ImageLimits, ImageModel, ImageRequest,
+    ImageResponse, MediaData, Model, ModelDescriptor, ModelFamily, ModelId, ModelLookupError,
+    ModelOperation, ResponseMetadata, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse,
+    TranscriptSegment, TranscriptionLimits, TranscriptionModel, TranscriptionRequest,
+    TranscriptionResponse, Usage,
 };
 use siumai_transport::{
-    MultipartBody, MultipartPart, ProviderTransport, ReplaySafety, RequestBody, RequestBuildError,
-    RequestHeaders, RequestPlan, RequestTarget, ResponseHeaders, TransportResponse,
+    ReplaySafety, RequestBuildError, RequestHeaders, RequestPlan, TransportResponse,
 };
 
 use super::models;
+use crate::internal::http::decode_json;
+use crate::internal::media::{
+    MediaRuntime, accept_headers, audio_file_part, buffered_speech_response, contextualize,
+    decode_base64, execute, extended_status_error_kind, multipart_text, post_json, post_multipart,
+    response_request_id, status_response_error, validate_text,
+};
 
 pub const IMAGE_PROTOCOL_ID: &str = "xai-images";
 pub const IMAGE_API_MODE_ID: &str = "image-generations";
@@ -44,100 +44,18 @@ const MAX_IMAGES_PER_CALL: u32 = 10;
 const MAX_SPEECH_TEXT_CHARACTERS: usize = 15_000;
 const MIN_SPEECH_SPEED: f32 = 0.7;
 const MAX_SPEECH_SPEED: f32 = 1.5;
-
-pub(crate) struct XaiImageRuntime {
-    pub(crate) instance_id: ProviderInstanceId,
-    pub(crate) scope: Arc<siumai_core::ProviderScope>,
-    pub(crate) transport: ProviderTransport,
-}
-
-impl XaiImageRuntime {
-    pub(crate) fn new(
-        instance_id: ProviderInstanceId,
-        scope: Arc<siumai_core::ProviderScope>,
-        transport: ProviderTransport,
-    ) -> Self {
-        Self {
-            instance_id,
-            scope,
-            transport,
-        }
-    }
-}
-
-pub(crate) struct XaiSpeechRuntime {
-    pub(crate) instance_id: ProviderInstanceId,
-    pub(crate) scope: Arc<siumai_core::ProviderScope>,
-    pub(crate) transport: ProviderTransport,
-}
-
-impl XaiSpeechRuntime {
-    pub(crate) fn new(
-        instance_id: ProviderInstanceId,
-        scope: Arc<siumai_core::ProviderScope>,
-        transport: ProviderTransport,
-    ) -> Self {
-        Self {
-            instance_id,
-            scope,
-            transport,
-        }
-    }
-}
-
-pub(crate) struct XaiTranscriptionRuntime {
-    pub(crate) instance_id: ProviderInstanceId,
-    pub(crate) scope: Arc<siumai_core::ProviderScope>,
-    pub(crate) transport: ProviderTransport,
-}
-
-impl XaiTranscriptionRuntime {
-    pub(crate) fn new(
-        instance_id: ProviderInstanceId,
-        scope: Arc<siumai_core::ProviderScope>,
-        transport: ProviderTransport,
-    ) -> Self {
-        Self {
-            instance_id,
-            scope,
-            transport,
-        }
-    }
-}
-
-macro_rules! runtime_debug {
-    ($runtime:ty, $name:literal) => {
-        impl fmt::Debug for $runtime {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter
-                    .debug_struct($name)
-                    .field("scope", &self.scope)
-                    .field("transport", &"shared")
-                    .finish()
-            }
-        }
-    };
-}
-
-runtime_debug!(XaiImageRuntime, "XaiImageRuntime");
-runtime_debug!(XaiSpeechRuntime, "XaiSpeechRuntime");
-runtime_debug!(XaiTranscriptionRuntime, "XaiTranscriptionRuntime");
+const REQUEST_ERROR: &str = "xAI media request violates the transport contract";
 
 /// Lightweight text-to-image model over xAI Images.
 #[derive(Clone)]
 pub struct XaiImageModel {
-    pub(crate) runtime: Arc<XaiImageRuntime>,
+    pub(crate) runtime: Arc<MediaRuntime>,
     descriptor: ModelDescriptor,
 }
 
 impl XaiImageModel {
-    pub(crate) fn new(runtime: Arc<XaiImageRuntime>, model: ModelId) -> Self {
-        let descriptor = ModelDescriptor::from_scope(
-            runtime.scope.clone(),
-            model,
-            ModelFamily::Image,
-            runtime.instance_id.clone(),
-        );
+    pub(crate) fn new(runtime: Arc<MediaRuntime>, model: ModelId) -> Self {
+        let descriptor = runtime.descriptor(model, ModelFamily::Image);
         Self {
             runtime,
             descriptor,
@@ -163,34 +81,17 @@ impl XaiImageModel {
             "n": request.count(),
             "response_format": "url"
         });
-        RequestPlan::new(
-            Method::POST,
-            RequestTarget::new(IMAGE_TARGET).map_err(request_build_error)?,
+        post_json(
+            IMAGE_TARGET,
+            RequestHeaders::new(),
+            &body,
+            ReplaySafety::Never,
         )
-        .with_body(RequestBody::json(&body).map_err(request_build_error)?)
-        .with_replay_safety(ReplaySafety::Never)
         .map_err(request_build_error)
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        contextualize(error, ModelOperation::GenerateImage, self.descriptor())
-    }
 }
 
-impl fmt::Debug for XaiImageModel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("XaiImageModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for XaiImageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(XaiImageModel);
 
 #[async_trait]
 impl ImageModel for XaiImageModel {
@@ -206,26 +107,21 @@ impl ImageModel for XaiImageModel {
         call: CallOptions,
     ) -> Result<ImageResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let plan = self
-            .plan(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(plan, call)
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(response_error("xAI image request failed", response)));
-        }
-        let decoded = decode_image_response(self.model_id(), response, request.count())
-            .map_err(|error| self.contextualize(error))?;
-        decoded
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let context = |error| contextualize(error, ModelOperation::GenerateImage, &self.descriptor);
+        self.limits().validate(&request).map_err(context)?;
+        let plan = self.plan(&request).map_err(context)?;
+        let response = execute(&self.runtime.transport, plan, call, |response| {
+            status_response_error(
+                response,
+                "xAI image request failed",
+                extended_status_error_kind,
+            )
+        })
+        .await
+        .map_err(context)?;
+        let decoded =
+            decode_image_response(self.model_id(), response, request.count()).map_err(context)?;
+        decoded.validate(&request).map_err(context)?;
         Ok(decoded)
     }
 }
@@ -233,21 +129,16 @@ impl ImageModel for XaiImageModel {
 /// Lightweight buffered speech model over xAI TTS.
 #[derive(Clone)]
 pub struct XaiSpeechModel {
-    pub(crate) runtime: Arc<XaiSpeechRuntime>,
+    pub(crate) runtime: Arc<MediaRuntime>,
     descriptor: ModelDescriptor,
 }
 
 impl XaiSpeechModel {
     pub(crate) fn new(
-        runtime: Arc<XaiSpeechRuntime>,
+        runtime: Arc<MediaRuntime>,
         model: ModelId,
     ) -> Result<Self, ModelLookupError> {
-        let descriptor = ModelDescriptor::from_scope(
-            runtime.scope.clone(),
-            model,
-            ModelFamily::Speech,
-            runtime.instance_id.clone(),
-        );
+        let descriptor = runtime.descriptor(model, ModelFamily::Speech);
         require_fixed_handle(
             &descriptor,
             models::speech::TTS,
@@ -286,39 +177,19 @@ impl XaiSpeechModel {
             }
             body.insert("speed".to_string(), Value::from(speed));
         }
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("audio/*"))
-            .map_err(request_build_error)?;
-        let plan = RequestPlan::new(
-            Method::POST,
-            RequestTarget::new(SPEECH_TARGET).map_err(request_build_error)?,
+        let headers = accept_headers("audio/*").map_err(request_build_error)?;
+        let plan = post_json(
+            SPEECH_TARGET,
+            headers,
+            &Value::Object(body),
+            ReplaySafety::Never,
         )
-        .with_headers(headers)
-        .with_body(RequestBody::json(&Value::Object(body)).map_err(request_build_error)?)
-        .with_replay_safety(ReplaySafety::Never)
         .map_err(request_build_error)?;
         Ok((plan, format))
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        contextualize(error, ModelOperation::SynthesizeSpeech, self.descriptor())
-    }
 }
 
-impl fmt::Debug for XaiSpeechModel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("XaiSpeechModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for XaiSpeechModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(XaiSpeechModel);
 
 #[async_trait]
 impl SpeechModel for XaiSpeechModel {
@@ -335,72 +206,51 @@ impl SpeechModel for XaiSpeechModel {
         call: CallOptions,
     ) -> Result<SpeechResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let context =
+            |error| contextualize(error, ModelOperation::SynthesizeSpeech, &self.descriptor);
+        self.limits().validate(&request).map_err(context)?;
         let voice = request.voice().unwrap_or("eve").to_string();
-        let (plan, format) = self
-            .plan(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(plan, call)
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(response_error("xAI speech request failed", response)));
-        }
-        let attempts = response.attempts();
-        let (_, headers, audio) = response.into_parts();
+        let (plan, format) = self.plan(&request).map_err(context)?;
+        let response = execute(&self.runtime.transport, plan, call, |response| {
+            status_response_error(
+                response,
+                "xAI speech request failed",
+                extended_status_error_kind,
+            )
+        })
+        .await
+        .map_err(context)?;
         let mut provider = BTreeMap::new();
         provider.insert("voice".to_string(), Value::String(voice));
         provider.insert(
             "codec".to_string(),
             Value::String(format.codec().to_string()),
         );
-        provider.insert("transport_attempts".to_string(), Value::from(attempts));
-        let response = SpeechResponse {
-            media_type: response_media_type(&headers)
-                .unwrap_or(format.media_type())
-                .to_string(),
-            audio,
-            duration_seconds: None,
-            sample_rate_hz: None,
-            metadata: ResponseMetadata {
-                response_id: None,
-                request_id: response_request_id(&headers),
-                model: Some(self.model_id().clone()),
-            },
-            usage: Usage::default(),
-            warnings: Vec::new(),
+        buffered_speech_response(
+            response,
+            self.model_id(),
+            format.media_type(),
+            None,
+            response_request_id,
             provider,
-        };
-        response
-            .validate()
-            .map_err(|error| self.contextualize(error))?;
-        Ok(response)
+        )
+        .map_err(context)
     }
 }
 
 /// Lightweight final-result transcription model over xAI STT.
 #[derive(Clone)]
 pub struct XaiTranscriptionModel {
-    pub(crate) runtime: Arc<XaiTranscriptionRuntime>,
+    pub(crate) runtime: Arc<MediaRuntime>,
     descriptor: ModelDescriptor,
 }
 
 impl XaiTranscriptionModel {
     pub(crate) fn new(
-        runtime: Arc<XaiTranscriptionRuntime>,
+        runtime: Arc<MediaRuntime>,
         model: ModelId,
     ) -> Result<Self, ModelLookupError> {
-        let descriptor = ModelDescriptor::from_scope(
-            runtime.scope.clone(),
-            model,
-            ModelFamily::Transcription,
-            runtime.instance_id.clone(),
-        );
+        let descriptor = runtime.descriptor(model, ModelFamily::Transcription);
         require_fixed_handle(
             &descriptor,
             models::transcription::STT,
@@ -422,64 +272,24 @@ impl XaiTranscriptionModel {
         let mut parts = Vec::new();
         if let Some(language) = request.language() {
             validate_text(language, 64, "xAI transcription language is invalid")?;
-            parts.push(text_part("language", language)?);
+            parts.push(multipart_text("language", language, REQUEST_ERROR)?);
         }
-        let content_type = HeaderValue::from_str(request.media_type()).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "xAI transcription media type is not a valid multipart content type",
-            )
-            .with_source(source)
-        })?;
-        parts.push(
-            MultipartPart::file(
-                "file",
-                audio_file_name(request.media_type()),
-                content_type,
-                request.audio().clone(),
-            )
-            .map_err(request_build_error)?,
-        );
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-            .map_err(request_build_error)?;
-        RequestPlan::new(
-            Method::POST,
-            RequestTarget::new(TRANSCRIPTION_TARGET).map_err(request_build_error)?,
-        )
-        .with_headers(headers)
-        .with_body(RequestBody::multipart(MultipartBody::new(parts)))
-        .with_replay_safety(ReplaySafety::Never)
-        .map_err(request_build_error)
-    }
-
-    fn contextualize(&self, error: Error) -> Error {
-        contextualize(error, ModelOperation::Transcribe, self.descriptor())
+        parts.push(audio_file_part(
+            request,
+            "xAI transcription media type is not a valid multipart content type",
+            REQUEST_ERROR,
+        )?);
+        let headers = accept_headers("application/json").map_err(request_build_error)?;
+        post_multipart(TRANSCRIPTION_TARGET, headers, parts).map_err(request_build_error)
     }
 }
 
-impl fmt::Debug for XaiTranscriptionModel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("XaiTranscriptionModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for XaiTranscriptionModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(XaiTranscriptionModel);
 
 #[async_trait]
 impl TranscriptionModel for XaiTranscriptionModel {
     fn limits(&self) -> TranscriptionLimits {
-        TranscriptionLimits {
-            max_audio_bytes: Some(self.runtime.transport.limits().max_request_bytes),
-            max_duration_seconds: None,
-        }
+        crate::internal::media::transcription_limits(&self.runtime.transport)
     }
 
     async fn transcribe(
@@ -488,25 +298,19 @@ impl TranscriptionModel for XaiTranscriptionModel {
         call: CallOptions,
     ) -> Result<TranscriptionResponse, Error> {
         let call = call.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let plan = self
-            .plan(&request)
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(plan, call)
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(
-                self.contextualize(response_error("xAI transcription request failed", response))
-            );
-        }
-        decode_transcription_response(self.model_id(), response)
-            .map_err(|error| self.contextualize(error))
+        let context = |error| contextualize(error, ModelOperation::Transcribe, &self.descriptor);
+        self.limits().validate(&request).map_err(context)?;
+        let plan = self.plan(&request).map_err(context)?;
+        let response = execute(&self.runtime.transport, plan, call, |response| {
+            status_response_error(
+                response,
+                "xAI transcription request failed",
+                extended_status_error_kind,
+            )
+        })
+        .await
+        .map_err(context)?;
+        decode_transcription_response(self.model_id(), response).map_err(context)
     }
 }
 
@@ -528,15 +332,6 @@ fn require_fixed_handle(
         });
     }
     Ok(())
-}
-
-fn contextualize(error: Error, operation: ModelOperation, descriptor: &ModelDescriptor) -> Error {
-    error.with_context(ErrorContext {
-        operation: Some(operation),
-        provider: Some(descriptor.provider().clone()),
-        route: None,
-        model: Some(descriptor.model().clone()),
-    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -571,9 +366,7 @@ fn decode_image_response(
 ) -> Result<ImageResponse, Error> {
     let attempts = response.attempts();
     let (_, headers, body) = response.into_parts();
-    let wire: ImageResponseWire = serde_json::from_slice(&body).map_err(|source| {
-        Error::new(ErrorKind::Protocol, "xAI returned malformed image JSON").with_source(source)
-    })?;
+    let wire: ImageResponseWire = decode_json(&body, "xAI returned malformed image JSON")?;
     let images = wire
         .data
         .into_iter()
@@ -586,18 +379,10 @@ fn decode_image_response(
                 })?;
             let data = match (item.url, item.b64_json) {
                 (Some(url), _) if !url.trim().is_empty() => MediaData::Url(url),
-                (_, Some(encoded)) => MediaData::Bytes(
-                    base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .map(bytes::Bytes::from)
-                        .map_err(|source| {
-                            Error::new(
-                                ErrorKind::Protocol,
-                                "xAI image response contains invalid base64",
-                            )
-                            .with_source(source)
-                        })?,
-                ),
+                (_, Some(encoded)) => MediaData::Bytes(decode_base64(
+                    &encoded,
+                    "xAI image response contains invalid base64",
+                )?),
                 _ => {
                     return Err(Error::protocol_violation(
                         "xAI image response omitted both URL and base64 data",
@@ -658,13 +443,8 @@ fn decode_transcription_response(
 ) -> Result<TranscriptionResponse, Error> {
     let attempts = response.attempts();
     let (_, headers, body) = response.into_parts();
-    let wire: TranscriptionResponseWire = serde_json::from_slice(&body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "xAI returned malformed transcription JSON",
-        )
-        .with_source(source)
-    })?;
+    let wire: TranscriptionResponseWire =
+        decode_json(&body, "xAI returned malformed transcription JSON")?;
     let segments = wire
         .words
         .into_iter()
@@ -740,85 +520,8 @@ impl SpeechFormat {
     }
 }
 
-fn text_part(name: &str, value: &str) -> Result<MultipartPart, Error> {
-    MultipartPart::field(name, value.as_bytes().to_vec()).map_err(request_build_error)
-}
-
-fn audio_file_name(media_type: &str) -> &'static str {
-    match media_type.to_ascii_lowercase().as_str() {
-        "audio/mpeg" | "audio/mp3" => "audio.mp3",
-        "audio/mp4" | "audio/x-m4a" => "audio.m4a",
-        "audio/ogg" => "audio.ogg",
-        "audio/flac" => "audio.flac",
-        "audio/webm" => "audio.webm",
-        _ => "audio.wav",
-    }
-}
-
-fn validate_text(value: &str, maximum: usize, message: &'static str) -> Result<(), Error> {
-    if value.trim().is_empty() || value.len() > maximum || value.chars().any(char::is_control) {
-        return Err(Error::new(ErrorKind::InvalidInput, message));
-    }
-    Ok(())
-}
-
-fn response_error(message: &'static str, response: TransportResponse) -> Error {
-    let (status, headers, body) = response.into_parts();
-    let kind = match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::PAYMENT_REQUIRED => ErrorKind::QuotaExceeded,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorKind::Timeout,
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
-        _ => ErrorKind::Provider,
-    };
-    let mut diagnostics = ResponseDiagnostics::default().with_status(status.as_u16());
-    if let Some(request_id) = response_request_id(&headers)
-        && let Ok(request_id) = PublicDiagnosticText::new(request_id)
-    {
-        diagnostics = diagnostics.with_request_id(request_id);
-    }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-        })
-        .collect();
-    Error::new(kind, message)
-        .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body.to_vec()))
-}
-
-fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    ["x-request-id", "request-id"].into_iter().find_map(|name| {
-        headers
-            .get(&http::header::HeaderName::from_static(name))
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| PublicDiagnosticText::new(value.to_owned()).ok())
-            .map(|value| value.as_str().to_owned())
-    })
-}
-
-fn response_media_type(headers: &ResponseHeaders) -> Option<&str> {
-    headers
-        .get(&http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
 fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::InvalidInput,
-        "xAI media request violates the transport contract",
-    )
-    .with_source(source)
+    Error::new(ErrorKind::InvalidInput, REQUEST_ERROR).with_source(source)
 }
 
 #[cfg(test)]

@@ -7,6 +7,15 @@ use crate::anthropic_compatible::{
     AnthropicCompatibleConfigError, AnthropicCompatibleProfile, MessagesCallOptions,
     MessagesRequestPolicy, MessagesRequestRequirements,
 };
+use crate::internal::compat_delegate::chat_and_responses_profile;
+use crate::internal::language_codec::{
+    chat_call, encode_native_tools, has_unverified_messages_options, invalid, option_header,
+    parse_options, project_typed_reasoning, responses_call,
+};
+use crate::internal::support::{
+    chat_and_responses_scopes, protocol_evidence, scope as support_scope,
+    verified_profile as build_verified_profile,
+};
 use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
@@ -15,24 +24,19 @@ use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use siumai_core::{
-    ApiModeId, ApiStability, Error, ErrorKind, InvalidId, LanguageRequest, ModelCatalog,
-    ModelFamily, ModelId, OfficialSource, PlatformId, ProfileError, ProfileId, ProtocolContractId,
-    ProtocolId, ProviderId, ProviderProfile, ProviderScope, ReplayDomain, SupportScope,
-    TypedProviderOptions, VerificationDate, VerificationEvidence, VerifiedFidelity,
-    VerifiedSupportClaim,
+    ApiStability, Error, ErrorKind, InvalidId, LanguageRequest, ModelCatalog, ModelFamily, ModelId,
+    PlatformId, ProfileError, ProfileId, ProviderId, ProviderScope, ReplayDomain, VerificationDate,
+    VerifiedFidelity,
 };
 use siumai_protocol_anthropic::messages::{
     API_MODE_ID as MESSAGES_API_MODE_ID, CacheControlWireStyle, MessagesEncodingRules,
     PROTOCOL_ID as MESSAGES_PROTOCOL_ID,
 };
 use siumai_protocol_openai::chat_completions::{
-    API_MODE_ID as CHAT_API_MODE_ID, ChatCompletionsDialect, DialectError, MaxOutputTokensField,
-    PROTOCOL_ID as CHAT_PROTOCOL_ID, WireFieldName,
+    ChatCompletionsDialect, DialectError, MaxOutputTokensField, WireFieldName,
 };
-use siumai_protocol_openai::responses::{
-    API_MODE_ID as RESPONSES_API_MODE_ID, OPENAI_RESPONSES_PROTOCOL, ResponsesWireDialect,
-};
-use siumai_transport::{EndpointConfig, RequestHeaders};
+use siumai_protocol_openai::responses::ResponsesWireDialect;
+use siumai_transport::EndpointConfig;
 use thiserror::Error as ThisError;
 
 use crate::alibaba::annotations::{
@@ -67,31 +71,28 @@ pub(crate) fn messages_profile(
 ) -> Result<AnthropicCompatibleProfile, AlibabaProfileError> {
     let provider = ProviderId::new(PROVIDER_ID)?;
     let platform = PlatformId::new(PLATFORM_ID)?;
-    let scope = SupportScope::new(
+    let scope = support_scope(
         provider.clone(),
         platform.clone(),
         ModelFamily::Language,
-        ProtocolId::new(MESSAGES_PROTOCOL_ID)?,
-        ApiModeId::new(MESSAGES_API_MODE_ID)?,
-    );
+        MESSAGES_PROTOCOL_ID,
+        MESSAGES_API_MODE_ID,
+    )?;
     let profile = if verified_endpoint {
         let verified_at = VerificationDate::new(
             NaiveDate::parse_from_str(MESSAGES_VERIFIED_ON, "%Y-%m-%d")
                 .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
         );
-        let evidence = VerificationEvidence::new(
-            OfficialSource::new(MESSAGES_SOURCE)?,
+        let evidence = protocol_evidence::<AlibabaProfileError>(
+            MESSAGES_SOURCE,
             verified_at,
-            ProtocolContractId::new("alibaba-anthropic-messages-2026-08")?,
-        );
-        let provider_profile = ProviderProfile::verified(
+            "alibaba-anthropic-messages-2026-08",
+        )?;
+        let provider_profile = build_verified_profile(
             ProfileId::new("alibaba-messages")?,
-            vec![VerifiedSupportClaim::new(
-                scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Stable,
-                evidence,
-            )],
+            VerifiedFidelity::Compatible,
+            ApiStability::Stable,
+            [(scope, evidence)],
             ModelCatalog::default(),
         )?;
         AnthropicCompatibleProfile::verified(provider_profile, endpoint, MESSAGES_API_VERSION)?
@@ -127,20 +128,7 @@ impl MessagesRequestPolicy for AlibabaMessagesPolicy {
         _request: &LanguageRequest,
         options: &mut MessagesCallOptions,
     ) -> Result<MessagesRequestRequirements, Error> {
-        if options.metadata().is_some()
-            || options.output_effort().is_some()
-            || options.task_budget().is_some()
-            || options.fallbacks().is_some()
-            || options.top_k().is_some()
-            || options.service_tier().is_some()
-            || options.cache_control().is_some()
-            || options.speed().is_some()
-            || options.inference_geo().is_some()
-            || options.container().is_some()
-            || options.context_management().is_some()
-            || options.mcp_servers().is_some()
-            || !options.extra().is_empty()
-        {
+        if options.metadata().is_some() || has_unverified_messages_options(options) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "Alibaba Messages accepts only verified Alibaba request controls",
@@ -166,70 +154,49 @@ pub(crate) fn profile(
         .with_cache_write_tokens_field(cache_write)
         .with_max_output_tokens_field(MaxOutputTokensField::MaxCompletionTokens);
 
-    let profile = if verified_endpoint {
-        let platform = PlatformId::new(PLATFORM_ID)?;
-        let chat_scope = SupportScope::new(
-            provider.clone(),
-            platform.clone(),
-            ModelFamily::Language,
-            ProtocolId::new(CHAT_PROTOCOL_ID)?,
-            ApiModeId::new(CHAT_API_MODE_ID)?,
-        );
-        let responses_scope = SupportScope::new(
-            provider,
-            platform,
-            ModelFamily::Language,
-            ProtocolId::new(OPENAI_RESPONSES_PROTOCOL)?,
-            ApiModeId::new(RESPONSES_API_MODE_ID)?,
-        );
-        let verified_at = VerificationDate::new(
-            NaiveDate::from_ymd_opt(2026, 8, 5)
-                .ok_or(AlibabaProfileError::InvalidVerificationDate)?,
-        );
-        let chat_evidence = VerificationEvidence::new(
-            OfficialSource::new(CHAT_SOURCE)?,
-            verified_at,
-            ProtocolContractId::new("alibaba-openai-chat-2026-08")?,
-        );
-        let responses_evidence = VerificationEvidence::new(
-            OfficialSource::new(RESPONSES_SOURCE)?,
-            verified_at,
-            ProtocolContractId::new("alibaba-openai-responses-2026-08")?,
-        );
-        let provider_profile = ProviderProfile::verified(
-            ProfileId::new(PROVIDER_ID)?,
-            vec![
-                VerifiedSupportClaim::new(
-                    chat_scope,
-                    VerifiedFidelity::Compatible,
-                    ApiStability::Stable,
-                    chat_evidence,
-                ),
-                VerifiedSupportClaim::new(
-                    responses_scope,
-                    VerifiedFidelity::Compatible,
-                    ApiStability::Stable,
-                    responses_evidence,
-                ),
-            ],
-            ModelCatalog::default(),
-        )?;
-        OpenAiCompatibleProfile::verified_chat_and_responses(provider_profile, endpoint, dialect)?
-            .with_replay_domain(replay_domain)?
-    } else {
-        OpenAiCompatibleProfile::custom_chat_and_responses(
-            provider,
-            endpoint,
-            replay_domain,
-            dialect,
-        )?
-    };
+    let profile = chat_and_responses_profile(
+        provider,
+        endpoint,
+        replay_domain,
+        dialect,
+        verified_endpoint.then_some(verified_profile),
+    )?;
 
     Ok(profile
         .with_tool_suppression(true)
         .with_chat_codec_policy(Arc::new(AlibabaChatCodecPolicy))
         .with_responses_codec_policy(Arc::new(AlibabaResponsesCodecPolicy))
         .with_responses_wire_dialect(ResponsesWireDialect::openai()))
+}
+
+fn verified_profile(
+    provider: ProviderId,
+) -> Result<siumai_core::ProviderProfile, AlibabaProfileError> {
+    let platform = PlatformId::new(PLATFORM_ID)?;
+    let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
+    let verified_at = VerificationDate::new(
+        NaiveDate::from_ymd_opt(2026, 8, 5).ok_or(AlibabaProfileError::InvalidVerificationDate)?,
+    );
+    let chat_evidence = protocol_evidence::<AlibabaProfileError>(
+        CHAT_SOURCE,
+        verified_at,
+        "alibaba-openai-chat-2026-08",
+    )?;
+    let responses_evidence = protocol_evidence::<AlibabaProfileError>(
+        RESPONSES_SOURCE,
+        verified_at,
+        "alibaba-openai-responses-2026-08",
+    )?;
+    Ok(build_verified_profile(
+        ProfileId::new(PROVIDER_ID)?,
+        VerifiedFidelity::Compatible,
+        ApiStability::Stable,
+        [
+            (chat_scope, chat_evidence),
+            (responses_scope, responses_evidence),
+        ],
+        ModelCatalog::default(),
+    )?)
 }
 
 #[derive(Debug, ThisError)]
@@ -264,18 +231,18 @@ impl ChatCodecPolicy for AlibabaChatCodecPolicy {
         dialect: ChatCompletionsDialect,
         mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedChatCall, Error> {
-        let options = parse_chat_options(&extra)?;
+        let options: AlibabaChatOptions = parse_options(
+            &extra,
+            "Alibaba Chat options have an invalid wire shape",
+            "Alibaba Chat options are invalid",
+        )?;
         let has_prompt_cache = !options.prompt_cache_breakpoints.is_empty();
         let request = attach_chat_cache_annotations(request, &options.prompt_cache_breakpoints)?;
         extra.remove("prompt_cache_breakpoints");
         Ok(PreparedChatCall {
-            request,
-            dialect,
-            extra,
-            headers: siumai_transport::RequestHeaders::new(),
             prompt_cache_resolver: has_prompt_cache
                 .then(|| Arc::new(AlibabaChatAnnotationResolver) as Arc<_>),
-            warnings: Vec::new(),
+            ..chat_call(request, dialect, extra)
         })
     }
 
@@ -330,7 +297,16 @@ impl ResponsesCodecPolicy for AlibabaResponsesCodecPolicy {
         request: LanguageRequest,
         mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedResponsesCall, Error> {
-        let options = parse_responses_options(&extra)?;
+        let options: AlibabaResponsesOptions = parse_options(
+            &extra,
+            "Alibaba Responses options have an invalid wire shape",
+            "Alibaba Responses options are invalid",
+        )?;
+        if options.previous_response_id.is_some() && options.conversation.is_some() {
+            return Err(invalid(
+                "Alibaba Responses previous_response_id and conversation are mutually exclusive",
+            ));
+        }
         prepare_reasoning_options(&options, &mut extra)?;
         if extra.contains_key("background") {
             return Err(invalid(
@@ -344,18 +320,11 @@ impl ResponsesCodecPolicy for AlibabaResponsesCodecPolicy {
                 ));
             }
         }
-        let native_tools = options
-            .native_tools
-            .iter()
-            .map(AlibabaResponsesTool::as_value)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "Alibaba Responses tool options are invalid",
-                )
-                .with_source(source)
-            })?;
+        let native_tools = encode_native_tools(
+            &options.native_tools,
+            AlibabaResponsesTool::as_value,
+            "Alibaba Responses tool options are invalid",
+        )?;
         let has_web_extractor = native_tools
             .iter()
             .any(|tool| tool.get("type").and_then(Value::as_str) == Some("web_extractor"));
@@ -371,29 +340,16 @@ impl ResponsesCodecPolicy for AlibabaResponsesCodecPolicy {
         extra.remove("native_tools");
         extra.remove("reasoning_effort");
         extra.remove("session_cache");
-        let mut headers = RequestHeaders::new();
+        let mut prepared = responses_call(request, extra, native_tools);
         if options.session_cache == Some(true) {
-            headers = headers
-                .try_insert(
-                    HeaderName::from_static(ALIBABA_SESSION_CACHE_HEADER),
-                    HeaderValue::from_static("enable"),
-                )
-                .map_err(|source| {
-                    Error::new(
-                        ErrorKind::InvalidInput,
-                        "Alibaba session-cache header is invalid",
-                    )
-                    .with_source(source)
-                })?;
+            prepared.headers = option_header(
+                prepared.headers,
+                HeaderName::from_static(ALIBABA_SESSION_CACHE_HEADER),
+                HeaderValue::from_static("enable"),
+                "Alibaba session-cache header is invalid",
+            )?;
         }
-        Ok(PreparedResponsesCall {
-            request,
-            extra,
-            headers,
-            native_tools,
-            function_tools: BTreeMap::new(),
-            warnings: Vec::new(),
-        })
+        Ok(prepared)
     }
 }
 
@@ -426,66 +382,19 @@ fn attach_chat_cache_annotations(
     Ok(request)
 }
 
-fn parse_chat_options(extra: &BTreeMap<String, Value>) -> Result<AlibabaChatOptions, Error> {
-    let options: AlibabaChatOptions = serde_json::from_value(Value::Object(
-        extra.clone().into_iter().collect(),
-    ))
-    .map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "Alibaba Chat options have an invalid wire shape",
-        )
-        .with_source(source)
-    })?;
-    options.validate().map_err(|source| {
-        Error::new(ErrorKind::InvalidInput, "Alibaba Chat options are invalid").with_source(source)
-    })?;
-    Ok(options)
-}
-
-fn parse_responses_options(
-    extra: &BTreeMap<String, Value>,
-) -> Result<AlibabaResponsesOptions, Error> {
-    let options: AlibabaResponsesOptions = serde_json::from_value(Value::Object(
-        extra.clone().into_iter().collect(),
-    ))
-    .map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "Alibaba Responses options have an invalid wire shape",
-        )
-        .with_source(source)
-    })?;
-    options.validate().map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "Alibaba Responses options are invalid",
-        )
-        .with_source(source)
-    })?;
-    if options.previous_response_id.is_some() && options.conversation.is_some() {
-        return Err(invalid(
-            "Alibaba Responses previous_response_id and conversation are mutually exclusive",
-        ));
-    }
-    Ok(options)
-}
-
 fn prepare_reasoning_options(
     options: &AlibabaResponsesOptions,
     extra: &mut BTreeMap<String, Value>,
 ) -> Result<(), Error> {
     if let Some(effort) = options.reasoning_effort {
-        if extra.contains_key("reasoning") {
-            return Err(invalid(
-                "Alibaba reasoning_effort cannot be combined with a raw reasoning object",
-            ));
-        }
-        extra.insert(
-            "reasoning".to_string(),
-            serde_json::json!({"effort": effort.as_str()}),
+        return project_typed_reasoning(
+            extra,
+            Some(effort.as_str()),
+            None,
+            "Alibaba reasoning_effort cannot be combined with a raw reasoning object",
         );
-    } else if let Some(reasoning) = extra.get("reasoning") {
+    }
+    if let Some(reasoning) = extra.get("reasoning") {
         if !reasoning.is_object() {
             return Err(invalid("Alibaba reasoning must be an object"));
         }
@@ -499,8 +408,4 @@ fn prepare_reasoning_options(
         }
     }
     Ok(())
-}
-
-fn invalid(message: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidInput, message)
 }

@@ -2,20 +2,26 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use http::Method;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use siumai_core::{CallOptions, Error, ErrorKind};
-use siumai_transport::{ReplaySafety, RequestBody};
+#[cfg(test)]
+use siumai_core::ErrorKind;
+use siumai_core::{CallOptions, Error};
 
 #[cfg(test)]
 use crate::minimax::models::image::IMAGE_01;
 use crate::minimax::models::image::IMAGE_01_LIVE;
 
-use super::common::{BaseResponse, NativeResponseEnvelope, NativeRuntime, execute_json, target};
+use super::common::{
+    BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
+};
+use super::validation::{
+    invalid_input, protocol_violation, validate_character_count, validate_non_empty,
+};
 
 const IMAGE_GENERATION_TARGET: &str = "v1/image_generation";
 const MAX_PROMPT_CHARACTERS: usize = 1_500;
+pub(in crate::minimax) const MAX_IMAGE_COUNT: u8 = 9;
 
 /// A MiniMax image aspect ratio with its documented output dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -262,8 +268,7 @@ impl MinimaxImageRequest {
         validate_non_empty(&self.model, "MiniMax image model must not be empty")?;
         validate_character_count(
             &self.prompt,
-            1,
-            MAX_PROMPT_CHARACTERS,
+            1..=MAX_PROMPT_CHARACTERS,
             "MiniMax image prompt must contain between 1 and 1500 characters",
         )?;
         validate_count(self.count)
@@ -433,19 +438,11 @@ impl MinimaxImages {
     ) -> Result<MinimaxImageGeneration, Error> {
         request.validate()?;
         let expected_format = request.response_format;
-        let body = RequestBody::json(&request.wire()).map_err(|source| {
-            Error::new(ErrorKind::InvalidInput, "MiniMax image request is invalid")
-                .with_source(source)
-        })?;
-        let response: ImageResponseEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(IMAGE_GENERATION_TARGET)?,
-            body,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let body = json_body(&request.wire(), "MiniMax image request is invalid")?;
+        let response: ImageResponseEnvelope = self
+            .runtime
+            .post_json(target(IMAGE_GENERATION_TARGET)?, body, options)
+            .await?;
         response.into_generation(expected_format)
     }
 }
@@ -478,12 +475,9 @@ impl ImageResponseEnvelope {
         self,
         expected_format: MinimaxImageResponseFormat,
     ) -> Result<MinimaxImageGeneration, Error> {
-        let data = self.data.ok_or_else(|| {
-            Error::new(
-                ErrorKind::ProtocolViolation,
-                "MiniMax image response omitted generation data",
-            )
-        })?;
+        let data = self
+            .data
+            .ok_or_else(|| protocol_violation("MiniMax image response omitted generation data"))?;
         let metadata = self
             .metadata
             .map_or_else(MinimaxImageMetadata::default, |metadata| {
@@ -492,32 +486,20 @@ impl ImageResponseEnvelope {
                     failed_count: metadata.failed_count,
                 }
             });
-        let actual_count = match expected_format {
-            MinimaxImageResponseFormat::Url => {
-                if !data.image_base64.is_empty() {
-                    return Err(Error::new(
-                        ErrorKind::ProtocolViolation,
-                        "MiniMax image response returned an unexpected representation",
-                    ));
-                }
-                data.image_urls.len()
-            }
-            MinimaxImageResponseFormat::Base64 => {
-                if !data.image_urls.is_empty() {
-                    return Err(Error::new(
-                        ErrorKind::ProtocolViolation,
-                        "MiniMax image response returned an unexpected representation",
-                    ));
-                }
-                data.image_base64.len()
-            }
+        let (expected, unexpected) = match expected_format {
+            MinimaxImageResponseFormat::Url => (&data.image_urls, &data.image_base64),
+            MinimaxImageResponseFormat::Base64 => (&data.image_base64, &data.image_urls),
         };
+        if !unexpected.is_empty() {
+            return Err(protocol_violation(
+                "MiniMax image response returned an unexpected representation",
+            ));
+        }
         if metadata
             .success_count
-            .is_some_and(|reported| reported as usize != actual_count)
+            .is_some_and(|reported| reported as usize != expected.len())
         {
-            return Err(Error::new(
-                ErrorKind::ProtocolViolation,
+            return Err(protocol_violation(
                 "MiniMax image response success count did not match its output",
             ));
         }
@@ -532,11 +514,7 @@ impl ImageResponseEnvelope {
     }
 }
 
-impl NativeResponseEnvelope for ImageResponseEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
+native_responses!(true; ImageResponseEnvelope);
 
 #[derive(Deserialize)]
 struct ImageDataWire {
@@ -586,7 +564,7 @@ fn validate_dimension(value: u16) -> Result<(), Error> {
 }
 
 fn validate_count(count: u8) -> Result<(), Error> {
-    if !(1..=9).contains(&count) {
+    if !(1..=MAX_IMAGE_COUNT).contains(&count) {
         return Err(invalid_input("MiniMax image count must be between 1 and 9"));
     }
     Ok(())
@@ -594,30 +572,6 @@ fn validate_count(count: u8) -> Result<(), Error> {
 
 fn subject_references_are_empty(value: &&[MinimaxImageSubjectReference]) -> bool {
     value.is_empty()
-}
-
-fn validate_character_count(
-    value: &str,
-    minimum: usize,
-    maximum: usize,
-    message: &'static str,
-) -> Result<(), Error> {
-    let count = value.chars().count();
-    if !(minimum..=maximum).contains(&count) {
-        return Err(invalid_input(message));
-    }
-    Ok(())
-}
-
-fn validate_non_empty(value: &str, message: &'static str) -> Result<(), Error> {
-    if value.trim().is_empty() {
-        return Err(invalid_input(message));
-    }
-    Ok(())
-}
-
-fn invalid_input(message: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidInput, message)
 }
 
 #[cfg(test)]

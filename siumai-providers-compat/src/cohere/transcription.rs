@@ -2,16 +2,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http::Method;
-use http::header::{ACCEPT, HeaderValue};
 use serde::Deserialize;
 use siumai_core::{
     CallOptions, Error, ErrorContext, ErrorKind, ModelOperation, ResponseMetadata,
     TranscriptionRequest, TranscriptionResponse, Usage,
 };
-use siumai_transport::{
-    MultipartBody, MultipartPart, ReplaySafety, RequestBody, RequestBuildError, RequestHeaders,
-    RequestPlan, RequestTarget,
+use siumai_transport::{MultipartPart, RequestBuildError, RequestPlan};
+
+use crate::internal::http::decode_json;
+use crate::internal::media::{
+    accept_headers, execute, multipart_content_type, multipart_text, post_multipart,
 };
 
 use super::model::{provider_status_error, response_request_id};
@@ -20,6 +20,7 @@ use super::provider::CohereRuntime;
 const TRANSCRIPTION_TARGET: &str = "audio/transcriptions";
 const MAX_AUDIO_BYTES: usize = 25_000_000;
 const MAX_LANGUAGE_BYTES: usize = 64;
+const REQUEST_BUILD_ERROR: &str = "Cohere audio transcription request could not be encoded";
 
 /// One bounded request for Cohere's model-less v2 audio transcription resource.
 #[derive(Clone, PartialEq)]
@@ -70,7 +71,7 @@ impl CohereTranscriptionRequest {
         self.temperature
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    fn validate(&self) -> Result<&'static str, Error> {
         if self.audio.is_empty() {
             return Err(invalid_input(
                 "Cohere transcription audio must not be empty",
@@ -83,11 +84,11 @@ impl CohereTranscriptionRequest {
                 MAX_AUDIO_BYTES as u64,
             ));
         }
-        if audio_file_name(&self.media_type).is_none() {
-            return Err(invalid_input(
+        let file_name = audio_file_name(&self.media_type).ok_or_else(|| {
+            invalid_input(
                 "Cohere transcription media type must be MP3, WAV, FLAC, AAC, M4A, or OGG",
-            ));
-        }
+            )
+        })?;
         if self.language.trim().is_empty()
             || self.language.len() > MAX_LANGUAGE_BYTES
             || self.language.chars().any(char::is_control)
@@ -104,7 +105,7 @@ impl CohereTranscriptionRequest {
                 "Cohere transcription temperature must be between 0 and 1",
             ));
         }
-        Ok(())
+        Ok(file_name)
     }
 }
 
@@ -154,32 +155,23 @@ impl CohereTranscriptions {
         options: CallOptions,
     ) -> Result<TranscriptionResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
-        request
-            .validate()
-            .map_err(|error| self.contextualize(error))?;
-        let response = self
-            .runtime
-            .transport
-            .execute(
-                transcription_plan(&request).map_err(|error| self.contextualize(error))?,
-                options,
-            )
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(provider_status_error(response)));
-        }
+        let with_context = |error| self.contextualize(error);
+        let file_name = request.validate().map_err(with_context)?;
+        let plan = transcription_plan(&request, file_name).map_err(with_context)?;
+        let response = execute(
+            &self.runtime.transport,
+            plan,
+            options,
+            provider_status_error,
+        )
+        .await
+        .map_err(with_context)?;
         let request_id = response_request_id(response.headers());
-        let decoded = serde_json::from_slice::<TranscriptionWireResponse>(response.body())
-            .map_err(|source| {
-                self.contextualize(
-                    Error::new(
-                        ErrorKind::Protocol,
-                        "Cohere returned an invalid audio transcription response",
-                    )
-                    .with_source(source),
-                )
-            })?;
+        let decoded: TranscriptionWireResponse = decode_json(
+            response.body(),
+            "Cohere returned an invalid audio transcription response",
+        )
+        .map_err(with_context)?;
         let result = TranscriptionResponse {
             text: decoded.text,
             language: None,
@@ -195,9 +187,7 @@ impl CohereTranscriptions {
             warnings: Vec::new(),
             provider: Default::default(),
         };
-        result
-            .validate()
-            .map_err(|error| self.contextualize(error))?;
+        result.validate().map_err(with_context)?;
         Ok(result)
     }
 
@@ -226,21 +216,18 @@ struct TranscriptionWireResponse {
     text: String,
 }
 
-fn transcription_plan(request: &CohereTranscriptionRequest) -> Result<RequestPlan, Error> {
-    let content_type = HeaderValue::from_str(request.media_type()).map_err(|source| {
-        invalid_input("Cohere transcription media type cannot be encoded as multipart metadata")
-            .with_source(source)
-    })?;
+fn transcription_plan(
+    request: &CohereTranscriptionRequest,
+    file_name: &str,
+) -> Result<RequestPlan, Error> {
+    let content_type = multipart_content_type(
+        request.media_type(),
+        "Cohere transcription media type cannot be encoded as multipart metadata",
+    )?;
     let mut parts = vec![
-        MultipartPart::file(
-            "file",
-            audio_file_name(request.media_type()).expect("validated media type"),
-            content_type,
-            request.audio().clone(),
-        )
-        .map_err(request_build_error)?,
-        MultipartPart::field("language", request.language().as_bytes().to_vec())
+        MultipartPart::file("file", file_name, content_type, request.audio().clone())
             .map_err(request_build_error)?,
+        multipart_text("language", request.language(), REQUEST_BUILD_ERROR)?,
     ];
     if let Some(temperature) = request.temperature() {
         parts.push(
@@ -248,17 +235,8 @@ fn transcription_plan(request: &CohereTranscriptionRequest) -> Result<RequestPla
                 .map_err(request_build_error)?,
         );
     }
-    let headers = RequestHeaders::new()
-        .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-        .map_err(request_build_error)?;
-    RequestPlan::new(
-        Method::POST,
-        RequestTarget::new(TRANSCRIPTION_TARGET).map_err(request_build_error)?,
-    )
-    .with_headers(headers)
-    .with_body(RequestBody::multipart(MultipartBody::new(parts)))
-    .with_replay_safety(ReplaySafety::Never)
-    .map_err(request_build_error)
+    let headers = accept_headers("application/json").map_err(request_build_error)?;
+    post_multipart(TRANSCRIPTION_TARGET, headers, parts).map_err(request_build_error)
 }
 
 fn audio_file_name(media_type: &str) -> Option<&'static str> {
@@ -278,11 +256,7 @@ fn invalid_input(message: &'static str) -> Error {
 }
 
 fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::InvalidInput,
-        "Cohere audio transcription request could not be encoded",
-    )
-    .with_source(source)
+    Error::new(ErrorKind::InvalidInput, REQUEST_BUILD_ERROR).with_source(source)
 }
 
 #[cfg(test)]

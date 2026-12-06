@@ -7,6 +7,16 @@ use crate::anthropic_compatible::{
     AnthropicCompatibleConfigError, AnthropicCompatibleProfile, MessagesCallOptions,
     MessagesRequestPolicy, MessagesRequestRequirements,
 };
+use crate::internal::compat_delegate::chat_and_responses_profile;
+use crate::internal::language_codec::{
+    AssistantPrefill, ProjectedStreamDecoder, StreamProjection, chat_call,
+    has_unverified_messages_options, invalid, media_parts, parse_options,
+    project_serialized_effort, rejected, responses_call,
+};
+use crate::internal::support::{
+    chat_and_responses_scopes, language_model_profile, protocol_evidence, scope as support_scope,
+    verified_profile as build_verified_profile,
+};
 use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, CompatibleStreamDecoder, PreparedChatCall, PreparedResponsesCall,
     ResponsesCodecPolicy,
@@ -15,13 +25,11 @@ use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProf
 use chrono::NaiveDate;
 use serde_json::{Map, Value};
 use siumai_core::{
-    ApiModeId, ApiStability, CatalogError, ContentPart, Error, ErrorKind, InvalidId,
-    LanguageRequest, LanguageResponse, LanguageStreamDecoder, LanguageStreamEvent, MessageRole,
-    ModelCatalog, ModelFamily, ModelId, ModelLifecycle, ModelOperation, ModelProfile,
+    ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, LanguageResponse,
+    LanguageStreamEvent, ModelCatalog, ModelFamily, ModelId, ModelLifecycle, ModelProfile,
     OfficialSource, PartialLanguageOutput, PlatformId, ProfileError, ProfileId, ProtocolContractId,
-    ProtocolId, ProviderId, ProviderProfile, ProviderScope, ReplayDomain, ResponseDiagnostics,
-    StreamTerminal, SupportScope, TypedProviderOptions, Usage, UsageUpdate, UsageValue,
-    VerificationDate, VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim, Warning,
+    ProviderId, ProviderScope, ReplayDomain, StreamTerminal, SupportScope, Usage, UsageUpdate,
+    UsageValue, VerificationDate, VerificationEvidence, VerifiedFidelity, Warning,
 };
 use siumai_protocol_anthropic::messages::{
     API_MODE_ID as MESSAGES_API_MODE_ID, MessagesEncodingRuleError, MessagesEncodingRules,
@@ -32,10 +40,8 @@ use siumai_protocol_openai::chat_completions::{
     DialectError, PROTOCOL_ID as CHAT_PROTOCOL_ID, WireFieldName,
     decode_response as decode_chat_response,
 };
-use siumai_protocol_openai::responses::{
-    API_MODE_ID as RESPONSES_API_MODE_ID, OPENAI_RESPONSES_PROTOCOL, ResponsesWireDialect,
-};
-use siumai_transport::{EndpointConfig, RequestHeaders, ResponseHeaders};
+use siumai_protocol_openai::responses::ResponsesWireDialect;
+use siumai_transport::{EndpointConfig, ResponseHeaders};
 use thiserror::Error as ThisError;
 
 use crate::deepseek::annotations::DeepSeekAssistantPrefix;
@@ -67,36 +73,33 @@ pub(crate) fn messages_profile(
 ) -> Result<AnthropicCompatibleProfile, DeepSeekProfileError> {
     let provider = ProviderId::new(PROVIDER_ID)?;
     let platform = PlatformId::new(PLATFORM_ID)?;
-    let scope = SupportScope::new(
+    let scope = support_scope(
         provider.clone(),
         platform.clone(),
         ModelFamily::Language,
-        ProtocolId::new(MESSAGES_PROTOCOL_ID)?,
-        ApiModeId::new(MESSAGES_API_MODE_ID)?,
-    );
+        MESSAGES_PROTOCOL_ID,
+        MESSAGES_API_MODE_ID,
+    )?;
     let profile = if verified_endpoint {
         let verified_at = VerificationDate::new(
             NaiveDate::parse_from_str(MESSAGES_VERIFIED_ON, "%Y-%m-%d")
                 .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
         );
-        let evidence = VerificationEvidence::new(
-            OfficialSource::new(MESSAGES_SOURCE)?,
+        let evidence = protocol_evidence::<DeepSeekProfileError>(
+            MESSAGES_SOURCE,
             verified_at,
-            ProtocolContractId::new("deepseek-anthropic-messages-2026-08")?,
-        );
+            "deepseek-anthropic-messages-2026-08",
+        )?;
         let catalog = ModelCatalog::new([
             model_profile(DEEPSEEK_FLASH, &scope, &evidence)?,
             model_profile(DEEPSEEK_V4_FLASH, &scope, &evidence)?,
             model_profile(DEEPSEEK_V4_PRO, &scope, &evidence)?,
         ])?;
-        let provider_profile = ProviderProfile::verified(
+        let provider_profile = build_verified_profile(
             ProfileId::new("deepseek.messages")?,
-            vec![VerifiedSupportClaim::new(
-                scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Stable,
-                evidence,
-            )],
+            VerifiedFidelity::Compatible,
+            ApiStability::Stable,
+            [(scope, evidence)],
             catalog,
         )?;
         AnthropicCompatibleProfile::verified(provider_profile, endpoint, MESSAGES_API_VERSION)?
@@ -133,16 +136,13 @@ pub(crate) fn profile(
         .with_reasoning_output_field(reasoning)
         .with_cache_read_tokens_field(cache_read);
 
-    let profile = if verified_endpoint {
-        verified_profile(provider, endpoint, dialect)?.with_replay_domain(replay_domain)?
-    } else {
-        OpenAiCompatibleProfile::custom_chat_and_responses(
-            provider,
-            endpoint,
-            replay_domain,
-            dialect,
-        )?
-    };
+    let profile = chat_and_responses_profile(
+        provider,
+        endpoint,
+        replay_domain,
+        dialect,
+        verified_endpoint.then_some(verified_profile),
+    )?;
 
     Ok(profile
         .with_tool_suppression(true)
@@ -209,19 +209,7 @@ impl MessagesRequestPolicy for DeepSeekMessagesPolicy {
                 }
             }
         }
-        if options.output_effort().is_some()
-            || options.task_budget().is_some()
-            || options.fallbacks().is_some()
-            || options.top_k().is_some()
-            || options.service_tier().is_some()
-            || options.cache_control().is_some()
-            || options.speed().is_some()
-            || options.inference_geo().is_some()
-            || options.container().is_some()
-            || options.context_management().is_some()
-            || options.mcp_servers().is_some()
-            || !options.extra().is_empty()
-        {
+        if has_unverified_messages_options(options) {
             return Err(unsupported(
                 "DeepSeek Messages does not support the selected Anthropic request control",
             ));
@@ -232,24 +220,9 @@ impl MessagesRequestPolicy for DeepSeekMessagesPolicy {
 
 fn verified_profile(
     provider: ProviderId,
-    endpoint: EndpointConfig,
-    dialect: ChatCompletionsDialect,
-) -> Result<OpenAiCompatibleProfile, DeepSeekProfileError> {
+) -> Result<siumai_core::ProviderProfile, DeepSeekProfileError> {
     let platform = PlatformId::new(PLATFORM_ID)?;
-    let chat_scope = SupportScope::new(
-        provider.clone(),
-        platform.clone(),
-        ModelFamily::Language,
-        ProtocolId::new(CHAT_PROTOCOL_ID)?,
-        ApiModeId::new(CHAT_API_MODE_ID)?,
-    );
-    let responses_scope = SupportScope::new(
-        provider,
-        platform,
-        ModelFamily::Language,
-        ProtocolId::new(OPENAI_RESPONSES_PROTOCOL)?,
-        ApiModeId::new(RESPONSES_API_MODE_ID)?,
-    );
+    let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
     let chat_verified_at = VerificationDate::new(
         NaiveDate::parse_from_str(CHAT_VERIFIED_ON, "%Y-%m-%d")
             .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
@@ -258,16 +231,16 @@ fn verified_profile(
         NaiveDate::parse_from_str(RESPONSES_VERIFIED_ON, "%Y-%m-%d")
             .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
     );
-    let chat_evidence = VerificationEvidence::new(
-        OfficialSource::new(CHAT_SOURCE)?,
+    let chat_evidence = protocol_evidence::<DeepSeekProfileError>(
+        CHAT_SOURCE,
         chat_verified_at,
-        ProtocolContractId::new("deepseek-v4-openai-chat-2026-08")?,
-    );
-    let responses_evidence = VerificationEvidence::new(
-        OfficialSource::new(RESPONSES_SOURCE)?,
+        "deepseek-v4-openai-chat-2026-08",
+    )?;
+    let responses_evidence = protocol_evidence::<DeepSeekProfileError>(
+        RESPONSES_SOURCE,
         responses_verified_at,
-        ProtocolContractId::new("deepseek-v4-openai-responses-2026-08")?,
-    );
+        "deepseek-v4-openai-responses-2026-08",
+    )?;
     let catalog = ModelCatalog::new([
         model_profile(DEEPSEEK_FLASH, &chat_scope, &chat_evidence)?,
         model_profile(DEEPSEEK_V4_FLASH, &chat_scope, &chat_evidence)?,
@@ -276,28 +249,15 @@ fn verified_profile(
         model_profile(DEEPSEEK_V4_FLASH, &responses_scope, &responses_evidence)?,
         model_profile(DEEPSEEK_V4_PRO, &responses_scope, &responses_evidence)?,
     ])?;
-    let provider_profile = ProviderProfile::verified(
+    Ok(build_verified_profile(
         ProfileId::new(PROVIDER_ID)?,
-        vec![
-            VerifiedSupportClaim::new(
-                chat_scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Stable,
-                chat_evidence,
-            ),
-            VerifiedSupportClaim::new(
-                responses_scope,
-                VerifiedFidelity::Compatible,
-                ApiStability::Stable,
-                responses_evidence,
-            ),
+        VerifiedFidelity::Compatible,
+        ApiStability::Stable,
+        [
+            (chat_scope, chat_evidence),
+            (responses_scope, responses_evidence),
         ],
         catalog,
-    )?;
-    Ok(OpenAiCompatibleProfile::verified_chat_and_responses(
-        provider_profile,
-        endpoint,
-        dialect,
     )?)
 }
 
@@ -306,34 +266,31 @@ fn verified_beta_profile(
     endpoint: EndpointConfig,
     dialect: ChatCompletionsDialect,
 ) -> Result<OpenAiCompatibleProfile, DeepSeekProfileError> {
-    let scope = SupportScope::new(
+    let scope = support_scope(
         provider,
         PlatformId::new(BETA_PLATFORM_ID)?,
         ModelFamily::Language,
-        ProtocolId::new(CHAT_PROTOCOL_ID)?,
-        ApiModeId::new(CHAT_API_MODE_ID)?,
-    );
+        CHAT_PROTOCOL_ID,
+        CHAT_API_MODE_ID,
+    )?;
     let verified_at = VerificationDate::new(
         NaiveDate::parse_from_str(MESSAGES_VERIFIED_ON, "%Y-%m-%d")
             .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
     );
-    let evidence = VerificationEvidence::new(
-        OfficialSource::new(BETA_SOURCE)?,
+    let evidence = protocol_evidence::<DeepSeekProfileError>(
+        BETA_SOURCE,
         verified_at,
-        ProtocolContractId::new("deepseek-beta-chat-strict-prefix-2026-08")?,
-    );
+        "deepseek-beta-chat-strict-prefix-2026-08",
+    )?;
     let catalog = ModelCatalog::new([
         model_profile(DEEPSEEK_V4_FLASH, &scope, &evidence)?,
         model_profile(DEEPSEEK_V4_PRO, &scope, &evidence)?,
     ])?;
-    let profile = ProviderProfile::verified(
+    let profile = build_verified_profile(
         ProfileId::new("deepseek.beta")?,
-        vec![VerifiedSupportClaim::new(
-            scope,
-            VerifiedFidelity::Compatible,
-            ApiStability::Experimental,
-            evidence,
-        )],
+        VerifiedFidelity::Compatible,
+        ApiStability::Experimental,
+        [(scope, evidence)],
         catalog,
     )?;
     Ok(OpenAiCompatibleProfile::verified_chat(
@@ -358,13 +315,7 @@ fn model_profile(
     } else {
         evidence.clone()
     };
-    Ok(ModelProfile::new(
-        ModelId::new(model)?,
-        scope.clone(),
-        [ModelOperation::Generate, ModelOperation::Stream],
-        ModelLifecycle::Active,
-        evidence,
-    )?)
+    language_model_profile(model, scope, ModelLifecycle::Active, evidence)
 }
 
 #[derive(Debug, ThisError)]
@@ -421,15 +372,19 @@ impl ChatCodecPolicy for DeepSeekChatCodecPolicy {
     ) -> Result<PreparedChatCall, Error> {
         reject_legacy_options(&extra)?;
         reject_media(&request)?;
-        let options = parse_chat_options(&extra)?;
-        let prefix = assistant_prefix_index(&request)?;
+        let options: DeepSeekChatOptions = parse_options(
+            &extra,
+            "DeepSeek Chat options have an invalid wire shape",
+            "DeepSeek Chat options are invalid",
+        )?;
+        let has_prefix = has_assistant_prefix(&request)?;
         if !self.beta {
             if options.strict_tools == Some(true) {
                 return Err(unsupported(
                     "DeepSeek strict tools require the beta Chat handle",
                 ));
             }
-            if prefix.is_some() {
+            if has_prefix {
                 return Err(unsupported(
                     "DeepSeek prefix completion requires the beta Chat handle",
                 ));
@@ -447,12 +402,8 @@ impl ChatCodecPolicy for DeepSeekChatCodecPolicy {
             ));
         }
         Ok(PreparedChatCall {
-            request,
-            dialect,
-            extra,
-            headers: RequestHeaders::new(),
-            prompt_cache_resolver: None,
             warnings,
+            ..chat_call(request, dialect, extra)
         })
     }
 
@@ -514,8 +465,8 @@ impl ChatCodecPolicy for DeepSeekChatCodecPolicy {
             if strict {
                 mark_strict_tools(&mut body)?;
             }
-            if assistant_prefix_index(&prepared.request)?.is_some() {
-                mark_assistant_prefix(&mut body)?;
+            if has_assistant_prefix(&prepared.request)? {
+                ASSISTANT_PREFIX.mark(&mut body)?;
             }
         }
         Ok(body)
@@ -539,10 +490,10 @@ impl ChatCodecPolicy for DeepSeekChatCodecPolicy {
         model: ModelId,
         dialect: ChatCompletionsDialect,
     ) -> CompatibleStreamDecoder {
-        Box::new(DeepSeekChatStreamDecoder {
-            inner: ChatCompletionsStreamDecoder::new(scope, model, dialect),
-            usage: DeepSeekUsageDetails::default(),
-        })
+        Box::new(ProjectedStreamDecoder::new(
+            ChatCompletionsStreamDecoder::new(scope, model, dialect),
+            DeepSeekUsageDetails::default(),
+        ))
     }
 }
 
@@ -562,22 +513,18 @@ impl ResponsesCodecPolicy for DeepSeekResponsesCodecPolicy {
     ) -> Result<PreparedResponsesCall, Error> {
         reject_media(&request)?;
         reject_unsupported_responses_fields(&extra)?;
-        let options = parse_responses_options(&extra)?;
+        let options: DeepSeekResponsesOptions = parse_options(
+            &extra,
+            "DeepSeek Responses options have an invalid wire shape",
+            "DeepSeek Responses options are invalid",
+        )?;
         extra.remove("reasoning_effort");
         extra.remove("native_tools");
-        if let Some(effort) = options.reasoning_effort {
-            let effort = serde_json::to_value(effort).map_err(|source| {
-                Error::new(
-                    ErrorKind::Internal,
-                    "DeepSeek reasoning effort could not be serialized",
-                )
-                .with_source(source)
-            })?;
-            extra.insert(
-                "reasoning".to_string(),
-                serde_json::json!({"effort": effort}),
-            );
-        }
+        project_serialized_effort(
+            &mut extra,
+            options.reasoning_effort,
+            "DeepSeek reasoning effort could not be serialized",
+        )?;
 
         let native_tools = options
             .native_tools
@@ -585,90 +532,22 @@ impl ResponsesCodecPolicy for DeepSeekResponsesCodecPolicy {
             .map(|tool| tool.as_wire_value())
             .collect();
 
-        Ok(PreparedResponsesCall {
-            request,
-            extra,
-            headers: RequestHeaders::new(),
-            native_tools,
-            function_tools: BTreeMap::new(),
-            warnings: Vec::new(),
-        })
+        Ok(responses_call(request, extra, native_tools))
     }
 }
 
-fn parse_chat_options(extra: &BTreeMap<String, Value>) -> Result<DeepSeekChatOptions, Error> {
-    let options: DeepSeekChatOptions = serde_json::from_value(Value::Object(
-        extra.clone().into_iter().collect(),
-    ))
-    .map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "DeepSeek Chat options have an invalid wire shape",
-        )
-        .with_source(source)
-    })?;
-    options.validate().map_err(|source| {
-        Error::new(ErrorKind::InvalidInput, "DeepSeek Chat options are invalid").with_source(source)
-    })?;
-    Ok(options)
-}
+const ASSISTANT_PREFIX: AssistantPrefill = AssistantPrefill {
+    wire_flag: "prefix",
+    invalid_annotation: "DeepSeek assistant-prefix annotation is invalid",
+    duplicate: "DeepSeek prefix completion accepts exactly one annotated assistant message",
+    wrong_role: "DeepSeek prefix completion must annotate an assistant message",
+    not_final: "DeepSeek prefix completion must annotate the final message",
+    missing_wire_message: "DeepSeek prefix encoding omitted the final assistant message",
+    wrong_wire_role: "DeepSeek prefix encoding changed the final assistant message role",
+};
 
-fn parse_responses_options(
-    extra: &BTreeMap<String, Value>,
-) -> Result<DeepSeekResponsesOptions, Error> {
-    let options: DeepSeekResponsesOptions = serde_json::from_value(Value::Object(
-        extra.clone().into_iter().collect(),
-    ))
-    .map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "DeepSeek Responses options have an invalid wire shape",
-        )
-        .with_source(source)
-    })?;
-    options.validate().map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "DeepSeek Responses options are invalid",
-        )
-        .with_source(source)
-    })?;
-    Ok(options)
-}
-
-fn assistant_prefix_index(request: &LanguageRequest) -> Result<Option<usize>, Error> {
-    let mut prefix_index = None;
-    for (index, message) in request.messages.iter().enumerate() {
-        let annotation = message
-            .annotations()
-            .decode::<DeepSeekAssistantPrefix>()
-            .map_err(|source| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "DeepSeek assistant-prefix annotation is invalid",
-                )
-                .with_source(source)
-            })?;
-        if annotation.is_none() {
-            continue;
-        }
-        if prefix_index.replace(index).is_some() {
-            return Err(invalid(
-                "DeepSeek prefix completion accepts exactly one annotated assistant message",
-            ));
-        }
-        if message.role() != MessageRole::Assistant {
-            return Err(invalid(
-                "DeepSeek prefix completion must annotate an assistant message",
-            ));
-        }
-    }
-    if prefix_index.is_some_and(|index| index + 1 != request.messages.len()) {
-        return Err(invalid(
-            "DeepSeek prefix completion must annotate the final message",
-        ));
-    }
-    Ok(prefix_index)
+fn has_assistant_prefix(request: &LanguageRequest) -> Result<bool, Error> {
+    ASSISTANT_PREFIX.validate::<DeepSeekAssistantPrefix>(request, |_| Ok(()))
 }
 
 fn validate_strict_tools(request: &LanguageRequest) -> Result<(), Error> {
@@ -794,28 +673,6 @@ fn mark_strict_tools(body: &mut Value) -> Result<(), Error> {
     Ok(())
 }
 
-fn mark_assistant_prefix(body: &mut Value) -> Result<(), Error> {
-    let message = body
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .and_then(|messages| messages.last_mut())
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::Internal,
-                "DeepSeek prefix encoding omitted the final assistant message",
-            )
-        })?;
-    if message.get("role").and_then(Value::as_str) != Some("assistant") {
-        return Err(Error::new(
-            ErrorKind::Internal,
-            "DeepSeek prefix encoding changed the final assistant message role",
-        ));
-    }
-    message.insert("prefix".to_string(), Value::Bool(true));
-    Ok(())
-}
-
 fn reject_unsupported_responses_fields(extra: &BTreeMap<String, Value>) -> Result<(), Error> {
     for field in [
         "previous_response_id",
@@ -839,10 +696,10 @@ fn reject_unsupported_responses_fields(extra: &BTreeMap<String, Value>) -> Resul
                 ErrorKind::Unsupported,
                 "DeepSeek Responses received an unsupported option",
             )
-            .with_source(siumai_core::ProviderOptionError::Rejected {
-                path: field.to_string(),
-                reason: "the current DeepSeek Responses API does not accept this field".to_string(),
-            }));
+            .with_source(rejected(
+                field,
+                "the current DeepSeek Responses API does not accept this field",
+            )));
         }
     }
     Ok(())
@@ -865,22 +722,12 @@ fn reject_legacy_options(extra: &BTreeMap<String, Value>) -> Result<(), Error> {
 }
 
 fn reject_media(request: &LanguageRequest) -> Result<(), Error> {
-    if request.messages.iter().any(|message| {
-        message
-            .content()
-            .iter()
-            .any(|part| matches!(part.content(), ContentPart::Media(_)))
-    }) {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
+    if media_parts(request).next().is_some() {
+        return Err(unsupported(
             "DeepSeek V4 language endpoints do not declare media input support",
         ));
     }
     Ok(())
-}
-
-fn invalid(message: &'static str) -> Error {
-    Error::new(ErrorKind::InvalidInput, message)
 }
 
 fn unsupported(message: &'static str) -> Error {
@@ -1020,33 +867,20 @@ fn augment_partial(
     })
 }
 
-struct DeepSeekChatStreamDecoder {
-    inner: ChatCompletionsStreamDecoder,
-    usage: DeepSeekUsageDetails,
-}
-
-impl LanguageStreamDecoder for DeepSeekChatStreamDecoder {
-    type ProtocolFrame = str;
-
-    fn set_response_diagnostics(&mut self, diagnostics: ResponseDiagnostics) {
-        self.inner.set_response_diagnostics(diagnostics);
-    }
-
-    fn decode(&mut self, frame: &str) -> Result<Vec<LanguageStreamEvent>, Error> {
-        self.usage.merge(DeepSeekUsageDetails::from_frame(frame));
-        let mut events = self.inner.decode(frame)?;
-        augment_events(&mut events, &self.usage)?;
+impl StreamProjection<ChatCompletionsStreamDecoder> for DeepSeekUsageDetails {
+    fn decode_frame(
+        &mut self,
+        decoder: &mut ChatCompletionsStreamDecoder,
+        frame: &str,
+    ) -> Result<Vec<LanguageStreamEvent>, Error> {
+        self.merge(DeepSeekUsageDetails::from_frame(frame));
+        let mut events = decoder.decode(frame)?;
+        self.project_events(&mut events)?;
         Ok(events)
     }
 
-    fn finish(&mut self) -> Result<Vec<LanguageStreamEvent>, Error> {
-        let mut events = self.inner.finish()?;
-        augment_events(&mut events, &self.usage)?;
-        Ok(events)
-    }
-
-    fn terminal_seen(&self) -> bool {
-        self.inner.terminal_seen()
+    fn project_events(&self, events: &mut [LanguageStreamEvent]) -> Result<(), Error> {
+        augment_events(events, self)
     }
 }
 
@@ -1085,7 +919,8 @@ mod tests {
         CacheControl, CacheTtl, MessagesServiceTierPreference, TokenTaskBudget,
     };
     use siumai_core::{
-        Message, MessageRole, StructuredOutputSpec, ToolCall, ToolOutcome, ToolResult, ToolSpec,
+        ApiModeId, ContentPart, Message, MessageRole, ProtocolId, StructuredOutputSpec, ToolCall,
+        ToolOutcome, ToolResult, ToolSpec,
     };
     use siumai_protocol_anthropic::messages::OutputEffort;
 

@@ -1,7 +1,5 @@
 //! Preconfigured OpenAI-compatible language providers.
 
-use std::env::{self, VarError};
-
 use thiserror::Error;
 
 use crate::OpenAiCompatibleConfigError;
@@ -39,11 +37,8 @@ pub enum PresetConfigError {
 }
 
 fn optional_env(name: &'static str) -> Result<Option<String>, PresetConfigError> {
-    match env::var(name) {
-        Ok(value) => Ok((!value.trim().is_empty()).then_some(value)),
-        Err(VarError::NotPresent) => Ok(None),
-        Err(VarError::NotUnicode(_)) => Err(PresetConfigError::InvalidEnvironmentVariable(name)),
-    }
+    crate::internal::env::read_nonblank(name)
+        .map_err(|_| PresetConfigError::InvalidEnvironmentVariable(name))
 }
 
 #[cfg(any(

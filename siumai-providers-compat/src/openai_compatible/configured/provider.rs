@@ -2,26 +2,25 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use rand::{TryRng, rngs::SysRng};
 use serde_json::{Map, Value};
 use siumai_core::{
-    InvalidId, LanguageModel, LanguageModelProvider, Model, ModelId, ModelLookupError,
-    ProfileError, Provider, ProviderId, ProviderInstanceId, ProviderOptionError,
-    ProviderOptionSelection, ProviderOptions, ProviderRegistration, ProviderScope, ReplayDomain,
-    ReplayDomainId,
+    InvalidId, LanguageModelProvider, Model, ModelId, ModelLookupError, ProfileError, Provider,
+    ProviderInstanceId, ProviderOptionError, ProviderOptionSelection, ProviderOptions,
+    ProviderRegistration, ProviderScope,
 };
 use siumai_protocol_openai::chat_completions::{
     CHAT_COMPLETIONS_TARGET, is_protected_option_field as is_chat_protected_field,
 };
 use siumai_protocol_openai::responses::is_protected_option_field as is_responses_protected_field;
-use siumai_transport::experimental::provider_author::{
-    ProviderTransportSource, ProviderTransportSourceError,
-};
+use siumai_transport::experimental::provider_author::ProviderTransportSourceError;
 use siumai_transport::{
     AuthApplier, EndpointConfig, EndpointError, ProviderHttpTransportSettings, ProviderTransport,
     ReplaySafety, RequestBuildError, RequestTarget, TransportConfigError,
 };
 use thiserror::Error;
+
+use crate::internal::configured::{TransportSource, language_registration};
+use crate::openai_compatible::instance_profile;
 
 use super::credentials::{CredentialSourceError, OpenAiCompatibleCredential};
 use super::mode::OpenAiCompatibleApiMode;
@@ -45,7 +44,7 @@ impl OpenAiCompatibleProvider {
         name: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Result<OpenAiCompatibleProviderBuilder, OpenAiCompatibleConfigError> {
-        let endpoint = endpoint_for_url(&base_url.into())?;
+        let endpoint = EndpointConfig::public_or_loopback(base_url.into())?;
         let profile = instance_profile(
             &name.into(),
             endpoint,
@@ -61,7 +60,7 @@ impl OpenAiCompatibleProvider {
         profile: OpenAiCompatibleProfile,
         credential: OpenAiCompatibleCredential,
     ) -> OpenAiCompatibleProviderBuilder {
-        OpenAiCompatibleProviderBuilder::new(profile, credential)
+        OpenAiCompatibleProviderBuilder::new(profile, TransportSource::Credential(credential))
     }
 
     /// Build a branded compatible provider around an already configured auth applier.
@@ -70,7 +69,7 @@ impl OpenAiCompatibleProvider {
         profile: OpenAiCompatibleProfile,
         auth: Arc<dyn AuthApplier>,
     ) -> OpenAiCompatibleProviderBuilder {
-        OpenAiCompatibleProviderBuilder::with_auth(profile, auth)
+        OpenAiCompatibleProviderBuilder::new(profile, TransportSource::Applied(auth))
     }
 
     /// Build a provider-author integration around an already configured transport.
@@ -83,7 +82,7 @@ impl OpenAiCompatibleProvider {
         profile: OpenAiCompatibleProfile,
         transport: ProviderTransport,
     ) -> OpenAiCompatibleProviderBuilder {
-        OpenAiCompatibleProviderBuilder::with_transport(profile, transport)
+        OpenAiCompatibleProviderBuilder::new(profile, TransportSource::Prebuilt(transport))
     }
 
     /// Create a lightweight model in the profile's recommended mode.
@@ -153,13 +152,9 @@ impl OpenAiCompatibleProvider {
         scope: Arc<ProviderScope>,
     ) -> ProviderRegistration {
         let provider = self.clone();
-        ProviderRegistration::from_language(
-            scope,
-            Arc::new(move |model| {
-                Ok(Arc::new(provider.create_language_model(mode, model)?)
-                    as Arc<dyn LanguageModel>)
-            }),
-        )
+        language_registration(scope, move |model| {
+            provider.create_language_model(mode, model)
+        })
     }
 
     pub fn profile(&self) -> &OpenAiCompatibleProfile {
@@ -215,7 +210,7 @@ impl fmt::Debug for OpenAiCompatibleProvider {
 
 pub struct OpenAiCompatibleProviderBuilder {
     profile: OpenAiCompatibleProfile,
-    transport_source: CompatibleTransportSource,
+    transport_source: TransportSource<OpenAiCompatibleCredential>,
     auth_conflicts_with_transport: bool,
     instance_id: Option<ProviderInstanceId>,
     http_transport_settings: Option<ProviderHttpTransportSettings>,
@@ -225,39 +220,17 @@ pub struct OpenAiCompatibleProviderBuilder {
 }
 
 impl OpenAiCompatibleProviderBuilder {
-    fn new(profile: OpenAiCompatibleProfile, credential: OpenAiCompatibleCredential) -> Self {
+    fn new(
+        profile: OpenAiCompatibleProfile,
+        transport_source: TransportSource<OpenAiCompatibleCredential>,
+    ) -> Self {
+        let http_transport_settings = transport_source.default_settings();
         Self {
             profile,
-            transport_source: CompatibleTransportSource::Credential(credential),
+            transport_source,
             auth_conflicts_with_transport: false,
             instance_id: None,
-            http_transport_settings: Some(ProviderHttpTransportSettings::default()),
-            chat_target: CHAT_COMPLETIONS_TARGET,
-            chat_defaults: BTreeMap::new(),
-            responses_defaults: BTreeMap::new(),
-        }
-    }
-
-    fn with_auth(profile: OpenAiCompatibleProfile, auth: Arc<dyn AuthApplier>) -> Self {
-        Self {
-            profile,
-            transport_source: CompatibleTransportSource::Applied(auth),
-            auth_conflicts_with_transport: false,
-            instance_id: None,
-            http_transport_settings: Some(ProviderHttpTransportSettings::default()),
-            chat_target: CHAT_COMPLETIONS_TARGET,
-            chat_defaults: BTreeMap::new(),
-            responses_defaults: BTreeMap::new(),
-        }
-    }
-
-    fn with_transport(profile: OpenAiCompatibleProfile, transport: ProviderTransport) -> Self {
-        Self {
-            profile,
-            transport_source: CompatibleTransportSource::Prebuilt(transport),
-            auth_conflicts_with_transport: false,
-            instance_id: None,
-            http_transport_settings: None,
+            http_transport_settings,
             chat_target: CHAT_COMPLETIONS_TARGET,
             chat_defaults: BTreeMap::new(),
             responses_defaults: BTreeMap::new(),
@@ -272,10 +245,7 @@ impl OpenAiCompatibleProviderBuilder {
     /// Select static bearer authentication when a key is supplied, or disable authentication.
     /// A prebuilt transport owns its authentication and makes this setting a build error.
     pub fn with_optional_api_key(mut self, api_key: Option<String>) -> Self {
-        if matches!(
-            self.transport_source,
-            CompatibleTransportSource::Prebuilt(_)
-        ) {
+        if matches!(self.transport_source, TransportSource::Prebuilt(_)) {
             self.auth_conflicts_with_transport = true;
             return self;
         }
@@ -283,7 +253,7 @@ impl OpenAiCompatibleProviderBuilder {
             OpenAiCompatibleCredential::unauthenticated,
             OpenAiCompatibleCredential::api_key,
         );
-        self.transport_source = CompatibleTransportSource::Credential(credential);
+        self.transport_source = TransportSource::Credential(credential);
         self.http_transport_settings
             .get_or_insert_with(ProviderHttpTransportSettings::default);
         self
@@ -351,42 +321,16 @@ impl OpenAiCompatibleProviderBuilder {
             &self.responses_defaults,
         )?;
 
-        let transport = match self.transport_source {
-            CompatibleTransportSource::Credential(credential) => {
+        let transport = self.transport_source.resolve(
+            self.profile.endpoint(),
+            self.http_transport_settings,
+            OpenAiCompatibleConfigError::MissingTransportSettings,
+            |credential| {
                 credential.validate_static()?;
-                let settings = self
-                    .http_transport_settings
-                    .ok_or(OpenAiCompatibleConfigError::MissingTransportSettings)?;
-                resolve_transport_source(
-                    ProviderTransportSource::configured(
-                        ProviderTransport::builder(self.profile.endpoint().clone())
-                            .with_auth(credential.into_auth()),
-                    )
-                    .with_http_transport_settings(settings),
-                    self.profile.endpoint(),
-                )?
-            }
-            CompatibleTransportSource::Applied(auth) => {
-                let settings = self
-                    .http_transport_settings
-                    .ok_or(OpenAiCompatibleConfigError::MissingTransportSettings)?;
-                resolve_transport_source(
-                    ProviderTransportSource::configured(
-                        ProviderTransport::builder(self.profile.endpoint().clone()).with_auth(auth),
-                    )
-                    .with_http_transport_settings(settings),
-                    self.profile.endpoint(),
-                )?
-            }
-            CompatibleTransportSource::Prebuilt(transport) => {
-                let source = ProviderTransportSource::prebuilt(transport);
-                let source = match self.http_transport_settings {
-                    Some(settings) => source.with_http_transport_settings(settings),
-                    None => source,
-                };
-                resolve_transport_source(source, self.profile.endpoint())?
-            }
-        };
+                Ok(credential.into_auth())
+            },
+            transport_source_error,
+        )?;
         let instance_id = self.instance_id.unwrap_or_default();
         Ok(OpenAiCompatibleProvider {
             runtime: Arc::new(ProviderRuntime {
@@ -408,17 +352,8 @@ impl OpenAiCompatibleProviderBuilder {
     }
 }
 
-enum CompatibleTransportSource {
-    Credential(OpenAiCompatibleCredential),
-    Applied(Arc<dyn AuthApplier>),
-    Prebuilt(ProviderTransport),
-}
-
-fn resolve_transport_source(
-    source: ProviderTransportSource,
-    expected: &siumai_transport::EndpointConfig,
-) -> Result<ProviderTransport, OpenAiCompatibleConfigError> {
-    source.resolve(expected).map_err(|error| match error {
+fn transport_source_error(source: ProviderTransportSourceError) -> OpenAiCompatibleConfigError {
+    match source {
         ProviderTransportSourceError::SettingsConflict => {
             OpenAiCompatibleConfigError::PrebuiltTransportSettingsConflict
         }
@@ -428,7 +363,7 @@ fn resolve_transport_source(
         ProviderTransportSourceError::Transport(error) => {
             OpenAiCompatibleConfigError::Transport(error)
         }
-    })
+    }
 }
 
 pub(crate) struct ProviderRuntime {
@@ -706,28 +641,6 @@ pub enum OpenAiCompatibleConfigError {
     DefaultsForUnavailableMode(OpenAiCompatibleApiMode),
     #[error("default option `{0}` attempts to override a canonical request field")]
     InvalidDefaultOption(String),
-}
-
-pub(crate) fn endpoint_for_url(base_url: &str) -> Result<EndpointConfig, EndpointError> {
-    EndpointConfig::public_or_loopback(base_url)
-}
-
-pub(crate) fn instance_profile(
-    name: &str,
-    endpoint: EndpointConfig,
-    mode: OpenAiCompatibleApiMode,
-) -> Result<OpenAiCompatibleProfile, OpenAiCompatibleConfigError> {
-    let provider = ProviderId::new(name)?;
-    OpenAiCompatibleProfile::custom_endpoint(provider, endpoint, instance_replay_domain()?, mode)
-}
-
-pub(crate) fn instance_replay_domain() -> Result<ReplayDomain, OpenAiCompatibleConfigError> {
-    let mut bytes = [0; 16];
-    SysRng
-        .try_fill_bytes(&mut bytes)
-        .map_err(OpenAiCompatibleConfigError::ReplayIdentityUnavailable)?;
-    let audience = ReplayDomainId::new(format!("instance-{:032x}", u128::from_be_bytes(bytes)))?;
-    Ok(ReplayDomain::custom(audience))
 }
 
 #[cfg(test)]

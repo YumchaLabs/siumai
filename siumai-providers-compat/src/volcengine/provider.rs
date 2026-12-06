@@ -3,26 +3,24 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::openai_compatible::{
-    CredentialSourceError, DynamicCredentialSource, OpenAiCompatibleApiMode,
-    OpenAiCompatibleConfigError, OpenAiCompatibleCredential, OpenAiCompatibleLanguageModel,
-    OpenAiCompatibleProvider,
+use crate::internal::compat_delegate::{
+    branded_credential, delegate_language_model, resolve_replay_domain,
+    with_chat_and_responses_defaults,
 };
-use async_trait::async_trait;
-use chrono::NaiveDate;
-use serde::Serialize;
-use serde_json::{Map, Value};
+use crate::internal::support::{native_claim, verification_date};
+use crate::openai_compatible::{
+    CredentialSourceError, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
+    OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider,
+};
 use siumai_core::{
-    ApiModeId, ApiStability, CallOptions, Error, GenericSupportClaim, ImageModel,
-    ImageModelProvider, InvalidId, LanguageCallError, LanguageModel, LanguageModelProvider,
-    LanguageRequest, LanguageResponse, LanguageStream, Model, ModelCatalog, ModelDescriptor,
-    ModelFamily, ModelId, ModelLookupError, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
-    NativeVerificationEvidence, OfficialSource, PlatformId, ProfileError, ProfileId,
-    ProtocolContractId, ProtocolId, Provider, ProviderId, ProviderInstanceId, ProviderOptionError,
-    ProviderOptions, ProviderProfile, ProviderRegistration, ProviderRegistrationError,
-    ProviderScope, ProviderSupportManifest, ReplayDomain, ReplayDomainId, SupportManifestError,
-    SupportScope, TypedProviderOptions, VerificationDate, VerificationEvidence, VerifiedFidelity,
-    VerifiedNativeSupportClaim, VerifiedSupportClaim,
+    ApiModeId, ApiStability, GenericSupportClaim, ImageModelProvider, InvalidId,
+    LanguageModelProvider, Model, ModelCatalog, ModelFamily, ModelId, ModelLookupError,
+    NativeSurfaceKind, OfficialSource, PlatformId, ProfileError, ProfileId, ProtocolContractId,
+    ProtocolId, Provider, ProviderId, ProviderInstanceId, ProviderOptionError, ProviderOptions,
+    ProviderProfile, ProviderRegistration, ProviderRegistrationError, ProviderScope,
+    ProviderSupportManifest, ReplayDomain, SupportManifestError, SupportScope,
+    TypedProviderOptions, VerificationEvidence, VerifiedFidelity, VerifiedNativeSupportClaim,
+    VerifiedSupportClaim,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
@@ -63,32 +61,10 @@ impl From<VolcengineLanguageApi> for OpenAiCompatibleApiMode {
     }
 }
 
-/// Volcengine credential source.
-#[derive(Clone)]
-pub struct VolcengineCredential(OpenAiCompatibleCredential);
-
-impl VolcengineCredential {
-    pub fn api_key(value: impl Into<String>) -> Self {
-        Self(OpenAiCompatibleCredential::api_key(value))
-    }
-
-    pub fn dynamic(source: Arc<dyn DynamicCredentialSource>) -> Self {
-        Self(OpenAiCompatibleCredential::dynamic(source))
-    }
-
-    pub fn unauthenticated() -> Self {
-        Self(OpenAiCompatibleCredential::unauthenticated())
-    }
-}
-
-impl fmt::Debug for VolcengineCredential {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("VolcengineCredential")
-            .field(&"[REDACTED]")
-            .finish()
-    }
-}
+branded_credential!(
+    /// Volcengine credential source.
+    VolcengineCredential
+);
 
 /// Long-lived, model-independent Volcengine provider for ARK language APIs.
 #[derive(Clone)]
@@ -105,7 +81,8 @@ pub struct VolcengineProvider {
 impl VolcengineProvider {
     /// Construct the default provider using `ARK_API_KEY`.
     pub fn from_env() -> Result<Self, VolcengineConfigError> {
-        let key = crate::nonblank_env("ARK_API_KEY").ok_or(VolcengineConfigError::MissingApiKey)?;
+        let key = crate::internal::env::nonblank("ARK_API_KEY")
+            .ok_or(VolcengineConfigError::MissingApiKey)?;
         Self::from_api_key(key)
     }
 
@@ -200,12 +177,8 @@ impl VolcengineProvider {
     fn create_image_model(&self, model: ModelId) -> ArkImageModel {
         ArkImageModel::new(
             self.native.clone(),
-            ModelDescriptor::from_scope(
-                self.image_scope.clone(),
-                model,
-                ModelFamily::Image,
-                self.native.instance_id.clone(),
-            ),
+            self.image_scope.clone(),
+            model,
             self.image_defaults.clone(),
         )
     }
@@ -320,16 +293,13 @@ impl VolcengineProviderBuilder {
         ProviderOptions::typed(&self.image_defaults)?;
         let endpoint = self.endpoint?;
         let verified_endpoint = self.provider_selected_endpoint;
-        let replay_domain = match (self.replay_domain, verified_endpoint) {
-            (Some(replay_domain), _) => replay_domain,
-            (None, true) => ReplayDomain::official(ReplayDomainId::new(OFFICIAL_REPLAY_DOMAIN)?),
-            (None, false) => {
-                return Err(VolcengineConfigError::CustomEndpointRequiresReplayDomain);
-            }
-        };
-        if replay_domain.audience().is_official() != verified_endpoint {
-            return Err(VolcengineConfigError::ReplayAudienceMismatch);
-        }
+        let replay_domain = resolve_replay_domain(
+            self.replay_domain,
+            verified_endpoint,
+            OFFICIAL_REPLAY_DOMAIN,
+            VolcengineConfigError::CustomEndpointRequiresReplayDomain,
+            VolcengineConfigError::ReplayAudienceMismatch,
+        )?;
 
         self.credential.0.validate_static()?;
         let auth = self.credential.0.into_auth();
@@ -351,16 +321,14 @@ impl VolcengineProviderBuilder {
             .with_auth(auth)
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
-        let mut builder =
-            OpenAiCompatibleProvider::builder_with_transport(profile, transport.clone())
-                .with_provider_instance(instance_id.clone());
-        for (name, value) in option_map(&self.chat_defaults)? {
-            builder =
-                builder.with_default_option(OpenAiCompatibleApiMode::ChatCompletions, name, value);
-        }
-        for (name, value) in option_map(&self.responses_defaults)? {
-            builder = builder.with_default_option(OpenAiCompatibleApiMode::Responses, name, value);
-        }
+        let builder = OpenAiCompatibleProvider::builder_with_transport(profile, transport.clone())
+            .with_provider_instance(instance_id.clone());
+        let builder = with_chat_and_responses_defaults(
+            builder,
+            &self.chat_defaults,
+            &self.responses_defaults,
+            || VolcengineConfigError::InvalidDefaultsShape,
+        )?;
 
         let language = builder.build()?;
         let native = Arc::new(ArkNativeRuntime::new(instance_id, transport));
@@ -373,14 +341,10 @@ impl VolcengineProviderBuilder {
                 move |model| {
                     Ok(Arc::new(ArkImageModel::new(
                         native.clone(),
-                        ModelDescriptor::from_scope(
-                            image_scope.clone(),
-                            model,
-                            ModelFamily::Image,
-                            native.instance_id.clone(),
-                        ),
+                        image_scope.clone(),
+                        model,
                         image_defaults.clone(),
-                    )) as Arc<dyn ImageModel>)
+                    )))
                 }
             }),
         );
@@ -417,36 +381,7 @@ impl VolcengineLanguageModel {
     }
 }
 
-impl Model for VolcengineLanguageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        self.inner.descriptor()
-    }
-}
-
-#[async_trait]
-impl LanguageModel for VolcengineLanguageModel {
-    fn supports_tool_suppression(&self) -> bool {
-        self.inner.supports_tool_suppression()
-    }
-
-    async fn generate(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        self.inner.generate(request, options).await
-    }
-
-    async fn stream(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageStream, Error> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        self.inner.stream(request, options).await
-    }
-}
+delegate_language_model!(VolcengineLanguageModel, |this| &this.inner);
 
 impl fmt::Debug for VolcengineLanguageModel {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -494,7 +429,7 @@ fn image_support_profile(
             ApiStability::Stable,
             VerificationEvidence::new(
                 OfficialSource::new(IMAGE_SOURCE)?,
-                media_verification_date()?,
+                verification_date(MEDIA_VERIFIED_ON)?,
                 ProtocolContractId::new("ark-image-generations-2026-08")?,
             ),
         )],
@@ -503,49 +438,30 @@ fn image_support_profile(
 }
 
 fn native_media_claims() -> Result<Vec<VerifiedNativeSupportClaim>, VolcengineConfigError> {
-    let provider = ProviderId::new(PROVIDER_ID)?;
-    let platform = PlatformId::new(PLATFORM_ID)?;
-    Ok(vec![
-        VerifiedNativeSupportClaim::new(
-            NativeSupportScope::surface(
-                provider.clone(),
-                platform.clone(),
-                NativeSurfaceKind::Resource,
-                NativeSurfaceId::new("image-generation")?,
-            ),
-            VerifiedFidelity::Native,
-            ApiStability::Stable,
-            NativeVerificationEvidence::new(
-                OfficialSource::new(IMAGE_SOURCE)?,
-                media_verification_date()?,
-            ),
+    [
+        (
+            "image-generation",
+            NativeSurfaceKind::Resource,
+            IMAGE_SOURCE,
         ),
-        VerifiedNativeSupportClaim::new(
-            NativeSupportScope::surface(
-                provider,
-                platform,
-                NativeSurfaceKind::Job,
-                NativeSurfaceId::new("video-generation-tasks")?,
-            ),
-            VerifiedFidelity::Native,
-            ApiStability::Stable,
-            NativeVerificationEvidence::new(
-                OfficialSource::new(VIDEO_SOURCE)?,
-                media_verification_date()?,
-            ),
+        (
+            "video-generation-tasks",
+            NativeSurfaceKind::Job,
+            VIDEO_SOURCE,
         ),
-    ])
-}
-
-fn media_verification_date() -> Result<VerificationDate, chrono::ParseError> {
-    NaiveDate::parse_from_str(MEDIA_VERIFIED_ON, "%Y-%m-%d").map(VerificationDate::new)
-}
-
-fn option_map(options: &impl Serialize) -> Result<Map<String, Value>, VolcengineConfigError> {
-    match serde_json::to_value(options)? {
-        Value::Object(values) => Ok(values),
-        _ => Err(VolcengineConfigError::InvalidDefaultsShape),
-    }
+    ]
+    .into_iter()
+    .map(|(surface, kind, source)| {
+        native_claim(
+            (PROVIDER_ID, PLATFORM_ID),
+            surface,
+            kind,
+            ApiStability::Stable,
+            source,
+            MEDIA_VERIFIED_ON,
+        )
+    })
+    .collect()
 }
 
 #[derive(Debug, ThisError)]
@@ -592,7 +508,7 @@ pub enum VolcengineConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siumai_core::{ApiModeId, ModelFamily, Provider};
+    use siumai_core::{ApiModeId, ModelFamily, Provider, ReplayDomainId};
     use siumai_transport::EndpointPolicy;
 
     #[test]

@@ -3,21 +3,26 @@
 use std::fmt;
 
 use bytes::Bytes;
-use http::header::{ACCEPT, HeaderValue};
-use http::{Method, StatusCode};
+use http::Method;
 use serde::{Deserialize, Deserializer, Serialize};
-use siumai_core::{
-    CallOptions, Error, ErrorKind, PublicDiagnosticText, ResponseDiagnostics, SensitiveResponse,
-};
+use siumai_core::{CallOptions, Error, ErrorKind};
 use siumai_transport::{
-    MultipartBody, MultipartPart, ProviderTransport, ReplaySafety, RequestBody, RequestBuildError,
-    RequestHeaders, RequestPlan, RequestTarget, ResponseHeaders, TransportResponse,
+    MultipartPart, ProviderTransport, ReplaySafety, RequestBuildError, RequestHeaders, RequestPlan,
+    RequestTarget, TransportResponse,
+};
+
+use crate::internal::http::decode_json;
+use crate::internal::media::{
+    accept_headers, execute, multipart_content_type, multipart_text, post_multipart,
+    response_media_type, response_request_id, status_error_kind, status_response_error,
+    validate_ascii_id, validate_text,
 };
 
 pub const FILES_SOURCE: &str = "https://docs.x.ai/developers/files/managing-files";
 pub const FILES_VERIFIED_ON: &str = "2026-08-09";
 
 const FILES_TARGET: &str = "files";
+const REQUEST_ERROR: &str = "xAI Files request violates the transport contract";
 const MAX_FILE_BYTES: usize = 48 * 1024 * 1024;
 const MIN_EXPIRY_SECONDS: u32 = 3_600;
 const MAX_EXPIRY_SECONDS: u32 = 2_592_000;
@@ -30,17 +35,7 @@ pub struct XaiFileId(String);
 impl XaiFileId {
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
-        if value.is_empty()
-            || value.len() > 256
-            || value.chars().any(|character| {
-                !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_')
-            })
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "xAI file ID is invalid",
-            ));
-        }
+        validate_ascii_id(&value, 256, "xAI file ID is invalid")?;
         Ok(Self(value))
     }
 
@@ -208,30 +203,24 @@ impl XaiFiles {
     }
 
     pub async fn upload(&self, upload: XaiFileUpload, call: CallOptions) -> Result<XaiFile, Error> {
+        let text_part = |name: &str, value: &str| multipart_text(name, value, REQUEST_ERROR);
         let mut parts = vec![text_part("purpose", &upload.purpose)?];
         if let Some(seconds) = upload.expires_after_seconds {
             parts.push(text_part("expires_after", &seconds.to_string())?);
         }
-        let content_type = HeaderValue::from_str(&upload.media_type).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "xAI file media type cannot be encoded as multipart",
-            )
-            .with_source(source)
-        })?;
+        let content_type = multipart_content_type(
+            &upload.media_type,
+            "xAI file media type cannot be encoded as multipart",
+        )?;
         // xAI requires expiry metadata before the file part.
         parts.push(
             MultipartPart::file("file", upload.filename, content_type, upload.data)
                 .map_err(request_build_error)?,
         );
-        let plan = RequestPlan::new(
-            Method::POST,
-            RequestTarget::new(FILES_TARGET).map_err(request_build_error)?,
-        )
-        .with_body(RequestBody::multipart(MultipartBody::new(parts)))
-        .with_replay_safety(ReplaySafety::Never)
-        .map_err(request_build_error)?;
-        decode_json(self.execute(plan, call, "xAI file upload failed").await?)
+        let plan = post_multipart(FILES_TARGET, RequestHeaders::new(), parts)
+            .map_err(request_build_error)?;
+        self.execute_json(plan, call, "xAI file upload failed")
+            .await
     }
 
     pub async fn list(
@@ -278,7 +267,7 @@ impl XaiFiles {
         )
         .with_replay_safety(ReplaySafety::SemanticallyIdempotent)
         .map_err(request_build_error)?;
-        decode_json(self.execute(plan, call, "xAI file list failed").await?)
+        self.execute_json(plan, call, "xAI file list failed").await
     }
 
     pub async fn retrieve(&self, id: &XaiFileId, call: CallOptions) -> Result<XaiFile, Error> {
@@ -296,9 +285,7 @@ impl XaiFiles {
         id: &XaiFileId,
         call: CallOptions,
     ) -> Result<XaiFileContent, Error> {
-        let headers = RequestHeaders::new()
-            .try_insert(ACCEPT, HeaderValue::from_static("*/*"))
-            .map_err(request_build_error)?;
+        let headers = accept_headers("*/*").map_err(request_build_error)?;
         let plan = RequestPlan::new(
             Method::GET,
             RequestTarget::new(format!("files/{}/content", id.as_str()))
@@ -328,17 +315,28 @@ impl XaiFiles {
         call: CallOptions,
         message: &'static str,
     ) -> Result<T, Error> {
-        let plan = RequestPlan::new(
-            method.clone(),
-            RequestTarget::new(format!("files/{}", id.as_str())).map_err(request_build_error)?,
-        )
-        .with_replay_safety(if method == Method::GET {
+        let replay = if method == Method::GET {
             ReplaySafety::SemanticallyIdempotent
         } else {
             ReplaySafety::Never
-        })
+        };
+        let plan = RequestPlan::new(
+            method,
+            RequestTarget::new(format!("files/{}", id.as_str())).map_err(request_build_error)?,
+        )
+        .with_replay_safety(replay)
         .map_err(request_build_error)?;
-        decode_json(self.execute(plan, call, message).await?)
+        self.execute_json(plan, call, message).await
+    }
+
+    async fn execute_json<T: serde::de::DeserializeOwned>(
+        &self,
+        plan: RequestPlan,
+        call: CallOptions,
+        message: &'static str,
+    ) -> Result<T, Error> {
+        let response = self.execute(plan, call, message).await?;
+        decode_json(response.body(), "xAI Files returned malformed JSON")
     }
 
     async fn execute(
@@ -347,12 +345,10 @@ impl XaiFiles {
         call: CallOptions,
         message: &'static str,
     ) -> Result<TransportResponse, Error> {
-        let response = self.transport.execute(plan, call).await?;
-        if response.status().is_success() {
-            Ok(response)
-        } else {
-            Err(response_error(message, response))
-        }
+        execute(&self.transport, plan, call, |response| {
+            status_response_error(response, message, status_error_kind)
+        })
+        .await
     }
 }
 
@@ -365,80 +361,8 @@ impl fmt::Debug for XaiFiles {
     }
 }
 
-fn decode_json<T: serde::de::DeserializeOwned>(response: TransportResponse) -> Result<T, Error> {
-    let (_, _, body) = response.into_parts();
-    serde_json::from_slice(&body).map_err(|source| {
-        Error::new(ErrorKind::Protocol, "xAI Files returned malformed JSON").with_source(source)
-    })
-}
-
-fn text_part(name: &str, value: &str) -> Result<MultipartPart, Error> {
-    MultipartPart::field(name, value.as_bytes().to_vec()).map_err(request_build_error)
-}
-
-fn validate_text(value: &str, maximum: usize, message: &'static str) -> Result<(), Error> {
-    if value.trim().is_empty() || value.len() > maximum || value.chars().any(char::is_control) {
-        return Err(Error::new(ErrorKind::InvalidInput, message));
-    }
-    Ok(())
-}
-
-fn response_error(message: &'static str, response: TransportResponse) -> Error {
-    let (status, headers, body) = response.into_parts();
-    let kind = match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::NOT_FOUND => ErrorKind::Provider,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
-        _ => ErrorKind::Provider,
-    };
-    let mut diagnostics = ResponseDiagnostics::default().with_status(status.as_u16());
-    if let Some(request_id) = response_request_id(&headers)
-        && let Ok(request_id) = PublicDiagnosticText::new(request_id)
-    {
-        diagnostics = diagnostics.with_request_id(request_id);
-    }
-    let raw_headers = headers
-        .expose()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_string(), value.to_string()))
-        })
-        .collect();
-    Error::new(kind, message)
-        .with_diagnostics(diagnostics)
-        .with_sensitive_response(SensitiveResponse::new(raw_headers, body.to_vec()))
-}
-
-fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
-    ["x-request-id", "request-id"].into_iter().find_map(|name| {
-        headers
-            .get(&http::header::HeaderName::from_static(name))
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| PublicDiagnosticText::new(value.to_owned()).ok())
-            .map(|value| value.as_str().to_owned())
-    })
-}
-
-fn response_media_type(headers: &ResponseHeaders) -> Option<&str> {
-    headers
-        .get(&http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
 fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::InvalidInput,
-        "xAI Files request violates the transport contract",
-    )
-    .with_source(source)
+    Error::new(ErrorKind::InvalidInput, REQUEST_ERROR).with_source(source)
 }
 
 #[cfg(test)]

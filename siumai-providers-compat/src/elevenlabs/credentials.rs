@@ -1,16 +1,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use http::HeaderValue;
-use http::header::HeaderName;
+use http::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
-use siumai_core::{Error, ErrorKind};
-use siumai_transport::{AuthApplier, AuthContext, AuthRefresh, CredentialPatch, RequestBuildError};
+use siumai_core::ErrorKind;
+use siumai_transport::AuthApplier;
 use thiserror::Error;
 
-const MAX_API_KEY_BYTES: usize = 16 * 1024;
-const XI_API_KEY: HeaderName = HeaderName::from_static("xi-api-key");
+use crate::internal::auth::{HeaderAuth, MAX_CREDENTIAL_BYTES};
 
 /// A redacted, statically validated ElevenLabs API key.
 #[derive(Clone)]
@@ -30,9 +27,9 @@ impl ElevenLabsApiKey {
         if value.trim().is_empty() {
             return Err(ElevenLabsCredentialError::Empty);
         }
-        if value.len() > MAX_API_KEY_BYTES {
+        if value.len() > MAX_CREDENTIAL_BYTES {
             return Err(ElevenLabsCredentialError::TooLarge {
-                maximum: MAX_API_KEY_BYTES,
+                maximum: MAX_CREDENTIAL_BYTES,
             });
         }
         HeaderValue::from_str(value).map_err(|_| ElevenLabsCredentialError::InvalidHeaderValue)?;
@@ -68,7 +65,14 @@ impl ElevenLabsCredential {
 
     pub(crate) fn into_auth(self) -> Arc<dyn AuthApplier> {
         match self {
-            Self::ApiKey(api_key) => Arc::new(ElevenLabsAuth { api_key }),
+            Self::ApiKey(api_key) => HeaderAuth {
+                name: HeaderName::from_static("xi-api-key"),
+                prefix: "",
+                encoding_error: "ElevenLabs API key could not be encoded as a request header",
+                conflict_kind: ErrorKind::Authentication,
+                conflict_error: "ElevenLabs credential violates the transport contract",
+            }
+            .into_applier(api_key.secret),
         }
     }
 }
@@ -91,39 +95,6 @@ pub enum ElevenLabsCredentialError {
     TooLarge { maximum: usize },
     #[error("ElevenLabs API key cannot be encoded as an HTTP header")]
     InvalidHeaderValue,
-}
-
-struct ElevenLabsAuth {
-    api_key: ElevenLabsApiKey,
-}
-
-#[async_trait]
-impl AuthApplier for ElevenLabsAuth {
-    async fn apply(
-        &self,
-        _context: AuthContext<'_>,
-        _refresh: AuthRefresh,
-    ) -> Result<CredentialPatch, Error> {
-        let value =
-            HeaderValue::from_str(self.api_key.secret.expose_secret()).map_err(|source| {
-                Error::new(
-                    ErrorKind::Authentication,
-                    "ElevenLabs API key could not be encoded as a request header",
-                )
-                .with_source(source)
-            })?;
-        CredentialPatch::new()
-            .try_insert(XI_API_KEY, value)
-            .map_err(request_build_error)
-    }
-}
-
-fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::Authentication,
-        "ElevenLabs credential violates the transport contract",
-    )
-    .with_source(source)
 }
 
 #[cfg(test)]

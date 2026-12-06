@@ -6,12 +6,16 @@ use http::Method;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use siumai_core::{CallOptions, Error, ErrorKind};
-use siumai_transport::{ReplaySafety, RequestBody};
+use siumai_transport::ReplaySafety;
 use thiserror::Error as ThisError;
 
-use super::common::{BaseResponse, NativeResponseEnvelope, NativeRuntime, execute_json, target};
+use super::common::{
+    BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
+};
 use super::files::MinimaxFileId;
+use super::media::decode_hex_audio;
 use super::speech::{MinimaxLanguageBoost, MinimaxSpeechDownloadUrl, MinimaxVoiceId};
+use super::validation::{invalid_input, is_bounded_nonblank, protocol_error};
 
 const CLONE_TARGET: &str = "v1/voice_clone";
 const DESIGN_TARGET: &str = "v1/voice_design";
@@ -662,23 +666,22 @@ impl MinimaxVoices {
     ) -> Result<MinimaxVoiceCloneResult, Error> {
         let requested_voice_id =
             MinimaxVoiceId::new(request.voice_id().as_str()).map_err(|source| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "MiniMax custom voice ID is invalid",
-                )
-                .with_source(source)
+                invalid_input("MiniMax custom voice ID is invalid").with_source(source)
             })?;
-        let response: VoiceCloneEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(CLONE_TARGET)?,
-            request_body(&request.wire(), "MiniMax voice-clone request is invalid")?,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let response: VoiceCloneEnvelope = self
+            .runtime
+            .post_json(
+                target(CLONE_TARGET)?,
+                json_body(&request.wire(), "MiniMax voice-clone request is invalid")?,
+                options,
+            )
+            .await?;
         let mut extra = response.extra;
-        preserve_unknown_safety(&mut extra, response.input_sensitive.as_ref());
+        let safety = decode_safety(
+            response.input_sensitive,
+            response.input_sensitive_type,
+            &mut extra,
+        );
         Ok(MinimaxVoiceCloneResult {
             voice_id: requested_voice_id,
             demo_audio: response
@@ -686,7 +689,7 @@ impl MinimaxVoices {
                 .filter(|value| !value.is_empty())
                 .map(MinimaxSpeechDownloadUrl::from_provider)
                 .transpose()?,
-            safety: safety(response.input_sensitive, response.input_sensitive_type),
+            safety,
             extra,
         })
     }
@@ -709,21 +712,28 @@ impl MinimaxVoices {
             preview_text: request.preview_text(),
             voice_id: request.voice_id.as_ref(),
         };
-        let response: VoiceDesignEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(DESIGN_TARGET)?,
-            request_body(&body, "MiniMax voice-design request is invalid")?,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let response: VoiceDesignEnvelope = self
+            .runtime
+            .post_json(
+                target(DESIGN_TARGET)?,
+                json_body(&body, "MiniMax voice-design request is invalid")?,
+                options,
+            )
+            .await?;
         let mut extra = response.extra;
-        preserve_unknown_safety(&mut extra, response.input_sensitive.as_ref());
+        let safety = decode_safety(
+            response.input_sensitive,
+            response.input_sensitive_type,
+            &mut extra,
+        );
         Ok(MinimaxVoiceDesignResult {
             voice_id: response.voice_id,
-            trial_audio: decode_hex_audio(&response.trial_audio)?,
-            safety: safety(response.input_sensitive, response.input_sensitive_type),
+            trial_audio: decode_hex_audio(
+                &response.trial_audio,
+                ErrorKind::Protocol,
+                "MiniMax voice response contained invalid hexadecimal audio",
+            )?,
+            safety,
             extra,
         })
     }
@@ -737,18 +747,19 @@ impl MinimaxVoices {
         kind: MinimaxVoiceListKind,
         options: CallOptions,
     ) -> Result<MinimaxVoiceList, Error> {
-        let response: VoiceListEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(LIST_TARGET)?,
-            request_body(
-                &VoiceListWire { voice_type: kind },
-                "MiniMax voice-list request is invalid",
-            )?,
-            ReplaySafety::SemanticallyIdempotent,
-            options,
-        )
-        .await?;
+        let response: VoiceListEnvelope = self
+            .runtime
+            .execute_json(
+                Method::POST,
+                target(LIST_TARGET)?,
+                json_body(
+                    &VoiceListWire { voice_type: kind },
+                    "MiniMax voice-list request is invalid",
+                )?,
+                ReplaySafety::SemanticallyIdempotent,
+                options,
+            )
+            .await?;
         Ok(MinimaxVoiceList {
             system: response.system_voice,
             voice_cloning: response.voice_cloning,
@@ -776,26 +787,24 @@ impl MinimaxVoices {
             voice_id: &voice_id,
             voice_type: kind,
         };
-        let response: VoiceDeleteEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(DELETE_TARGET)?,
-            request_body(&request, "MiniMax voice-delete request is invalid")?,
-            ReplaySafety::Never,
-            options,
-        )
-        .await?;
+        let response: VoiceDeleteEnvelope = self
+            .runtime
+            .post_json(
+                target(DELETE_TARGET)?,
+                json_body(&request, "MiniMax voice-delete request is invalid")?,
+                options,
+            )
+            .await?;
         if response.voice_id != voice_id {
-            return Err(Error::new(
-                ErrorKind::Protocol,
+            return Err(protocol_error(
                 "MiniMax voice-delete response did not match the requested voice",
             ));
         }
-        validate_response_text(
-            &response.created_time,
-            128,
-            "MiniMax voice-delete response contained an invalid creation time",
-        )?;
+        if !is_bounded_nonblank(&response.created_time, 128) {
+            return Err(protocol_error(
+                "MiniMax voice-delete response contained an invalid creation time",
+            ));
+        }
         Ok(MinimaxVoiceDeleteResult {
             voice_id,
             kind,
@@ -839,12 +848,6 @@ struct VoiceCloneEnvelope {
     extra: BTreeMap<String, Value>,
 }
 
-impl NativeResponseEnvelope for VoiceCloneEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
-
 #[derive(Deserialize)]
 struct VoiceDesignEnvelope {
     voice_id: MinimaxVoiceId,
@@ -857,12 +860,6 @@ struct VoiceDesignEnvelope {
     base_resp: Option<BaseResponse>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
-}
-
-impl NativeResponseEnvelope for VoiceDesignEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
 }
 
 #[derive(Deserialize)]
@@ -879,12 +876,6 @@ struct VoiceListEnvelope {
     extra: BTreeMap<String, Value>,
 }
 
-impl NativeResponseEnvelope for VoiceListEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
-
 #[derive(Deserialize)]
 struct VoiceDeleteEnvelope {
     voice_id: MinimaxCustomVoiceId,
@@ -895,16 +886,7 @@ struct VoiceDeleteEnvelope {
     extra: BTreeMap<String, Value>,
 }
 
-impl NativeResponseEnvelope for VoiceDeleteEnvelope {
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
-
-fn request_body(value: &impl Serialize, message: &'static str) -> Result<RequestBody, Error> {
-    RequestBody::json(value)
-        .map_err(|source| Error::new(ErrorKind::InvalidInput, message).with_source(source))
-}
+native_responses!(true; VoiceCloneEnvelope, VoiceDesignEnvelope, VoiceListEnvelope, VoiceDeleteEnvelope);
 
 fn validate_text(value: &str, maximum: usize, message: &'static str) -> Result<(), Error> {
     let characters = value.chars().count();
@@ -914,69 +896,23 @@ fn validate_text(value: &str, maximum: usize, message: &'static str) -> Result<(
             .chars()
             .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
     {
-        return Err(Error::new(ErrorKind::InvalidInput, message));
+        return Err(invalid_input(message));
     }
     Ok(())
 }
 
-fn validate_response_text(
-    value: &str,
-    maximum_bytes: usize,
-    message: &'static str,
-) -> Result<(), Error> {
-    if value.trim().is_empty() || value.len() > maximum_bytes || value.chars().any(char::is_control)
-    {
-        return Err(Error::new(ErrorKind::Protocol, message));
-    }
-    Ok(())
-}
-
-fn safety(input_sensitive: Option<Value>, type_code: Option<i64>) -> MinimaxVoiceInputSafety {
-    MinimaxVoiceInputSafety {
-        flagged: input_sensitive.as_ref().and_then(Value::as_bool),
-        type_code,
-    }
-}
-
-fn preserve_unknown_safety(extra: &mut BTreeMap<String, Value>, value: Option<&Value>) {
-    if value.is_some_and(|value| !value.is_boolean())
-        && let Some(value) = value
-    {
-        extra.insert("input_sensitive".to_string(), value.clone());
-    }
-}
-
-fn decode_hex_audio(value: &str) -> Result<Vec<u8>, Error> {
-    if value.is_empty() || !value.len().is_multiple_of(2) {
-        return Err(Error::new(
-            ErrorKind::Protocol,
-            "MiniMax voice response contained invalid hexadecimal audio",
-        ));
-    }
-    let mut decoded = Vec::with_capacity(value.len() / 2);
-    for pair in value.as_bytes().as_chunks::<2>().0 {
-        let high = decode_hex_digit(pair[0]).ok_or_else(|| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax voice response contained invalid hexadecimal audio",
-            )
-        })?;
-        let low = decode_hex_digit(pair[1]).ok_or_else(|| {
-            Error::new(
-                ErrorKind::Protocol,
-                "MiniMax voice response contained invalid hexadecimal audio",
-            )
-        })?;
-        decoded.push((high << 4) | low);
-    }
-    Ok(decoded)
-}
-
-const fn decode_hex_digit(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
+fn decode_safety(
+    input_sensitive: Option<Value>,
+    type_code: Option<i64>,
+    extra: &mut BTreeMap<String, Value>,
+) -> MinimaxVoiceInputSafety {
+    let flagged = match input_sensitive {
+        Some(Value::Bool(value)) => Some(value),
+        Some(value) => {
+            extra.insert("input_sensitive".to_string(), value);
+            None
+        }
+        None => None,
+    };
+    MinimaxVoiceInputSafety { flagged, type_code }
 }

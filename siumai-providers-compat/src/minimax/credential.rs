@@ -1,16 +1,21 @@
 use std::fmt;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use http::header::{AUTHORIZATION, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
-use siumai_core::{Error, ErrorKind};
-use siumai_transport::{
-    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, NoAuth, RequestBuildError,
-};
+use siumai_core::ErrorKind;
+use siumai_transport::{AuthApplier, NoAuth};
 use thiserror::Error as ThisError;
 
-const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
+use crate::internal::auth::{HeaderAuth, MAX_CREDENTIAL_BYTES};
+
+const BEARER_HEADER: HeaderAuth = HeaderAuth {
+    name: AUTHORIZATION,
+    prefix: "Bearer ",
+    encoding_error: "MiniMax credential could not be encoded as an authorization header",
+    conflict_kind: ErrorKind::Configuration,
+    conflict_error: "MiniMax credential conflicts with the transport contract",
+};
 
 /// Static MiniMax bearer credential shared by all provider protocol engines.
 #[derive(Clone)]
@@ -37,7 +42,7 @@ impl MinimaxCredential {
         match self.secret {
             Some(secret) => {
                 validate_secret(secret.expose_secret())?;
-                Ok(Arc::new(MinimaxBearerAuth(secret)))
+                Ok(BEARER_HEADER.into_applier(secret))
             }
             None => Ok(Arc::new(NoAuth)),
         }
@@ -57,39 +62,6 @@ impl fmt::Debug for MinimaxCredential {
     }
 }
 
-struct MinimaxBearerAuth(SecretString);
-
-impl fmt::Debug for MinimaxBearerAuth {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("MinimaxBearerAuth")
-            .field(&"[REDACTED]")
-            .finish()
-    }
-}
-
-#[async_trait]
-impl AuthApplier for MinimaxBearerAuth {
-    async fn apply(
-        &self,
-        _context: AuthContext<'_>,
-        _refresh: AuthRefresh,
-    ) -> Result<CredentialPatch, Error> {
-        let value = HeaderValue::from_str(&format!("Bearer {}", self.0.expose_secret())).map_err(
-            |source| {
-                Error::new(
-                    ErrorKind::Authentication,
-                    "MiniMax credential could not be encoded as an authorization header",
-                )
-                .with_source(source)
-            },
-        )?;
-        CredentialPatch::new()
-            .try_insert(AUTHORIZATION, value)
-            .map_err(request_build_error)
-    }
-}
-
 fn validate_secret(value: &str) -> Result<(), MinimaxCredentialError> {
     if value.trim().is_empty()
         || value != value.trim()
@@ -99,14 +71,6 @@ fn validate_secret(value: &str) -> Result<(), MinimaxCredentialError> {
         return Err(MinimaxCredentialError);
     }
     Ok(())
-}
-
-fn request_build_error(source: RequestBuildError) -> Error {
-    Error::new(
-        ErrorKind::Configuration,
-        "MiniMax credential conflicts with the transport contract",
-    )
-    .with_source(source)
 }
 
 /// Sanitized MiniMax static-credential validation failure.

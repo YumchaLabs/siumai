@@ -10,13 +10,13 @@ use siumai_core::{CallOptions, Error, ErrorKind, ModelId};
 use siumai_transport::{ReplaySafety, RequestBody};
 use url::form_urlencoded;
 
-use crate::volcengine::native::{
-    SharedArkNativeRuntime, execute_json, target, validate_identifier,
-};
+use crate::internal::media::{is_https_without_credentials, is_trimmed_text, validate_resource_id};
+use crate::volcengine::native::{SharedArkNativeRuntime, execute_json, target};
 
 const MAX_CONTENT_PARTS: usize = 64;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_MEDIA_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TASK_ID_BYTES: usize = 512;
 const MAX_PAGE_SIZE: u32 = 100;
 
 /// Bounded ARK video task identifier.
@@ -26,7 +26,11 @@ pub struct ArkVideoTaskId(String);
 impl ArkVideoTaskId {
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
-        validate_identifier(&value, "ARK video task identifier is invalid")?;
+        validate_resource_id(
+            &value,
+            MAX_TASK_ID_BYTES,
+            "ARK video task identifier is invalid",
+        )?;
         Ok(Self(value))
     }
 
@@ -116,11 +120,7 @@ impl<'de> Deserialize<'de> for ArkMediaSource {
         D: Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        if value.trim().is_empty()
-            || value != value.trim()
-            || value.len() > MAX_MEDIA_SOURCE_BYTES
-            || value.chars().any(char::is_control)
-        {
+        if !is_trimmed_text(&value, MAX_MEDIA_SOURCE_BYTES) {
             return Err(serde::de::Error::custom("invalid ARK media source"));
         }
         Ok(Self(value))
@@ -753,11 +753,7 @@ impl fmt::Debug for ArkVideoTasks {
 }
 
 fn validate_text(value: &str) -> Result<(), Error> {
-    if value.trim().is_empty()
-        || value != value.trim()
-        || value.len() > MAX_TEXT_BYTES
-        || value.chars().any(char::is_control)
-    {
+    if !is_trimmed_text(value, MAX_TEXT_BYTES) {
         return Err(invalid("ARK video text content is invalid"));
     }
     Ok(())
@@ -766,10 +762,7 @@ fn validate_text(value: &str) -> Result<(), Error> {
 fn validate_callback_url(value: &str) -> Result<(), Error> {
     let parsed = url::Url::parse(value)
         .map_err(|source| invalid("ARK video callback URL is invalid").with_source(source))?;
-    if parsed.scheme() != "https"
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
+    if !is_https_without_credentials(&parsed)
         || parsed.fragment().is_some()
         || value.len() > 16 * 1024
     {
@@ -779,11 +772,7 @@ fn validate_callback_url(value: &str) -> Result<(), Error> {
 }
 
 fn validate_media_source(value: &str, remote: bool) -> Result<(), Error> {
-    if value.trim().is_empty()
-        || value != value.trim()
-        || value.len() > MAX_MEDIA_SOURCE_BYTES
-        || value.chars().any(char::is_control)
-    {
+    if !is_trimmed_text(value, MAX_MEDIA_SOURCE_BYTES) {
         return Err(invalid("ARK media source is invalid"));
     }
     let valid = if remote {
@@ -800,11 +789,7 @@ fn validate_media_source(value: &str, remote: bool) -> Result<(), Error> {
 }
 
 fn validate_small_string(value: &str, message: &'static str) -> Result<(), Error> {
-    if value.trim().is_empty()
-        || value != value.trim()
-        || value.len() > 128
-        || value.chars().any(char::is_control)
-    {
+    if !is_trimmed_text(value, 128) {
         return Err(invalid(message));
     }
     Ok(())

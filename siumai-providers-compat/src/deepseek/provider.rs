@@ -5,23 +5,24 @@ use crate::anthropic_compatible::{
     AnthropicCompatibleConfigError, AnthropicCompatibleCredential,
     AnthropicCompatibleLanguageModel, AnthropicCompatibleProvider,
 };
+use crate::internal::compat_delegate::{
+    DualLanguageModel, delegate_language_model, resolve_replay_domain,
+    with_chat_and_responses_defaults, with_mode_defaults,
+};
+use crate::internal::configured::SharedTransports;
 use crate::openai_compatible::{
     CredentialSourceError, DynamicCredentialSource, OpenAiCompatibleApiMode,
     OpenAiCompatibleConfigError, OpenAiCompatibleCredential, OpenAiCompatibleLanguageModel,
     OpenAiCompatibleProvider,
 };
-use async_trait::async_trait;
-use serde::Serialize;
-use serde_json::{Map, Value};
 use siumai_core::{
-    CallOptions, Error, InvalidId, LanguageCallError, LanguageModel, LanguageModelProvider,
-    LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelId,
-    ModelLookupError, Provider, ProviderInstanceId, ProviderOptionError, ProviderRegistration,
-    ReplayDomain, ReplayDomainId, TypedProviderOptions,
+    Error, InvalidId, LanguageModelProvider, Model, ModelId, ModelLookupError, Provider,
+    ProviderInstanceId, ProviderOptionError, ProviderRegistration, ReplayDomain,
+    TypedProviderOptions,
 };
 use siumai_transport::{
-    AuthApplier, EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
-    ProviderTransport, TransportConfigError,
+    EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
+    TransportConfigError,
 };
 use thiserror::Error as ThisError;
 
@@ -113,8 +114,8 @@ pub struct DeepSeekProvider {
 impl DeepSeekProvider {
     /// Construct the default provider using `DEEPSEEK_API_KEY`.
     pub fn from_env() -> Result<Self, DeepSeekConfigError> {
-        let key =
-            crate::nonblank_env("DEEPSEEK_API_KEY").ok_or(DeepSeekConfigError::MissingApiKey)?;
+        let key = crate::internal::env::nonblank("DEEPSEEK_API_KEY")
+            .ok_or(DeepSeekConfigError::MissingApiKey)?;
         Self::builder(DeepSeekCredential::api_key(key)).build()
     }
 
@@ -393,78 +394,54 @@ impl DeepSeekProviderBuilder {
         let verified_beta_endpoint = self.provider_selected_beta_endpoint;
         let messages_endpoint = self.messages_endpoint?;
         let verified_messages_endpoint = self.provider_selected_messages_endpoint;
-        let replay_domain = match (self.replay_domain, verified_endpoint) {
-            (Some(replay_domain), _) => replay_domain,
-            (None, true) => ReplayDomain::official(ReplayDomainId::new(OFFICIAL_REPLAY_DOMAIN)?),
-            (None, false) => return Err(DeepSeekConfigError::CustomEndpointRequiresReplayDomain),
-        };
-        if replay_domain.audience().is_official() != verified_endpoint {
-            return Err(DeepSeekConfigError::ReplayAudienceMismatch);
-        }
-        let beta_replay_domain = match (self.beta_replay_domain, verified_beta_endpoint) {
-            (Some(replay_domain), _) => replay_domain,
-            (None, true) => {
-                ReplayDomain::official(ReplayDomainId::new(OFFICIAL_BETA_REPLAY_DOMAIN)?)
-            }
-            (None, false) => {
-                return Err(DeepSeekConfigError::CustomBetaEndpointRequiresReplayDomain);
-            }
-        };
-        if beta_replay_domain.audience().is_official() != verified_beta_endpoint {
-            return Err(DeepSeekConfigError::BetaReplayAudienceMismatch);
-        }
-        let messages_replay_domain = match (self.messages_replay_domain, verified_messages_endpoint)
-        {
-            (Some(replay_domain), _) => replay_domain,
-            (None, true) => {
-                ReplayDomain::official(ReplayDomainId::new(OFFICIAL_MESSAGES_REPLAY_DOMAIN)?)
-            }
-            (None, false) => {
-                return Err(DeepSeekConfigError::CustomMessagesEndpointRequiresReplayDomain);
-            }
-        };
-        if messages_replay_domain.audience().is_official() != verified_messages_endpoint {
-            return Err(DeepSeekConfigError::MessagesReplayAudienceMismatch);
-        }
+        let replay_domain = resolve_replay_domain(
+            self.replay_domain,
+            verified_endpoint,
+            OFFICIAL_REPLAY_DOMAIN,
+            DeepSeekConfigError::CustomEndpointRequiresReplayDomain,
+            DeepSeekConfigError::ReplayAudienceMismatch,
+        )?;
+        let beta_replay_domain = resolve_replay_domain(
+            self.beta_replay_domain,
+            verified_beta_endpoint,
+            OFFICIAL_BETA_REPLAY_DOMAIN,
+            DeepSeekConfigError::CustomBetaEndpointRequiresReplayDomain,
+            DeepSeekConfigError::BetaReplayAudienceMismatch,
+        )?;
+        let messages_replay_domain = resolve_replay_domain(
+            self.messages_replay_domain,
+            verified_messages_endpoint,
+            OFFICIAL_MESSAGES_REPLAY_DOMAIN,
+            DeepSeekConfigError::CustomMessagesEndpointRequiresReplayDomain,
+            DeepSeekConfigError::MessagesReplayAudienceMismatch,
+        )?;
         let DeepSeekCredential { openai, messages } = self.credential;
         let instance_id = ProviderInstanceId::new();
         openai.validate_static()?;
         let auth = openai.into_auth();
-        let mut transports = Vec::new();
-        let transport = shared_openai_transport(
-            &mut transports,
-            endpoint.clone(),
-            auth.clone(),
-            &self.http_transport_settings,
-        )?;
+        let mut transports = SharedTransports::new(auth, &self.http_transport_settings);
+        let transport = transports.get_or_build(endpoint.clone())?;
         let profile = profile(endpoint, replay_domain, verified_endpoint)?;
-        let mut builder = OpenAiCompatibleProvider::builder_with_transport(profile, transport)
+        let builder = OpenAiCompatibleProvider::builder_with_transport(profile, transport)
             .with_provider_instance(instance_id.clone());
-        for (name, value) in option_map(&self.chat_defaults)? {
-            builder =
-                builder.with_default_option(OpenAiCompatibleApiMode::ChatCompletions, name, value);
-        }
-        for (name, value) in option_map(&self.responses_defaults)? {
-            builder = builder.with_default_option(OpenAiCompatibleApiMode::Responses, name, value);
-        }
-        let language = builder.build()?;
-        let beta_transport = shared_openai_transport(
-            &mut transports,
-            beta_endpoint.clone(),
-            auth,
-            &self.http_transport_settings,
+        let builder = with_chat_and_responses_defaults(
+            builder,
+            &self.chat_defaults,
+            &self.responses_defaults,
+            || DeepSeekConfigError::InvalidDefaultsShape,
         )?;
+        let language = builder.build()?;
+        let beta_transport = transports.get_or_build(beta_endpoint.clone())?;
         let beta_profile = beta_profile(beta_endpoint, beta_replay_domain, verified_beta_endpoint)?;
-        let mut beta_builder =
+        let beta_builder =
             OpenAiCompatibleProvider::builder_with_transport(beta_profile, beta_transport)
                 .with_provider_instance(instance_id.clone());
-        for (name, value) in option_map(&self.chat_defaults)? {
-            beta_builder = beta_builder.with_default_option(
-                OpenAiCompatibleApiMode::ChatCompletions,
-                name,
-                value,
-            );
-        }
+        let beta_builder = with_mode_defaults(
+            beta_builder,
+            OpenAiCompatibleApiMode::ChatCompletions,
+            &self.chat_defaults,
+            DeepSeekConfigError::InvalidDefaultsShape,
+        )?;
         let beta = beta_builder.build()?;
         let messages = messages
             .map(|credential| {
@@ -507,27 +484,21 @@ impl DeepSeekProviderBuilder {
 #[derive(Clone)]
 pub struct DeepSeekLanguageModel {
     api: DeepSeekLanguageApi,
-    inner: DeepSeekLanguageModelInner,
-}
-
-#[derive(Clone)]
-enum DeepSeekLanguageModelInner {
-    OpenAi(OpenAiCompatibleLanguageModel),
-    Messages(AnthropicCompatibleLanguageModel),
+    inner: DualLanguageModel,
 }
 
 impl DeepSeekLanguageModel {
     fn openai(api: DeepSeekLanguageApi, inner: OpenAiCompatibleLanguageModel) -> Self {
         Self {
             api,
-            inner: DeepSeekLanguageModelInner::OpenAi(inner),
+            inner: DualLanguageModel::OpenAi(inner),
         }
     }
 
     fn messages(inner: AnthropicCompatibleLanguageModel) -> Self {
         Self {
             api: DeepSeekLanguageApi::Messages,
-            inner: DeepSeekLanguageModelInner::Messages(inner),
+            inner: DualLanguageModel::Messages(inner),
         }
     }
 
@@ -536,48 +507,7 @@ impl DeepSeekLanguageModel {
     }
 }
 
-impl Model for DeepSeekLanguageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        match &self.inner {
-            DeepSeekLanguageModelInner::OpenAi(model) => model.descriptor(),
-            DeepSeekLanguageModelInner::Messages(model) => model.descriptor(),
-        }
-    }
-}
-
-#[async_trait]
-impl LanguageModel for DeepSeekLanguageModel {
-    fn supports_tool_suppression(&self) -> bool {
-        match &self.inner {
-            DeepSeekLanguageModelInner::OpenAi(model) => model.supports_tool_suppression(),
-            DeepSeekLanguageModelInner::Messages(model) => model.supports_tool_suppression(),
-        }
-    }
-
-    async fn generate(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        match &self.inner {
-            DeepSeekLanguageModelInner::OpenAi(model) => model.generate(request, options).await,
-            DeepSeekLanguageModelInner::Messages(model) => model.generate(request, options).await,
-        }
-    }
-
-    async fn stream(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageStream, Error> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        match &self.inner {
-            DeepSeekLanguageModelInner::OpenAi(model) => model.stream(request, options).await,
-            DeepSeekLanguageModelInner::Messages(model) => model.stream(request, options).await,
-        }
-    }
-}
+delegate_language_model!(DeepSeekLanguageModel, |this| this.inner.as_model());
 
 impl fmt::Debug for DeepSeekLanguageModel {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -601,39 +531,12 @@ fn official_messages_endpoint() -> Result<EndpointConfig, EndpointError> {
     EndpointConfig::official(MESSAGES_BASE_URL, OfficialOrigin::new(OFFICIAL_ORIGIN)?)
 }
 
-fn shared_openai_transport(
-    transports: &mut Vec<ProviderTransport>,
-    endpoint: EndpointConfig,
-    auth: Arc<dyn AuthApplier>,
-    settings: &ProviderHttpTransportSettings,
-) -> Result<ProviderTransport, TransportConfigError> {
-    if let Some(transport) = transports.iter().find(|transport| {
-        transport.endpoint().expose_base_url() == endpoint.expose_base_url()
-            && transport.endpoint().policy() == endpoint.policy()
-    }) {
-        return Ok(transport.clone());
-    }
-    let transport = ProviderTransport::builder(endpoint)
-        .with_auth(auth)
-        .with_http_transport_settings(settings.clone())
-        .build()?;
-    transports.push(transport.clone());
-    Ok(transport)
-}
-
 fn messages_unavailable() -> ModelLookupError {
     ModelLookupError::Construction {
         source: Error::new(
             siumai_core::ErrorKind::Unsupported,
             "this DeepSeek credential configuration does not expose Anthropic-compatible Messages",
         ),
-    }
-}
-
-fn option_map(options: &impl Serialize) -> Result<Map<String, Value>, DeepSeekConfigError> {
-    match serde_json::to_value(options)? {
-        Value::Object(values) => Ok(values),
-        _ => Err(DeepSeekConfigError::InvalidDefaultsShape),
     }
 }
 
@@ -684,6 +587,8 @@ pub enum DeepSeekConfigError {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
     use super::*;
     use crate::openai_compatible::{BearerCredential, CredentialRequest, CredentialSourceError};
     use siumai_core::{ApiModeId, ModelFamily, Provider, ReplayDomain, ReplayDomainId};

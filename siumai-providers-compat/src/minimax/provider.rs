@@ -1,32 +1,26 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::anthropic_compatible::{
-    AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProvider,
+use crate::anthropic_compatible::{AnthropicCompatibleConfigError, AnthropicCompatibleProvider};
+use crate::internal::compat_delegate::{
+    DualLanguageModel, delegate_language_model, with_chat_and_responses_defaults,
 };
-use crate::openai_compatible::{
-    OpenAiCompatibleApiMode, OpenAiCompatibleConfigError, OpenAiCompatibleLanguageModel,
-    OpenAiCompatibleProvider,
-};
-use async_trait::async_trait;
-use chrono::NaiveDate;
-use serde::Serialize;
-use serde_json::{Map, Value};
+use crate::internal::configured::SharedTransports;
+use crate::internal::support::verification_date;
+use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProvider};
 use siumai_core::{
-    ApiModeId, ApiStability, CallOptions, Error, GenericSupportClaim, ImageModel,
-    ImageModelProvider, InvalidId, LanguageCallError, LanguageModel, LanguageModelProvider,
-    LanguageRequest, LanguageResponse, LanguageStream, Model, ModelCatalog, ModelDescriptor,
-    ModelFamily, ModelId, ModelLookupError, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
-    NativeVerificationEvidence, OfficialSource, PlatformId, ProfileError, ProfileId, ProtocolId,
-    Provider, ProviderId, ProviderInstanceId, ProviderOptionError, ProviderProfile,
-    ProviderRegistration, ProviderRegistrationError, ProviderScope, ProviderSupportManifest,
-    ReplayDomain, ReplayDomainId, SpeechModel, SpeechModelProvider, SupportManifestError,
-    SupportScope, TypedProviderOptions, VerificationDate, VerificationEvidence, VerifiedFidelity,
-    VerifiedNativeSupportClaim, VerifiedSupportClaim,
+    ApiModeId, ApiStability, GenericSupportClaim, ImageModelProvider, InvalidId,
+    LanguageModelProvider, Model, ModelCatalog, ModelFamily, ModelId, ModelLookupError,
+    NativeSupportScope, NativeSurfaceId, NativeSurfaceKind, NativeVerificationEvidence,
+    OfficialSource, PlatformId, ProfileError, ProfileId, ProtocolId, Provider, ProviderId,
+    ProviderInstanceId, ProviderOptionError, ProviderProfile, ProviderRegistration,
+    ProviderRegistrationError, ProviderScope, ProviderSupportManifest, ReplayDomain,
+    ReplayDomainId, SpeechModelProvider, SupportManifestError, SupportScope, TypedProviderOptions,
+    VerificationEvidence, VerifiedFidelity, VerifiedNativeSupportClaim, VerifiedSupportClaim,
 };
 use siumai_transport::{
-    AuthApplier, EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin,
-    ProviderHttpTransportSettings, ProviderTransport, TransportConfigError,
+    EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin, ProviderHttpTransportSettings,
+    TransportConfigError,
 };
 use thiserror::Error as ThisError;
 
@@ -98,8 +92,8 @@ pub struct MinimaxProvider {
 impl MinimaxProvider {
     /// Construct the default provider using `MINIMAX_API_KEY`.
     pub fn from_env() -> Result<Self, MinimaxConfigError> {
-        let key =
-            crate::nonblank_env("MINIMAX_API_KEY").ok_or(MinimaxConfigError::MissingApiKey)?;
+        let key = crate::internal::env::nonblank("MINIMAX_API_KEY")
+            .ok_or(MinimaxConfigError::MissingApiKey)?;
         Self::builder(MinimaxCredential::api_key(key)).build()
     }
 
@@ -123,7 +117,7 @@ impl MinimaxProvider {
             .language(model)
             .map(|inner| MinimaxLanguageModel {
                 api: MinimaxLanguageApi::Messages,
-                inner: MinimaxLanguageModelInner::Messages(inner),
+                inner: DualLanguageModel::Messages(inner),
             })
     }
 
@@ -135,7 +129,7 @@ impl MinimaxProvider {
             .chat_completions(model)
             .map(|inner| MinimaxLanguageModel {
                 api: MinimaxLanguageApi::ChatCompletions,
-                inner: MinimaxLanguageModelInner::OpenAi(inner),
+                inner: DualLanguageModel::OpenAi(inner),
             })
     }
 
@@ -147,7 +141,7 @@ impl MinimaxProvider {
             .responses(model)
             .map(|inner| MinimaxLanguageModel {
                 api: MinimaxLanguageApi::Responses,
-                inner: MinimaxLanguageModelInner::OpenAi(inner),
+                inner: DualLanguageModel::OpenAi(inner),
             })
     }
 
@@ -221,12 +215,8 @@ impl MinimaxProvider {
     pub fn image_model(&self, model: ModelId) -> Result<MinimaxImageModel, ModelLookupError> {
         Ok(MinimaxImageModel::new(
             self.native.clone(),
-            ModelDescriptor::from_scope(
-                self.image_scope.clone(),
-                model,
-                ModelFamily::Image,
-                self.native.instance_id.clone(),
-            ),
+            self.image_scope.clone(),
+            model,
         ))
     }
 
@@ -254,12 +244,8 @@ impl MinimaxProvider {
     pub fn speech_model(&self, model: ModelId) -> Result<MinimaxSpeechModel, ModelLookupError> {
         Ok(MinimaxSpeechModel::new(
             self.native.clone(),
-            ModelDescriptor::from_scope(
-                self.speech_scope.clone(),
-                model,
-                ModelFamily::Speech,
-                self.native.instance_id.clone(),
-            ),
+            self.speech_scope.clone(),
+            model,
         ))
     }
 
@@ -544,48 +530,28 @@ impl MinimaxProviderBuilder {
         )?);
 
         let instance_id = ProviderInstanceId::new();
-        let mut transports = Vec::new();
-        let messages_transport = shared_provider_transport(
-            &mut transports,
-            messages_endpoint,
-            auth.clone(),
-            &self.http_transport_settings,
-        )?;
-        let openai_transport = shared_provider_transport(
-            &mut transports,
-            openai_endpoint,
-            auth.clone(),
-            &self.http_transport_settings,
-        )?;
-        let resource_transport = shared_provider_transport(
-            &mut transports,
-            resource_endpoint,
-            auth,
-            &self.http_transport_settings,
-        )?;
+        let mut transports = SharedTransports::new(auth, &self.http_transport_settings);
+        let messages_transport = transports.get_or_build(messages_endpoint)?;
+        let openai_transport = transports.get_or_build(openai_endpoint)?;
+        let resource_transport = transports.get_or_build(resource_endpoint)?;
         let messages_builder = AnthropicCompatibleProvider::builder_with_transport(
             messages_profile,
             messages_transport,
         )
         .with_provider_instance(instance_id.clone())
         .with_default_options(self.messages_defaults.to_engine());
-        let mut openai_builder = OpenAiCompatibleProvider::builder_with_transport(
+        let openai_builder = OpenAiCompatibleProvider::builder_with_transport(
             openai_profile,
             openai_transport.clone(),
         )
         .with_provider_instance(instance_id.clone());
 
-        for (name, value) in option_map(&self.chat_defaults)? {
-            openai_builder = openai_builder.with_default_option(
-                OpenAiCompatibleApiMode::ChatCompletions,
-                name,
-                value,
-            );
-        }
-        for (name, value) in option_map(&self.responses_defaults)? {
-            openai_builder =
-                openai_builder.with_default_option(OpenAiCompatibleApiMode::Responses, name, value);
-        }
+        let openai_builder = with_chat_and_responses_defaults(
+            openai_builder,
+            &self.chat_defaults,
+            &self.responses_defaults,
+            || MinimaxConfigError::InvalidDefaultsShape,
+        )?;
 
         let messages = messages_builder.build()?;
         let openai = openai_builder.build()?;
@@ -599,13 +565,9 @@ impl MinimaxProviderBuilder {
                 move |model| {
                     Ok(Arc::new(MinimaxImageModel::new(
                         native.clone(),
-                        ModelDescriptor::from_scope(
-                            image_scope.clone(),
-                            model,
-                            ModelFamily::Image,
-                            native.instance_id.clone(),
-                        ),
-                    )) as Arc<dyn ImageModel>)
+                        image_scope.clone(),
+                        model,
+                    )))
                 }
             }),
         );
@@ -617,13 +579,9 @@ impl MinimaxProviderBuilder {
                 move |model| {
                     Ok(Arc::new(MinimaxSpeechModel::new(
                         native.clone(),
-                        ModelDescriptor::from_scope(
-                            speech_scope.clone(),
-                            model,
-                            ModelFamily::Speech,
-                            native.instance_id.clone(),
-                        ),
-                    )) as Arc<dyn SpeechModel>)
+                        speech_scope.clone(),
+                        model,
+                    )))
                 }
             }),
         );
@@ -660,13 +618,7 @@ impl MinimaxProviderBuilder {
 #[derive(Clone)]
 pub struct MinimaxLanguageModel {
     api: MinimaxLanguageApi,
-    inner: MinimaxLanguageModelInner,
-}
-
-#[derive(Clone)]
-enum MinimaxLanguageModelInner {
-    Messages(AnthropicCompatibleLanguageModel),
-    OpenAi(OpenAiCompatibleLanguageModel),
+    inner: DualLanguageModel,
 }
 
 impl MinimaxLanguageModel {
@@ -675,48 +627,7 @@ impl MinimaxLanguageModel {
     }
 }
 
-impl Model for MinimaxLanguageModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        match &self.inner {
-            MinimaxLanguageModelInner::Messages(model) => model.descriptor(),
-            MinimaxLanguageModelInner::OpenAi(model) => model.descriptor(),
-        }
-    }
-}
-
-#[async_trait]
-impl LanguageModel for MinimaxLanguageModel {
-    fn supports_tool_suppression(&self) -> bool {
-        match &self.inner {
-            MinimaxLanguageModelInner::Messages(model) => model.supports_tool_suppression(),
-            MinimaxLanguageModelInner::OpenAi(model) => model.supports_tool_suppression(),
-        }
-    }
-
-    async fn generate(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        match &self.inner {
-            MinimaxLanguageModelInner::Messages(model) => model.generate(request, options).await,
-            MinimaxLanguageModelInner::OpenAi(model) => model.generate(request, options).await,
-        }
-    }
-
-    async fn stream(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageStream, Error> {
-        let options = options.resolve_deadline().map_err(Error::from)?;
-        match &self.inner {
-            MinimaxLanguageModelInner::Messages(model) => model.stream(request, options).await,
-            MinimaxLanguageModelInner::OpenAi(model) => model.stream(request, options).await,
-        }
-    }
-}
+delegate_language_model!(MinimaxLanguageModel, |this| this.inner.as_model());
 
 impl fmt::Debug for MinimaxLanguageModel {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -730,26 +641,6 @@ impl fmt::Debug for MinimaxLanguageModel {
 
 fn official_endpoint(base_url: &str) -> Result<EndpointConfig, EndpointError> {
     EndpointConfig::official(base_url, OfficialOrigin::new(OFFICIAL_ORIGIN)?)
-}
-
-fn shared_provider_transport(
-    transports: &mut Vec<ProviderTransport>,
-    endpoint: EndpointConfig,
-    auth: Arc<dyn AuthApplier>,
-    settings: &ProviderHttpTransportSettings,
-) -> Result<ProviderTransport, TransportConfigError> {
-    if let Some(transport) = transports.iter().find(|transport| {
-        transport.endpoint().expose_base_url() == endpoint.expose_base_url()
-            && transport.endpoint().policy() == endpoint.policy()
-    }) {
-        return Ok(transport.clone());
-    }
-    let transport = ProviderTransport::builder(endpoint)
-        .with_auth(auth)
-        .with_http_transport_settings(settings.clone())
-        .build()?;
-    transports.push(transport.clone());
-    Ok(transport)
 }
 
 fn media_scope(protocol: &str, api_mode: &str) -> Result<ProviderScope, InvalidId> {
@@ -935,17 +826,6 @@ fn native_support_claims(
         ));
     }
     Ok(claims)
-}
-
-fn verification_date(value: &str) -> Result<VerificationDate, chrono::ParseError> {
-    NaiveDate::parse_from_str(value, "%Y-%m-%d").map(VerificationDate::new)
-}
-
-fn option_map(options: &impl Serialize) -> Result<Map<String, Value>, MinimaxConfigError> {
-    match serde_json::to_value(options)? {
-        Value::Object(values) => Ok(values),
-        _ => Err(MinimaxConfigError::InvalidDefaultsShape),
-    }
 }
 
 #[derive(Debug, ThisError)]

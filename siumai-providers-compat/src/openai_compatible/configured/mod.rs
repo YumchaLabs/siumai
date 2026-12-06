@@ -18,25 +18,7 @@ pub use credentials::{
 pub use mode::OpenAiCompatibleApiMode;
 pub use model::OpenAiCompatibleLanguageModel;
 pub use profile::OpenAiCompatibleProfile;
-#[cfg(feature = "alibaba")]
-pub(crate) use provider::instance_replay_domain;
 pub use provider::{
     OpenAiCompatibleConfigError, OpenAiCompatibleProvider, OpenAiCompatibleProviderBuilder,
 };
-#[cfg(any(
-    feature = "ollama",
-    feature = "openrouter",
-    feature = "azure-openai",
-    feature = "mistral",
-    feature = "together",
-    feature = "fireworks",
-    feature = "perplexity",
-    feature = "cerebras",
-    feature = "deepinfra",
-    feature = "siliconflow",
-    feature = "nvidia",
-    feature = "lmstudio",
-    feature = "vllm",
-))]
-pub(crate) use provider::{endpoint_for_url, instance_profile};
 pub use siumai_protocol_openai::responses::ResponsesWireDialect;

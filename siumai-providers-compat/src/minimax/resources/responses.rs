@@ -5,13 +5,16 @@ use std::sync::Arc;
 use http::Method;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use siumai_core::{CallOptions, Error, ErrorKind, LanguageRequest, ModelId, ProviderScope};
+use siumai_core::{CallOptions, Error, LanguageRequest, ModelId, ProviderScope};
 use siumai_transport::{ReplaySafety, RequestBody};
 
 use crate::minimax::language::encode_responses_input_token_request;
 use crate::minimax::options::{MinimaxReasoningEffort, MinimaxResponsesReasoning};
 
-use super::common::{BaseResponse, NativeResponseEnvelope, NativeRuntime, execute_json, target};
+use super::common::{
+    BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
+};
+use super::validation::{invalid_input, protocol_error, validate_non_empty, validated_model_id};
 
 const INPUT_TOKENS_TARGET: &str = "responses/input_tokens";
 
@@ -36,12 +39,10 @@ pub enum MinimaxResponsesInput {
 impl MinimaxResponsesInputTokenRequest {
     pub fn from_text(model: impl Into<String>, text: impl Into<String>) -> Result<Self, Error> {
         let text = text.into();
-        if text.trim().is_empty() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "MiniMax Responses input-token text must not be empty",
-            ));
-        }
+        validate_non_empty(
+            &text,
+            "MiniMax Responses input-token text must not be empty",
+        )?;
         Self::new(model, MinimaxResponsesInput::Text(text))
     }
 
@@ -56,13 +57,10 @@ impl MinimaxResponsesInputTokenRequest {
     }
 
     fn new(model: impl Into<String>, input: MinimaxResponsesInput) -> Result<Self, Error> {
-        let model = ModelId::new(model.into()).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "MiniMax Responses input-token model identifier is invalid",
-            )
-            .with_source(source)
-        })?;
+        let model = validated_model_id(
+            model,
+            "MiniMax Responses input-token model identifier is invalid",
+        )?;
         Ok(Self {
             model,
             input,
@@ -94,11 +92,8 @@ impl MinimaxResponsesInputTokenRequest {
                     body.insert(
                         "reasoning".to_string(),
                         serde_json::to_value(reasoning).map_err(|source| {
-                            Error::new(
-                                ErrorKind::InvalidInput,
-                                "MiniMax input-token reasoning options are invalid",
-                            )
-                            .with_source(source)
+                            invalid_input("MiniMax input-token reasoning options are invalid")
+                                .with_source(source)
                         })?,
                     );
                 }
@@ -108,13 +103,7 @@ impl MinimaxResponsesInputTokenRequest {
                 encode_responses_input_token_request(scope, &self.model, request, self.reasoning)?
             }
         };
-        RequestBody::json(&body).map_err(|source| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "MiniMax Responses input-token request is invalid",
-            )
-            .with_source(source)
-        })
+        json_body(&body, "MiniMax Responses input-token request is invalid")
     }
 }
 
@@ -194,18 +183,18 @@ impl MinimaxResponses {
         options: CallOptions,
     ) -> Result<MinimaxResponsesInputTokenCount, Error> {
         let body = request.body(&self.scope)?;
-        let response: InputTokenResponseEnvelope = execute_json(
-            &self.runtime,
-            Method::POST,
-            target(INPUT_TOKENS_TARGET)?,
-            body,
-            ReplaySafety::SemanticallyIdempotent,
-            options,
-        )
-        .await?;
+        let response: InputTokenResponseEnvelope = self
+            .runtime
+            .execute_json(
+                Method::POST,
+                target(INPUT_TOKENS_TARGET)?,
+                body,
+                ReplaySafety::SemanticallyIdempotent,
+                options,
+            )
+            .await?;
         if response.object != "response.input_tokens" {
-            return Err(Error::new(
-                ErrorKind::Protocol,
+            return Err(protocol_error(
                 "MiniMax returned an unexpected Responses input-token object",
             ));
         }
@@ -236,10 +225,4 @@ struct InputTokenResponseEnvelope {
     extra: BTreeMap<String, Value>,
 }
 
-impl NativeResponseEnvelope for InputTokenResponseEnvelope {
-    const BASE_RESPONSE_REQUIRED: bool = false;
-
-    fn base_response(&self) -> Option<&BaseResponse> {
-        self.base_resp.as_ref()
-    }
-}
+native_responses!(false; InputTokenResponseEnvelope);

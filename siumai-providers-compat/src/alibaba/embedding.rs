@@ -4,25 +4,22 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use http::header::{ACCEPT, HeaderValue};
-use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use siumai_core::{
     ApiStability, CallOptions, CatalogError, EmbeddingLimits, EmbeddingModel, EmbeddingRequest,
-    EmbeddingResponse, Error, ErrorContext, ErrorKind, GenericSupportClaim, InvalidId, Model,
-    ModelCatalog, ModelDescriptor, ModelFamily, ModelId, ModelLifecycle, ModelOperation,
-    ModelProfile, OfficialSource, ProfileError, ProfileId, ProtocolContractId, ProviderInstanceId,
-    ProviderOptionError, ProviderOptionSelection, ProviderOptions, ProviderProfile, ProviderScope,
-    ResponseMetadata, SupportScope, TypedProviderOptions, Usage, UsageValue, VerificationDate,
-    VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim,
+    EmbeddingResponse, Error, ErrorKind, GenericSupportClaim, InvalidId, Model, ModelCatalog,
+    ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProfileError, ProfileId,
+    ProviderInstanceId, ProviderOptionError, ProviderOptionSelection, ProviderOptions,
+    ProviderProfile, ProviderScope, ResponseMetadata, SupportScope, TypedProviderOptions, Usage,
+    UsageValue, VerificationDate, VerifiedFidelity,
 };
-use siumai_transport::{
-    ProviderTransport, ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan,
-    RequestTarget, TransportResponse,
-};
+use siumai_transport::{ProviderTransport, ReplaySafety, RequestBuildError};
 
 use crate::alibaba::native_error::{self, response_request_id};
+use crate::internal::http::decode_json;
+use crate::internal::media::{accept_headers, contextualize, execute, post_json};
+use crate::internal::support::{active_models, protocol_evidence, verified_profile};
 
 pub const LEGACY_SINGAPORE_EMBEDDING_BASE_URL: &str = "https://dashscope-intl.aliyuncs.com/api/v1";
 pub const EMBEDDING_SOURCE: &str =
@@ -68,32 +65,25 @@ pub(crate) fn support_profile(
         NaiveDate::parse_from_str(EMBEDDING_VERIFIED_ON, "%Y-%m-%d")
             .map_err(|_| AlibabaEmbeddingProfileError::InvalidVerificationDate)?,
     );
-    let evidence = VerificationEvidence::new(
-        OfficialSource::new(EMBEDDING_SOURCE)?,
+    let evidence = protocol_evidence::<AlibabaEmbeddingProfileError>(
+        EMBEDDING_SOURCE,
         verified_at,
-        ProtocolContractId::new("alibaba-native-embedding-2026-08")?,
-    );
-    let claim = VerifiedSupportClaim::new(
-        support_scope.clone(),
+        "alibaba-native-embedding-2026-08",
+    )?;
+    let entries = active_models::<AlibabaEmbeddingProfileError>(
+        &[TEXT_EMBEDDING_V4, TEXT_EMBEDDING_V3],
+        &support_scope,
+        ModelOperation::Embed,
+        &evidence,
+    )
+    .collect::<Result<Vec<_>, _>>()?;
+    Ok(verified_profile(
+        profile_id,
         VerifiedFidelity::Native,
         ApiStability::Stable,
-        evidence.clone(),
-    );
-    let catalog_entries = [TEXT_EMBEDDING_V4, TEXT_EMBEDDING_V3]
-        .into_iter()
-        .map(|model| {
-            Ok(ModelProfile::new(
-                ModelId::new(model)?,
-                support_scope.clone(),
-                [ModelOperation::Embed],
-                ModelLifecycle::Active,
-                evidence.clone(),
-            )?)
-        })
-        .collect::<Result<Vec<_>, AlibabaEmbeddingProfileError>>()?;
-    let catalog = ModelCatalog::new(catalog_entries)?;
-
-    Ok(ProviderProfile::verified(profile_id, vec![claim], catalog)?)
+        [(support_scope, evidence)],
+        ModelCatalog::new(entries)?,
+    )?)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -228,31 +218,9 @@ impl AlibabaEmbeddingModel {
             descriptor,
         }
     }
-
-    fn contextualize(&self, error: Error) -> Error {
-        error.with_context(ErrorContext {
-            operation: Some(ModelOperation::Embed),
-            provider: Some(self.provider_id().clone()),
-            route: None,
-            model: Some(self.model_id().clone()),
-        })
-    }
 }
 
-impl fmt::Debug for AlibabaEmbeddingModel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AlibabaEmbeddingModel")
-            .field("descriptor", &self.descriptor)
-            .finish()
-    }
-}
-
-impl Model for AlibabaEmbeddingModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
+crate::internal::media::impl_model_descriptor!(AlibabaEmbeddingModel);
 
 #[async_trait]
 impl EmbeddingModel for AlibabaEmbeddingModel {
@@ -269,15 +237,13 @@ impl EmbeddingModel for AlibabaEmbeddingModel {
         options: CallOptions,
     ) -> Result<EmbeddingResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
-        self.limits()
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        let context = |error| contextualize(error, ModelOperation::Embed, &self.descriptor);
+        self.limits().validate(&request).map_err(context)?;
         let provider_options = embedding_options(&options, self, &self.runtime.defaults)
             .map_err(option_error)
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(context)?;
         let dimensions = request.dimensions().map(|value| value.get());
-        validate_output_type(self.model_id(), provider_options.output_type)
-            .map_err(|error| self.contextualize(error))?;
+        validate_output_type(self.model_id(), provider_options.output_type).map_err(context)?;
 
         let wire = EmbeddingWireRequest {
             model: self.model_id().as_str(),
@@ -291,24 +257,34 @@ impl EmbeddingModel for AlibabaEmbeddingModel {
                 instruct: provider_options.instruct.as_deref(),
             },
         };
-        let response = self
-            .runtime
-            .transport
-            .execute(
-                json_plan(&wire, self.runtime.replay_safety.clone())
-                    .map_err(|error| self.contextualize(error))?,
-                options,
+        let headers = accept_headers("application/json")
+            .map_err(request_build_error)
+            .map_err(context)?;
+        let plan = post_json(
+            EMBEDDING_TARGET,
+            headers,
+            &wire,
+            self.runtime.replay_safety.clone(),
+        )
+        .map_err(request_build_error)
+        .map_err(context)?;
+        let response = execute(&self.runtime.transport, plan, options, |response| {
+            native_error::provider_status_error(
+                response,
+                "Alibaba rejected the native embedding request",
+                ErrorKind::Provider,
             )
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if !response.status().is_success() {
-            return Err(self.contextualize(provider_status_error(response)));
-        }
+        })
+        .await
+        .map_err(context)?;
         let header_request_id = response_request_id(response.headers());
-        let decoded =
-            decode_response(response.body()).map_err(|error| self.contextualize(error))?;
+        let decoded: EmbeddingWireResponse = decode_json(
+            response.body(),
+            "Alibaba returned an invalid native embedding response",
+        )
+        .map_err(context)?;
         let ordered = ordered_embeddings(decoded.output.embeddings, request.inputs().len())
-            .map_err(|error| self.contextualize(error))?;
+            .map_err(context)?;
         let result = EmbeddingResponse {
             embeddings: ordered.values,
             metadata: ResponseMetadata {
@@ -320,9 +296,7 @@ impl EmbeddingModel for AlibabaEmbeddingModel {
             warnings: Vec::new(),
             provider: ordered.provider_metadata,
         };
-        result
-            .validate(&request)
-            .map_err(|error| self.contextualize(error))?;
+        result.validate(&request).map_err(context)?;
         Ok(result)
     }
 }
@@ -453,44 +427,6 @@ fn embedding_usage(total_tokens: Option<u64>) -> Usage {
     Usage::default()
         .with_input_tokens(value)
         .with_total_tokens(value)
-}
-
-fn json_plan(body: &impl Serialize, replay_safety: ReplaySafety) -> Result<RequestPlan, Error> {
-    let headers = RequestHeaders::new()
-        .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-        .map_err(request_build_error)?;
-    RequestPlan::new(
-        Method::POST,
-        RequestTarget::new(EMBEDDING_TARGET).map_err(request_build_error)?,
-    )
-    .with_headers(headers)
-    .with_body(RequestBody::json(body).map_err(request_build_error)?)
-    .with_replay_safety(replay_safety)
-    .map_err(request_build_error)
-}
-
-fn decode_response(body: &[u8]) -> Result<EmbeddingWireResponse, Error> {
-    serde_json::from_slice(body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "Alibaba returned an invalid native embedding response",
-        )
-        .with_source(source)
-    })
-}
-
-fn provider_status_error(response: TransportResponse) -> Error {
-    native_error::provider_status_error(
-        response,
-        "Alibaba rejected the native embedding request",
-        |status| match status {
-            StatusCode::BAD_REQUEST => ErrorKind::InvalidInput,
-            StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-            StatusCode::FORBIDDEN => ErrorKind::Authorization,
-            StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-            _ => ErrorKind::Provider,
-        },
-    )
 }
 
 fn validate_output_type(
