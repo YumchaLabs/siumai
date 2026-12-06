@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tracing::{Instrument, Level, Span, field};
 
-use crate::stream::fill_unknown_token_counts;
 use crate::{
     CallOptions, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageStream,
@@ -123,8 +122,9 @@ impl LanguageModelMiddleware for TelemetryMiddleware {
 /// Emits sanitized `tracing` spans and events using GenAI semantic attributes.
 /// Stream latency to first token is measured at the first non-empty text,
 /// reasoning, or tool-input delta observed by this layer.
-/// The `gen_ai.response.finish_reasons` field carries one canonical reason
-/// because a language response has one termination outcome.
+/// `gen_ai.response.finish_reasons` is formatted as a single-element array
+/// when a model response supplies a termination outcome. The response model
+/// is recorded only when it matches the requested model.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TracingMiddleware;
 
@@ -176,7 +176,7 @@ fn trace_call(
         gen_ai.response.finish_reasons = field::Empty,
         gen_ai.usage.input_tokens = field::Empty,
         gen_ai.usage.output_tokens = field::Empty,
-        gen_ai.usage.reasoning_tokens = field::Empty,
+        gen_ai.usage.reasoning.output_tokens = field::Empty,
         siumai.api_mode = descriptor.api_mode().unwrap_or("default"),
         siumai.is_stream = is_stream,
         siumai.elapsed_ms = field::Empty,
@@ -196,17 +196,13 @@ fn trace_outcome(
     is_stream: bool,
     outcome: CallOutcome<'_>,
 ) {
-    let response_model = outcome.response_model.map(ModelId::as_str);
-    let finish = outcome.termination.map_or_else(
-        || {
-            if outcome.error_kind == Some(ErrorKind::Cancelled) {
-                "cancelled"
-            } else {
-                "error"
-            }
-        },
-        finish_reason,
-    );
+    let response_model = outcome
+        .response_model
+        .filter(|&model| model == descriptor.model())
+        .map(ModelId::as_str);
+    let finish = outcome
+        .termination
+        .map(|termination| field::debug([finish_reason(termination)]));
     let input_tokens = outcome.tokens(Usage::input_tokens_opt);
     let output_tokens = outcome.tokens(Usage::output_tokens_opt);
     let reasoning_tokens = outcome.tokens(Usage::reasoning_tokens_opt);
@@ -216,10 +212,10 @@ fn trace_outcome(
         .map(|time| time.as_secs_f64() * 1_000.0);
     let error_type = outcome.error_kind.map(field::debug);
     span.record("gen_ai.response.model", response_model);
-    span.record("gen_ai.response.finish_reasons", finish);
+    span.record("gen_ai.response.finish_reasons", finish.as_ref());
     span.record("gen_ai.usage.input_tokens", input_tokens);
     span.record("gen_ai.usage.output_tokens", output_tokens);
-    span.record("gen_ai.usage.reasoning_tokens", reasoning_tokens);
+    span.record("gen_ai.usage.reasoning.output_tokens", reasoning_tokens);
     span.record("siumai.elapsed_ms", elapsed_ms);
     span.record("siumai.ttft_ms", ttft_ms);
     span.record("error.type", error_type.as_ref());
@@ -234,10 +230,10 @@ fn trace_outcome(
                 gen_ai.provider.name = descriptor.provider().as_str(),
                 gen_ai.request.model = descriptor.model().as_str(),
                 gen_ai.response.model = response_model,
-                gen_ai.response.finish_reasons = finish,
+                gen_ai.response.finish_reasons = finish.as_ref(),
                 gen_ai.usage.input_tokens = input_tokens,
                 gen_ai.usage.output_tokens = output_tokens,
-                gen_ai.usage.reasoning_tokens = reasoning_tokens,
+                gen_ai.usage.reasoning.output_tokens = reasoning_tokens,
                 siumai.api_mode = descriptor.api_mode().unwrap_or("default"),
                 siumai.is_stream = is_stream,
                 siumai.elapsed_ms = elapsed_ms,
@@ -272,7 +268,7 @@ struct CallOutcome<'a> {
     elapsed: Duration,
     time_to_first_token: Option<Duration>,
     reported_usage: Option<&'a Usage>,
-    observed_usage: Option<&'a Usage>,
+    reconciled_usage: Option<&'a Usage>,
     termination: Option<&'a LanguageTermination>,
     response_model: Option<&'a ModelId>,
     error_kind: Option<ErrorKind>,
@@ -280,15 +276,13 @@ struct CallOutcome<'a> {
 
 impl CallOutcome<'_> {
     fn tokens(&self, read: impl Fn(&Usage) -> Option<u64>) -> Option<u64> {
-        self.reported_usage
-            .and_then(&read)
-            .or_else(|| self.observed_usage.and_then(read))
+        self.reconciled_usage.and_then(read)
     }
 
     fn usage(&self) -> Option<Usage> {
-        let mut usage = self.reported_usage.or(self.observed_usage)?.clone();
-        if let Some(observed) = self.observed_usage {
-            fill_unknown_token_counts(&mut usage, observed);
+        let mut usage = self.reconciled_usage?.clone();
+        if let Some(reported) = self.reported_usage {
+            usage.provider.clone_from(&reported.provider);
         }
         Some(usage)
     }
@@ -393,11 +387,16 @@ impl<F: FnOnce(CallOutcome<'_>)> CallObserver<F> {
                 Some(kind),
             ),
         };
+        if let Some(usage) = reported_usage {
+            self.usage
+                .get_or_insert_with(Usage::default)
+                .reconcile_token_snapshot(usage);
+        }
         report(CallOutcome {
             elapsed: self.started.elapsed(),
             time_to_first_token: self.time_to_first_token,
             reported_usage,
-            observed_usage: self.usage.as_ref(),
+            reconciled_usage: self.usage.as_ref(),
             termination,
             response_model: response_model.or(self.model.as_ref()),
             error_kind,

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use futures::StreamExt;
 use serde_json::json;
 use siumai_core::testing::{
@@ -15,6 +17,159 @@ use siumai_core::{
 
 fn prompt() -> LanguageRequest {
     LanguageRequest::new(vec![Message::user("request fixture")])
+}
+
+#[tokio::test]
+async fn inactive_language_calls_record_attempts_without_consuming_script_or_calling_handler() {
+    let mock = MockLanguageModel::new().with_text("available");
+    let token = Cancellation::new();
+    token.cancel();
+    let cancelled = CallOptions::default().with_cancellation(token);
+    let expired = CallOptions::default().with_deadline(Instant::now());
+
+    for (options, expected) in [
+        (cancelled.clone(), ErrorKind::Cancelled),
+        (expired.clone(), ErrorKind::Timeout),
+    ] {
+        assert_eq!(
+            mock.stream(prompt(), options.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            expected
+        );
+        assert_eq!(
+            mock.generate(prompt(), options).await.unwrap_err().kind(),
+            expected
+        );
+        assert_eq!(mock.remaining_turns(), 1);
+    }
+    assert_eq!(mock.call_count(), 4);
+    assert_eq!(mock.recorded_requests(), vec![prompt(); 4]);
+    let response = mock
+        .generate(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("available"));
+
+    let fallback =
+        MockLanguageModel::new().with_handler(|_, _| panic!("inactive call executed fallback"));
+    assert_eq!(
+        fallback
+            .stream(prompt(), cancelled)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Cancelled
+    );
+    assert_eq!(
+        fallback
+            .generate(prompt(), expired)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Timeout
+    );
+    assert_eq!(fallback.call_count(), 2);
+}
+
+#[tokio::test]
+async fn inactive_calls_preserve_scripted_turns_across_non_language_families() {
+    let token = Cancellation::new();
+    token.cancel();
+    let cancelled = CallOptions::default().with_cancellation(token);
+    let expired = CallOptions::default().with_deadline(Instant::now());
+    macro_rules! check {
+        ($mock:expr, $method:ident, $request:expr) => {{
+            let mock = $mock;
+            let request = $request;
+            for (options, expected) in [
+                (cancelled.clone(), ErrorKind::Cancelled),
+                (expired.clone(), ErrorKind::Timeout),
+            ] {
+                assert_eq!(
+                    mock.$method(request.clone(), options)
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    expected
+                );
+            }
+            mock.$method(request.clone(), CallOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(mock.call_count(), 3);
+            assert_eq!(mock.recorded_requests(), vec![request; 3]);
+        }};
+    }
+    check!(
+        MockEmbeddingModel::new().with_embedding(vec![1.0]),
+        embed,
+        EmbeddingRequest::new(["a"]).unwrap()
+    );
+    check!(
+        MockImageModel::new().with_image_bytes("image/png", vec![1]),
+        generate_image,
+        ImageRequest::new("image").unwrap()
+    );
+    check!(
+        MockSpeechModel::new().with_audio_bytes("audio/wav", vec![1]),
+        synthesize,
+        SpeechRequest::new("speech").unwrap()
+    );
+    check!(
+        MockTranscriptionModel::new().with_text("words"),
+        transcribe,
+        TranscriptionRequest::new(vec![1], "audio/wav").unwrap()
+    );
+    check!(
+        MockRerankModel::new().with_results(vec![]),
+        rerank,
+        RerankRequest::new("q", vec![RerankCandidate::new("a").unwrap()]).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn mock_recording_byte_limits_evict_old_payloads_and_keep_attempt_counts() {
+    let first = LanguageRequest::new(vec![Message::user("first")]);
+    let second = LanguageRequest::new(vec![Message::user("later")]);
+    let large = LanguageRequest::new(vec![Message::user("x".repeat(4_096))]);
+    let byte_limit = serde_json::to_vec(&first).unwrap().len();
+    let mock = MockLanguageModel::new()
+        .with_text("a")
+        .with_text("b")
+        .with_text("c")
+        .with_recording_byte_limit(byte_limit);
+    mock.generate(first.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    mock.generate(large, CallOptions::default()).await.unwrap();
+    assert_eq!(mock.clone().recorded_requests(), vec![first]);
+
+    mock.stream(second.clone(), CallOptions::default())
+        .await
+        .unwrap()
+        .for_each(|_| async {})
+        .await;
+    assert_eq!(mock.call_count(), 3);
+    assert_eq!(mock.recorded_requests(), vec![second]);
+    assert!(mock.recorded_calls()[0].is_stream);
+    mock.clone().with_recording_byte_limit(0);
+    assert!(mock.recorded_calls().is_empty());
+    assert_eq!(mock.call_count(), 3);
+
+    let embedding = MockEmbeddingModel::new()
+        .with_embedding(vec![1.0])
+        .with_recording_byte_limit(0);
+    embedding
+        .embed(
+            EmbeddingRequest::new(["fixture"]).unwrap(),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(embedding.recorded_requests().is_empty());
+    assert_eq!(embedding.call_count(), 1);
 }
 
 #[tokio::test]

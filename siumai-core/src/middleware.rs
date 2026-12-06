@@ -37,6 +37,7 @@ pub struct NextGenerate<'a> {
     model: &'a dyn LanguageModel,
     rest: &'a [Arc<dyn LanguageModelMiddleware>],
     tools_disabled: bool,
+    simulated_stream: bool,
 }
 
 impl<'a> NextGenerate<'a> {
@@ -60,6 +61,7 @@ impl<'a> NextGenerate<'a> {
             model: self.model,
             rest: tail,
             tools_disabled,
+            simulated_stream: self.simulated_stream,
         };
         first.wrap_generate(request, options, next).await
     }
@@ -67,6 +69,10 @@ impl<'a> NextGenerate<'a> {
     /// Borrow the underlying model's immutable descriptor.
     pub fn descriptor(&self) -> &ModelDescriptor {
         self.model.descriptor()
+    }
+
+    pub(crate) fn is_simulated_stream(&self) -> bool {
+        self.simulated_stream
     }
 }
 
@@ -116,6 +122,7 @@ impl<'a> NextStream<'a> {
             model: self.model,
             rest: self.rest,
             tools_disabled,
+            simulated_stream: true,
         };
         next.run(request, options).await
     }
@@ -287,6 +294,7 @@ impl LanguageModel for WrappedLanguageModel {
             model: self.inner.as_ref(),
             rest: &self.middlewares,
             tools_disabled: options.tools_disabled(),
+            simulated_stream: false,
         };
         next.run(request, options).await
     }

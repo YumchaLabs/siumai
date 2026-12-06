@@ -664,12 +664,19 @@ impl CallOptions {
         !self.exact_provider_options.is_empty()
     }
 
+    pub(crate) fn selected_route<'a>(
+        &'a self,
+        model: &'a (impl Model + ?Sized),
+    ) -> Option<&'a RouteId> {
+        model.route_id().or(self.selected_route_context.as_ref())
+    }
+
     /// Select the exact-target entries that belong to one configured model.
     pub fn provider_options_for<M: Model + ?Sized>(
         &self,
         model: &M,
     ) -> Result<ProviderOptionSelection<'_>, ProviderOptionError> {
-        let selected_route = model.route_id().or(self.selected_route_context.as_ref());
+        let selected_route = self.selected_route(model);
         let mut typed = Vec::new();
         let mut raw_override = None;
 

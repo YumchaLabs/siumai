@@ -3,11 +3,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::stream::fill_unknown_token_counts;
 use crate::{
-    CallOptions, Error, ErrorKind, LanguageCallError, LanguageRequest, LanguageResponse,
-    LanguageStream, LanguageStreamEvent, ModelDescriptor, PartialLanguageOutput, StreamTerminal,
-    Usage,
+    CallOptions, ContentPart, Error, ErrorKind, LanguageCallError, LanguageIncompleteReason,
+    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, ModelDescriptor,
+    PartialLanguageOutput, PartialLanguageOutputPart, StreamTerminal, Usage,
 };
 
 use super::{LanguageModelMiddleware, NextGenerate, NextStream};
@@ -38,8 +37,9 @@ type StreamTextHook = dyn Fn(&str, &ModelDescriptor) -> GuardrailDecision + Send
 /// Apply host policy before a request and before returning a response.
 ///
 /// Streaming deltas are forwarded as they arrive. Response and text hooks
-/// gate the terminal response. Rejection preserves token counts as partial
-/// usage while withholding the rejected response and partial text.
+/// gate the terminal response. Failed and cancelled calls retain partial text
+/// only when it can be checked by an applicable output hook. Otherwise the
+/// partial retains only portable token counts.
 #[derive(Clone, Default)]
 pub struct GuardrailMiddleware {
     before_request: Option<Arc<RequestHook>>,
@@ -50,6 +50,22 @@ pub struct GuardrailMiddleware {
 impl GuardrailMiddleware {
     pub fn builder() -> GuardrailMiddlewareBuilder {
         GuardrailMiddlewareBuilder::default()
+    }
+
+    fn has_output_policy(&self) -> bool {
+        self.after_response.is_some() || self.after_stream_text.is_some()
+    }
+
+    fn output_policy<'a>(
+        &'a self,
+        descriptor: &'a ModelDescriptor,
+        is_stream: bool,
+    ) -> OutputPolicy<'a> {
+        OutputPolicy {
+            descriptor,
+            response: self.after_response.as_deref(),
+            stream_text: self.after_stream_text.as_deref().filter(|_| is_stream),
+        }
     }
 }
 
@@ -77,7 +93,8 @@ impl GuardrailMiddlewareBuilder {
         self
     }
 
-    /// Inspect the final response from either generation mode.
+    /// Inspect the final response from either generation mode. Bounded partial
+    /// text on a failed call is presented as an incomplete response.
     pub fn after_response(
         mut self,
         hook: impl Fn(&LanguageResponse, &ModelDescriptor) -> GuardrailDecision + Send + Sync + 'static,
@@ -86,9 +103,9 @@ impl GuardrailMiddlewareBuilder {
         self
     }
 
-    /// Inspect streamed text at completion. If the final response has text
-    /// that differs from the observed deltas, the hook also checks that text.
-    /// Text exceeding 64 KiB ends with a `ResponseLimit` failure.
+    /// Inspect streamed text at termination, including simulated streams.
+    /// When terminal text differs from the observed deltas, check both.
+    /// Completed streams exceeding 64 KiB of text end with a `ResponseLimit` failure.
     pub fn after_stream_text(
         mut self,
         hook: impl Fn(&str, &ModelDescriptor) -> GuardrailDecision + Send + Sync + 'static,
@@ -105,9 +122,7 @@ impl GuardrailMiddlewareBuilder {
 #[async_trait]
 impl LanguageModelMiddleware for GuardrailMiddleware {
     fn requires_uncached_response(&self) -> bool {
-        self.before_request.is_some()
-            || self.after_response.is_some()
-            || self.after_stream_text.is_some()
+        self.before_request.is_some() || self.has_output_policy()
     }
 
     fn transform_request(
@@ -131,14 +146,21 @@ impl LanguageModelMiddleware for GuardrailMiddleware {
         options: CallOptions,
         next: NextGenerate<'a>,
     ) -> Result<LanguageResponse, LanguageCallError> {
-        let model = next.model;
-        let response = next.run(request, options).await?;
-        check_response(
-            self.after_response.as_deref(),
-            &response,
-            model.descriptor(),
-        )
-        .map_err(|error| LanguageCallError::new(error, usage_only(response.usage())))?;
+        let output = self.output_policy(next.model.descriptor(), next.is_simulated_stream());
+        let response = match next.run(request, options).await {
+            Ok(response) => response,
+            Err(error) if self.has_output_policy() && error.partial().is_some() => {
+                let (error, partial) = error.into_parts();
+                let partial = output.filter_partial(partial, Some(""), None);
+                return Err(LanguageCallError::new(error, partial));
+            }
+            Err(error) => return Err(error),
+        };
+        output
+            .check_response(&response, Some(""))
+            .map_err(|error| {
+                LanguageCallError::new(error, usage_only(reconciled_usage(None, response.usage())))
+            })?;
         Ok(response)
     }
 
@@ -148,47 +170,189 @@ impl LanguageModelMiddleware for GuardrailMiddleware {
         options: CallOptions,
         next: NextStream<'a>,
     ) -> Result<LanguageStream, Error> {
-        let descriptor = next.descriptor().clone();
-        let upstream = next.run(request, options).await?;
-        let after_response = self.after_response.clone();
-        let after_stream_text = self.after_stream_text.clone();
-        if after_response.is_none() && after_stream_text.is_none() {
-            return Ok(upstream);
+        if !self.has_output_policy() {
+            return next.run(request, options).await;
         }
+        let descriptor = next.descriptor().clone();
+        let upstream = next.run(request, options).await.map_err(|error| {
+            self.output_policy(&descriptor, true)
+                .filter_error_partial(error, Some(""), None)
+        })?;
 
+        let guardrail = self.clone();
         let mut accumulated = Some(String::new());
-        Ok(upstream.map_events(move |event| {
-            if after_stream_text.is_some()
-                && let LanguageStreamEvent::TextDelta { delta, .. } = &event
-                && let Some(text) = &mut accumulated
-                && !append_text(text, delta)
-            {
-                accumulated = None;
+        let mut observed_usage = None;
+        Ok(upstream.map_events(move |event| match event {
+            LanguageStreamEvent::TextDelta { ref delta, .. } => {
+                if let Some(text) = &mut accumulated
+                    && !append_text(text, delta)
+                {
+                    accumulated = None;
+                }
+                event
             }
-
-            let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = &event
-            else {
-                return event;
-            };
-            let check =
-                check_response(after_response.as_deref(), response, &descriptor).and_then(|()| {
-                    after_stream_text.as_ref().map_or(Ok(()), |hook| {
-                        check_stream_text(
-                            hook.as_ref(),
-                            accumulated.as_deref(),
-                            response,
-                            &descriptor,
-                        )
-                    })
-                });
-            match check {
-                Ok(()) => event,
-                Err(error) => LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                    error,
-                    partial: usage_only(response.usage()),
-                }),
+            LanguageStreamEvent::Usage(ref update) => {
+                update.merge_token_counts(observed_usage.get_or_insert_with(Usage::default));
+                event
             }
+            LanguageStreamEvent::Terminal(terminal) => {
+                let output = guardrail.output_policy(&descriptor, true);
+                let text = accumulated.as_deref();
+                let usage = observed_usage.as_ref();
+                let terminal = match terminal {
+                    StreamTerminal::Completed { response } => {
+                        match output.check_response(&response, text) {
+                            Ok(()) => StreamTerminal::Completed { response },
+                            Err(error) => StreamTerminal::Failed {
+                                error,
+                                partial: usage_only(reconciled_usage(usage, response.usage())),
+                            },
+                        }
+                    }
+                    StreamTerminal::Failed { error, partial } => {
+                        let mut counts = observed_usage.clone();
+                        for partial in error.partial().into_iter().chain(partial.as_ref()) {
+                            counts
+                                .get_or_insert_with(Usage::default)
+                                .reconcile_token_snapshot(partial.usage());
+                        }
+                        let partial = output.filter_partial(partial, text, counts.as_ref());
+                        let error = output.filter_error_partial(error, text, counts.as_ref());
+                        StreamTerminal::Failed { error, partial }
+                    }
+                    StreamTerminal::Cancelled { reason, partial } => StreamTerminal::Cancelled {
+                        reason,
+                        partial: output.filter_partial(partial, text, usage),
+                    },
+                };
+                LanguageStreamEvent::Terminal(terminal)
+            }
+            _ => event,
         }))
+    }
+}
+
+struct OutputPolicy<'a> {
+    descriptor: &'a ModelDescriptor,
+    response: Option<&'a ResponseHook>,
+    stream_text: Option<&'a StreamTextHook>,
+}
+
+impl OutputPolicy<'_> {
+    fn check_response(
+        &self,
+        response: &LanguageResponse,
+        accumulated: Option<&str>,
+    ) -> Result<(), Error> {
+        if let Some(hook) = self.response {
+            self.check_response_hook(hook, response)?;
+        }
+        if let Some(hook) = self.stream_text {
+            let accumulated = accumulated.ok_or_else(stream_text_limit)?;
+            let terminal_text = bounded_text(response.text_parts())?;
+            self.check_stream_text(hook, accumulated, terminal_text.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn check_response_hook(
+        &self,
+        hook: &ResponseHook,
+        response: &LanguageResponse,
+    ) -> Result<(), Error> {
+        allow(
+            hook(response, self.descriptor),
+            "guardrail rejected the language response",
+        )
+    }
+
+    fn check_stream_text(
+        &self,
+        hook: &StreamTextHook,
+        accumulated: &str,
+        terminal: Option<&str>,
+    ) -> Result<(), Error> {
+        let check = |text| {
+            allow(
+                hook(text, self.descriptor),
+                "guardrail rejected the streamed text",
+            )
+        };
+        if let Some(terminal) = terminal
+            && !accumulated.is_empty()
+            && accumulated != terminal
+        {
+            check(accumulated)?;
+        }
+        check(terminal.unwrap_or(accumulated))
+    }
+
+    fn permits_partial(&self, partial: &PartialLanguageOutput, accumulated: Option<&str>) -> bool {
+        let Some(accumulated) = accumulated else {
+            return false;
+        };
+        if self.response.is_none() && self.stream_text.is_none() {
+            return false;
+        }
+        // Only the canonical text of an interrupted response can be checked here.
+        if partial
+            .content()
+            .iter()
+            .any(|part| !matches!(part, PartialLanguageOutputPart::Text { .. }))
+        {
+            return false;
+        }
+        let Ok(Some(text)) = bounded_text(partial.text_parts()) else {
+            return false;
+        };
+        if let Some(hook) = self.response {
+            let Ok(response) = LanguageResponse::incomplete(
+                partial.text_parts().map(ContentPart::text).collect(),
+                LanguageIncompleteReason::Other("interrupted".to_owned()),
+                partial.usage().clone(),
+            ) else {
+                return false;
+            };
+            if self.check_response_hook(hook, &response).is_err() {
+                return false;
+            }
+        }
+        match self.stream_text {
+            Some(hook) => self
+                .check_stream_text(hook, accumulated, Some(&text))
+                .is_ok(),
+            None => true,
+        }
+    }
+
+    fn filter_partial(
+        &self,
+        partial: Option<PartialLanguageOutput>,
+        text: Option<&str>,
+        usage: Option<&Usage>,
+    ) -> Option<PartialLanguageOutput> {
+        match partial {
+            Some(partial) if self.permits_partial(&partial, text) => Some(partial),
+            Some(partial) => usage_only(reconciled_usage(usage, partial.usage())),
+            None => usage
+                .cloned()
+                .or_else(|| text.is_none().then(Usage::default))
+                .and_then(usage_only),
+        }
+    }
+
+    fn filter_error_partial(
+        &self,
+        mut error: Error,
+        text: Option<&str>,
+        usage: Option<&Usage>,
+    ) -> Error {
+        if let Some(partial) = error.take_partial()
+            && let Some(partial) = self.filter_partial(Some(partial), text, usage)
+        {
+            return error.with_partial(partial);
+        }
+        error
     }
 }
 
@@ -199,47 +363,14 @@ fn allow(decision: GuardrailDecision, message: &'static str) -> Result<(), Error
     }
 }
 
-fn check_response(
-    hook: Option<&ResponseHook>,
-    response: &LanguageResponse,
-    descriptor: &ModelDescriptor,
-) -> Result<(), Error> {
-    hook.map_or(Ok(()), |hook| {
-        allow(
-            hook(response, descriptor),
-            "guardrail rejected the language response",
-        )
-    })
-}
-
-fn check_stream_text(
-    hook: &StreamTextHook,
-    accumulated: Option<&str>,
-    response: &LanguageResponse,
-    descriptor: &ModelDescriptor,
-) -> Result<(), Error> {
-    let accumulated = accumulated.ok_or_else(stream_text_limit)?;
-    let check = |text| {
-        allow(
-            hook(text, descriptor),
-            "guardrail rejected the streamed text",
-        )
-    };
-    let mut parts = response.text_parts().peekable();
-    if parts.peek().is_none() {
-        return check(accumulated);
-    }
-
-    let mut terminal_text = String::new();
+fn bounded_text<'a>(parts: impl Iterator<Item = &'a str>) -> Result<Option<String>, Error> {
+    let mut text = None;
     for part in parts {
-        if !append_text(&mut terminal_text, part) {
+        if !append_text(text.get_or_insert_with(String::new), part) {
             return Err(stream_text_limit());
         }
     }
-    if !accumulated.is_empty() && accumulated != terminal_text {
-        check(accumulated)?;
-    }
-    check(&terminal_text)
+    Ok(text)
 }
 
 fn append_text(text: &mut String, part: &str) -> bool {
@@ -257,8 +388,12 @@ fn stream_text_limit() -> Error {
     )
 }
 
-fn usage_only(usage: &Usage) -> Option<PartialLanguageOutput> {
-    let mut counts = Usage::default();
-    fill_unknown_token_counts(&mut counts, usage);
-    PartialLanguageOutput::new(Vec::new(), counts).ok()
+fn usage_only(usage: Usage) -> Option<PartialLanguageOutput> {
+    PartialLanguageOutput::new(Vec::new(), usage).ok()
+}
+
+fn reconciled_usage(observed: Option<&Usage>, terminal: &Usage) -> Usage {
+    let mut counts = observed.cloned().unwrap_or_default();
+    counts.reconcile_token_snapshot(terminal);
+    counts
 }

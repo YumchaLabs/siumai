@@ -6,12 +6,15 @@ use futures::StreamExt;
 use serde_json::json;
 use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
-    ApiModeId, CacheMiddleware, CallOptions, Cancellation, ContentPart, Error, ErrorKind,
-    GuardrailDecision, GuardrailMiddleware, InMemoryResponseCache, LanguageCompletionReason,
-    LanguageIncompleteReason, LanguageModel, LanguageRequest, LanguageResponse,
-    LanguageStreamEvent, LanguageTermination, Message, Model, ModelId, ResponseCache,
-    StreamTerminal, StructuredOutputSpec, TelemetryMiddleware, TracingMiddleware, Usage,
-    UsageUpdate, wrap_language_model,
+    ApiModeId, CacheMiddleware, CallOptions, Cancellation, ContentPart, DefaultSettingsMiddleware,
+    Error, ErrorKind, ExecutionOwner, ExtractReasoningMiddleware, GuardrailDecision,
+    GuardrailMiddleware, InMemoryResponseCache, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageModel, LanguageRequest, LanguageResponse, LanguageStreamEvent, LanguageTermination,
+    Message, Model, ModelId, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart,
+    ProtocolId, ProviderId, ProviderProvenance, ProviderScope, ReplayDomain, ReplayDomainId,
+    ResponseCache, SimulateStreamingMiddleware, StreamTerminal, StructuredOutputSpec,
+    TelemetryMiddleware, ToolCall, ToolSpec, TracingMiddleware, Usage, UsageUpdate,
+    wrap_language_model,
 };
 
 fn request() -> LanguageRequest {
@@ -23,6 +26,53 @@ fn text_response(text: &str) -> LanguageResponse {
         vec![ContentPart::text(text)],
         LanguageCompletionReason::Stop,
         Usage::default(),
+    )
+    .unwrap()
+}
+
+fn text_delta(text: impl Into<String>) -> Result<LanguageStreamEvent, Error> {
+    Ok(LanguageStreamEvent::TextDelta {
+        id: "text".into(),
+        delta: text.into(),
+    })
+}
+
+fn completed(response: LanguageResponse) -> Result<LanguageStreamEvent, Error> {
+    Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+        response: Box::new(response),
+    }))
+}
+
+async fn terminal_event(model: &impl LanguageModel) -> LanguageStreamEvent {
+    model
+        .stream(request(), CallOptions::default())
+        .await
+        .unwrap()
+        .fold(None, |_, event| async { Some(event) })
+        .await
+        .unwrap()
+}
+
+fn reject_blocked(text: &str) -> GuardrailDecision {
+    if text.contains("blocked") {
+        GuardrailDecision::Reject {
+            reason: text.into(),
+        }
+    } else {
+        GuardrailDecision::Allow
+    }
+}
+
+fn stream_text_guardrail() -> GuardrailMiddleware {
+    GuardrailMiddleware::builder()
+        .after_stream_text(|text, _| reject_blocked(text))
+        .build()
+}
+
+fn partial_text(text: &str) -> PartialLanguageOutput {
+    PartialLanguageOutput::new(
+        vec![PartialLanguageOutputPart::Text { text: text.into() }],
+        Usage::default().with_input_tokens(0).with_output_tokens(1),
     )
     .unwrap()
 }
@@ -278,7 +328,13 @@ async fn response_guardrail_runs_in_both_modes_and_only_retains_usage() {
     .unwrap();
     let mock = MockLanguageModel::new()
         .with_response(response.clone())
-        .with_response(response);
+        .with_stream_events(vec![
+            text_delta("private response"),
+            Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                Usage::default().with_output_tokens(6).with_input_tokens(0),
+            ))),
+            completed(response),
+        ]);
     let model = wrap_language_model(mock).layer(
         GuardrailMiddleware::builder()
             .after_response(|response, _| GuardrailDecision::Reject {
@@ -306,14 +362,19 @@ async fn response_guardrail_runs_in_both_modes_and_only_retains_usage() {
         events.last(),
         Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial: Some(partial) }))
             if error.kind() == ErrorKind::InvalidInput && partial.content().is_empty()
-                && partial.usage().output_tokens_opt() == Some(4)
+                && partial.usage().output_tokens_opt() == Some(6)
+                && partial.usage().input_tokens_opt() == Some(0)
+                && partial.usage().total_tokens_opt().is_none()
+                && partial.usage().provider.is_empty()
     ));
 }
 
 #[tokio::test]
-async fn cache_keys_sort_nested_json_and_keep_tool_suppression_and_api_modes_distinct() {
+async fn cache_keys_preserve_schema_property_order_and_distinguish_tool_suppression_and_api_modes()
+{
     let mock = MockLanguageModel::new()
         .with_text("first")
+        .with_text("reordered")
         .with_text("suppressed")
         .with_text("second mode");
     let cache = CacheMiddleware::in_memory(5);
@@ -327,11 +388,11 @@ async fn cache_keys_sort_nested_json_and_keep_tool_suppression_and_api_modes_dis
         })
     };
     let first = schema(json!({"type":"object", "properties": {"a":{},"b":{}}}));
-    let reordered = schema(json!({"properties": {"b":{},"a":{}}, "type":"object"}));
+    let reordered = schema(json!({"type":"object", "properties": {"b":{},"a":{}}}));
     let options = CallOptions::default();
 
     let events: Vec<_> = model
-        .stream(first, options.clone())
+        .stream(first.clone(), options.clone())
         .await
         .unwrap()
         .collect()
@@ -342,11 +403,10 @@ async fn cache_keys_sort_nested_json_and_keep_tool_suppression_and_api_modes_dis
             StreamTerminal::Completed { .. }
         ))
     ));
-    let response = model
-        .generate(reordered.clone(), options.clone())
-        .await
-        .unwrap();
-    assert_eq!(response.output_text().as_deref(), Some("first"));
+    for (request, expected) in [(first, "first"), (reordered.clone(), "reordered")] {
+        let response = model.generate(request, options.clone()).await.unwrap();
+        assert_eq!(response.output_text().as_deref(), Some(expected));
+    }
 
     let disabled = options.clone().with_tools_disabled(true);
     for _ in 0..2 {
@@ -364,7 +424,387 @@ async fn cache_keys_sort_nested_json_and_keep_tool_suppression_and_api_modes_dis
     let alternate = wrap_language_model(mock.clone().with_descriptor(descriptor)).layer(cache);
     let response = alternate.generate(reordered, options).await.unwrap();
     assert_eq!(response.output_text().as_deref(), Some("second mode"));
-    assert_eq!(mock.recorded_tools_disabled(), vec![false, true, false]);
+    assert_eq!(
+        mock.recorded_tools_disabled(),
+        vec![false, false, true, false]
+    );
+}
+
+#[tokio::test]
+async fn simulated_streaming_applies_inner_stream_text_policy_only_to_streams() {
+    let mock = MockLanguageModel::new()
+        .with_text("blocked")
+        .with_text("blocked")
+        .with_text("x".repeat(64 * 1024 + 1));
+    let model = wrap_language_model(mock)
+        .layer(SimulateStreamingMiddleware::new())
+        .layer(DefaultSettingsMiddleware::default())
+        .layer(stream_text_guardrail());
+
+    let ordinary = model
+        .generate(request(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(ordinary.output_text().as_deref(), Some("blocked"));
+    for kind in [ErrorKind::InvalidInput, ErrorKind::ResponseLimit] {
+        let error = model
+            .stream(request(), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert!(error.partial().unwrap().content().is_empty());
+        assert!(!error.to_string().contains("blocked"));
+    }
+}
+
+#[tokio::test]
+async fn generate_error_partials_go_through_response_policy_and_keep_original_error() {
+    let mock = MockLanguageModel::new();
+    for text in [
+        "allowed".to_owned(),
+        "blocked".to_owned(),
+        "x".repeat(64 * 1024 + 1),
+    ] {
+        mock.clone().with_error(
+            Error::new(ErrorKind::Unavailable, "original failure")
+                .with_source(std::io::Error::other("private provider source"))
+                .with_partial(partial_text(&text)),
+        );
+    }
+    let model = wrap_language_model(mock).layer(
+        GuardrailMiddleware::builder()
+            .after_response(|response, _| reject_blocked(&response.output_text().unwrap()))
+            .build(),
+    );
+    for expected in [Some("allowed"), None, None] {
+        let error = model
+            .generate(request(), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert_eq!(error.message(), "original failure");
+        assert_eq!(
+            error.sensitive_source().unwrap().expose().to_string(),
+            "private provider source"
+        );
+        let partial = error.partial().unwrap();
+        assert_eq!(partial.output_text().as_deref(), expected);
+        assert_eq!(partial.usage().input_tokens_opt(), Some(0));
+        assert_eq!(partial.usage().output_tokens_opt(), Some(1));
+        assert!(partial.usage().provider.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn stream_guardrail_sanitizes_failure_and_cancellation_partials_with_observed_usage() {
+    let mock = MockLanguageModel::new();
+    for cancelled in [false, true] {
+        for over_limit in [false, true] {
+            let text = if over_limit {
+                "x".repeat(64 * 1024 + 1)
+            } else {
+                "allowed live text".into()
+            };
+            let partial = Some(partial_text(if over_limit { "allowed" } else { "blocked" }));
+            let terminal = if cancelled {
+                StreamTerminal::Cancelled {
+                    reason: "requested".into(),
+                    partial,
+                }
+            } else {
+                StreamTerminal::Failed {
+                    error: Error::new(ErrorKind::Unavailable, "original failure")
+                        .with_partial(partial_text("blocked nested partial")),
+                    partial,
+                }
+            };
+            mock.clone().with_stream_events(vec![
+                text_delta(text),
+                Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                    Usage::default()
+                        .with_input_tokens(0)
+                        .with_output_tokens(4)
+                        .with_provider_value("private", "details"),
+                ))),
+                Ok(LanguageStreamEvent::Usage(UsageUpdate::delta(
+                    Usage::default().with_output_tokens(2),
+                ))),
+                Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                    Usage::default().with_output_tokens(3),
+                ))),
+                Ok(LanguageStreamEvent::Terminal(terminal)),
+            ]);
+        }
+    }
+    let model = wrap_language_model(mock).layer(stream_text_guardrail());
+    for cancelled in [false, false, true, true] {
+        let event = terminal_event(&model).await;
+        let partial = match event {
+            LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial })
+                if !cancelled =>
+            {
+                assert_eq!(error.kind(), ErrorKind::Unavailable);
+                assert!(
+                    error
+                        .partial()
+                        .is_none_or(|partial| partial.content().is_empty())
+                );
+                partial
+            }
+            LanguageStreamEvent::Terminal(StreamTerminal::Cancelled { reason, partial })
+                if cancelled =>
+            {
+                assert_eq!(reason, "requested");
+                partial
+            }
+            event => panic!("unexpected terminal: {event:?}"),
+        }
+        .unwrap();
+        assert!(partial.content().is_empty());
+        assert!(partial.usage().provider.is_empty());
+        assert_eq!(partial.usage().input_tokens_opt(), Some(0));
+        assert_eq!(partial.usage().output_tokens_opt(), Some(6));
+        assert_eq!(partial.usage().total_tokens_opt(), None);
+    }
+}
+
+#[tokio::test]
+async fn cache_does_not_replay_clean_terminal_text_after_guardrail_rejects_live_deltas() {
+    let mock = MockLanguageModel::new();
+    for _ in 0..2 {
+        mock.clone().with_stream_events(vec![
+            text_delta("blocked delta"),
+            completed(text_response("clean")),
+        ]);
+    }
+    let store = Arc::new(InMemoryResponseCache::new(4));
+    let model = wrap_language_model(mock.clone())
+        .layer(stream_text_guardrail())
+        .layer(CacheMiddleware::new(store.clone()));
+
+    for _ in 0..2 {
+        let event = terminal_event(&model).await;
+        assert!(
+            matches!(event, LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. })
+            if error.kind() == ErrorKind::InvalidInput)
+        );
+    }
+    assert_eq!(mock.call_count(), 2);
+    assert!(store.is_empty());
+}
+
+#[tokio::test]
+async fn cached_stream_terminal_preserves_counts_observed_before_completion() {
+    let terminal = LanguageResponse::completed(
+        vec![ContentPart::text("answer")],
+        LanguageCompletionReason::Stop,
+        Usage::default().with_output_tokens(1),
+    )
+    .unwrap();
+    let mock = MockLanguageModel::new().with_stream_events(vec![
+        text_delta("answer"),
+        Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+            Usage::default().with_input_tokens(0).with_output_tokens(4),
+        ))),
+        Ok(LanguageStreamEvent::Usage(UsageUpdate::delta(
+            Usage::default().with_output_tokens(2),
+        ))),
+        Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+            Usage::default().with_output_tokens(3),
+        ))),
+        completed(terminal),
+    ]);
+    let model = wrap_language_model(mock.clone()).layer(CacheMiddleware::in_memory(4));
+    for expected in [(None, Some(1)), (Some(0), Some(6))] {
+        let event = terminal_event(&model).await;
+        let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = event else {
+            panic!("unexpected terminal: {event:?}");
+        };
+        assert_eq!(
+            (
+                response.usage().input_tokens_opt(),
+                response.usage().output_tokens_opt()
+            ),
+            expected
+        );
+        assert_eq!(response.usage().total_tokens_opt(), None);
+    }
+    assert_eq!(mock.call_count(), 1);
+}
+
+#[tokio::test]
+async fn cache_skips_policy_relevant_events_omitted_from_terminal_response() {
+    let scope = ProviderScope::new(ProviderId::new("mock").unwrap())
+        .with_protocol(ProtocolId::new("fixture").unwrap())
+        .with_replay_domain(ReplayDomain::official(
+            ReplayDomainId::new("fixture").unwrap(),
+        ));
+    let opaque = OpaqueProviderItem::new(
+        ProviderProvenance::from_scope(&scope, ModelId::new("mock-model").unwrap()).unwrap(),
+        "state",
+        json!({"key": "value"}),
+    )
+    .unwrap();
+    let extra_events = [
+        LanguageStreamEvent::Refusal {
+            reason: Some("declined".into()),
+        },
+        LanguageStreamEvent::ToolInputStart {
+            id: "call".into(),
+            name: "lookup".into(),
+            owner: ExecutionOwner::Local,
+        },
+        LanguageStreamEvent::ToolInputDelta {
+            id: "call".into(),
+            delta: "{}".into(),
+        },
+        LanguageStreamEvent::ToolCall(ToolCall::local("call", "lookup", json!({})).unwrap()),
+        LanguageStreamEvent::ProviderOpaque(opaque.clone()),
+        LanguageStreamEvent::ProviderDeferred {
+            id: "queued".into(),
+            state: opaque,
+        },
+    ];
+    let mock = MockLanguageModel::new();
+    let expected_calls = extra_events.len();
+    for extra in extra_events {
+        mock.clone().with_stream_events(vec![
+            text_delta("answer"),
+            Ok(extra),
+            completed(text_response("answer")),
+        ]);
+    }
+    let store = Arc::new(InMemoryResponseCache::new(4));
+    let model = wrap_language_model(mock.clone()).layer(CacheMiddleware::new(store.clone()));
+    for _ in 0..expected_calls {
+        assert!(matches!(
+            terminal_event(&model).await,
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { .. })
+        ));
+        assert!(store.is_empty());
+    }
+    assert_eq!(mock.call_count(), expected_calls);
+}
+
+#[tokio::test]
+async fn cache_namespaces_isolate_middleware_configurations_on_one_model() {
+    let tagged = "<think>reasoning</think>answer";
+    let mock = MockLanguageModel::new().with_text(tagged).with_text(tagged);
+    let cache = CacheMiddleware::in_memory(4);
+    let raw = wrap_language_model(mock.clone())
+        .layer(cache.clone().with_namespace("raw"))
+        .layer(ExtractReasoningMiddleware::new("<other>", "</other>"));
+    let extracted = wrap_language_model(mock.clone())
+        .layer(cache.with_namespace("extracted"))
+        .layer(ExtractReasoningMiddleware::think());
+    for (model, expected) in [
+        (&raw, tagged),
+        (&extracted, "answer"),
+        (&raw, tagged),
+        (&extracted, "answer"),
+    ] {
+        let response = model
+            .generate(request(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.output_text().as_deref(), Some(expected));
+    }
+    assert_eq!(mock.call_count(), 2);
+}
+
+#[derive(Default)]
+struct RecordingCache {
+    lookups: Mutex<Vec<String>>,
+    inserts: Mutex<Vec<String>>,
+}
+
+impl ResponseCache for RecordingCache {
+    fn get(&self, key: &str) -> Option<LanguageResponse> {
+        self.lookups.lock().unwrap().push(key.to_owned());
+        None
+    }
+
+    fn insert(&self, key: String, _: LanguageResponse) {
+        self.inserts.lock().unwrap().push(key);
+    }
+}
+
+#[tokio::test]
+async fn cache_backends_receive_only_namespaced_digests_and_salt_separates_keys() {
+    let request = LanguageRequest::new(vec![Message::user("private prompt canary")]).with_tools([
+        ToolSpec::new(
+            "lookup",
+            None,
+            json!({"description": "private tool canary"}),
+        )
+        .unwrap(),
+    ]);
+    let mock = MockLanguageModel::new()
+        .with_text("answer")
+        .with_text("answer")
+        .with_text("answer");
+    let store = Arc::new(RecordingCache::default());
+    let cache = CacheMiddleware::new(store.clone()).with_namespace("pipeline");
+    let salted = cache.clone().with_key_salt(b"private key salt".to_vec());
+    assert!(!format!("{salted:?}").contains("private key salt"));
+    let unsalted = wrap_language_model(mock.clone()).layer(cache);
+    unsalted
+        .generate(request.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    let salted = wrap_language_model(mock).layer(salted);
+    salted
+        .generate(request.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    salted
+        .stream(request, CallOptions::default())
+        .await
+        .unwrap()
+        .for_each(|_| async {})
+        .await;
+
+    let lookups = store.lookups.lock().unwrap();
+    let inserts = store.inserts.lock().unwrap();
+    assert_eq!(*lookups, *inserts);
+    assert_eq!(lookups.len(), 3);
+    assert_ne!(lookups[0], lookups[1]);
+    assert_eq!(lookups[1], lookups[2]);
+    for key in lookups.iter() {
+        let digest = key.strip_prefix("siumai:v1:pipeline:").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+        assert!(!key.contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn cache_middleware_skips_oversized_responses_before_sending_to_backend() {
+    let response = text_response("small text").with_provider_metadata(BTreeMap::from([(
+        "private metadata".into(),
+        json!("x".repeat(1024 * 1024)),
+    )]));
+    let mock = MockLanguageModel::new()
+        .with_response(response.clone())
+        .with_response(response);
+    let store = Arc::new(RecordingCache::default());
+    let model = wrap_language_model(mock.clone()).layer(CacheMiddleware::new(store.clone()));
+
+    let response = model
+        .generate(request(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("small text"));
+    assert!(matches!(
+        terminal_event(&model).await,
+        LanguageStreamEvent::Terminal(StreamTerminal::Completed { .. })
+    ));
+    assert!(store.inserts.lock().unwrap().is_empty());
+    assert_eq!(mock.call_count(), 2);
 }
 
 #[tokio::test]
@@ -529,6 +969,37 @@ fn in_memory_cache_eviction_is_bounded_fifo_and_debug_is_redacted() {
     assert!(cache.get("a").is_none());
 }
 
+#[test]
+fn in_memory_cache_bounds_entry_and_total_bytes_including_keys_and_replacements() {
+    let small = text_response("small");
+    let small_bytes = 1 + serde_json::to_vec(&small).unwrap().len();
+    let cache = InMemoryResponseCache::new(8)
+        .with_max_entry_bytes(small_bytes + 10)
+        .with_max_total_bytes(small_bytes * 2);
+    cache.insert("a".into(), small.clone());
+    cache.insert("b".into(), small.clone());
+    cache.insert("x".repeat(12), small.clone());
+    cache.insert("a".into(), text_response("x".repeat(100).as_str()));
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.get("a").unwrap(), small);
+    assert!(cache.get("b").is_some());
+
+    cache.insert("c".into(), small.clone());
+    assert!(cache.get("a").is_none());
+    assert!(cache.get("b").is_some());
+    assert!(cache.get("c").is_some());
+
+    let replacement = text_response("larger");
+    cache.insert("b".into(), replacement.clone());
+    assert_eq!(cache.get("b").unwrap(), replacement);
+    assert!(cache.get("c").is_none());
+    assert_eq!(cache.len(), 1);
+    cache.clear();
+    cache.insert("a".into(), small.clone());
+    cache.insert("b".into(), small);
+    assert_eq!(cache.len(), 2);
+}
+
 #[derive(Default)]
 struct TraceFields(BTreeMap<String, String>);
 
@@ -592,8 +1063,26 @@ async fn tracing_emits_sanitized_genai_attributes_and_only_known_token_counts() 
             .with_provider_value("details", "sensitive usage metadata"),
     )
     .unwrap()
-    .with_model(ModelId::new("resolved-model").unwrap());
-    let mock = MockLanguageModel::new().with_response(response);
+    .with_model(ModelId::new("sensitive-upstream-model").unwrap());
+    let mock = MockLanguageModel::new()
+        .with_stream_events(vec![
+            Ok(LanguageStreamEvent::Started {
+                id: None,
+                model: Some(ModelId::new("sensitive-started-model").unwrap()),
+            }),
+            text_delta("sensitive response fixture"),
+            Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                Usage::default().with_output_tokens(8),
+            ))),
+            Ok(LanguageStreamEvent::Usage(UsageUpdate::delta(
+                Usage::default().with_output_tokens(2),
+            ))),
+            Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                Usage::default().with_output_tokens(5),
+            ))),
+            completed(response),
+        ])
+        .with_text("matching");
     let descriptor = mock
         .descriptor()
         .clone()
@@ -606,9 +1095,13 @@ async fn tracing_emits_sanitized_genai_attributes_and_only_known_token_counts() 
         .unwrap()
         .for_each(|_| async {})
         .await;
+    model
+        .generate(request(), CallOptions::default())
+        .await
+        .unwrap();
 
     let spans = captured.spans.lock().unwrap();
-    assert_eq!(spans.len(), 1);
+    assert_eq!(spans.len(), 2);
     assert_eq!(spans[0].0["gen_ai.operation.name"], r#""chat""#);
     assert_eq!(spans[0].0["gen_ai.provider.name"], r#""mock""#);
     assert_eq!(spans[0].0["gen_ai.request.model"], r#""mock-model""#);
@@ -620,16 +1113,71 @@ async fn tracing_emits_sanitized_genai_attributes_and_only_known_token_counts() 
             .any(|record| record.0.contains_key("gen_ai.response.finish_reasons"))
     );
     let events = captured.events.lock().unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
     let fields = &events[0].0;
-    assert_eq!(fields["gen_ai.response.model"], r#""resolved-model""#);
-    assert_eq!(fields["gen_ai.response.finish_reasons"], r#""other""#);
-    assert_eq!(fields["gen_ai.usage.output_tokens"], "3");
-    assert_eq!(fields["gen_ai.usage.reasoning_tokens"], "0");
+    assert!(!fields.contains_key("gen_ai.response.model"));
+    assert_eq!(fields["gen_ai.response.finish_reasons"], r#"["other"]"#);
+    assert_eq!(fields["gen_ai.usage.output_tokens"], "10");
+    assert_eq!(fields["gen_ai.usage.reasoning.output_tokens"], "0");
+    assert!(!fields.contains_key("gen_ai.usage.reasoning_tokens"));
     assert!(!fields.contains_key("gen_ai.usage.input_tokens"));
     let elapsed = fields["siumai.elapsed_ms"].parse::<f64>().unwrap();
     let ttft = fields["siumai.ttft_ms"].parse::<f64>().unwrap();
     assert!(ttft <= elapsed);
-    assert!(!format!("{fields:?}").contains("sensitive"));
+    assert_eq!(events[1].0["gen_ai.response.model"], r#""mock-model""#);
+    assert_eq!(events[1].0["gen_ai.response.finish_reasons"], r#"["stop"]"#);
+    assert!(
+        records
+            .iter()
+            .filter_map(|record| record.0.get("gen_ai.response.model"))
+            .all(|model| model == r#""mock-model""#)
+    );
+    for entry in spans.iter().chain(records.iter()).chain(events.iter()) {
+        assert!(!format!("{:?}", entry.0).contains("sensitive"));
+    }
     assert!(!format!("{fields:?}").contains("test prompt"));
+}
+
+#[tokio::test]
+async fn tracing_reports_error_type_without_finish_reason_on_setup_and_transport_errors() {
+    let captured = Arc::new(TraceCapture::default());
+    let _subscriber = tracing::subscriber::set_default(TraceSubscriber(captured.clone()));
+    let transport = || Error::new(ErrorKind::Transport, "transport failure");
+    let mock = MockLanguageModel::new()
+        .with_error(transport())
+        .with_error(transport())
+        .with_stream_events(vec![
+            Ok(LanguageStreamEvent::Started {
+                id: None,
+                model: Some(ModelId::new("private-started-model").unwrap()),
+            }),
+            Err(transport()),
+        ]);
+    let model = wrap_language_model(mock).layer(TracingMiddleware::new());
+    model
+        .generate(request(), CallOptions::default())
+        .await
+        .unwrap_err();
+    model
+        .stream(request(), CallOptions::default())
+        .await
+        .unwrap_err();
+    model
+        .stream(request(), CallOptions::default())
+        .await
+        .unwrap()
+        .for_each(|_| async {})
+        .await;
+
+    let events = captured.events.lock().unwrap();
+    assert_eq!(events.len(), 3);
+    for event in events.iter() {
+        assert_eq!(event.0["error.type"], "Transport");
+        assert!(!event.0.contains_key("gen_ai.response.finish_reasons"));
+        assert!(!event.0.contains_key("gen_ai.response.model"));
+    }
+    assert!(captured.records.lock().unwrap().iter().all(|record| {
+        !record.0.contains_key("gen_ai.response.finish_reasons")
+            && !record.0.contains_key("gen_ai.response.model")
+    }));
 }

@@ -76,6 +76,43 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Merge cumulative stream or terminal counts without regressing a dimension.
+    /// Provider-specific fields stay with the reporting boundary.
+    pub(crate) fn reconcile_token_snapshot(&mut self, snapshot: &Self) {
+        self.merge_token_counts(snapshot, |existing, incoming| {
+            existing.value().max(incoming.value()).into()
+        });
+    }
+
+    pub(crate) fn reconcile_token_delta(&mut self, delta: &Self) {
+        self.merge_token_counts(delta, |existing, incoming| {
+            match (existing.value(), incoming.value()) {
+                (Some(left), Some(right)) => left.checked_add(right).into(),
+                (None, Some(_)) => incoming,
+                (_, None) => existing,
+            }
+        });
+    }
+
+    fn merge_token_counts(
+        &mut self,
+        incoming: &Self,
+        merge: impl Fn(UsageValue, UsageValue) -> UsageValue,
+    ) {
+        self.input_tokens = merge(self.input_tokens, incoming.input_tokens);
+        self.output_tokens = merge(self.output_tokens, incoming.output_tokens);
+        self.total_tokens = merge(self.total_tokens, incoming.total_tokens);
+        self.reasoning_tokens = merge(self.reasoning_tokens, incoming.reasoning_tokens);
+        self.cache_read_tokens = merge(self.cache_read_tokens, incoming.cache_read_tokens);
+        self.cache_write_tokens = merge(self.cache_write_tokens, incoming.cache_write_tokens);
+        self.audio_input_tokens = merge(self.audio_input_tokens, incoming.audio_input_tokens);
+        self.audio_output_tokens = merge(self.audio_output_tokens, incoming.audio_output_tokens);
+        self.orchestration_tokens = merge(self.orchestration_tokens, incoming.orchestration_tokens);
+        self.no_cache_input_tokens =
+            merge(self.no_cache_input_tokens, incoming.no_cache_input_tokens);
+        self.text_output_tokens = merge(self.text_output_tokens, incoming.text_output_tokens);
+    }
+
     pub fn with_input_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.input_tokens = value.into();
         self
