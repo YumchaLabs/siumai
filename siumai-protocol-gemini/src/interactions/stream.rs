@@ -37,6 +37,7 @@ pub struct InteractionsStreamDecoder {
     finished_steps: BTreeMap<usize, Value>,
     usage: Option<InteractionUsageWire>,
     step_usage: Option<Usage>,
+    done_seen: bool,
 }
 
 impl std::fmt::Debug for InteractionsStreamDecoder {
@@ -66,6 +67,7 @@ impl InteractionsStreamDecoder {
             finished_steps: BTreeMap::new(),
             usage: None,
             step_usage: None,
+            done_seen: false,
         }
     }
 
@@ -502,6 +504,20 @@ impl LanguageStreamDecoder for InteractionsStreamDecoder {
     }
 
     fn decode(&mut self, frame: &str) -> Result<Vec<LanguageStreamEvent>, Error> {
+        // Live v1/v1beta Interactions streams may follow the terminal lifecycle
+        // event with a single `event: done` / `data: [DONE]` sentinel frame.
+        if frame.trim() == "[DONE]" {
+            if self.lifecycle.terminal_seen() {
+                if self.done_seen {
+                    return Err(Error::protocol_violation(
+                        "Gemini Interactions stream emitted duplicate [DONE] frames",
+                    ));
+                }
+                self.done_seen = true;
+                return Ok(Vec::new());
+            }
+            return Err(Error::unexpected_eof());
+        }
         self.lifecycle.ensure_decode_allowed()?;
         let events = self.decode_event(frame)?;
         self.lifecycle.record(&events)?;
@@ -1773,5 +1789,67 @@ mod tests {
             Some("resource_exhausted")
         );
         assert!(!format!("{error:?}").contains("tenant secret"));
+    }
+
+    #[test]
+    fn accepts_single_trailing_done_sentinel_after_terminal_and_rejects_duplicate_or_early_done() {
+        let mut early = decoder();
+        assert_eq!(
+            early.decode("[DONE]").unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+
+        let mut dec = decoder();
+        dec.decode(
+            &json!({
+                "event_type": "interaction.created",
+                "interaction": {
+                    "model": "gemini-3.5-flash-lite",
+                    "object": "interaction"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dec.decode(
+            &json!({
+                "event_type": "step.start",
+                "index": 0,
+                "step": {"type": "model_output"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dec.decode(
+            &json!({
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": {"type": "text", "text": "ok"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dec.decode(&json!({"event_type": "step.stop", "index": 0}).to_string())
+            .unwrap();
+        let terminal = dec
+            .decode(
+                &json!({
+                    "event_type": "interaction.completed",
+                    "interaction": {
+                        "model": "gemini-3.5-flash-lite",
+                        "object": "interaction",
+                        "status": "completed"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(terminal.len(), 1);
+        assert!(dec.decode("[DONE]").unwrap().is_empty());
+        assert_eq!(
+            dec.decode("[DONE]").unwrap_err().kind(),
+            ErrorKind::ProtocolViolation
+        );
+        assert!(dec.finish().unwrap().is_empty());
     }
 }

@@ -276,16 +276,16 @@ where
                 let mut pending_events = Vec::new();
                 let mut terminal_in_batch = false;
                 for frame in frames {
-                    if terminal_in_batch {
-                        Err(Error::new(
-                            ErrorKind::Protocol,
-                            "Gemini stream emitted an SSE frame after terminal settlement",
-                        )
-                        .with_context(context.clone()))?;
-                    }
                     let events = protocol
                         .decode(frame.data())
                         .map_err(|error| error.with_context(context.clone()))?;
+                    if terminal_in_batch && !events.is_empty() {
+                        Err(Error::new(
+                            ErrorKind::Protocol,
+                            "Gemini stream decoder emitted events after terminal settlement",
+                        )
+                        .with_context(context.clone()))?;
+                    }
                     let terminal_position = events
                         .iter()
                         .position(|event| event.terminal().is_some());
@@ -668,6 +668,72 @@ mod tests {
             StreamTerminal::Failed { error, .. } => assert_eq!(error.kind(), ErrorKind::Protocol),
             other => panic!("expected a failed terminal, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn stream_accepts_single_trailing_done_after_terminal_in_one_sse_batch() {
+        let mut server = mockito::Server::new_async().await;
+        let mut body = [
+            serde_json::json!({
+                "event_type": "interaction.created",
+                "interaction": {
+                    "model": "gemini-3.5-flash-lite",
+                    "object": "interaction"
+                }
+            }),
+            serde_json::json!({
+                "event_type": "step.start",
+                "index": 0,
+                "step": {"type": "model_output"}
+            }),
+            serde_json::json!({
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": {"type": "text", "text": "hello"}
+            }),
+            serde_json::json!({"event_type": "step.stop", "index": 0}),
+            serde_json::json!({
+                "event_type": "interaction.completed",
+                "interaction": {
+                    "model": "gemini-3.5-flash-lite",
+                    "object": "interaction",
+                    "status": "completed"
+                }
+            }),
+        ]
+        .into_iter()
+        .map(|value| format!("data: {value}\n\n"))
+        .collect::<String>();
+        body.push_str("event: done\ndata: [DONE]\n\n");
+
+        server
+            .mock("POST", "/v1/interactions")
+            .match_header("accept", "text/event-stream")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body(body)
+            .create_async()
+            .await;
+
+        let model = provider(server.url())
+            .language("gemini-3.5-flash-lite")
+            .unwrap();
+        let events = model
+            .stream(
+                LanguageRequest::new(vec![Message::user("hello")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+
+        let terminals = events
+            .iter()
+            .filter_map(LanguageStreamEvent::terminal)
+            .collect::<Vec<_>>();
+        assert_eq!(terminals.len(), 1);
+        assert!(matches!(terminals[0], StreamTerminal::Completed { .. }));
     }
 
     #[test]
