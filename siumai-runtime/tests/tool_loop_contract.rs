@@ -104,6 +104,10 @@ impl Model for ScriptedModel {
 
 #[async_trait]
 impl LanguageModel for ScriptedModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         _request: LanguageRequest,
@@ -766,7 +770,10 @@ async fn failed_and_cancelled_partials_never_create_steps_or_continuation_histor
 
     let cancelled_model = ScriptedModel::new([ScriptStep::immediate(vec![
         LanguageStreamEvent::Usage(UsageUpdate::delta(
-            Usage::default().with_total_tokens(5_u64),
+            Usage::default()
+                .with_total_tokens(5_u64)
+                .with_no_cache_input_tokens(0)
+                .with_text_output_tokens(3),
         )),
         LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
             reason: "provider cancelled".to_string(),
@@ -787,6 +794,14 @@ async fn failed_and_cancelled_partials_never_create_steps_or_continuation_histor
         .expect("cancelled terminal retains report");
     assert!(cancelled_report.steps().is_empty());
     assert_eq!(cancelled_report.usage().total_tokens, UsageValue::Known(5));
+    assert_eq!(
+        cancelled_report.usage().no_cache_input_tokens,
+        UsageValue::Known(0)
+    );
+    assert_eq!(
+        cancelled_report.usage().text_output_tokens,
+        UsageValue::Known(3)
+    );
     assert_eq!(cancelled_report.budget().known_tokens(), 5);
     assert_eq!(cancelled_report.messages().len(), 1);
 }

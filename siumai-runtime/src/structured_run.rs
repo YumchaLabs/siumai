@@ -155,6 +155,8 @@ impl<T> StructuredOutputRunner<T> {
     }
 
     /// Generate one strict structured value, optionally spending one bounded repair step.
+    ///
+    /// Automatic repair requires support for model-enforced tool suppression.
     pub async fn generate(
         &self,
         request: LanguageRequest,
@@ -220,6 +222,17 @@ impl<T> StructuredOutputRunner<T> {
                     }
                 };
                 let (repair_request, repair_options, initial_failure) = repair.into_parts();
+                if let Err(error) =
+                    crate::call::validate_tool_suppression(self.model.as_ref(), &repair_options)
+                {
+                    return Err(StructuredOutputRunError::Runtime(Box::new(
+                        RunTerminal::Failed {
+                            error,
+                            partial: None,
+                            report: Box::new(report),
+                        },
+                    )));
+                }
                 let Some(next_step) = report
                     .steps()
                     .last()

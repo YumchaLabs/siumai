@@ -239,6 +239,8 @@ impl Tool {
     /// Successful handlers return a serializable value or an explicit [`ToolOutput`]. A handler's
     /// `Err` produces the fixed tool failure message `tool execution failed`. Return
     /// `Ok(ToolOutput::recoverable_error(message))` to provide a model-visible hint deliberately.
+    /// Output serialization failures retain the serializer error for explicit inspection and
+    /// use the model-visible message `tool output serialization failed`.
     ///
     /// By default, typed tools run sequentially (`ToolEffect::SideEffecting`,
     /// `ToolConcurrency::Sequential`) without requiring interactive host approval.
@@ -325,14 +327,7 @@ impl Tool {
                     Ok(output) => output
                         .into_tool_output()
                         .map(ToolOutput::into_outcome)
-                        .map_err(|err| {
-                            ToolExecutionError::executor_failed(
-                                tool_name,
-                                format!("failed to serialize tool output: {err}"),
-                                false,
-                                EffectCertainty::Indeterminate,
-                            )
-                        }),
+                        .map_err(ToolExecutionError::output_serialization_failed),
                     Err(_) => Ok(ToolOutcome::ExecutionFailed {
                         message: "tool execution failed".to_owned(),
                         retryable: false,

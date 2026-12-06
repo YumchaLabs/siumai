@@ -50,6 +50,9 @@ fn merge_delta(current: &mut Usage, delta: &Usage) {
     current.audio_output_tokens = add_delta(current.audio_output_tokens, delta.audio_output_tokens);
     current.orchestration_tokens =
         add_delta(current.orchestration_tokens, delta.orchestration_tokens);
+    current.no_cache_input_tokens =
+        add_delta(current.no_cache_input_tokens, delta.no_cache_input_tokens);
+    current.text_output_tokens = add_delta(current.text_output_tokens, delta.text_output_tokens);
     current.provider.extend(delta.provider.clone());
 }
 
@@ -80,6 +83,12 @@ fn reconcile_snapshot(current: &mut Usage, snapshot: &Usage) {
         reconcile_value(current.audio_output_tokens, snapshot.audio_output_tokens);
     current.orchestration_tokens =
         reconcile_value(current.orchestration_tokens, snapshot.orchestration_tokens);
+    current.no_cache_input_tokens = reconcile_value(
+        current.no_cache_input_tokens,
+        snapshot.no_cache_input_tokens,
+    );
+    current.text_output_tokens =
+        reconcile_value(current.text_output_tokens, snapshot.text_output_tokens);
     if !snapshot.provider.is_empty() {
         current.provider.clone_from(&snapshot.provider);
     }
@@ -182,6 +191,40 @@ mod tests {
             assert_eq!(settled.total_tokens, case.expected_total, "{}", case.name);
             assert_eq!(settled.input_tokens, case.expected_input, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn snapshots_keep_known_zero_and_late_token_breakdowns() {
+        for (no_cache, text) in [(0, 3), (4, 0)] {
+            let mut reconciler = CallUsageReconciler::default();
+            reconciler.observe(&UsageUpdate::snapshot(usage(Some(2), Some(4))));
+            reconciler.observe(&UsageUpdate::snapshot(
+                Usage::default().with_no_cache_input_tokens(no_cache),
+            ));
+            let settled = reconciler.settle(Some(&Usage::default().with_text_output_tokens(text)));
+
+            assert_eq!(settled.no_cache_input_tokens, UsageValue::Known(no_cache));
+            assert_eq!(settled.text_output_tokens, UsageValue::Known(text));
+        }
+    }
+
+    #[test]
+    fn deltas_keep_both_token_breakdowns_on_interruption() {
+        let mut reconciler = CallUsageReconciler::default();
+        reconciler.observe(&UsageUpdate::delta(
+            Usage::default()
+                .with_no_cache_input_tokens(0)
+                .with_text_output_tokens(2),
+        ));
+        reconciler.observe(&UsageUpdate::delta(
+            Usage::default()
+                .with_no_cache_input_tokens(3)
+                .with_text_output_tokens(4),
+        ));
+        let settled = reconciler.settle(None);
+
+        assert_eq!(settled.no_cache_input_tokens, UsageValue::Known(3));
+        assert_eq!(settled.text_output_tokens, UsageValue::Known(6));
     }
 
     fn usage(input: Option<u64>, total: Option<u64>) -> Usage {

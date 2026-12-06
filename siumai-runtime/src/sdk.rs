@@ -30,7 +30,9 @@ use crate::output::{classify_response, permits_local_tools};
 use crate::partial_json::{
     ArrayElementExtractor, DEFAULT_MAX_PARTIAL_JSON_BYTES, repair_partial_json,
 };
-use crate::schema_dialect::{PreparedWireSchema, SchemaDialect, schema_for};
+use crate::schema_dialect::{
+    PreparedWireSchema, SchemaDialect, schema_for, validate_schema_budget,
+};
 use crate::tool::{
     ApprovalDecider, ApprovalDecision, ApprovalPolicy, ApprovalRequest, AuthorizedToolCall,
     EffectCertainty, ExternalApprovalDecider, ToolBinding, ToolConcurrency, ToolEffect, ToolSet,
@@ -39,8 +41,9 @@ use crate::tool::{
 use crate::typed_tool::IntoTool;
 use crate::usage::CallUsageReconciler;
 use crate::{
-    BudgetError, BudgetLedger, ModelTarget, OutputSchemaValidator, RepairPolicy, RunBudget,
-    RunTimeouts, StepRecord, ToolLoop, ToolOutcomeAction, ToolOutcomePolicy,
+    BudgetError, BudgetLedger, IndeterminateEffect, ModelTarget, OutputSchemaValidator,
+    ProjectionPolicy, RepairPolicy, RunBudget, RunTimeouts, StepRecord, ToolLoop,
+    ToolOutcomeAction, ToolOutcomePolicy, project_history,
 };
 
 #[cfg(feature = "json-schema")]
@@ -186,12 +189,15 @@ impl Output {
             "type": "string",
             "enum": enum_values,
         });
-        let allowed: BTreeSet<String> = values.into_iter().collect();
         let mut mode = Self::structured_from_schema::<String>(
             "choice".to_string(),
             raw_schema,
             Some("result"),
         );
+        if mode.config_error.is_some() {
+            return mode;
+        }
+        let allowed: BTreeSet<String> = values.into_iter().collect();
         mode.decoder = Arc::new(move |value| {
             let chosen: String = serde_json::from_value(value).map_err(|err| {
                 Error::structured_output("structured choice decode failed").with_source(err)
@@ -208,25 +214,49 @@ impl Output {
 
     fn structured_from_schema<T>(
         name: String,
-        raw_schema: Value,
+        mut raw_schema: Value,
         wrapper_key: Option<&'static str>,
     ) -> OutputMode<T>
     where
         T: DeserializeOwned + Send + 'static,
     {
-        #[cfg(feature = "json-schema")]
-        let (validator, config_error) = match JsonSchemaValidator::new(&raw_schema) {
-            Ok(v) => (Some(Arc::new(v) as Arc<dyn OutputSchemaValidator>), None),
-            Err(err) => (
+        let (validator, config_error) = if let Err(error) = validate_schema_budget(&raw_schema) {
+            // Dropping a deeply nested Value recursively can overflow the stack.
+            let mut pending = vec![std::mem::take(&mut raw_schema)];
+            while let Some(node) = pending.pop() {
+                match node {
+                    Value::Array(children) => pending.extend(children),
+                    Value::Object(children) => pending.extend(children.into_values()),
+                    _ => {}
+                }
+            }
+            (
                 None,
                 Some((
-                    "invalid structured output schema",
-                    Arc::from(err.to_string()),
+                    "structured output schema exceeds runtime limits",
+                    Arc::from(error.to_string()),
                 )),
-            ),
+            )
+        } else {
+            #[cfg(feature = "json-schema")]
+            {
+                match JsonSchemaValidator::new(&raw_schema) {
+                    Ok(validator) => (
+                        Some(Arc::new(validator) as Arc<dyn OutputSchemaValidator>),
+                        None,
+                    ),
+                    Err(error) => (
+                        None,
+                        Some((
+                            "invalid structured output schema",
+                            Arc::from(error.to_string()),
+                        )),
+                    ),
+                }
+            }
+            #[cfg(not(feature = "json-schema"))]
+            (None, None)
         };
-        #[cfg(not(feature = "json-schema"))]
-        let (validator, config_error) = (None, None);
 
         OutputMode {
             spec: OutputModeSpec::Structured {
@@ -327,6 +357,7 @@ impl<O> OutputMode<O> {
 
     /// Set the bounded repair policy (`Disabled` by default; `OneAttempt` allows one
     /// tool-free repair model call if strict JSON parsing or schema validation fails).
+    /// The model must support tool suppression for the repair call.
     pub fn with_repair(mut self, policy: RepairPolicy) -> Self {
         if let OutputModeSpec::Structured {
             repair: ref mut existing,
@@ -1311,6 +1342,8 @@ impl<O> StreamTextCall<O> {
     }
 
     /// Establish the first model stream and return a single-reader [`StreamText<O>`].
+    ///
+    /// Dropping this future during establishment cancels the call's child token.
     pub fn send(self) -> BoxFuture<'static, Result<StreamText<O>, Error>>
     where
         O: Send + 'static,
@@ -1337,12 +1370,12 @@ impl<O: Send + 'static> IntoFuture for StreamTextCall<O> {
 /// borrow `&mut self` over one shared cursor—there is no background fan-out task or `tee()`.
 /// Dropping `StreamText<O>` immediately cancels the underlying child cancellation token.
 pub struct StreamText<O = String> {
+    cancellation: CancelOnDrop,
     inner: Pin<Box<dyn Stream<Item = InternalStreamItem> + Send + 'static>>,
-    cancellation: Cancellation,
     output: OutputMode<O>,
     last_wire_schema: Option<PreparedWireSchema>,
     steps_completed: usize,
-    terminal_error: Option<Error>,
+    terminal_error: Option<Arc<Error>>,
     completed: Option<Box<CompletedCall>>,
     budget: Option<RunBudget>,
     done: bool,
@@ -1366,9 +1399,11 @@ enum InternalStreamItem {
     Failed(Error),
 }
 
-impl<O> Drop for StreamText<O> {
+struct CancelOnDrop(Cancellation);
+
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.cancellation.cancel();
+        self.0.cancel();
     }
 }
 
@@ -1378,7 +1413,7 @@ impl<O> fmt::Debug for StreamText<O> {
             .debug_struct("StreamText")
             .field("done", &self.done)
             .field("steps_completed", &self.steps_completed)
-            .field("is_cancelled", &self.cancellation.is_cancelled())
+            .field("is_cancelled", &self.cancellation.0.is_cancelled())
             .finish_non_exhaustive()
     }
 }
@@ -1494,14 +1529,13 @@ impl<O> StreamText<O> {
     }
 
     /// Drain any remaining unconsumed events and produce the final validated [`GenerateTextResult<O>`].
+    ///
+    /// When an error is shared with a stream view, its [`Error::sensitive_source`] exposes an
+    /// adapter whose `source()` is the original `Error` with its sensitive diagnostics.
     pub async fn finish(mut self) -> Result<GenerateTextResult<O>, Error> {
-        while let Some(part) = self.next_part().await {
-            if let StreamPart::Error(err) = part {
-                return Err(err);
-            }
-        }
+        while self.next_part().await.is_some() {}
         if let Some(error) = self.terminal_error.take() {
-            return Err(error);
+            return Err(Arc::try_unwrap(error).unwrap_or_else(shared_stream_error));
         }
         let completed = self.completed.take().ok_or_else(Error::unexpected_eof)?;
         finalize_result(&self.output, *completed, self.budget.as_ref()).await
@@ -1543,13 +1577,28 @@ impl<O> StreamText<O> {
 
     fn fail(&mut self, error: Error) -> StreamPart {
         self.clear_inner();
-        self.terminal_error = Some(terminal_error_snapshot(&error));
-        StreamPart::Error(error)
+        let error = Arc::new(error);
+        self.terminal_error = Some(Arc::clone(&error));
+        StreamPart::Error(shared_stream_error(error))
     }
 }
 
-/// Copy the public diagnostic and bounded observational fields of a single-owner error.
-fn terminal_error_snapshot(error: &Error) -> Error {
+#[derive(Debug)]
+struct SharedStreamError(Arc<Error>);
+
+impl fmt::Display for SharedStreamError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for SharedStreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn shared_stream_error(error: Arc<Error>) -> Error {
     let message = PublicDiagnosticText::new(error.message()).expect("Error messages are validated");
     let mut snapshot = Error::new(error.kind(), message).with_context(error.context().clone());
     if let Some(detail) = error.detail() {
@@ -1560,6 +1609,9 @@ fn terminal_error_snapshot(error: &Error) -> Error {
     }
     if let Some(partial) = error.partial() {
         snapshot = snapshot.with_partial(partial.clone());
+    }
+    if error.sensitive_source().is_some() || error.sensitive_response().is_some() {
+        snapshot = snapshot.with_source(SharedStreamError(error));
     }
     snapshot
 }
@@ -1781,12 +1833,12 @@ impl<O> ResolvedCall<O> {
             .map_or(cap, |budget| cap.min(budget.max_model_steps()))
     }
 
-    fn start(&mut self) -> Result<Cancellation, Error> {
+    fn start(&mut self) -> Result<CancelOnDrop, Error> {
         let options = std::mem::take(&mut self.call_options)
             .resolve_deadline()
             .map_err(Error::from)?;
-        let cancellation = options.cancellation().child();
-        let mut options = options.with_cancellation(cancellation.clone());
+        let cancellation = CancelOnDrop(options.cancellation().child());
+        let mut options = options.with_cancellation(cancellation.0.clone());
         if let Some(budget) = self.budget() {
             let deadline = budget.deadline_from(Instant::now(), options.deadline());
             options = options.with_deadline(deadline);
@@ -1827,6 +1879,7 @@ impl<O> ResolvedCall<O> {
                 control.options,
             )?;
         }
+        crate::call::validate_tool_suppression(model.as_ref(), &control.options)?;
 
         let mut messages = overrides
             .messages
@@ -1892,8 +1945,16 @@ impl<O> ResolvedCall<O> {
                 None
             }
         };
-        crate::call::validate_request(&request)?;
         let target = ModelTarget::from_model(model.as_ref());
+        if index > 0 && target != current_target {
+            request = project_history(request, &current_target, &target, ProjectionPolicy::Strict)
+                .map_err(|source| {
+                    Error::unsupported("selected model cannot replay the current history")
+                        .with_source(source)
+                })?
+                .into_request();
+        }
+        crate::call::validate_request(&request)?;
         self.model = Arc::clone(&model);
         Ok(PreparedStep {
             index,
@@ -1988,7 +2049,7 @@ impl CallHistory {
 async fn execute_generate<O>(
     mut resolved: ResolvedCall<O>,
 ) -> Result<GenerateTextResult<O>, Error> {
-    resolved.start()?;
+    let _cancellation = resolved.start()?;
     let mut history = CallHistory {
         messages: std::mem::take(&mut resolved.request.messages),
         ..CallHistory::default()
@@ -2171,11 +2232,9 @@ async fn finalize_result<O>(
             if output.repair_policy() == RepairPolicy::OneAttempt
                 && initial_err.is_repairable() =>
         {
-            if !seed.model.supports_tool_suppression() {
-                return Err(Error::unsupported(
-                    "structured-output repair requires a model that enforces tool suppression",
-                ));
-            }
+            let mut control = seed.control;
+            control.options = control.options.with_tools_disabled(true);
+            crate::call::validate_tool_suppression(seed.model.as_ref(), &control.options)?;
             if let Some(budget) = budget {
                 history
                     .ledger
@@ -2193,15 +2252,11 @@ async fn finalize_result<O>(
             repair_request.tools.clear();
             repair_request.tool_choice = None;
             let deadline = timeout_deadline(budget.map(|budget| budget.timeouts().model_step()));
-            let repair_call_options = seed
-                .control
-                .model_options(deadline)
-                .with_tools_disabled(true);
-            response = seed
-                .control
+            response = control
                 .wait(
                     deadline,
-                    seed.model.generate(repair_request, repair_call_options),
+                    seed.model
+                        .generate(repair_request, control.model_options(deadline)),
                 )
                 .await?
                 .map_err(Error::from)?;
@@ -2481,14 +2536,40 @@ async fn dispatch_authorized(
     permit: AuthorizedToolCall,
     settle_errors: bool,
 ) -> Result<ToolResult, Error> {
-    let request = settle_errors.then(|| permit.request().clone());
+    let request = (settle_errors || permit.request().effect() == ToolEffect::SideEffecting)
+        .then(|| permit.request().clone());
+    let mut dispatched = false;
     let result = control
-        .wait(timeout_deadline(timeout), permit.dispatch())
-        .await?;
+        .wait(timeout_deadline(timeout), async {
+            dispatched = true;
+            permit.dispatch().await
+        })
+        .await
+        .map_err(|error| {
+            let Some(request) = request
+                .as_ref()
+                .filter(|request| dispatched && request.effect() == ToolEffect::SideEffecting)
+            else {
+                return error;
+            };
+            let reason = match error.kind() {
+                ErrorKind::Timeout => "tool execution timed out after dispatch",
+                ErrorKind::Cancelled => "tool execution was cancelled after dispatch",
+                _ => return error,
+            };
+            Error::tool("tool effect is indeterminate after dispatch").with_source(
+                IndeterminateEffect {
+                    call_id: request.call_id().to_owned(),
+                    binding_fingerprint: request.binding_identity().fingerprint.clone(),
+                    reason: reason.to_owned(),
+                },
+            )
+        })?;
     match result {
         Ok(result) => Ok(result),
         Err(error) => {
-            if let Some(request) = request
+            if settle_errors
+                && let Some(request) = request
                 && (request.effect() == ToolEffect::ReadOnly
                     || error.effect_certainty() != EffectCertainty::Indeterminate)
             {

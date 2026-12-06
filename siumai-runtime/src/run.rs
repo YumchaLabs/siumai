@@ -310,11 +310,25 @@ pub enum RunStopReason {
 }
 
 /// An effect that crossed dispatch but has no reliable completed checkpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Use [`Self::from_error`] to inspect this evidence on an SDK tool error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("tool effect is indeterminate after dispatch")]
 pub struct IndeterminateEffect {
     pub call_id: String,
     pub binding_fingerprint: String,
     pub reason: String,
+}
+
+impl IndeterminateEffect {
+    /// Inspect an SDK error for an interrupted side effect and its frozen binding fingerprint.
+    pub fn from_error(error: &Error) -> Option<&Self> {
+        let source = error.sensitive_source()?.expose();
+        source.downcast_ref::<Self>().or_else(|| {
+            let original = source.source()?.downcast_ref::<Error>()?;
+            original.sensitive_source()?.expose().downcast_ref::<Self>()
+        })
+    }
 }
 
 /// Exactly one terminal outcome for an observed high-level run.

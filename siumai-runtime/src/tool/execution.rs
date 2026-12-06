@@ -1,6 +1,8 @@
+use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -435,6 +437,32 @@ pub(crate) enum ToolAuthorizationError {
     ApprovalRequired { call_id: String, tool: String },
 }
 
+/// A serialization failure whose underlying diagnostic may contain private output.
+#[derive(Clone, Error)]
+#[error("tool output serialization failed")]
+pub struct ToolOutputSerializationError(Arc<serde_json::Error>);
+
+impl ToolOutputSerializationError {
+    /// Explicitly inspect the original serializer error in trusted code.
+    pub fn expose(&self) -> &serde_json::Error {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ToolOutputSerializationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ToolOutputSerializationError([REDACTED])")
+    }
+}
+
+impl PartialEq for ToolOutputSerializationError {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ToolOutputSerializationError {}
+
 /// Failure to resolve, validate, or dispatch a local tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -463,6 +491,8 @@ pub enum ToolExecutionError {
         retryable: bool,
         certainty: EffectCertainty,
     },
+    #[error("{0}")]
+    OutputSerializationFailed(#[source] ToolOutputSerializationError),
 }
 
 impl ToolExecutionError {
@@ -480,10 +510,15 @@ impl ToolExecutionError {
         }
     }
 
+    pub(crate) fn output_serialization_failed(error: serde_json::Error) -> Self {
+        Self::OutputSerializationFailed(ToolOutputSerializationError(Arc::new(error)))
+    }
+
     /// Effect evidence available to the step engine after this failure.
     pub fn effect_certainty(&self) -> EffectCertainty {
         match self {
             Self::ExecutorFailed { certainty, .. } => *certainty,
+            Self::OutputSerializationFailed(_) => EffectCertainty::Indeterminate,
             _ => EffectCertainty::NotDispatched,
         }
     }

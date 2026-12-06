@@ -21,7 +21,7 @@ const MAX_SCHEMA_NODES: usize = 16_384;
 pub fn schema_for<T: JsonSchema + ?Sized>() -> Value {
     schemars::generate::SchemaSettings::draft2020_12()
         .into_generator()
-        .root_schema_for::<T>()
+        .into_root_schema_for::<T>()
         .to_value()
 }
 
@@ -84,7 +84,7 @@ impl SchemaDialect {
         if !raw_schema.is_object() {
             return Err(SchemaDialectError::RootMustBeObject);
         }
-        check_schema_budget(raw_schema)?;
+        validate_schema_budget(raw_schema)?;
 
         let mut schema = raw_schema.clone();
         if let Some(map) = schema.as_object_mut() {
@@ -96,30 +96,43 @@ impl SchemaDialect {
             Self::Gemini | Self::Generic => (schema, None),
         };
 
+        let wrapper_pointer = unwrap_key.map(|key| property_pointer("", key));
         let mut lowering = OpenAiLowering::default();
         match self {
             Self::OpenAiStrict => {
-                normalize_openai_strict(&mut schema, "$", "", Some(raw_schema), &mut lowering)?;
+                visit_document_refs(&mut schema, true, &mut |reference| {
+                    if let Some(pointer) = document_pointer(reference) {
+                        lowering.reference_targets.insert(relocated_pointer(
+                            &pointer,
+                            wrapper_pointer.as_deref(),
+                            &lowering.moves,
+                        ));
+                    }
+                });
+                normalize_openai_strict(&mut schema, "$", "", "", Some(raw_schema), &mut lowering)?;
             }
             Self::Anthropic => normalize_anthropic(&mut schema, "$")?,
             Self::Gemini => normalize_gemini(&mut schema),
             Self::Generic => {}
         }
 
-        let wrapper_pointer = unwrap_key.map(|key| property_pointer("", key));
         if wrapper_pointer.is_some() || !lowering.moves.is_empty() {
-            rewrite_local_refs(
-                &mut schema,
-                wrapper_pointer.as_deref(),
-                &lowering.moves,
-                true,
-            );
+            visit_document_refs(&mut schema, true, &mut |reference| {
+                if let Some(pointer) = document_pointer(reference) {
+                    let relocated =
+                        relocated_pointer(&pointer, wrapper_pointer.as_deref(), &lowering.moves);
+                    if relocated != pointer {
+                        *reference = pointer_reference(&relocated);
+                    }
+                }
+            });
         }
 
         Ok(PreparedWireSchema {
             schema,
             unwrap_key,
             synthesized_nulls: lowering.synthesized_nulls,
+            synthesized_required: lowering.synthesized_required,
         })
     }
 }
@@ -130,6 +143,7 @@ pub struct PreparedWireSchema {
     schema: Value,
     unwrap_key: Option<&'static str>,
     synthesized_nulls: HashSet<String>,
+    synthesized_required: HashSet<String>,
 }
 
 impl PreparedWireSchema {
@@ -150,6 +164,15 @@ impl PreparedWireSchema {
 
     /// Undo the wrapper and restore omitted properties represented by synthetic nulls.
     pub fn unwrap_value(&self, value: Value) -> Result<Value, SchemaDialectError> {
+        self.unwrap(value, false)
+    }
+
+    /// Best-effort unwrap for streaming partial JSON previews.
+    pub fn unwrap_partial(&self, value: Value) -> Option<Value> {
+        self.unwrap(value, true).ok()
+    }
+
+    fn unwrap(&self, value: Value, partial: bool) -> Result<Value, SchemaDialectError> {
         let mut value = match (self.unwrap_key, value) {
             (None, value) => value,
             (Some(key), Value::Object(mut map)) => map
@@ -157,21 +180,16 @@ impl PreparedWireSchema {
                 .ok_or(SchemaDialectError::MissingWrapperField { key })?,
             (Some(key), _) => return Err(SchemaDialectError::MissingWrapperField { key }),
         };
-        self.restore(None, &mut value);
+        self.restore(None, &mut value, partial);
         Ok(value)
-    }
-
-    /// Best-effort unwrap for streaming partial JSON previews.
-    pub fn unwrap_partial(&self, value: Value) -> Option<Value> {
-        self.unwrap_value(value).ok()
     }
 
     /// Restore a completed element at its zero-based index in the unwrapped array.
     pub(crate) fn restore_array_element(&self, index: usize, value: &mut Value) {
-        self.restore(Some(index), value);
+        self.restore(Some(index), value, false);
     }
 
-    fn restore(&self, index: Option<usize>, value: &mut Value) {
+    fn restore(&self, index: Option<usize>, value: &mut Value, partial: bool) {
         if self.synthesized_nulls.is_empty() {
             return;
         }
@@ -189,9 +207,10 @@ impl PreparedWireSchema {
             document_scope: true,
         }];
         let locations = match index {
-            Some(index) => {
-                array_item_locations(&self.applicable_schemas(root, "array", None), index)
-            }
+            Some(index) => array_item_locations(
+                &self.applicable_schemas(root, "array", None, partial),
+                index,
+            ),
             None => root,
         };
 
@@ -199,7 +218,7 @@ impl PreparedWireSchema {
         while let Some((value, locations)) = pending.pop() {
             match value {
                 Value::Array(items) => {
-                    let locations = self.applicable_schemas(locations, "array", None);
+                    let locations = self.applicable_schemas(locations, "array", None, partial);
                     for (index, item) in items.iter_mut().enumerate() {
                         if item.is_object() || item.is_array() {
                             let children = array_item_locations(&locations, index);
@@ -210,7 +229,8 @@ impl PreparedWireSchema {
                     }
                 }
                 Value::Object(object) => {
-                    let locations = self.applicable_schemas(locations, "object", Some(object));
+                    let locations =
+                        self.applicable_schemas(locations, "object", Some(object), partial);
                     object.retain(|name, member| {
                         !member.is_null()
                             || !locations.iter().any(|location| {
@@ -244,30 +264,20 @@ impl PreparedWireSchema {
         mut pending: Vec<RestoreLocation<'a>>,
         instance_type: &str,
         object: Option<&Map<String, Value>>,
+        partial: bool,
     ) -> Vec<RestoreLocation<'a>> {
         // Follow references and applicators at the same instance location once, even for cycles.
         let mut visited = HashSet::new();
         let mut locations = Vec::new();
-        while let Some(mut location) = pending.pop() {
+        while let Some(location) = pending.pop() {
             let Some(map) = location.schema.as_object() else {
                 continue;
             };
             if !visited.insert(std::ptr::from_ref(location.schema)) {
                 continue;
             }
-            if !location.pointer.is_empty() && map.contains_key("$id") {
-                location.document_scope = false;
-            }
-            if location.document_scope
-                && let Some(reference) = map.get("$ref").and_then(Value::as_str)
-                && let Some(target_pointer) = document_pointer(reference)
-                && let Some(target) = document_target(&self.schema, &target_pointer)
-            {
-                pending.push(RestoreLocation {
-                    schema: target,
-                    pointer: target_pointer,
-                    document_scope: true,
-                });
+            if let Some(referenced) = location.referenced(&self.schema) {
+                pending.push(referenced);
             }
             if let Some(variants) = map.get("allOf").and_then(Value::as_array) {
                 pending.extend(variants.iter().enumerate().map(|(i, branch)| {
@@ -276,17 +286,17 @@ impl PreparedWireSchema {
             }
             if let Some(variants) = map.get("anyOf").and_then(Value::as_array) {
                 // An ambiguous branch can carry an intentional null at the same instance path.
-                let mut candidates = variants.iter().enumerate().filter(|(_, branch)| {
-                    branch.as_bool() != Some(false)
-                        && branch.as_object().is_none_or(|map| {
-                            permits_type(map, instance_type)
-                                && object.is_none_or(|object| permits_object_members(map, object))
-                        })
-                });
-                if let Some((i, branch)) = candidates.next()
+                let mut candidates = variants
+                    .iter()
+                    .enumerate()
+                    .map(|(i, branch)| {
+                        location.child(branch, format!("{}/anyOf/{i}", location.pointer))
+                    })
+                    .filter(|branch| self.branch_may_match(branch, instance_type, object, partial));
+                if let Some(branch) = candidates.next()
                     && candidates.next().is_none()
                 {
-                    pending.push(location.child(branch, format!("{}/anyOf/{i}", location.pointer)));
+                    pending.push(branch);
                 }
             }
             if ["properties", "items", "prefixItems"]
@@ -298,8 +308,61 @@ impl PreparedWireSchema {
         }
         locations
     }
+
+    fn branch_may_match<'a>(
+        &'a self,
+        branch: &RestoreLocation<'a>,
+        instance_type: &str,
+        object: Option<&Map<String, Value>>,
+        partial: bool,
+    ) -> bool {
+        let mut location = branch.clone();
+        let mut visited = HashSet::new();
+        for _ in 0..=MAX_SCHEMA_DEPTH {
+            if !visited.insert(std::ptr::from_ref(location.schema)) {
+                break;
+            }
+            let Some(map) = location.schema.as_object() else {
+                return location.schema.as_bool() != Some(false);
+            };
+            if !permits_type(map, instance_type)
+                || object.is_some_and(|object| {
+                    !permits_object_members(map, object)
+                        || (!partial && self.misses_required_member(&location, map, object))
+                })
+            {
+                return false;
+            }
+            let Some(referenced) = location.referenced(&self.schema) else {
+                break;
+            };
+            location = referenced;
+        }
+        // An unresolved branch remains possible, so it cannot justify removing a null.
+        true
+    }
+
+    fn misses_required_member(
+        &self,
+        location: &RestoreLocation<'_>,
+        schema: &Map<String, Value>,
+        object: &Map<String, Value>,
+    ) -> bool {
+        schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|required| {
+                required.iter().filter_map(Value::as_str).any(|name| {
+                    !object.contains_key(name)
+                        && !self
+                            .synthesized_required
+                            .contains(&property_pointer(&location.pointer, name))
+                })
+            })
+    }
 }
 
+#[derive(Clone)]
 struct RestoreLocation<'a> {
     schema: &'a Value,
     pointer: Cow<'a, str>,
@@ -311,8 +374,21 @@ impl<'a> RestoreLocation<'a> {
         Self {
             schema,
             pointer: Cow::Owned(pointer),
-            document_scope: self.document_scope,
+            document_scope: self.document_scope && schema.get("$id").is_none(),
         }
+    }
+
+    fn referenced(&self, root: &'a Value) -> Option<Self> {
+        if !self.document_scope {
+            return None;
+        }
+        let pointer = document_pointer(self.schema.get("$ref")?.as_str()?)?;
+        let schema = document_target(root, &pointer)?;
+        Some(Self {
+            schema,
+            pointer,
+            document_scope: true,
+        })
     }
 }
 
@@ -356,8 +432,8 @@ pub enum SchemaDialectError {
     MissingWrapperField { key: &'static str },
 }
 
-fn check_schema_budget(schema: &Value) -> Result<(), SchemaDialectError> {
-    let mut pending = vec![(schema, 0)];
+pub(crate) fn validate_schema_budget(raw_schema: &Value) -> Result<(), SchemaDialectError> {
+    let mut pending = vec![(raw_schema, 0)];
     let mut nodes = 1;
     while let Some((value, depth)) = pending.pop() {
         if depth > MAX_SCHEMA_DEPTH {
@@ -505,12 +581,7 @@ fn relocated_pointer(
     relocated
 }
 
-fn rewrite_local_refs(
-    node: &mut Value,
-    wrapper: Option<&str>,
-    moves: &HashMap<String, SchemaMove>,
-    document_root: bool,
-) {
+fn visit_document_refs(node: &mut Value, document_root: bool, visit: &mut impl FnMut(&mut String)) {
     let Some(map) = node.as_object_mut() else {
         return;
     };
@@ -518,13 +589,8 @@ fn rewrite_local_refs(
     if !document_root && map.contains_key("$id") {
         return;
     }
-    if let Some(Value::String(reference)) = map.get_mut("$ref")
-        && let Some(pointer) = document_pointer(reference)
-    {
-        let relocated = relocated_pointer(&pointer, wrapper, moves);
-        if relocated != pointer {
-            *reference = pointer_reference(&relocated);
-        }
+    if let Some(Value::String(reference)) = map.get_mut("$ref") {
+        visit(reference);
     }
 
     // Traverse schema keywords so `$ref` inside instance literals remains ordinary data.
@@ -538,7 +604,7 @@ fn rewrite_local_refs(
     ] {
         if let Some(Value::Object(children)) = map.get_mut(key) {
             for child in children.values_mut() {
-                rewrite_local_refs(child, wrapper, moves, false);
+                visit_document_refs(child, false, visit);
             }
         }
     }
@@ -563,10 +629,10 @@ fn rewrite_local_refs(
         match map.get_mut(key) {
             Some(Value::Array(children)) => {
                 for child in children {
-                    rewrite_local_refs(child, wrapper, moves, false);
+                    visit_document_refs(child, false, visit);
                 }
             }
-            Some(child) => rewrite_local_refs(child, wrapper, moves, false),
+            Some(child) => visit_document_refs(child, false, visit),
             None => {}
         }
     }
@@ -591,7 +657,10 @@ fn is_object_node(map: &Map<String, Value>) -> bool {
 #[derive(Default)]
 struct OpenAiLowering {
     synthesized_nulls: HashSet<String>,
+    synthesized_required: HashSet<String>,
     moves: HashMap<String, SchemaMove>,
+    // Paths after root wrapping, before oneOf and optional-property lowering.
+    reference_targets: HashSet<String>,
     reference_nullability: HashMap<String, Option<bool>>,
 }
 
@@ -604,6 +673,7 @@ fn normalize_openai_strict(
     node: &mut Value,
     path: &str,
     pointer: &str,
+    original_pointer: &str,
     reference_root: Option<&Value>,
     lowering: &mut OpenAiLowering,
 ) -> Result<(), SchemaDialectError> {
@@ -618,12 +688,15 @@ fn normalize_openai_strict(
 
     map.remove("$schema");
 
-    if let Some(one_of) = map.remove("oneOf")
+    let lowered_one_of = if let Some(one_of) = map.remove("oneOf")
         && let serde_json::map::Entry::Vacant(entry) = map.entry("anyOf")
     {
         lowering.moves.insert(pointer.to_owned(), SchemaMove::OneOf);
         entry.insert(one_of);
-    }
+        true
+    } else {
+        false
+    };
 
     if is_object_node(map) {
         if has_open_additional_properties(map) {
@@ -652,7 +725,12 @@ fn normalize_openai_strict(
                 all_keys.push(Value::String(prop_name.clone()));
                 let child_path = format!("{path}.properties.{prop_name}");
                 let child_pointer = property_pointer(pointer, prop_name);
-                if !existing_required.contains(prop_name)
+                let original_child = property_pointer(original_pointer, prop_name);
+                let optional = !existing_required.contains(prop_name);
+                if optional {
+                    lowering.synthesized_required.insert(child_pointer.clone());
+                }
+                if optional
                     && allows_null(
                         prop_schema,
                         reference_root,
@@ -661,7 +739,9 @@ fn normalize_openai_strict(
                     ) == Some(false)
                 {
                     lowering.synthesized_nulls.insert(child_pointer.clone());
-                    if !extend_nullable_type(prop_schema) {
+                    if lowering.reference_targets.contains(&original_child)
+                        || !extend_nullable_type(prop_schema)
+                    {
                         lowering
                             .moves
                             .insert(child_pointer.clone(), SchemaMove::NullableBranch);
@@ -670,6 +750,7 @@ fn normalize_openai_strict(
                             &mut original,
                             &child_path,
                             &format!("{child_pointer}/anyOf/0"),
+                            &original_child,
                             reference_root,
                             lowering,
                         )?;
@@ -683,6 +764,7 @@ fn normalize_openai_strict(
                     prop_schema,
                     &child_path,
                     &child_pointer,
+                    &original_child,
                     reference_root,
                     lowering,
                 )?;
@@ -695,10 +777,15 @@ fn normalize_openai_strict(
     }
 
     recurse_schema_children(map, path, |child, child_path, suffix| {
+        let original_child = match suffix.strip_prefix("/anyOf/").filter(|_| lowered_one_of) {
+            Some(index) => format!("{original_pointer}/oneOf/{index}"),
+            None => format!("{original_pointer}{suffix}"),
+        };
         normalize_openai_strict(
             child,
             child_path,
             &format!("{pointer}{suffix}"),
+            &original_child,
             reference_root,
             lowering,
         )
@@ -952,9 +1039,18 @@ fn extend_nullable_type(schema: &mut Value) -> bool {
     let Some(map) = schema.as_object_mut() else {
         return false;
     };
-    // These assertions can constrain null independently of the type keyword.
+    // References and anchors need the original type. Other assertions can constrain null.
     if [
-        "$ref", "enum", "const", "anyOf", "oneOf", "allOf", "not", "if",
+        "$ref",
+        "$anchor",
+        "$dynamicAnchor",
+        "enum",
+        "const",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "not",
+        "if",
     ]
     .iter()
     .any(|key| map.contains_key(*key))
@@ -1150,6 +1246,48 @@ mod tests {
     }
 
     #[test]
+    fn nullable_property_keeps_its_non_null_schema_for_references() {
+        let raw = json!({
+            "type": "object",
+            "properties": {
+                "a": { "type": "string" },
+                "b": { "$ref": "#/properties/a" }
+            },
+            "required": ["b"]
+        });
+        let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+        let wire = prepared.schema();
+        assert_eq!(
+            wire["properties"]["a"]["anyOf"][1],
+            json!({ "type": "null" })
+        );
+        let reference = wire["properties"]["b"]["$ref"].as_str().unwrap();
+        assert_eq!(
+            wire.pointer(&document_pointer(reference).unwrap()),
+            Some(&raw["properties"]["a"])
+        );
+
+        #[cfg(feature = "json-schema")]
+        {
+            let validator = crate::JsonSchemaValidator::new(wire).unwrap();
+            validator
+                .validate(&json!({ "a": null, "b": "value" }))
+                .unwrap();
+            assert!(
+                validator
+                    .validate(&json!({ "a": "value", "b": null }))
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            prepared
+                .unwrap_value(json!({ "a": null, "b": "value" }))
+                .unwrap(),
+            json!({ "b": "value" })
+        );
+    }
+
+    #[test]
     fn restores_nested_references_for_full_partial_and_indexed_array_output() {
         let raw = json!({
             "type": "array",
@@ -1263,6 +1401,70 @@ mod tests {
     }
 
     #[test]
+    fn restores_tagged_variants_referenced_by_any_of() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(tag = "kind")]
+        enum Entry {
+            A {
+                #[serde(default)]
+                note: String,
+            },
+            B {
+                note: Option<String>,
+            },
+        }
+
+        let raw = json!({
+            "type": "array",
+            "items": { "anyOf": [{ "$ref": "#/$defs/Alias" }, { "$ref": "#/$defs/B" }] },
+            "$defs": {
+                "Alias": { "$ref": "#/$defs/A" },
+                "A": {
+                    "type": "object",
+                    "properties": { "kind": { "const": "A" }, "note": { "type": "string" }, "extra": { "type": ["string", "null"] } },
+                    "required": ["kind"]
+                },
+                "B": {
+                    "type": "object",
+                    "properties": { "kind": { "const": "B" }, "note": { "type": ["string", "null"] } },
+                    "required": ["kind", "note"]
+                }
+            }
+        });
+        let prepared = SchemaDialect::OpenAiStrict
+            .prepare(&raw, Some("elements"))
+            .unwrap();
+        let mut element = json!({ "kind": "A", "note": null });
+        let wire = json!({ "elements": [element.clone(), { "kind": "B", "note": null }] });
+        let expected = json!([{ "kind": "A" }, { "kind": "B", "note": null }]);
+
+        assert_eq!(prepared.unwrap_value(wire.clone()).unwrap(), expected);
+        assert_eq!(prepared.unwrap_partial(wire), Some(expected));
+        prepared.restore_array_element(0, &mut element);
+        assert_eq!(
+            serde_json::from_value::<Entry>(element).unwrap(),
+            Entry::A {
+                note: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn cyclic_references_keep_any_of_restoration_conservative() {
+        let raw = json!({
+            "type": "object",
+            "properties": { "item": { "anyOf": [
+                { "$ref": "#/$defs/cycle" },
+                { "type": "object", "properties": { "note": { "type": "string" } } }
+            ] } },
+            "$defs": { "cycle": { "$ref": "#/$defs/cycle" } }
+        });
+        let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+        let value = json!({ "item": { "note": null } });
+        assert_eq!(prepared.unwrap_value(value.clone()).unwrap(), value);
+    }
+
+    #[test]
     fn restores_externally_tagged_array_elements_using_closed_object_keys() {
         #[derive(Debug, Deserialize, JsonSchema, PartialEq)]
         #[serde(rename_all = "snake_case")]
@@ -1341,20 +1543,28 @@ mod tests {
     fn references_follow_one_of_and_nullable_branches_changed_by_lowering() {
         let raw = json!({
             "oneOf": [
-                { "type": "object", "properties": { "name": { "type": "string", "const": "yes" } } },
-                { "$ref": "#/oneOf/0/properties/name" }
+                { "type": "object", "properties": {
+                    "group": { "type": "object", "properties": { "name/~": { "type": "string" } } }
+                } },
+                { "$ref": "#/oneOf/0/properties/group" },
+                { "$ref": "#/oneOf/0/properties/group/properties/name~1~0" }
             ]
         });
         let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
         let wire = prepared.schema();
-        let target = "/properties/result/anyOf/0/properties/name/anyOf/0";
+        let group = "/properties/result/anyOf/0/properties/group/anyOf/0";
+        let target = format!("{group}/properties/name~1~0/anyOf/0");
         assert_eq!(
             wire["properties"]["result"]["anyOf"][1]["$ref"],
+            json!(format!("#{group}"))
+        );
+        assert_eq!(
+            wire["properties"]["result"]["anyOf"][2]["$ref"],
             json!(format!("#{target}"))
         );
         assert_eq!(
-            wire.pointer(target),
-            Some(&raw["oneOf"][0]["properties"]["name"])
+            wire.pointer(&target),
+            Some(&raw["oneOf"][0]["properties"]["group"]["properties"]["name/~"])
         );
     }
 

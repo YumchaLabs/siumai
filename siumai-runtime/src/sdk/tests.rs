@@ -567,6 +567,69 @@ impl LanguageModel for DefaultSuppressionModel {
 }
 
 #[tokio::test]
+async fn final_step_options_require_support_from_the_selected_model() {
+    for streaming in [false, true] {
+        let unsupported = Arc::new(MockLanguageModel::new(
+            "test",
+            vec![text_response("unexpected call", 1, 1).into()],
+        ));
+        let options = CallOptions::default().with_tools_disabled(true);
+        let direct = generate_text(DefaultSuppressionModel(Arc::clone(&unsupported)))
+            .prompt("no tools")
+            .call_options(options.clone());
+        assert_eq!(
+            run_text(direct, streaming).await.unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert!(unsupported.recorded_requests().is_empty());
+
+        let initial = Arc::new(MockLanguageModel::new("test", Vec::new()));
+        let replacement = Arc::clone(&unsupported);
+        let replaced = generate_text(Arc::clone(&initial))
+            .prompt("no tools")
+            .prepare_step(move |_| {
+                PrepareStepResult::new()
+                    .with_model(DefaultSuppressionModel(Arc::clone(&replacement)))
+                    .with_call_options(options.clone())
+            });
+        assert_eq!(
+            run_text(replaced, streaming).await.unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert!(initial.recorded_requests().is_empty());
+        assert!(unsupported.recorded_requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn runtime_and_tool_loop_reject_unsupported_tool_suppression() {
+    let model = Arc::new(MockLanguageModel::new(
+        "test",
+        vec![text_response("unexpected call", 1, 1).into()],
+    ));
+    let unsupported = Arc::new(DefaultSuppressionModel(Arc::clone(&model)));
+    let options = CallOptions::default().with_tools_disabled(true);
+    let request = LanguageRequest::new(vec![Message::user("no tools")]);
+    let direct = crate::Runtime::default()
+        .generate(
+            unsupported.as_ref(),
+            request.clone(),
+            crate::StepOptions::default(),
+            options.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(direct.kind(), ErrorKind::Unsupported);
+
+    let loop_error = ToolLoop::new(unsupported, ToolSet::default())
+        .stream(request, options)
+        .await
+        .unwrap_err();
+    assert_eq!(loop_error.kind(), ErrorKind::Unsupported);
+    assert!(model.recorded_requests().is_empty());
+}
+
+#[tokio::test]
 async fn automatic_repair_requires_tool_suppression_support() {
     for streaming in [false, true] {
         let model = Arc::new(MockLanguageModel::new(
@@ -585,6 +648,80 @@ async fn automatic_repair_requires_tool_suppression_support() {
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
         assert_eq!(model.recorded_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn prepare_step_rejects_opaque_history_from_another_replay_domain() {
+    for streaming in [false, true] {
+        let model_in_domain = |domain| {
+            let mut model = MockLanguageModel::new("test", Vec::new());
+            model.descriptor = model
+                .descriptor
+                .with_protocol(ProtocolId::new("test.protocol").unwrap())
+                .with_replay_domain(ReplayDomain::custom(ReplayDomainId::new(domain).unwrap()));
+            model
+        };
+        let mut first = model_in_domain("domain-a");
+        let provenance = ProviderProvenance::from_scope(
+            first.descriptor.scope(),
+            first.descriptor.model().clone(),
+        )
+        .unwrap();
+        let native =
+            OpaqueProviderItem::new(provenance, "reasoning.encrypted", json!({"id": "opaque"}))
+                .unwrap();
+        first.steps.get_mut().unwrap().push_back(
+            LanguageResponse::completed(
+                vec![
+                    ContentPart::ProviderOpaque(native),
+                    ContentPart::ToolCall(local_call("lookup", "lookup")),
+                ],
+                LanguageCompletionReason::ToolCalls,
+                Usage::default(),
+            )
+            .unwrap()
+            .into(),
+        );
+        let first = Arc::new(first);
+        let mut next = model_in_domain("domain-b");
+        next.steps
+            .get_mut()
+            .unwrap()
+            .push_back(text_response("unexpected call", 1, 1).into());
+        let next = Arc::new(next);
+        let replacement = Arc::clone(&next);
+
+        let error = run_text(
+            generate_text(Arc::clone(&first))
+                .prompt("look up a value")
+                .tool(counting_tool("lookup", &Arc::new(AtomicUsize::new(0))))
+                .prepare_step(move |step| {
+                    if step.step_index == 1 {
+                        PrepareStepResult::new().with_model(Arc::clone(&replacement))
+                    } else {
+                        PrepareStepResult::new()
+                    }
+                }),
+            streaming,
+        )
+        .await
+        .unwrap_err();
+
+        let projection = error
+            .sensitive_source()
+            .unwrap()
+            .expose()
+            .downcast_ref::<crate::HistoryProjectionError>()
+            .unwrap();
+        assert_eq!(projection.policy(), crate::ProjectionPolicy::Strict);
+        assert_eq!(projection.scope(), crate::ProjectionScope::PortableOnly);
+        assert_eq!(
+            projection.losses()[0].reason,
+            crate::ProjectionLossReason::ForeignProviderOpaque
+        );
+        assert_eq!(first.recorded_requests().len(), 1);
+        assert!(next.recorded_requests().is_empty());
     }
 }
 
@@ -836,6 +973,7 @@ async fn parent_deadline_aborts_a_hung_tool_with_replacement_call_options() {
                 }
             }
         });
+        let fingerprint = hung.as_binding().unwrap().identity().fingerprint.clone();
         let model = Arc::new(MockLanguageModel::new(
             "test",
             vec![tool_call_response(vec![local_call("call", "hang")]).into()],
@@ -857,10 +995,122 @@ async fn parent_deadline_aborts_a_hung_tool_with_replacement_call_options() {
         ))
         .await
         .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Timeout);
+        assert_indeterminate_effect(
+            &error,
+            "call",
+            &fingerprint,
+            "tool execution timed out after dispatch",
+        );
         assert!(entered.load(Ordering::SeqCst));
         assert_eq!(model.options(0).deadline(), Some(parent));
         assert_eq!(model.options(0).timeout(), None);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_after_entering_a_tool_handler_preserves_effect_certainty() {
+    for streaming in [false, true] {
+        for read_only in [false, true] {
+            let entered = Arc::new(Notify::new());
+            let tool = Tool::typed("hang", "Wait indefinitely", {
+                let entered = Arc::clone(&entered);
+                move |_: CityArg| {
+                    let entered = Arc::clone(&entered);
+                    async move {
+                        entered.notify_one();
+                        pending::<Result<String, String>>().await
+                    }
+                }
+            });
+            let tool = if read_only { tool.read_only() } else { tool };
+            let fingerprint = tool.as_binding().unwrap().identity().fingerprint.clone();
+            let model = MockLanguageModel::new(
+                "test",
+                vec![tool_call_response(vec![local_call("call", "hang")]).into()],
+            );
+            let parent = Cancellation::new();
+            let call = generate_text(model)
+                .prompt("wait")
+                .tool(tool)
+                .cancellation(parent.clone());
+            let task = tokio::spawn(async move {
+                if streaming {
+                    let mut stream = StreamTextCall { cfg: call.cfg }.await.unwrap();
+                    let observed = {
+                        let mut parts = Box::pin(stream.full_stream());
+                        loop {
+                            if let StreamPart::Error(error) = parts.next().await.unwrap() {
+                                break error;
+                            }
+                        }
+                    };
+                    let finished = stream.finish().await.unwrap_err();
+                    vec![observed, finished]
+                } else {
+                    vec![call.await.unwrap_err()]
+                }
+            });
+            watchdog(entered.notified()).await;
+            parent.cancel();
+
+            for error in watchdog(task).await.unwrap() {
+                if read_only {
+                    assert_eq!(error.kind(), ErrorKind::Cancelled);
+                    assert!(IndeterminateEffect::from_error(&error).is_none());
+                } else {
+                    assert_indeterminate_effect(
+                        &error,
+                        "call",
+                        &fingerprint,
+                        "tool execution was cancelled after dispatch",
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_indeterminate_effect(error: &Error, call_id: &str, fingerprint: &str, reason: &str) {
+    assert_eq!(error.kind(), ErrorKind::Tool);
+    let effect = IndeterminateEffect::from_error(error).unwrap();
+    assert_eq!(effect.call_id, call_id);
+    assert_eq!(effect.binding_fingerprint, fingerprint);
+    assert_eq!(effect.reason, reason);
+}
+
+#[tokio::test]
+async fn interrupting_an_authorized_tool_before_dispatch_has_no_indeterminate_effect() {
+    for cancelled in [false, true] {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let tool = counting_tool("write", &executions)
+            .try_into_binding()
+            .unwrap();
+        let tools = ToolSet::from_bindings([tool]).unwrap();
+        let permit = tools
+            .resolve(local_call("call", "write"))
+            .unwrap()
+            .into_validated()
+            .unwrap()
+            .authorize_not_required()
+            .unwrap();
+        let options = CallOptions::default();
+        let (options, expected) = if cancelled {
+            options.cancellation().cancel();
+            (options, ErrorKind::Cancelled)
+        } else {
+            (options.with_deadline(Instant::now()), ErrorKind::Timeout)
+        };
+        let error = dispatch_authorized(
+            &StepControl::new(&options, None).unwrap(),
+            None,
+            permit,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), expected);
+        assert!(IndeterminateEffect::from_error(&error).is_none());
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -905,12 +1155,84 @@ async fn timeout_and_parent_cancellation_abort_hung_approval() {
             );
             assert_eq!(approvals.calls.load(Ordering::SeqCst), 1);
             assert_eq!(executions.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                model.options(0).cancellation().is_cancelled(),
-                cancel || streaming
-            );
+            assert!(model.options(0).cancellation().is_cancelled());
+            assert!(error.sensitive_source().is_none());
         }
     }
+}
+
+struct UnserializableToolOutput;
+
+impl Serialize for UnserializableToolOutput {
+    fn serialize<S>(&self, _: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        Err(serde::ser::Error::custom("SECRET_SERIALIZE_DETAIL"))
+    }
+}
+
+#[tokio::test]
+async fn typed_tool_serialization_failure_is_sanitized_in_model_history() {
+    let tool = Tool::typed_with_context(
+        "read",
+        "Read an entry",
+        |_: CityArg, _: crate::ToolContext| async {
+            Ok::<_, std::convert::Infallible>(UnserializableToolOutput)
+        },
+    )
+    .read_only();
+    let model = Arc::new(MockLanguageModel::new(
+        "test",
+        vec![
+            tool_call_response(vec![local_call("call", "read")]).into(),
+            text_response("done", 1, 1).into(),
+        ],
+    ));
+    let tools = ToolSet::from_bindings([tool.try_into_binding().unwrap()]).unwrap();
+    let terminal = ToolLoop::new(model.clone(), tools)
+        .with_outcome_policy(
+            ToolOutcomePolicy::default().with_execution_failed(ToolOutcomeAction::Continue),
+        )
+        .run(
+            LanguageRequest::new(vec![Message::user("read an entry")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(terminal, crate::RunTerminal::Completed { .. }));
+    let history = serde_json::to_string(&model.recorded_requests()[1].messages).unwrap();
+    assert!(history.contains("tool output serialization failed"));
+    assert!(!history.contains("SECRET_SERIALIZE_DETAIL"));
+}
+
+#[tokio::test]
+async fn typed_tool_serialization_error_retains_only_explicit_sensitive_detail() {
+    let tool = Tool::typed("write", "Write an entry", |_: CityArg| async {
+        Ok::<_, std::convert::Infallible>(UnserializableToolOutput)
+    });
+    let model = MockLanguageModel::new(
+        "test",
+        vec![tool_call_response(vec![local_call("call", "write")]).into()],
+    );
+    let error = generate_text(model)
+        .prompt("write an entry")
+        .tool(tool)
+        .await
+        .unwrap_err();
+    let source = error
+        .sensitive_source()
+        .unwrap()
+        .expose()
+        .downcast_ref::<crate::tool::ToolExecutionError>()
+        .unwrap();
+    assert_eq!(source.effect_certainty(), EffectCertainty::Indeterminate);
+    assert_eq!(source.to_string(), "tool output serialization failed");
+    assert!(!format!("{source:?}").contains("SECRET_SERIALIZE_DETAIL"));
+    let crate::tool::ToolExecutionError::OutputSerializationFailed(source) = source else {
+        panic!("expected a typed serialization failure");
+    };
+    assert_eq!(source.expose().to_string(), "SECRET_SERIALIZE_DETAIL");
 }
 
 #[tokio::test]
@@ -1056,6 +1378,75 @@ impl LanguageModel for StreamFixture {
     }
 }
 
+struct PendingHandshake {
+    descriptor: ModelDescriptor,
+    cancellation: Mutex<Option<Cancellation>>,
+}
+
+impl PendingHandshake {
+    async fn wait<T>(&self, options: CallOptions) -> T {
+        *self.cancellation.lock().unwrap() = Some(options.cancellation().clone());
+        pending().await
+    }
+}
+
+impl Model for PendingHandshake {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+}
+
+#[async_trait]
+impl LanguageModel for PendingHandshake {
+    async fn generate(
+        &self,
+        _: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageResponse, LanguageCallError> {
+        self.wait(options).await
+    }
+
+    async fn stream(
+        &self,
+        _: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageStream, Error> {
+        self.wait(options).await
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_pending_model_handshake_cancels_the_child() {
+    for streaming in [false, true] {
+        let model = Arc::new(PendingHandshake {
+            descriptor: MockLanguageModel::new("test", Vec::new()).descriptor,
+            cancellation: Mutex::new(None),
+        });
+        let parent = Cancellation::new();
+        let mut call = Box::pin(async {
+            if streaming {
+                stream_text(Arc::clone(&model))
+                    .prompt("wait")
+                    .cancellation(parent.clone())
+                    .await
+                    .unwrap();
+            } else {
+                generate_text(Arc::clone(&model))
+                    .prompt("wait")
+                    .cancellation(parent.clone())
+                    .await
+                    .unwrap();
+            }
+        });
+        assert!(futures::poll!(call.as_mut()).is_pending());
+        let child = model.cancellation.lock().unwrap().clone().unwrap();
+        assert!(!child.is_cancelled());
+        drop(call);
+        assert!(child.is_cancelled());
+        assert!(!parent.is_cancelled());
+    }
+}
+
 struct DropMarker(Arc<AtomicBool>);
 
 impl Drop for DropMarker {
@@ -1066,6 +1457,10 @@ impl Drop for DropMarker {
 
 #[tokio::test]
 async fn stream_failure_releases_the_provider_and_survives_full_stream_consumption() {
+    #[derive(Debug, thiserror::Error)]
+    #[error("private provider failure")]
+    struct ProviderFailure(#[source] std::io::Error);
+
     let dropped = Arc::new(AtomicBool::new(false));
     let marker = DropMarker(Arc::clone(&dropped));
     let context = ErrorContext {
@@ -1090,7 +1485,14 @@ async fn stream_failure_releases_the_provider_and_survives_full_stream_consumpti
     let error = Error::new(ErrorKind::Unavailable, "provider unavailable")
         .with_context(context.clone())
         .with_detail(detail.clone())
-        .with_diagnostics(diagnostics.clone());
+        .with_diagnostics(diagnostics.clone())
+        .with_sensitive_response(siumai_core::SensitiveResponse::new(
+            BTreeMap::new(),
+            b"private response".to_vec(),
+        ))
+        .with_source(ProviderFailure(std::io::Error::other(
+            "private nested cause",
+        )));
     let provider_partial = partial.clone();
     let source = established_stream(Cancellation::new(), |_| {
         stream! {
@@ -1120,7 +1522,79 @@ async fn stream_failure_releases_the_provider_and_survives_full_stream_consumpti
         assert_eq!(error.detail(), Some(&detail));
         assert_eq!(error.diagnostics(), Some(&diagnostics));
         assert_eq!(error.partial(), Some(&partial));
+        assert!(std::error::Error::source(&error).is_some());
+        let source = error.sensitive_source().unwrap().expose();
+        let original = source
+            .source()
+            .and_then(|source| source.downcast_ref::<Error>())
+            .unwrap_or(&error);
+        let cause = original.sensitive_source().unwrap().expose();
+        assert!(cause.is::<ProviderFailure>());
+        assert_eq!(cause.source().unwrap().to_string(), "private nested cause");
+        assert_eq!(
+            original.sensitive_response().unwrap().expose().1,
+            b"private response"
+        );
     }
+}
+
+#[derive(Deserialize)]
+struct OversizedSchema<const DEEP: bool>;
+
+impl<const DEEP: bool> JsonSchema for OversizedSchema<DEEP> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Oversized".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let example = if DEEP {
+            (0..20_000).fold(Value::Null, |nested, _| Value::Array(vec![nested]))
+        } else {
+            Value::Array(vec![Value::Null; 17_000])
+        };
+        // If compilation gets there first, the invalid type reports a different error.
+        schemars::Schema::try_from(Value::Object(serde_json::Map::from_iter([
+            ("type".to_owned(), Value::Bool(false)),
+            ("example".to_owned(), example),
+        ])))
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn oversized_output_schemas_fail_the_deferred_budget_check_before_compilation() {
+    async fn rejects<T: Send + 'static>(
+        output: OutputMode<T>,
+        expected: crate::SchemaDialectError,
+    ) {
+        assert!(
+            output.config_error.is_some(),
+            "construction must record the budget failure"
+        );
+        assert!(output.validator.is_none());
+        let model = Arc::new(MockLanguageModel::new("test", Vec::new()));
+        let error = generate_text(Arc::clone(&model))
+            .prompt("structured output")
+            .output(output)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.sensitive_source().unwrap().expose().to_string(),
+            expected.to_string()
+        );
+        assert!(model.recorded_requests().is_empty());
+    }
+
+    use crate::SchemaDialectError::{MaxDepthExceeded, MaxNodesExceeded};
+    rejects(Output::object::<OversizedSchema<true>>(), MaxDepthExceeded).await;
+    rejects(Output::object::<OversizedSchema<false>>(), MaxNodesExceeded).await;
+    rejects(Output::array::<OversizedSchema<true>>(), MaxDepthExceeded).await;
+    rejects(
+        Output::choice((0..17_000).map(|index| index.to_string())),
+        MaxNodesExceeded,
+    )
+    .await;
 }
 
 #[tokio::test]

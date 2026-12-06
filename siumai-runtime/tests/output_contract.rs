@@ -256,6 +256,7 @@ fn enabled_repair_is_tool_free_and_inherits_deadline_and_cancellation() {
     assert_eq!(descriptor.repair_policy().max_additional_steps(), 1);
     assert!(repair.request().tools.is_empty());
     assert!(repair.request().tool_choice.is_none());
+    assert!(repair.call_options().tools_disabled());
     assert_eq!(
         repair.request().structured_output.as_ref(),
         Some(descriptor.spec())

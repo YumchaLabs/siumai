@@ -24,5 +24,5 @@ pub use execution::{
     ApprovalPolicy, EffectCertainty, RecoveryPolicy, ToolArgumentError, ToolArgumentValidator,
     ToolConcurrency, ToolEffect, ToolExecutionAttempt, ToolExecutionError, ToolExecutionFuture,
     ToolExecutionRequest, ToolExecutor, ToolIdempotencyKey, ToolIdempotencyKeyError,
-    ToolIdempotencyKeyProvider,
+    ToolIdempotencyKeyProvider, ToolOutputSerializationError,
 };

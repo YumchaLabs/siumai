@@ -40,6 +40,7 @@ struct ObservedCall {
     timeout: Option<Duration>,
     maximum_attempts: Option<u8>,
     cancelled_on_entry: bool,
+    tools_disabled: bool,
 }
 
 struct ScriptedModel {
@@ -48,10 +49,18 @@ struct ScriptedModel {
     calls: Mutex<Vec<ObservedCall>>,
     generate_calls: AtomicUsize,
     stream_calls: AtomicUsize,
+    supports_tool_suppression: bool,
 }
 
 impl ScriptedModel {
     fn new(scripts: impl IntoIterator<Item = ScriptStep>) -> Arc<Self> {
+        Self::with_tool_suppression(scripts, true)
+    }
+
+    fn with_tool_suppression(
+        scripts: impl IntoIterator<Item = ScriptStep>,
+        supports_tool_suppression: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             descriptor: ModelDescriptor::new(
                 ProviderId::new("scripted").expect("valid provider"),
@@ -62,6 +71,7 @@ impl ScriptedModel {
             calls: Mutex::new(Vec::new()),
             generate_calls: AtomicUsize::new(0),
             stream_calls: AtomicUsize::new(0),
+            supports_tool_suppression,
         })
     }
 
@@ -86,6 +96,10 @@ impl Model for ScriptedModel {
 
 #[async_trait]
 impl LanguageModel for ScriptedModel {
+    fn supports_tool_suppression(&self) -> bool {
+        self.supports_tool_suppression
+    }
+
     async fn generate(
         &self,
         _request: LanguageRequest,
@@ -111,6 +125,7 @@ impl LanguageModel for ScriptedModel {
             timeout: options.timeout(),
             maximum_attempts: options.retry().maximum_attempts(),
             cancelled_on_entry: options.cancellation().is_cancelled(),
+            tools_disabled: options.tools_disabled(),
         });
 
         let step = self
@@ -378,6 +393,8 @@ async fn structured_repair_reuses_shared_completed_step_history_and_settlement_c
 
     let calls = model.calls();
     assert_eq!(calls.len(), 2);
+    assert!(!calls[0].tools_disabled);
+    assert!(calls[1].tools_disabled);
     assert!(calls[1].request.tools.is_empty());
     assert!(calls[1].request.tool_choice.is_none());
     assert!(calls[1].request.structured_output.is_some());
@@ -399,6 +416,36 @@ async fn structured_repair_reuses_shared_completed_step_history_and_settlement_c
             MessageRole::Developer,
         ]
     );
+}
+
+#[tokio::test]
+async fn repair_requires_tool_suppression_before_submitting_a_second_request() {
+    let model = ScriptedModel::with_tool_suppression(
+        [
+            completed_step(text_response("not-json", 3)),
+            completed_step(text_response(r#"{"name":"Ada","age":36}"#, 5)),
+        ],
+        false,
+    );
+    let runner = StructuredOutputRunner::new(
+        model.clone(),
+        descriptor().with_repair_policy(RepairPolicy::OneAttempt),
+    );
+
+    let failure = runner
+        .generate(request(), CallOptions::default())
+        .await
+        .expect_err("the model cannot guarantee tool suppression during repair");
+
+    assert!(matches!(
+        &failure,
+        StructuredOutputRunError::Runtime(terminal)
+            if matches!(terminal.as_ref(), RunTerminal::Failed { error, .. }
+                if error.kind() == ErrorKind::Unsupported)
+    ));
+    assert_eq!(failure.report().unwrap().steps().len(), 1);
+    assert_eq!(model.stream_call_count(), 1);
+    assert_eq!(model.generate_call_count(), 0);
 }
 
 #[tokio::test]

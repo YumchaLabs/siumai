@@ -582,6 +582,7 @@ impl<T> OutputDescriptor<T> {
 
     /// Build the only permitted repair step, consuming the initial failure.
     ///
+    /// Repair call options require model-enforced tool suppression.
     /// Disabled policies, non-parse/schema failures, and failures from an
     /// existing repair attempt are returned unchanged.
     pub fn plan_repair(
@@ -608,7 +609,7 @@ impl<T> OutputDescriptor<T> {
 
         Ok(StructuredOutputRepair {
             request,
-            call_options: call_options.clone(),
+            call_options: call_options.clone().with_tools_disabled(true),
             initial_failure: failure,
         })
     }
