@@ -15,6 +15,9 @@ mod provider;
 mod speech;
 mod veo;
 
+#[cfg(feature = "vertex")]
+pub mod vertex;
+
 pub use embedding::{
     GEMINI_EMBEDDING_001, GEMINI_EMBEDDING_2, GEMINI_EMBEDDING_API_MODE_ID, GeminiEmbeddingModel,
     GeminiEmbeddingOptions, GeminiEmbeddingTaskType,

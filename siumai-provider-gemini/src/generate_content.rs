@@ -19,7 +19,8 @@ use siumai_protocol_gemini::generate_content::{
     encode_language_request,
 };
 use siumai_transport::{
-    ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
+    ProviderTransport, ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan,
+    RequestTarget,
 };
 
 use crate::http::{response_diagnostics, response_error, stream_response_error};
@@ -124,11 +125,18 @@ impl TypedProviderOptions for GeminiGenerateContentOptions {
     const API_MODE: Option<&'static str> = Some(GENERATE_CONTENT_API_MODE_ID);
 }
 
-/// Lightweight handle for the explicit stable-v1 Generate Content language mode.
+/// Lightweight handle for the stable-v1 Generate Content language mode.
 #[derive(Clone)]
 pub struct GeminiGenerateContentModel {
-    runtime: Arc<ProviderRuntime>,
+    runtime: GenerateContentRuntime,
     descriptor: ModelDescriptor,
+}
+
+#[derive(Clone)]
+enum GenerateContentRuntime {
+    Developer(Arc<ProviderRuntime>),
+    #[cfg(feature = "vertex")]
+    Vertex(ProviderTransport),
 }
 
 impl GeminiGenerateContentModel {
@@ -140,19 +148,35 @@ impl GeminiGenerateContentModel {
             runtime.instance_id.clone(),
         );
         Self {
-            runtime,
+            runtime: GenerateContentRuntime::Developer(runtime),
             descriptor,
+        }
+    }
+
+    #[cfg(feature = "vertex")]
+    pub(crate) fn new_vertex(transport: ProviderTransport, descriptor: ModelDescriptor) -> Self {
+        Self {
+            runtime: GenerateContentRuntime::Vertex(transport),
+            descriptor,
+        }
+    }
+
+    fn transport(&self) -> &ProviderTransport {
+        match &self.runtime {
+            GenerateContentRuntime::Developer(runtime) => &runtime.transport,
+            #[cfg(feature = "vertex")]
+            GenerateContentRuntime::Vertex(transport) => transport,
         }
     }
 
     fn options(&self, call: &CallOptions) -> Result<GeminiGenerateContentOptions, Error> {
         let selection = call.provider_options_for(self).map_err(option_error)?;
-        merge_options(
-            &self.runtime.generate_content_defaults,
-            &selection,
-            call.tools_disabled(),
-        )
-        .map_err(option_error)
+        let defaults = match &self.runtime {
+            GenerateContentRuntime::Developer(runtime) => &runtime.generate_content_defaults,
+            #[cfg(feature = "vertex")]
+            GenerateContentRuntime::Vertex(_) => const { &GeminiGenerateContentOptions::new() },
+        };
+        merge_options(defaults, &selection, call.tools_disabled()).map_err(option_error)
     }
 
     fn plan(
@@ -167,9 +191,19 @@ impl GeminiGenerateContentModel {
             request.tool_choice = None;
         }
         let config = protocol_config(options);
-        let body =
-            encode_language_request(&request, self.model_id(), self.descriptor.scope(), &config)?;
-        let target = generate_content_target(self.model_id(), stream)?;
+        let model = self.model_id();
+        let scope = self.descriptor.scope();
+        let (body, target) = match &self.runtime {
+            GenerateContentRuntime::Developer(_) => (
+                encode_language_request(&request, model, scope, &config)?,
+                generate_content_target(model, stream)?,
+            ),
+            #[cfg(feature = "vertex")]
+            GenerateContentRuntime::Vertex(_) => (
+                crate::vertex::encode_vertex_language_request(request, model, scope, &config)?,
+                crate::vertex::language_target(model, stream).map_err(request_build_error)?,
+            ),
+        };
         let accept = if stream {
             HeaderValue::from_static("text/event-stream")
         } else {
@@ -203,8 +237,7 @@ impl GeminiGenerateContentModel {
             .plan(request, &provider_options, false, options.tools_disabled())
             .map_err(|error| self.contextualize(operation, error))?;
         let response = self
-            .runtime
-            .transport
+            .transport()
             .execute(plan, options)
             .await
             .map_err(|error| self.contextualize(operation, error))?;
@@ -296,8 +329,7 @@ impl LanguageModel for GeminiGenerateContentModel {
             .map_err(|error| self.contextualize(operation, error))?;
         let cancellation = options.cancellation().clone();
         let response = self
-            .runtime
-            .transport
+            .transport()
             .execute_stream(plan, options)
             .await
             .map_err(|error| self.contextualize(operation, error))?;
@@ -326,7 +358,7 @@ impl LanguageModel for GeminiGenerateContentModel {
         Ok(decode_sse_stream(
             cancellation,
             body,
-            self.runtime.transport.limits().clone(),
+            self.transport().limits().clone(),
             decoder,
             headers,
             context,
@@ -406,11 +438,14 @@ fn merge_options(
 fn decode_options(
     options: &ProviderOptions,
 ) -> Result<GeminiGenerateContentOptions, ProviderOptionError> {
-    serde_json::from_value(Value::Object(options.value().clone())).map_err(|_| {
-        ProviderOptionError::Rejected {
-            path: "google".to_string(),
-            reason: "options do not match the Gemini Generate Content language schema".to_string(),
-        }
+    let body = Value::Object(options.value().clone());
+    #[cfg(feature = "vertex")]
+    if options.namespace().as_str() == crate::vertex::VERTEX_GEMINI_PROVIDER_ID {
+        return crate::vertex::decode_language_options(body);
+    }
+    serde_json::from_value(body).map_err(|_| ProviderOptionError::Rejected {
+        path: "google".to_string(),
+        reason: "options do not match the Gemini Generate Content language schema".to_string(),
     })
 }
 

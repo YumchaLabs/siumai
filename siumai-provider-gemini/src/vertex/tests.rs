@@ -1,0 +1,1327 @@
+#[cfg(any(unix, windows))]
+use std::ffi::OsString;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use mockito::{Matcher, Server};
+use serde_json::{Value, json};
+use siumai_core::{
+    CallOptions, ContentPart, EmbeddingModel, EmbeddingRequest, Error, ErrorDetail, ErrorKind,
+    ImageModel, ImageRequest, LanguageCompletionReason, LanguageModel, LanguageRequest,
+    LanguageStreamEvent, LanguageTermination, MediaData, Message, Model, ModelFamily, ModelId,
+    ModelLookupError, Provider, ReasoningEffort, ReplayDomain, ReplayDomainId, ResourceKind,
+    StreamTerminal, StructuredOutputSpec, ToolChoice, ToolSpec, UsageValue, VerifiedFidelity,
+};
+use siumai_transport::{EndpointConfig, NoAuth};
+
+use super::*;
+
+const PROJECT: &str = "test-project";
+const REGION: &str = "us-central1";
+const PUBLISHER: &str = "/v1/projects/test-project/locations/us-central1/publishers/google";
+const EXPRESS_PUBLISHER: &str = "/v1/publishers/google";
+const FUTURE_MODEL: &str = "vertex-future-99.1";
+const TOKEN: &str = "test-vertex-bearer";
+const KEY: &str = "test-vertex-api-key";
+
+fn standard(project: &str, location: &str) -> VertexGeminiProviderBuilder {
+    VertexGeminiProvider::builder()
+        .with_project_location(project, location)
+        .with_bearer_token(TOKEN)
+}
+
+fn custom_replay(id: &str) -> ReplayDomain {
+    ReplayDomain::custom(ReplayDomainId::new(id).unwrap())
+}
+
+fn local_provider(
+    server: &Server,
+    publisher: &str,
+    credential: VertexGeminiCredential,
+) -> VertexGeminiProvider {
+    VertexGeminiProvider::builder()
+        .with_endpoint(
+            EndpointConfig::local_explicit(format!("{}{publisher}", server.url())).unwrap(),
+        )
+        .with_auth(credential.into_auth().unwrap())
+        .with_replay_domain(custom_replay("vertex-test-audience"))
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn official_endpoints_and_profiles_follow_vertex_addressing() {
+    for (location, host) in [
+        ("global", "aiplatform.googleapis.com"),
+        (REGION, "us-central1-aiplatform.googleapis.com"),
+        (
+            "asia-northeast1",
+            "asia-northeast1-aiplatform.googleapis.com",
+        ),
+        ("eu", "aiplatform.eu.rep.googleapis.com"),
+        ("us", "aiplatform.us.rep.googleapis.com"),
+    ] {
+        let provider = standard(PROJECT, location).build().unwrap();
+        let endpoint = provider.endpoint();
+        assert!(endpoint.policy().official_origin().is_some());
+        assert_eq!(endpoint.audience().host(), host);
+        assert_eq!(
+            endpoint.expose_base_url().as_str(),
+            format!("https://{host}/v1/projects/{PROJECT}/locations/{location}/publishers/google")
+        );
+        let claims = provider.profile().verified_claims().unwrap();
+        assert_eq!(claims.len(), 3);
+        assert!(
+            claims
+                .iter()
+                .all(|claim| claim.fidelity() == VerifiedFidelity::Native)
+        );
+    }
+    let express = VertexGeminiProvider::builder()
+        .with_express_api_key(KEY)
+        .build()
+        .unwrap();
+    assert_eq!(
+        express.endpoint().expose_base_url().as_str(),
+        "https://aiplatform.googleapis.com/v1/publishers/google"
+    );
+    assert_eq!(express.profile().verified_claims().unwrap().len(), 1);
+    assert_eq!(
+        express.registration().families().collect::<Vec<_>>(),
+        [ModelFamily::Language]
+    );
+    assert!(matches!(
+        express.embedding(FUTURE_MODEL),
+        Err(ModelLookupError::UnsupportedFamily {
+            family: ModelFamily::Embedding,
+            ..
+        })
+    ));
+    assert!(matches!(
+        express.image(FUTURE_MODEL),
+        Err(ModelLookupError::UnsupportedFamily {
+            family: ModelFamily::Image,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn unsafe_endpoint_and_model_segments_fail_during_local_construction() {
+    for project in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        r"a\b",
+        "a%2fb",
+        "a?b",
+        "a#b",
+        "项目",
+        &"p".repeat(64),
+    ] {
+        assert!(matches!(
+            standard(project, REGION).build(),
+            Err(VertexGeminiConfigError::Endpoint(
+                VertexGeminiEndpointError::InvalidProject
+            ))
+        ));
+    }
+    for location in [
+        "",
+        "-global",
+        "global-",
+        "Global",
+        "a.b",
+        "a/b",
+        "global:443",
+        "a@b",
+        "a%2fb",
+        "地区",
+        &"l".repeat(53),
+    ] {
+        assert!(matches!(
+            standard(PROJECT, location).build(),
+            Err(VertexGeminiConfigError::Endpoint(
+                VertexGeminiEndpointError::InvalidLocation
+            ))
+        ));
+    }
+    let provider = standard("123456789012", REGION).build().unwrap();
+    for model in [
+        ".",
+        "..",
+        "models/id",
+        "future?key=q",
+        "future:predict",
+        r"a\b",
+        "a%2fb",
+        &"m".repeat(257),
+    ] {
+        assert!(matches!(
+            provider.language(model),
+            Err(ModelLookupError::InvalidModelReference { .. })
+        ));
+        assert!(matches!(
+            provider.embedding(model),
+            Err(ModelLookupError::InvalidModelReference { .. })
+        ));
+        assert!(matches!(
+            provider.image(model),
+            Err(ModelLookupError::InvalidModelReference { .. })
+        ));
+    }
+}
+
+#[test]
+fn endpoint_modes_enforce_credential_and_replay_provenance() {
+    let endpoint = || {
+        EndpointConfig::public_custom("https://vertex.example.invalid/v1/publishers/google")
+            .unwrap()
+    };
+    assert!(matches!(
+        standard(PROJECT, REGION)
+            .with_endpoint(endpoint())
+            .with_replay_domain(custom_replay("gateway"))
+            .build(),
+        Err(VertexGeminiConfigError::CustomEndpointRequiresExplicitAuth)
+    ));
+    assert!(matches!(
+        VertexGeminiProvider::builder()
+            .with_express_api_key(KEY)
+            .with_endpoint(endpoint())
+            .with_replay_domain(custom_replay("gateway"))
+            .build(),
+        Err(VertexGeminiConfigError::CustomEndpointRequiresExplicitAuth)
+    ));
+    assert!(matches!(
+        VertexGeminiProvider::builder()
+            .with_endpoint(endpoint())
+            .with_auth(Arc::new(NoAuth))
+            .build(),
+        Err(VertexGeminiConfigError::CustomEndpointRequiresReplayDomain)
+    ));
+    let official = ReplayDomain::official(ReplayDomainId::new(VERTEX_GEMINI_PROVIDER_ID).unwrap());
+    assert!(matches!(
+        VertexGeminiProvider::builder()
+            .with_endpoint(endpoint())
+            .with_auth(Arc::new(NoAuth))
+            .with_replay_domain(official)
+            .build(),
+        Err(VertexGeminiConfigError::ReplayAudienceMismatch)
+    ));
+    assert!(matches!(
+        standard(PROJECT, REGION)
+            .with_replay_domain(custom_replay("gateway"))
+            .build(),
+        Err(VertexGeminiConfigError::ReplayAudienceMismatch)
+    ));
+    assert!(matches!(
+        VertexGeminiProvider::builder()
+            .with_express_api_key(KEY)
+            .with_bearer_token(TOKEN)
+            .build(),
+        Err(VertexGeminiConfigError::CredentialEndpointMismatch)
+    ));
+    assert!(matches!(
+        VertexGeminiProvider::builder()
+            .with_express_api_key(KEY)
+            .with_project_location(PROJECT, REGION)
+            .build(),
+        Err(VertexGeminiConfigError::CredentialEndpointMismatch)
+    ));
+
+    let custom = VertexGeminiProvider::builder()
+        .with_endpoint(endpoint())
+        .with_auth(Arc::new(NoAuth))
+        .with_replay_domain(custom_replay("gateway"))
+        .build()
+        .unwrap();
+    assert!(custom.endpoint().policy().requires_tls());
+    assert!(custom.profile().verified_claims().is_none());
+    assert_eq!(custom.profile().generic_claims().unwrap().len(), 3);
+}
+
+#[test]
+fn credentials_validate_and_redact_static_material() {
+    let access_token = VertexGeminiAccessToken::new(TOKEN).unwrap();
+    assert!(!format!("{access_token:?}").contains(TOKEN));
+    let credential = VertexGeminiCredential::access_token(TOKEN);
+    assert!(!format!("{credential:?}").contains(TOKEN));
+    let credential = VertexGeminiCredential::express_api_key(KEY);
+    assert!(!format!("{credential:?}").contains(KEY));
+    let express = VertexGeminiProvider::builder().with_express_api_key(KEY);
+    assert!(!format!("{express:?}").contains(KEY));
+    assert!(!format!("{:?}", express.build().unwrap()).contains(KEY));
+    let bearer = standard(PROJECT, REGION);
+    assert!(!format!("{bearer:?}").contains(TOKEN));
+    assert!(!format!("{:?}", bearer.build().unwrap()).contains(TOKEN));
+
+    for invalid in [
+        "",
+        " ",
+        "canary secret",
+        "canary\r\nsecret",
+        "cánary",
+        "canary=secret",
+        "=",
+        &"t".repeat(16 * 1024 + 1),
+    ] {
+        let error = VertexGeminiProvider::builder()
+            .with_project_location(PROJECT, REGION)
+            .with_bearer_token(invalid)
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            VertexGeminiConfigError::Credential(VertexGeminiCredentialError::InvalidAccessToken)
+        ));
+        assert!(!format!("{error:?} {error}").contains("canary"));
+    }
+    for invalid in [
+        "",
+        "canary secret",
+        "canary\nsecret",
+        "cánary",
+        &"k".repeat(16 * 1024 + 1),
+    ] {
+        let error = VertexGeminiProvider::builder()
+            .with_express_api_key(invalid)
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            VertexGeminiConfigError::Credential(VertexGeminiCredentialError::InvalidApiKey)
+        ));
+        assert!(!format!("{error:?} {error}").contains("canary"));
+    }
+    assert!(VertexGeminiAccessToken::new("ya29.Example_+/-~=").is_ok());
+}
+
+#[test]
+fn registry_registration_preserves_identity_and_future_model_ids() {
+    let provider = standard(PROJECT, REGION).build().unwrap();
+    let registration = provider.registration();
+    assert_eq!(provider.provider_id().as_str(), VERTEX_GEMINI_PROVIDER_ID);
+    assert_eq!(registration.provider_id(), provider.provider_id());
+    assert_eq!(
+        registration.families().collect::<Vec<_>>(),
+        [
+            ModelFamily::Language,
+            ModelFamily::Embedding,
+            ModelFamily::Image
+        ]
+    );
+    let future_id = ModelId::new("private-Future_3.9@20261206").unwrap();
+    for (family, descriptor) in [
+        (
+            ModelFamily::Language,
+            registration
+                .language_model(future_id.clone())
+                .unwrap()
+                .descriptor()
+                .clone(),
+        ),
+        (
+            ModelFamily::Embedding,
+            registration
+                .embedding_model(future_id.clone())
+                .unwrap()
+                .descriptor()
+                .clone(),
+        ),
+        (
+            ModelFamily::Image,
+            registration
+                .image_model(future_id.clone())
+                .unwrap()
+                .descriptor()
+                .clone(),
+        ),
+    ] {
+        assert_eq!(descriptor.model(), &future_id);
+        assert_eq!(descriptor.scope(), registration.scope(family).unwrap());
+        assert_eq!(descriptor.scope().platform().unwrap().as_str(), "vertex-ai");
+    }
+    assert_eq!(
+        provider
+            .language(future_id.as_str())
+            .unwrap()
+            .descriptor()
+            .instance_id(),
+        registration
+            .language_model(future_id)
+            .unwrap()
+            .descriptor()
+            .instance_id(),
+    );
+    assert!(matches!(
+        registration.language_model(ModelId::new("models/future").unwrap()),
+        Err(ModelLookupError::InvalidModelReference { .. })
+    ));
+}
+
+#[test]
+fn environment_runs_in_subprocesses() {
+    const CASE: &str = "SIUMAI_VERTEX_ENV_TEST_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        match case.as_str() {
+            "fallback" | "primary" | "global" => {
+                let provider = VertexGeminiProvider::from_env().unwrap();
+                let location = match case.as_str() {
+                    "fallback" => "europe-west4",
+                    "primary" => REGION,
+                    _ => "global",
+                };
+                assert_eq!(
+                    provider.endpoint().expose_base_url().path(),
+                    format!("/v1/projects/{PROJECT}/locations/{location}/publishers/google")
+                );
+            }
+            "express" => {
+                let provider = VertexGeminiProviderBuilder::from_env()
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                assert_eq!(
+                    provider.endpoint().expose_base_url().path(),
+                    EXPRESS_PUBLISHER
+                );
+            }
+            "missing-project" => assert!(matches!(
+                VertexGeminiProvider::from_env(),
+                Err(VertexGeminiConfigError::MissingProject)
+            )),
+            "missing-token" => assert!(matches!(
+                VertexGeminiProvider::from_env(),
+                Err(VertexGeminiConfigError::MissingAccessToken)
+            )),
+            "non-unicode" => assert!(matches!(
+                VertexGeminiProviderBuilder::from_env(),
+                Err(VertexGeminiConfigError::InvalidEnvironmentVariable(
+                    "GOOGLE_VERTEX_API_KEY"
+                ))
+            )),
+            _ => panic!("unknown environment test case"),
+        }
+        return;
+    }
+
+    let child = |case: &str| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "vertex::tests::environment_runs_in_subprocesses"]);
+        for name in [
+            "GOOGLE_VERTEX_PROJECT",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_VERTEX_LOCATION",
+            "GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_VERTEX_ACCESS_TOKEN",
+            "GOOGLE_VERTEX_API_KEY",
+        ] {
+            command.env_remove(name);
+        }
+        command.env(CASE, case);
+        command
+    };
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "fallback",
+            &[
+                ("GOOGLE_CLOUD_PROJECT", PROJECT),
+                ("GOOGLE_CLOUD_LOCATION", "europe-west4"),
+                ("GOOGLE_VERTEX_ACCESS_TOKEN", TOKEN),
+            ],
+        ),
+        (
+            "primary",
+            &[
+                ("GOOGLE_VERTEX_PROJECT", PROJECT),
+                ("GOOGLE_CLOUD_PROJECT", "other-project"),
+                ("GOOGLE_VERTEX_LOCATION", REGION),
+                ("GOOGLE_CLOUD_LOCATION", "europe-west4"),
+                ("GOOGLE_VERTEX_ACCESS_TOKEN", TOKEN),
+            ],
+        ),
+        (
+            "global",
+            &[
+                ("GOOGLE_VERTEX_PROJECT", PROJECT),
+                ("GOOGLE_VERTEX_ACCESS_TOKEN", TOKEN),
+            ],
+        ),
+        (
+            "express",
+            &[
+                ("GOOGLE_VERTEX_API_KEY", KEY),
+                ("GOOGLE_VERTEX_PROJECT", "invalid path"),
+            ],
+        ),
+        ("missing-project", &[]),
+        ("missing-token", &[("GOOGLE_CLOUD_PROJECT", PROJECT)]),
+    ];
+    for &(case, variables) in cases {
+        assert_child(case, child(case).envs(variables.iter().copied()));
+    }
+    #[cfg(any(unix, windows))]
+    assert_child(
+        "non-unicode",
+        child("non-unicode").env("GOOGLE_VERTEX_API_KEY", invalid_unicode()),
+    );
+}
+
+fn assert_child(case: &str, command: &mut Command) {
+    let result = command.output().unwrap();
+    assert!(
+        result.status.success(),
+        "{case}: {}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+}
+
+#[cfg(windows)]
+fn invalid_unicode() -> OsString {
+    use std::os::windows::ffi::OsStringExt;
+    OsString::from_wide(&[0xd800])
+}
+
+#[cfg(unix)]
+fn invalid_unicode() -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(vec![0xff])
+}
+
+#[test]
+fn native_thought_replay_matches_platform_project_and_location() {
+    use siumai_protocol_gemini::generate_content::{
+        GenerateContentLanguageConfig, decode_language_response, encode_language_request,
+    };
+
+    let developer =
+        crate::GeminiProvider::builder(crate::GeminiCredential::api_key("developer-test-key"))
+            .build()
+            .unwrap()
+            .generate_content(FUTURE_MODEL)
+            .unwrap();
+    let vertex = standard(PROJECT, REGION)
+        .build()
+        .unwrap()
+        .language(FUTURE_MODEL)
+        .unwrap();
+    let same_project = standard(PROJECT, REGION)
+        .build()
+        .unwrap()
+        .language(FUTURE_MODEL)
+        .unwrap();
+    let other_project = standard("other-project", REGION)
+        .build()
+        .unwrap()
+        .language(FUTURE_MODEL)
+        .unwrap();
+    let other_region = standard(PROJECT, "global")
+        .build()
+        .unwrap()
+        .language(FUTURE_MODEL)
+        .unwrap();
+    let express = || {
+        VertexGeminiProvider::builder()
+            .with_express_api_key(KEY)
+            .build()
+            .unwrap()
+            .language(FUTURE_MODEL)
+            .unwrap()
+    };
+    let express_a = express();
+    let express_clone = express_a.clone();
+    let express_b = express();
+    let custom = |label: &str| {
+        VertexGeminiProvider::builder()
+            .with_endpoint(
+                EndpointConfig::public_custom(
+                    "https://vertex.example.invalid/v1/publishers/google",
+                )
+                .unwrap(),
+            )
+            .with_auth(Arc::new(NoAuth))
+            .with_replay_domain(custom_replay(label))
+            .build()
+            .unwrap()
+            .language(FUTURE_MODEL)
+            .unwrap()
+    };
+    let custom_a = custom("account-a");
+    let custom_b = custom("account-b");
+
+    let response = generated_response(
+        json!([{"text": "signed", "thought": true, "thoughtSignature": "c2ln"}]),
+    )
+    .to_string();
+    let replay_from = |source: &VertexGeminiLanguageModel| {
+        let message = decode_language_response(
+            response.as_bytes(),
+            source.descriptor().scope(),
+            source.model_id(),
+        )
+        .unwrap()
+        .into_result()
+        .unwrap()
+        .project_assistant_history()
+        .into_message()
+        .unwrap();
+        LanguageRequest::new(vec![
+            Message::user("begin"),
+            message,
+            Message::user("continue"),
+        ])
+    };
+    let encode = |request: &LanguageRequest, target: &VertexGeminiLanguageModel| {
+        encode_language_request(
+            request,
+            target.model_id(),
+            target.descriptor().scope(),
+            &GenerateContentLanguageConfig::new(),
+        )
+    };
+    let vertex_history = replay_from(&vertex);
+    assert_eq!(
+        encode(&vertex_history, &same_project).unwrap()["contents"][1]["parts"][0]["thoughtSignature"],
+        "c2ln"
+    );
+    assert!(encode(&replay_from(&express_a), &express_clone).is_ok());
+    for (request, target) in [
+        (&vertex_history, &developer),
+        (&vertex_history, &other_project),
+        (&vertex_history, &other_region),
+        (&vertex_history, &express_a),
+        (&vertex_history, &custom_a),
+        (&replay_from(&developer), &vertex),
+        (&replay_from(&express_a), &express_b),
+        (&replay_from(&custom_a), &custom_b),
+    ] {
+        assert_eq!(
+            encode(request, target).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+}
+
+fn generated_response(parts: Value) -> Value {
+    json!({
+        "responseId": "vertex-response",
+        "candidates": [{"index": 0, "content": {"role": "model", "parts": parts}, "finishReason": "STOP"}]
+    })
+}
+
+fn tool_schema() -> Value {
+    json!({"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]})
+}
+
+fn lookup_tool() -> ToolSpec {
+    ToolSpec::new(
+        "lookup",
+        Some("Find an item by key".to_owned()),
+        tool_schema(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn generate_uses_vertex_publisher_wire_for_media_and_function_tools() {
+    let mut server = Server::new_async().await;
+    let mock = server.mock("POST", format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str())
+        .match_header("authorization", "Bearer test-vertex-bearer")
+        .match_header("x-goog-api-key", Matcher::Missing)
+        .match_header("accept", "application/json")
+        .match_body(Matcher::Json(json!({
+            "contents": [{"role": "user", "parts": [
+                {"text": "look up this image"},
+                {"inlineData": {"mimeType": "image/png", "data": "aW1hZ2U="}}
+            ]}],
+            "tools": [{"functionDeclarations": [{
+                "name": "lookup",
+                "description": "Find an item by key",
+                "parametersJsonSchema": tool_schema(),
+            }]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup"]}}
+        })))
+        .with_status(200).with_header("content-type", "application/json")
+        .with_header("x-goog-request-id", "vertex-http-request")
+        .with_body(generated_response(json!([
+            {"functionCall": {"id": "call-1", "name": "lookup", "args": {"key": "image"}}, "thoughtSignature": "c2ln"}
+        ])).to_string())
+        .create_async().await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider
+        .registration()
+        .language_model(ModelId::new(FUTURE_MODEL).unwrap())
+        .unwrap();
+    let request = LanguageRequest::new(vec![
+        Message::user_parts([
+            ContentPart::text("look up this image"),
+            ContentPart::image_bytes("image/png", "image"),
+        ])
+        .unwrap(),
+    ])
+    .with_tools([lookup_tool()])
+    .with_tool_choice(ToolChoice::Named {
+        name: "lookup".to_owned(),
+    });
+    let response = model
+        .generate(request, CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        response.termination(),
+        &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+    );
+    assert!(response.content().iter().any(|part| matches!(part, ContentPart::ToolCall(call)
+        if call.id() == "call-1" && call.name() == "lookup" && call.arguments() == &json!({"key": "image"}))));
+    assert!(
+        response
+            .content()
+            .iter()
+            .any(|part| matches!(part, ContentPart::ProviderOpaque(item)
+        if item.provenance().matches_replay_target(model.descriptor().scope())))
+    );
+    assert_eq!(
+        response.provider_metadata()["google.request_id"],
+        "vertex-http-request"
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn structured_output_and_thinking_preserve_tool_suppression() {
+    let mut server = Server::new_async().await;
+    let schema =
+        json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
+    let mock = server
+        .mock(
+            "POST",
+            format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
+        )
+        .match_header("authorization", "Bearer test-vertex-bearer")
+        .match_body(Matcher::Json(json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {
+                "topK": 20,
+                "thinkingConfig": {"includeThoughts": true, "thinkingLevel": "LOW"},
+                "responseFormat": [{"text": {"mimeType": "APPLICATION_JSON", "schema": schema}}],
+            },
+        })))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(generated_response(json!([{"text": "{\"ok\":true}"}])).to_string())
+        .create_async()
+        .await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider.language(FUTURE_MODEL).unwrap();
+    let settings = VertexGeminiGenerateContentOptions::new()
+        .with_top_k(20)
+        .with_thinking(GeminiGenerateContentThinking::new().with_include_thoughts(true));
+    assert!(model.supports_tool_suppression());
+    assert!(
+        CallOptions::default()
+            .with_provider_options_for(&model, &crate::GeminiGenerateContentOptions::new())
+            .is_err()
+    );
+    let options = CallOptions::default().with_tools_disabled(true)
+        .with_provider_options_for(&model, &settings).unwrap()
+        .with_raw_provider_options_for(&model, json!({"tools": [{"googleSearch": {}}], "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}})).unwrap();
+    let request = LanguageRequest::new(vec![Message::user("hello")])
+        .with_reasoning(ReasoningEffort::Low)
+        .with_tools([lookup_tool()])
+        .with_tool_choice(ToolChoice::Named {
+            name: "lookup".to_owned(),
+        })
+        .with_structured_output(StructuredOutputSpec {
+            name: "example".to_owned(),
+            description: None,
+            schema,
+            strict: true,
+        });
+    let response = model.generate(request, options).await.unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("{\"ok\":true}"));
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn xhigh_thinking_uses_the_vertex_wire_and_preserves_conflict_validation() {
+    let mut server = Server::new_async().await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider.language(FUTURE_MODEL).unwrap();
+    let mock = server
+        .mock(
+            "POST",
+            format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
+        )
+        .match_body(Matcher::Json(json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "XHIGH"}},
+        })))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(generated_response(json!([{"text": "hello"}])).to_string())
+        .create_async()
+        .await;
+    let request =
+        LanguageRequest::new(vec![Message::user("hello")]).with_reasoning(ReasoningEffort::XHigh);
+    let settings = VertexGeminiGenerateContentOptions::new()
+        .with_thinking(GeminiGenerateContentThinking::new().with_include_thoughts(true));
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &settings)
+        .unwrap();
+    model.generate(request.clone(), call).await.unwrap();
+
+    let conflicting = VertexGeminiGenerateContentOptions::new()
+        .with_thinking(GeminiGenerateContentThinking::new().with_budget(100));
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &conflicting)
+        .unwrap();
+    assert_eq!(
+        model.generate(request, call).await.unwrap_err().kind(),
+        ErrorKind::Configuration
+    );
+    assert_eq!(
+        model
+            .generate(
+                LanguageRequest::new(vec![Message::user("hello")])
+                    .with_reasoning(ReasoningEffort::Max),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+    mock.assert_async().await;
+}
+
+struct CountingTokenSource(AtomicUsize);
+
+#[async_trait]
+impl VertexGeminiTokenSource for CountingTokenSource {
+    async fn token(&self) -> Result<VertexGeminiAccessToken, Error> {
+        let call = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        VertexGeminiAccessToken::new(format!("dynamic-token-{call}")).map_err(|source| {
+            Error::new(ErrorKind::Authentication, "invalid test token").with_source(source)
+        })
+    }
+}
+
+#[tokio::test]
+async fn streaming_resolves_dynamic_auth_and_settles_after_trailing_usage() {
+    let mut server = Server::new_async().await;
+    let source = Arc::new(CountingTokenSource(AtomicUsize::new(0)));
+    let official = VertexGeminiProvider::builder()
+        .with_project_location(PROJECT, REGION)
+        .with_token_source(source.clone())
+        .build()
+        .unwrap();
+    let _ = official
+        .registration()
+        .language_model(ModelId::new(FUTURE_MODEL).unwrap())
+        .unwrap();
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::dynamic(source.clone()),
+    );
+    let model = provider.language(FUTURE_MODEL).unwrap();
+    assert_eq!(source.0.load(Ordering::SeqCst), 0);
+    let frames = [
+        json!({"responseId": "stream-1", "candidates": [{"index": 0, "content": {"role": "model", "parts": [
+            {"text": "reasoning", "thought": true, "thoughtSignature": "c2ln"}
+        ]}}]}),
+        json!({"responseId": "stream-1", "candidates": [{"index": 0, "finishReason": "STOP", "content": {"role": "model", "parts": [
+            {"text": "hello"}, {"functionCall": {"id": "lookup-1", "name": "lookup", "args": {"key": "a"}}}
+        ]}}]}),
+        json!({"responseId": "stream-1", "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2, "thoughtsTokenCount": 3, "totalTokenCount": 10}}),
+    ];
+    let mock = server
+        .mock(
+            "POST",
+            format!("{PUBLISHER}/models/{FUTURE_MODEL}:streamGenerateContent").as_str(),
+        )
+        .match_query("alt=sse")
+        .match_header("accept", "text/event-stream")
+        .match_header("authorization", "Bearer dynamic-token-1")
+        .match_body(Matcher::PartialJson(
+            json!({"tools": [{"functionDeclarations": [{"name": "lookup"}]}]}),
+        ))
+        .with_status(200)
+        .with_header("content-type", "text/event-stream")
+        .with_body(
+            frames
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n"))
+                .collect::<String>(),
+        )
+        .create_async()
+        .await;
+    let request = LanguageRequest::new(vec![Message::user("hello")]).with_tools([lookup_tool()]);
+    let settings = VertexGeminiGenerateContentOptions::new()
+        .with_thinking(GeminiGenerateContentThinking::new().with_include_thoughts(true));
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &settings)
+        .unwrap();
+    let events = model
+        .stream(request, call)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(source.0.load(Ordering::SeqCst), 1);
+    assert!(events.iter().any(
+        |event| matches!(event, LanguageStreamEvent::TextDelta { delta, .. } if delta == "hello")
+    ));
+    assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::ReasoningDelta { delta, .. } if delta == "reasoning")));
+    assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::ToolCall(call) if call.id() == "lookup-1" && call.arguments() == &json!({"key": "a"}))));
+    assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::Usage(update) if update.usage.total_tokens == UsageValue::Known(10))));
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(LanguageStreamEvent::terminal)
+            .count(),
+        1
+    );
+    let Some(StreamTerminal::Completed { response }) =
+        events.last().and_then(LanguageStreamEvent::terminal)
+    else {
+        panic!("expected a completed Vertex stream, got {events:?}");
+    };
+    assert_eq!(response.output_text().as_deref(), Some("hello"));
+    assert_eq!(
+        response.termination(),
+        &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+    );
+    assert_eq!(response.usage().input_tokens, UsageValue::Known(5));
+    assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(3));
+    assert_eq!(response.usage().total_tokens, UsageValue::Known(10));
+    mock.assert_async().await;
+
+    let direct = server
+        .mock(
+            "POST",
+            format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
+        )
+        .match_header("authorization", "Bearer dynamic-token-2")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(generated_response(json!([{"text": "again"}])).to_string())
+        .create_async()
+        .await;
+    let response = model
+        .generate(
+            LanguageRequest::new(vec![Message::user("hello again")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("again"));
+    assert_eq!(source.0.load(Ordering::SeqCst), 2);
+    direct.assert_async().await;
+}
+
+struct FailingTokenSource;
+
+#[async_trait]
+impl VertexGeminiTokenSource for FailingTokenSource {
+    async fn token(&self) -> Result<VertexGeminiAccessToken, Error> {
+        Err(Error::new(
+            ErrorKind::Authentication,
+            "canary-dynamic-credential",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn dynamic_auth_failure_is_sanitized_before_submission() {
+    let mut server = Server::new_async().await;
+    let mock = server
+        .mock(
+            "POST",
+            format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
+        )
+        .expect(0)
+        .create_async()
+        .await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::dynamic(Arc::new(FailingTokenSource)),
+    );
+    let error = provider
+        .language(FUTURE_MODEL)
+        .unwrap()
+        .generate(
+            LanguageRequest::new(vec![Message::user("hello")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Authentication);
+    assert!(error.sensitive_source().is_some());
+    for diagnostic in [
+        format!("{error:?}"),
+        error.to_string(),
+        serde_json::to_string(error.error()).unwrap(),
+    ] {
+        assert!(!diagnostic.contains("canary-dynamic-credential"));
+    }
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn streaming_distinguishes_setup_failure_from_unexpected_eof() {
+    let mut server = Server::new_async().await;
+    let target = format!("{PUBLISHER}/models/{FUTURE_MODEL}:streamGenerateContent");
+    let setup_failure = server
+        .mock("POST", target.as_str())
+        .match_query("alt=sse")
+        .match_body(Matcher::Json(json!({
+            "contents": [{"role": "user", "parts": [{"text": "forbidden"}]}],
+        })))
+        .with_status(403)
+        .with_header("content-type", "application/json")
+        .with_body("private-error-body")
+        .create_async()
+        .await;
+    let unfinished = server
+        .mock("POST", target.as_str())
+        .match_query("alt=sse")
+        .match_body(Matcher::Json(json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+        })))
+        .with_status(200)
+        .with_header("content-type", "text/event-stream")
+        .with_body(format!(
+            "data: {}\n\n",
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "partial"}]}}]})
+        ))
+        .create_async()
+        .await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider.language(FUTURE_MODEL).unwrap();
+    let error = model
+        .stream(
+            LanguageRequest::new(vec![Message::user("forbidden")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Authorization);
+    assert!(!format!("{error:?}").contains("private-error-body"));
+    let events = model
+        .stream(
+            LanguageRequest::new(vec![Message::user("hello")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(LanguageStreamEvent::terminal)
+            .count(),
+        1
+    );
+    let Some(StreamTerminal::Failed { error, partial }) =
+        events.last().and_then(LanguageStreamEvent::terminal)
+    else {
+        panic!("expected a failed terminal for an unfinished Vertex stream");
+    };
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(
+        partial
+            .as_ref()
+            .and_then(|output| output.output_text())
+            .as_deref(),
+        Some("partial")
+    );
+    setup_failure.assert_async().await;
+    unfinished.assert_async().await;
+}
+
+#[tokio::test]
+async fn express_generation_uses_publisher_path_and_key_header() {
+    let mut server = Server::new_async().await;
+    let mock = server
+        .mock(
+            "POST",
+            format!("{EXPRESS_PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
+        )
+        .match_header("x-goog-api-key", KEY)
+        .match_header("authorization", Matcher::Missing)
+        .match_body(Matcher::Json(
+            json!({"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(generated_response(json!([{"text": "express"}])).to_string())
+        .create_async()
+        .await;
+    let provider = local_provider(
+        &server,
+        EXPRESS_PUBLISHER,
+        VertexGeminiCredential::express_api_key(KEY),
+    );
+    let response = provider
+        .language(FUTURE_MODEL)
+        .unwrap()
+        .generate(
+            LanguageRequest::new(vec![Message::user("hello")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("express"));
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn vertex_text_embedding_uses_predict_and_preserves_input_usage() {
+    let mut server = Server::new_async().await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider
+        .registration()
+        .embedding_model(ModelId::new(FUTURE_MODEL).unwrap())
+        .unwrap();
+    let request = EmbeddingRequest::new(["first", "second"])
+        .unwrap()
+        .with_dimensions(2)
+        .unwrap();
+    for (second_stats, usage) in [
+        (json!({"token_count": 3.0}), UsageValue::Known(10)),
+        (Value::Null, UsageValue::Unknown),
+    ] {
+        let mock = server.mock("POST", format!("{PUBLISHER}/models/{FUTURE_MODEL}:predict").as_str())
+            .match_header("authorization", "Bearer test-vertex-bearer")
+            .match_body(Matcher::Json(json!({"instances": [{"content": "first"}, {"content": "second"}],
+                "parameters": {"autoTruncate": false, "outputDimensionality": 2}})))
+            .with_status(200).with_header("content-type", "application/json").with_header("x-request-id", "embed-1")
+            .with_body(json!({"predictions": [
+                {"embeddings": {"values": [0.25, -0.5], "statistics": {"token_count": 7, "truncated": false}}},
+                {"embeddings": {"values": [-0.75, 1.0], "statistics": second_stats}},
+            ]}).to_string())
+            .create_async().await;
+        let response = model
+            .embed(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.embeddings, [vec![0.25, -0.5], vec![-0.75, 1.0]]);
+        assert_eq!(response.metadata.request_id.as_deref(), Some("embed-1"));
+        assert_eq!(response.usage.input_tokens, usage);
+        mock.assert_async().await;
+    }
+    let known = provider.embedding(crate::GEMINI_EMBEDDING_001).unwrap();
+    assert_eq!(known.limits().max_inputs, Some(1));
+    assert_eq!(
+        known
+            .embed(request, CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+}
+
+#[tokio::test]
+async fn vertex_embedding_rejects_truncated_or_invalid_predictions() {
+    let mut server = Server::new_async().await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider.embedding(FUTURE_MODEL).unwrap();
+    let request = EmbeddingRequest::single("hello").unwrap();
+    assert_eq!(
+        model
+            .embed(
+                request.clone().with_dimensions(u32::MAX).unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let target = format!("{PUBLISHER}/models/{FUTURE_MODEL}:predict");
+    for statistics in [
+        json!({"token_count": 3, "truncated": true}),
+        json!({"token_count": -1}),
+        json!({"token_count": 2.5}),
+    ] {
+        let mock = server
+            .mock("POST", target.as_str())
+            .match_body(Matcher::Json(json!({
+                "instances": [{"content": "hello"}],
+                "parameters": {"autoTruncate": false},
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(json!({"predictions": [{"embeddings": {"values": [0.25], "statistics": statistics}}]}).to_string())
+            .create_async()
+            .await;
+        let error = model
+            .embed(request.clone(), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn vertex_imagen_uses_predict_and_decodes_inline_images_in_order() {
+    let mut server = Server::new_async().await;
+    let model_id = "imagen-4.0-generate-001";
+    let mock = server.mock("POST", format!("{PUBLISHER}/models/{model_id}:predict").as_str())
+        .match_header("authorization", "Bearer test-vertex-bearer")
+        .match_body(Matcher::Json(json!({
+            "instances": [{"prompt": "a snowy mountain"}],
+            "parameters": {"sampleCount": 2, "outputOptions": {"mimeType": "image/png"}},
+        })))
+        .with_status(200).with_header("content-type", "application/json")
+        .with_header("x-goog-request-id", "image-1")
+        .with_body(json!({"predictions": [
+            {"bytesBase64Encoded": "Zmlyc3Q=", "mimeType": "image/png"},
+            {"bytesBase64Encoded": "c2Vjb25k", "mimeType": "image/png", "prompt": "a snowy peak"},
+        ]}).to_string()).create_async().await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider
+        .registration()
+        .image_model(ModelId::new(model_id).unwrap())
+        .unwrap();
+    let request = ImageRequest::new("a snowy mountain")
+        .unwrap()
+        .with_count(2)
+        .unwrap()
+        .with_format("png")
+        .unwrap();
+    let response = model
+        .generate_image(request, CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(response.images[0].data, MediaData::Bytes("first".into()));
+    assert_eq!(response.images[1].data, MediaData::Bytes("second".into()));
+    assert_eq!(response.images[1].media_type, "image/png");
+    assert_eq!(
+        response.images[1].revised_prompt.as_deref(),
+        Some("a snowy peak")
+    );
+    assert_eq!(response.metadata.request_id.as_deref(), Some("image-1"));
+    assert_eq!(response.usage.input_tokens, UsageValue::Unknown);
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn vertex_imagen_validates_output_count_format_and_prediction_data() {
+    let mut server = Server::new_async().await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider.image(FUTURE_MODEL).unwrap();
+    let request = ImageRequest::new("a snowy mountain").unwrap();
+    for (invalid, kind) in [
+        (
+            request.clone().with_count(5).unwrap(),
+            ErrorKind::LimitExceeded,
+        ),
+        (
+            request.clone().with_format("gif").unwrap(),
+            ErrorKind::Unsupported,
+        ),
+        (
+            request.clone().with_size(1024, 1024).unwrap(),
+            ErrorKind::Unsupported,
+        ),
+    ] {
+        let error = model
+            .generate_image(invalid, CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), kind);
+    }
+    let request = request.with_count(2).unwrap().with_format("jpeg").unwrap();
+    let target = format!("{PUBLISHER}/models/{FUTURE_MODEL}:predict");
+    for (predictions, kind) in [
+        (
+            json!([
+                {"bytesBase64Encoded": "aW1hZ2U=", "mimeType": "image/jpeg"},
+                {"raiFilteredReason": "filtered"},
+            ]),
+            ErrorKind::PartialResult,
+        ),
+        (
+            json!([{"bytesBase64Encoded": "invalid-canary-data!", "mimeType": "image/jpeg"}]),
+            ErrorKind::ProtocolViolation,
+        ),
+        (
+            json!([{"bytesBase64Encoded": "aW1hZ2U=", "mimeType": "image/png"}]),
+            ErrorKind::ProtocolViolation,
+        ),
+    ] {
+        let mock = server
+            .mock("POST", target.as_str())
+            .match_body(Matcher::Json(json!({
+                "instances": [{"prompt": "a snowy mountain"}],
+                "parameters": {"sampleCount": 2, "outputOptions": {"mimeType": "image/jpeg"}},
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(json!({"predictions": predictions}).to_string())
+            .create_async()
+            .await;
+        let error = model
+            .generate_image(request.clone(), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), kind);
+        if kind == ErrorKind::PartialResult {
+            assert_eq!(
+                error.detail(),
+                Some(&ErrorDetail::PartialResult {
+                    resource: ResourceKind::ImageOutputs,
+                    expected: 2,
+                    actual: 1,
+                })
+            );
+        }
+        assert!(!format!("{error:?} {error}").contains("invalid-canary-data"));
+        mock.assert_async().await;
+    }
+}

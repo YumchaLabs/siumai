@@ -37,6 +37,7 @@ urlencoding.workspace = true
 
 [features]
 default = []
+vertex = []
 
 [dev-dependencies]
 mockito.workspace = true
