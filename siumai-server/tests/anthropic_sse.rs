@@ -322,3 +322,149 @@ async fn axum_messages_helpers_emit_safe_headers_bounded_json_and_named_sse() {
         "api_error"
     );
 }
+
+#[test]
+fn messages_request_decodes_at_the_server_body_limit() {
+    use siumai_core::Message;
+    use siumai_server::{
+        DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecodedMessagesRequest, decode_anthropic_messages_request,
+    };
+
+    let mut body = br#"{
+        "model":"public-model", "max_tokens":64, "stream":true,
+        "messages":[{"role":"user","content":"Hello"}]
+    }"#
+    .to_vec();
+    body.resize(DEFAULT_REQUEST_BODY_LIMIT_BYTES, b' ');
+    let decoded: DecodedMessagesRequest = decode_anthropic_messages_request(&body).unwrap();
+    assert_eq!(decoded.model.as_str(), "public-model");
+    assert_eq!(decoded.max_tokens, 64);
+    assert!(decoded.stream);
+    assert_eq!(decoded.request.messages, [Message::user("Hello")]);
+
+    body.push(b' ');
+    assert_eq!(
+        decode_anthropic_messages_request(&body).unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
+}
+
+#[tokio::test]
+async fn explicit_cross_protocol_mode_omits_unsigned_reasoning_from_json_and_sse() {
+    use siumai_server::{
+        MessagesProjectionMode, encode_language_response_as_anthropic_json_with_mode,
+        encode_language_stream_as_anthropic_sse_with_mode,
+    };
+
+    let terminal = response(
+        vec![
+            ContentPart::Reasoning {
+                text: "Unsigned thought".into(),
+            },
+            ContentPart::text("Visible"),
+        ],
+        LanguageCompletionReason::Stop,
+    );
+    let json_error = encode_language_response_as_anthropic_json_with_mode(
+        &terminal,
+        "public-model",
+        MessagesProjectionMode::Strict,
+    )
+    .unwrap_err();
+    assert_eq!(json_error.kind(), ErrorKind::Unsupported);
+    let value = encode_language_response_as_anthropic_json_with_mode(
+        &terminal,
+        "public-model",
+        MessagesProjectionMode::CrossProtocol,
+    )
+    .unwrap();
+    assert_eq!(value["content"], json!([{"type":"text","text":"Visible"}]));
+
+    for mode in [
+        MessagesProjectionMode::Strict,
+        MessagesProjectionMode::CrossProtocol,
+    ] {
+        let events = vec![
+            LanguageStreamEvent::ReasoningStart {
+                id: "thought".into(),
+            },
+            LanguageStreamEvent::ReasoningDelta {
+                id: "thought".into(),
+                delta: "Unsigned thought".into(),
+            },
+            LanguageStreamEvent::ReasoningEnd {
+                id: "thought".into(),
+            },
+            complete(terminal.clone()),
+        ];
+        let frames =
+            encode_language_stream_as_anthropic_sse_with_mode(source(events), "public-model", mode)
+                .try_collect::<Vec<_>>()
+                .await;
+        if mode == MessagesProjectionMode::Strict {
+            assert_eq!(frames.unwrap_err().kind(), ErrorKind::Unsupported);
+        } else {
+            let chunks: Vec<_> = frames
+                .unwrap()
+                .iter()
+                .map(|frame| decode_frame(frame))
+                .collect();
+            assert!(
+                chunks
+                    .iter()
+                    .any(|chunk| chunk["delta"]["text"] == "Visible")
+            );
+            assert_eq!(chunks.last().unwrap()["type"], "message_stop");
+            assert!(!json!(chunks).to_string().contains("Unsigned thought"));
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn axum_messages_helpers_use_explicit_projection_mode() {
+    use axum::{body::to_bytes, http::StatusCode};
+    use siumai_server::{
+        MessagesProjectionMode, into_anthropic_messages_json_response_with_mode,
+        into_anthropic_messages_sse_response_with_mode,
+    };
+
+    let terminal = response(
+        vec![
+            ContentPart::Reasoning {
+                text: "Unsigned thought".into(),
+            },
+            ContentPart::text("Visible"),
+        ],
+        LanguageCompletionReason::Stop,
+    );
+    let strict = into_anthropic_messages_json_response_with_mode(
+        &terminal,
+        "public-model",
+        MessagesProjectionMode::Strict,
+    );
+    assert_eq!(strict.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(strict.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"type":"error","error":{"type":"api_error","message":"response could not be encoded"}})
+    );
+
+    let mode = MessagesProjectionMode::CrossProtocol;
+    let response = into_anthropic_messages_json_response_with_mode(&terminal, "public-model", mode);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["content"], json!([{"type":"text","text":"Visible"}]));
+
+    let response = into_anthropic_messages_sse_response_with_mode(
+        source(vec![complete(terminal)]),
+        "public-model",
+        mode,
+    );
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.contains("Visible"));
+    assert!(!body.contains("Unsigned thought"));
+    assert!(body.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+}

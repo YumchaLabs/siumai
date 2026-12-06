@@ -1,15 +1,43 @@
-//! Server projection for OpenAI Chat Completions SSE.
+//! Bounded gateway codecs for OpenAI Chat Completions.
 
-use std::pin::Pin;
+use std::{io, pin::Pin};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use siumai_core::{Error, LanguageStream, LanguageStreamEvent, ModelId, StreamTerminal};
-use siumai_protocol_openai::chat_completions::ChatCompletionsSseEncoder;
+use serde_json::Value;
+use siumai_core::{
+    Error, LanguageResponse, LanguageStream, LanguageStreamEvent, ModelId, StreamTerminal,
+};
+pub use siumai_protocol_openai::chat_completions::DecodedChatCompletionsRequest;
+use siumai_protocol_openai::chat_completions::{
+    ChatCompletionsSseEncoder, decode_chat_completions_request, encode_chat_completions_response,
+};
+
+use crate::protocol::{bounded_frame, bounded_json, check_request_body};
+
+const FRAME_LIMIT_MESSAGE: &str = "Chat Completions SSE frame exceeded the server byte limit";
+
+/// Decode a Chat Completions request under the server's default body byte limit.
+pub fn decode_openai_chat_request(body: &[u8]) -> Result<DecodedChatCompletionsRequest, Error> {
+    check_request_body(body)?;
+    decode_chat_completions_request(body)
+}
+
+/// Project a canonical response into bounded Chat Completions JSON using the public model ID.
+pub fn encode_language_response_as_openai_chat_json(
+    response: &LanguageResponse,
+    model: &str,
+) -> Result<Value, Error> {
+    bounded_json(
+        encode_chat_completions_response(response, model)?,
+        io::sink(),
+        "Chat Completions response exceeded the JSON byte limit",
+    )
+}
 
 /// Encode a canonical language stream using `model` as its public wire model ID.
 ///
-/// Each item is one complete SSE frame. The codec emits `[DONE]` on a
+/// Each item is one complete, bounded SSE frame. The codec emits `[DONE]` on a
 /// representable terminal event. Encoding and lifecycle errors terminate the
 /// stream with an error item.
 pub fn encode_language_stream_as_openai_sse(
@@ -36,7 +64,7 @@ pub fn encode_language_stream_as_openai_sse(
                     id,
                     model: Some(model.clone()),
                 })? {
-                    yield frame;
+                    yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
                 }
             }
             started = true;
@@ -68,7 +96,7 @@ pub fn encode_language_stream_as_openai_sse(
                 event => event,
             };
             for frame in encoder.encode(&event)? {
-                yield frame;
+                yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
             }
             if encoder.terminal_seen() {
                 break;
@@ -76,6 +104,15 @@ pub fn encode_language_stream_as_openai_sse(
         }
         encoder.finish()?;
     })
+}
+
+/// Turn a canonical response into bounded Chat Completions JSON for Axum.
+#[cfg(feature = "axum")]
+pub fn into_openai_chat_json_response(
+    response: &LanguageResponse,
+    model: &str,
+) -> axum::response::Response {
+    crate::axum::openai_json_response(encode_chat_completions_response(response, model))
 }
 
 /// Turn a canonical model stream into an Axum Chat Completions SSE response.

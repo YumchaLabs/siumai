@@ -13,6 +13,8 @@ use super::response::apply_gateway_headers;
 
 #[cfg(any(
     feature = "anthropic-sse",
+    feature = "gemini-sse",
+    feature = "openai-responses-sse",
     feature = "openai-sse",
     feature = "ui-stream"
 ))]
@@ -26,6 +28,38 @@ pub(crate) fn data_sse_response(body: Body) -> Response {
         HeaderValue::from_static("text/event-stream; charset=utf-8"),
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+#[cfg(any(feature = "gemini-sse", feature = "openai-responses-sse"))]
+pub(crate) fn protocol_sse_response(
+    mut frames: impl Stream<Item = Result<axum::body::Bytes, siumai_core::Error>>
+    + Send
+    + Unpin
+    + 'static,
+    error_frame: fn(u64, siumai_core::ErrorKind) -> axum::body::Bytes,
+) -> Response {
+    use axum::http::header::{HeaderValue, X_CONTENT_TYPE_OPTIONS};
+
+    let downstream = async_stream::stream! {
+        let mut sequence = 0;
+        while let Some(item) = frames.next().await {
+            match item {
+                Ok(frame) => {
+                    yield Ok::<_, Infallible>(frame);
+                    sequence += 1;
+                }
+                Err(error) => {
+                    yield Ok(error_frame(sequence, error.kind()));
+                    break;
+                }
+            }
+        }
+    };
+    let mut response = data_sse_response(Body::from_stream(downstream));
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     response
 }
 

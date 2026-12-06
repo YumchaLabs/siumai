@@ -124,7 +124,7 @@ async fn openai_error_frames_redact_provider_diagnostics() {
     assert_eq!(
         decode_frame(&frames[1]),
         json!({"error": {
-            "message": "language stream failed", "type": "stream_error", "code": "provider_error",
+            "message": "upstream generation failed", "type": "stream_error", "code": "provider_error",
         }})
     );
     assert_eq!(frames[2], &b"data: [DONE]\n\n"[..]);
@@ -163,7 +163,7 @@ async fn openai_sse_emits_error_and_done_when_failing_or_cancelling_after_text_d
     assert_eq!(
         decode_frame(&frames[2]),
         json!({"error": {
-            "message": "language stream failed", "type": "stream_error", "code": "unavailable",
+            "message": "upstream generation failed", "type": "stream_error", "code": "unavailable",
         }})
     );
     assert_eq!(frames[3], &b"data: [DONE]\n\n"[..]);
@@ -272,4 +272,121 @@ async fn axum_response_emits_codec_frames_and_done() {
     assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
     assert_eq!(chunks[1]["choices"][0]["delta"]["content"], "Hello");
     assert_eq!(chunks[2]["choices"][0]["finish_reason"], "stop");
+}
+
+#[test]
+fn chat_request_decodes_at_the_server_body_limit() {
+    use siumai_core::Message;
+    use siumai_server::{
+        DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecodedChatCompletionsRequest, decode_openai_chat_request,
+    };
+
+    let mut body = br#"{
+        "model":"public-model", "messages":[{"role":"user","content":"Hello"}],
+        "stream":true, "stream_options":{"include_usage":true}
+    }"#
+    .to_vec();
+    body.resize(DEFAULT_REQUEST_BODY_LIMIT_BYTES, b' ');
+    let decoded: DecodedChatCompletionsRequest = decode_openai_chat_request(&body).unwrap();
+    assert_eq!(decoded.model.as_str(), "public-model");
+    assert!(decoded.stream);
+    assert!(decoded.include_usage);
+    assert_eq!(decoded.request.messages, [Message::user("Hello")]);
+
+    body.push(b' ');
+    assert_eq!(
+        decode_openai_chat_request(&body).unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
+}
+
+fn text_response(text: String) -> LanguageResponse {
+    LanguageResponse::completed(
+        vec![siumai_core::ContentPart::text(text)],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap()
+    .with_id("chatcmpl-fixture")
+}
+
+#[test]
+fn chat_json_projects_text_and_rejects_oversized_encoded_output() {
+    use siumai_server::{
+        DEFAULT_JSON_RESPONSE_LIMIT_BYTES, encode_language_response_as_openai_chat_json,
+    };
+
+    let value = encode_language_response_as_openai_chat_json(
+        &text_response("Hello".into()),
+        "public-model",
+    )
+    .unwrap();
+    assert_eq!(value["model"], "public-model");
+    assert_eq!(value["choices"][0]["message"]["content"], "Hello");
+    assert_eq!(value["choices"][0]["finish_reason"], "stop");
+
+    let response = text_response("\0".repeat(DEFAULT_JSON_RESPONSE_LIMIT_BYTES / 6));
+    let error =
+        encode_language_response_as_openai_chat_json(&response, "public-model").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+}
+
+#[tokio::test]
+async fn chat_sse_caps_serialized_frames() {
+    let source = established_stream(Cancellation::new(), |_| {
+        stream::iter([
+            Ok(LanguageStreamEvent::TextStart { id: "text".into() }),
+            Ok(LanguageStreamEvent::TextDelta {
+                id: "text".into(),
+                delta: "\n".repeat(siumai_server::DEFAULT_SSE_EVENT_LIMIT_BYTES / 2),
+            }),
+        ])
+    });
+    let error = encode_language_stream_as_openai_sse(source, "public-model")
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+    assert_eq!(
+        error.message(),
+        "Chat Completions SSE frame exceeded the server byte limit"
+    );
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn axum_chat_json_sets_safe_headers_and_sanitizes_model_errors() {
+    use axum::{
+        body::to_bytes,
+        http::{StatusCode, header},
+    };
+    use siumai_server::into_openai_chat_json_response;
+
+    let terminal = text_response("Hello".into());
+    let response = into_openai_chat_json_response(&terminal, "public-model");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/json; charset=utf-8"
+    );
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store, no-cache, must-revalidate"
+    );
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["choices"][0]["message"]["content"], "Hello");
+
+    let response = into_openai_chat_json_response(&terminal, " PRIVATE_MODEL");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        value,
+        json!({"error":{"type":"invalid_request_error","message":"invalid public model ID"}})
+    );
 }
