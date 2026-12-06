@@ -1,6 +1,7 @@
 //! Deterministic, network-free models for tests. Cloning a mock shares its
-//! scripted turns and call history. The history retains the most recent 1,024
-//! requests, while the call count includes attempts that have aged out.
+//! scripted turns and call history. Each history retains up to 1,024 requests
+//! and 4 MiB of JSON-encoded request data by default. The call count includes
+//! all attempts, including requests that were too large to record or evicted.
 //!
 //! ```
 //! use siumai_core::{CallOptions, LanguageModel, LanguageRequest, Message};
@@ -20,29 +21,36 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, stream};
+use serde::Serialize;
 use serde_json::Value;
 
+use crate::json_budget::encoded_size;
 use crate::stream::{established_stream, replay_response_events};
 use crate::{
     CallOptions, ContentPart, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse,
-    Error, ImageArtifact, ImageLimits, ImageModel, ImageRequest, ImageResponse, LanguageCallError,
-    LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
-    LanguageStreamEvent, MediaData, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId,
-    ProviderId, RerankLimits, RerankModel, RerankRequest, RerankResponse, RerankResult,
-    SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, StreamTerminal, ToolCall,
-    TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse, Usage,
+    Error, ErrorKind, ImageArtifact, ImageLimits, ImageModel, ImageRequest, ImageResponse,
+    LanguageCallError, LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream, LanguageStreamEvent, MediaData, MessageRole, Model, ModelDescriptor,
+    ModelFamily, ModelId, ProviderId, RerankLimits, RerankModel, RerankRequest, RerankResponse,
+    RerankResult, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, StreamTerminal,
+    ToolCall, TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse,
+    Usage,
 };
 
 const MAX_RECORDED_CALLS: usize = 1_024;
+const DEFAULT_RECORDING_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 
 struct Script<Call, Turn> {
     turns: VecDeque<Turn>,
-    calls: VecDeque<Call>,
+    calls: VecDeque<(Call, usize)>,
     call_count: usize,
+    recording_byte_limit: usize,
+    recorded_bytes: usize,
 }
 
 impl<Call, Turn> Default for Script<Call, Turn> {
@@ -51,22 +59,69 @@ impl<Call, Turn> Default for Script<Call, Turn> {
             turns: VecDeque::new(),
             calls: VecDeque::new(),
             call_count: 0,
+            recording_byte_limit: DEFAULT_RECORDING_BYTE_LIMIT,
+            recorded_bytes: 0,
         }
     }
 }
 
 impl<Call, Turn> Script<Call, Turn> {
-    fn record(&mut self, call: Call) {
+    fn record(&mut self, request: &impl Serialize, make_call: impl FnOnce() -> Call) {
         self.call_count = self.call_count.saturating_add(1);
-        if self.calls.len() == MAX_RECORDED_CALLS {
-            self.calls.pop_front();
+        let Some(bytes) = encoded_size(request, self.recording_byte_limit) else {
+            return;
+        };
+        while self.calls.len() >= MAX_RECORDED_CALLS
+            || self.recorded_bytes > self.recording_byte_limit - bytes
+        {
+            self.evict_oldest();
         }
-        self.calls.push_back(call);
+        self.calls.push_back((make_call(), bytes));
+        self.recorded_bytes += bytes;
+    }
+
+    fn set_recording_byte_limit(&mut self, maximum: usize) {
+        self.recording_byte_limit = maximum;
+        while self.recorded_bytes > maximum {
+            self.evict_oldest();
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some((_, bytes)) = self.calls.pop_front() {
+            self.recorded_bytes -= bytes;
+        }
+    }
+
+    fn recorded_calls(&self) -> impl Iterator<Item = &Call> {
+        self.calls.iter().map(|(call, _)| call)
+    }
+
+    fn reset_recordings(&mut self) {
+        self.calls.clear();
+        self.recorded_bytes = 0;
+        self.call_count = 0;
     }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn ensure_active(options: &CallOptions) -> Result<(), Error> {
+    if options.cancellation().is_cancelled() {
+        return Err(Error::cancelled("mock model call cancelled"));
+    }
+    if options
+        .deadline()
+        .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        return Err(Error::new(
+            ErrorKind::Timeout,
+            "mock model call deadline elapsed",
+        ));
+    }
+    Ok(())
 }
 
 fn mock_descriptor(family: ModelFamily) -> Arc<ModelDescriptor> {
@@ -322,15 +377,20 @@ impl MockLanguageModel {
         lock(&self.script).steps.call_count
     }
 
+    /// Set the retained request byte budget across clones. Zero disables recording.
+    pub fn with_recording_byte_limit(self, maximum: usize) -> Self {
+        lock(&self.script).steps.set_recording_byte_limit(maximum);
+        self
+    }
+
     pub fn recorded_calls(&self) -> Vec<RecordedCall> {
-        lock(&self.script).steps.calls.iter().cloned().collect()
+        lock(&self.script).steps.recorded_calls().cloned().collect()
     }
 
     pub fn recorded_requests(&self) -> Vec<LanguageRequest> {
         lock(&self.script)
             .steps
-            .calls
-            .iter()
+            .recorded_calls()
             .map(|call| call.request.clone())
             .collect()
     }
@@ -340,14 +400,13 @@ impl MockLanguageModel {
             .steps
             .calls
             .back()
-            .map(|call| call.request.clone())
+            .map(|(call, _)| call.request.clone())
     }
 
     pub fn recorded_tools_disabled(&self) -> Vec<bool> {
         lock(&self.script)
             .steps
-            .calls
-            .iter()
+            .recorded_calls()
             .map(|call| call.tools_disabled)
             .collect()
     }
@@ -358,9 +417,7 @@ impl MockLanguageModel {
 
     /// Clear the retained calls and reset the count across all clones.
     pub fn reset_recordings(&self) {
-        let mut script = lock(&self.script);
-        script.steps.calls.clear();
-        script.steps.call_count = 0;
+        lock(&self.script).steps.reset_recordings();
     }
 
     fn with_completion(self, content: Vec<ContentPart>, reason: LanguageCompletionReason) -> Self {
@@ -375,26 +432,27 @@ impl MockLanguageModel {
     fn start_turn(
         &self,
         request: &LanguageRequest,
-        options: &CallOptions,
+        options: CallOptions,
         is_stream: bool,
     ) -> Result<LanguageTurnOutput, LanguageCallError> {
-        let call = RecordedCall {
-            request: request.clone(),
-            tools_disabled: options.tools_disabled(),
-            is_stream,
-            has_deadline: options.deadline().is_some() || options.timeout().is_some(),
-        };
-        let turn = {
+        let tools_disabled = options.tools_disabled();
+        let has_deadline = options.deadline().is_some() || options.timeout().is_some();
+        let options = options.resolve_deadline();
+        let (turn, options) = {
             let mut script = lock(&self.script);
-            script.steps.record(call);
+            script.steps.record(request, || RecordedCall {
+                request: request.clone(),
+                tools_disabled,
+                is_stream,
+                has_deadline,
+            });
+            let options = options.map_err(Error::from)?;
+            ensure_active(&options)?;
             if self.invalid_provider || self.invalid_model || self.family() != ModelFamily::Language
             {
                 return Err(Error::invalid_input("invalid mock language model descriptor").into());
             }
-            if !is_stream && options.cancellation().is_cancelled() {
-                return Err(Error::cancelled("mock language call cancelled").into());
-            }
-            script.steps.turns.pop_front()
+            (script.steps.turns.pop_front(), options)
         };
 
         let Some(turn) = turn else {
@@ -402,7 +460,8 @@ impl MockLanguageModel {
                 .handler
                 .as_ref()
                 .ok_or_else(|| Error::invalid_input("mock language model script exhausted"))?;
-            return handler(request, options)
+            ensure_active(&options)?;
+            return handler(request, &options)
                 .map(|response| LanguageTurnOutput::Response(Box::new(response), None));
         };
         let model = self.model_id();
@@ -508,7 +567,7 @@ impl LanguageModel for MockLanguageModel {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageResponse, LanguageCallError> {
-        let mut stream = match self.start_turn(&request, &options, false)? {
+        let mut stream = match self.start_turn(&request, options, false)? {
             LanguageTurnOutput::Response(response, _) => return Ok(*response),
             LanguageTurnOutput::Stream(stream) => stream,
         };
@@ -537,11 +596,13 @@ impl LanguageModel for MockLanguageModel {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageStream, Error> {
-        match self.start_turn(&request, &options, true)? {
-            LanguageTurnOutput::Response(response, chunks) => Ok(established_stream(
-                options.cancellation().clone(),
-                move |_| replay_response_events(*response, chunks, true),
-            )),
+        let cancellation = options.cancellation().clone();
+        match self.start_turn(&request, options, true)? {
+            LanguageTurnOutput::Response(response, chunks) => {
+                Ok(established_stream(cancellation, move |_| {
+                    replay_response_events(*response, chunks, true)
+                }))
+            }
             LanguageTurnOutput::Stream(stream) => Ok(stream),
         }
     }
@@ -588,8 +649,14 @@ macro_rules! mock_family {
                 lock(&self.script).call_count
             }
 
+            /// Set the retained request byte budget across clones. Zero disables recording.
+            pub fn with_recording_byte_limit(self, maximum: usize) -> Self {
+                lock(&self.script).set_recording_byte_limit(maximum);
+                self
+            }
+
             pub fn recorded_requests(&self) -> Vec<$request> {
-                lock(&self.script).calls.iter().cloned().collect()
+                lock(&self.script).recorded_calls().cloned().collect()
             }
         }
 
@@ -631,14 +698,11 @@ macro_rules! mock_family {
                 request: $request,
                 options: CallOptions,
             ) -> Result<$response, Error> {
-                let validation = if options.cancellation().is_cancelled() {
-                    Err(Error::cancelled("mock model call cancelled"))
-                } else {
-                    self.limits.validate(&request)
-                };
+                let options = options.resolve_deadline();
                 let mut script = lock(&self.script);
-                script.record(request);
-                validation?;
+                script.record(&request, || request.clone());
+                ensure_active(&options.map_err(Error::from)?)?;
+                self.limits.validate(&request)?;
                 script.turns.pop_front().unwrap_or_else(|| {
                     Err(Error::invalid_input(concat!(
                         "mock ",

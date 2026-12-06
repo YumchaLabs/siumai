@@ -149,7 +149,7 @@ impl LanguageStreamEvent {
     }
 }
 
-/// Whether a usage event replaces the latest per-call observation or adds to it.
+/// Whether a usage event reports cumulative counts or adds to the observed counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum UsageUpdateKind {
@@ -192,24 +192,8 @@ impl UsageUpdate {
 
     pub(crate) fn merge_token_counts(&self, current: &mut Usage) {
         match self.kind {
-            UsageUpdateKind::Snapshot => {
-                merge_usage_values(current, &self.usage, |existing, incoming| {
-                    match (existing.value(), incoming.value()) {
-                        (Some(left), Some(right)) => left.max(right).into(),
-                        (None, Some(_)) => incoming,
-                        (_, None) => existing,
-                    }
-                });
-            }
-            UsageUpdateKind::Delta => {
-                merge_usage_values(current, &self.usage, |existing, incoming| {
-                    match (existing.value(), incoming.value()) {
-                        (Some(left), Some(right)) => left.checked_add(right).into(),
-                        (None, Some(_)) => incoming,
-                        (_, None) => existing,
-                    }
-                });
-            }
+            UsageUpdateKind::Snapshot => current.reconcile_token_snapshot(&self.usage),
+            UsageUpdateKind::Delta => current.reconcile_token_delta(&self.usage),
         }
     }
 }
@@ -762,38 +746,6 @@ impl PartialObservation {
         self.has_usage = false;
         self.observed_text_bytes = 0;
     }
-}
-
-pub(crate) fn fill_unknown_token_counts(usage: &mut Usage, observed: &Usage) {
-    merge_usage_values(usage, observed, |reported, observed| {
-        if reported.is_unknown() {
-            observed
-        } else {
-            reported
-        }
-    });
-}
-
-fn merge_usage_values(
-    current: &mut Usage,
-    incoming: &Usage,
-    merge: impl Fn(crate::UsageValue, crate::UsageValue) -> crate::UsageValue,
-) {
-    current.input_tokens = merge(current.input_tokens, incoming.input_tokens);
-    current.output_tokens = merge(current.output_tokens, incoming.output_tokens);
-    current.total_tokens = merge(current.total_tokens, incoming.total_tokens);
-    current.reasoning_tokens = merge(current.reasoning_tokens, incoming.reasoning_tokens);
-    current.cache_read_tokens = merge(current.cache_read_tokens, incoming.cache_read_tokens);
-    current.cache_write_tokens = merge(current.cache_write_tokens, incoming.cache_write_tokens);
-    current.audio_input_tokens = merge(current.audio_input_tokens, incoming.audio_input_tokens);
-    current.audio_output_tokens = merge(current.audio_output_tokens, incoming.audio_output_tokens);
-    current.orchestration_tokens =
-        merge(current.orchestration_tokens, incoming.orchestration_tokens);
-    current.no_cache_input_tokens = merge(
-        current.no_cache_input_tokens,
-        incoming.no_cache_input_tokens,
-    );
-    current.text_output_tokens = merge(current.text_output_tokens, incoming.text_output_tokens);
 }
 
 #[cfg(test)]

@@ -302,6 +302,10 @@ impl LanguageResponse {
         &self.usage
     }
 
+    pub(crate) fn usage_mut(&mut self) -> &mut Usage {
+        &mut self.usage
+    }
+
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }

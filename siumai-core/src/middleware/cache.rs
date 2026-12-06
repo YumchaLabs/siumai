@@ -1,18 +1,19 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::RandomState};
 use std::fmt;
-use std::io::{self, Write};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::hash::BuildHasher;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::Value;
 
+use crate::json_budget::{BoundedWriter, encoded_size};
 use crate::stream::{established_stream, replay_response_events};
 use crate::{
     CallOptions, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
-    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, LanguageTermination,
-    MediaData, MessagePart, ModelDescriptor, StreamTerminal, ToolOutcome,
+    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent,
+    LanguageTermination, MediaData, MessagePart, StreamTerminal, ToolOutcome, Usage,
 };
 
 use super::{LanguageModelMiddleware, NextGenerate, NextStream, requires_uncached_response};
@@ -20,24 +21,47 @@ use super::{LanguageModelMiddleware, NextGenerate, NextStream, requires_uncached
 const MAX_CACHE_KEY_BYTES: usize = 64 * 1024;
 const MAX_INLINE_MEDIA_BYTES: usize = 8 * 1024;
 const MAX_CACHE_JSON_DEPTH: usize = 64;
+const DEFAULT_MAX_ENTRY_BYTES: usize = 1024 * 1024;
+const DEFAULT_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
-/// Storage for replayable language responses. Keys and responses can contain
-/// application data and should be handled with the same care as model inputs.
+// Configured-instance ordinals are unique within one process. Shared backends
+// may outlive that process or serve several processes at once.
+static PROCESS_CACHE_SCOPE: LazyLock<[u64; 2]> = LazyLock::new(|| {
+    let state = RandomState::new();
+    [state.hash_one(0_u8), state.hash_one(1_u8)]
+});
+
+/// Storage for replayable language responses. Middleware supplies namespaced
+/// digest keys. Responses may contain private application data.
 pub trait ResponseCache: Send + Sync {
     fn get(&self, key: &str) -> Option<LanguageResponse>;
     fn insert(&self, key: String, response: LanguageResponse);
+
+    /// Maximum key bytes plus encoded response bytes accepted from middleware.
+    fn max_entry_bytes(&self) -> usize {
+        DEFAULT_MAX_ENTRY_BYTES
+    }
+}
+
+struct CachedResponse {
+    response: Arc<LanguageResponse>,
+    bytes: usize,
 }
 
 #[derive(Default)]
 struct Entries {
-    responses: HashMap<Arc<str>, Arc<LanguageResponse>>,
+    responses: HashMap<Arc<str>, CachedResponse>,
     insertion_order: VecDeque<Arc<str>>,
+    retained_bytes: usize,
 }
 
-/// An in-memory response cache with FIFO eviction. Replacing an existing key
-/// retains its original position in the queue.
+/// An in-memory response cache with FIFO eviction and byte budgets measured
+/// as key bytes plus JSON-encoded response bytes. The default budgets are
+/// 1 MiB per entry and 16 MiB total. Replacements keep their queue position.
 pub struct InMemoryResponseCache {
     max_entries: usize,
+    max_entry_bytes: usize,
+    max_total_bytes: usize,
     entries: Mutex<Entries>,
 }
 
@@ -46,8 +70,37 @@ impl InMemoryResponseCache {
     pub fn new(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             entries: Mutex::default(),
         }
+    }
+
+    /// Set the total encoded byte budget and evict oldest entries as needed.
+    pub fn with_max_total_bytes(mut self, maximum: usize) -> Self {
+        self.max_total_bytes = maximum;
+        let mut entries = self.entries();
+        while entries.retained_bytes > maximum {
+            entries.evict_oldest();
+        }
+        drop(entries);
+        self
+    }
+
+    /// Set the maximum encoded size of one entry, including its key.
+    pub fn with_max_entry_bytes(mut self, maximum: usize) -> Self {
+        self.max_entry_bytes = maximum;
+        let mut entries = self.entries();
+        entries.responses.retain(|_, entry| entry.bytes <= maximum);
+        let Entries {
+            responses,
+            insertion_order,
+            retained_bytes,
+        } = &mut *entries;
+        insertion_order.retain(|key| responses.contains_key(key));
+        *retained_bytes = responses.values().map(|entry| entry.bytes).sum();
+        drop(entries);
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -72,6 +125,8 @@ impl fmt::Debug for InMemoryResponseCache {
         formatter
             .debug_struct("InMemoryResponseCache")
             .field("max_entries", &self.max_entries)
+            .field("max_entry_bytes", &self.max_entry_bytes)
+            .field("max_total_bytes", &self.max_total_bytes)
             .field("len", &self.len())
             .finish_non_exhaustive()
     }
@@ -79,36 +134,82 @@ impl fmt::Debug for InMemoryResponseCache {
 
 impl ResponseCache for InMemoryResponseCache {
     fn get(&self, key: &str) -> Option<LanguageResponse> {
-        let response = self.entries().responses.get(key).cloned()?;
+        let response = Arc::clone(&self.entries().responses.get(key)?.response);
         Some(response.as_ref().clone())
     }
 
     fn insert(&self, key: String, response: LanguageResponse) {
-        let response = Arc::new(response);
-        let mut entries = self.entries();
-        if let Some(existing) = entries.responses.get_mut(key.as_str()) {
-            *existing = response;
+        let Some(bytes) = response_entry_size(&key, &response, self.max_entry_bytes()) else {
             return;
-        }
-        if entries.responses.len() == self.max_entries
-            && let Some(oldest) = entries.insertion_order.pop_front()
+        };
+        let entry = CachedResponse {
+            response: Arc::new(response),
+            bytes,
+        };
+        let mut entries = self.entries();
+        let existing = entries
+            .responses
+            .remove_entry(key.as_str())
+            .map(|(key, old)| {
+                entries.retained_bytes -= old.bytes;
+                key
+            });
+        let mut keep_front = false;
+        while entries.responses.len() >= self.max_entries
+            || entries.retained_bytes > self.max_total_bytes - bytes
         {
-            entries.responses.remove(oldest.as_ref());
+            if entries
+                .insertion_order
+                .front()
+                .is_some_and(|oldest| oldest.as_ref() == key)
+            {
+                // Make room by evicting other entries while keeping a replacement's position.
+                entries.insertion_order.pop_front();
+                keep_front = true;
+            } else {
+                entries.evict_oldest();
+            }
         }
-        let key: Arc<str> = key.into();
-        entries.insertion_order.push_back(Arc::clone(&key));
-        entries.responses.insert(key, response);
+        let key = match existing {
+            Some(existing) => {
+                if keep_front {
+                    entries.insertion_order.push_front(existing.clone());
+                }
+                existing
+            }
+            None => {
+                let key: Arc<str> = key.into();
+                entries.insertion_order.push_back(key.clone());
+                key
+            }
+        };
+        entries.retained_bytes += bytes;
+        entries.responses.insert(key, entry);
+    }
+
+    fn max_entry_bytes(&self) -> usize {
+        self.max_entry_bytes.min(self.max_total_bytes)
+    }
+}
+
+impl Entries {
+    fn evict_oldest(&mut self) {
+        if let Some(oldest) = self.insertion_order.pop_front()
+            && let Some(entry) = self.responses.remove(oldest.as_ref())
+        {
+            self.retained_bytes -= entry.bytes;
+        }
     }
 }
 
 /// Cache successful `Stop` responses and replay them across both call modes.
-/// Responses with refusals, tool calls or results, or opaque provider state are
-/// forwarded without caching.
+/// Streams are cached only when their emitted text matches the terminal text
+/// and the events carry only text, usage, and the call lifecycle. Responses
+/// with refusals, tools, or opaque provider state bypass storage.
 ///
-/// Keys use exact, versioned JSON with sorted object keys. They include the
-/// provider's technical scope (including API mode), model ID, request, and
-/// `tools_disabled`. Scope a backend to one application trust boundary and to
-/// compatible provider configurations. Use one cache per tenant when needed.
+/// Keys are SHA-256 digests of the ordered request, tool suppression flag,
+/// provider scope, model, route, and configured instance. Use a dedicated
+/// namespace for each middleware configuration that shares a cache.
 ///
 /// Calls bypass the cache for explicit positive temperature by default. An
 /// unspecified temperature is eligible. Provider options or annotations,
@@ -123,6 +224,8 @@ impl ResponseCache for InMemoryResponseCache {
 pub struct CacheMiddleware {
     cache: Arc<dyn ResponseCache>,
     cache_non_deterministic: bool,
+    namespace: Arc<str>,
+    key_salt: Arc<[u8]>,
 }
 
 impl CacheMiddleware {
@@ -130,11 +233,26 @@ impl CacheMiddleware {
         Self {
             cache,
             cache_non_deterministic: false,
+            namespace: "default".into(),
+            key_salt: Arc::from([]),
         }
     }
 
     pub fn in_memory(max_entries: usize) -> Self {
         Self::new(Arc::new(InMemoryResponseCache::new(max_entries)))
+    }
+
+    /// Include a caller-chosen, non-secret namespace label in cache keys.
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = namespace.into().into();
+        self
+    }
+
+    /// Key request digests with HMAC-SHA-256 to resist offline guessing.
+    /// An empty salt selects unkeyed SHA-256.
+    pub fn with_key_salt(mut self, salt: impl Into<Vec<u8>>) -> Self {
+        self.key_salt = salt.into().into();
+        self
     }
 
     /// Allow replay for requests that explicitly set a positive temperature.
@@ -145,7 +263,7 @@ impl CacheMiddleware {
 
     fn key(
         &self,
-        model: &ModelDescriptor,
+        model: &dyn LanguageModel,
         request: &LanguageRequest,
         options: &CallOptions,
     ) -> Option<String> {
@@ -178,21 +296,32 @@ impl CacheMiddleware {
             return None;
         }
 
+        let descriptor = model.descriptor();
         let value = (
             "siumai.language.v1",
-            model.scope(),
-            model.model(),
+            &*PROCESS_CACHE_SCOPE,
+            &self.namespace,
+            descriptor.scope(),
+            descriptor.model(),
+            options.selected_route(model),
+            descriptor.instance_id().cache_ordinal(),
             request,
             options.tools_disabled(),
         );
-        // Bound serialization before allocating a JSON tree. Build the tree
-        // directly from typed values to preserve floating-point distinctions.
-        serde_json::to_writer(&mut KeyBudget(MAX_CACHE_KEY_BYTES), &value).ok()?;
+        // Serialize directly to preserve schema property order and numeric types.
+        let mut encoded = Vec::new();
+        serde_json::to_writer(
+            BoundedWriter::new(&mut encoded, MAX_CACHE_KEY_BYTES),
+            &value,
+        )
+        .ok()?;
         request.validate().ok()?;
-        let mut value = serde_json::to_value(value).ok()?;
-        value.sort_all_objects();
-        let key = serde_json::to_string(&value).ok()?;
-        (key.len() <= MAX_CACHE_KEY_BYTES).then_some(key)
+        let digest = key_digest(&self.key_salt, &encoded);
+        Some(format!(
+            "siumai:v1:{}:{}",
+            self.namespace,
+            hex_digest(digest)
+        ))
     }
 }
 
@@ -218,7 +347,7 @@ impl LanguageModelMiddleware for CacheMiddleware {
         }
         let options = options.resolve_deadline().map_err(Error::from)?;
         ensure_active(&options)?;
-        let Some(key) = self.key(next.descriptor(), &request, &options) else {
+        let Some(key) = self.key(next.model, &request, &options) else {
             return next.run(request, options).await;
         };
         if let Some(response) = self.cache.get(&key).filter(cacheable) {
@@ -227,8 +356,8 @@ impl LanguageModelMiddleware for CacheMiddleware {
         }
 
         let response = next.run(request, options.clone()).await?;
-        if cacheable(&response) && ensure_active(&options).is_ok() {
-            self.cache.insert(key, response.clone());
+        if ensure_active(&options).is_ok() {
+            store_response(self.cache.as_ref(), key, &response, None);
         }
         Ok(response)
     }
@@ -244,7 +373,7 @@ impl LanguageModelMiddleware for CacheMiddleware {
         }
         let options = options.resolve_deadline().map_err(Error::from)?;
         ensure_active(&options)?;
-        let Some(key) = self.key(next.descriptor(), &request, &options) else {
+        let Some(key) = self.key(next.model, &request, &options) else {
             return next.run(request, options).await;
         };
         if let Some(response) = self.cache.get(&key).filter(cacheable) {
@@ -262,18 +391,65 @@ impl LanguageModelMiddleware for CacheMiddleware {
 
         let upstream = next.run(request, options.clone()).await?;
         let cache = Arc::clone(&self.cache);
-        let mut key = Some(key);
+        let max_text_bytes = cache.max_entry_bytes().saturating_sub(key.len());
+        let mut observation = Some((key, String::new(), None));
         Ok(upstream.map_events(move |event| {
-            if let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = &event
-                && cacheable(response)
-                && ensure_active(&options).is_ok()
-                && let Some(key) = key.take()
-            {
-                cache.insert(key, response.as_ref().clone());
+            let Some((_, text, usage)) = observation.as_mut() else {
+                return event;
+            };
+            match &event {
+                LanguageStreamEvent::TextDelta { delta, .. }
+                    if delta.len() <= max_text_bytes.saturating_sub(text.len()) =>
+                {
+                    text.push_str(delta)
+                }
+                LanguageStreamEvent::Usage(update) => {
+                    update.merge_token_counts(usage.get_or_insert_with(Usage::default));
+                }
+                LanguageStreamEvent::Started { .. }
+                | LanguageStreamEvent::TextStart { .. }
+                | LanguageStreamEvent::TextEnd { .. } => {}
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })
+                    if text_matches(response, text) && ensure_active(&options).is_ok() =>
+                {
+                    if let Some((key, _, usage)) = observation.take() {
+                        store_response(cache.as_ref(), key, response, usage.as_ref());
+                    }
+                }
+                _ => observation = None,
             }
             event
         }))
     }
+}
+
+fn text_matches(response: &LanguageResponse, observed: &str) -> bool {
+    response.text_parts().try_fold(observed, str::strip_prefix) == Some("")
+}
+
+fn response_entry_size(key: &str, response: &LanguageResponse, maximum: usize) -> Option<usize> {
+    let available = maximum.checked_sub(key.len())?;
+    Some(key.len() + encoded_size(response, available)?)
+}
+
+fn store_response(
+    cache: &dyn ResponseCache,
+    key: String,
+    response: &LanguageResponse,
+    observed_usage: Option<&Usage>,
+) {
+    let maximum = cache.max_entry_bytes();
+    if !cacheable(response) || response_entry_size(&key, response, maximum).is_none() {
+        return;
+    }
+    let mut cached = response.clone();
+    if let Some(usage) = observed_usage {
+        cached.usage_mut().reconcile_token_snapshot(usage);
+        if response_entry_size(&key, &cached, maximum).is_none() {
+            return;
+        }
+    }
+    cache.insert(key, cached);
 }
 
 fn cacheable_part(part: &MessagePart, json_nodes_left: &mut usize) -> bool {
@@ -356,18 +532,176 @@ fn ensure_active(options: &CallOptions) -> Result<(), Error> {
     Ok(())
 }
 
-struct KeyBudget(usize);
+fn key_digest(salt: &[u8], encoded: &[u8]) -> [u8; 32] {
+    if salt.is_empty() {
+        return sha256(&[encoded]);
+    }
+    // RFC 2104 HMAC with the SHA-256 block size.
+    let mut key = [0_u8; 64];
+    if salt.len() > key.len() {
+        key[..32].copy_from_slice(&sha256(&[salt]));
+    } else {
+        key[..salt.len()].copy_from_slice(salt);
+    }
+    let inner = sha256(&[&key.map(|byte| byte ^ 0x36), encoded]);
+    sha256(&[&key.map(|byte| byte ^ 0x5c), &inner])
+}
 
-impl Write for KeyBudget {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("cache key exceeded its byte limit"))?;
-        Ok(bytes.len())
+fn hex_digest(digest: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0xf)]));
+    }
+    encoded
+}
+
+// FIPS 180-4 SHA-256. Hash separate byte slices as a single, uninterrupted message.
+fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut state = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut length = 0_u64;
+    let mut block = [0_u8; 64];
+    let mut filled = 0;
+    for &part in parts {
+        length = length.wrapping_add(part.len() as u64);
+        let mut input = part;
+        if filled != 0 {
+            let taken = input.len().min(64 - filled);
+            block[filled..filled + taken].copy_from_slice(&input[..taken]);
+            filled += taken;
+            input = &input[taken..];
+            if filled != 64 {
+                continue;
+            }
+            compress_sha256(&mut state, &block);
+        }
+        let (blocks, tail) = input.as_chunks::<64>();
+        for block in blocks {
+            compress_sha256(&mut state, block);
+        }
+        block[..tail.len()].copy_from_slice(tail);
+        filled = tail.len();
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    block[filled..].fill(0);
+    block[filled] = 0x80;
+    if filled >= 56 {
+        compress_sha256(&mut state, &block);
+        block.fill(0);
+    }
+    block[56..].copy_from_slice(&length.wrapping_mul(8).to_be_bytes());
+    compress_sha256(&mut state, &block);
+
+    let mut digest = [0; 32];
+    for (word, output) in state.iter().zip(digest.as_chunks_mut::<4>().0) {
+        *output = word.to_be_bytes();
+    }
+    digest
+}
+
+fn compress_sha256(state: &mut [u32; 8], block: &[u8; 64]) {
+    const ROUND: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut words = [0_u32; 64];
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
+    }
+    for index in 16..64 {
+        let lower = words[index - 15];
+        let upper = words[index - 2];
+        let sigma0 = lower.rotate_right(7) ^ lower.rotate_right(18) ^ (lower >> 3);
+        let sigma1 = upper.rotate_right(17) ^ upper.rotate_right(19) ^ (upper >> 10);
+        words[index] = words[index - 16]
+            .wrapping_add(sigma0)
+            .wrapping_add(words[index - 7])
+            .wrapping_add(sigma1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for (word, constant) in words.into_iter().zip(ROUND) {
+        let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let choose = (e & f) ^ (!e & g);
+        let first = h
+            .wrapping_add(sum1)
+            .wrapping_add(choose)
+            .wrapping_add(constant)
+            .wrapping_add(word);
+        let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let second = sum0.wrapping_add(majority);
+        [a, b, c, d, e, f, g, h] = [
+            first.wrapping_add(second),
+            a,
+            b,
+            c,
+            d.wrapping_add(first),
+            e,
+            f,
+            g,
+        ];
+    }
+    for (hash, word) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *hash = hash.wrapping_add(word);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_standard_vectors_and_split_blocks() {
+        let long_message = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        for (message, expected) in [
+            (
+                b"".as_slice(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc".as_slice(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                long_message.as_slice(),
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                [b'a'; 128].as_slice(),
+                "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e",
+            ),
+        ] {
+            let (first, second) = message.split_at(message.len() / 3);
+            assert_eq!(hex_digest(sha256(&[message])), expected);
+            assert_eq!(hex_digest(sha256(&[first, second])), expected);
+        }
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_vectors() {
+        assert_eq!(
+            hex_digest(key_digest(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            hex_digest(key_digest(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
     }
 }

@@ -37,6 +37,7 @@ enum ServerAction {
         prefix: Vec<u8>,
         content_length: usize,
     },
+    RespondChunked(Vec<Vec<u8>>),
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +150,23 @@ async fn handle_connection(
             stream.write_all(&prefix).await.unwrap();
             let mut byte = [0_u8; 1];
             while stream.read(&mut byte).await.unwrap_or(0) != 0 {}
+        }
+        ServerAction::RespondChunked(chunks) => {
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for chunk in chunks {
+                stream
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&chunk).await.unwrap();
+                stream.write_all(b"\r\n").await.unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
         }
     }
 }
@@ -2468,6 +2486,35 @@ async fn resource_body_limit_and_deadline_apply_after_headers() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Timeout);
+}
+
+#[tokio::test]
+async fn resource_per_call_byte_ceiling_applies_to_content_length_and_chunked_reads() {
+    let server = TestServer::spawn(vec![
+        ServerAction::RespondThenHold {
+            status: 200,
+            prefix: b"ab".to_vec(),
+            content_length: 100,
+        },
+        ServerAction::RespondChunked(vec![b"ab".to_vec(), b"cde".to_vec()]),
+    ])
+    .await;
+    let downloader = ResourceDownloader::builder()
+        .with_download_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let url = ResourceUrl::local_explicit(format!("http://{}/resource", server.address)).unwrap();
+    for _ in 0..2 {
+        let error = downloader
+            .download(
+                url.clone(),
+                ResourceDownloadOptions::default().with_max_bytes(4),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+    }
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[tokio::test]

@@ -166,6 +166,10 @@ impl LanguageModel for RouteLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
         self.inner.supports_tool_suppression()
     }
+
+    fn requires_uncached_response(&self) -> bool {
+        self.inner.requires_uncached_response()
+    }
 }
 
 macro_rules! route_model_wrapper {
