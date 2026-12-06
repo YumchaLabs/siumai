@@ -161,7 +161,9 @@ async fn ui_response_streams_two_steps_with_reasoning_tools_and_text() {
             if input.is_object() {
                 Ok(())
             } else {
-                Err(siumai_runtime::ToolArgumentError::new("expected object"))
+                Err(siumai_runtime::tool::ToolArgumentError::new(
+                    "expected object",
+                ))
             }
         },
         |input, _| async move {

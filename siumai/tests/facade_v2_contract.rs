@@ -115,6 +115,42 @@ fn registry_accepts_flagships_and_presets() {
     assert!(registry.language_model("local:llama3.3").is_ok());
 }
 
+#[cfg(all(feature = "anthropic-compatible", feature = "registry"))]
+#[test]
+fn registry_accepts_anthropic_compatible_provider() {
+    use siumai::core::{PlatformId, ProfileId, ProviderId, ReplayDomainId};
+    use siumai::providers::anthropic_compatible::{
+        AnthropicCompatibleCredential, AnthropicCompatibleProfile, AnthropicCompatibleProvider,
+    };
+    use siumai::registry::{RegistryBuilder, RegistryBuilderExt};
+
+    let profile = AnthropicCompatibleProfile::local_explicit(
+        ProfileId::new("relay-anthropic").unwrap(),
+        ProviderId::new("relay").unwrap(),
+        PlatformId::new("relay").unwrap(),
+        "http://127.0.0.1:8080/v1",
+        ReplayDomainId::new("relay").unwrap(),
+        "2023-06-01",
+    )
+    .unwrap();
+    let provider = AnthropicCompatibleProvider::builder(
+        profile,
+        AnthropicCompatibleCredential::api_key("sk-test"),
+    )
+    .build()
+    .unwrap();
+
+    let mut reg_builder = RegistryBuilder::new();
+    reg_builder
+        .register_provider("relay", &provider)
+        .expect("anthropic-compatible provider registers directly via facade");
+    let registry = reg_builder.build().expect("registry builds");
+    let model = registry
+        .language_model("relay:claude-sonnet-4-6")
+        .expect("model resolves");
+    assert_eq!(model.descriptor().model().as_str(), "claude-sonnet-4-6");
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
 struct WeatherCard {
     city: String,

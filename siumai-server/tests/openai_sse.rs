@@ -40,18 +40,68 @@ async fn canonical_stream_without_a_start_event_uses_the_public_model() {
         .await
         .unwrap();
     assert_eq!(frames.len(), 3);
+    let first = decode_frame(&frames[0]);
+    let second = decode_frame(&frames[1]);
+    let created = first["created"].as_u64().expect("created timestamp");
+    assert!(created > 0);
     assert_eq!(
-        decode_frame(&frames[0]),
+        first,
         json!({
-            "id": "chatcmpl-0", "object": "chat.completion.chunk", "model": "public-model",
+            "id": "chatcmpl-0", "object": "chat.completion.chunk", "created": created,
+            "model": "public-model",
             "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}],
         })
     );
-    assert_eq!(
-        decode_frame(&frames[1])["choices"][0]["finish_reason"],
-        "stop"
-    );
+    assert_eq!(second["created"].as_u64(), Some(created));
+    assert_eq!(second["choices"][0]["finish_reason"], "stop");
     assert_eq!(frames[2], &b"data: [DONE]\n\n"[..]);
+}
+
+#[tokio::test]
+async fn openai_sse_synthesizes_stable_id_and_emits_terminal_only_content() {
+    let response = LanguageResponse::completed(
+        vec![siumai_core::ContentPart::Text {
+            text: "Terminal-only reply".to_owned(),
+        }],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let source = established_stream(Cancellation::new(), |_| {
+        stream::iter([Ok(LanguageStreamEvent::Terminal(
+            StreamTerminal::Completed {
+                response: Box::new(response),
+            },
+        ))])
+    });
+    let frames: Vec<_> = encode_language_stream_as_openai_sse(source, "public-model")
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        frames.last().map(AsRef::as_ref),
+        Some(&b"data: [DONE]\n\n"[..])
+    );
+    let chunks: Vec<Value> = frames[..frames.len() - 1]
+        .iter()
+        .map(|f| decode_frame(f))
+        .collect();
+    assert!(chunks.len() >= 3);
+    let id = chunks[0]["id"].as_str().expect("synthesized id");
+    assert!(!id.is_empty());
+    let created = chunks[0]["created"].as_u64().expect("created timestamp");
+    assert!(chunks.iter().all(|c| c["id"].as_str() == Some(id)));
+    assert!(
+        chunks
+            .iter()
+            .all(|c| c["created"].as_u64() == Some(created))
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["delta"]["content"] == "Terminal-only reply"),
+        "terminal-only text must be projected before finish: {chunks:?}"
+    );
 }
 
 #[tokio::test]
@@ -178,10 +228,11 @@ async fn axum_response_emits_codec_frames_and_done() {
         ]
     };
     let mut encoder = ChatCompletionsSseEncoder::new();
-    let expected: Vec<u8> = events()
+    let expected_chunks: Vec<Value> = events()
         .iter()
         .flat_map(|event| encoder.encode(event).unwrap())
-        .flat_map(|frame| frame.into_iter())
+        .filter(|frame| frame.as_ref() != b"data: [DONE]\n\n")
+        .map(|frame| decode_frame(&frame))
         .collect();
     let source = established_stream(Cancellation::new(), |_| stream::iter(events().map(Ok)));
 
@@ -193,7 +244,6 @@ async fn axum_response_emits_codec_frames_and_done() {
     );
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(bytes.as_ref(), expected);
     let body = std::str::from_utf8(&bytes).unwrap();
     let chunks: Vec<_> = body
         .strip_suffix("data: [DONE]\n\n")
@@ -201,6 +251,18 @@ async fn axum_response_emits_codec_frames_and_done() {
         .split_terminator("\n\n")
         .map(|frame| serde_json::from_str::<Value>(frame.strip_prefix("data: ").unwrap()).unwrap())
         .collect();
+    assert_eq!(chunks.len(), expected_chunks.len());
+    let created = chunks[0]["created"].as_u64().expect("created timestamp");
+    assert!(
+        chunks
+            .iter()
+            .all(|c| c["created"].as_u64() == Some(created))
+    );
+    for (mut actual, mut expected) in chunks.clone().into_iter().zip(expected_chunks) {
+        actual.as_object_mut().unwrap().remove("created");
+        expected.as_object_mut().unwrap().remove("created");
+        assert_eq!(actual, expected);
+    }
     assert_eq!(chunks.len(), 3);
     assert!(
         chunks
