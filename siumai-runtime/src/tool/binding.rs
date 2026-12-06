@@ -504,6 +504,10 @@ pub struct ToolSetBuilder {
 }
 
 impl ToolSetBuilder {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.bindings.keys().map(String::as_str)
+    }
+
     pub fn insert(&mut self, binding: ToolBinding) -> Result<&mut Self, ToolSetBuildError> {
         let name = binding.name().to_string();
         match self.bindings.entry(name) {
@@ -544,8 +548,19 @@ pub(crate) fn prepare_visible_tool_catalog(
     mut specs: Vec<ToolSpec>,
     tools: &ToolSet,
 ) -> Result<PreparedVisibleToolCatalog, VisibleToolCatalogError> {
+    validate_visible_tool_catalog(&specs, tools)?;
+    specs.extend_from_slice(tools.specs());
+    Ok(PreparedVisibleToolCatalog {
+        specs: specs.into(),
+    })
+}
+
+pub(crate) fn validate_visible_tool_catalog(
+    specs: &[ToolSpec],
+    tools: &ToolSet,
+) -> Result<(), VisibleToolCatalogError> {
     let mut names = BTreeSet::new();
-    for spec in &specs {
+    for spec in specs {
         if !names.insert(spec.name()) {
             return Err(VisibleToolCatalogError::DuplicateName {
                 name: spec.name().to_owned(),
@@ -553,19 +568,14 @@ pub(crate) fn prepare_visible_tool_catalog(
         }
     }
 
-    for spec in tools.specs() {
-        if names.contains(spec.name()) {
+    for spec in specs {
+        if tools.get(spec.name()).is_some() {
             return Err(VisibleToolCatalogError::TrustedBindingCollision {
                 name: spec.name().to_owned(),
             });
         }
     }
-    drop(names);
-    specs.extend_from_slice(tools.specs());
-
-    Ok(PreparedVisibleToolCatalog {
-        specs: specs.into(),
-    })
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

@@ -21,8 +21,9 @@ use crate::sdk::{
     generate_text, merge_generation, stream_text,
 };
 use crate::tool::{
-    ApprovalDecider, EffectCertainty, ToolArgumentError, ToolBinding, ToolExecutionError, ToolSet,
-    ToolSetBuildError, ToolSetBuilder,
+    ApprovalDecider, DeferredTool, EffectCertainty, ToolArgumentError, ToolBinding,
+    ToolExecutionError, ToolSearchConfig, ToolSearchOptions, ToolSet, ToolSetBuildError,
+    ToolSetBuilder,
 };
 use crate::typed_tool::{IntoTool, Tool, ToolContext, ToolOutput};
 use crate::{
@@ -39,9 +40,9 @@ struct AgentToolInput {
 /// Stateless facade for repeatedly running one configured agent.
 ///
 /// Agent generation defaults fill fields that the request leaves unset.
-/// Use [`Self::generate`] or [`Self::stream_text`] for `prepare_step` hooks and
-/// stop predicates. Use [`Self::run`] or [`Self::stream`] for model selection
-/// and non-strict history projection.
+/// Use [`Self::generate`] or [`Self::stream_text`] for deferred tools,
+/// `prepare_step` hooks, and stop predicates. Use [`Self::run`] or [`Self::stream`]
+/// for model selection and non-strict history projection.
 #[derive(Clone)]
 pub struct Agent {
     tool_loop: ToolLoop,
@@ -50,6 +51,7 @@ pub struct Agent {
     tool_choice: Option<ToolChoice>,
     call_options: Arc<CallOptions>,
     stop_when: StopWhen,
+    tool_search: ToolSearchConfig,
     prepare_step: Option<PrepareStepFn>,
     on_step_finish: Option<OnStepFinishFn>,
     on_finish: Option<OnFinishFn>,
@@ -72,6 +74,7 @@ pub struct AgentBuilder {
     instructions: Vec<Message>,
     tools: Vec<Result<ToolBinding, Error>>,
     tool_set: Option<ToolSet>,
+    tool_search: ToolSearchConfig,
     generation: GenerationConfig,
     tool_choice: Option<ToolChoice>,
     provider_options: Result<Vec<PendingProviderOption>, Error>,
@@ -110,6 +113,36 @@ impl AgentBuilder {
     /// Install a pre-built [`ToolSet`].
     pub fn tool_set(mut self, tool_set: ToolSet) -> Self {
         self.tool_set = Some(tool_set);
+        self
+    }
+
+    /// Register one discoverable tool for [`Agent::generate`] and [`Agent::stream_text`].
+    pub fn deferred_tool(self, tool: impl Into<DeferredTool>) -> Self {
+        self.deferred_tools([tool])
+    }
+
+    /// Register tools eligible for use after discovery in each independent run.
+    pub fn deferred_tools<I, T>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<DeferredTool>,
+    {
+        self.tool_search.tools.extend(tools);
+        self
+    }
+
+    /// Defer a tool with additional lexical search keywords.
+    pub fn deferred_tool_with_keywords<I, S>(self, tool: impl IntoTool, keywords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.deferred_tool(DeferredTool::new(tool).with_keywords(keywords))
+    }
+
+    /// Configure the built-in search tool used for deferred tools.
+    pub fn tool_search_options(mut self, options: ToolSearchOptions) -> Self {
+        self.tool_search.options = Some(options);
         self
     }
 
@@ -205,12 +238,6 @@ impl AgentBuilder {
     /// Build the reusable [`Agent`].
     pub fn build(self) -> Result<Agent, Error> {
         let pending_options = self.provider_options?;
-        let model = (self.model_resolver)()?;
-        let call_options = pending_options
-            .into_iter()
-            .try_fold(CallOptions::default(), |call_options, option| {
-                option.bind(model.as_ref(), call_options)
-            })?;
         let mut builder = ToolSetBuilder::default();
         if let Some(existing) = self.tool_set {
             for binding in existing.bindings() {
@@ -224,6 +251,13 @@ impl AgentBuilder {
                 Error::invalid_input("duplicate tool name in agent tool set").with_source(err)
             })?;
         }
+        self.tool_search.prepare(builder.names())?;
+        let model = (self.model_resolver)()?;
+        let call_options = pending_options
+            .into_iter()
+            .try_fold(CallOptions::default(), |call_options, option| {
+                option.bind(model.as_ref(), call_options)
+            })?;
         let mut tool_loop = build_tool_loop(model, builder.build(), &self.stop_when);
         if let Some(decider) = self.approval_decider {
             tool_loop = tool_loop.with_approval_decider(decider);
@@ -235,6 +269,7 @@ impl AgentBuilder {
             tool_choice: self.tool_choice,
             call_options: Arc::new(call_options),
             stop_when: self.stop_when,
+            tool_search: self.tool_search,
             prepare_step: self.prepare_step,
             on_step_finish: self.on_step_finish,
             on_finish: self.on_finish,
@@ -250,6 +285,7 @@ impl Agent {
             instructions: Vec::new(),
             tools: Vec::new(),
             tool_set: None,
+            tool_search: ToolSearchConfig::default(),
             generation: GenerationConfig::default(),
             tool_choice: None,
             provider_options: Ok(Vec::new()),
@@ -288,6 +324,7 @@ impl Agent {
             tool_choice: None,
             call_options: Arc::default(),
             stop_when,
+            tool_search: ToolSearchConfig::default(),
             prepare_step: None,
             on_step_finish: None,
             on_finish: None,
@@ -364,6 +401,7 @@ impl Agent {
             .with_agent_loop(self.tool_loop.clone())
             .input(self.prepare_request(input.into()))
             .tool_set(self.tool_loop.tools().clone())
+            .with_tool_search_config(self.tool_search.clone())
             .stop_when(self.stop_when.clone())
             .call_options(self.call_options.as_ref().clone())
             .with_agent_hooks(
@@ -380,6 +418,7 @@ impl Agent {
             .with_agent_loop(self.tool_loop.clone())
             .input(self.prepare_request(input.into()))
             .tool_set(self.tool_loop.tools().clone())
+            .with_tool_search_config(self.tool_search.clone())
             .stop_when(self.stop_when.clone())
             .call_options(self.call_options.as_ref().clone())
             .with_agent_hooks(
@@ -504,6 +543,11 @@ impl Agent {
     }
 
     fn prepare_run_request(&self, input: LanguageInput) -> Result<LanguageRequest, Error> {
+        if !self.tool_search.tools.is_empty() {
+            return Err(Error::unsupported(
+                "Agent deferred tools require Agent::generate or Agent::stream_text",
+            ));
+        }
         if self.prepare_step.is_some() {
             return Err(Error::unsupported(
                 "Agent prepare_step requires Agent::generate or Agent::stream_text",
