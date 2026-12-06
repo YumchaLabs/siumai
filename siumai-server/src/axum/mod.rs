@@ -10,3 +10,6 @@ pub use body::{
 };
 pub use response::{gateway_error_response, language_response, run_response};
 pub use sse::{language_sse, language_sse_with_policy, run_sse, run_sse_with_policy};
+
+#[cfg(any(feature = "openai-sse", feature = "ui-stream"))]
+pub(crate) use sse::data_sse_response;

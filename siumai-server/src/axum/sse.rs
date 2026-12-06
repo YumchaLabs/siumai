@@ -11,6 +11,20 @@ use crate::{GatewayEvent, GatewayPolicy, GatewayProjectionError, ServerTrustCont
 
 use super::response::apply_gateway_headers;
 
+#[cfg(any(feature = "openai-sse", feature = "ui-stream"))]
+pub(crate) fn data_sse_response(body: Body) -> Response {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
+
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
 /// Project a canonical one-model stream with the default safe server policy.
 pub fn language_sse(stream: LanguageStream) -> Response<Body> {
     language_sse_with_policy(stream, GatewayPolicy::default())
