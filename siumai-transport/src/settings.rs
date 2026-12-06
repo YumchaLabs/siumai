@@ -39,9 +39,45 @@ pub struct ProviderHttpTransportSettings {
     observer: Arc<dyn TransportObserver>,
     observer_configured: bool,
     route: HttpTransportRoute,
+    custom_client: Option<reqwest::Client>,
 }
 
 impl ProviderHttpTransportSettings {
+    /// Construct hardened multi-tenant settings using direct no-proxy routing
+    /// with strict local DNS and peer validation.
+    pub fn strict_direct() -> Self {
+        Self {
+            route: HttpTransportRoute::Direct,
+            ..Self::default()
+        }
+    }
+
+    /// Supply a caller-managed [`reqwest::Client`] instead of letting Siumai build one.
+    ///
+    /// When a custom client is supplied, the caller owns its TLS, DNS, redirect, and proxy
+    /// policies. Siumai continues to enforce admission limits, call deadlines, cancellation,
+    /// replay-safe retries, and bounded response reading.
+    ///
+    /// Cannot be combined with [`HttpTransportRoute::TrustedConnect`].
+    pub fn with_custom_client(
+        mut self,
+        client: reqwest::Client,
+    ) -> Result<Self, TransportConfigError> {
+        if self.route.proxy().is_some() {
+            return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+        }
+        self.custom_client = Some(client);
+        Ok(self)
+    }
+
+    /// Return whether a caller-managed custom [`reqwest::Client`] is configured.
+    pub fn has_custom_client(&self) -> bool {
+        self.custom_client.is_some()
+    }
+
+    pub(crate) fn custom_client(&self) -> Option<&reqwest::Client> {
+        self.custom_client.as_ref()
+    }
     /// Replace the bounded transport limits after validating their hard caps.
     ///
     /// Only fields applicable to provider stateless HTTP are consumed by
@@ -90,10 +126,13 @@ impl ProviderHttpTransportSettings {
         self
     }
 
-    /// Select the direct or explicit trusted CONNECT route for provider HTTP.
+    /// Select the system-proxy, direct, or explicit trusted CONNECT route for provider HTTP.
     pub fn with_route(mut self, route: HttpTransportRoute) -> Result<Self, TransportConfigError> {
         if route.has_basic_auth() && route.proxy().is_some_and(|proxy| !proxy.uses_tls()) {
             return Err(TransportConfigError::ProxyCredentialsRequireTls);
+        }
+        if self.custom_client.is_some() && route.proxy().is_some() {
+            return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
         }
         self.route = route;
         Ok(self)
@@ -140,6 +179,9 @@ impl ProviderHttpTransportSettings {
         {
             return Err(TransportConfigError::ProxyCredentialsRequireTls);
         }
+        if self.custom_client.is_some() && self.route.proxy().is_some() {
+            return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+        }
         Ok(())
     }
 }
@@ -154,7 +196,8 @@ impl Default for ProviderHttpTransportSettings {
             read_timeout: DEFAULT_READ_TIMEOUT,
             observer: Arc::new(NoopObserver),
             observer_configured: false,
-            route: HttpTransportRoute::Direct,
+            route: HttpTransportRoute::SystemProxy,
+            custom_client: None,
         }
     }
 }
@@ -169,6 +212,7 @@ impl fmt::Debug for ProviderHttpTransportSettings {
             .field("call_timeout", &self.call_timeout)
             .field("read_timeout", &self.read_timeout)
             .field("route", &self.route)
+            .field("custom_client_configured", &self.custom_client.is_some())
             .field("observer_configured", &self.observer_configured)
             .finish()
     }

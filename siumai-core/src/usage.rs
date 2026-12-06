@@ -118,6 +118,55 @@ impl Usage {
         self
     }
 
+    /// Return known non-cached input tokens when both total input and cache read are known.
+    pub const fn no_cache_input_tokens(&self) -> UsageValue {
+        match (self.input_tokens, self.cache_read_tokens) {
+            (UsageValue::Known(total), UsageValue::Known(cached)) => match total.checked_sub(cached)
+            {
+                Some(value) => UsageValue::Known(value),
+                None => UsageValue::Unknown,
+            },
+            _ => UsageValue::Unknown,
+        }
+    }
+
+    /// Return known non-reasoning output tokens when both total output and reasoning are known.
+    pub const fn text_output_tokens(&self) -> UsageValue {
+        match (self.output_tokens, self.reasoning_tokens) {
+            (UsageValue::Known(total), UsageValue::Known(reasoning)) => {
+                match total.checked_sub(reasoning) {
+                    Some(value) => UsageValue::Known(value),
+                    None => UsageValue::Unknown,
+                }
+            }
+            _ => UsageValue::Unknown,
+        }
+    }
+
+    pub const fn input_tokens_opt(&self) -> Option<u64> {
+        self.input_tokens.value()
+    }
+
+    pub const fn output_tokens_opt(&self) -> Option<u64> {
+        self.output_tokens.value()
+    }
+
+    pub const fn total_tokens_opt(&self) -> Option<u64> {
+        self.total_tokens.value()
+    }
+
+    pub const fn reasoning_tokens_opt(&self) -> Option<u64> {
+        self.reasoning_tokens.value()
+    }
+
+    pub const fn cache_read_tokens_opt(&self) -> Option<u64> {
+        self.cache_read_tokens.value()
+    }
+
+    pub const fn cache_write_tokens_opt(&self) -> Option<u64> {
+        self.cache_write_tokens.value()
+    }
+
     /// Combine usage from two steps while preserving unknown dimensions.
     pub fn checked_add(&self, other: &Self) -> Self {
         let mut provider = self.provider.clone();

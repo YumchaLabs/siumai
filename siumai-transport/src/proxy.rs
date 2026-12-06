@@ -175,11 +175,17 @@ impl fmt::Debug for ProxyBasicCredential {
     }
 }
 
-/// The closed provider-HTTP route choice.
+/// The provider-HTTP network route choice.
 #[derive(Clone, Default)]
 pub enum HttpTransportRoute {
-    /// Connect directly to the provider origin. This is the default.
+    /// Respect standard system/environment proxy settings (`HTTP_PROXY`, `HTTPS_PROXY`,
+    /// `NO_PROXY`) while still enforcing no redirects, no referer, no reqwest auto-retry,
+    /// deadlines, and bounded response reads. This is the developer-friendly default.
     #[default]
+    SystemProxy,
+    /// Connect directly to the provider origin, ignoring process/environment proxy
+    /// variables and enforcing local DNS and peer-address validation. Recommended for
+    /// hardened multi-tenant deployments.
     Direct,
     /// Establish an explicit CONNECT tunnel through one trusted proxy.
     TrustedConnect(TrustedConnectRoute),
@@ -193,6 +199,16 @@ pub struct TrustedConnectRoute {
 }
 
 impl HttpTransportRoute {
+    /// Use system/environment proxy configuration (default).
+    pub const fn system_proxy() -> Self {
+        Self::SystemProxy
+    }
+
+    /// Connect directly without consulting environment proxies, enforcing strict DNS/peer guards.
+    pub const fn direct() -> Self {
+        Self::Direct
+    }
+
     /// Construct a trusted CONNECT route without proxy authentication.
     pub fn trusted_connect(proxy: ProxyEndpoint) -> Self {
         Self::TrustedConnect(TrustedConnectRoute {
@@ -207,7 +223,7 @@ impl HttpTransportRoute {
         credential: ProxyBasicCredential,
     ) -> Result<Self, TransportConfigError> {
         match self {
-            Self::Direct => Err(TransportConfigError::ProxyRouteRequired),
+            Self::SystemProxy | Self::Direct => Err(TransportConfigError::ProxyRouteRequired),
             Self::TrustedConnect(route) if !route.proxy.uses_tls() => {
                 Err(TransportConfigError::ProxyCredentialsRequireTls)
             }
@@ -221,7 +237,7 @@ impl HttpTransportRoute {
     /// Return the configured proxy endpoint, if this route uses one.
     pub fn proxy(&self) -> Option<&ProxyEndpoint> {
         match self {
-            Self::Direct => None,
+            Self::SystemProxy | Self::Direct => None,
             Self::TrustedConnect(route) => Some(&route.proxy),
         }
     }
@@ -269,6 +285,7 @@ impl HttpTransportRoute {
 impl fmt::Debug for HttpTransportRoute {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SystemProxy => formatter.write_str("SystemProxy"),
             Self::Direct => formatter.write_str("Direct"),
             Self::TrustedConnect(route) => formatter
                 .debug_struct("TrustedConnect")

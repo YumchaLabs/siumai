@@ -18,8 +18,8 @@ use super::native_content::{
 };
 use super::options::{
     AnthropicTool, McpServer, McpToolConfig, MessagesContainer, MessagesRequestOptions,
-    MessagesTokenCountOptions, ServerFallback, ServerFallbacks, ThinkingConfig, TokenTaskBudget,
-    UserLocation, compact_field, validate_tool_node_options,
+    MessagesTokenCountOptions, OutputEffort, ServerFallback, ServerFallbacks, ThinkingConfig,
+    TokenTaskBudget, UserLocation, compact_field, validate_tool_node_options,
 };
 use super::rules::{CacheControlWireStyle, MessagesEncodingRules, MidConversationSystemEncoding};
 use super::{MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND};
@@ -482,8 +482,40 @@ fn encode_request_with_optional_scope(
     if let Some(tool_choice) = &request.tool_choice {
         body.insert("tool_choice".to_string(), encode_tool_choice(tool_choice)?);
     }
+    let mut effective_output_effort = options.output_effort;
+    let mut effective_thinking = options.thinking;
+    if let Some(reasoning) = request.generation.reasoning
+        && effective_output_effort.is_none()
+        && effective_thinking.is_none()
+    {
+        match reasoning {
+            siumai_core::ReasoningEffort::None => {
+                effective_thinking = Some(ThinkingConfig::Disabled);
+            }
+            siumai_core::ReasoningEffort::Low => {
+                effective_output_effort = Some(OutputEffort::Low);
+            }
+            siumai_core::ReasoningEffort::Medium => {
+                effective_output_effort = Some(OutputEffort::Medium);
+            }
+            siumai_core::ReasoningEffort::High => {
+                effective_output_effort = Some(OutputEffort::High);
+            }
+            siumai_core::ReasoningEffort::XHigh => {
+                effective_output_effort = Some(OutputEffort::XHigh);
+            }
+            siumai_core::ReasoningEffort::Max => {
+                effective_output_effort = Some(OutputEffort::Max);
+            }
+            _ => {
+                return Err(MessagesCodecError::Unsupported {
+                    feature: "minimal reasoning effort in Anthropic Messages",
+                });
+            }
+        }
+    }
     if let Some(output_config) = encode_output_config(
-        options.output_effort,
+        effective_output_effort,
         request.structured_output.as_ref(),
         options.task_budget,
     )? {
@@ -495,7 +527,7 @@ fn encode_request_with_optional_scope(
             json!({ "user_id": metadata.user_id() }),
         );
     }
-    if let Some(thinking) = options.thinking {
+    if let Some(thinking) = effective_thinking {
         body.insert("thinking".to_string(), encode_thinking(thinking));
     }
     if let Some(fallbacks) = &options.fallbacks {

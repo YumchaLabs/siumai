@@ -387,6 +387,7 @@ fn language_input_preserves_messages_and_complete_requests() {
             top_p: Some(0.9),
             stop_sequences: vec!["stop".to_string()],
             seed: Some(7),
+            reasoning: None,
         },
         tools: vec![
             ToolSpec::new(

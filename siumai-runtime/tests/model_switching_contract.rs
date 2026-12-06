@@ -191,6 +191,7 @@ fn rich_agent_request() -> LanguageRequest {
             top_p: Some(0.8),
             stop_sequences: vec!["STOP".to_string()],
             seed: Some(42),
+            reasoning: None,
         },
         tools: vec![
             ToolSpec::new(

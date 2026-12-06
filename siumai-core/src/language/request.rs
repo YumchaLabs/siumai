@@ -69,13 +69,66 @@ impl LanguageRequest {
         }
     }
 
+    /// Prepend one system instruction message to this request.
+    pub fn with_system(mut self, system: impl Into<String>) -> Self {
+        self.messages.insert(0, Message::system(system));
+        self
+    }
+
     pub fn with_generation(mut self, generation: GenerationConfig) -> Self {
         self.generation = generation;
         self
     }
 
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        self.generation.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
+    pub fn with_temperature(mut self, temperature: f64) -> Self {
+        self.generation.temperature = Some(temperature);
+        self
+    }
+
+    pub fn with_top_p(mut self, top_p: f64) -> Self {
+        self.generation.top_p = Some(top_p);
+        self
+    }
+
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.generation.seed = Some(seed);
+        self
+    }
+
+    pub fn with_stop_sequences<I, S>(mut self, sequences: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.generation.stop_sequences = sequences.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_reasoning(mut self, reasoning: ReasoningEffort) -> Self {
+        self.generation.reasoning = Some(reasoning);
+        self
+    }
+
+    pub fn with_tools<I>(mut self, tools: I) -> Self
+    where
+        I: IntoIterator<Item = ToolSpec>,
+    {
+        self.tools = tools.into_iter().collect();
+        self
+    }
+
     pub fn with_tool_choice(mut self, tool_choice: ToolChoice) -> Self {
         self.tool_choice = Some(tool_choice);
+        self
+    }
+
+    pub fn with_structured_output(mut self, structured_output: StructuredOutputSpec) -> Self {
+        self.structured_output = Some(structured_output);
         self
     }
 
@@ -220,6 +273,38 @@ pub enum LanguageRequestError {
     ProviderAnnotations(#[from] ProviderAnnotationError),
 }
 
+/// Portable reasoning effort level aligned with modern reasoning models.
+///
+/// Providers map supported levels to their native wire representation and
+/// reject levels they cannot faithfully encode rather than silently ignoring them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    /// Canonical lowercase wire string for this effort level.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// Common generation controls with omission preserved explicitly.
 ///
 /// Providers reject controls they cannot encode without loss. Model-specific
@@ -232,6 +317,8 @@ pub struct GenerationConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop_sequences: Vec<String>,
     pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -246,6 +333,40 @@ pub enum GenerationConfigError {
 }
 
 impl GenerationConfig {
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        self.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
+    pub fn with_temperature(mut self, temperature: f64) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    pub fn with_top_p(mut self, top_p: f64) -> Self {
+        self.top_p = Some(top_p);
+        self
+    }
+
+    pub fn with_stop_sequences<I, S>(mut self, sequences: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.stop_sequences = sequences.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    pub fn with_reasoning(mut self, reasoning: ReasoningEffort) -> Self {
+        self.reasoning = Some(reasoning);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), GenerationConfigError> {
         if self
             .temperature

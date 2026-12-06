@@ -395,6 +395,43 @@ fn encode_generation_config(
         if !value.is_empty() {
             wire.insert("thinkingConfig".to_string(), Value::Object(value));
         }
+    } else if let Some(reasoning) = generation.reasoning {
+        let mut value = Map::new();
+        match reasoning {
+            siumai_core::ReasoningEffort::None => {
+                value.insert("thinkingBudget".to_string(), Value::from(0));
+            }
+            siumai_core::ReasoningEffort::Minimal => {
+                value.insert(
+                    "thinkingLevel".to_string(),
+                    Value::String(GenerateContentThinkingLevel::Minimal.as_wire().to_string()),
+                );
+            }
+            siumai_core::ReasoningEffort::Low => {
+                value.insert(
+                    "thinkingLevel".to_string(),
+                    Value::String(GenerateContentThinkingLevel::Low.as_wire().to_string()),
+                );
+            }
+            siumai_core::ReasoningEffort::Medium => {
+                value.insert(
+                    "thinkingLevel".to_string(),
+                    Value::String(GenerateContentThinkingLevel::Medium.as_wire().to_string()),
+                );
+            }
+            siumai_core::ReasoningEffort::High => {
+                value.insert(
+                    "thinkingLevel".to_string(),
+                    Value::String(GenerateContentThinkingLevel::High.as_wire().to_string()),
+                );
+            }
+            _ => {
+                return Err(Error::unsupported(
+                    "Gemini Generate Content does not define xhigh/max thinking levels",
+                ));
+            }
+        }
+        wire.insert("thinkingConfig".to_string(), Value::Object(value));
     }
     if let Some(structured) = &request.structured_output {
         if !structured.strict {

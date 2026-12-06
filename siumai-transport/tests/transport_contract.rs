@@ -263,7 +263,7 @@ fn json_post(replay: ReplaySafety) -> RequestPlan {
 }
 
 #[test]
-fn provider_http_settings_preserve_direct_defaults_and_validate_before_build() {
+fn provider_http_settings_preserve_defaults_and_validate_before_build() {
     let defaults = ProviderHttpTransportSettings::default();
     assert_eq!(defaults.limits(), &TransportLimits::default());
     assert_eq!(defaults.retry_policy(), RetryPolicy::default());
@@ -271,8 +271,26 @@ fn provider_http_settings_preserve_direct_defaults_and_validate_before_build() {
     assert_eq!(defaults.call_timeout(), Duration::from_secs(15 * 60));
     assert_eq!(defaults.read_timeout(), Duration::from_secs(5 * 60));
     let debug = format!("{defaults:?}");
-    assert!(debug.contains("Direct"));
+    assert!(debug.contains("SystemProxy"));
     assert!(debug.contains("observer_configured: false"));
+    assert!(debug.contains("custom_client_configured: false"));
+
+    let strict = ProviderHttpTransportSettings::strict_direct();
+    assert!(format!("{strict:?}").contains("Direct"));
+
+    let custom_client = reqwest::Client::new();
+    let custom_settings = defaults
+        .clone()
+        .with_custom_client(custom_client)
+        .expect("custom client should be accepted on default route");
+    assert!(custom_settings.has_custom_client());
+    let proxy = ProxyEndpoint::https("https://proxy.example.com").unwrap();
+    assert_eq!(
+        custom_settings
+            .with_route(HttpTransportRoute::trusted_connect(proxy))
+            .unwrap_err(),
+        TransportConfigError::CustomClientConflictsWithProxyRoute
+    );
 
     let zero_limit = defaults
         .clone()
@@ -621,6 +639,7 @@ fn direct_mode_proxy_environment_helper() {
             .unwrap();
             let transport = ProviderTransport::builder(endpoint)
                 .with_resolver(Arc::new(resolver))
+                .with_http_transport_settings(ProviderHttpTransportSettings::strict_direct())
                 .build()
                 .unwrap();
             let response = transport
@@ -1941,6 +1960,7 @@ async fn connector_dns_guard_resolves_the_actual_host_and_rechecks_the_peer() {
         let transport = ProviderTransport::builder(endpoint)
             .with_resolver(Arc::new(resolver))
             .with_auth(Arc::new(SecretAuth))
+            .with_http_transport_settings(ProviderHttpTransportSettings::strict_direct())
             .build()
             .unwrap();
         assert!(calls.lock().unwrap().is_empty());
@@ -1991,6 +2011,7 @@ async fn public_provider_and_download_policies_reject_private_dns_before_connect
                 address,
                 calls: calls.clone(),
             }))
+            .with_http_transport_settings(ProviderHttpTransportSettings::strict_direct())
             .build()
             .unwrap();
         assert!(calls.lock().unwrap().is_empty());

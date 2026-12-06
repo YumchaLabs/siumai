@@ -229,16 +229,20 @@ impl ProviderTransportBuilder {
             .checked_add(limits.max_queued_requests)
             .ok_or(TransportConfigError::CapacityOverflow)?;
         let maximum_in_flight = limits.max_in_flight_requests;
-        let client = HttpRouteReqwestClient::build(
-            self.http_transport_settings.route(),
-            guarded_client_builder(
-                self.http_transport_settings.connect_timeout(),
-                self.http_transport_settings.read_timeout(),
-                limits,
-            ),
-            Some(&self.endpoint),
-            self.resolver,
-        )?;
+        let client = if let Some(custom) = self.http_transport_settings.custom_client() {
+            HttpRouteReqwestClient::from_custom_client(custom.clone())
+        } else {
+            HttpRouteReqwestClient::build(
+                self.http_transport_settings.route(),
+                guarded_client_builder(
+                    self.http_transport_settings.connect_timeout(),
+                    self.http_transport_settings.read_timeout(),
+                    limits,
+                ),
+                Some(&self.endpoint),
+                self.resolver,
+            )?
+        };
         Ok(ProviderTransport {
             inner: Arc::new(TransportInner {
                 endpoint: self.endpoint,
@@ -968,38 +972,79 @@ impl HttpRouteReqwestClient {
     /// guards the proxy endpoint instead. The caller still owns validation of
     /// the logical request destination; this adapter owns only the selected
     /// network route and peer.
+    fn from_custom_client(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            network_endpoint: None,
+            require_remote_peer: false,
+        }
+    }
+
     fn build(
         route: &HttpTransportRoute,
         builder: reqwest::ClientBuilder,
         direct_endpoint: Option<&EndpointConfig>,
         resolver: Arc<dyn ProviderResolver>,
     ) -> Result<Self, TransportConfigError> {
-        let network_endpoint = route
-            .proxy()
-            .map(|proxy| proxy.endpoint().clone())
-            .or_else(|| direct_endpoint.cloned());
         let mut builder = builder
             .redirect(redirect::Policy::none())
             .referer(false)
-            .no_proxy()
             .retry(reqwest::retry::never());
-        if let Some(endpoint) = &network_endpoint {
-            builder = builder.dns_resolver(GuardedDnsResolver {
-                endpoint: endpoint.clone(),
-                resolver,
-            });
+
+        match route {
+            HttpTransportRoute::SystemProxy => {
+                // Respect standard HTTP_PROXY/HTTPS_PROXY/NO_PROXY environment variables.
+                // Do not attach GuardedDnsResolver so local proxy endpoints (e.g. 127.0.0.1:10809)
+                // work out of the box; hardened multi-tenant deployments use Direct or TrustedConnect.
+                let client = builder
+                    .build()
+                    .map_err(|_| TransportConfigError::ClientBuild)?;
+                Ok(Self {
+                    client,
+                    network_endpoint: None,
+                    require_remote_peer: false,
+                })
+            }
+            HttpTransportRoute::Direct => {
+                let network_endpoint = direct_endpoint.cloned();
+                builder = builder.no_proxy();
+                if let Some(endpoint) = &network_endpoint {
+                    builder = builder.dns_resolver(GuardedDnsResolver {
+                        endpoint: endpoint.clone(),
+                        resolver,
+                    });
+                }
+                let client = builder
+                    .build()
+                    .map_err(|_| TransportConfigError::ClientBuild)?;
+                Ok(Self {
+                    client,
+                    network_endpoint,
+                    require_remote_peer: false,
+                })
+            }
+            HttpTransportRoute::TrustedConnect(_) => {
+                let network_endpoint = route.proxy().map(|proxy| proxy.endpoint().clone());
+                builder = builder.no_proxy();
+                if let Some(endpoint) = &network_endpoint {
+                    builder = builder.dns_resolver(GuardedDnsResolver {
+                        endpoint: endpoint.clone(),
+                        resolver,
+                    });
+                }
+                if let Some(proxy_config) = route.build_reqwest_proxy()? {
+                    builder = builder.proxy(proxy_config);
+                }
+                let client = builder
+                    .build()
+                    .map_err(|_| TransportConfigError::ClientBuild)?;
+                Ok(Self {
+                    client,
+                    network_endpoint,
+                    require_remote_peer: true,
+                })
+            }
         }
-        if let Some(proxy_config) = route.build_reqwest_proxy()? {
-            builder = builder.proxy(proxy_config);
-        }
-        let client = builder
-            .build()
-            .map_err(|_| TransportConfigError::ClientBuild)?;
-        Ok(Self {
-            client,
-            network_endpoint,
-            require_remote_peer: route.proxy().is_some(),
-        })
     }
 
     /// Start one request without exposing the configured reqwest client.

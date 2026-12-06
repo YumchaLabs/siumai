@@ -7,6 +7,7 @@ pub mod annotations;
 pub mod error;
 pub mod experimental;
 pub mod language;
+pub mod middleware;
 pub mod model;
 pub mod options;
 pub mod profile;
@@ -41,7 +42,12 @@ pub use language::{
     OpaqueProviderItemBuilder, OpaqueProviderItemError, PartialLanguageOutput,
     PartialLanguageOutputBudget, PartialLanguageOutputError, PartialLanguageOutputPart,
     PartialStructuredOutput, ProviderItemRelation, ProviderProvenance, ProviderProvenanceError,
-    StructuredOutputSpec, ToolChoice, Warning, WarningKind,
+    ReasoningEffort, StructuredOutputSpec, ToolChoice, Warning, WarningKind,
+};
+pub use middleware::{
+    DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
+    LanguageModelMiddleware, NextGenerate, NextStream, SimulateStreamingMiddleware,
+    TracingMiddleware, WrappedLanguageModel, wrap_language_model, wrap_shared_language_model,
 };
 pub use model::{
     EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, ImageArtifact,
@@ -57,6 +63,7 @@ pub use options::{
     ProviderOptionError, ProviderOptionPatch, ProviderOptionSelection, ProviderOptionTarget,
     ProviderOptions, RetryIntent, TypedProviderOptions,
 };
+#[doc(hidden)]
 pub use profile::{
     ApiStability, CatalogError, GenericSupportClaim, ModelCatalog, ModelLifecycle, ModelProfile,
     NativeSupportScope, NativeSurfaceBinding, NativeSurfaceKind, NativeVerificationEvidence,

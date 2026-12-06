@@ -444,6 +444,23 @@ fn encode_generation_config(
             "thinking_level".to_string(),
             Value::String(level.as_wire().to_string()),
         );
+    } else if let Some(reasoning) = request.generation.reasoning {
+        let level = match reasoning {
+            siumai_core::ReasoningEffort::Minimal
+            | siumai_core::ReasoningEffort::Low
+            | siumai_core::ReasoningEffort::Medium
+            | siumai_core::ReasoningEffort::High
+            | siumai_core::ReasoningEffort::XHigh => reasoning.as_str(),
+            _ => {
+                return Err(Error::unsupported(
+                    "Gemini Interactions supports minimal/low/medium/high/xhigh thinking levels only",
+                ));
+            }
+        };
+        generation.insert(
+            "thinking_level".to_string(),
+            Value::String(level.to_string()),
+        );
     }
     if let Some(summaries) = config.thinking_summaries {
         generation.insert(

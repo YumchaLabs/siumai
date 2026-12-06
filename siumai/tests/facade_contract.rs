@@ -1488,6 +1488,7 @@ async fn language_facade_preserves_a_complete_rich_request() {
             top_p: Some(0.8),
             stop_sequences: vec!["done".to_string()],
             seed: Some(7),
+            reasoning: None,
         },
         tools: vec![tool],
         tool_choice: Some(ToolChoice::Named {
@@ -1581,6 +1582,7 @@ async fn anthropic_provider_executes_typed_options_through_the_language_facade()
             top_p: Some(0.5),
             stop_sequences: Vec::new(),
             seed: None,
+            reasoning: None,
         },
     );
     let options = AnthropicMessagesOptions::new()

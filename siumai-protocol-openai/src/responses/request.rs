@@ -9,8 +9,8 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind, LanguageRequest, MediaData,
-    Message, MessageRole, ModelId, OpaqueProviderItem, ProviderScope, StructuredOutputSpec,
-    ToolChoice, ToolOutcome, ToolResult,
+    Message, MessageRole, ModelId, OpaqueProviderItem, ProviderScope, ReasoningEffort,
+    StructuredOutputSpec, ToolChoice, ToolOutcome, ToolResult,
 };
 
 use crate::{NoPromptCacheAnnotations, PromptCacheAnnotationResolver};
@@ -360,6 +360,24 @@ pub fn encode_request_with_options_and_resolver(
     );
     insert_optional_f64(&mut body, "temperature", request.generation.temperature)?;
     insert_optional_f64(&mut body, "top_p", request.generation.top_p)?;
+    if let Some(reasoning) = request.generation.reasoning
+        && !options.extra.contains_key("reasoning")
+    {
+        let effort = match reasoning {
+            ReasoningEffort::None
+            | ReasoningEffort::Minimal
+            | ReasoningEffort::Low
+            | ReasoningEffort::Medium
+            | ReasoningEffort::High
+            | ReasoningEffort::XHigh => reasoning.as_str(),
+            _ => {
+                return Err(Error::unsupported(
+                    "OpenAI Responses does not define a `max` reasoning effort; use `xhigh` or typed provider options",
+                ));
+            }
+        };
+        body.insert("reasoning".to_string(), json!({ "effort": effort }));
+    }
 
     let mut tools = Vec::new();
     let mut namespace_indexes = BTreeMap::<String, (String, usize)>::new();
