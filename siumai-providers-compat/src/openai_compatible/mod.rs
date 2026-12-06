@@ -9,7 +9,16 @@ mod configured;
 
 #[cfg(feature = "alibaba")]
 pub(crate) use configured::instance_replay_domain;
-#[cfg(any(feature = "azure-openai", feature = "openrouter"))]
+#[cfg(any(
+    feature = "ollama",
+    feature = "openrouter",
+    feature = "azure-openai",
+    feature = "mistral",
+    feature = "together",
+    feature = "fireworks",
+    feature = "perplexity",
+    feature = "cerebras",
+))]
 pub(crate) use configured::{endpoint_for_url, instance_profile};
 
 pub use configured::{

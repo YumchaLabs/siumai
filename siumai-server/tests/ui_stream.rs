@@ -25,6 +25,7 @@ use siumai_server::{
 struct ScriptedModel {
     descriptor: ModelDescriptor,
     steps: Mutex<VecDeque<Vec<Result<LanguageStreamEvent, Error>>>>,
+    generates: Mutex<VecDeque<Result<LanguageResponse, LanguageCallError>>>,
 }
 
 impl ScriptedModel {
@@ -36,7 +37,16 @@ impl ScriptedModel {
                 ModelFamily::Language,
             ),
             steps: Mutex::new(steps.into()),
+            generates: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn with_generate_responses(
+        mut self,
+        generates: impl Into<VecDeque<Result<LanguageResponse, LanguageCallError>>>,
+    ) -> Self {
+        self.generates = Mutex::new(generates.into());
+        self
     }
 }
 
@@ -48,12 +58,20 @@ impl Model for ScriptedModel {
 
 #[async_trait]
 impl LanguageModel for ScriptedModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         _request: LanguageRequest,
         _options: CallOptions,
     ) -> Result<LanguageResponse, LanguageCallError> {
-        panic!("only streaming is exercised");
+        self.generates
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted generate step")
     }
 
     async fn stream(
@@ -334,6 +352,68 @@ async fn ui_response_projects_refusal_only_stream_visibly() {
             json!({"type": "text-end", "id": "refusal-0"}),
             json!({"type": "finish-step"}),
             json!({"type": "finish", "finishReason": "content-filter"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ui_response_projects_repaired_structured_output_before_finish() {
+    use siumai_runtime::Output;
+
+    let bad_json = LanguageResponse::completed(
+        vec![ContentPart::Text {
+            text: "{broken".to_owned(),
+        }],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let repaired_json = LanguageResponse::completed(
+        vec![ContentPart::Text {
+            text: r#"{"ok":true}"#.to_owned(),
+        }],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = ScriptedModel::new([vec![
+        Ok(LanguageStreamEvent::TextStart {
+            id: "text-0".to_owned(),
+        }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "text-0".to_owned(),
+            delta: "{broken".to_owned(),
+        }),
+        Ok(LanguageStreamEvent::TextEnd {
+            id: "text-0".to_owned(),
+        }),
+        Ok(completed(bad_json)),
+    ]])
+    .with_generate_responses([Ok(repaired_json)]);
+    let stream = stream_text(model)
+        .prompt("return json")
+        .output(Output::json().repair_once())
+        .await
+        .unwrap();
+
+    let response = into_ui_message_sse_response(stream);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let chunks = decode_body(std::str::from_utf8(&bytes).unwrap());
+    assert_eq!(
+        chunks,
+        [
+            json!({"type": "start"}),
+            json!({"type": "start-step"}),
+            json!({"type": "text-start", "id": "text-0"}),
+            json!({"type": "text-delta", "id": "text-0", "delta": "{broken"}),
+            json!({"type": "text-end", "id": "text-0"}),
+            json!({"type": "finish-step"}),
+            json!({"type": "start-step"}),
+            json!({"type": "text-start", "id": "repair-0"}),
+            json!({"type": "text-delta", "id": "repair-0", "delta": r#"{"ok":true}"#}),
+            json!({"type": "text-end", "id": "repair-0"}),
+            json!({"type": "finish-step"}),
+            json!({"type": "finish", "finishReason": "stop"}),
         ]
     );
 }
