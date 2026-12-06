@@ -35,8 +35,8 @@ pub use auth::{
 };
 pub use converse::{BedrockLanguageModel, BedrockToolResultContent};
 pub use embedding::{
-    BedrockEmbeddingInputType, BedrockEmbeddingModel, BedrockEmbeddingOptions,
-    BedrockEmbeddingTruncate, BedrockEmbeddingType,
+    BedrockEmbeddingDialect, BedrockEmbeddingInputType, BedrockEmbeddingModel,
+    BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
 };
 pub use image::{BedrockImageModel, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle};
 pub use options::{
@@ -46,3 +46,4 @@ pub use options::{
 };
 pub use profile::{BEDROCK_CONVERSE_API_MODE_ID, BEDROCK_INVOKE_API_MODE_ID, BEDROCK_PROVIDER_ID};
 pub use provider::{BedrockConfigError, BedrockProvider, BedrockProviderBuilder};
+pub use siumai_transport::{AuthRefresh, CredentialRevision};

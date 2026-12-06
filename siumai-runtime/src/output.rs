@@ -602,7 +602,7 @@ impl<T> OutputDescriptor<T> {
         }
         request
             .messages
-            .push(Message::text(MessageRole::Developer, REPAIR_INSTRUCTION));
+            .push(Message::text(MessageRole::User, REPAIR_INSTRUCTION));
         request.tools.clear();
         request.tool_choice = None;
         request.structured_output = Some(self.spec.clone());

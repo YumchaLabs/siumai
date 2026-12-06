@@ -1,19 +1,20 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
 use siumai_core::{
-    CallOptions, EmbeddingModel, EmbeddingRequest, ErrorKind, ImageModel, ImageRequest, MediaData,
-    UsageValue,
+    CallOptions, EmbeddingModel, EmbeddingRequest, ErrorDetail, ErrorKind, ImageModel,
+    ImageRequest, MediaData, ResourceKind, UsageValue,
 };
 use siumai_provider_bedrock::{
-    BedrockEmbeddingInputType, BedrockEmbeddingOptions, BedrockEmbeddingTruncate,
-    BedrockEmbeddingType, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle, models,
+    BedrockEmbeddingDialect, BedrockEmbeddingInputType, BedrockEmbeddingOptions,
+    BedrockEmbeddingTruncate, BedrockEmbeddingType, BedrockImageOptions, BedrockImageQuality,
+    BedrockImageStyle, models,
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_json, method, path},
 };
 
-use super::custom_provider;
+use super::{PNG, custom_provider};
 
 #[tokio::test]
 async fn titan_v2_invokes_one_input_with_dimensions_normalization_and_float_vectors() {
@@ -22,11 +23,12 @@ async fn titan_v2_invokes_one_input_with_dimensions_normalization_and_float_vect
         .embedding(models::AMAZON_TITAN_EMBED_TEXT_V2)
         .unwrap();
     let floats = vec![0.25_f32; 256];
+    let binary = vec![1_u8; 256];
     Mock::given(method("POST")).and(path("/model/amazon.titan-embed-text-v2%3A0/invoke"))
         .and(body_json(json!({"inputText":"fixture text","dimensions":256,"normalize":false,"embeddingTypes":["float","binary"]})))
         .respond_with(ResponseTemplate::new(200).insert_header("x-amzn-requestid", "fixture-embed-id").set_body_json(json!({
             "embedding": floats,
-            "embeddingsByType":{"float": floats,"binary":[1,0]},
+            "embeddingsByType":{"float": floats,"binary": binary},
             "inputTextTokenCount":5,
         }))).expect(1).mount(&server).await;
     let mut native = BedrockEmbeddingOptions::default();
@@ -53,7 +55,7 @@ async fn titan_v2_invokes_one_input_with_dimensions_normalization_and_float_vect
     assert_eq!(response.usage.output_tokens, UsageValue::Unknown);
     assert_eq!(
         response.provider["bedrock"]["embeddings"]["binary"],
-        json!([[1, 0]])
+        json!([binary])
     );
     for request in [
         EmbeddingRequest::new(["one", "two"]).unwrap(),
@@ -185,8 +187,6 @@ async fn embed_rejects_wrong_count_and_non_finite_floats() {
     }
 }
 
-const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==";
-
 #[tokio::test]
 async fn invokes_nova_canvas_and_titan_image_generator_as_text_image() {
     let server = MockServer::start().await;
@@ -303,4 +303,209 @@ async fn image_failures_preserve_png_bounds_and_never_replay() {
         assert_eq!(error.kind(), expected);
         assert!(!format!("{error:?} {error}").contains("canary"));
     }
+}
+
+#[tokio::test]
+async fn opaque_embedding_profile_uses_the_explicit_dialect() {
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    let arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcdefgh1234";
+    let target = "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fabcdefgh1234/invoke";
+    let cohere = provider
+        .embedding_with_dialect(arn, BedrockEmbeddingDialect::CohereV4)
+        .unwrap();
+    let titan = provider
+        .embedding_with_dialect(arn, BedrockEmbeddingDialect::TitanTextV2)
+        .unwrap();
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let vectors = vec![vec![0.5_f32; 256]];
+    Mock::given(path(target))
+        .and(body_json(
+            json!({"texts":["text"],"input_type":"search_document","output_dimension":256}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"embeddings":vectors})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path(target))
+        .and(body_json(json!({"inputText":"text","dimensions":256})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"embedding":vectors[0]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let request = EmbeddingRequest::single("text")
+        .unwrap()
+        .with_dimensions(256)
+        .unwrap();
+    for model in [cohere, titan] {
+        let response = model
+            .embed(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.embeddings, vectors);
+    }
+}
+
+#[tokio::test]
+async fn recognized_embedding_input_limits_count_characters_before_submission() {
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    for (id, target, max_chars, cohere) in [
+        (
+            models::AMAZON_TITAN_EMBED_TEXT_V2,
+            "/model/amazon.titan-embed-text-v2%3A0/invoke",
+            50_000,
+            false,
+        ),
+        (
+            models::COHERE_EMBED_ENGLISH_V3,
+            "/model/cohere.embed-english-v3/invoke",
+            2_048,
+            true,
+        ),
+    ] {
+        let model = provider.embedding(id).unwrap();
+        let text = "é".repeat(max_chars);
+        let defaults = CallOptions::default();
+        let prior_calls = server.received_requests().await.unwrap().len();
+        let error = model
+            .embed(
+                EmbeddingRequest::single(format!("{text}é")).unwrap(),
+                defaults.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(server.received_requests().await.unwrap().len(), prior_calls);
+        let (body, result) = if cohere {
+            (
+                json!({"texts":[text],"input_type":"search_document"}),
+                json!({"embeddings":[[0.5]]}),
+            )
+        } else {
+            (json!({"inputText":text}), json!({"embedding":[0.5]}))
+        };
+        Mock::given(path(target))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(result))
+            .expect(1)
+            .mount(&server)
+            .await;
+        model
+            .embed(EmbeddingRequest::single(text).unwrap(), defaults)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cohere_quantized_vectors_match_float_width_or_packed_byte_width() {
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    let float = vec![0.5; 9];
+    let encodings = json!({
+        "float":[float], "int8":[[-1,0,1,2,3,4,5,6,7]], "uint8":[[0,1,2,3,4,5,6,7,8]],
+        "binary":[[-128,1]], "ubinary":[[128,1]],
+    });
+    let mut options = BedrockEmbeddingOptions::default();
+    options.embedding_types = vec![
+        BedrockEmbeddingType::Float,
+        BedrockEmbeddingType::Int8,
+        BedrockEmbeddingType::Uint8,
+        BedrockEmbeddingType::Binary,
+        BedrockEmbeddingType::Ubinary,
+    ];
+    let options = CallOptions::default()
+        .with_provider_options(&options)
+        .unwrap();
+    for invalid in [
+        None,
+        Some("int8"),
+        Some("uint8"),
+        Some("binary"),
+        Some("ubinary"),
+    ] {
+        let id = format!("cohere.embed-{}", invalid.unwrap_or("valid"));
+        let mut payload = encodings.clone();
+        if let Some(key) = invalid {
+            payload[key] = json!([[1]]);
+        }
+        Mock::given(path(format!("/model/{id}/invoke")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"embeddings":payload})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = provider
+            .embedding(id)
+            .unwrap()
+            .embed(EmbeddingRequest::single("text").unwrap(), options.clone())
+            .await;
+        if invalid.is_some() {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::ProtocolViolation);
+        } else {
+            assert_eq!(
+                result.unwrap().provider["bedrock"]["embeddings"]["binary"],
+                encodings["binary"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn historical_image_codecs_report_filtered_counts_and_validate_titan_dimensions() {
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    let titan = provider
+        .image(models::AMAZON_TITAN_IMAGE_GENERATOR_V2)
+        .unwrap();
+    let nova = provider.image(models::AMAZON_NOVA_CANVAS).unwrap();
+    let request = ImageRequest::new("image prompt").unwrap();
+    let defaults = CallOptions::default();
+    let error = titan
+        .generate_image(
+            request.clone().with_size(640, 640).unwrap(),
+            defaults.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(server.received_requests().await.unwrap().is_empty());
+    Mock::given(path("/model/amazon.titan-image-generator-v2%3A0/invoke"))
+        .and(body_json(
+            json!({"taskType":"TEXT_IMAGE","textToImageParams":{"text":"image prompt"},
+            "imageGenerationConfig":{"numberOfImages":1,"width":1173,"height":640}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"images":[PNG]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    titan
+        .generate_image(
+            request.clone().with_size(1173, 640).unwrap(),
+            defaults.clone(),
+        )
+        .await
+        .unwrap();
+    Mock::given(path("/model/amazon.nova-canvas-v1%3A0/invoke"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"images":[PNG],"error":"moderation-canary"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = nova
+        .generate_image(request.with_count(3).unwrap(), defaults)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PartialResult);
+    assert_eq!(
+        error.detail(),
+        Some(&ErrorDetail::PartialResult {
+            resource: ResourceKind::ImageOutputs,
+            expected: 3,
+            actual: 1
+        })
+    );
+    assert!(!format!("{error:?} {error}").contains("moderation-canary"));
 }

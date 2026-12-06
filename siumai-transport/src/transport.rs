@@ -162,6 +162,15 @@ pub trait TransportObserver: Send + Sync {
 /// The transport retains replay proof, attempt budgeting, backoff, and deadlines.
 pub trait RetryClassifier: Send + Sync {
     fn classify_status(&self, status: StatusCode) -> Option<RetryReason>;
+
+    /// Classify a response using its validated headers as well as its status.
+    fn classify_response_head(
+        &self,
+        status: StatusCode,
+        _headers: &HeaderMap,
+    ) -> Option<RetryReason> {
+        self.classify_status(status)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -581,15 +590,15 @@ impl ProviderTransport {
                     response_limit_error(response.status(), response.headers(), Vec::new(), error);
                 return Err(self.finish_attempt_loop_error(call_id, attempts, error));
             }
-            let can_refresh = response.status() == StatusCode::UNAUTHORIZED
-                && self.inner.auth.supports_refresh()
-                && !refreshed_once
-                && credential_revision.is_some();
             let retry_reason = standard_retry_reason(response.status()).or_else(|| {
                 self.inner
                     .retry_classifier
-                    .classify_status(response.status())
+                    .classify_response_head(response.status(), response.headers())
             });
+            let can_refresh = matches!(retry_reason, Some(RetryReason::Unauthorized))
+                && self.inner.auth.supports_refresh()
+                && !refreshed_once
+                && credential_revision.is_some();
             let retry_reason = match retry_reason {
                 Some(RetryReason::Unauthorized) if !can_refresh => None,
                 reason => reason,

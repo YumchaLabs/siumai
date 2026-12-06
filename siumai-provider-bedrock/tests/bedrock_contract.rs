@@ -10,12 +10,10 @@ use siumai_core::{
     LanguageRequest, Message, Model, ModelFamily, Provider, ReplayDomain, ReplayDomainId,
 };
 use siumai_provider_bedrock::{
-    BedrockConfigError, BedrockCredential, BedrockCredentialSource, BedrockProvider,
-    BedrockProviderBuilder, BedrockSigV4Credentials, models,
+    AuthRefresh, BedrockConfigError, BedrockCredential, BedrockCredentialSource, BedrockProvider,
+    BedrockProviderBuilder, BedrockSigV4Credentials, CredentialRevision, models,
 };
-use siumai_transport::{
-    AuthRefresh, CredentialRevision, EndpointConfig, ProviderHttpTransportSettings,
-};
+use siumai_transport::{EndpointConfig, ProviderHttpTransportSettings};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_json, header, method, path},
@@ -23,8 +21,12 @@ use wiremock::{
 
 #[path = "bedrock_contract/converse.rs"]
 mod converse;
+#[path = "bedrock_contract/eventstream.rs"]
+mod eventstream;
 #[path = "bedrock_contract/invoke.rs"]
 mod invoke;
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==";
 
 fn custom_builder(server: &MockServer, replay: &str) -> BedrockProviderBuilder {
     BedrockProvider::builder()
@@ -53,6 +55,7 @@ fn official_endpoints_validate_regions_and_publish_family_identity() {
         ("ap-northeast-1", "amazonaws.com"),
         ("us-gov-west-1", "amazonaws.com"),
         ("cn-north-1", "amazonaws.com.cn"),
+        ("eusc-de-east-1", "amazonaws.eu"),
     ] {
         let provider = BedrockProvider::builder()
             .with_region(region)
@@ -202,6 +205,7 @@ async fn static_sigv4_applies_payload_hash_timestamp_and_session_token() {
         .unwrap();
     assert!(!format!("{credential:?}").contains("canary"));
     let provider = custom_builder(&server, "fixture-signing-target")
+        .with_region("eusc-de-east-1")
         .with_credential(credential)
         .build()
         .unwrap();
@@ -230,7 +234,7 @@ async fn static_sigv4_applies_payload_hash_timestamp_and_session_token() {
         server.uri().trim_start_matches("http://")
     );
     let auth = headers["authorization"].to_str().unwrap();
-    assert!(auth.starts_with(&format!("AWS4-HMAC-SHA256 Credential=FIXTUREACCESS/{}/us-east-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=", &date[..8])));
+    assert!(auth.starts_with(&format!("AWS4-HMAC-SHA256 Credential=FIXTUREACCESS/{}/eusc-de-east-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=", &date[..8])));
     assert_eq!(auth.rsplit_once('=').unwrap().1.len(), 64);
 }
 
@@ -273,7 +277,10 @@ async fn sigv4_source_refreshes_the_rejected_revision_only_for_replay_safe_calls
     let source = Arc::new(RotatingSource(AtomicUsize::new(0)));
     Mock::given(path("/model/amazon.titan-embed-text-v1/invoke"))
         .and(header("x-amz-security-token", "fixture-token-first"))
-        .respond_with(ResponseTemplate::new(401))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("x-amzn-errortype", "ExpiredTokenException:client"),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -306,7 +313,9 @@ async fn sigv4_source_refreshes_the_rejected_revision_only_for_replay_safe_calls
     let source = Arc::new(RotatingSource(AtomicUsize::new(0)));
     Mock::given(path("/model/future.conversation/converse"))
         .and(header("x-amz-security-token", "fixture-token-first"))
-        .respond_with(ResponseTemplate::new(401))
+        .respond_with(
+            ResponseTemplate::new(403).insert_header("x-amzn-errortype", "ExpiredTokenException"),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -321,5 +330,34 @@ async fn sigv4_source_refreshes_the_rejected_revision_only_for_replay_safe_calls
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Authentication);
+    assert_eq!(source.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn sigv4_access_denied_does_not_refresh_or_retry_an_embedding() {
+    let server = MockServer::start().await;
+    let source = Arc::new(RotatingSource(AtomicUsize::new(0)));
+    Mock::given(path("/model/amazon.titan-embed-text-v1/invoke"))
+        .and(header("x-amz-security-token", "fixture-token-first"))
+        .respond_with(
+            ResponseTemplate::new(403).insert_header("x-amzn-errortype", "AccessDeniedException"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = custom_builder(&server, "fixture-access-denied")
+        .with_credential(BedrockCredential::sigv4_provider(source.clone()))
+        .build()
+        .unwrap();
+    let error = provider
+        .embedding(models::AMAZON_TITAN_EMBED_TEXT_V1)
+        .unwrap()
+        .embed(
+            EmbeddingRequest::single("fixture text").unwrap(),
+            CallOptions::default().with_max_attempts(3).unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Authorization);
     assert_eq!(source.0.load(Ordering::SeqCst), 1);
 }

@@ -27,65 +27,83 @@ handles. Construction, registration, and model lookup are synchronous and networ
 
 `from_env()` reads `AWS_REGION` or falls back to `AWS_DEFAULT_REGION` when it is absent.
 A nonempty `AWS_BEARER_TOKEN_BEDROCK` selects Bearer authentication. Otherwise the builder
-requires both `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` and accepts `AWS_SESSION_TOKEN`.
+requires both `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. An empty `AWS_SESSION_TOKEN`
+is treated as absent.
 
 `BedrockProvider::builder()` supports explicit `BedrockCredential::api_key` or
 `BedrockCredential::sigv4`. Add a temporary session token with `with_session_token`.
 `BedrockCredential::sigv4_provider` accepts a host-owned async `BedrockCredentialSource`
-that supplies `BedrockSigV4Credentials` and a `CredentialRevision`. The source manages
-STS acquisition, caching, and expiry. An unauthorized replay-safe request can ask the
-source for refreshed credentials while identifying the rejected revision. Requests for
-Converse, ConverseStream, and images each use one transport attempt. Embeddings permit
-transport retries and credential refresh under the configured attempt policy.
+that supplies `BedrockSigV4Credentials` and a `CredentialRevision`. Implementations can
+import `AuthRefresh` and `CredentialRevision` from this crate. The source manages STS
+acquisition, caching, and expiry. An unauthorized replay-safe request can ask the source
+once for refreshed credentials while identifying the rejected revision. This includes HTTP
+403 `ExpiredTokenException`. Converse, ConverseStream, and image requests each use one
+transport attempt. Embeddings permit retries and refresh under the configured attempt policy.
 
 Official regional endpoints use `bedrock-runtime.{region}.amazonaws.com` in standard
-AWS regions and GovCloud and `bedrock-runtime.{region}.amazonaws.com.cn` in China.
+AWS regions and GovCloud, `.amazonaws.com.cn` in China, and `.amazonaws.eu` in the
+European Sovereign Cloud.
 `with_endpoint` accepts a transport `EndpointConfig`, an explicit custom `ReplayDomain`,
 and an explicit credential. Custom SigV4 configurations also need a signing region.
 `BedrockCredential::unauthenticated` is available for an explicitly configured custom
-endpoint. For official configurations serving distinct accounts, use a distinct
-non-secret `with_replay_scope` for each account. For a custom endpoint use a replay audience
-specific to the endpoint and an appropriate caller scope.
+endpoint. Official provider instances isolate reasoning replay by default. Share an explicit,
+non-secret `with_replay_scope` across instances serving the same AWS account and region when
+their histories need to interoperate. For a custom endpoint use a replay audience specific to
+the endpoint and an appropriate caller scope.
 
 ## Language models
 
 Converse projects leading system and developer instructions to `system`. User media uses
-inline image or document bytes. A document requires a text block in its message. Document
-names use a bounded, sanitized basename. `BedrockCachePoint` adds a prompt-cache checkpoint
-after a message, content block, or tool. The `BedrockCacheTtl` values encode `5m` and `1h`.
+inline image or document bytes. Bedrock allows up to five documents per wire message and
+requires a text block in each message that contains a document. Consecutive messages with the
+same wire role are merged before applying these limits. Document names use a bounded, sanitized
+basename. Image dimensions are limited to 8,000 pixels on each axis. `BedrockCachePoint` adds
+a checkpoint after a message, content block, or tool where the selected model supports it.
+For Claude, place `1h` checkpoints before `5m` or default checkpoints in tools, system, and
+message order.
 
 `BedrockConverseOptions` controls guardrails, latency, service tier, reasoning, bounded
 model-specific fields, response field paths, and invocation metadata. Call options use the
 canonical `amazon-bedrock` namespace required by Siumai's configured model binding. Cache
 annotations use `bedrock` and the `converse` API mode. Use `with_provider_options_for` for
 guardrails, request metadata, additional model request fields, or an image negative prompt.
-The provider returns requested model response fields under `provider_metadata()["bedrock"]`.
+The response returns requested model fields, metrics, service tier, and performance configuration
+under `provider_metadata()["bedrock"]`. When AWS returns a trace, the `trace` entry identifies
+an opaque response content part with kind `bedrock-converse-trace`. Read its bounded payload
+with `OpaqueProviderItem::data()`. The item's default `Debug` redacts the payload.
 
 The portable reasoning control maps to verified Claude adaptive-thinking and Nova 2 Lite
 controls for those models. Explicit `BedrockReasoningConfig` variants choose a native
 reasoning format, including Claude manual budgets. When both are supplied they must agree.
 For Claude Sonnet 5.5 and Opus 5.5, the typed reasoning control supports adaptive thinking.
+`BedrockConverseOptions::nova_top_k` sets top-k sampling for supported Nova v1 models.
 Visible reasoning is available in the response. Replay uses the signed or redacted opaque
 block and requires matching provider scopes and model IDs. For conversation history, use
 `LanguageResponse::project_assistant_history()` so the opaque block stays alongside the text.
 Preserve the preceding turns because Claude binds reasoning to its conversation prefix.
 See [adaptive thinking] and [preserved thinking].
 
-`CallOptions::with_tools_disabled(true)` omits `toolConfig`. An absent tool choice, `Auto`,
-and `None` are accepted when tools are absent or suppressed. `Required` and `Named` require
-enabled tools. With tools enabled, use `Auto`, `Required`, or `Named`. `None` is unsupported
-in that configuration. Ordinary successful tool results use text for a string and `json` for
-other values. `BedrockToolResultContent::success` constructs explicit text, JSON, and inline
-image blocks in one result. Tool input must be a JSON object.
+`CallOptions::with_tools_disabled(true)` removes tools and tool choice from ordinary model
+requests. Managed prompt versions own their saved tools, so requests that require tool
+suppression fail locally. A Prompt Management ARN can invoke a saved template without
+additional messages. AWS requires any system instructions, inference parameters, additional
+model request fields, and tool configuration to come from that template.
+
+Tool input schemas must declare a top-level object. Tool results must match distinct call IDs
+from the preceding assistant turn. Ordinary successful results encode as text or JSON and omit
+`status`. `BedrockToolResultContent::success` builds an annotated `MessagePart` for explicit
+native text, JSON, and inline image blocks. Use `Message::new(MessageRole::Tool, [part])`
+to put it in history. Bedrock reports server-side tool calls as unsupported.
 
 A `StructuredOutputSpec` requests native `outputConfig.textFormat` schema-constrained output.
 Bedrock applies its JSON Schema rules for either value of the portable `strict` flag.
 
-ConverseStream verifies both EventStream CRCs, respects frame and event limits, and completes
-only after `messageStop` and clean framing EOF. This lets usage metadata following `messageStop`
-reach the final response. Truncation and guardrail intervention are incomplete response reasons.
-A framing, protocol, or service failure after stream setup yields one failed terminal event and
-retains bounded partial output when available.
+ConverseStream verifies both EventStream CRCs and uses the configured transport frame, event,
+and header limits. A complete stream requires `messageStop`, then `metadata`, then clean EOF.
+Citations become text and citation parts. Other documented native content can be retained as
+bounded, scope-bound opaque parts. Malformed output, context window exhaustion, and output token
+exhaustion have distinct termination reasons. A framing, protocol, or service failure after
+stream setup yields one failed terminal event with bounded partial output when available.
 
 AWS reports `inputTokens` as the non-cached input bucket. Siumai sets `no_cache_input_tokens`
 to `inputTokens` and computes `input_tokens` as `inputTokens + cacheReadInputTokens +
@@ -102,18 +120,22 @@ reasoning and visible output tokens, so their individual counts remain unknown.
   `search_document`. Embed v4 supports selectable output dimensions. If `embedding_types`
   is supplied, include `Float` for the portable embedding response. Supplementary encodings
   are available under `response.provider["bedrock"]["embeddings"]`.
-- **Nova Canvas and Titan Image Generator** support `TEXT_IMAGE` with PNG output.
-  `BedrockImageOptions` supplies quality, CFG scale, negative text, a seed, and Nova Canvas
-  styles. Each generated artifact is bounded to 20 MiB after decoding. Use transport settings
-  or call options to set suitable timeouts for image generation.
+- **Historical image codecs** retain `TEXT_IMAGE` request and PNG response compatibility for
+  Nova Canvas and Titan Image Generator. Treat both codecs as historical as of September 30,
+  2026, when Nova Canvas reached end of life. AWS lists Titan Image Generator v2 separately
+  in its legacy lifecycle information. `BedrockImageOptions` describes their historical wire
+  settings. The codecs remain available for compatible endpoints and offline fixtures. See
+  the [Nova Canvas model card] and [Titan Image Generator model card].
 
 Unrecognized embedding model IDs use the single-text Titan baseline, with `cohere.embed-*`
-selecting Cohere's text contract. Unrecognized image model IDs use the `TEXT_IMAGE` baseline.
-Language model IDs use Converse without guessing any model-specific defaults.
+selecting Cohere's text contract. For an application inference profile ARN that hides its backing
+model, call `BedrockProvider::embedding_with_dialect` with the corresponding
+`BedrockEmbeddingDialect`. This selects the wire codec locally. Unrecognized image model IDs
+use the `TEXT_IMAGE` baseline. Language model IDs use Converse with protocol defaults.
 
 ## Support evidence
 
-Verified against AWS documentation on 2026-12-06. The official AWS scopes are native and use
+Verified against AWS documentation on 2026-12-07. The official AWS scopes are native and use
 Siumai's stable model-family traits. Offline fixtures cover request shape, response decoding,
 the credential lifecycle, and stream framing. Model support varies by model and region.
 
@@ -121,10 +143,17 @@ the credential lifecycle, and stream framing. Model support varies by model and 
 | --- | --- | --- |
 | Language | Converse and ConverseStream | [Converse], [ConverseStream], [prompt caching], [structured outputs] |
 | Embedding | InvokeModel | [Titan Text Embeddings], [Cohere Embed v3], [Cohere Embed v4] |
-| Image | InvokeModel | [Nova Canvas], [Titan Image Generator] |
+| Historical image codecs | InvokeModel | [Nova Canvas], [Titan Image Generator] |
 
 [Authentication], [SigV4], [regional endpoints], [EventStream], and [model cards] document
 cross-cutting wire and model behavior.
+
+The offline structured-output repair fixture exercises Bedrock with `siumai-runtime` in an
+independent test package. Run it from the workspace root with the configured Cargo target directory.
+
+```sh
+cargo test --manifest-path siumai-provider-bedrock/tests/structured-repair/Cargo.toml --test structured_repair
+```
 
 [Converse]: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
 [ConverseStream]: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html
@@ -137,6 +166,8 @@ cross-cutting wire and model behavior.
 [Cohere Embed v4]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html
 [Nova Canvas]: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
 [Titan Image Generator]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-image.html
+[Nova Canvas model card]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-canvas.html
+[Titan Image Generator model card]: https://docs.aws.amazon.com/es_es/bedrock/latest/userguide/model-card-amazon-titan-image-generator-g1-v2.html
 [Authentication]: https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html
 [SigV4]: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html
 [regional endpoints]: https://docs.aws.amazon.com/general/latest/gr/bedrock.html

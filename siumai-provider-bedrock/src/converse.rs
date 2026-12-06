@@ -5,13 +5,17 @@ use siumai_core::{
 };
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestPlan};
 
-use crate::{http, options::typed_options};
+use crate::{endpoint::is_managed_prompt, http, options::typed_options};
 
+mod media;
+mod reasoning;
 mod request;
 mod response;
+mod schema;
 mod stream;
+mod tool_result;
 
-pub use request::BedrockToolResultContent;
+pub use tool_result::BedrockToolResultContent;
 
 const EVENTSTREAM: &str = "application/vnd.amazon.eventstream";
 
@@ -43,6 +47,7 @@ impl BedrockLanguageModel {
             options_value,
             options.tools_disabled(),
             streaming,
+            self.transport.limits().max_request_bytes,
         )?;
         let (action, accept) = if streaming {
             ("converse-stream", EVENTSTREAM)
@@ -62,7 +67,7 @@ impl Model for BedrockLanguageModel {
 #[async_trait]
 impl LanguageModel for BedrockLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
-        true
+        !is_managed_prompt(self.descriptor.model().as_str())
     }
 
     async fn generate(

@@ -6,8 +6,6 @@ use thiserror::Error as ThisError;
 
 const PRELUDE_BYTES: usize = 12;
 const FRAME_OVERHEAD: usize = PRELUDE_BYTES + 4;
-const MAX_EVENTSTREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const MAX_HEADERS_COUNT: usize = 64;
 
 pub(crate) struct Frame {
     bytes: Bytes,
@@ -15,12 +13,16 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
-    pub(crate) fn split(&self) -> Result<(EventHeaders<'_>, &[u8]), FrameError> {
+    pub(crate) fn split(
+        &self,
+        max_header_count: usize,
+        max_header_value_bytes: usize,
+    ) -> Result<(EventHeaders<'_>, &[u8]), FrameError> {
         let mut input = &self.bytes[PRELUDE_BYTES..self.headers_end];
         let mut names = BTreeSet::new();
         let mut headers = EventHeaders::default();
         while !input.is_empty() {
-            if names.len() == MAX_HEADERS_COUNT {
+            if names.len() == max_header_count {
                 return Err(FrameError::TooManyHeaders);
             }
             let length = usize::from(take_array::<1>(&mut input)?[0]);
@@ -28,7 +30,15 @@ impl Frame {
             if name.is_empty() || !names.insert(name) {
                 return Err(FrameError::InvalidHeader);
             }
+            let before = input.len();
             let value = HeaderValue::decode(&mut input)?;
+            let prefix_bytes = match value {
+                HeaderValue::Bytes(_) | HeaderValue::String(_) => 3,
+                _ => 1,
+            };
+            if before - input.len() - prefix_bytes > max_header_value_bytes {
+                return Err(FrameError::HeaderValueTooLarge);
+            }
             let target = match name {
                 ":message-type" => &mut headers.message_type,
                 ":event-type" => &mut headers.event_type,
@@ -67,7 +77,7 @@ impl FrameDecoder {
         Self {
             pending: BytesMut::new(),
             prelude: None,
-            max_frame: max_frame.min(MAX_EVENTSTREAM_FRAME_BYTES),
+            max_frame,
         }
     }
 
@@ -181,6 +191,9 @@ impl<'a> HeaderValue<'a> {
             5 => Self::Long(i64::from_be_bytes(take_array(input)?)),
             kind @ (6 | 7) => {
                 let length = usize::from(u16::from_be_bytes(take_array(input)?));
+                if !(1..=32767).contains(&length) {
+                    return Err(FrameError::InvalidHeader);
+                }
                 let bytes = take(input, length)?;
                 if kind == 6 {
                     Self::Bytes(bytes)
@@ -250,6 +263,8 @@ pub(crate) enum FrameError {
     FrameTooLarge,
     #[error("EventStream has too many headers")]
     TooManyHeaders,
+    #[error("EventStream header value exceeds its size limit")]
+    HeaderValueTooLarge,
     #[error("EventStream contains an invalid header")]
     InvalidHeader,
     #[error("EventStream ended with an incomplete frame")]
@@ -259,7 +274,9 @@ pub(crate) enum FrameError {
 impl From<FrameError> for Error {
     fn from(source: FrameError) -> Self {
         match source {
-            FrameError::FrameTooLarge | FrameError::TooManyHeaders => Self::new(
+            FrameError::FrameTooLarge
+            | FrameError::TooManyHeaders
+            | FrameError::HeaderValueTooLarge => Self::new(
                 siumai_core::ErrorKind::ResponseLimit,
                 "Bedrock EventStream frame exceeds its limits",
             )
@@ -346,7 +363,7 @@ mod tests {
             let mut chunk = Bytes::from([&wire[split..], &wire].concat());
             for _ in 0..2 {
                 let frame = decoder.next(&mut chunk).unwrap().unwrap();
-                let (headers, body) = frame.split().unwrap();
+                let (headers, body) = frame.split(128, 1024).unwrap();
                 assert_eq!(headers.message_type, Some("event"));
                 assert_eq!(body, b"{}");
             }
@@ -391,7 +408,10 @@ mod tests {
                 .next(&mut frame(invalid, b"").into())
                 .unwrap()
                 .unwrap();
-            assert!(matches!(message.split(), Err(FrameError::InvalidHeader)));
+            assert!(matches!(
+                message.split(128, 1024),
+                Err(FrameError::InvalidHeader)
+            ));
         }
         let headers = (0..65)
             .flat_map(|index| [2, b'a' + index / 26, b'a' + index % 26, 0])
@@ -400,7 +420,11 @@ mod tests {
             .next(&mut frame(&headers, b"").into())
             .unwrap()
             .unwrap();
-        assert!(matches!(message.split(), Err(FrameError::TooManyHeaders)));
+        assert!(message.split(65, 1024).is_ok());
+        assert!(matches!(
+            message.split(64, 1024),
+            Err(FrameError::TooManyHeaders)
+        ));
         let mut decoder = FrameDecoder::new(1024);
         assert!(
             decoder
@@ -409,5 +433,38 @@ mod tests {
                 .is_none()
         );
         assert_eq!(decoder.finish(), Err(FrameError::PartialFrame));
+    }
+
+    #[test]
+    fn configured_limits_and_smithy_header_lengths_are_independent() {
+        for kind in [6_u8, 7] {
+            for length in [0_u16, 1, 32767, 32768] {
+                let mut headers = vec![1, b'a', kind];
+                headers.extend(length.to_be_bytes());
+                headers.resize(5 + usize::from(length), b'x');
+                let frame = FrameDecoder::new(64 * 1024)
+                    .next(&mut frame(&headers, b"").into())
+                    .unwrap()
+                    .unwrap();
+                if (1..=32767).contains(&length) {
+                    frame.split(1, usize::from(length)).unwrap();
+                    assert!(matches!(
+                        frame.split(1, usize::from(length) - 1),
+                        Err(FrameError::HeaderValueTooLarge)
+                    ));
+                } else {
+                    assert!(matches!(
+                        frame.split(1, 64 * 1024),
+                        Err(FrameError::InvalidHeader)
+                    ));
+                }
+            }
+        }
+        let large = frame(b"", &vec![b'x'; 16 * 1024 * 1024]);
+        let frame = FrameDecoder::new(large.len())
+            .next(&mut large.into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.split(1, 1).unwrap().1.len(), 16 * 1024 * 1024);
     }
 }

@@ -273,11 +273,7 @@ fn enabled_repair_is_tool_free_and_inherits_deadline_and_cancellation() {
             .iter()
             .map(Message::role)
             .collect::<Vec<_>>(),
-        vec![
-            MessageRole::User,
-            MessageRole::Assistant,
-            MessageRole::Developer,
-        ]
+        vec![MessageRole::User, MessageRole::Assistant, MessageRole::User,]
     );
 
     cancellation.cancel();

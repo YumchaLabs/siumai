@@ -8,7 +8,8 @@ pub(crate) fn validate_region(region: &str) -> Result<(), BedrockConfigError> {
         && region.rsplit_once('-').is_some_and(|(prefix, number)| {
             let mut labels = prefix.split('-');
             labels.next().is_some_and(|label| {
-                label.len() == 2 && label.bytes().all(|b| b.is_ascii_lowercase())
+                label == "eusc"
+                    || (label.len() == 2 && label.bytes().all(|b| b.is_ascii_lowercase()))
             }) && labels.clone().next().is_some()
                 && labels
                     .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_lowercase()))
@@ -23,10 +24,14 @@ pub(crate) fn validate_region(region: &str) -> Result<(), BedrockConfigError> {
 }
 
 pub(crate) fn official_endpoint(region: &str) -> Result<EndpointConfig, BedrockConfigError> {
-    let suffix = if region.starts_with("cn-") {
-        "amazonaws.com.cn"
-    } else {
-        "amazonaws.com"
+    let suffix = match region {
+        region if region.starts_with("cn-") => "amazonaws.com.cn",
+        region if region.starts_with("eusc-") => "amazonaws.eu",
+        region if region.starts_with("us-iso-") => "c2s.ic.gov",
+        region if region.starts_with("us-isob-") => "sc2s.sgov.gov",
+        region if region.starts_with("eu-isoe-") => "cloud.adc-e.uk",
+        region if region.starts_with("us-isof-") => "csp.hci.ic.gov",
+        _ => "amazonaws.com",
     };
     let origin = format!("https://bedrock-runtime.{region}.{suffix}");
     Ok(EndpointConfig::official(
@@ -45,6 +50,10 @@ pub(crate) fn is_aws_bedrock_endpoint(endpoint: &EndpointConfig) -> bool {
             ".amazonaws.eu",
             ".api.amazonwebservices.eu",
             ".api.amazonwebservices.com.cn",
+            ".c2s.ic.gov",
+            ".sc2s.sgov.gov",
+            ".cloud.adc-e.uk",
+            ".csp.hci.ic.gov",
         ]
         .into_iter()
         .filter_map(|suffix| host.strip_suffix(suffix))
@@ -59,6 +68,22 @@ pub(crate) fn is_aws_bedrock_endpoint(endpoint: &EndpointConfig) -> bool {
                     | "bedrock-mantle"
             )
         })
+}
+
+pub(crate) fn bedrock_arn(value: &str) -> Option<(&str, &str, &str)> {
+    let mut fields = value.splitn(6, ':');
+    if fields.next()? != "arn" {
+        return None;
+    }
+    let partition = fields.next()?;
+    if (partition != "aws" && !partition.starts_with("aws-")) || fields.next()? != "bedrock" {
+        return None;
+    }
+    Some((fields.next()?, fields.next()?, fields.next()?))
+}
+
+pub(crate) fn is_managed_prompt(model: &str) -> bool {
+    bedrock_arn(model).is_some_and(|(_, _, resource)| resource.starts_with("prompt/"))
 }
 
 pub(crate) fn validate_model(model: &ModelId) -> Result<(), ModelLookupError> {

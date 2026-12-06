@@ -35,7 +35,7 @@ pub(crate) fn base_model(id: &str) -> &str {
         .filter(|(prefix, _)| {
             matches!(
                 *prefix,
-                "us" | "eu" | "apac" | "global" | "au" | "jp" | "in" | "us-gov"
+                "us" | "eu" | "apac" | "global" | "au" | "jp" | "in" | "us-gov" | "ca"
             )
         })
         .map_or(id, |(_, model)| model)

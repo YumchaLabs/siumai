@@ -4,12 +4,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use siumai_core::{
-    Cancellation, ContentPart, DEFAULT_OPAQUE_ITEM_LIMIT, DEFAULT_TOOL_INPUT_BYTE_LIMIT,
+    Cancellation, Citation, ContentPart, DEFAULT_OPAQUE_ITEM_LIMIT, DEFAULT_TOOL_INPUT_BYTE_LIMIT,
     DecoderLifecycle, Error, ErrorKind, ExecutionOwner, LanguageStream, LanguageStreamDecoder,
-    LanguageStreamEvent, ModelOperation, StreamTerminal, Usage, UsageUpdate,
-    stream::established_stream,
+    LanguageStreamEvent, LanguageTermination, ModelOperation, StreamTerminal, ToolCall, Usage,
+    UsageUpdate, stream::established_stream,
 };
 use siumai_transport::TransportByteStream;
 
@@ -20,10 +20,9 @@ use crate::{
 
 use super::{
     BedrockLanguageModel,
-    request::valid_tool_name,
     response::{
-        Reasoning, TokenUsage, decode_redacted, finish_response, one_member, tool_call,
-        valid_tool_id,
+        CitationWire, Reasoning, ResponseFields, TokenUsage, ToolIdentity, decode_redacted,
+        decode_termination, finish_response, native_block_kind, one_member, opaque,
     },
 };
 
@@ -36,11 +35,10 @@ pub(super) fn establish(
     body: TransportByteStream,
 ) -> LanguageStream {
     let limits = model.transport.limits();
-    let max_event_bytes = limits.max_event_bytes;
     let state = StreamState {
         frame_decoder: FrameDecoder::new(limits.max_frame_bytes),
         events_remaining: limits.max_events_per_stream,
-        decoder: ConverseDecoder::new(model, request_id, max_event_bytes),
+        decoder: ConverseDecoder::new(model, request_id),
         ready: VecDeque::new(),
         chunk: Bytes::new(),
         body,
@@ -98,7 +96,13 @@ impl StreamState {
             match self.body.next().await {
                 Some(chunk) => self.chunk = chunk?,
                 None => {
-                    self.frame_decoder.finish()?;
+                    self.frame_decoder.finish().map_err(|source| {
+                        if self.decoder.fields.is_none() {
+                            Error::unexpected_eof().with_source(source)
+                        } else {
+                            source.into()
+                        }
+                    })?;
                     self.ready.extend(self.decoder.finish()?);
                     self.finished = true;
                 }
@@ -111,33 +115,29 @@ struct ConverseDecoder {
     model: BedrockLanguageModel,
     request_id: Option<String>,
     lifecycle: DecoderLifecycle,
-    max_event_bytes: usize,
     started: bool,
     active: BTreeMap<u32, Block>,
     completed: BTreeMap<u32, Vec<ContentPart>>,
+    pending_calls: BTreeMap<u32, Result<ToolCall, Error>>,
     tools: BTreeSet<String>,
-    stop: Option<MessageStop>,
-    received_metadata: bool,
+    stop: Option<(LanguageTermination, Option<Value>)>,
+    fields: Option<ResponseFields>,
     usage: Usage,
 }
 
 impl ConverseDecoder {
-    fn new(
-        model: BedrockLanguageModel,
-        request_id: Option<String>,
-        max_event_bytes: usize,
-    ) -> Self {
+    fn new(model: BedrockLanguageModel, request_id: Option<String>) -> Self {
         Self {
             model,
             request_id,
             lifecycle: DecoderLifecycle::default(),
-            max_event_bytes,
             started: false,
             active: BTreeMap::new(),
             completed: BTreeMap::new(),
+            pending_calls: BTreeMap::new(),
             tools: BTreeSet::new(),
             stop: None,
-            received_metadata: false,
+            fields: None,
             usage: Usage::default(),
         }
     }
@@ -206,13 +206,13 @@ impl ConverseDecoder {
             }]);
         }
         if event == "metadata" {
-            if !self.started || self.received_metadata {
+            if self.stop.is_none() || self.fields.is_some() {
                 return Err(Error::protocol_violation(
                     "invalid Bedrock metadata event order",
                 ));
             }
-            self.received_metadata = true;
             let metadata: MetadataEvent = http::decode_json(payload)?;
+            self.fields = Some(metadata.fields);
             return Ok(metadata.usage.map_or_else(Vec::new, |usage| {
                 self.usage = usage.into_usage();
                 vec![LanguageStreamEvent::Usage(UsageUpdate::snapshot(
@@ -242,8 +242,20 @@ impl ConverseDecoder {
                         "Bedrock stopped the message with open content blocks",
                     ));
                 }
-                self.stop = Some(http::decode_json(payload)?);
-                Ok(Vec::new())
+                let stop: MessageStop = http::decode_json(payload)?;
+                let termination = decode_termination(&stop.stop_reason)?;
+                let mut events = Vec::new();
+                let calls = std::mem::take(&mut self.pending_calls);
+                if matches!(termination, LanguageTermination::Completed(_)) {
+                    for (index, call) in calls {
+                        let call = call?;
+                        events.push(LanguageStreamEvent::ToolCall(call.clone()));
+                        self.completed
+                            .insert(index, vec![ContentPart::ToolCall(call)]);
+                    }
+                }
+                self.stop = Some((termination, stop.additional_model_response_fields));
+                Ok(events)
             }
             _ => Ok(Vec::new()),
         }
@@ -275,30 +287,24 @@ impl ConverseDecoder {
             .filter(|start| start.as_object().is_none_or(|object| !object.is_empty()))
         {
             let (kind, value) = one_member(&start)?;
-            if kind != "toolUse" {
-                return Err(Error::protocol_violation(
-                    "unsupported Bedrock content block start",
-                ));
-            }
-            let tool: ToolStart = serde_json::from_value(value.clone()).map_err(|source| {
-                Error::protocol_violation("invalid Bedrock tool block start").with_source(source)
-            })?;
-            if !valid_tool_id(&tool.tool_use_id)
-                || !valid_tool_name(&tool.name)
-                || !self.tools.insert(tool.tool_use_id.clone())
-            {
-                return Err(Error::protocol_violation(
-                    "Bedrock started a tool block with an invalid or duplicate ID or name",
-                ));
-            }
-            events.push(LanguageStreamEvent::ToolInputStart {
-                id: tool.tool_use_id.clone(),
-                name: tool.name.clone(),
-                owner: ExecutionOwner::Local,
-            });
-            Block::Tool {
-                tool,
-                input: String::new(),
+            if kind == "toolUse" {
+                let tool = ToolIdentity::deserialize(value).map_err(|source| {
+                    Error::protocol_violation("invalid Bedrock tool block start")
+                        .with_source(source)
+                })?;
+                tool.validate(&mut self.tools)?;
+                events.push(LanguageStreamEvent::ToolInputStart {
+                    id: tool.tool_use_id.clone(),
+                    name: tool.name.clone(),
+                    owner: ExecutionOwner::Local,
+                });
+                Block::Tool {
+                    tool,
+                    input: String::new(),
+                }
+            } else {
+                let kind = native_block_kind(kind).ok_or_else(mixed_block)?;
+                Block::Native(NativeBlock::new(kind, Some(value.clone()))?)
             }
         } else {
             Block::Pending
@@ -314,23 +320,39 @@ impl ConverseDecoder {
         let block = self.active.entry(index).or_insert(Block::Pending);
         let mut events = Vec::new();
         match kind {
-            "text" => {
-                let id = format!("text-{index}");
+            "text" | "citation" => {
                 if matches!(block, Block::Pending) {
-                    *block = Block::Text(String::new());
-                    events.push(LanguageStreamEvent::TextStart { id: id.clone() });
+                    *block = Block::Text {
+                        text: None,
+                        citations: Vec::new(),
+                    };
                 }
-                let Block::Text(text) = block else {
+                let Block::Text { text, citations } = block else {
                     return Err(mixed_block());
                 };
-                let delta = delta
-                    .as_str()
-                    .ok_or_else(|| Error::protocol_violation("invalid Bedrock text delta"))?;
-                text.push_str(delta);
-                events.push(LanguageStreamEvent::TextDelta {
-                    id,
-                    delta: delta.to_owned(),
-                });
+                if kind == "citation" {
+                    let citation = CitationWire::deserialize(delta)
+                        .map_err(|source| {
+                            Error::protocol_violation("invalid Bedrock citation delta")
+                                .with_source(source)
+                        })?
+                        .project(index as usize, citations.len())?;
+                    events.push(LanguageStreamEvent::Citation(citation.clone()));
+                    citations.push(citation);
+                } else {
+                    let delta = delta
+                        .as_str()
+                        .ok_or_else(|| Error::protocol_violation("invalid Bedrock text delta"))?;
+                    let id = format!("text-{index}");
+                    if text.is_none() {
+                        events.push(LanguageStreamEvent::TextStart { id: id.clone() });
+                    }
+                    text.get_or_insert_with(String::new).push_str(delta);
+                    events.push(LanguageStreamEvent::TextDelta {
+                        id,
+                        delta: delta.to_owned(),
+                    });
+                }
             }
             "reasoningContent" => {
                 let id = format!("reasoning-{index}");
@@ -362,10 +384,18 @@ impl ConverseDecoder {
                     delta: delta.to_owned(),
                 });
             }
-            _ => {
-                return Err(Error::protocol_violation(
-                    "unsupported Bedrock content block delta",
-                ));
+            kind => {
+                let kind = native_block_kind(kind).ok_or_else(mixed_block)?;
+                if matches!(block, Block::Pending) {
+                    *block = Block::Native(NativeBlock::new(kind, None)?);
+                }
+                let Block::Native(native) = block else {
+                    return Err(mixed_block());
+                };
+                if native.kind != kind {
+                    return Err(mixed_block());
+                }
+                native.append(delta)?;
             }
         }
         Ok(events)
@@ -380,11 +410,16 @@ impl ConverseDecoder {
         let mut events = Vec::new();
         let parts = match block {
             Block::Pending => Vec::new(),
-            Block::Text(text) => {
-                events.push(LanguageStreamEvent::TextEnd {
-                    id: format!("text-{index}"),
-                });
-                vec![ContentPart::text(text)]
+            Block::Text { text, citations } => {
+                if text.is_some() {
+                    events.push(LanguageStreamEvent::TextEnd {
+                        id: format!("text-{index}"),
+                    });
+                }
+                text.into_iter()
+                    .map(ContentPart::text)
+                    .chain(citations.into_iter().map(ContentPart::Citation))
+                    .collect()
             }
             Block::Reasoning(reasoning) => {
                 let parts = reasoning.finish().into_parts(&self.model.descriptor)?;
@@ -400,14 +435,25 @@ impl ConverseDecoder {
                 parts
             }
             Block::Tool { tool, input } => {
-                let input = if input.is_empty() {
-                    Value::Object(Default::default())
+                let call = if input.is_empty() {
+                    tool.call(Value::Object(Default::default()))
                 } else {
-                    http::decode_json(input.as_bytes())?
+                    http::decode_json(input.as_bytes()).and_then(|input| tool.call(input))
                 };
-                let call = tool_call(tool.tool_use_id, tool.name, input)?;
-                events.push(LanguageStreamEvent::ToolCall(call.clone()));
-                vec![ContentPart::ToolCall(call)]
+                // The service may still mark this call or the whole output malformed.
+                self.pending_calls.insert(index, call);
+                Vec::new()
+            }
+            Block::Native(native) => {
+                let item = opaque(
+                    &self.model.descriptor,
+                    native.kind,
+                    json!({
+                        "start": native.start, "deltas": native.deltas,
+                    }),
+                )?;
+                events.push(LanguageStreamEvent::ProviderOpaque(item.clone()));
+                vec![ContentPart::ProviderOpaque(item)]
             }
         };
         self.completed.insert(index, parts);
@@ -420,8 +466,10 @@ impl LanguageStreamDecoder for ConverseDecoder {
     type ProtocolFrame = Frame;
 
     fn decode(&mut self, frame: &Self::ProtocolFrame) -> Result<Vec<LanguageStreamEvent>, Error> {
-        let (headers, payload) = frame.split()?;
-        if payload.len() > self.max_event_bytes {
+        let limits = self.model.transport.limits();
+        let (headers, payload) =
+            frame.split(limits.max_header_count, limits.max_header_value_bytes)?;
+        if payload.len() > limits.max_event_bytes {
             return Err(limit("Bedrock stream event exceeds its size limit"));
         }
         self.decode_event(headers, payload)
@@ -431,7 +479,9 @@ impl LanguageStreamDecoder for ConverseDecoder {
         if self.lifecycle.begin_finish().map_err(Error::from)? {
             return Ok(Vec::new());
         }
-        let stop = self.stop.take().ok_or_else(Error::unexpected_eof)?;
+        let (termination, fields_at_stop) = self.stop.take().ok_or_else(Error::unexpected_eof)?;
+        let mut fields = self.fields.take().ok_or_else(Error::unexpected_eof)?;
+        fields.additional_model_response_fields = fields_at_stop;
         let content = std::mem::take(&mut self.completed)
             .into_values()
             .flatten()
@@ -439,10 +489,10 @@ impl LanguageStreamDecoder for ConverseDecoder {
         let response = finish_response(
             &self.model.descriptor,
             self.request_id.take(),
-            &stop.stop_reason,
+            termination,
             content,
             std::mem::take(&mut self.usage),
-            stop.additional_model_response_fields,
+            fields,
         )?;
         let events = vec![LanguageStreamEvent::Terminal(StreamTerminal::Completed {
             response: Box::new(response),
@@ -483,13 +533,6 @@ struct BlockStop {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ToolStart {
-    tool_use_id: String,
-    name: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct MessageStop {
     stop_reason: String,
     additional_model_response_fields: Option<Value>,
@@ -498,13 +541,59 @@ struct MessageStop {
 #[derive(Deserialize)]
 struct MetadataEvent {
     usage: Option<TokenUsage>,
+    #[serde(flatten)]
+    fields: ResponseFields,
 }
 
 enum Block {
     Pending,
-    Text(String),
+    Text {
+        text: Option<String>,
+        citations: Vec<Citation>,
+    },
     Reasoning(ReasoningBlock),
-    Tool { tool: ToolStart, input: String },
+    Tool {
+        tool: ToolIdentity,
+        input: String,
+    },
+    Native(NativeBlock),
+}
+
+struct NativeBlock {
+    kind: &'static str,
+    start: Option<Value>,
+    deltas: Vec<Value>,
+    remaining: usize,
+}
+
+impl NativeBlock {
+    fn new(kind: &'static str, start: Option<Value>) -> Result<Self, Error> {
+        let mut block = Self {
+            kind,
+            start: None,
+            deltas: Vec::new(),
+            remaining: DEFAULT_OPAQUE_ITEM_LIMIT,
+        };
+        if let Some(start) = start {
+            block.consume(&start)?;
+            block.start = Some(start);
+        }
+        Ok(block)
+    }
+
+    fn append(&mut self, value: &Value) -> Result<(), Error> {
+        self.consume(value)?;
+        self.deltas.push(value.clone());
+        Ok(())
+    }
+
+    fn consume(&mut self, value: &Value) -> Result<(), Error> {
+        let size = http::json_len(value, self.remaining).map_err(|source| {
+            limit("Bedrock native content block exceeds its size limit").with_source(source)
+        })?;
+        self.remaining -= size;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
