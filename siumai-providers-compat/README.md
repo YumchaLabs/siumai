@@ -28,11 +28,13 @@ Cloud presets use `from_env()` or `with_api_key(...)`. Use the OpenRouter builde
 an application URL and name before building. Azure OpenAI also needs `AZURE_OPENAI_ENDPOINT`
 or an endpoint supplied to its builder. Its v1 endpoint uses the deployment name as the model
 ID. A legacy Azure deployment URL fixes that name for Chat Completions and embeddings, including
-models resolved through the provider's Registry registration. The legacy URL defaults to
-`api-version=2024-10-21` and honors an explicit `api-version` query parameter. Use
-`AzureOpenAiProvider::embedding_model` for text embeddings. The preset shares endpoint settings
-and authentication across both model families. [Azure OpenAI API reference](https://learn.microsoft.com/en-us/azure/foundry/openai/reference)
-[Azure OpenAI v1 embeddings](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/embeddings)
+models resolved through the provider's Registry registration. Pass the decoded deployment name as
+its model ID. Requests preserve the encoded deployment segment from the endpoint. The legacy URL
+defaults to `api-version=2024-10-21` and honors an explicit `api-version` query parameter. Use
+`AzureOpenAiProvider::embedding_model` for text embeddings. Each embedding request accepts up to
+2,048 inputs. The preset shares endpoint settings and authentication across both model families.
+[Azure OpenAI API reference](https://learn.microsoft.com/en-us/azure/foundry/openai/reference)
+[Azure OpenAI embedding limits](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/embeddings)
 
 The Azure OpenAI, OpenRouter, and Ollama builders accept `with_http_transport_settings` before
 `build()`. The same method is available on a builder loaded with `from_env()`. Use
@@ -56,6 +58,11 @@ Completions request and response handling. Perplexity ended Sonar support on 202
 continues to document synchronous and streaming compatibility through `/v1/sonar` during its
 Agent API migration.
 
+OpenRouter drops request-level plugins and web search options when `CallOptions::with_tools_disabled`
+is enabled. An `:online` model rejects that option before sending a request. OpenRouter also supports
+separate account-level plugin settings. The Perplexity Sonar preset reports that tool suppression is
+unavailable. [OpenRouter plugin behavior](https://openrouter.ai/docs/guides/features/plugins/overview)
+
 ## Custom endpoints
 
 ```rust
@@ -70,8 +77,9 @@ let model = provider.language("your-served-model")?;
 
 The custom constructor grants loopback access to `127.0.0.1`, `localhost`, and `[::1]`.
 Other endpoints require public HTTPS. Use `.with_api_key(...)` for bearer authentication.
-Each construction creates a distinct non-secret replay domain. For replay across independently
-configured instances, configure an explicit [`OpenAiCompatibleProfile`](https://docs.rs/siumai-providers-compat/latest/siumai_providers_compat/struct.OpenAiCompatibleProfile.html)
+Each construction creates a distinct non-secret replay domain. Generic profiles report that tool
+suppression is unavailable and reject `CallOptions::with_tools_disabled(true)`. For replay across
+independently configured instances, configure an explicit [`OpenAiCompatibleProfile`](https://docs.rs/siumai-providers-compat/latest/siumai_providers_compat/struct.OpenAiCompatibleProfile.html)
 with the intended replay domain. The OpenAI-compatible engine exposes `extension::v1` and
 `extension::v2`. The Anthropic-compatible engine exposes `anthropic_compatible`.
 
@@ -81,5 +89,8 @@ Enable `alibaba`, `cohere`, `deepgram`, `deepseek`, `elevenlabs`, `groq`, `minim
 `volcengine`, or `xai` for its provider module. Each module carries its original typed options,
 model advisories, and native resources. `from_env()` loads the module's provider API key and
 constructs a provider. Alibaba also requires `DASHSCOPE_BASE_URL` with the full
-OpenAI-compatible base URL for the selected Model Studio workspace or regional endpoint.
-Its builder exposes other Model Studio API modes and native resources.
+OpenAI-compatible base URL for the selected Model Studio workspace or regional endpoint. The
+shared DashScope `/compatible-mode/v1` URLs also configure the native embedding base at `/api/v1`
+on the same origin. Set `DASHSCOPE_NATIVE_BASE_URL` to supply a separate full HTTPS base URL for
+embeddings. Its builder exposes other Model Studio API modes and native resources.
+[DashScope base URLs](https://www.alibabacloud.com/help/en/model-studio/base-url)

@@ -111,7 +111,13 @@ impl OpenRouterProviderBuilder {
             endpoint,
             OpenAiCompatibleApiMode::ChatCompletions,
         )?
-        .with_chat_headers(headers);
+        .with_chat_headers(headers)
+        .with_tool_suppression_check(|model| {
+            model
+                .as_str()
+                .ends_with(":online")
+                .then_some("OpenRouter :online models cannot disable server-side web search")
+        });
         let credential = OpenAiCompatibleCredential::api_key(api_key.expose_secret());
         Ok(OpenRouterProvider(
             OpenAiCompatibleProvider::builder(profile, credential)

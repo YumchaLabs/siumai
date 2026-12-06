@@ -6,5 +6,6 @@ bearer_preset!(
     TogetherProviderBuilder,
     "together",
     "https://api.together.xyz/v1",
-    "TOGETHER_API_KEY"
+    "TOGETHER_API_KEY",
+    true
 );

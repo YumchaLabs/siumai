@@ -6,5 +6,6 @@ bearer_preset!(
     MistralProviderBuilder,
     "mistral",
     "https://api.mistral.ai/v1",
-    "MISTRAL_API_KEY"
+    "MISTRAL_API_KEY",
+    true
 );

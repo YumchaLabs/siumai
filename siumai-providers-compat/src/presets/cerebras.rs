@@ -6,5 +6,6 @@ bearer_preset!(
     CerebrasProviderBuilder,
     "cerebras",
     "https://api.cerebras.ai/v1",
-    "CEREBRAS_API_KEY"
+    "CEREBRAS_API_KEY",
+    true
 );

@@ -583,6 +583,7 @@ pub(super) fn is_tool_option(field: &str) -> bool {
             | "functioncall"
             | "websearch"
             | "websearchoptions"
+            | "plugins"
             | "enablesearch"
             | "searchoptions"
             | "searchparameters"
@@ -832,6 +833,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generic_profiles_do_not_guarantee_tool_suppression() {
+        let server = mockito::Server::new_async().await;
+        let local_url = format!("{}/v1", server.url());
+        let mode = OpenAiCompatibleApiMode::ChatCompletions;
+        let id = ProviderId::new("relay").unwrap();
+        let domain = ReplayDomainId::new("test-relay").unwrap();
+        let profiles = [
+            OpenAiCompatibleProfile::custom(id.clone(), &local_url, domain.clone(), mode).unwrap(),
+            OpenAiCompatibleProfile::local_explicit(id.clone(), &local_url, domain.clone(), mode)
+                .unwrap(),
+            OpenAiCompatibleProfile::public_custom(
+                id,
+                "https://relay.example.test/v1",
+                domain,
+                mode,
+            )
+            .unwrap(),
+        ];
+        let relay = OpenAiCompatibleProvider::custom("relay", &local_url)
+            .unwrap()
+            .build()
+            .unwrap();
+        for provider in std::iter::once(relay).chain(profiles.into_iter().map(|profile| {
+            OpenAiCompatibleProvider::builder(
+                profile,
+                OpenAiCompatibleCredential::unauthenticated(),
+            )
+            .build()
+            .unwrap()
+        })) {
+            let model = provider.language("future-model").unwrap();
+            assert!(!model.supports_tool_suppression());
+            let error = model
+                .generate(
+                    LanguageRequest::new(vec![Message::user("hello")]),
+                    CallOptions::default().with_tools_disabled(true),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
+    }
+
+    #[tokio::test]
     async fn compatible_chat_omits_tools_after_merging_defaults_and_raw_options() {
         let mut server = mockito::Server::new_async().await;
         let mock = server.mock("POST", "/v1/chat/completions")
@@ -843,13 +888,16 @@ mod tests {
             .with_body(r#"{"id":"chat-no-tools","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
             .create_async().await;
         let mode = OpenAiCompatibleApiMode::ChatCompletions;
-        let provider = OpenAiCompatibleProvider::custom("relay", format!("{}/v1", server.url()))
-            .unwrap()
-            .with_default_option(mode, "parallel_tool_calls", json!(true))
-            .with_default_option(mode, "web_search_options", json!({}))
-            .build()
-            .unwrap();
-        let model = provider.language("future-model").unwrap();
+        let provider = OpenAiCompatibleProvider::builder(
+            dual_mode_profile(&format!("{}/v1", server.url())),
+            OpenAiCompatibleCredential::unauthenticated(),
+        )
+        .with_default_option(mode, "parallel_tool_calls", json!(true))
+        .with_default_option(mode, "plugins", json!([{"id": "web"}]))
+        .with_default_option(mode, "web_search_options", json!({}))
+        .build()
+        .unwrap();
+        let model = provider.language_for(mode, "future-model").unwrap();
         assert!(model.supports_tool_suppression());
         let options = CallOptions::default()
             .with_tools_disabled(true)

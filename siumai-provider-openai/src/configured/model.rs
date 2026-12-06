@@ -122,7 +122,8 @@ impl OpenAiResponsesModel {
             #[cfg(feature = "openai-responses-websocket")]
             OpenAiResponsesBodyMode::WebSocket { .. } => RequestEncodingOptions::websocket(),
         }
-        .with_extra(merged.wire);
+        .with_extra(merged.wire)
+        .with_tools_disabled(merged.tools_disabled);
         for tool in merged.native_tools {
             encoding = encoding.with_native_tool(tool);
         }
@@ -581,9 +582,10 @@ mod tests {
     use serde_json::json;
     use siumai_core::{
         Cancellation, ContentPart, LanguageStreamEvent, Message, MessagePart, MessageRole,
-        ReplayDomain, ReplayDomainId, StreamTerminal, ToolSpec,
+        OpaqueProviderItem, ProviderProvenance, ReplayDomain, ReplayDomainId, StreamTerminal,
+        ToolCall, ToolOutcome, ToolResult, ToolSpec,
     };
-    use siumai_protocol_openai::responses::ResponsesWireDialect;
+    use siumai_protocol_openai::responses::{OPENAI_RESPONSES_OPAQUE_KIND, ResponsesWireDialect};
     use siumai_transport::{EndpointConfig, TransportEvent, TransportObserver};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1380,7 +1382,73 @@ mod tests {
                 ),
             )
             .unwrap();
-        let response = responses.generate(request.clone(), options).await.unwrap();
+        let provenance = ProviderProvenance::from_scope(
+            responses.descriptor().scope(),
+            responses.model_id().clone(),
+        )
+        .unwrap();
+        let tool = json!({"type": "function", "name": "lookup", "parameters": {"type": "object"}});
+        for (data, message) in [
+            (
+                json!({"type": "tool_search_output", "call_id": "search-1", "tools": [tool]}),
+                "cannot replay tool_search_output items when tools are disabled",
+            ),
+            (
+                json!({"type": "additional_tools", "role": "developer", "tools": [tool]}),
+                "cannot replay additional_tools items when tools are disabled",
+            ),
+            (
+                json!({"type": "mcp_list_tools", "id": "list-1", "server_label": "example", "tools": []}),
+                "cannot replay mcp_list_tools items when tools are disabled",
+            ),
+            (
+                json!({"type": "item_reference", "id": "history-1"}),
+                "cannot replay item_reference items when tools are disabled",
+            ),
+            (
+                json!({"type": "mcp_approval_response", "approval_request_id": "approval-1", "approve": true}),
+                "cannot approve an MCP tool call when tools are disabled",
+            ),
+        ] {
+            let item =
+                OpaqueProviderItem::new(provenance.clone(), OPENAI_RESPONSES_OPAQUE_KIND, data)
+                    .unwrap();
+            let mut replay = request.clone();
+            replay.messages.push(Message::new(
+                MessageRole::Assistant,
+                [ContentPart::ProviderOpaque(item)],
+            ));
+            let error = responses
+                .generate(replay.clone(), options.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert_eq!(error.message(), message);
+            let Err(error) = responses.stream(replay, options.clone()).await else {
+                panic!("tools-disabled stream accepted history that can load or activate tools");
+            };
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert_eq!(error.message(), message);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let mut replay = request.clone();
+        replay.messages.extend([
+            Message::new(
+                MessageRole::Assistant,
+                [ContentPart::ToolCall(
+                    ToolCall::local("call-1", "lookup", json!({})).unwrap(),
+                )],
+            ),
+            Message::tool_result(ToolResult {
+                call_id: "call-1".to_string(),
+                name: "lookup".to_string(),
+                outcome: ToolOutcome::Success {
+                    value: json!({"ok": true}),
+                },
+            }),
+        ]);
+        let response = responses.generate(replay, options).await.unwrap();
         assert_eq!(response.output_text().as_deref(), Some("ok"));
 
         let chat = provider.chat_completions(GPT_5_6_SOL).unwrap();
@@ -1398,6 +1466,11 @@ mod tests {
         assert_eq!(received.len(), 2);
         for request in received {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
+            if request.url.path() == "/v1/responses" {
+                assert!(body["input"].as_array().unwrap().iter().any(|item| {
+                    item["type"] == "function_call_output" && item["call_id"] == "call-1"
+                }));
+            }
             for field in [
                 "tools",
                 "tool_choice",

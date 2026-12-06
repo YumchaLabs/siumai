@@ -7,5 +7,6 @@ bearer_preset!(
     "perplexity",
     "https://api.perplexity.ai",
     "PERPLEXITY_API_KEY",
+    false,
     "v1/sonar"
 );

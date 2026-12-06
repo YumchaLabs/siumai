@@ -174,6 +174,7 @@ impl FunctionToolEncodingOptions {
 #[derive(Clone)]
 pub struct RequestEncodingOptions {
     stream: Option<bool>,
+    tools_disabled: bool,
     extra: BTreeMap<String, Value>,
     native_tools: Vec<Value>,
     function_tools: BTreeMap<String, FunctionToolEncodingOptions>,
@@ -185,6 +186,7 @@ impl fmt::Debug for RequestEncodingOptions {
         formatter
             .debug_struct("RequestEncodingOptions")
             .field("stream", &self.stream)
+            .field("tools_disabled", &self.tools_disabled)
             .field("extra_field_count", &self.extra.len())
             .field("native_tool_count", &self.native_tools.len())
             .field("function_tool_count", &self.function_tools.len())
@@ -217,6 +219,12 @@ impl RequestEncodingOptions {
         self.stream
     }
 
+    /// Prevent native history from loading tool definitions into a tools-disabled request.
+    pub const fn with_tools_disabled(mut self, disabled: bool) -> Self {
+        self.tools_disabled = disabled;
+        self
+    }
+
     pub fn with_extra(mut self, extra: BTreeMap<String, Value>) -> Self {
         self.extra = extra;
         self
@@ -246,6 +254,7 @@ impl Default for RequestEncodingOptions {
     fn default() -> Self {
         Self {
             stream: Some(false),
+            tools_disabled: false,
             extra: BTreeMap::new(),
             native_tools: Vec::new(),
             function_tools: BTreeMap::new(),
@@ -349,6 +358,9 @@ pub fn encode_request_with_options_and_resolver(
 
     let mut body = Map::new();
     body.insert("model".to_string(), Value::String(model.to_string()));
+    if options.tools_disabled {
+        validate_tools_disabled_input(&input)?;
+    }
     body.insert("input".to_string(), Value::Array(input));
     if let Some(stream) = options.stream {
         body.insert("stream".to_string(), Value::Bool(stream));
@@ -520,6 +532,31 @@ pub fn is_protected_option_field(field: &str) -> bool {
             | "tool_choice"
             | "text"
     )
+}
+
+/// Check the final wire input for history that can load or activate tools.
+#[doc(hidden)]
+pub fn validate_tools_disabled_input(input: &[Value]) -> Result<(), Error> {
+    for item in input {
+        let message = match item.get("type").and_then(Value::as_str) {
+            Some("additional_tools") => {
+                "cannot replay additional_tools items when tools are disabled"
+            }
+            Some("tool_search_output") => {
+                "cannot replay tool_search_output items when tools are disabled"
+            }
+            Some("mcp_list_tools") => "cannot replay mcp_list_tools items when tools are disabled",
+            Some("item_reference") => "cannot replay item_reference items when tools are disabled",
+            Some("mcp_approval_response")
+                if item.get("approve").and_then(Value::as_bool) == Some(true) =>
+            {
+                "cannot approve an MCP tool call when tools are disabled"
+            }
+            _ => continue,
+        };
+        return Err(Error::unsupported(message));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

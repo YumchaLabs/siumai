@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use siumai_core::{
-    CallOptions, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error, ErrorContext,
-    ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
+    ErrorContext, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
 };
 use siumai_protocol_openai::embedding::{
     EmbeddingConfig, TARGET, decode_embedding_response, encode_embedding_request,
@@ -44,6 +44,13 @@ impl Model for AzureOpenAiEmbeddingModel {
 
 #[async_trait]
 impl EmbeddingModel for AzureOpenAiEmbeddingModel {
+    fn limits(&self) -> EmbeddingLimits {
+        EmbeddingLimits {
+            max_inputs: Some(2048),
+            max_input_tokens: None,
+        }
+    }
+
     async fn embed(
         &self,
         request: EmbeddingRequest,
@@ -57,6 +64,9 @@ impl EmbeddingModel for AzureOpenAiEmbeddingModel {
             model: Some(self.model_id().clone()),
             route: None,
         };
+        self.limits()
+            .validate(&request)
+            .map_err(|error| error.with_context(context.clone()))?;
         let selection = options.provider_options_for(self).map_err(|source| {
             Error::invalid_input("Azure OpenAI embedding options are invalid")
                 .with_context(context.clone())

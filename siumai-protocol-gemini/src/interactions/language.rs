@@ -1089,13 +1089,7 @@ pub(crate) fn decode_usage(wire: Option<InteractionUsageWire>) -> Result<Usage, 
     let Some(wire) = wire else {
         return Ok(Usage::default());
     };
-    let mut usage = Usage::default()
-        .with_input_tokens(wire.total_input_tokens)
-        .with_output_tokens(wire.total_output_tokens)
-        .with_total_tokens(wire.total_tokens)
-        .with_reasoning_tokens(wire.total_thought_tokens)
-        .with_cache_read_tokens(wire.total_cached_tokens)
-        .with_orchestration_tokens(wire.total_tool_use_tokens);
+    let mut usage = wire.aggregate_usage();
     for (name, values) in [
         (
             "google.input_tokens_by_modality",
@@ -1218,6 +1212,25 @@ pub(crate) struct InteractionUsageWire {
     pub(crate) tool_use_tokens_by_modality: Option<Vec<ModalityTokensWire>>,
 }
 
+impl InteractionUsageWire {
+    pub(super) fn aggregate_usage(&self) -> Usage {
+        Usage::default()
+            .with_input_tokens(self.total_input_tokens)
+            .with_no_cache_input_tokens(
+                self.total_input_tokens
+                    .zip(self.total_cached_tokens)
+                    .and_then(|(input, cached)| input.checked_sub(cached)),
+            )
+            .with_output_tokens(self.total_output_tokens)
+            // Interactions reports output and thought tokens as separate counts.
+            .with_text_output_tokens(self.total_output_tokens)
+            .with_total_tokens(self.total_tokens)
+            .with_reasoning_tokens(self.total_thought_tokens)
+            .with_cache_read_tokens(self.total_cached_tokens)
+            .with_orchestration_tokens(self.total_tool_use_tokens)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ModalityTokensWire {
     pub(crate) modality: String,
@@ -1229,6 +1242,7 @@ mod tests {
     use super::*;
     use siumai_core::{
         ApiModeId, PlatformId, ProtocolId, ProviderId, ReplayDomain, ReplayDomainId, ToolSpec,
+        UsageValue,
     };
 
     fn scope() -> ProviderScope {
@@ -1319,6 +1333,31 @@ mod tests {
     }
 
     #[test]
+    fn derived_usage_preserves_zero_and_unknown_counts() {
+        for (wire, no_cache, output) in [
+            (
+                json!({"total_input_tokens": 4, "total_cached_tokens": 4, "total_output_tokens": 0}),
+                UsageValue::Known(0),
+                UsageValue::Known(0),
+            ),
+            (
+                json!({"total_input_tokens": 4, "total_output_tokens": 2}),
+                UsageValue::Unknown,
+                UsageValue::Known(2),
+            ),
+            (
+                json!({"total_input_tokens": 4, "total_cached_tokens": 5, "total_thought_tokens": 1}),
+                UsageValue::Unknown,
+                UsageValue::Unknown,
+            ),
+        ] {
+            let usage = decode_usage(Some(serde_json::from_value(wire).unwrap())).unwrap();
+            assert_eq!(usage.no_cache_input_tokens(), no_cache);
+            assert_eq!(usage.text_output_tokens(), output);
+        }
+    }
+
+    #[test]
     fn direct_response_preserves_thought_and_function_replay() {
         let model = ModelId::new("gemini-3.6-flash").unwrap();
         let body = serde_json::to_vec(&json!({
@@ -1327,6 +1366,7 @@ mod tests {
             "model": model.as_str(),
             "usage": {
                 "total_input_tokens": 5,
+                "total_cached_tokens": 3,
                 "total_output_tokens": 2,
                 "total_thought_tokens": 1,
                 "total_tokens": 8
@@ -1363,10 +1403,13 @@ mod tests {
             &response.content()[2],
             ContentPart::ToolCall(call) if call.arguments() == &json!({"key": "x"})
         ));
+        assert_eq!(response.usage().input_tokens, UsageValue::Known(5));
         assert_eq!(
-            response.usage().input_tokens,
-            siumai_core::UsageValue::Known(5)
+            response.usage().no_cache_input_tokens(),
+            UsageValue::Known(2)
         );
+        assert_eq!(response.usage().text_output_tokens(), UsageValue::Known(2));
+        assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(1));
 
         let history = response.project_assistant_history().into_message().unwrap();
         let replay = encode_language_request(

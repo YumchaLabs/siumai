@@ -111,6 +111,7 @@ pub(crate) fn openai_profile(
         )?
     };
     Ok(profile
+        .with_tool_suppression(true)
         .with_chat_codec_policy(Arc::new(MinimaxChatPolicy { reasoning_details }))
         .with_responses_codec_policy(Arc::new(MinimaxResponsesPolicy))
         .with_responses_wire_dialect(ResponsesWireDialect::openai()))

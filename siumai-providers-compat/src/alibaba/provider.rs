@@ -49,6 +49,12 @@ use crate::alibaba::video::{
 };
 
 pub const LEGACY_SINGAPORE_ORIGIN: &str = "https://dashscope-intl.aliyuncs.com";
+const DASHSCOPE_SHARED_ORIGINS: &[&str] = &[
+    "https://dashscope.aliyuncs.com",
+    LEGACY_SINGAPORE_ORIGIN,
+    "https://dashscope-us.aliyuncs.com",
+    "https://cn-hongkong.dashscope.aliyuncs.com",
+];
 const SUPPORT_VERIFIED_ON: &str = "2026-08-06";
 const LEGACY_SINGAPORE_LANGUAGE_REPLAY_DOMAIN: &str = "legacy-singapore-language-api";
 const LEGACY_SINGAPORE_MESSAGES_REPLAY_DOMAIN: &str = "legacy-singapore-messages-api";
@@ -164,16 +170,31 @@ pub struct AlibabaProvider {
 
 impl AlibabaProvider {
     /// Configure DashScope language models using `DASHSCOPE_API_KEY` and `DASHSCOPE_BASE_URL`.
-    /// Supply the full OpenAI-compatible base URL for the selected Model Studio endpoint.
+    ///
+    /// A documented shared DashScope `/compatible-mode/v1` base also enables native embeddings
+    /// on the same origin under `/api/v1`. Set `DASHSCOPE_NATIVE_BASE_URL` to supply an explicit
+    /// HTTPS native base for this provider, including when the language endpoint is custom.
     pub fn from_env() -> Result<Self, AlibabaConfigError> {
-        let key =
-            crate::nonblank_env("DASHSCOPE_API_KEY").ok_or(AlibabaConfigError::MissingApiKey)?;
-        let base_url =
-            crate::nonblank_env("DASHSCOPE_BASE_URL").ok_or(AlibabaConfigError::MissingBaseUrl)?;
-        Self::builder(AlibabaCredential::api_key(key))
-            .with_language_base_url(base_url)
-            .with_replay_domain(instance_replay_domain()?)
-            .build()
+        Self::from_env_lookup(crate::nonblank_env)
+    }
+
+    fn from_env_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, AlibabaConfigError> {
+        let key = lookup("DASHSCOPE_API_KEY").ok_or(AlibabaConfigError::MissingApiKey)?;
+        let base_url = lookup("DASHSCOPE_BASE_URL").ok_or(AlibabaConfigError::MissingBaseUrl)?;
+        let language = EndpointConfig::public_custom(base_url)?;
+        let embedding = match lookup("DASHSCOPE_NATIVE_BASE_URL") {
+            Some(base_url) => Some(EndpointConfig::public_custom(base_url)?),
+            None => dashscope_native_endpoint(&language)?,
+        };
+        let mut builder = Self::builder(AlibabaCredential::api_key(key))
+            .with_language_endpoint(language)
+            .with_replay_domain(instance_replay_domain()?);
+        if let Some(endpoint) = embedding {
+            builder = builder.with_embedding_endpoint(endpoint);
+        }
+        builder.build()
     }
 
     pub fn builder(credential: AlibabaCredential) -> AlibabaProviderBuilder {
@@ -909,7 +930,10 @@ impl Model for AlibabaLanguageModel {
 #[async_trait]
 impl LanguageModel for AlibabaLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
-        true
+        match &self.inner {
+            AlibabaLanguageModelInner::OpenAi(model) => model.supports_tool_suppression(),
+            AlibabaLanguageModelInner::Messages(model) => model.supports_tool_suppression(),
+        }
     }
 
     async fn generate(
@@ -945,6 +969,22 @@ impl fmt::Debug for AlibabaLanguageModel {
             .field("descriptor", self.descriptor())
             .finish()
     }
+}
+
+fn dashscope_native_endpoint(
+    language: &EndpointConfig,
+) -> Result<Option<EndpointConfig>, EndpointError> {
+    let url = language.expose_base_url();
+    if url.path().trim_end_matches('/') != "/compatible-mode/v1" || url.query().is_some() {
+        return Ok(None);
+    }
+    for base in DASHSCOPE_SHARED_ORIGINS {
+        let origin = OfficialOrigin::new(base)?;
+        if origin.audience() == language.audience() {
+            return EndpointConfig::official(format!("{base}/api/v1"), origin).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 fn legacy_singapore_language_endpoint() -> Result<EndpointConfig, EndpointError> {
@@ -1098,6 +1138,81 @@ mod tests {
             .with_embedding_endpoint(endpoint.clone())
             .with_video_endpoint(endpoint)
             .with_http_transport_settings(http_settings)
+    }
+
+    fn env_provider(
+        language: &str,
+        native: Option<&str>,
+    ) -> Result<AlibabaProvider, AlibabaConfigError> {
+        AlibabaProvider::from_env_lookup(|name| {
+            match name {
+                "DASHSCOPE_API_KEY" => Some("offline-test-key"),
+                "DASHSCOPE_BASE_URL" => Some(language),
+                "DASHSCOPE_NATIVE_BASE_URL" => native,
+                _ => None,
+            }
+            .map(str::to_owned)
+        })
+    }
+
+    #[test]
+    fn dashscope_env_configures_distinct_language_and_native_embedding_endpoints() {
+        for origin in [
+            "https://dashscope.aliyuncs.com",
+            "https://dashscope-intl.aliyuncs.com",
+            "https://dashscope-us.aliyuncs.com",
+            "https://cn-hongkong.dashscope.aliyuncs.com",
+        ] {
+            let language = format!("{origin}/compatible-mode/v1");
+            let provider = env_provider(&language, None).unwrap();
+            let model = provider
+                .embedding_model(ModelId::new("text-embedding-v4").unwrap())
+                .unwrap();
+            assert_eq!(model.model_id().as_str(), "text-embedding-v4");
+            let embedding = provider.embedding.as_ref().unwrap().transport.endpoint();
+            assert_eq!(
+                embedding.expose_base_url().as_str(),
+                format!("{origin}/api/v1")
+            );
+            assert!(matches!(embedding.policy(), EndpointPolicy::Official(_)));
+            let configured_language = provider.language.as_ref().unwrap().profile().endpoint();
+            assert_eq!(configured_language.expose_base_url().as_str(), language);
+        }
+    }
+
+    #[test]
+    fn dashscope_env_requires_explicit_native_base_for_custom_language_urls() {
+        for language in [
+            "https://dashscope.aliyuncs.com.example.test/compatible-mode/v1",
+            "https://dashscope.aliyuncs.com/custom/compatible-mode/v1",
+            "https://dashscope.aliyuncs.com:8443/compatible-mode/v1",
+        ] {
+            let provider = env_provider(language, None).unwrap();
+            assert!(matches!(
+                provider.embedding_model(ModelId::new("text-embedding-v4").unwrap()),
+                Err(ModelLookupError::UnsupportedFamily {
+                    family: ModelFamily::Embedding,
+                    ..
+                })
+            ));
+        }
+        let explicit_native = "https://native.example.test/api/v1";
+        for language in [
+            "https://relay.example.test/v1",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        ] {
+            let provider = env_provider(language, Some(explicit_native)).unwrap();
+            let endpoint = provider.embedding.as_ref().unwrap().transport.endpoint();
+            assert_eq!(endpoint.expose_base_url().as_str(), explicit_native);
+            assert_eq!(endpoint.policy(), EndpointPolicy::PublicCustom);
+        }
+        assert!(matches!(
+            env_provider(
+                "https://relay.example.test/v1",
+                Some("http://127.0.0.1/api/v1")
+            ),
+            Err(AlibabaConfigError::Endpoint(_))
+        ));
     }
 
     #[test]

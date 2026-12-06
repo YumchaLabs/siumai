@@ -548,7 +548,10 @@ impl Model for DeepSeekLanguageModel {
 #[async_trait]
 impl LanguageModel for DeepSeekLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
-        true
+        match &self.inner {
+            DeepSeekLanguageModelInner::OpenAi(model) => model.supports_tool_suppression(),
+            DeepSeekLanguageModelInner::Messages(model) => model.supports_tool_suppression(),
+        }
     }
 
     async fn generate(

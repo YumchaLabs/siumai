@@ -1156,6 +1156,7 @@ struct OpenAiOptionMerger {
 }
 
 pub(crate) struct OpenAiMergedOptions {
+    pub(crate) tools_disabled: bool,
     pub(crate) wire: BTreeMap<String, Value>,
     pub(crate) native_tools: Vec<Value>,
     pub(crate) function_tools: BTreeMap<String, FunctionToolEncodingOptions>,
@@ -1257,13 +1258,14 @@ impl OpenAiOptionMerger {
         if let Some(raw) = &raw {
             self.validate_raw(raw)?;
         }
-        self.finish_merge(typed, raw.as_ref())
+        self.finish_merge(typed, raw.as_ref(), tools_disabled)
     }
 
     fn finish_merge(
         &self,
         typed: Map<String, Value>,
         raw: Option<&Map<String, Value>>,
+        tools_disabled: bool,
     ) -> Result<OpenAiMergedOptions, ProviderOptionError> {
         self.validate_typed(&typed)?;
         let (mut wire, native_tools, function_tools) = match self.mode {
@@ -1288,6 +1290,7 @@ impl OpenAiOptionMerger {
         let validation_wire = wire.clone().into_iter().collect::<Map<_, _>>();
         validate_raw_wire_shape(self.mode, &validation_wire)?;
         Ok(OpenAiMergedOptions {
+            tools_disabled,
             wire,
             native_tools,
             function_tools,
@@ -2397,7 +2400,7 @@ mod tests {
             }]),
         );
 
-        let error = match merger.finish_merge(typed, None) {
+        let error = match merger.finish_merge(typed, None, false) {
             Ok(_) => panic!("malformed known hosted tool unexpectedly passed validation"),
             Err(error) => error,
         };

@@ -145,6 +145,7 @@ pub(crate) fn profile(
     };
 
     Ok(profile
+        .with_tool_suppression(true)
         .with_chat_codec_policy(Arc::new(DeepSeekChatCodecPolicy::stable()))
         .with_responses_codec_policy(Arc::new(DeepSeekResponsesCodecPolicy))
         .with_responses_wire_dialect(ResponsesWireDialect::openai()))
@@ -167,7 +168,9 @@ pub(crate) fn beta_profile(
     } else {
         OpenAiCompatibleProfile::custom_chat(provider, endpoint, replay_domain, dialect)?
     };
-    Ok(profile.with_chat_codec_policy(Arc::new(DeepSeekChatCodecPolicy::beta())))
+    Ok(profile
+        .with_tool_suppression(true)
+        .with_chat_codec_policy(Arc::new(DeepSeekChatCodecPolicy::beta())))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -958,6 +961,10 @@ fn augment_usage(usage: &Usage, details: &DeepSeekUsageDetails) -> Usage {
     }
     if let Some(value) = details.reasoning_tokens {
         usage.reasoning_tokens = UsageValue::Known(value);
+        usage.text_output_tokens = usage
+            .output_tokens_opt()
+            .and_then(|output| output.checked_sub(value))
+            .into();
     }
     if let Some(metadata) = details.metadata() {
         usage.provider.insert(PROVIDER_ID.to_string(), metadata);
@@ -1306,6 +1313,19 @@ mod tests {
     }
 
     #[test]
+    fn top_level_reasoning_tokens_update_the_non_reasoning_output_count() {
+        let details = DeepSeekUsageDetails::from_value(&serde_json::json!({
+            "usage": {"completion_tokens": 20, "reasoning_tokens": 7},
+        }));
+        let usage = augment_usage(&Usage::default().with_output_tokens(20), &details);
+        assert_eq!(usage.reasoning_tokens, UsageValue::Known(7));
+        assert_eq!(usage.text_output_tokens(), UsageValue::Known(13));
+
+        let unknown = augment_usage(&Usage::default(), &details);
+        assert_eq!(unknown.text_output_tokens(), UsageValue::Unknown);
+    }
+
+    #[test]
     fn cache_miss_metadata_and_known_zero_are_preserved() {
         let response = decode_chat_response(
             &ProviderScope::new(ProviderId::new(PROVIDER_ID).expect("provider"))
@@ -1332,6 +1352,7 @@ mod tests {
 
         assert_eq!(augmented.usage().cache_read_tokens, UsageValue::Known(0));
         assert_eq!(augmented.usage().reasoning_tokens, UsageValue::Known(0));
+        assert_eq!(augmented.usage().text_output_tokens(), UsageValue::Known(0));
         assert_eq!(
             augmented.provider_metadata()[PROVIDER_ID]["prompt_cache_miss_tokens"],
             0
