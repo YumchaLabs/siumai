@@ -13,6 +13,7 @@ pub mod options;
 pub mod profile;
 pub mod provider;
 pub mod stream;
+pub mod testing;
 pub mod tool;
 pub mod usage;
 
@@ -45,9 +46,11 @@ pub use language::{
     ReasoningEffort, StructuredOutputSpec, ToolChoice, Warning, WarningKind,
 };
 pub use middleware::{
-    DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
-    LanguageModelMiddleware, NextGenerate, NextStream, SimulateStreamingMiddleware,
-    TracingMiddleware, WrappedLanguageModel, wrap_language_model, wrap_shared_language_model,
+    CacheMiddleware, DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
+    GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder, InMemoryResponseCache,
+    LanguageModelMiddleware, NextGenerate, NextStream, ResponseCache, SimulateStreamingMiddleware,
+    TelemetryEvent, TelemetryMiddleware, TracingMiddleware, WrappedLanguageModel,
+    wrap_language_model, wrap_shared_language_model,
 };
 pub use model::{
     EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, ImageArtifact,

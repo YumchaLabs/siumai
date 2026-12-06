@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -20,7 +19,17 @@ use crate::language::{
 use crate::model::{LanguageModel, Model, ModelDescriptor};
 use crate::options::CallOptions;
 use crate::provider::RouteId;
-use crate::stream::{LanguageStream, LanguageStreamEvent, StreamTerminal, established_stream};
+use crate::stream::{
+    LanguageStream, LanguageStreamEvent, StreamTerminal, established_stream, replay_response_events,
+};
+
+mod cache;
+mod guardrail;
+mod observer;
+
+pub use cache::{CacheMiddleware, InMemoryResponseCache, ResponseCache};
+pub use guardrail::{GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder};
+pub use observer::{TelemetryEvent, TelemetryMiddleware, TracingMiddleware};
 
 /// Continuation representing the remaining middleware chain plus the underlying model
 /// for a non-streaming [`LanguageModel::generate`] call.
@@ -126,6 +135,12 @@ impl<'a> NextStream<'a> {
 /// credentials.
 #[async_trait]
 pub trait LanguageModelMiddleware: Send + Sync {
+    /// Whether a response cache before this layer must forward the call.
+    #[doc(hidden)]
+    fn requires_uncached_response(&self) -> bool {
+        false
+    }
+
     /// Optionally transform the request and call options before forwarding.
     fn transform_request(
         &self,
@@ -292,6 +307,20 @@ impl LanguageModel for WrappedLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
         self.inner.supports_tool_suppression()
     }
+
+    fn requires_uncached_response(&self) -> bool {
+        requires_uncached_response(self.inner.as_ref(), &self.middlewares)
+    }
+}
+
+fn requires_uncached_response(
+    model: &dyn LanguageModel,
+    middlewares: &[Arc<dyn LanguageModelMiddleware>],
+) -> bool {
+    middlewares
+        .iter()
+        .any(|layer| layer.requires_uncached_response())
+        || model.requires_uncached_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -941,206 +970,14 @@ impl LanguageModelMiddleware for SimulateStreamingMiddleware {
         options: CallOptions,
         next: NextStream<'a>,
     ) -> Result<LanguageStream, Error> {
-        let cancel = options.cancellation().child();
+        let cancellation = options.cancellation().clone();
         let response = next
             .run_generate(request, options)
             .await
             .map_err(Error::from)?;
-        Ok(established_stream(cancel, move |_| {
-            async_stream::stream! {
-                yield Ok(LanguageStreamEvent::Started {
-                    id: response.id().map(ToOwned::to_owned),
-                    model: response.model().cloned(),
-                });
-                for (idx, part) in response.content().iter().enumerate() {
-                    match part {
-                        ContentPart::Text { text } => {
-                            let id = format!("text-{idx}");
-                            yield Ok(LanguageStreamEvent::TextStart { id: id.clone() });
-                            if !text.is_empty() {
-                                yield Ok(LanguageStreamEvent::TextDelta {
-                                    id: id.clone(),
-                                    delta: text.clone(),
-                                });
-                            }
-                            yield Ok(LanguageStreamEvent::TextEnd { id });
-                        }
-                        ContentPart::Reasoning { text } => {
-                            let id = format!("reasoning-{idx}");
-                            yield Ok(LanguageStreamEvent::ReasoningStart { id: id.clone() });
-                            if !text.is_empty() {
-                                yield Ok(LanguageStreamEvent::ReasoningDelta {
-                                    id: id.clone(),
-                                    delta: text.clone(),
-                                });
-                            }
-                            yield Ok(LanguageStreamEvent::ReasoningEnd { id });
-                        }
-                        ContentPart::ToolCall(call) => {
-                            yield Ok(LanguageStreamEvent::ToolCall(call.clone()));
-                        }
-                        ContentPart::ToolResult(result) => {
-                            yield Ok(LanguageStreamEvent::ToolResult(result.clone()));
-                        }
-                        ContentPart::Citation(citation) => {
-                            yield Ok(LanguageStreamEvent::Citation(citation.clone()));
-                        }
-                        ContentPart::Refusal { reason } => {
-                            yield Ok(LanguageStreamEvent::Refusal {
-                                reason: reason.clone(),
-                            });
-                        }
-                        ContentPart::ProviderOpaque(opaque) => {
-                            yield Ok(LanguageStreamEvent::ProviderOpaque(opaque.clone()));
-                        }
-                        ContentPart::Media(_) => {}
-                    }
-                }
-                yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
-                    response: Box::new(response),
-                }));
-            }
+        Ok(established_stream(cancellation, move |_| {
+            replay_response_events(response, None, false)
         }))
-    }
-}
-
-/// Emits structured, sanitized `tracing` events around model execution.
-///
-/// Records provider, model, API mode, latency, token counts, termination, and
-/// error kind. Never logs prompts, tool arguments, credentials, or response text.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TracingMiddleware;
-
-impl TracingMiddleware {
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-#[async_trait]
-impl LanguageModelMiddleware for TracingMiddleware {
-    async fn wrap_generate<'a>(
-        &'a self,
-        request: LanguageRequest,
-        options: CallOptions,
-        next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let descriptor = next.descriptor().clone();
-        let started = Instant::now();
-        let result = next.run(request, options).await;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        match &result {
-            Ok(response) => {
-                tracing::info!(
-                    target: "siumai::language",
-                    provider = descriptor.provider().as_str(),
-                    model = descriptor.model().as_str(),
-                    api_mode = descriptor.api_mode().unwrap_or("default"),
-                    elapsed_ms,
-                    input_tokens = response.usage().input_tokens_opt(),
-                    output_tokens = response.usage().output_tokens_opt(),
-                    reasoning_tokens = response.usage().reasoning_tokens_opt(),
-                    "language generate completed"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    target: "siumai::language",
-                    provider = descriptor.provider().as_str(),
-                    model = descriptor.model().as_str(),
-                    api_mode = descriptor.api_mode().unwrap_or("default"),
-                    elapsed_ms,
-                    error_kind = ?err.kind(),
-                    has_partial = err.partial().is_some(),
-                    "language generate failed"
-                );
-            }
-        }
-        result
-    }
-
-    async fn wrap_stream<'a>(
-        &'a self,
-        request: LanguageRequest,
-        options: CallOptions,
-        next: NextStream<'a>,
-    ) -> Result<LanguageStream, Error> {
-        let descriptor = next.descriptor().clone();
-        let started = Instant::now();
-        let cancel = options.cancellation().child();
-        match next.run(request, options).await {
-            Ok(upstream) => {
-                tracing::debug!(
-                    target: "siumai::language",
-                    provider = descriptor.provider().as_str(),
-                    model = descriptor.model().as_str(),
-                    api_mode = descriptor.api_mode().unwrap_or("default"),
-                    establish_ms = started.elapsed().as_millis() as u64,
-                    "language stream established"
-                );
-                Ok(established_stream(cancel, move |_| {
-                    async_stream::stream! {
-                        let mut upstream = upstream;
-                        while let Some(event) = upstream.next().await {
-                            if let LanguageStreamEvent::Terminal(terminal) = &event {
-                                let elapsed_ms = started.elapsed().as_millis() as u64;
-                                match terminal {
-                                    StreamTerminal::Completed { response } => {
-                                        tracing::info!(
-                                            target: "siumai::language",
-                                            provider = descriptor.provider().as_str(),
-                                            model = descriptor.model().as_str(),
-                                            api_mode = descriptor.api_mode().unwrap_or("default"),
-                                            elapsed_ms,
-                                            input_tokens = response.usage().input_tokens_opt(),
-                                            output_tokens = response.usage().output_tokens_opt(),
-                                            reasoning_tokens = response.usage().reasoning_tokens_opt(),
-                                            "language stream completed"
-                                        );
-                                    }
-                                    StreamTerminal::Failed { error, partial } => {
-                                        tracing::warn!(
-                                            target: "siumai::language",
-                                            provider = descriptor.provider().as_str(),
-                                            model = descriptor.model().as_str(),
-                                            api_mode = descriptor.api_mode().unwrap_or("default"),
-                                            elapsed_ms,
-                                            error_kind = ?error.kind(),
-                                            has_partial = partial.is_some(),
-                                            "language stream failed"
-                                        );
-                                    }
-                                    StreamTerminal::Cancelled { partial, .. } => {
-                                        tracing::info!(
-                                            target: "siumai::language",
-                                            provider = descriptor.provider().as_str(),
-                                            model = descriptor.model().as_str(),
-                                            api_mode = descriptor.api_mode().unwrap_or("default"),
-                                            elapsed_ms,
-                                            has_partial = partial.is_some(),
-                                            "language stream cancelled"
-                                        );
-                                    }
-                                }
-                            }
-                            yield Ok(event);
-                        }
-                    }
-                }))
-            }
-            Err(err) => {
-                tracing::warn!(
-                    target: "siumai::language",
-                    provider = descriptor.provider().as_str(),
-                    model = descriptor.model().as_str(),
-                    api_mode = descriptor.api_mode().unwrap_or("default"),
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    error_kind = ?err.kind(),
-                    "language stream failed before establishment"
-                );
-                Err(err)
-            }
-        }
     }
 }
 
