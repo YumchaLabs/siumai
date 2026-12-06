@@ -83,7 +83,8 @@ pub(super) async fn plan_completed_step(
     let mut events = Vec::new();
     let mut stop = None;
 
-    if tool_handling == ToolHandling::ObserveOnly {
+    if tool_handling == ToolHandling::ObserveOnly || !crate::output::permits_local_tools(&response)
+    {
         return Ok(CompletedStepPlan {
             response,
             assistant_message,
@@ -118,8 +119,8 @@ pub(super) async fn plan_completed_step(
         }
         match tools.resolve(call.clone()) {
             Ok(request) => {
-                request.validate().map_err(planning_tool_error)?;
-                resolved.push((ordinal, call, Some(request)));
+                let validated = request.into_validated().map_err(planning_tool_error)?;
+                resolved.push((ordinal, call, Some(validated)));
             }
             Err(error @ ToolExecutionError::UnknownLocalTool { .. }) => {
                 let outcome = execution_error_outcome(error);
@@ -165,9 +166,10 @@ pub(super) async fn plan_completed_step(
     }
 
     for (ordinal, call, request) in resolved {
-        let Some(request) = request else {
+        let Some(validated) = request else {
             continue;
         };
+        let request = validated.request();
         let argument_bytes = request.call().input().encoded_json_bytes();
         budget
             .charge_tool_call(argument_bytes, budget_limits)
@@ -180,14 +182,14 @@ pub(super) async fn plan_completed_step(
 
         match request.approval_policy() {
             ApprovalPolicy::NotRequired => {
-                let call = request
+                let call = validated
                     .authorize_not_required()
                     .map_err(planning_authorization_error)?;
                 requests.push(IndexedAuthorizedCall { ordinal, call });
             }
             ApprovalPolicy::Required => {
                 let approval_request =
-                    ApprovalRequest::from_frozen(step, ordinal, target.clone(), &request);
+                    ApprovalRequest::from_frozen(step, ordinal, target.clone(), request);
                 match wait_for(
                     approval_decider.decide(&approval_request),
                     cancellation,
@@ -199,7 +201,7 @@ pub(super) async fn plan_completed_step(
                     WaitResult::Ready(Ok(ApprovalDecision::Approve)) => {
                         requests.push(IndexedAuthorizedCall {
                             ordinal,
-                            call: request.authorize_host_auto_approved(),
+                            call: validated.authorize_host_auto_approved(),
                         });
                     }
                     WaitResult::Ready(Ok(ApprovalDecision::Deny(denial))) => {
@@ -229,7 +231,9 @@ pub(super) async fn plan_completed_step(
                         budget
                             .reserve_pending_approval(budget_limits)
                             .map_err(CompletedStepPlanningError::Budget)?;
-                        pending_approvals.push(PendingApprovalCall { request });
+                        pending_approvals.push(PendingApprovalCall {
+                            request: validated.into_request(),
+                        });
                     }
                     WaitResult::Ready(Err(error)) => {
                         return Err(CompletedStepPlanningError::Failed(

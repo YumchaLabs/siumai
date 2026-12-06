@@ -3,9 +3,12 @@
 //! Used exclusively for live streaming UI previews (`partial_output_stream` and
 //! `element_stream`). Final structured outputs are always validated strictly without repair.
 
+use std::fmt;
+
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
-/// Default maximum buffered bytes accepted by partial JSON repair (2 MiB).
+/// Default byte limit for partial JSON previews (2 MiB).
 pub const DEFAULT_MAX_PARTIAL_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_NESTING_DEPTH: usize = 128;
 
@@ -467,105 +470,216 @@ fn scan_number(bytes: &[u8], i: &mut usize) -> bool {
 
 /// Incremental extractor that yields completed array elements as a JSON array streams in.
 ///
-/// Works for both top-level JSON arrays (`[ {...}, {...} ]`) and wrapped strict-mode
-/// objects (`{ "elements": [ {...}, {...} ] }`).
-#[derive(Debug, Clone)]
+/// Use `None` for a top-level array or `Some(key)` for an array at the first
+/// matching key in a top-level object. Either form accepts an optional Markdown
+/// code fence. Elements are decoded when their comma or closing array bracket
+/// arrives. The caller is responsible for validating the complete document.
+#[derive(Clone)]
 pub struct ArrayElementExtractor {
-    buffer: String,
     unwrap_key: Option<&'static str>,
-    emitted: usize,
     max_bytes: usize,
-    overflowed: bool,
+    bytes_received: usize,
+    limit_exceeded: bool,
+    state: ArrayScanState,
+    fragment: JsonFragment,
+}
+
+impl fmt::Debug for ArrayElementExtractor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArrayElementExtractor")
+            .field("bytes_received", &self.bytes_received)
+            .field("max_bytes", &self.max_bytes)
+            .field("limit_exceeded", &self.limit_exceeded)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ArrayElementExtractor {
+    /// Create an extractor with the default cumulative byte limit.
     pub fn new(unwrap_key: Option<&'static str>) -> Self {
         Self::with_limit(unwrap_key, DEFAULT_MAX_PARTIAL_JSON_BYTES)
     }
 
+    /// Create an extractor with a cumulative UTF-8 input limit.
     pub fn with_limit(unwrap_key: Option<&'static str>, max_bytes: usize) -> Self {
         Self {
-            buffer: String::new(),
             unwrap_key,
-            emitted: 0,
             max_bytes,
-            overflowed: false,
+            bytes_received: 0,
+            limit_exceeded: false,
+            state: ArrayScanState::Start,
+            fragment: JsonFragment::default(),
         }
     }
 
     /// Feed a newly arrived text delta and return any newly completed elements.
+    ///
+    /// All deltas count toward the cumulative byte limit, including text outside
+    /// the array. A delta that would exceed the limit is rejected in full and
+    /// stops extraction.
     pub fn push_delta(&mut self, delta: &str) -> Vec<Value> {
-        if self.overflowed {
+        if self.limit_exceeded {
             return Vec::new();
         }
-        if self.buffer.len().saturating_add(delta.len()) > self.max_bytes {
-            self.overflowed = true;
+        if delta.len() > self.max_bytes - self.bytes_received {
+            self.limit_exceeded = true;
+            self.stop();
             return Vec::new();
         }
-        self.buffer.push_str(delta);
+        self.bytes_received += delta.len();
 
-        let trimmed = strip_optional_code_fence(self.buffer.trim_start());
-        let strict_complete = serde_json::from_str::<Value>(trimmed).ok();
-        let (is_strict, value) = match strict_complete {
-            Some(v) => (true, v),
-            None => match repair_partial_json_with_limit(&self.buffer, self.max_bytes) {
-                Some(v) => (false, v),
-                None => return Vec::new(),
-            },
-        };
-
-        let Some(items) = self.extract_array(value) else {
-            return Vec::new();
-        };
-
-        let safe_end = if is_strict {
-            items.len()
-        } else {
-            items.len().saturating_sub(1)
-        };
-
-        if safe_end <= self.emitted {
-            return Vec::new();
+        let mut elements = Vec::new();
+        for ch in delta.chars() {
+            if matches!(self.state, ArrayScanState::Done) {
+                break;
+            }
+            if let Some(element) = self.scan(ch) {
+                elements.push(element);
+            }
         }
-
-        let start = self.emitted;
-        self.emitted = safe_end;
-        items
-            .into_iter()
-            .skip(start)
-            .take(safe_end - start)
-            .collect()
+        elements
     }
 
-    /// Flush any final element once the stream completes with strict JSON.
+    /// Report whether a delta was rejected for exceeding the cumulative byte limit.
+    pub fn is_limit_exceeded(&self) -> bool {
+        self.limit_exceeded
+    }
+
+    /// Finish extraction. [`Self::push_delta`] emits each completed element at
+    /// its delimiter, so this always returns an empty batch.
     pub fn finish(&mut self) -> Vec<Value> {
-        if self.overflowed {
-            return Vec::new();
-        }
-        let trimmed = strip_optional_code_fence(self.buffer.trim_start());
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            return Vec::new();
-        };
-        let Some(items) = self.extract_array(value) else {
-            return Vec::new();
-        };
-        if items.len() <= self.emitted {
-            return Vec::new();
-        }
-        let start = self.emitted;
-        self.emitted = items.len();
-        items.into_iter().skip(start).collect()
+        Vec::new()
     }
 
-    fn extract_array(&self, value: Value) -> Option<Vec<Value>> {
-        match (self.unwrap_key, value) {
-            (None, Value::Array(items)) => Some(items),
-            (Some(key), Value::Object(mut map)) => match map.remove(key) {
-                Some(Value::Array(items)) => Some(items),
-                _ => None,
+    fn scan(&mut self, ch: char) -> Option<Value> {
+        match self.state {
+            ArrayScanState::Start if ch == '`' => self.state = ArrayScanState::FenceOpening(2),
+            ArrayScanState::Start | ArrayScanState::Root if ch.is_whitespace() => {}
+            ArrayScanState::Start | ArrayScanState::Root => {
+                self.state = match (self.unwrap_key, ch) {
+                    (None, '[') => ArrayScanState::Element,
+                    (Some(_), '{') => ArrayScanState::WrapperKey,
+                    _ => ArrayScanState::Done,
+                };
+            }
+            ArrayScanState::FenceOpening(remaining) => {
+                self.state = match ch {
+                    '`' if remaining > 1 => ArrayScanState::FenceOpening(remaining - 1),
+                    '`' => ArrayScanState::FenceHeader,
+                    _ => ArrayScanState::Done,
+                };
+            }
+            ArrayScanState::FenceHeader if ch == '\n' => self.state = ArrayScanState::Root,
+            ArrayScanState::WrapperKey if ch == ':' && self.fragment.at_boundary() => {
+                match serde_json::from_str::<String>(&self.fragment.text) {
+                    Ok(key) => {
+                        self.fragment.text.clear();
+                        self.state = if Some(key.as_str()) == self.unwrap_key {
+                            ArrayScanState::WrappedArray
+                        } else {
+                            ArrayScanState::SkipWrapperValue
+                        };
+                    }
+                    Err(_) => self.stop(),
+                }
+            }
+            ArrayScanState::WrappedArray => match ch {
+                '[' => self.state = ArrayScanState::Element,
+                ' ' | '\t' | '\r' | '\n' => {}
+                _ => self.stop(),
             },
-            _ => None,
+            ArrayScanState::SkipWrapperValue
+                if matches!(ch, ',' | '}') && self.fragment.at_boundary() =>
+            {
+                if ch == ',' && serde_json::from_str::<IgnoredAny>(&self.fragment.text).is_ok() {
+                    self.fragment.text.clear();
+                    self.state = ArrayScanState::WrapperKey;
+                } else {
+                    self.stop();
+                }
+            }
+            ArrayScanState::Element if matches!(ch, ',' | ']') && self.fragment.at_boundary() => {
+                let element = serde_json::from_str(&self.fragment.text).ok();
+                if ch == ']' || element.is_none() {
+                    self.stop();
+                } else {
+                    self.fragment.text.clear();
+                }
+                return element;
+            }
+            ArrayScanState::WrapperKey
+            | ArrayScanState::SkipWrapperValue
+            | ArrayScanState::Element => {
+                if !self.fragment.push(ch) {
+                    self.stop();
+                }
+            }
+            ArrayScanState::FenceHeader | ArrayScanState::Done => {}
         }
+        None
+    }
+
+    fn stop(&mut self) {
+        self.state = ArrayScanState::Done;
+        self.fragment = JsonFragment::default();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ArrayScanState {
+    Start,
+    FenceOpening(u8),
+    FenceHeader,
+    Root,
+    WrapperKey,
+    WrappedArray,
+    SkipWrapperValue,
+    Element,
+    Done,
+}
+
+#[derive(Clone, Copy, Default)]
+enum StringScan {
+    #[default]
+    Outside,
+    Inside,
+    Escaped,
+}
+
+// Retain only the current fragment. Track boundaries incrementally and let serde_json
+// validate the fragment once a delimiter arrives.
+#[derive(Clone, Default)]
+struct JsonFragment {
+    text: String,
+    depth: usize,
+    string: StringScan,
+}
+
+impl JsonFragment {
+    fn at_boundary(&self) -> bool {
+        self.depth == 0 && matches!(self.string, StringScan::Outside)
+    }
+
+    fn push(&mut self, ch: char) -> bool {
+        match self.string {
+            StringScan::Outside => match ch {
+                '"' => self.string = StringScan::Inside,
+                '[' | '{' if self.depth < MAX_NESTING_DEPTH => self.depth += 1,
+                ']' | '}' if self.depth > 0 => self.depth -= 1,
+                '[' | '{' | ']' | '}' => return false,
+                ' ' | '\t' | '\r' | '\n' if self.text.is_empty() => return true,
+                _ => {}
+            },
+            StringScan::Inside => match ch {
+                '"' => self.string = StringScan::Outside,
+                '\\' => self.string = StringScan::Escaped,
+                _ => {}
+            },
+            StringScan::Escaped => self.string = StringScan::Inside,
+        }
+        self.text.push(ch);
+        true
     }
 }
 
@@ -637,13 +751,123 @@ mod tests {
                 .is_empty()
         );
         assert!(extractor.push_delta(r#"ice"}"#).is_empty());
-        // Once the second element starts, the first element is guaranteed complete!
         let batch1 = extractor.push_delta(r#",{"id":2,"name":"Bo"#);
         assert_eq!(batch1, vec![json!({"id": 1, "name": "Alice"})]);
-        // Closing the array emits the second element immediately.
-        let batch2 = extractor.push_delta(r#"b"}]}"#);
+        let batch2 = extractor.push_delta(r#"b"}]"#);
         assert_eq!(batch2, vec![json!({"id": 2, "name": "Bob"})]);
+        assert!(extractor.push_delta("}").is_empty());
         assert!(extractor.finish().is_empty());
+    }
+
+    #[test]
+    fn array_element_extractor_scans_a_bare_array_one_character_at_a_time() {
+        let input = r#"[null,true,false,-3.5e+2,"中文, ] and \" and \\ and \uD83D\uDE80",{"items":[{},[2,3]]},[]]"#;
+        let expected = serde_json::from_str::<Vec<Value>>(input).unwrap();
+        let mut extractor = ArrayElementExtractor::new(None);
+        let mut actual = Vec::new();
+        for (offset, ch) in input.char_indices() {
+            actual.extend(extractor.push_delta(&input[offset..offset + ch.len_utf8()]));
+        }
+        assert_eq!(actual, expected);
+        assert!(extractor.finish().is_empty());
+    }
+
+    #[test]
+    fn array_element_extractor_waits_for_a_delimiter_even_at_eof() {
+        let mut extractor = ArrayElementExtractor::new(None);
+        assert!(extractor.push_delta("[12").is_empty());
+        assert!(extractor.push_delta(".5e").is_empty());
+        assert!(extractor.push_delta("-1 ").is_empty());
+        assert_eq!(extractor.push_delta(",tru"), vec![json!(1.25)]);
+        assert!(extractor.push_delta("e").is_empty());
+        assert!(extractor.finish().is_empty());
+    }
+
+    #[test]
+    fn array_element_extractor_rejects_malformed_elements() {
+        for input in [r#"[1,12e,3]"#, r#"[1,"bad\q",3]"#, r#"[1,{],3]"#] {
+            let mut extractor = ArrayElementExtractor::new(None);
+            assert_eq!(extractor.push_delta(input), vec![json!(1)]);
+            assert!(extractor.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn array_element_extractor_finds_the_configured_key_in_a_segmented_fence() {
+        let mut extractor = ArrayElementExtractor::new(Some("rows"));
+        let segments = [
+            " \t`",
+            "`",
+            "`json\r",
+            "\n",
+            r#"{"meta":{"rows":[0],"label":"[,}]"},"r\u00"#,
+            r#"6fws": [["嵌套"],"#,
+            r#"{"id":2}],"after":[3]}"#,
+            "\n```\n",
+        ];
+        let elements: Vec<_> = segments
+            .into_iter()
+            .flat_map(|segment| extractor.push_delta(segment))
+            .collect();
+        assert_eq!(elements, vec![json!(["嵌套"]), json!({"id": 2})]);
+        assert!(extractor.finish().is_empty());
+    }
+
+    #[test]
+    fn array_element_extractor_respects_the_expected_root_and_key() {
+        for (key, input) in [
+            (None, r#"{"rows":[1]}"#),
+            (Some("rows"), "[1]"),
+            (Some("rows"), r#"{"other":{"rows":[1]}}"#),
+            (Some("rows"), r#"{"rows":1}"#),
+            (Some("rows"), r#"{"meta":,"rows":[1]}"#),
+        ] {
+            let mut extractor = ArrayElementExtractor::new(key);
+            assert!(extractor.push_delta(input).is_empty());
+            assert!(extractor.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn array_element_extractor_accepts_the_exact_cumulative_utf8_limit() {
+        let mut extractor = ArrayElementExtractor::with_limit(None, r#"["私",0]"#.len());
+        assert_eq!(extractor.push_delta(r#"["私","#), vec![json!("私")]);
+        assert!(extractor.fragment.text.is_empty());
+        assert_eq!(extractor.push_delta("0]"), vec![json!(0)]);
+        assert!(!extractor.is_limit_exceeded());
+        assert!(extractor.push_delta(" ").is_empty());
+        assert!(extractor.is_limit_exceeded());
+    }
+
+    #[test]
+    fn array_element_extractor_rejects_the_entire_over_limit_delta() {
+        let mut extractor = ArrayElementExtractor::new(None);
+        let prefix = "[1,2";
+        let padding = " ".repeat(DEFAULT_MAX_PARTIAL_JSON_BYTES - prefix.len() - 2);
+        assert!(extractor.push_delta(&padding).is_empty());
+        assert_eq!(extractor.push_delta(prefix), vec![json!(1)]);
+        assert!(!extractor.is_limit_exceeded());
+
+        assert!(extractor.push_delta(",3,4]").is_empty());
+        assert!(extractor.is_limit_exceeded());
+        assert!(extractor.fragment.text.is_empty());
+        assert!(extractor.push_delta("]").is_empty());
+        assert!(extractor.finish().is_empty());
+    }
+
+    #[test]
+    fn array_element_extractor_debug_redacts_the_key_and_fragment() {
+        let mut extractor = ArrayElementExtractor::new(Some("private-wrapper-key"));
+        assert!(
+            extractor
+                .push_delta(r#"{"private-wrapper-key":["private-payload"#)
+                .is_empty()
+        );
+        for debug in [format!("{extractor:?}"), format!("{extractor:#?}")] {
+            assert!(debug.contains("ArrayElementExtractor"));
+            assert!(!debug.contains("private-wrapper-key"));
+            assert!(!debug.contains("private-payload"));
+        }
     }
 
     #[test]

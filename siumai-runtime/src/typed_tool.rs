@@ -19,6 +19,7 @@ use crate::schema_dialect::schema_for;
 use crate::tool::{
     ApprovalPolicy, EffectCertainty, RecoveryPolicy, ToolArgumentError, ToolBinding,
     ToolConcurrency, ToolEffect, ToolExecutionAttempt, ToolExecutionError, ToolExecutionRequest,
+    ToolIdempotencyKey,
 };
 
 #[cfg(feature = "json-schema")]
@@ -26,13 +27,25 @@ use crate::JsonSchemaValidator;
 
 const DEFAULT_PARALLEL_TOOL_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
-/// Runtime metadata passed to tools that opt into [`Tool::typed_with_context`] or [`Tool::dynamic`].
-#[derive(Debug, Clone)]
+/// Runtime metadata passed to [context-aware typed tools](Tool::typed_with_context) and dynamic tools.
+#[derive(Clone)]
 pub struct ToolContext {
     call_id: String,
     tool_name: String,
     attempt: ToolExecutionAttempt,
-    idempotency_key: Option<String>,
+    idempotency_key: Option<ToolIdempotencyKey>,
+}
+
+impl fmt::Debug for ToolContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ToolContext")
+            .field("call_id_len", &self.call_id.len())
+            .field("tool_name_len", &self.tool_name.len())
+            .field("attempt", &self.attempt.get())
+            .field("has_idempotency_key", &self.idempotency_key.is_some())
+            .finish()
+    }
 }
 
 impl ToolContext {
@@ -41,9 +54,7 @@ impl ToolContext {
             call_id: request.call().id().to_string(),
             tool_name: request.call().name().to_string(),
             attempt: request.attempt(),
-            idempotency_key: request
-                .idempotency_key()
-                .map(|key| key.as_str().to_string()),
+            idempotency_key: request.idempotency_key().cloned(),
         }
     }
 
@@ -64,11 +75,13 @@ impl ToolContext {
 
     /// Stable logical-call idempotency key, when configured on the binding.
     pub fn idempotency_key(&self) -> Option<&str> {
-        self.idempotency_key.as_deref()
+        self.idempotency_key
+            .as_ref()
+            .map(ToolIdempotencyKey::as_str)
     }
 }
 
-/// Output returned by dynamic tool handlers.
+/// Explicit output returned by typed and dynamic tool handlers.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolOutput {
     /// Structured JSON payload returned as a successful tool outcome.
@@ -95,7 +108,10 @@ impl ToolOutput {
         Self::Text(text.into())
     }
 
-    /// Construct a recoverable error outcome that the model can observe and retry around.
+    /// Construct a recoverable error outcome with a message intended for the model.
+    ///
+    /// The message can be included verbatim when the tool loop continues. Supply only text safe
+    /// to share with the model.
     pub fn recoverable_error(message: impl Into<String>) -> Self {
         Self::RecoverableError(message.into())
     }
@@ -133,6 +149,28 @@ impl From<&str> for ToolOutput {
     }
 }
 
+mod typed_output {
+    use super::{Serialize, ToolOutput};
+
+    pub trait TypedToolOutput {
+        fn into_tool_output(self) -> Result<ToolOutput, serde_json::Error>;
+    }
+
+    impl<T: Serialize> TypedToolOutput for T {
+        fn into_tool_output(self) -> Result<ToolOutput, serde_json::Error> {
+            ToolOutput::json(self)
+        }
+    }
+
+    impl TypedToolOutput for ToolOutput {
+        fn into_tool_output(self) -> Result<ToolOutput, serde_json::Error> {
+            Ok(self)
+        }
+    }
+}
+
+use typed_output::TypedToolOutput;
+
 /// Ergonomic executable tool wrapper around [`ToolBinding`].
 ///
 /// Configuration errors (such as invalid tool names or invalid schemas) are deferred and
@@ -164,6 +202,17 @@ impl ToolConfigFailure {
     }
 }
 
+fn local_tool_spec(
+    name: impl Into<String>,
+    description: impl Into<String>,
+    input_schema: Value,
+) -> Result<ToolSpec, ToolConfigFailure> {
+    let description = description.into();
+    let description = (!description.trim().is_empty()).then_some(description);
+    ToolSpec::new(name, description, input_schema)
+        .map_err(|error| ToolConfigFailure::invalid("invalid tool definition", error))
+}
+
 impl fmt::Debug for Tool {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.inner {
@@ -187,6 +236,10 @@ impl Tool {
 
     /// Define a strongly-typed async tool whose JSON Schema is derived from `Args`.
     ///
+    /// Successful handlers return a serializable value or an explicit [`ToolOutput`]. A handler's
+    /// `Err` produces the fixed tool failure message `tool execution failed`. Return
+    /// `Ok(ToolOutput::recoverable_error(message))` to provide a model-visible hint deliberately.
+    ///
     /// By default, typed tools run sequentially (`ToolEffect::SideEffecting`,
     /// `ToolConcurrency::Sequential`) without requiring interactive host approval.
     /// Call [`Tool::read_only`] for pure/read-only tools to enable automatic parallel
@@ -198,7 +251,7 @@ impl Tool {
     ) -> Self
     where
         Args: DeserializeOwned + JsonSchema + Send + 'static,
-        Out: Serialize + Send + 'static,
+        Out: TypedToolOutput + Send + 'static,
         E: fmt::Display + Send + 'static,
         F: Fn(Args) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Out, E>> + Send + 'static,
@@ -211,6 +264,8 @@ impl Tool {
     }
 
     /// Define a strongly-typed async tool that also receives a [`ToolContext`].
+    ///
+    /// See [`Tool::typed`] for output and error handling.
     pub fn typed_with_context<Args, Out, E, F, Fut>(
         name: impl Into<String>,
         description: impl Into<String>,
@@ -218,26 +273,19 @@ impl Tool {
     ) -> Self
     where
         Args: DeserializeOwned + JsonSchema + Send + 'static,
-        Out: Serialize + Send + 'static,
+        Out: TypedToolOutput + Send + 'static,
         E: fmt::Display + Send + 'static,
         F: Fn(Args, ToolContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Out, E>> + Send + 'static,
     {
-        let schema = schema_for::<Args>();
-        let description = description.into();
-        let description = (!description.trim().is_empty()).then_some(description);
-        let spec = match ToolSpec::new(name, description, schema.clone()) {
+        let spec = match local_tool_spec(name, description, schema_for::<Args>()) {
             Ok(spec) => spec,
-            Err(error) => {
-                return Self {
-                    inner: Err(ToolConfigFailure::invalid("invalid tool definition", error)),
-                };
-            }
+            Err(error) => return Self { inner: Err(error) },
         };
 
         #[cfg(feature = "json-schema")]
-        let compiled_validator = match JsonSchemaValidator::new(&schema) {
-            Ok(v) => Some(Arc::new(v)),
+        let compiled_validator = match JsonSchemaValidator::new(spec.input_schema()) {
+            Ok(validator) => validator,
             Err(error) => {
                 return Self {
                     inner: Err(ToolConfigFailure::invalid(
@@ -250,11 +298,9 @@ impl Tool {
 
         let validator = move |arguments: &Value| -> Result<(), ToolArgumentError> {
             #[cfg(feature = "json-schema")]
-            if let Some(validator) = &compiled_validator {
-                validator
-                    .validate(arguments)
-                    .map_err(|err| ToolArgumentError::new(err.to_string()))?;
-            }
+            compiled_validator
+                .validate(arguments)
+                .map_err(|err| ToolArgumentError::new(err.to_string()))?;
             serde_json::from_value::<Args>(arguments.clone())
                 .map(|_| ())
                 .map_err(|err| ToolArgumentError::new(format!("invalid tool arguments: {err}")))
@@ -276,19 +322,19 @@ impl Tool {
                         )
                     })?;
                 match handler(args, ctx).await {
-                    Ok(output) => {
-                        let json_value = serde_json::to_value(output).map_err(|err| {
+                    Ok(output) => output
+                        .into_tool_output()
+                        .map(ToolOutput::into_outcome)
+                        .map_err(|err| {
                             ToolExecutionError::executor_failed(
                                 tool_name,
                                 format!("failed to serialize tool output: {err}"),
                                 false,
                                 EffectCertainty::Indeterminate,
                             )
-                        })?;
-                        Ok(ToolOutcome::Success { value: json_value })
-                    }
-                    Err(err) => Ok(ToolOutcome::ExecutionFailed {
-                        message: err.to_string(),
+                        }),
+                    Err(_) => Ok(ToolOutcome::ExecutionFailed {
+                        message: "tool execution failed".to_owned(),
                         retryable: false,
                         details: None,
                     }),
@@ -303,7 +349,11 @@ impl Tool {
         Self { inner: binding }
     }
 
-    /// Define a dynamic tool accepting raw JSON arguments and a caller-provided JSON Schema.
+    /// Define a dynamic tool that validates raw JSON arguments against a JSON Schema.
+    ///
+    /// This constructor is available with the `json-schema` feature. Use
+    /// [`Tool::dynamic_with_validator`] to provide your own argument validator.
+    #[cfg(feature = "json-schema")]
     pub fn dynamic<F, Fut>(
         name: impl Into<String>,
         description: impl Into<String>,
@@ -314,41 +364,67 @@ impl Tool {
         F: Fn(Value, ToolContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<ToolOutput, ToolExecutionError>> + Send + 'static,
     {
-        let description = description.into();
-        let description = (!description.trim().is_empty()).then_some(description);
-        let spec = match ToolSpec::new(name, description, input_schema.clone()) {
-            Ok(spec) => spec,
-            Err(error) => {
-                return Self {
-                    inner: Err(ToolConfigFailure::invalid("invalid tool definition", error)),
-                };
-            }
-        };
-
-        #[cfg(feature = "json-schema")]
-        let compiled_validator = match JsonSchemaValidator::new(&input_schema) {
-            Ok(v) => Some(Arc::new(v)),
-            Err(error) => {
-                return Self {
-                    inner: Err(ToolConfigFailure::invalid(
-                        "invalid tool argument schema",
-                        error,
-                    )),
-                };
-            }
-        };
-
-        let validator = move |arguments: &Value| -> Result<(), ToolArgumentError> {
-            #[cfg(feature = "json-schema")]
-            if let Some(validator) = &compiled_validator {
-                validator
+        let inner = local_tool_spec(name, description, input_schema).and_then(|spec| {
+            let compiled_validator = JsonSchemaValidator::new(spec.input_schema())
+                .map_err(|err| ToolConfigFailure::invalid("invalid tool argument schema", err))?;
+            let validator = move |arguments: &Value| {
+                compiled_validator
                     .validate(arguments)
-                    .map_err(|err| ToolArgumentError::new(err.to_string()))?;
-            }
-            let _ = arguments;
-            Ok(())
-        };
+                    .map_err(|err| ToolArgumentError::new(err.to_string()))
+            };
+            Self::bind_dynamic(spec, validator, handler)
+        });
+        Self { inner }
+    }
 
+    /// Define a dynamic tool with a caller-provided argument validator.
+    ///
+    /// The schema describes the arguments to the model. The provided validator controls local
+    /// validation in both feature configurations and must accept the arguments before dispatch.
+    pub fn dynamic_with_validator<V, F, Fut>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+        validator: V,
+        handler: F,
+    ) -> Self
+    where
+        V: Fn(&Value) -> Result<(), ToolArgumentError> + Send + Sync + 'static,
+        F: Fn(Value, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolOutput, ToolExecutionError>> + Send + 'static,
+    {
+        let inner = local_tool_spec(name, description, input_schema)
+            .and_then(|spec| Self::bind_dynamic(spec, validator, handler));
+        Self { inner }
+    }
+
+    /// Define a dynamic tool that passes raw JSON arguments directly to the handler.
+    ///
+    /// The schema describes the arguments to the model. The handler is responsible for checking
+    /// any input constraints before performing effects.
+    pub fn dynamic_unvalidated<F, Fut>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(Value, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolOutput, ToolExecutionError>> + Send + 'static,
+    {
+        Self::dynamic_with_validator(name, description, input_schema, |_| Ok(()), handler)
+    }
+
+    fn bind_dynamic<V, F, Fut>(
+        spec: ToolSpec,
+        validator: V,
+        handler: F,
+    ) -> Result<ToolBinding, ToolConfigFailure>
+    where
+        V: Fn(&Value) -> Result<(), ToolArgumentError> + Send + Sync + 'static,
+        F: Fn(Value, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolOutput, ToolExecutionError>> + Send + 'static,
+    {
         let handler = Arc::new(handler);
         let executor = move |request: ToolExecutionRequest| {
             let handler = Arc::clone(&handler);
@@ -359,11 +435,9 @@ impl Tool {
             }
         };
 
-        let binding = ToolBinding::from_fn(spec, "v1", validator, executor)
+        ToolBinding::from_fn(spec, "v1", validator, executor)
             .map(|binding| binding.with_approval_policy(ApprovalPolicy::NotRequired))
-            .map_err(|err| ToolConfigFailure::invalid("invalid tool binding", err));
-
-        Self { inner: binding }
+            .map_err(|err| ToolConfigFailure::invalid("invalid tool binding", err))
     }
 
     /// Mark this tool as pure / read-only and safe to execute in parallel across tool calls.
@@ -481,9 +555,10 @@ where
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use siumai_core::ToolCall;
+    use siumai_core::{ToolCall, ToolResult};
 
     use super::*;
+    use crate::tool::ToolSet;
 
     #[derive(Debug, serde::Deserialize, JsonSchema)]
     struct WeatherArgs {
@@ -508,6 +583,23 @@ mod tests {
             },
         )
         .read_only()
+    }
+
+    fn resolve(binding: ToolBinding, arguments: Value) -> ToolExecutionRequest {
+        let call = ToolCall::local("internal-call-id", binding.name(), arguments).unwrap();
+        ToolSet::from_bindings([binding])
+            .unwrap()
+            .resolve(call)
+            .unwrap()
+    }
+
+    async fn execute(request: ToolExecutionRequest) -> Result<ToolResult, ToolExecutionError> {
+        request
+            .into_validated()?
+            .authorize_not_required()
+            .expect("test tools do not require approval")
+            .dispatch()
+            .await
     }
 
     #[tokio::test]
@@ -545,8 +637,134 @@ mod tests {
         )
         .unwrap();
         let req = tools.resolve(good_call).expect("valid args");
-        let result = req.execute().await.expect("tool executes");
+        let result = execute(req).await.expect("tool executes");
         assert!(matches!(result.outcome, ToolOutcome::Success { .. }));
+    }
+
+    #[tokio::test]
+    async fn typed_tool_sanitizes_handler_errors() {
+        let binding = Tool::typed("weather", "", |_: WeatherArgs| async {
+            Err::<WeatherReply, _>("private handler diagnostic".to_owned())
+        })
+        .try_into_binding()
+        .unwrap();
+
+        let result = execute(resolve(binding, json!({"city": "Tokyo"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            ToolOutcome::ExecutionFailed {
+                message: "tool execution failed".to_owned(),
+                retryable: false,
+                details: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_tool_accepts_explicit_recoverable_errors() {
+        let binding = Tool::typed("weather", "", |_: WeatherArgs| async {
+            Ok::<_, String>(ToolOutput::recoverable_error("choose a supported city"))
+        })
+        .try_into_binding()
+        .unwrap();
+
+        let result = execute(resolve(binding, json!({"city": "Tokyo"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.outcome,
+            ToolOutcome::ExecutionFailed {
+                message: "choose a supported city".to_owned(),
+                retryable: false,
+                details: None,
+            }
+        );
+    }
+
+    #[test]
+    fn tool_context_debug_redacts_call_metadata_and_idempotency_key() {
+        let key = "private-idempotency-key";
+        let binding = weather_factory()
+            .try_into_binding()
+            .unwrap()
+            .with_stable_idempotency_key(move |_| ToolIdempotencyKey::new(key));
+        let request = resolve(binding, json!({"city": "Tokyo"}));
+        let context = ToolContext::from_request(&request);
+
+        assert_eq!(context.idempotency_key(), Some(key));
+        assert_eq!(context.call_id(), request.call_id());
+        assert_eq!(context.tool_name(), request.name());
+        assert_eq!(context.attempt(), ToolExecutionAttempt::INITIAL);
+        let debug = format!("{context:?}");
+        assert!(!debug.contains(key));
+        assert!(!debug.contains(context.call_id()));
+        assert!(!debug.contains(context.tool_name()));
+        assert!(debug.contains("has_idempotency_key: true"));
+    }
+
+    #[cfg(feature = "json-schema")]
+    #[tokio::test]
+    async fn dynamic_tool_validates_its_json_schema() {
+        let binding = Tool::dynamic(
+            "weather",
+            "",
+            json!({"type": "object", "required": ["city"]}),
+            |args, _| async move { Ok(ToolOutput::value(args)) },
+        )
+        .try_into_binding()
+        .unwrap();
+
+        let invalid = resolve(binding.clone(), json!({}));
+        assert!(matches!(
+            execute(invalid).await,
+            Err(ToolExecutionError::InvalidArguments { .. })
+        ));
+        let args = json!({"city": "Tokyo"});
+        let result = execute(resolve(binding, args.clone())).await.unwrap();
+        assert_eq!(result.outcome, ToolOutcome::Success { value: args });
+    }
+
+    #[tokio::test]
+    async fn dynamic_tool_enforces_a_caller_provided_validator() {
+        let binding = Tool::dynamic_with_validator(
+            "weather",
+            "",
+            json!({"type": "object"}),
+            |args| match args.get("city").and_then(Value::as_str) {
+                Some("Tokyo") => Ok(()),
+                _ => Err(ToolArgumentError::new("expected Tokyo")),
+            },
+            |args, _| async move { Ok(ToolOutput::value(args)) },
+        )
+        .try_into_binding()
+        .unwrap();
+
+        let invalid = resolve(binding.clone(), json!({"city": "Oslo"}));
+        assert!(matches!(
+            execute(invalid).await,
+            Err(ToolExecutionError::InvalidArguments { message, .. }) if message == "expected Tokyo"
+        ));
+        let args = json!({"city": "Tokyo"});
+        let result = execute(resolve(binding, args.clone())).await.unwrap();
+        assert_eq!(result.outcome, ToolOutcome::Success { value: args });
+    }
+
+    #[tokio::test]
+    async fn dynamic_unvalidated_tool_passes_raw_arguments_through() {
+        let binding = Tool::dynamic_unvalidated(
+            "weather",
+            "",
+            json!({"type": "object", "required": ["city"]}),
+            |args, _| async move { Ok(ToolOutput::value(args)) },
+        )
+        .try_into_binding()
+        .unwrap();
+
+        let args = json!({});
+        let result = execute(resolve(binding, args.clone())).await.unwrap();
+        assert_eq!(result.outcome, ToolOutcome::Success { value: args });
     }
 
     #[test]

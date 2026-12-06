@@ -1,0 +1,1535 @@
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use siumai_core::stream::established_stream;
+use siumai_core::{
+    ErrorContext, ErrorDetail, LanguageCallError, LanguageCompletionReason,
+    LanguageIncompleteReason, Model, ModelDescriptor, ModelFamily, ModelId, PartialLanguageOutput,
+    PartialLanguageOutputPart, ProtocolId, ProviderId, ProviderProvenance, ProviderScope,
+    ReplayDomain, ReplayDomainId, ResourceKind, ResponseDiagnostics, ToolSpec, UsageValue,
+};
+use tokio::sync::Notify;
+
+use super::*;
+use crate::tool::{ApprovalDecisionFuture, ApprovalPolicyFingerprint, ToolArgumentError};
+use crate::{Tool, ToolOutput};
+
+struct ScriptedStep {
+    response: LanguageResponse,
+    chunks: Vec<String>,
+    usage: Vec<UsageUpdate>,
+}
+
+impl From<LanguageResponse> for ScriptedStep {
+    fn from(response: LanguageResponse) -> Self {
+        Self {
+            response,
+            chunks: Vec::new(),
+            usage: Vec::new(),
+        }
+    }
+}
+
+struct MockLanguageModel {
+    descriptor: ModelDescriptor,
+    steps: Mutex<VecDeque<ScriptedStep>>,
+    recorded: Mutex<Vec<(LanguageRequest, CallOptions)>>,
+}
+
+impl MockLanguageModel {
+    fn new(provider: &str, steps: Vec<ScriptedStep>) -> Self {
+        Self {
+            descriptor: ModelDescriptor::new(
+                ProviderId::new(provider).unwrap(),
+                ModelId::new("mock-model").unwrap(),
+                ModelFamily::Language,
+            ),
+            steps: Mutex::new(steps.into()),
+            recorded: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn recorded_requests(&self) -> Vec<LanguageRequest> {
+        self.recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(request, _)| request.clone())
+            .collect()
+    }
+
+    fn options(&self, index: usize) -> CallOptions {
+        self.recorded.lock().unwrap()[index].1.clone()
+    }
+}
+
+impl Model for MockLanguageModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+}
+
+#[async_trait]
+impl LanguageModel for MockLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
+    async fn generate(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageResponse, LanguageCallError> {
+        self.recorded.lock().unwrap().push((request, options));
+        let step = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted step available");
+        Ok(step.response)
+    }
+
+    async fn stream(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageStream, Error> {
+        let child = options.cancellation().child();
+        self.recorded.lock().unwrap().push((request, options));
+        let step = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted step available");
+        Ok(established_stream(child, move |_| {
+            stream! {
+                if !step.chunks.is_empty() {
+                    yield Ok(LanguageStreamEvent::TextStart { id: "t1".into() });
+                    for chunk in step.chunks {
+                        yield Ok(LanguageStreamEvent::TextDelta { id: "t1".into(), delta: chunk });
+                    }
+                    yield Ok(LanguageStreamEvent::TextEnd { id: "t1".into() });
+                }
+                for update in step.usage {
+                    yield Ok(LanguageStreamEvent::Usage(update));
+                }
+                yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                    response: Box::new(step.response),
+                }));
+            }
+        }))
+    }
+}
+
+fn text_response(text: &str, input: u64, output: u64) -> LanguageResponse {
+    LanguageResponse::completed(
+        vec![ContentPart::Text {
+            text: text.to_string(),
+        }],
+        LanguageCompletionReason::Stop,
+        Usage::default()
+            .with_input_tokens(Some(input))
+            .with_output_tokens(Some(output))
+            .with_total_tokens(Some(input + output)),
+    )
+    .unwrap()
+}
+
+fn tool_call_response(calls: Vec<ToolCall>) -> LanguageResponse {
+    LanguageResponse::completed(
+        calls.into_iter().map(ContentPart::ToolCall).collect(),
+        LanguageCompletionReason::ToolCalls,
+        Usage::default()
+            .with_input_tokens(Some(10))
+            .with_output_tokens(Some(5))
+            .with_total_tokens(Some(15)),
+    )
+    .unwrap()
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
+struct CityArg {
+    city: String,
+}
+
+fn local_call(id: &str, name: &str) -> ToolCall {
+    ToolCall::new(id, name, json!({"city": "Tokyo"}), ExecutionOwner::Local).unwrap()
+}
+
+fn counting_tool(name: &str, executions: &Arc<AtomicUsize>) -> Tool {
+    let executions = Arc::clone(executions);
+    Tool::typed(name, "Record an execution", move |_: CityArg| {
+        let executions = Arc::clone(&executions);
+        async move {
+            executions.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::convert::Infallible>("executed")
+        }
+    })
+}
+
+async fn run_text<O: Send + 'static>(
+    call: GenerateTextCall<O>,
+    streaming: bool,
+) -> Result<GenerateTextResult<O>, Error> {
+    if streaming {
+        StreamTextCall { cfg: call.cfg }.await?.finish().await
+    } else {
+        call.await
+    }
+}
+
+#[tokio::test]
+async fn disabled_tools_reject_the_batch_in_generate_and_stream() {
+    for streaming in [false, true] {
+        for disable_all in [false, true] {
+            let executions = Arc::new(AtomicUsize::new(0));
+            let approvals = Arc::new(TestApprovals::new(false));
+            let model = Arc::new(MockLanguageModel::new(
+                "test",
+                vec![
+                    tool_call_response(vec![
+                        local_call("first", "active_write"),
+                        local_call("second", "inactive_write"),
+                    ])
+                    .into(),
+                ],
+            ));
+            let error = run_text(
+                generate_text(Arc::clone(&model))
+                    .prompt("update entries")
+                    .tool(counting_tool("active_write", &executions).needs_approval())
+                    .tool(counting_tool("inactive_write", &executions))
+                    .approval_decider(approvals.clone())
+                    .max_steps(1)
+                    .prepare_step(move |_| {
+                        if disable_all {
+                            PrepareStepResult::new().with_tool_choice(ToolChoice::None)
+                        } else {
+                            PrepareStepResult::new().with_active_tools(["active_write"])
+                        }
+                    }),
+                streaming,
+            )
+            .await
+            .expect_err("inactive local calls reject the entire batch");
+            assert_eq!(error.kind(), ErrorKind::Tool);
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+            assert_eq!(approvals.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                model.recorded_requests()[0].tools.len(),
+                usize::from(!disable_all)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch_validates_all_arguments_once_before_approval() {
+    for streaming in [false, true] {
+        for invalid in [false, true] {
+            let approvals = Arc::new(TestApprovals::new(false));
+            let validations = Arc::new(AtomicUsize::new(0));
+            let executions = Arc::new(AtomicUsize::new(0));
+            let write = Tool::dynamic_with_validator(
+                "write",
+                "Record an execution",
+                json!({"type": "object"}),
+                {
+                    let approvals = Arc::clone(&approvals);
+                    let validations = Arc::clone(&validations);
+                    move |args| {
+                        assert_eq!(approvals.calls.load(Ordering::SeqCst), 0);
+                        validations.fetch_add(1, Ordering::SeqCst);
+                        if args.get("city").is_some() {
+                            Ok(())
+                        } else {
+                            Err(ToolArgumentError::new("city is required"))
+                        }
+                    }
+                },
+                {
+                    let executions = Arc::clone(&executions);
+                    move |_, _| {
+                        let executions = Arc::clone(&executions);
+                        async move {
+                            executions.fetch_add(1, Ordering::SeqCst);
+                            Ok(ToolOutput::text("written"))
+                        }
+                    }
+                },
+            )
+            .needs_approval();
+            let second_args = if invalid {
+                json!({})
+            } else {
+                json!({"city": "Tokyo"})
+            };
+            let response = tool_call_response(vec![
+                local_call("first", "write"),
+                ToolCall::local("second", "write", second_args).unwrap(),
+            ]);
+            let result = run_text(
+                generate_text(MockLanguageModel::new("test", vec![response.into()]))
+                    .prompt("update entries")
+                    .tool(write)
+                    .approval_decider(approvals.clone())
+                    .max_steps(1),
+                streaming,
+            )
+            .await;
+
+            assert_eq!(validations.load(Ordering::SeqCst), 2);
+            if invalid {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::Tool);
+                assert_eq!(approvals.calls.load(Ordering::SeqCst), 0);
+                assert_eq!(executions.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(result.unwrap().tool_results().len(), 2);
+                assert_eq!(approvals.calls.load(Ordering::SeqCst), 2);
+                assert_eq!(executions.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_call_ids_prevent_dispatch_even_after_a_valid_write() {
+    for streaming in [false, true] {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let model = MockLanguageModel::new(
+            "test",
+            vec![
+                tool_call_response(vec![
+                    local_call("first", "write"),
+                    local_call("duplicate", "write"),
+                    local_call("duplicate", "write"),
+                ])
+                .into(),
+            ],
+        );
+        let error = run_text(
+            generate_text(model)
+                .prompt("update entries")
+                .tool(counting_tool("write", &executions))
+                .max_steps(1),
+            streaming,
+        )
+        .await
+        .expect_err("duplicate local tool IDs are rejected");
+        assert_eq!(error.kind(), ErrorKind::Tool);
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_responses_record_calls_without_dispatching_them() {
+    for streaming in [false, true] {
+        for reason in [
+            LanguageIncompleteReason::MaxOutputTokens,
+            LanguageIncompleteReason::ContentFilter,
+        ] {
+            let response = LanguageResponse::incomplete(
+                vec![ContentPart::ToolCall(local_call("call", "write"))],
+                reason.clone(),
+                Usage::default(),
+            )
+            .unwrap();
+            let model = MockLanguageModel::new("test", vec![response.into()]);
+            let executions = Arc::new(AtomicUsize::new(0));
+            let result = run_text(
+                generate_text(model)
+                    .prompt("update entries")
+                    .tool(counting_tool("write", &executions))
+                    .max_steps(1),
+                streaming,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.finish_reason(),
+                &LanguageTermination::Incomplete(reason)
+            );
+            assert_eq!(result.steps().len(), 1);
+            assert_eq!(result.tool_calls().len(), 1);
+            assert!(result.tool_results().is_empty());
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn refusal_is_not_repaired_or_decoded_as_json() {
+    for streaming in [false, true] {
+        for text in ["not json", "{}"] {
+            let response = LanguageResponse::completed(
+                vec![
+                    ContentPart::Text { text: text.into() },
+                    ContentPart::Refusal {
+                        reason: Some("refused".into()),
+                    },
+                ],
+                LanguageCompletionReason::Stop,
+                Usage::default(),
+            )
+            .unwrap();
+            let model = Arc::new(MockLanguageModel::new("test", vec![response.into()]));
+            let error = run_text(
+                generate_text(Arc::clone(&model))
+                    .prompt("answer with JSON")
+                    .output(Output::json().repair_once()),
+                streaming,
+            )
+            .await
+            .expect_err("refusal takes precedence over text");
+            assert_eq!(error.kind(), ErrorKind::StructuredOutput);
+            assert!(error.message().contains("refused"));
+            assert_eq!(model.recorded_requests().len(), 1);
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
+struct WeatherSummary {
+    city: String,
+    temp_c: i32,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[tokio::test]
+async fn generate_text_combines_tools_and_structured_output_with_tool_free_repair() {
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&call_count);
+
+    let weather_tool = Tool::typed(
+        "get_weather",
+        "Fetch weather for a city",
+        move |args: CityArg| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::convert::Infallible>(json!({
+                    "city": args.city,
+                    "temp_c": 24
+                }))
+            }
+        },
+    )
+    .read_only();
+
+    let model = Arc::new(MockLanguageModel::new(
+        "openai",
+        vec![
+            ScriptedStep {
+                response: tool_call_response(vec![
+                    ToolCall::new(
+                        "c1",
+                        "get_weather",
+                        json!({"city": "Tokyo"}),
+                        ExecutionOwner::Local,
+                    )
+                    .unwrap(),
+                ]),
+                chunks: vec![],
+                usage: vec![],
+            },
+            ScriptedStep {
+                response: text_response("not json at all", 12, 4),
+                chunks: vec![],
+                usage: vec![],
+            },
+            ScriptedStep {
+                response: text_response(r#"{"city":"Tokyo","temp_c":24,"note":null}"#, 15, 8),
+                chunks: vec![],
+                usage: vec![],
+            },
+        ],
+    ));
+
+    let result = generate_text(Arc::clone(&model))
+        .system("You are a weather assistant.")
+        .prompt("Summarize weather in Tokyo")
+        .tool(weather_tool)
+        .output(Output::object::<WeatherSummary>().repair_once())
+        .await
+        .expect("tool loop + repair succeeds");
+
+    assert!(result.was_repaired());
+    assert_eq!(
+        result.output,
+        WeatherSummary {
+            city: "Tokyo".into(),
+            temp_c: 24,
+            note: None,
+        }
+    );
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+
+    let recorded = model.recorded_requests();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].tools.len(), 1);
+    assert_eq!(recorded[2].tool_choice, None);
+    assert!(model.options(2).tools_disabled());
+    assert!(!model.options(1).tools_disabled());
+    assert!(
+        recorded[2].tools.is_empty(),
+        "repair step must clear executable tools"
+    );
+    assert_eq!(result.total_usage.total_tokens, UsageValue::Known(54));
+}
+
+#[tokio::test]
+async fn stream_array_yields_incremental_elements_and_finishes_strictly() {
+    let model = Arc::new(MockLanguageModel::new(
+        "openai",
+        vec![ScriptedStep {
+            response: text_response(
+                r#"{"elements":[{"city":"Tokyo","temp_c":24,"note":null},{"city":"Osaka","temp_c":26,"note":"sunny"}]}"#,
+                10,
+                20,
+            ),
+            chunks: vec![
+                r#"{"elements":[{"city":"Tok"#.into(),
+                r#"yo","temp_c":24,"note":null},{"city":"Osa"#.into(),
+                r#"ka","temp_c":26,"note":"sunny"}]}"#.into(),
+            ],
+            usage: Vec::new(),
+        }],
+    ));
+
+    let mut stream = stream_text(Arc::clone(&model))
+        .prompt("List two cities")
+        .output(Output::array::<WeatherSummary>())
+        .await
+        .expect("stream establishes");
+
+    let mut streamed_items = Vec::new();
+    {
+        let mut elements = Box::pin(stream.element_stream());
+        while let Some(item) = elements.next().await {
+            streamed_items.push(item.expect("valid element"));
+        }
+    }
+    assert_eq!(streamed_items.len(), 2);
+    assert_eq!(streamed_items[0].city, "Tokyo");
+    assert_eq!(streamed_items[1].city, "Osaka");
+
+    let final_res = stream.finish().await.expect("strict finish succeeds");
+    assert_eq!(final_res.output, streamed_items);
+}
+
+#[tokio::test]
+async fn generate_text_is_send_and_spawnable() {
+    let model = MockLanguageModel::new(
+        "anthropic",
+        vec![ScriptedStep {
+            response: text_response("hello rust", 3, 2),
+            chunks: vec!["hello ".into(), "rust".into()],
+            usage: Vec::new(),
+        }],
+    );
+    let handle = tokio::spawn(generate_text(model).prompt("hi").send());
+    let res = handle.await.unwrap().unwrap();
+    assert_eq!(res.text(), "hello rust");
+}
+
+struct DefaultSuppressionModel(Arc<MockLanguageModel>);
+
+impl Model for DefaultSuppressionModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.0.descriptor()
+    }
+}
+
+#[async_trait]
+impl LanguageModel for DefaultSuppressionModel {
+    async fn generate(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageResponse, LanguageCallError> {
+        self.0.generate(request, options).await
+    }
+
+    async fn stream(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageStream, Error> {
+        self.0.stream(request, options).await
+    }
+}
+
+#[tokio::test]
+async fn automatic_repair_requires_tool_suppression_support() {
+    for streaming in [false, true] {
+        let model = Arc::new(MockLanguageModel::new(
+            "test",
+            vec![text_response("invalid", 1, 1).into()],
+        ));
+        let unsupported = DefaultSuppressionModel(Arc::clone(&model));
+        assert!(!unsupported.supports_tool_suppression());
+        let error = run_text(
+            generate_text(unsupported)
+                .prompt("JSON please")
+                .output(Output::json().repair_once()),
+            streaming,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(model.recorded_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn repair_uses_the_submitted_final_step_history_and_model() {
+    const SENTINEL: &str = "private message discarded before the final step";
+    for streaming in [false, true] {
+        let first = Arc::new(MockLanguageModel::new(
+            "openai",
+            vec![tool_call_response(vec![local_call("c1", "write")]).into()],
+        ));
+        let final_model = Arc::new(MockLanguageModel::new(
+            "google",
+            vec![
+                text_response("invalid final JSON", 3, 2).into(),
+                text_response(r#"{"repaired":true}"#, 4, 2).into(),
+            ],
+        ));
+        let replacement = Arc::clone(&final_model);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = run_text(
+            generate_text(Arc::clone(&first))
+                .system("Original instructions")
+                .prompt(SENTINEL)
+                .tool(counting_tool("write", &Arc::new(AtomicUsize::new(0))))
+                .call_options(CallOptions::default().with_deadline(deadline))
+                .prepare_step(move |context| {
+                    if context.step_index == 1 {
+                        PrepareStepResult::new()
+                            .with_model(Arc::clone(&replacement))
+                            .with_messages(vec![Message::user("redacted input")])
+                            .with_system("Replacement instructions")
+                    } else {
+                        PrepareStepResult::new()
+                    }
+                })
+                .output(Output::json().repair_once()),
+            streaming,
+        )
+        .await
+        .unwrap();
+        assert!(result.was_repaired());
+        assert_eq!(first.recorded_requests().len(), 1);
+        let requests = final_model.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].messages.len(), requests[0].messages.len() + 2);
+        assert_eq!(requests[1].messages[..2], requests[0].messages);
+        assert_eq!(
+            requests[1].messages[0],
+            Message::system("Replacement instructions")
+        );
+        assert_eq!(
+            requests[1].messages[2],
+            Message::text(MessageRole::Assistant, "invalid final JSON")
+        );
+        assert_eq!(requests[1].messages[3], Message::user(REPAIR_INSTRUCTION));
+        assert!(
+            !serde_json::to_string(&requests[1])
+                .unwrap()
+                .contains(SENTINEL)
+        );
+        assert!(final_model.options(1).tools_disabled());
+        assert_eq!(final_model.options(1).deadline(), Some(deadline));
+    }
+}
+
+#[tokio::test]
+async fn json_output_rejects_non_objects_and_can_repair_them() {
+    for streaming in [false, true] {
+        for invalid in ["42", "[1]"] {
+            let model = MockLanguageModel::new("test", vec![text_response(invalid, 1, 1).into()]);
+            let error = run_text(
+                generate_text(model)
+                    .prompt("JSON please")
+                    .output(Output::json()),
+                streaming,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::StructuredOutput);
+
+            let model = MockLanguageModel::new(
+                "test",
+                vec![
+                    text_response(invalid, 1, 1).into(),
+                    text_response(r#"{"value":42}"#, 1, 1).into(),
+                ],
+            );
+            let result = run_text(
+                generate_text(model)
+                    .prompt("JSON please")
+                    .output(Output::json().repair_once()),
+                streaming,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.output(), &json!({"value": 42}));
+            assert!(result.was_repaired());
+        }
+    }
+}
+
+#[tokio::test]
+async fn sequential_writes_are_barriers_for_later_parallel_reads() {
+    for streaming in [false, true] {
+        let written = Arc::new(AtomicBool::new(false));
+        let write = Tool::typed("write", "Record a write", {
+            let written = Arc::clone(&written);
+            move |_: CityArg| {
+                let written = Arc::clone(&written);
+                async move {
+                    tokio::task::yield_now().await;
+                    written.store(true, Ordering::SeqCst);
+                    Ok::<_, String>("written")
+                }
+            }
+        });
+        let read = Tool::typed("read", "Read committed value", move |_: CityArg| {
+            let written = Arc::clone(&written);
+            async move { Ok::<_, String>(written.load(Ordering::SeqCst)) }
+        })
+        .read_only();
+        let model = MockLanguageModel::new(
+            "test",
+            vec![
+                tool_call_response(vec![
+                    local_call("first", "write"),
+                    local_call("second", "read"),
+                ])
+                .into(),
+            ],
+        );
+        let result = run_text(
+            generate_text(model)
+                .prompt("write then read")
+                .tool(write)
+                .tool(read)
+                .max_steps(1),
+            streaming,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.tool_results()[1].outcome,
+            ToolOutcome::Success { value: json!(true) }
+        );
+    }
+}
+
+#[tokio::test]
+async fn parallel_dispatch_respects_the_binding_limit() {
+    for streaming in [false, true] {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let read = Tool::typed("read", "Read a value", {
+            let peak = Arc::clone(&peak);
+            move |_: CityArg| {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(count, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<_, String>("read")
+                }
+            }
+        })
+        .read_only()
+        .parallel_safe_limit(NonZeroUsize::new(1).unwrap());
+        let model = MockLanguageModel::new(
+            "test",
+            vec![
+                tool_call_response(vec![
+                    local_call("one", "read"),
+                    local_call("two", "read"),
+                    local_call("three", "read"),
+                ])
+                .into(),
+            ],
+        );
+        let result = run_text(
+            generate_text(model)
+                .prompt("read three entries")
+                .tool(read)
+                .max_steps(1),
+            streaming,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.tool_results().len(), 3);
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
+}
+
+struct TestApprovals {
+    fingerprint: ApprovalPolicyFingerprint,
+    calls: AtomicUsize,
+    hang: bool,
+    entered: Notify,
+}
+
+impl TestApprovals {
+    fn new(hang: bool) -> Self {
+        Self {
+            fingerprint: ApprovalPolicyFingerprint::new("sdk-test-approval.v1").unwrap(),
+            calls: AtomicUsize::new(0),
+            hang,
+            entered: Notify::new(),
+        }
+    }
+}
+
+impl ApprovalDecider for TestApprovals {
+    fn decide<'a>(&'a self, _: &'a ApprovalRequest) -> ApprovalDecisionFuture<'a> {
+        Box::pin(async {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            if self.hang {
+                pending().await
+            } else {
+                Ok(ApprovalDecision::Approve)
+            }
+        })
+    }
+
+    fn fingerprint(&self) -> &ApprovalPolicyFingerprint {
+        &self.fingerprint
+    }
+}
+
+async fn watchdog<F: Future>(operation: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(5), operation)
+        .await
+        .expect("operation must settle")
+}
+
+#[tokio::test]
+async fn parent_deadline_aborts_a_hung_tool_with_replacement_call_options() {
+    for streaming in [false, true] {
+        let entered = Arc::new(AtomicBool::new(false));
+        let hung = Tool::typed("hang", "Wait indefinitely", {
+            let entered = Arc::clone(&entered);
+            move |_: CityArg| {
+                let entered = Arc::clone(&entered);
+                async move {
+                    entered.store(true, Ordering::SeqCst);
+                    pending::<Result<String, String>>().await
+                }
+            }
+        });
+        let model = Arc::new(MockLanguageModel::new(
+            "test",
+            vec![tool_call_response(vec![local_call("call", "hang")]).into()],
+        ));
+        let parent = Instant::now() + Duration::from_millis(150);
+        let error = watchdog(run_text(
+            generate_text(Arc::clone(&model))
+                .prompt("wait")
+                .tool(hung)
+                .call_options(CallOptions::default().with_deadline(parent))
+                .prepare_step(|_| {
+                    PrepareStepResult::new().with_call_options(
+                        CallOptions::default()
+                            .with_timeout(Duration::from_secs(30))
+                            .unwrap(),
+                    )
+                }),
+            streaming,
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout);
+        assert!(entered.load(Ordering::SeqCst));
+        assert_eq!(model.options(0).deadline(), Some(parent));
+        assert_eq!(model.options(0).timeout(), None);
+    }
+}
+
+#[tokio::test]
+async fn timeout_and_parent_cancellation_abort_hung_approval() {
+    for streaming in [false, true] {
+        for cancel in [false, true] {
+            let approvals = Arc::new(TestApprovals::new(true));
+            let executions = Arc::new(AtomicUsize::new(0));
+            let model = Arc::new(MockLanguageModel::new(
+                "test",
+                vec![tool_call_response(vec![local_call("call", "write")]).into()],
+            ));
+            let parent = Cancellation::new();
+            let timeout = if cancel {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(150)
+            };
+            let call = generate_text(Arc::clone(&model))
+                .prompt("write")
+                .tool(counting_tool("write", &executions).needs_approval())
+                .approval_decider(approvals.clone())
+                .cancellation(parent.clone())
+                .timeout(timeout)
+                .prepare_step(|_| {
+                    PrepareStepResult::new().with_call_options(CallOptions::default())
+                });
+            let task = tokio::spawn(run_text(call, streaming));
+            watchdog(approvals.entered.notified()).await;
+            if cancel {
+                parent.cancel();
+            }
+            let error = watchdog(task).await.unwrap().unwrap_err();
+            assert_eq!(
+                error.kind(),
+                if cancel {
+                    ErrorKind::Cancelled
+                } else {
+                    ErrorKind::Timeout
+                }
+            );
+            assert_eq!(approvals.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                model.options(0).cancellation().is_cancelled(),
+                cancel || streaming
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn typed_tool_errors_are_private_unless_the_handler_returns_a_public_hint() {
+    const SECRET: &str = "postgres://secret:pass@db/internal";
+    const HINT: &str = "city must be non-empty";
+    for streaming in [false, true] {
+        let private = Tool::typed("private", "Read an entry", |_: CityArg| async {
+            Err::<String, _>(SECRET)
+        });
+        let explicit = Tool::typed("explicit", "Read a city", |_: CityArg| async {
+            Ok::<_, String>(ToolOutput::recoverable_error(HINT))
+        });
+        let model = Arc::new(MockLanguageModel::new(
+            "test",
+            vec![
+                tool_call_response(vec![
+                    local_call("first", "private"),
+                    local_call("second", "explicit"),
+                ])
+                .into(),
+                text_response("done", 1, 1).into(),
+            ],
+        ));
+        run_text(
+            generate_text(Arc::clone(&model))
+                .prompt("read entries")
+                .tool(private)
+                .tool(explicit),
+            streaming,
+        )
+        .await
+        .unwrap();
+        let history = serde_json::to_string(&model.recorded_requests()[1].messages).unwrap();
+        assert!(!history.contains(SECRET));
+        assert!(history.contains("tool execution failed"));
+        assert!(history.contains(HINT));
+    }
+}
+
+#[test]
+fn generated_result_and_stream_part_debug_redact_cached_output() {
+    const SECRET: &str = "sensitive reasoning, prompt and model output";
+    let result = GenerateTextResult {
+        text: SECRET.into(),
+        output: json!({"answer": SECRET}),
+        reasoning: Some(SECRET.into()),
+        steps: Vec::new(),
+        response: text_response(SECRET, 1, 1),
+        messages: vec![Message::user(SECRET)],
+        total_usage: Usage::default(),
+        finish_reason: LanguageTermination::Completed(LanguageCompletionReason::Other(
+            SECRET.into(),
+        )),
+        was_repaired: false,
+    };
+    assert!(!format!("{result:?}").contains(SECRET));
+
+    let step = StepRecord::new(
+        0,
+        ModelTarget::new(
+            ProviderId::new("test").unwrap(),
+            ModelId::new("test-model").unwrap(),
+        ),
+        text_response(SECRET, 1, 1),
+        Vec::new(),
+    );
+    let parts = [
+        StreamPart::TextDelta {
+            id: SECRET.into(),
+            delta: SECRET.into(),
+        },
+        StreamPart::ReasoningDelta {
+            id: SECRET.into(),
+            delta: SECRET.into(),
+        },
+        StreamPart::ToolInputDelta {
+            id: SECRET.into(),
+            delta: SECRET.into(),
+        },
+        StreamPart::Refusal {
+            reason: Some(SECRET.into()),
+        },
+        StreamPart::ToolResult(ToolResult {
+            call_id: SECRET.into(),
+            name: SECRET.into(),
+            outcome: ToolOutcome::Success {
+                value: json!(SECRET),
+            },
+        }),
+        StreamPart::StepFinish {
+            step_index: 0,
+            record: Box::new(step),
+        },
+        StreamPart::Error(Error::new(ErrorKind::Provider, SECRET)),
+    ];
+    for part in parts {
+        assert!(!format!("{part:?}").contains(SECRET));
+    }
+}
+
+struct StreamFixture {
+    descriptor: ModelDescriptor,
+    source: Mutex<Option<LanguageStream>>,
+}
+
+impl StreamFixture {
+    fn new(source: LanguageStream) -> Self {
+        Self {
+            descriptor: ModelDescriptor::new(
+                ProviderId::new("test").unwrap(),
+                ModelId::new("mock").unwrap(),
+                ModelFamily::Language,
+            ),
+            source: Mutex::new(Some(source)),
+        }
+    }
+}
+
+impl Model for StreamFixture {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+}
+
+#[async_trait]
+impl LanguageModel for StreamFixture {
+    async fn generate(
+        &self,
+        _: LanguageRequest,
+        _: CallOptions,
+    ) -> Result<LanguageResponse, LanguageCallError> {
+        panic!("fixture supports streaming only")
+    }
+
+    async fn stream(&self, _: LanguageRequest, _: CallOptions) -> Result<LanguageStream, Error> {
+        Ok(self
+            .source
+            .lock()
+            .unwrap()
+            .take()
+            .expect("one scripted stream"))
+    }
+}
+
+struct DropMarker(Arc<AtomicBool>);
+
+impl Drop for DropMarker {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn stream_failure_releases_the_provider_and_survives_full_stream_consumption() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let marker = DropMarker(Arc::clone(&dropped));
+    let context = ErrorContext {
+        provider: Some(ProviderId::new("test").unwrap()),
+        ..ErrorContext::default()
+    };
+    let detail = ErrorDetail::PartialResult {
+        resource: ResourceKind::EmbeddingInputs,
+        expected: 2,
+        actual: 1,
+    };
+    let diagnostics = ResponseDiagnostics::default()
+        .with_status(503)
+        .with_request_id(PublicDiagnosticText::new("provider-request").unwrap());
+    let partial = PartialLanguageOutput::new(
+        vec![PartialLanguageOutputPart::Text {
+            text: "partial answer".into(),
+        }],
+        Usage::default().with_output_tokens(2),
+    )
+    .unwrap();
+    let error = Error::new(ErrorKind::Unavailable, "provider unavailable")
+        .with_context(context.clone())
+        .with_detail(detail.clone())
+        .with_diagnostics(diagnostics.clone());
+    let provider_partial = partial.clone();
+    let source = established_stream(Cancellation::new(), |_| {
+        stream! {
+            let _marker = marker;
+            yield Ok(LanguageStreamEvent::TextDelta { id: "text".into(), delta: "partial answer".into() });
+            yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial: Some(provider_partial) }));
+        }
+    });
+    let mut stream = stream_text(StreamFixture::new(source))
+        .prompt("hello")
+        .await
+        .unwrap();
+    let observed_error = {
+        let mut events = Box::pin(stream.full_stream());
+        loop {
+            if let StreamPart::Error(error) = events.next().await.expect("terminal failure") {
+                assert!(dropped.load(Ordering::SeqCst));
+                break error;
+            }
+        }
+    };
+    let finish_error = stream.finish().await.unwrap_err();
+    for error in [observed_error, finish_error] {
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert_eq!(error.message(), "provider unavailable");
+        assert_eq!(error.context(), &context);
+        assert_eq!(error.detail(), Some(&detail));
+        assert_eq!(error.diagnostics(), Some(&diagnostics));
+        assert_eq!(error.partial(), Some(&partial));
+    }
+}
+
+#[tokio::test]
+async fn parent_cancellation_keeps_partial_output_when_the_model_ignores_the_token() {
+    let cancellation = Cancellation::new();
+    let source = established_stream(Cancellation::new(), |_| {
+        stream! {
+            yield Ok(LanguageStreamEvent::TextDelta { id: "text".into(), delta: "partial answer".into() });
+            pending::<()>().await;
+        }
+    });
+    let mut stream = stream_text(StreamFixture::new(source))
+        .prompt("hello")
+        .cancellation(cancellation.clone())
+        .prepare_step(|_| PrepareStepResult::new().with_call_options(CallOptions::default()))
+        .await
+        .unwrap();
+    {
+        let mut text = Box::pin(stream.text_stream());
+        assert_eq!(text.next().await.unwrap().unwrap(), "partial answer");
+        cancellation.cancel();
+        let error = watchdog(text.next()).await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+    }
+    let error = stream.finish().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    assert!(matches!(
+        error.partial().unwrap().content(),
+        [PartialLanguageOutputPart::Text { text }] if text == "partial answer"
+    ));
+}
+
+#[tokio::test]
+async fn full_stream_preserves_refusal_deferred_and_opaque_events() {
+    let scope = ProviderScope::new(ProviderId::new("openai").unwrap())
+        .with_protocol(ProtocolId::new("openai-responses").unwrap())
+        .with_replay_domain(ReplayDomain::official(
+            ReplayDomainId::new("openai-public").unwrap(),
+        ));
+    let provenance = ProviderProvenance::from_scope(&scope, ModelId::new("mock").unwrap()).unwrap();
+    let deferred = OpaqueProviderItem::new(
+        provenance.clone(),
+        "tool.pending",
+        json!({"payload": "private deferred state"}),
+    )
+    .unwrap();
+    let opaque = OpaqueProviderItem::new(
+        provenance,
+        "reasoning.encrypted",
+        json!({"payload": "private opaque state"}),
+    )
+    .unwrap();
+    let events = vec![
+        LanguageStreamEvent::Refusal {
+            reason: Some("refusal text".into()),
+        },
+        LanguageStreamEvent::ProviderDeferred {
+            id: "deferred-id".into(),
+            state: deferred.clone(),
+        },
+        LanguageStreamEvent::ProviderOpaque(opaque.clone()),
+        LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(text_response("done", 1, 1)),
+        }),
+    ];
+    let source = established_stream(Cancellation::new(), |_| {
+        futures::stream::iter(events.into_iter().map(Ok))
+    });
+    let mut stream = stream_text(StreamFixture::new(source))
+        .prompt("hello")
+        .await
+        .unwrap();
+    let parts = stream.full_stream().collect::<Vec<_>>().await;
+    assert!(matches!(parts.as_slice(), [
+        StreamPart::StepStart { .. }, StreamPart::Refusal { reason: Some(reason) },
+        StreamPart::ProviderDeferred { id, state }, StreamPart::ProviderOpaque(item), StreamPart::StepFinish { .. },
+    ] if reason == "refusal text" && id == "deferred-id" && state == &deferred && item == &opaque));
+    let debug = format!("{parts:?}");
+    for sensitive in [
+        "refusal text",
+        "deferred-id",
+        "private deferred state",
+        "private opaque state",
+    ] {
+        assert!(!debug.contains(sensitive));
+    }
+    stream.finish().await.unwrap();
+}
+
+#[derive(Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+struct DefaultedItem {
+    id: u32,
+    #[serde(default)]
+    name: String,
+}
+
+fn array_step(provider: &str, tool_call: bool) -> ScriptedStep {
+    let json = if provider == "openai" {
+        r#"{"elements":[{"id":1,"name":null},{"id":2,"name":"name"}]}"#
+    } else {
+        r#"[{"id":1},{"id":2,"name":"name"}]"#
+    };
+    let mut parts = vec![ContentPart::Text { text: json.into() }];
+    let reason = if tool_call {
+        parts.push(ContentPart::ToolCall(local_call("lookup", "lookup")));
+        LanguageCompletionReason::ToolCalls
+    } else {
+        LanguageCompletionReason::Stop
+    };
+    ScriptedStep {
+        response: LanguageResponse::completed(parts, reason, Usage::default()).unwrap(),
+        chunks: json.chars().map(String::from).collect(),
+        usage: Vec::new(),
+    }
+}
+
+async fn switching_array_stream(first: &str, second: &str) -> StreamText<Vec<DefaultedItem>> {
+    let next = Arc::new(MockLanguageModel::new(
+        second,
+        vec![array_step(second, false)],
+    ));
+    stream_text(MockLanguageModel::new(first, vec![array_step(first, true)]))
+        .prompt("list items")
+        .tool(counting_tool("lookup", &Arc::new(AtomicUsize::new(0))))
+        .prepare_step(move |ctx| {
+            if ctx.step_index == 1 {
+                PrepareStepResult::new().with_model(Arc::clone(&next))
+            } else {
+                PrepareStepResult::new()
+            }
+        })
+        .output(Output::array::<DefaultedItem>())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn stream_elements_use_the_new_wire_dialect_in_both_switch_directions() {
+    for (first, second) in [("openai", "gemini"), ("gemini", "openai")] {
+        let mut stream = switching_array_stream(first, second).await;
+        let elements = stream
+            .element_stream()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            elements.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [1, 2, 1, 2]
+        );
+        assert_eq!(elements[0].name, "");
+        assert_eq!(elements[2].name, "");
+        assert_eq!(stream.finish().await.unwrap().output(), &elements[2..]);
+    }
+}
+
+#[tokio::test]
+async fn partial_output_stream_resets_deduplication_at_each_step() {
+    let payload = "[]";
+    let step = |tool_call| {
+        let mut script = array_step("gemini", tool_call);
+        let mut content = vec![ContentPart::Text {
+            text: payload.into(),
+        }];
+        if tool_call {
+            content.push(ContentPart::ToolCall(local_call("lookup", "lookup")));
+        }
+        let reason = match script.response.termination() {
+            LanguageTermination::Completed(reason) => reason.clone(),
+            _ => unreachable!(),
+        };
+        script.response = LanguageResponse::completed(content, reason, Usage::default()).unwrap();
+        script.chunks = vec![payload.into()];
+        script
+    };
+    let mut stream = stream_text(MockLanguageModel::new(
+        "gemini",
+        vec![step(true), step(false)],
+    ))
+    .prompt("list items")
+    .tool(counting_tool("lookup", &Arc::new(AtomicUsize::new(0))))
+    .output(Output::array::<DefaultedItem>())
+    .await
+    .unwrap();
+    let previews = stream
+        .partial_output_stream()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(previews, [json!([]), json!([])]);
+    assert!(stream.finish().await.unwrap().output().is_empty());
+}
+
+#[tokio::test]
+async fn array_element_stream_emits_a_response_limit_error() {
+    let model = MockLanguageModel::new(
+        "gemini",
+        vec![ScriptedStep {
+            response: text_response("[1]", 1, 1),
+            chunks: vec!["[1]".into(), " ".repeat(DEFAULT_MAX_PARTIAL_JSON_BYTES)],
+            usage: Vec::new(),
+        }],
+    );
+    let mut stream = stream_text(model)
+        .prompt("array")
+        .output(Output::array::<u32>())
+        .await
+        .unwrap();
+    let mut elements = Box::pin(stream.element_stream());
+    assert_eq!(elements.next().await.unwrap().unwrap(), 1);
+    assert_eq!(
+        elements.next().await.unwrap().unwrap_err().kind(),
+        ErrorKind::ResponseLimit
+    );
+    assert!(elements.next().await.is_none());
+}
+
+#[tokio::test]
+async fn request_input_merges_generation_and_preserves_visible_specs() {
+    let generation = GenerationConfig::default()
+        .with_temperature(0.1)
+        .with_top_p(0.7)
+        .with_stop_sequences(["STOP"])
+        .with_seed(9)
+        .with_reasoning(ReasoningEffort::Low)
+        .with_max_output_tokens(180);
+    let spec = ToolSpec::new("external_lookup", None, json!({"type": "object"})).unwrap();
+    let output = StructuredOutputSpec {
+        name: "request_output".into(),
+        description: None,
+        schema: json!({ "type": "object" }),
+        strict: false,
+    };
+    let request = LanguageRequest::new(vec![Message::user("question")])
+        .with_generation(generation)
+        .with_tools([spec.clone()])
+        .with_tool_choice(ToolChoice::Named {
+            name: spec.name().to_owned(),
+        })
+        .with_structured_output(output.clone());
+    for streaming in [false, true] {
+        let model = Arc::new(MockLanguageModel::new(
+            "test",
+            vec![text_response("done", 1, 1).into()],
+        ));
+        run_text(
+            generate_text(Arc::clone(&model))
+                .temperature(0.25)
+                .input(request.clone())
+                .seed(42)
+                .tool(counting_tool(
+                    "local_lookup",
+                    &Arc::new(AtomicUsize::new(0)),
+                )),
+            streaming,
+        )
+        .await
+        .unwrap();
+        let submitted = &model.recorded_requests()[0];
+        assert_eq!(
+            submitted.generation,
+            request
+                .generation
+                .clone()
+                .with_temperature(0.25)
+                .with_seed(42)
+        );
+        assert_eq!(submitted.tool_choice, request.tool_choice);
+        assert_eq!(submitted.structured_output, Some(output.clone()));
+        assert_eq!(
+            submitted.tools,
+            [
+                spec.clone(),
+                counting_tool("local_lookup", &Arc::new(AtomicUsize::new(0)))
+                    .as_binding()
+                    .unwrap()
+                    .spec()
+                    .clone()
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn request_input_explicit_overrides_can_clear_stop_sequences_and_replace_tool_choice() {
+    let request = LanguageRequest::new(vec![Message::user("question")])
+        .with_stop_sequences(["STOP"])
+        .with_tool_choice(ToolChoice::Auto);
+    let model = Arc::new(MockLanguageModel::new(
+        "test",
+        vec![text_response("done", 1, 1).into()],
+    ));
+    generate_text(Arc::clone(&model))
+        .stop_sequences(Vec::<String>::new())
+        .tool_choice(ToolChoice::None)
+        .input(request)
+        .await
+        .unwrap();
+    let submitted = &model.recorded_requests()[0];
+    assert!(submitted.generation.stop_sequences.is_empty());
+    assert_eq!(submitted.tool_choice, Some(ToolChoice::None));
+}
+
+#[tokio::test]
+async fn request_input_conflicts_fail_before_submission() {
+    for streaming in [false, true] {
+        let model = Arc::new(MockLanguageModel::new("test", Vec::new()));
+        let request = LanguageRequest::new(vec![Message::user("question")])
+            .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()]);
+        let error = run_text(
+            generate_text(Arc::clone(&model))
+                .input(request)
+                .tool(counting_tool("lookup", &Arc::new(AtomicUsize::new(0)))),
+            streaming,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Configuration);
+        let request = LanguageRequest::new(vec![Message::user("question")]).with_structured_output(
+            StructuredOutputSpec {
+                name: "output".into(),
+                description: None,
+                schema: json!({ "type": "object" }),
+                strict: false,
+            },
+        );
+        let error = run_text(
+            generate_text(Arc::clone(&model))
+                .input(request)
+                .output(Output::json()),
+            streaming,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Configuration);
+        assert!(model.recorded_requests().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn multi_step_usage_keeps_unknown_and_overflowed_dimensions_unknown() {
+    for streaming in [false, true] {
+        let first = LanguageResponse::completed(
+            vec![ContentPart::ToolCall(local_call("first", "lookup"))],
+            LanguageCompletionReason::ToolCalls,
+            Usage::default()
+                .with_input_tokens(5)
+                .with_output_tokens(u64::MAX),
+        )
+        .unwrap();
+        let second = LanguageResponse::completed(
+            vec![ContentPart::ToolCall(local_call("second", "lookup"))],
+            LanguageCompletionReason::ToolCalls,
+            Usage::default().with_output_tokens(1),
+        )
+        .unwrap();
+        let third = text_response("done", 1, 1);
+        let model = MockLanguageModel::new("test", vec![first.into(), second.into(), third.into()]);
+        let result = run_text(
+            generate_text(model)
+                .prompt("look up values")
+                .tool(counting_tool("lookup", &Arc::new(AtomicUsize::new(0)))),
+            streaming,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.steps().len(), 3);
+        assert_eq!(result.total_usage().input_tokens, UsageValue::Unknown);
+        assert_eq!(result.total_usage().output_tokens, UsageValue::Unknown);
+    }
+}
+
+#[tokio::test]
+async fn stream_usage_reconciles_deltas_and_terminal_snapshot() {
+    let terminal = LanguageResponse::completed(
+        vec![ContentPart::Text {
+            text: "done".into(),
+        }],
+        LanguageCompletionReason::Stop,
+        Usage::default().with_input_tokens(4).with_total_tokens(7),
+    )
+    .unwrap();
+    let model = MockLanguageModel::new(
+        "test",
+        vec![ScriptedStep {
+            response: terminal,
+            chunks: Vec::new(),
+            usage: vec![
+                UsageUpdate::snapshot(
+                    Usage::default()
+                        .with_input_tokens(4)
+                        .with_output_tokens(1)
+                        .with_total_tokens(5),
+                ),
+                UsageUpdate::delta(Usage::default().with_output_tokens(2).with_total_tokens(2)),
+            ],
+        }],
+    );
+    let result = stream_text(model)
+        .prompt("count tokens")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(result.total_usage().input_tokens, UsageValue::Known(4));
+    assert_eq!(result.total_usage().output_tokens, UsageValue::Known(3));
+    assert_eq!(result.total_usage().total_tokens, UsageValue::Known(7));
+}

@@ -679,15 +679,26 @@ impl<T> OutputDescriptor<T> {
     }
 }
 
-fn classify_response(response: &LanguageResponse) -> Option<(StructuredOutputFailureKind, String)> {
-    if response
+fn has_refusal_part(response: &LanguageResponse) -> bool {
+    response
         .content()
         .iter()
         .any(|part| matches!(part, ContentPart::Refusal { .. }))
-    {
+}
+
+pub(crate) fn permits_local_tools(response: &LanguageResponse) -> bool {
+    matches!(response.termination(), LanguageTermination::Completed(reason)
+        if *reason != LanguageCompletionReason::Refusal)
+        && !has_refusal_part(response)
+}
+
+pub(crate) fn classify_response(
+    response: &LanguageResponse,
+) -> Option<(StructuredOutputFailureKind, &'static str)> {
+    if has_refusal_part(response) {
         return Some((
             StructuredOutputFailureKind::Refusal,
-            "the model refused to produce structured output".to_string(),
+            "the model refused to produce structured output",
         ));
     }
 
@@ -695,33 +706,32 @@ fn classify_response(response: &LanguageResponse) -> Option<(StructuredOutputFai
         LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter) => {
             return Some((
                 StructuredOutputFailureKind::ContentFilter,
-                "the response was blocked by content filtering".to_string(),
+                "the response was blocked by content filtering",
             ));
         }
         LanguageTermination::Incomplete(_) => {
             return Some((
                 StructuredOutputFailureKind::IncompleteOutput,
-                "the provider ended the response before normal completion".to_string(),
+                "the provider ended the response before normal completion",
             ));
         }
         LanguageTermination::Completed(LanguageCompletionReason::Refusal) => {
             return Some((
                 StructuredOutputFailureKind::Refusal,
-                "the model refused to produce structured output".to_string(),
+                "the model refused to produce structured output",
             ));
         }
         LanguageTermination::Completed(LanguageCompletionReason::ToolCalls) => {
             return Some((
                 StructuredOutputFailureKind::UnexpectedToolCall,
-                "the model requested a tool instead of producing final structured output"
-                    .to_string(),
+                "the model requested a tool instead of producing final structured output",
             ));
         }
         LanguageTermination::Completed(_) => {}
         _ => {
             return Some((
                 StructuredOutputFailureKind::ProviderFailure,
-                "the provider returned an unsupported response termination".to_string(),
+                "the provider returned an unsupported response termination",
             ));
         }
     }
@@ -733,7 +743,7 @@ fn classify_response(response: &LanguageResponse) -> Option<(StructuredOutputFai
     {
         Some((
             StructuredOutputFailureKind::UnexpectedToolCall,
-            "the final response contains an unresolved tool call".to_string(),
+            "the final response contains an unresolved tool call",
         ))
     } else {
         None

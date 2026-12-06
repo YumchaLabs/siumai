@@ -419,7 +419,7 @@ fn binding_parallel_limit(request: &ToolExecutionRequest) -> usize {
     }
 }
 
-pub(super) fn execution_error_outcome(error: ToolExecutionError) -> ToolOutcome {
+pub(crate) fn execution_error_outcome(error: ToolExecutionError) -> ToolOutcome {
     match error {
         ToolExecutionError::ExecutorFailed {
             message, retryable, ..

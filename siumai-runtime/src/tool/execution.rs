@@ -329,29 +329,33 @@ impl ToolExecutionRequest {
         })
     }
 
-    /// Validate and dispatch the exact frozen binding.
-    ///
-    /// Executor errors retain their effect certainty. In particular, an
-    /// indeterminate side effect is never converted into a normal tool outcome.
-    pub(crate) async fn execute(&self) -> Result<ToolResult, ToolExecutionError> {
+    /// Validate the frozen arguments once, before approval or dispatch.
+    pub(crate) fn into_validated(self) -> Result<ValidatedToolCall, ToolExecutionError> {
         self.validate()?;
+        Ok(ValidatedToolCall(self))
+    }
+}
 
-        let outcome = self.binding.execute(self).await?;
-        Ok(ToolResult {
-            call_id: self.call.id().to_owned(),
-            name: self.call.name().to_owned(),
-            outcome,
-        })
+/// A frozen call whose arguments passed batch validation.
+pub(crate) struct ValidatedToolCall(ToolExecutionRequest);
+
+impl ValidatedToolCall {
+    pub(crate) fn request(&self) -> &ToolExecutionRequest {
+        &self.0
+    }
+
+    pub(crate) fn into_request(self) -> ToolExecutionRequest {
+        self.0
     }
 
     /// Authorize a binding that explicitly opted out of approval.
     pub(crate) fn authorize_not_required(
         self,
     ) -> Result<AuthorizedToolCall, ToolAuthorizationError> {
-        if self.approval_policy() != ApprovalPolicy::NotRequired {
+        if self.0.approval_policy() != ApprovalPolicy::NotRequired {
             return Err(ToolAuthorizationError::ApprovalRequired {
-                call_id: self.call.id().to_owned(),
-                tool: self.call.name().to_owned(),
+                call_id: self.0.call_id().to_owned(),
+                tool: self.0.name().to_owned(),
             });
         }
         Ok(AuthorizedToolCall::new(
@@ -400,18 +404,26 @@ impl std::fmt::Debug for AuthorizedToolCall {
 }
 
 impl AuthorizedToolCall {
-    fn new(request: ToolExecutionRequest, evidence: AuthorizationEvidence) -> Self {
-        Self { request, evidence }
+    fn new(call: ValidatedToolCall, evidence: AuthorizationEvidence) -> Self {
+        Self {
+            request: call.into_request(),
+            evidence,
+        }
     }
 
     pub(crate) fn request(&self) -> &ToolExecutionRequest {
         &self.request
     }
 
-    /// Consume the permit and dispatch the already-frozen executor directly.
+    /// Dispatch the validated, authorized call, retaining executor error certainty.
     pub(crate) async fn dispatch(self) -> Result<ToolResult, ToolExecutionError> {
         let Self { request, .. } = self;
-        request.execute().await
+        let outcome = request.binding.execute(&request).await?;
+        Ok(ToolResult {
+            call_id: request.call_id().to_owned(),
+            name: request.name().to_owned(),
+            outcome,
+        })
     }
 }
 
