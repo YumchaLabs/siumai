@@ -4,6 +4,34 @@
 It bounds discovery and messages, keeps remote annotations non-authoritative, and preserves
 explicit host approval, concurrency, and recovery policy.
 
+## Quickstart
+
+Use `stdio_trusted` when you trust the local command and want its tools to run without per-call
+approval. Pass the discovered tools directly to `generate_text` or `Agent::builder`.
+
+```rust,no_run
+use siumai_mcp::McpClient;
+use siumai_runtime::{ModelSource, generate_text};
+
+async fn lookup(model: impl ModelSource) -> Result<String, Box<dyn std::error::Error>> {
+    let tools = McpClient::stdio_trusted("my-mcp-server", ["--stdio"])
+        .await?
+        .into_tools()
+        .await?;
+    let result = generate_text(model).prompt("Look up the Rust entry.").tools(tools).await?;
+    Ok(result.text)
+}
+```
+
+`stdio`, `http`, and `http_with_bearer` require host approval for tools by default. Both HTTP
+shortcuts require HTTPS. For a trusted server on a literal loopback address, use `from_http`
+with `McpClientConfig::trusted_local()` to allow plain HTTP and opt into tool auto-approval.
+
+Use `client.tools().await?` to keep a client handle for rediscovery or explicit shutdown.
+Use `tool_set` or `into_tool_set` with the runtime's `.tool_set(...)` builder. Nonempty tool
+collections keep the shared session alive through their bindings. A `tools/list_changed`
+notification invalidates the active catalog, so rediscover live tools before running them again.
+
 ## Streamable HTTP routing
 
 Streamable HTTP MCP uses `HttpTransportRoute::Direct` by default and ignores environment/system

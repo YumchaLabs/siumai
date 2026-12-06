@@ -11,10 +11,11 @@ use rmcp::model::{
     PaginatedRequestParams, ProgressNotificationParam, ProgressToken, RequestMetaObject, Tool,
 };
 use rmcp::service::{Peer, QuitReason, RoleClient, RunningService, ServiceExt};
+use rmcp::transport::Transport;
 use serde::Serialize;
 use serde_json::Value;
 use siumai_core::{Error, ErrorKind, ToolOutcome};
-use siumai_runtime::tool::{EffectCertainty, ToolExecutionError};
+use siumai_runtime::tool::{EffectCertainty, ToolExecutionError, ToolSet};
 use siumai_transport::{EndpointConfig, HttpTransportRoute};
 use tokio::sync::{Mutex, broadcast};
 
@@ -257,6 +258,46 @@ impl std::fmt::Debug for McpClient {
 }
 
 impl McpClient {
+    /// Connect to a stdio command using the default configuration, which requires tool approval.
+    pub async fn stdio<P, I, S>(program: P, args: I) -> Result<Self, McpError>
+    where
+        P: AsRef<OsStr>,
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        Self::from_stdio(program, args, McpClientConfig::default()).await
+    }
+
+    /// Connect to a trusted stdio command and auto-approve its tools.
+    pub async fn stdio_trusted<P, I, S>(program: P, args: I) -> Result<Self, McpError>
+    where
+        P: AsRef<OsStr>,
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        Self::from_stdio(program, args, McpClientConfig::trusted_local()).await
+    }
+
+    /// Connect to a Streamable HTTP endpoint using the HTTPS-only, approval-required defaults.
+    pub async fn http(url: impl AsRef<str>) -> Result<Self, McpError> {
+        Self::from_http(url.as_ref(), McpClientConfig::default()).await
+    }
+
+    /// Connect over HTTPS with bearer authentication and require host approval for tools.
+    ///
+    /// Supply the token without the `Bearer ` prefix.
+    pub async fn http_with_bearer(
+        url: impl AsRef<str>,
+        bearer_token: impl Into<String>,
+    ) -> Result<Self, McpError> {
+        Self::connect_http(
+            url.as_ref(),
+            McpClientConfig::default(),
+            Some(bearer_token.into()),
+        )
+        .await
+    }
+
     /// Connect to a trusted host-configured stdio command without shell parsing.
     pub async fn from_stdio<I, S>(
         program: impl AsRef<OsStr>,
@@ -269,54 +310,16 @@ impl McpClient {
     {
         let mut command = tokio::process::Command::new(program);
         command.args(args);
-        let state = Arc::new(SessionState::default());
-        state.configure(&config);
-        let handler = McpClientHandler {
-            state: state.clone(),
-        };
         let transport = BoundedChildProcess::spawn(command, config.limits().max_message_bytes())
             .map_err(|error| {
                 McpError::Connect(backend_error("MCP child process spawn failed", error))
             })?;
-        let service = handler.serve(transport).await.map_err(|error| {
-            McpError::Connect(backend_error("MCP service initialization failed", error))
-        })?;
-        let peer = service.peer().clone();
-        let backend = Arc::new(RmcpBackend {
-            peer,
-            service: Mutex::new(Some(service)),
-            state: state.clone(),
-        });
-        Ok(Self::from_parts(config, state, backend))
+        Self::connect(transport, config).await
     }
 
     /// Connect to a streamable HTTP MCP endpoint after applying endpoint policy.
     pub async fn from_http(url: &str, config: McpClientConfig) -> Result<Self, McpError> {
-        validate_http_endpoint(url, config.endpoint_policy())?;
-        validate_http_route(url, config.http_transport_route())?;
-        let state = Arc::new(SessionState::default());
-        state.configure(&config);
-        let handler = McpClientHandler {
-            state: state.clone(),
-        };
-        let transport = http_transport(
-            url,
-            config.limits().max_message_bytes(),
-            config.http_transport_route(),
-        )
-        .map_err(|error| {
-            McpError::Connect(backend_error("MCP HTTP client construction failed", error))
-        })?;
-        let service = handler.serve(transport).await.map_err(|error| {
-            McpError::Connect(backend_error("MCP service initialization failed", error))
-        })?;
-        let peer = service.peer().clone();
-        let backend = Arc::new(RmcpBackend {
-            peer,
-            service: Mutex::new(Some(service)),
-            state: state.clone(),
-        });
-        Ok(Self::from_parts(config, state, backend))
+        Self::connect_http(url, config, None).await
     }
 
     /// Discover a bounded, immutable tool catalog. A list-changed notification
@@ -363,6 +366,32 @@ impl McpClient {
             .state
             .install_catalog(start_epoch, catalog.fingerprint().clone())?;
         Ok(catalog)
+    }
+
+    /// Discover tools for the `.tools(...)` builders of [`siumai_runtime::generate_text`] and
+    /// [`siumai_runtime::Agent`].
+    pub async fn tools(&self) -> Result<Vec<siumai_runtime::Tool>, McpError> {
+        Ok(self.discover_tools().await?.to_v2_tools())
+    }
+
+    /// Discover tools as an immutable runtime catalog.
+    pub async fn tool_set(&self) -> Result<ToolSet, McpError> {
+        Ok(self.discover_tools().await?.tool_set())
+    }
+
+    /// Discover runtime tools and consume this client handle.
+    ///
+    /// Each binding keeps the session alive. A list-changed notification still invalidates
+    /// the bindings, and [`Self::close`] on another handle closes their shared session.
+    pub async fn into_tools(self) -> Result<Vec<siumai_runtime::Tool>, McpError> {
+        self.tools().await
+    }
+
+    /// Discover a runtime tool set and consume this client handle.
+    ///
+    /// The set's bindings retain the session and enforce catalog changes as in [`Self::into_tools`].
+    pub async fn into_tool_set(self) -> Result<ToolSet, McpError> {
+        self.tool_set().await
     }
 
     /// Subscribe to bounded progress notifications emitted by the MCP peer.
@@ -511,6 +540,46 @@ impl McpClient {
         Ok(())
     }
 
+    async fn connect_http(
+        url: &str,
+        config: McpClientConfig,
+        bearer_token: Option<String>,
+    ) -> Result<Self, McpError> {
+        validate_http_endpoint(url, config.endpoint_policy())?;
+        validate_http_route(url, config.http_transport_route())?;
+        let transport = http_transport(
+            url,
+            config.limits().max_message_bytes(),
+            config.http_transport_route(),
+            bearer_token,
+        )
+        .map_err(|error| {
+            McpError::Connect(backend_error("MCP HTTP client construction failed", error))
+        })?;
+        Self::connect(transport, config).await
+    }
+
+    async fn connect(
+        transport: impl Transport<RoleClient> + 'static,
+        config: McpClientConfig,
+    ) -> Result<Self, McpError> {
+        let state = Arc::new(SessionState::default());
+        state.configure(&config);
+        let handler = McpClientHandler {
+            state: state.clone(),
+        };
+        let service = handler.serve(transport).await.map_err(|error| {
+            McpError::Connect(backend_error("MCP service initialization failed", error))
+        })?;
+        let peer = service.peer().clone();
+        let backend = Arc::new(RmcpBackend {
+            peer,
+            service: Mutex::new(Some(service)),
+            state: state.clone(),
+        });
+        Ok(Self::from_parts(config, state, backend))
+    }
+
     fn from_parts(
         config: McpClientConfig,
         state: Arc<SessionState>,
@@ -566,6 +635,9 @@ fn validate_http_route(endpoint: &str, route: &HttpTransportRoute) -> Result<(),
         .map(|_| ())
         .map_err(|_| McpError::EndpointNotAllowed)
 }
+
+#[cfg(test)]
+mod quickstart_tests;
 
 #[cfg(test)]
 mod tests {

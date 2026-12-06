@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use rmcp::model::Tool;
+use rmcp::model::Tool as McpTool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::ToolSpec;
+use siumai_runtime::Tool;
 use siumai_runtime::tool::{ToolArgumentError, ToolBinding, ToolSet};
 
 use crate::{McpClient, McpError};
@@ -107,6 +108,15 @@ impl McpToolCatalog {
         self.bindings.clone()
     }
 
+    /// Wrap the catalog's bindings as runtime tools in model-visible name order.
+    pub fn to_v2_tools(&self) -> Vec<Tool> {
+        self.bindings
+            .bindings()
+            .cloned()
+            .map(Tool::from_binding)
+            .collect()
+    }
+
     pub fn fingerprint(&self) -> &McpCatalogFingerprint {
         &self.fingerprint
     }
@@ -119,7 +129,10 @@ impl McpToolCatalog {
         self.definitions.is_empty()
     }
 
-    pub(crate) fn from_remote(client: &McpClient, mut tools: Vec<Tool>) -> Result<Self, McpError> {
+    pub(crate) fn from_remote(
+        client: &McpClient,
+        mut tools: Vec<McpTool>,
+    ) -> Result<Self, McpError> {
         tools.sort_by(|left, right| left.name.as_ref().cmp(right.name.as_ref()));
 
         let mut definitions = Vec::with_capacity(tools.len());
