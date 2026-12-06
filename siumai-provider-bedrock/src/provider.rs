@@ -1,0 +1,403 @@
+use std::env::{self, VarError};
+use std::fmt;
+use std::sync::Arc;
+
+use siumai_core::{
+    EmbeddingModelProvider, ImageModelProvider, InvalidId, LanguageModelProvider, ModelDescriptor,
+    ModelFamily, ModelId, ModelLookupError, ProfileError, Provider, ProviderId, ProviderInstanceId,
+    ProviderProfile, ProviderRegistration, ProviderRegistrationError, ProviderScope, ReplayDomain,
+    ReplayDomainId,
+};
+use siumai_transport::{
+    EndpointConfig, EndpointError, ProviderHttpTransportSettings, ProviderTransport,
+    TransportConfigError,
+};
+use thiserror::Error;
+
+use crate::endpoint::{
+    is_aws_bedrock_endpoint, official_endpoint, validate_model, validate_region,
+};
+use crate::profile::BedrockProfile;
+use crate::{
+    BedrockCredential, BedrockCredentialError, BedrockEmbeddingModel, BedrockImageModel,
+    BedrockLanguageModel,
+};
+
+/// Configured Amazon Bedrock client. Clones share the transport and provider identity.
+#[derive(Clone)]
+pub struct BedrockProvider(Arc<Runtime>);
+
+struct Runtime {
+    transport: ProviderTransport,
+    profile: BedrockProfile,
+    instance: ProviderInstanceId,
+}
+
+impl BedrockProvider {
+    pub fn builder() -> BedrockProviderBuilder {
+        BedrockProviderBuilder::default()
+    }
+
+    /// Read AWS environment variables and construct the provider locally.
+    pub fn from_env() -> Result<Self, BedrockConfigError> {
+        BedrockProviderBuilder::from_env()?.build()
+    }
+
+    pub fn endpoint(&self) -> &EndpointConfig {
+        self.0.transport.endpoint()
+    }
+
+    pub fn profile(&self) -> &ProviderProfile {
+        &self.0.profile.support
+    }
+
+    /// Acquire a Converse and ConverseStream language model.
+    pub fn language(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<BedrockLanguageModel, ModelLookupError> {
+        self.language_model(ModelId::new(model)?)
+    }
+
+    /// Acquire a text embedding model using InvokeModel.
+    pub fn embedding(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<BedrockEmbeddingModel, ModelLookupError> {
+        self.embedding_model(ModelId::new(model)?)
+    }
+
+    /// Acquire a TEXT_IMAGE model using InvokeModel.
+    pub fn image(&self, model: impl Into<String>) -> Result<BedrockImageModel, ModelLookupError> {
+        self.image_model(ModelId::new(model)?)
+    }
+
+    /// Build a local family registration for this configured provider.
+    pub fn registration(&self) -> Result<ProviderRegistration, ProviderRegistrationError> {
+        let language = self.clone();
+        let embedding = self.clone();
+        let image = self.clone();
+        ProviderRegistration::from_language(
+            self.0.profile.language.clone(),
+            Arc::new(move |model| Ok(Arc::new(language.language_model(model)?))),
+        )
+        .bind_embedding(
+            self.0.profile.invoke.clone(),
+            Arc::new(move |model| Ok(Arc::new(embedding.embedding_model(model)?))),
+        )?
+        .bind_image(
+            self.0.profile.invoke.clone(),
+            Arc::new(move |model| Ok(Arc::new(image.image_model(model)?))),
+        )
+    }
+
+    fn descriptor(
+        &self,
+        scope: &Arc<ProviderScope>,
+        model: ModelId,
+        family: ModelFamily,
+    ) -> Result<ModelDescriptor, ModelLookupError> {
+        validate_model(&model)?;
+        Ok(ModelDescriptor::from_scope(
+            scope.clone(),
+            model,
+            family,
+            self.0.instance.clone(),
+        ))
+    }
+}
+
+impl fmt::Debug for BedrockProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BedrockProvider")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Provider for BedrockProvider {
+    fn provider_id(&self) -> &ProviderId {
+        self.profile().provider_id()
+    }
+}
+
+impl LanguageModelProvider for BedrockProvider {
+    type Model = BedrockLanguageModel;
+
+    fn language_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        let descriptor = self.descriptor(&self.0.profile.language, model, ModelFamily::Language)?;
+        Ok(BedrockLanguageModel::new(
+            self.0.transport.clone(),
+            descriptor,
+        ))
+    }
+}
+
+impl EmbeddingModelProvider for BedrockProvider {
+    type Model = BedrockEmbeddingModel;
+
+    fn embedding_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        let descriptor = self.descriptor(&self.0.profile.invoke, model, ModelFamily::Embedding)?;
+        Ok(BedrockEmbeddingModel::new(
+            self.0.transport.clone(),
+            descriptor,
+        ))
+    }
+}
+
+impl ImageModelProvider for BedrockProvider {
+    type Model = BedrockImageModel;
+
+    fn image_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        let descriptor = self.descriptor(&self.0.profile.invoke, model, ModelFamily::Image)?;
+        Ok(BedrockImageModel::new(self.0.transport.clone(), descriptor))
+    }
+}
+
+/// Builder for one immutable Amazon Bedrock Runtime configuration.
+#[derive(Default)]
+pub struct BedrockProviderBuilder {
+    region: Option<String>,
+    credential: Option<BedrockCredential>,
+    custom_endpoint: Option<EndpointConfig>,
+    custom_replay: Option<ReplayDomain>,
+    official_replay_scope: Option<ReplayDomainId>,
+    settings: ProviderHttpTransportSettings,
+}
+
+impl fmt::Debug for BedrockProviderBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BedrockProviderBuilder")
+            .finish_non_exhaustive()
+    }
+}
+
+impl BedrockProviderBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Select the AWS region used for endpoint resolution and SigV4.
+    pub fn with_region(mut self, region: impl Into<String>) -> Self {
+        self.region = Some(region.into());
+        self
+    }
+
+    pub fn with_credential(mut self, credential: BedrockCredential) -> Self {
+        self.credential = Some(credential);
+        self
+    }
+
+    /// Select an explicitly trusted custom endpoint. Supply a custom replay domain
+    /// and choose the credential to send to that endpoint.
+    pub fn with_endpoint(mut self, endpoint: EndpointConfig) -> Self {
+        self.custom_endpoint = Some(endpoint);
+        self
+    }
+
+    pub fn with_replay_domain(mut self, replay: ReplayDomain) -> Self {
+        self.custom_replay = Some(replay);
+        self
+    }
+
+    /// Distinguish accounts or deployments on the official regional endpoint.
+    pub fn with_replay_scope(mut self, scope: ReplayDomainId) -> Self {
+        self.official_replay_scope = Some(scope);
+        self
+    }
+
+    pub fn with_http_transport_settings(mut self, settings: ProviderHttpTransportSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Read `AWS_REGION`, falling back to `AWS_DEFAULT_REGION` when absent.
+    /// A nonempty `AWS_BEARER_TOKEN_BEDROCK` takes precedence over the access key,
+    /// secret access key, and optional session token.
+    pub fn from_env() -> Result<Self, BedrockConfigError> {
+        Self::read_environment(|name| match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(VarError::NotPresent) => Ok(None),
+            Err(VarError::NotUnicode(_)) => {
+                Err(BedrockConfigError::InvalidEnvironmentVariable(name))
+            }
+        })
+    }
+
+    fn read_environment(
+        read: impl Fn(&'static str) -> Result<Option<String>, BedrockConfigError>,
+    ) -> Result<Self, BedrockConfigError> {
+        let region = match read("AWS_REGION")? {
+            Some(region) => region,
+            None => read("AWS_DEFAULT_REGION")?.ok_or(BedrockConfigError::MissingRegion)?,
+        };
+        let credential = match read("AWS_BEARER_TOKEN_BEDROCK")?.filter(|token| !token.is_empty()) {
+            Some(token) => BedrockCredential::api_key(token),
+            None => match (
+                read("AWS_ACCESS_KEY_ID")?,
+                read("AWS_SECRET_ACCESS_KEY")?,
+                read("AWS_SESSION_TOKEN")?,
+            ) {
+                (Some(access), Some(secret), session) => {
+                    let credential = BedrockCredential::sigv4(access, secret);
+                    if let Some(token) = session {
+                        credential.with_session_token(token)?
+                    } else {
+                        credential
+                    }
+                }
+                (None, None, None) => return Err(BedrockConfigError::MissingCredential),
+                _ => return Err(BedrockConfigError::PartialEnvironmentCredential),
+            },
+        };
+        Ok(Self::new().with_region(region).with_credential(credential))
+    }
+
+    /// Validate settings and construct the shared transport without network I/O.
+    pub fn build(self) -> Result<BedrockProvider, BedrockConfigError> {
+        let region = self.region;
+        if let Some(region) = &region {
+            validate_region(region)?;
+        }
+        let credential = self
+            .credential
+            .ok_or(BedrockConfigError::MissingCredential)?;
+        if region.is_none() && credential.requires_signing_region() {
+            return Err(BedrockConfigError::MissingRegion);
+        }
+        let (endpoint, replay) = match self.custom_endpoint {
+            Some(endpoint) => {
+                let replay = self
+                    .custom_replay
+                    .ok_or(BedrockConfigError::CustomEndpointRequiresReplayDomain)?;
+                if replay.audience().is_official() || self.official_replay_scope.is_some() {
+                    return Err(BedrockConfigError::ReplayAudienceMismatch);
+                }
+                (endpoint, replay)
+            }
+            None => {
+                if self.custom_replay.is_some() {
+                    return Err(BedrockConfigError::ReplayAudienceMismatch);
+                }
+                let region = region.as_deref().ok_or(BedrockConfigError::MissingRegion)?;
+                let mut replay = ReplayDomain::official(ReplayDomainId::new(format!(
+                    "amazon-bedrock-{region}"
+                ))?);
+                if let Some(scope) = self.official_replay_scope {
+                    replay = replay.with_caller_scope(scope);
+                }
+                (official_endpoint(region)?, replay)
+            }
+        };
+        if credential.is_unauthenticated() && is_aws_bedrock_endpoint(&endpoint) {
+            return Err(BedrockConfigError::OfficialEndpointRequiresAuthentication);
+        }
+        let transport = ProviderTransport::builder(endpoint)
+            .with_auth(credential.into_auth(region)?)
+            .with_http_transport_settings(self.settings)
+            .build()?;
+        Ok(BedrockProvider(Arc::new(Runtime {
+            transport,
+            profile: BedrockProfile::new(replay)?,
+            instance: ProviderInstanceId::new(),
+        })))
+    }
+}
+
+/// Sanitized Bedrock configuration failure.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum BedrockConfigError {
+    #[error("an AWS region is required")]
+    MissingRegion,
+    #[error("the AWS region must be a bounded lowercase region identifier, such as us-east-1")]
+    InvalidRegion,
+    #[error("an explicit Bedrock credential is required")]
+    MissingCredential,
+    #[error(
+        "AWS SigV4 environment credentials require both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+    )]
+    PartialEnvironmentCredential,
+    #[error("{0} must contain valid Unicode")]
+    InvalidEnvironmentVariable(&'static str),
+    #[error("an official Bedrock endpoint requires authentication")]
+    OfficialEndpointRequiresAuthentication,
+    #[error("a custom Bedrock endpoint requires an explicit replay domain")]
+    CustomEndpointRequiresReplayDomain,
+    #[error("the Bedrock replay domain does not match the selected endpoint configuration")]
+    ReplayAudienceMismatch,
+    #[error("invalid Bedrock credential: {0}")]
+    Credential(#[from] BedrockCredentialError),
+    #[error("invalid Bedrock endpoint: {0}")]
+    Endpoint(#[from] EndpointError),
+    #[error("invalid Bedrock transport configuration: {0}")]
+    Transport(#[from] TransportConfigError),
+    #[error("invalid Bedrock profile identifier")]
+    Identifier(#[from] InvalidId),
+    #[error("invalid Bedrock support profile: {0}")]
+    Profile(#[from] ProfileError),
+    #[error("invalid Bedrock support verification date")]
+    InvalidVerificationDate,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn environment_prefers_bearer_and_falls_back_to_default_region() {
+        let provider = BedrockProviderBuilder::read_environment(|name| match name {
+            "AWS_REGION" => Ok(None),
+            "AWS_DEFAULT_REGION" => Ok(Some("cn-north-1".to_owned())),
+            "AWS_BEARER_TOKEN_BEDROCK" => Ok(Some("fixture-bearer".to_owned())),
+            _ => panic!("unexpected environment read"),
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(
+            provider.endpoint().audience().host(),
+            "bedrock-runtime.cn-north-1.amazonaws.com.cn"
+        );
+    }
+
+    #[test]
+    fn environment_validates_partial_credentials_and_empty_bearer_falls_back() {
+        for (access, secret, session) in [
+            (Some("id"), None, None),
+            (None, Some("secret"), None),
+            (None, None, Some("token")),
+        ] {
+            let result = BedrockProviderBuilder::read_environment(|name| {
+                Ok(match name {
+                    "AWS_REGION" => Some("us-east-1"),
+                    "AWS_BEARER_TOKEN_BEDROCK" => Some(""),
+                    "AWS_ACCESS_KEY_ID" => access,
+                    "AWS_SECRET_ACCESS_KEY" => secret,
+                    "AWS_SESSION_TOKEN" => session,
+                    _ => None,
+                }
+                .map(str::to_owned))
+            });
+            assert!(matches!(
+                result,
+                Err(BedrockConfigError::PartialEnvironmentCredential)
+            ));
+        }
+        BedrockProviderBuilder::read_environment(|name| {
+            Ok(match name {
+                "AWS_REGION" => Some("us-gov-west-1"),
+                "AWS_BEARER_TOKEN_BEDROCK" => Some(""),
+                "AWS_ACCESS_KEY_ID" => Some("FIXTUREKEY"),
+                "AWS_SECRET_ACCESS_KEY" => Some("fixture-secret"),
+                "AWS_SESSION_TOKEN" => Some("fixture-token"),
+                _ => None,
+            }
+            .map(str::to_owned))
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+    }
+}

@@ -1,0 +1,42 @@
+//! Bedrock Runtime model identifiers verified against AWS model cards on 2026-12-06.
+//!
+//! These identifiers are advisory. Availability and inference profile selection
+//! belong to the caller. For model cards, see AWS's [model documentation].
+//!
+//! [model documentation]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html
+
+pub const CLAUDE_SONNET_5_5: &str = "anthropic.claude-sonnet-5-5";
+pub const CLAUDE_OPUS_5_5: &str = "anthropic.claude-opus-5-5";
+pub const CLAUDE_HAIKU_5_5: &str = "anthropic.claude-haiku-5-5";
+pub const CLAUDE_SONNET_4_6: &str = "anthropic.claude-sonnet-4-6";
+pub const CLAUDE_OPUS_4_6: &str = "anthropic.claude-opus-4-6-v1";
+pub const CLAUDE_OPUS_4_8: &str = "anthropic.claude-opus-4-8";
+pub const CLAUDE_HAIKU_4_5: &str = "anthropic.claude-haiku-4-5-20251001-v1:0";
+pub const AMAZON_NOVA_PRO: &str = "amazon.nova-pro-v1:0";
+pub const AMAZON_NOVA_LITE: &str = "amazon.nova-lite-v1:0";
+pub const AMAZON_NOVA_MICRO: &str = "amazon.nova-micro-v1:0";
+pub const AMAZON_NOVA_2_LITE: &str = "amazon.nova-2-lite-v1:0";
+pub const AMAZON_TITAN_EMBED_TEXT_V1: &str = "amazon.titan-embed-text-v1";
+pub const AMAZON_TITAN_EMBED_TEXT_V2: &str = "amazon.titan-embed-text-v2:0";
+pub const COHERE_EMBED_ENGLISH_V3: &str = "cohere.embed-english-v3";
+pub const COHERE_EMBED_MULTILINGUAL_V3: &str = "cohere.embed-multilingual-v3";
+pub const COHERE_EMBED_V4: &str = "cohere.embed-v4:0";
+pub const AMAZON_NOVA_CANVAS: &str = "amazon.nova-canvas-v1:0";
+pub const AMAZON_TITAN_IMAGE_GENERATOR_V2: &str = "amazon.titan-image-generator-v2:0";
+
+/// Identify the model portion of a documented model ARN or inference profile.
+pub(crate) fn base_model(id: &str) -> &str {
+    let id = if id.starts_with("arn:") {
+        id.split_once('/').map_or(id, |(_, resource)| resource)
+    } else {
+        id
+    };
+    id.split_once('.')
+        .filter(|(prefix, _)| {
+            matches!(
+                *prefix,
+                "us" | "eu" | "apac" | "global" | "au" | "jp" | "in" | "us-gov"
+            )
+        })
+        .map_or(id, |(_, model)| model)
+}
