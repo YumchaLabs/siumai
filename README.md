@@ -85,9 +85,10 @@ supported, with `#[siumai::tool(blocking)]` for blocking synchronous work and `r
 for versioning the tool binding.
 
 Use `.output(Output::object::<T>().repair_once())` for a typed final result with one tool-free
-repair attempt. Use `decide` / `decide_bool` / `decide_typed` for classification and routing,
-`batch_map_bounded` for bounded order-preserving concurrency, and `.deferred_tool(DeferredTool::new(...))`
-to keep large tool catalogs off the wire until discovered through the built-in `search_tools` tool.
+repair attempt. Use `decide` / `decide_bool` (plus `decide_typed` when `json-schema` is enabled)
+for classification and routing, `batch_map_bounded` for bounded order-preserving concurrency, and
+`.deferred_tool(DeferredTool::new(...))` to keep large tool catalogs off the wire until discovered
+through the built-in `search_tools` tool.
 `Agent::as_tool` delegates a prompt to a specialist, and `Conversation` commits
 canonical tool and message history after each successful turn. Stream several kinds of events
 through one `StreamText` cursor, or use SmoothStream (`smooth_text_stream`) for word, line, or
@@ -163,7 +164,7 @@ Enable `aws-bedrock` for Amazon Bedrock Converse and InvokeModel. Use
 | Compatible presets | `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` |
 | Focused vendor features | `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs` |
 | `all-providers` | Native providers, compatible engines, compatible presets, and focused vendors. Enable the optional OpenAI sessions and application integrations separately. |
-| `server`, `mcp` | Axum and the three stream projections, or MCP stdio and Streamable HTTP. Both enable `runtime`. |
+| `server`, `mcp` | Axum with four bidirectional model wire protocols (OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini GenerateContent) plus Vercel UI Message Stream v1 (history/approval decoding and UI SSE), or MCP stdio and Streamable HTTP. Both enable `runtime`. |
 
 ## Documentation
 

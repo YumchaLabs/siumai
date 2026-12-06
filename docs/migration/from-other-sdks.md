@@ -15,13 +15,21 @@ and a standalone bidirectional protocol kernel for multi-protocol gateways.
 | Multi-provider failover | Application wrapper | Application wrapper | Single protocol | `FallbackLanguageModel::builder(...)` |
 | Classification & batching | Custom schema + `Promise.all` | Custom extractor | Manual | `decide` / `decide_bool` / `decide_typed` & `batch_map` |
 | Native provider resources | Partial | Limited | OpenAI-only | Native OpenAI, Anthropic, Gemini, Vertex, Bedrock |
-| Multi-protocol gateway | UI Stream only | None | None | Bidirectional 5-protocol `siumai::server` + protocol codecs |
+| Multi-protocol gateway | UI Stream only | None | None | 4 bidirectional model wire protocols + Vercel UI Stream v1 (`siumai::server`) |
 | Offline deterministic tests | Mock helpers | Custom mocks | HTTP mocks | `siumai::testing` (all 6 model families) |
 
 ## From Vercel AI SDK (TypeScript)
 
 Siumai's runtime mirrors the high-level ergonomics of Vercel AI SDK while keeping Rust type safety
-and native provider resources first-class:
+and native provider resources first-class. Enable the default features (`runtime`, `json-schema`,
+`macros`, `registry`) plus `openai`, and include `serde` and `schemars` for typed outputs:
+
+```toml
+[dependencies]
+siumai = { path = "../siumai/siumai", features = ["openai"] }
+serde = { version = "1", features = ["derive"] }
+schemars = "1"
+```
 
 ```rust,no_run
 use schemars::JsonSchema;
@@ -86,18 +94,20 @@ client wrappers) with unified builders and `#[siumai::tool]`:
 
 If you use `async-openai` for OpenAI endpoints, Siumai offers both:
 
-1. **Higher-level portable calls** (`generate_text(openai("gpt-5"))`, `embed_text`,
-   `generate_image`, `generate_speech`, `transcribe`) that switch cleanly to Anthropic, Gemini,
-   Vertex AI, Amazon Bedrock, or 13 OpenAI-compatible servers (`ollama`, `vllm`, `openrouter`,
-   `azure_openai`, `deepseek`, etc.).
+1. **Higher-level portable calls**: Language calls (`generate_text`, `stream_text`) switch cleanly
+   across OpenAI, Anthropic, Gemini, Vertex AI Gemini, Amazon Bedrock, 13 compatible presets
+   (`ollama`, `vllm`, `openrouter`, `azure_openai`, etc.), and focused vendor integrations such as
+   `deepseek`, `groq`, and `xai`. For embeddings, images, speech, transcription, and reranking, see
+   the [six-family selector table](../../README.md#choose-a-model-family) for each provider's
+   supported families.
 2. **Faithful native OpenAI access** via `Siumai::builder().openai_from_env()?` or
    `siumai-provider-openai` directly: OpenAI Responses API, Files, Vector Stores, Conversations,
    Batches, typed Responses options, and optional Realtime / Responses WebSocket sessions.
 3. **Standalone protocol kernel & gateway**: Unlike single-vendor clients, `siumai-protocol-openai`,
    `siumai-protocol-anthropic`, `siumai-protocol-gemini`, and `siumai::server` decode inbound wire
-   requests and project canonical streams across OpenAI Chat Completions, OpenAI Responses,
-   Anthropic Messages (including `MessagesProjectionMode::CrossProtocol`), Gemini GenerateContent,
-   and Vercel UI Stream v1.
+   requests and project canonical responses/streams across OpenAI Chat Completions, OpenAI Responses,
+   Anthropic Messages (strict or `MessagesProjectionMode::CrossProtocol`), and Gemini
+   GenerateContent, alongside Vercel UI Message Stream v1 (UI history/approval decoding and UI SSE).
 
 ## Opt-in live verification
 

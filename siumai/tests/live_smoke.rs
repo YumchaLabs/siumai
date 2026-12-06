@@ -45,8 +45,7 @@ async fn live_openai_responses_text_and_streaming() {
         .expect("OpenAI generate_text failed");
     assert!(
         result.text().contains("SIUMAI"),
-        "unexpected text: {:?}",
-        result.text()
+        "expected OpenAI response to contain the SIUMAI marker"
     );
 
     let mut stream = stream_text(openai("gpt-4o-mini"))
@@ -190,6 +189,7 @@ async fn live_cross_protocol_openai_to_anthropic_and_gemini_sse() {
     .concat();
     assert!(anth_body.contains("event: message_start\n"));
     assert!(anth_body.contains("event: content_block_delta\n"));
+    assert!(anth_body.contains("\"text_delta\""));
     assert!(anth_body.contains("event: message_stop\n"));
 
     let gem_stream = model
@@ -202,6 +202,7 @@ async fn live_cross_protocol_openai_to_anthropic_and_gemini_sse() {
         .await
         .concat();
     assert!(gem_body.contains("\"candidates\""));
+    assert!(gem_body.contains("\"text\""));
     assert!(gem_body.contains("\"finishReason\":\"STOP\""));
 }
 
@@ -239,6 +240,7 @@ async fn live_cross_protocol_gemini_to_openai_responses_and_anthropic_sse() {
         .await
         .concat();
     assert!(resp_body.contains("event: response.created\n"));
+    assert!(resp_body.contains("event: response.output_text.delta\n"));
     assert!(resp_body.contains("event: response.completed\n"));
 
     let anth_stream = model
@@ -256,6 +258,7 @@ async fn live_cross_protocol_gemini_to_openai_responses_and_anthropic_sse() {
     .concat();
     assert!(anth_body.contains("event: message_start\n"));
     assert!(anth_body.contains("event: content_block_delta\n"));
+    assert!(anth_body.contains("\"text_delta\""));
     assert!(anth_body.contains("event: message_stop\n"));
 }
 
@@ -290,5 +293,6 @@ async fn live_cross_protocol_deepseek_to_openai_responses_sse() {
         .await
         .concat();
     assert!(body.contains("event: response.created\n"));
+    assert!(body.contains("event: response.output_text.delta\n"));
     assert!(body.contains("event: response.completed\n"));
 }

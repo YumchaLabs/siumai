@@ -1774,6 +1774,20 @@ async fn five_protocol_server_surface_works_through_facade() {
         "bridge ok"
     );
 
+    let parse_sse_json = |raw: &str| -> Vec<serde_json::Value> {
+        raw.split("\n\n")
+            .filter_map(|frame| {
+                let data = frame
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (!data.is_empty() && data != "[DONE]")
+                    .then(|| serde_json::from_str::<serde_json::Value>(&data).unwrap())
+            })
+            .collect()
+    };
+
     let stream1 = model
         .stream(responses.request.clone(), CallOptions::default())
         .await
@@ -1784,6 +1798,12 @@ async fn five_protocol_server_surface_works_through_facade() {
         .await
         .concat();
     assert!(resp_sse.contains("event: response.completed\n"));
+    let resp_text: String = parse_sse_json(&resp_sse)
+        .into_iter()
+        .filter(|value| value["type"] == "response.output_text.delta")
+        .filter_map(|value| value["delta"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(resp_text, "bridge ok");
 
     let stream2 = model
         .stream(responses.request.clone(), CallOptions::default())
@@ -1799,6 +1819,12 @@ async fn five_protocol_server_surface_works_through_facade() {
     .await
     .concat();
     assert!(anth_sse.contains("event: message_stop\n"));
+    let anth_text: String = parse_sse_json(&anth_sse)
+        .into_iter()
+        .filter(|value| value["type"] == "content_block_delta")
+        .filter_map(|value| value["delta"]["text"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(anth_text, "bridge ok");
 
     let stream3 = model
         .stream(responses.request, CallOptions::default())
@@ -1810,4 +1836,15 @@ async fn five_protocol_server_surface_works_through_facade() {
         .await
         .concat();
     assert!(gem_sse.contains("\"finishReason\":\"STOP\""));
+    let gem_text: String = parse_sse_json(&gem_sse)
+        .into_iter()
+        .flat_map(|value| {
+            value["candidates"][0]["content"]["parts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|part| part["text"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(gem_text, "bridge ok");
 }

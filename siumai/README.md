@@ -236,4 +236,4 @@ dynamic `BedrockCredentialSource` there when a service rotates temporary STS cre
 | Compatible presets | `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` |
 | Focused vendor features | `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs` |
 | `all-providers` | Native providers, compatible engines, compatible presets, and focused vendors. Enable the optional OpenAI sessions and application integrations separately. |
-| `server`, `mcp` | Axum and all five bidirectional protocol adapters (UI Stream v1, OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini GenerateContent), or MCP stdio and Streamable HTTP. Both enable `runtime`. |
+| `server`, `mcp` | Axum with four bidirectional model wire protocols (OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini GenerateContent) plus Vercel UI Message Stream v1 (history/approval decoding and UI SSE), or MCP stdio and Streamable HTTP. Both enable `runtime`. |
