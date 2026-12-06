@@ -147,18 +147,28 @@ impl GeminiGenerateContentModel {
 
     fn options(&self, call: &CallOptions) -> Result<GeminiGenerateContentOptions, Error> {
         let selection = call.provider_options_for(self).map_err(option_error)?;
-        merge_options(&self.runtime.generate_content_defaults, &selection).map_err(option_error)
+        merge_options(
+            &self.runtime.generate_content_defaults,
+            &selection,
+            call.tools_disabled(),
+        )
+        .map_err(option_error)
     }
 
     fn plan(
         &self,
-        request: &LanguageRequest,
+        mut request: LanguageRequest,
         options: &GeminiGenerateContentOptions,
         stream: bool,
+        tools_disabled: bool,
     ) -> Result<RequestPlan, Error> {
+        if tools_disabled {
+            request.tools.clear();
+            request.tool_choice = None;
+        }
         let config = protocol_config(options);
         let body =
-            encode_language_request(request, self.model_id(), self.descriptor.scope(), &config)?;
+            encode_language_request(&request, self.model_id(), self.descriptor.scope(), &config)?;
         let target = generate_content_target(self.model_id(), stream)?;
         let accept = if stream {
             HeaderValue::from_static("text/event-stream")
@@ -190,7 +200,7 @@ impl GeminiGenerateContentModel {
             .options(&options)
             .map_err(|error| self.contextualize(operation, error))?;
         let plan = self
-            .plan(&request, &provider_options, false)
+            .plan(request, &provider_options, false, options.tools_disabled())
             .map_err(|error| self.contextualize(operation, error))?;
         let response = self
             .runtime
@@ -248,6 +258,10 @@ impl Model for GeminiGenerateContentModel {
 
 #[async_trait]
 impl LanguageModel for GeminiGenerateContentModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
@@ -278,7 +292,7 @@ impl LanguageModel for GeminiGenerateContentModel {
             .options(&options)
             .map_err(|error| self.contextualize(operation, error))?;
         let plan = self
-            .plan(&request, &provider_options, true)
+            .plan(request, &provider_options, true, options.tools_disabled())
             .map_err(|error| self.contextualize(operation, error))?;
         let cancellation = options.cancellation().clone();
         let response = self
@@ -360,6 +374,7 @@ fn protocol_config(options: &GeminiGenerateContentOptions) -> GenerateContentLan
 fn merge_options(
     defaults: &GeminiGenerateContentOptions,
     selection: &ProviderOptionSelection<'_>,
+    tools_disabled: bool,
 ) -> Result<GeminiGenerateContentOptions, ProviderOptionError> {
     let mut merged = defaults.clone();
     for options in selection.typed() {
@@ -378,7 +393,7 @@ fn merge_options(
             merged.thinking = value.thinking;
         }
     }
-    if selection.raw_override().is_some() {
+    if crate::options::has_raw_language_options(selection, tools_disabled) {
         return Err(ProviderOptionError::Rejected {
             path: "$".to_string(),
             reason: "Gemini Generate Content only accepts typed provider options".to_string(),
@@ -435,6 +450,61 @@ mod tests {
             ))
             .build()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn generate_content_omits_tools_and_choice_when_disabled() {
+        use serde_json::json;
+        use siumai_core::{ToolChoice, ToolSpec};
+
+        let mut server = mockito::Server::new_async().await;
+        let direct = server
+            .mock("POST", "/v1/models/gemini-3.6-flash:generateContent")
+            .match_body(mockito::Matcher::Json(json!({
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "serviceTier": "priority"
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "responseId": "generate-no-tools",
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "ok"}]},
+                        "finishReason": "STOP"
+                    }]
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let provider = provider(server.url());
+        let model = provider.generate_content("gemini-3.6-flash").unwrap();
+        assert!(model.supports_tool_suppression());
+        let options = GeminiGenerateContentOptions::new()
+            .with_service_tier(GeminiGenerateContentServiceTier::Priority);
+        let call = CallOptions::default()
+            .with_tools_disabled(true)
+            .with_provider_options_for(&model, &options)
+            .unwrap()
+            .with_raw_provider_options_for(
+                &model,
+                json!({
+                    "tools": [{"googleSearch": {}}, {"codeExecution": {}}, {"urlContext": {}}],
+                    "file_search": {"fileSearchStoreNames": ["fileSearchStores/test"]},
+                    "tool_config": {"functionCallingConfig": {"mode": "ANY"}}
+                }),
+            )
+            .unwrap();
+        let request = LanguageRequest::new(vec![Message::user("hello")])
+            .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()])
+            .with_tool_choice(ToolChoice::Named {
+                name: "lookup".to_string(),
+            });
+        let response = model.generate(request, call).await.unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
+        direct.assert_async().await;
     }
 
     #[tokio::test]

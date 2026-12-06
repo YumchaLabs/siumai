@@ -4,9 +4,10 @@ use std::env;
 use std::process::Command;
 
 use siumai_providers_compat::{
-    AlibabaProvider, AzureOpenAiProvider, CerebrasProvider, CohereProvider, DeepSeekProvider,
-    DeepgramProvider, ElevenLabsProvider, FireworksProvider, GroqProvider, MinimaxProvider,
-    MistralProvider, MoonshotProvider, OllamaProvider, OpenRouterProvider, PerplexityProvider,
+    AlibabaProvider, AzureOpenAiProvider, AzureOpenAiProviderBuilder, CerebrasProvider,
+    CohereProvider, DeepSeekProvider, DeepgramProvider, ElevenLabsProvider, FireworksProvider,
+    GroqProvider, MinimaxProvider, MistralProvider, MoonshotProvider, OllamaProvider,
+    OllamaProviderBuilder, OpenRouterProvider, OpenRouterProviderBuilder, PerplexityProvider,
     TogetherProvider, VolcengineProvider, XaiProvider,
 };
 
@@ -48,6 +49,34 @@ fn environment_constructors_accept_configured_keys_and_reject_missing_keys() {
             assert_eq!(can_build(), mode == "configured", "{key}");
         }
         assert!(OllamaProvider::from_env().is_ok());
+        if mode == "configured" {
+            use siumai_transport::{
+                HttpTransportRoute, ProviderHttpTransportSettings, ProxyEndpoint,
+            };
+
+            let proxy = ProxyEndpoint::local_explicit("http://127.0.0.1:3128").unwrap();
+            let trusted = ProviderHttpTransportSettings::default()
+                .with_route(HttpTransportRoute::trusted_connect(proxy))
+                .unwrap();
+            for settings in [ProviderHttpTransportSettings::strict_direct(), trusted] {
+                AzureOpenAiProviderBuilder::from_env()
+                    .unwrap()
+                    .with_http_transport_settings(settings.clone())
+                    .build()
+                    .unwrap();
+                OpenRouterProviderBuilder::from_env()
+                    .unwrap()
+                    .with_http_transport_settings(settings.clone())
+                    .build()
+                    .unwrap();
+                OllamaProviderBuilder::from_env()
+                    .unwrap()
+                    .with_base_url("https://relay.example.test/v1")
+                    .with_http_transport_settings(settings)
+                    .build()
+                    .unwrap();
+            }
+        }
         return;
     }
 

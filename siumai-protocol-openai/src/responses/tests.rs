@@ -76,6 +76,67 @@ fn annotated_part(content: ContentPart) -> MessagePart {
     )
 }
 
+#[test]
+fn responses_usage_subtracts_known_cache_and_reasoning_from_inclusive_totals() {
+    for (details, no_cache, text) in [
+        (
+            json!([{"cached_tokens": 30}, {"reasoning_tokens": 20}]),
+            UsageValue::Known(70),
+            UsageValue::Known(30),
+        ),
+        (json!([{}, {}]), UsageValue::Unknown, UsageValue::Unknown),
+        (
+            json!([{"cached_tokens": 101}, {"reasoning_tokens": 51}]),
+            UsageValue::Unknown,
+            UsageValue::Unknown,
+        ),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "id": "resp_usage",
+            "model": "gpt-5.6",
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": 100,
+                "input_tokens_details": details[0],
+                "output_tokens": 50,
+                "output_tokens_details": details[1],
+                "total_tokens": 150
+            }
+        }))
+        .unwrap();
+        let response = decode_response(&body, &scope(), &model())
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert_eq!(response.usage().no_cache_input_tokens(), no_cache);
+        assert_eq!(response.usage().text_output_tokens(), text);
+    }
+}
+
+#[test]
+fn responses_merges_summary_and_unified_effort_and_rejects_conflicts() {
+    let mut request = LanguageRequest::new(vec![Message::user("hello")]);
+    request.generation.reasoning = Some(siumai_core::ReasoningEffort::Max);
+    let encode = |reasoning| {
+        let options = RequestEncodingOptions::new(false)
+            .with_extra(BTreeMap::from([("reasoning".into(), reasoning)]));
+        encode_request_with_options(&scope(), &model(), &request, &options)
+    };
+    let body = encode(json!({"summary": "auto"})).unwrap();
+    assert_eq!(
+        body["reasoning"],
+        json!({"effort": "max", "summary": "auto"})
+    );
+    assert_eq!(
+        encode(json!({"effort": "max"})).unwrap()["reasoning"]["effort"],
+        "max"
+    );
+    let conflict = encode(json!({"effort": "low", "summary": "auto"})).unwrap_err();
+    assert_eq!(conflict.kind(), ErrorKind::InvalidInput);
+    assert!(conflict.message().contains("conflicts"));
+}
+
 fn fidelity_response() -> Value {
     json!({
         "id": "resp_fidelity",

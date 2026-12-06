@@ -443,7 +443,15 @@ pub(crate) fn decode_usage(wire: &UsageWire) -> Usage {
     let details = wire.provider_details();
     let mut usage = Usage::default()
         .with_input_tokens(input_tokens)
+        .with_no_cache_input_tokens(input_tokens)
         .with_output_tokens(output_tokens)
+        .with_text_output_tokens(
+            wire.output_tokens
+                .zip(reasoning_tokens.value())
+                .and_then(|(output, thinking)| output.checked_sub(thinking))
+                // Compaction iterations do not report a thinking breakdown.
+                .filter(|_| compaction.is_none()),
+        )
         .with_total_tokens(total)
         .with_reasoning_tokens(reasoning_tokens)
         .with_cache_read_tokens(cache_read_tokens)

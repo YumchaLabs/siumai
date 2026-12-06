@@ -46,6 +46,15 @@ fn optional_env(name: &'static str) -> Result<Option<String>, PresetConfigError>
     }
 }
 
+#[cfg(any(
+    feature = "ollama",
+    feature = "openrouter",
+    feature = "mistral",
+    feature = "together",
+    feature = "fireworks",
+    feature = "perplexity",
+    feature = "cerebras",
+))]
 macro_rules! preset_provider {
     ($(#[$doc:meta])* $provider:ident, $builder:ident) => {
         $(#[$doc])*
@@ -124,7 +133,9 @@ pub mod perplexity;
 pub mod together;
 
 #[cfg(feature = "azure-openai")]
-pub use azure_openai::{AzureOpenAiProvider, AzureOpenAiProviderBuilder};
+pub use azure_openai::{
+    AzureOpenAiEmbeddingModel, AzureOpenAiProvider, AzureOpenAiProviderBuilder,
+};
 #[cfg(feature = "cerebras")]
 pub use cerebras::{CerebrasProvider, CerebrasProviderBuilder};
 #[cfg(feature = "fireworks")]

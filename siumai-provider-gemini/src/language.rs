@@ -54,18 +54,28 @@ impl GeminiLanguageModel {
 
     fn options(&self, call: &CallOptions) -> Result<GeminiInteractionsOptions, Error> {
         let selection = call.provider_options_for(self).map_err(option_error)?;
-        merge_options(&self.runtime.interactions_defaults, &selection).map_err(option_error)
+        merge_options(
+            &self.runtime.interactions_defaults,
+            &selection,
+            call.tools_disabled(),
+        )
+        .map_err(option_error)
     }
 
     fn plan(
         &self,
-        request: &LanguageRequest,
+        mut request: LanguageRequest,
         options: &GeminiInteractionsOptions,
         stream: bool,
+        tools_disabled: bool,
     ) -> Result<RequestPlan, Error> {
+        if tools_disabled {
+            request.tools.clear();
+            request.tool_choice = None;
+        }
         let config = protocol_config(options);
         let body = encode_language_request(
-            request,
+            &request,
             self.model_id(),
             self.descriptor.scope(),
             &config,
@@ -113,7 +123,7 @@ impl GeminiLanguageModel {
             .options(&options)
             .map_err(|error| self.contextualize(operation, error))?;
         let plan = self
-            .plan(&request, &provider_options, false)
+            .plan(request, &provider_options, false, options.tools_disabled())
             .map_err(|error| self.contextualize(operation, error))?;
         let response = self
             .runtime
@@ -156,6 +166,10 @@ impl Model for GeminiLanguageModel {
 
 #[async_trait]
 impl LanguageModel for GeminiLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
@@ -186,7 +200,7 @@ impl LanguageModel for GeminiLanguageModel {
             .options(&options)
             .map_err(|error| self.contextualize(operation, error))?;
         let plan = self
-            .plan(&request, &provider_options, true)
+            .plan(request, &provider_options, true, options.tools_disabled())
             .map_err(|error| self.contextualize(operation, error))?;
         let cancellation = options.cancellation().clone();
         let response = self
@@ -394,6 +408,7 @@ fn protocol_config(options: &GeminiInteractionsOptions) -> InteractionLanguageCo
 fn merge_options(
     defaults: &GeminiInteractionsOptions,
     selection: &ProviderOptionSelection<'_>,
+    tools_disabled: bool,
 ) -> Result<GeminiInteractionsOptions, ProviderOptionError> {
     let mut merged = defaults.clone();
     for options in selection.typed() {
@@ -409,7 +424,7 @@ fn merge_options(
             merged.thinking_summaries = value.thinking_summaries;
         }
     }
-    if selection.raw_override().is_some() {
+    if crate::options::has_raw_language_options(selection, tools_disabled) {
         return Err(ProviderOptionError::Rejected {
             path: "$".to_string(),
             reason: "Gemini Interactions language generation only accepts typed provider options"

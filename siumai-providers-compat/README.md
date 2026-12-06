@@ -13,7 +13,8 @@ siumai-providers-compat = { version = "0.11.0-beta.12", features = ["ollama", "o
 `OllamaProvider::local()` uses the local Ollama endpoint without authentication. Set
 `OLLAMA_BASE_URL` to the full compatible base URL or `OLLAMA_HOST` to a server address for
 `OllamaProvider::from_env()`. `OLLAMA_BASE_URL` takes precedence. The provider appends `/v1`
-to `OLLAMA_HOST` when needed. `OLLAMA_API_KEY` is optional.
+to `OLLAMA_HOST` when needed. An address such as `localhost` defaults to port 11434, and
+`localhost:80` uses port 80. `OLLAMA_API_KEY` is optional.
 
 ```rust
 use siumai_providers_compat::OllamaProvider;
@@ -26,8 +27,17 @@ let model = provider.language_model("your-served-model")?;
 Cloud presets use `from_env()` or `with_api_key(...)`. Use the OpenRouter builder to attach
 an application URL and name before building. Azure OpenAI also needs `AZURE_OPENAI_ENDPOINT`
 or an endpoint supplied to its builder. Its v1 endpoint uses the deployment name as the model
-ID. A legacy Azure deployment URL defaults to `api-version=2024-10-21` and honors an explicit
-`api-version` query parameter.
+ID. A legacy Azure deployment URL fixes that name for Chat Completions and embeddings, including
+models resolved through the provider's Registry registration. The legacy URL defaults to
+`api-version=2024-10-21` and honors an explicit `api-version` query parameter. Use
+`AzureOpenAiProvider::embedding_model` for text embeddings. The preset shares endpoint settings
+and authentication across both model families. [Azure OpenAI API reference](https://learn.microsoft.com/en-us/azure/foundry/openai/reference)
+[Azure OpenAI v1 embeddings](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/embeddings)
+
+The Azure OpenAI, OpenRouter, and Ollama builders accept `with_http_transport_settings` before
+`build()`. The same method is available on a builder loaded with `from_env()`. Use
+`ProviderHttpTransportSettings::strict_direct()` for direct routing or set an explicit trusted
+CONNECT route for a public HTTPS endpoint.
 
 | Feature | Environment key | Chat endpoint or base URL | Official source |
 | --- | --- | --- | --- |

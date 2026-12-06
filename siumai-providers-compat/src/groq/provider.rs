@@ -503,6 +503,10 @@ impl Model for GroqLanguageModel {
 
 #[async_trait]
 impl LanguageModel for GroqLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,

@@ -402,17 +402,7 @@ impl GeminiProviderBuilder {
         credential.validate()?;
         let mut builder = Self::new(credential);
         if let Some(base_url) = read_optional("GEMINI_BASE_URL")? {
-            let endpoint = match EndpointConfig::local_explicit(&base_url) {
-                Ok(endpoint)
-                    if matches!(
-                        endpoint.audience().host(),
-                        "127.0.0.1" | "localhost" | "[::1]"
-                    ) =>
-                {
-                    endpoint
-                }
-                _ => EndpointConfig::public_custom(&base_url)?,
-            };
+            let endpoint = EndpointConfig::public_or_loopback(&base_url)?;
             builder = builder.with_endpoint(endpoint);
             let mut bytes = [0; 16];
             SysRng
@@ -724,6 +714,33 @@ mod tests {
     use crate::{GEMINI_3_1_FLASH_TTS_PREVIEW, GEMINI_EMBEDDING_001, GEMINI_EMBEDDING_2};
 
     use super::*;
+
+    #[test]
+    fn environment_checks_loopback_addresses_and_rejects_spoofed_authorities() {
+        let from_env = |url: &str| {
+            GeminiProviderBuilder::from_env_with(|name| match name {
+                "GEMINI_API_KEY" => Ok("offline-test-key".to_owned()),
+                "GEMINI_BASE_URL" => Ok(url.to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+        };
+        assert!(
+            from_env("http://127.0.0.2:11434/v1")
+                .unwrap()
+                .build()
+                .is_ok()
+        );
+        assert!(matches!(
+            from_env("http://localhost.evil.test/v1"),
+            Err(GeminiConfigError::Endpoint(EndpointError::SchemeNotAllowed))
+        ));
+        assert!(matches!(
+            from_env("http://user:pass@127.0.0.1:11434/v1"),
+            Err(GeminiConfigError::Endpoint(
+                EndpointError::UserInfoNotAllowed
+            ))
+        ));
+    }
 
     #[test]
     fn environment_prefers_gemini_key_and_supports_google_key_fallback() {

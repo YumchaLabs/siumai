@@ -22,7 +22,6 @@ use siumai_transport::{
     ReplaySafety, RequestBuildError, RequestTarget, TransportConfigError,
 };
 use thiserror::Error;
-use url::Url;
 
 use super::credentials::{CredentialSourceError, OpenAiCompatibleCredential};
 use super::mode::OpenAiCompatibleApiMode;
@@ -171,7 +170,7 @@ impl OpenAiCompatibleProvider {
         self.runtime.profile.recommended_mode()
     }
 
-    fn create_language_model(
+    pub(crate) fn create_language_model(
         &self,
         mode: OpenAiCompatibleApiMode,
         model: ModelId,
@@ -217,6 +216,7 @@ impl fmt::Debug for OpenAiCompatibleProvider {
 pub struct OpenAiCompatibleProviderBuilder {
     profile: OpenAiCompatibleProfile,
     transport_source: CompatibleTransportSource,
+    auth_conflicts_with_transport: bool,
     instance_id: Option<ProviderInstanceId>,
     http_transport_settings: Option<ProviderHttpTransportSettings>,
     chat_target: &'static str,
@@ -229,6 +229,7 @@ impl OpenAiCompatibleProviderBuilder {
         Self {
             profile,
             transport_source: CompatibleTransportSource::Credential(credential),
+            auth_conflicts_with_transport: false,
             instance_id: None,
             http_transport_settings: Some(ProviderHttpTransportSettings::default()),
             chat_target: CHAT_COMPLETIONS_TARGET,
@@ -241,6 +242,7 @@ impl OpenAiCompatibleProviderBuilder {
         Self {
             profile,
             transport_source: CompatibleTransportSource::Applied(auth),
+            auth_conflicts_with_transport: false,
             instance_id: None,
             http_transport_settings: Some(ProviderHttpTransportSettings::default()),
             chat_target: CHAT_COMPLETIONS_TARGET,
@@ -253,6 +255,7 @@ impl OpenAiCompatibleProviderBuilder {
         Self {
             profile,
             transport_source: CompatibleTransportSource::Prebuilt(transport),
+            auth_conflicts_with_transport: false,
             instance_id: None,
             http_transport_settings: None,
             chat_target: CHAT_COMPLETIONS_TARGET,
@@ -267,7 +270,15 @@ impl OpenAiCompatibleProviderBuilder {
     }
 
     /// Select static bearer authentication when a key is supplied, or disable authentication.
+    /// A prebuilt transport owns its authentication and makes this setting a build error.
     pub fn with_optional_api_key(mut self, api_key: Option<String>) -> Self {
+        if matches!(
+            self.transport_source,
+            CompatibleTransportSource::Prebuilt(_)
+        ) {
+            self.auth_conflicts_with_transport = true;
+            return self;
+        }
         let credential = api_key.map_or_else(
             OpenAiCompatibleCredential::unauthenticated,
             OpenAiCompatibleCredential::api_key,
@@ -321,6 +332,9 @@ impl OpenAiCompatibleProviderBuilder {
 
     /// Validate static settings and construct one shared provider runtime.
     pub fn build(self) -> Result<OpenAiCompatibleProvider, OpenAiCompatibleConfigError> {
+        if self.auth_conflicts_with_transport {
+            return Err(OpenAiCompatibleConfigError::PrebuiltTransportAuthConflict);
+        }
         let chat_target = RequestTarget::new(self.chat_target)?;
         self.profile
             .recommended_scope()
@@ -456,7 +470,7 @@ impl ProviderRuntime {
             OpenAiCompatibleApiMode::Responses => &self.responses_options,
             OpenAiCompatibleApiMode::ChatCompletions => &self.chat_options,
         };
-        merger.merge_selected(&selection)
+        merger.merge_selected(&selection, options.tools_disabled())
     }
 }
 
@@ -505,29 +519,78 @@ impl CompatibleOptionMerger {
     fn merge_selected(
         &self,
         selection: &ProviderOptionSelection<'_>,
+        tools_disabled: bool,
     ) -> Result<CompatibleCallOptions, ProviderOptionError> {
         let mut typed = self.defaults.clone();
         for options in selection.typed() {
-            self.validate_options(options)?;
+            self.validate_options(options, tools_disabled)?;
             overlay_options(&mut typed, options);
         }
-        let raw = selection
+        let mut raw = selection
             .raw_override()
             .map(|options| options.value().clone());
+        if tools_disabled {
+            typed.retain(|field, _| !is_tool_option(field));
+            if let Some(raw) = &mut raw {
+                raw.retain(|field, _| !is_tool_option(field));
+            }
+            raw = raw.filter(|raw| !raw.is_empty());
+        }
         Ok(CompatibleCallOptions { typed, raw })
     }
 
-    fn validate_options(&self, options: &ProviderOptions) -> Result<(), ProviderOptionError> {
-        validate_option_fields(self.mode, options.value().keys().map(String::as_str)).map_err(
-            |path| ProviderOptionError::Rejected {
-                path,
-                reason: format!(
-                    "field is owned by the canonical {} request",
-                    self.mode.as_str()
-                ),
-            },
+    fn validate_options(
+        &self,
+        options: &ProviderOptions,
+        tools_disabled: bool,
+    ) -> Result<(), ProviderOptionError> {
+        validate_option_fields(
+            self.mode,
+            options
+                .value()
+                .keys()
+                .map(String::as_str)
+                .filter(|field| !tools_disabled || !is_tool_option(field)),
         )
+        .map_err(|path| ProviderOptionError::Rejected {
+            path,
+            reason: format!(
+                "field is owned by the canonical {} request",
+                self.mode.as_str()
+            ),
+        })
     }
+}
+
+pub(super) fn is_tool_option(field: &str) -> bool {
+    let name: String = field
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    matches!(
+        name.as_str(),
+        "tools"
+            | "toolchoice"
+            | "paralleltoolcalls"
+            | "toolconfig"
+            | "maxtoolcalls"
+            | "nativetools"
+            | "functiontools"
+            | "functiontooloptions"
+            | "stricttools"
+            | "functions"
+            | "functioncall"
+            | "websearch"
+            | "websearchoptions"
+            | "enablesearch"
+            | "searchoptions"
+            | "searchparameters"
+            | "browsersearch"
+            | "codeexecution"
+            | "remotemcptools"
+            | "mcpservers"
+    )
 }
 
 fn overlay_options(merged: &mut BTreeMap<String, Value>, options: &ProviderOptions) {
@@ -612,6 +675,8 @@ pub enum OpenAiCompatibleConfigError {
     MissingTransportSettings,
     #[error("a prebuilt transport cannot be combined with another settings snapshot")]
     PrebuiltTransportSettingsConflict,
+    #[error("a prebuilt transport already owns authentication")]
+    PrebuiltTransportAuthConflict,
     #[error("prebuilt transport endpoint does not match the compatible profile")]
     PrebuiltTransportEndpointMismatch,
     #[error("invalid static credential: {0}")]
@@ -643,11 +708,7 @@ pub enum OpenAiCompatibleConfigError {
 }
 
 pub(crate) fn endpoint_for_url(base_url: &str) -> Result<EndpointConfig, EndpointError> {
-    let url = Url::parse(base_url).map_err(|_| EndpointError::InvalidUrl)?;
-    match url.host_str() {
-        Some("127.0.0.1" | "localhost" | "[::1]") => EndpointConfig::local_explicit(base_url),
-        _ => EndpointConfig::public_custom(base_url),
-    }
+    EndpointConfig::public_or_loopback(base_url)
 }
 
 pub(crate) fn instance_profile(
@@ -703,6 +764,7 @@ mod tests {
 
         for url in [
             "http://127.0.0.1:11434/v1",
+            "http://127.0.0.2:11434/v1",
             "http://localhost:11434/v1",
             "http://[::1]:11434/v1",
         ] {
@@ -750,6 +812,60 @@ mod tests {
                 EndpointError::SchemeNotAllowed
             ))
         ));
+    }
+
+    #[test]
+    fn custom_endpoint_rejects_spoofed_loopback_and_userinfo() {
+        for (url, expected) in [
+            (
+                "http://localhost.evil.test/v1",
+                EndpointError::SchemeNotAllowed,
+            ),
+            (
+                "http://user:pass@127.0.0.1:11434/v1",
+                EndpointError::UserInfoNotAllowed,
+            ),
+        ] {
+            assert!(matches!(OpenAiCompatibleProvider::custom("relay", url),
+                Err(OpenAiCompatibleConfigError::Endpoint(error)) if error == expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn compatible_chat_omits_tools_after_merging_defaults_and_raw_options() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/v1/chat/completions")
+            .match_body(mockito::Matcher::Json(json!({
+                "model": "future-model", "messages": [{"role": "user", "content": "hello"}],
+                "stream": false, "store": false
+            })))
+            .with_status(200).with_header("content-type", "application/json")
+            .with_body(r#"{"id":"chat-no-tools","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+            .create_async().await;
+        let mode = OpenAiCompatibleApiMode::ChatCompletions;
+        let provider = OpenAiCompatibleProvider::custom("relay", format!("{}/v1", server.url()))
+            .unwrap()
+            .with_default_option(mode, "parallel_tool_calls", json!(true))
+            .with_default_option(mode, "web_search_options", json!({}))
+            .build()
+            .unwrap();
+        let model = provider.language("future-model").unwrap();
+        assert!(model.supports_tool_suppression());
+        let options = CallOptions::default()
+            .with_tools_disabled(true)
+            .with_raw_provider_options_for(
+                &model,
+                json!({"tools": [], "tool_choice": "auto", "store": false}),
+            )
+            .unwrap();
+        let request = LanguageRequest::new(vec![Message::user("hello")])
+            .with_tools([
+                siumai_core::ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap(),
+            ])
+            .with_tool_choice(siumai_core::ToolChoice::Required);
+        let response = model.generate(request, options).await.unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
+        mock.assert_async().await;
     }
 
     #[derive(Debug)]
@@ -1089,7 +1205,7 @@ mod tests {
             CompatibleOptionMerger::new(OpenAiCompatibleApiMode::ChatCompletions, BTreeMap::new());
 
         assert!(matches!(
-            merger.validate_options(&options),
+            merger.validate_options(&options, false),
             Err(ProviderOptionError::Rejected { path, .. }) if path == "model"
         ));
     }
@@ -1122,6 +1238,29 @@ mod tests {
             provider.runtime.transport.limits().max_response_bytes,
             32 * 1024
         );
+    }
+
+    #[test]
+    fn prebuilt_transport_rejects_all_auth_setters() {
+        let profile = dual_mode_profile("http://127.0.0.1:11434/v1");
+        let transport = ProviderTransport::builder(profile.endpoint().clone())
+            .build()
+            .unwrap();
+        let builder =
+            || OpenAiCompatibleProvider::builder_with_transport(profile.clone(), transport.clone());
+        assert!(builder().build().is_ok());
+        for result in [
+            builder().with_api_key("offline-test-key").build(),
+            builder()
+                .with_optional_api_key(Some("offline-test-key".to_owned()))
+                .build(),
+            builder().without_auth().build(),
+        ] {
+            assert!(matches!(
+                result,
+                Err(OpenAiCompatibleConfigError::PrebuiltTransportAuthConflict)
+            ));
+        }
     }
 
     #[test]

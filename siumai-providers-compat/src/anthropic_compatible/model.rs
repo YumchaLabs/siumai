@@ -7,13 +7,14 @@ use http::{Method, StatusCode};
 use serde::Deserialize;
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, LanguageCallError, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, LanguageStreamDecoder, LanguageStreamEvent, Model,
-    ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
+    CallOptions, ContentPart, Error, ErrorContext, ErrorKind, LanguageCallError, LanguageModel,
+    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamDecoder, LanguageStreamEvent,
+    MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
     PublicDiagnosticText, SensitiveResponse, StreamTerminal,
 };
 use siumai_protocol_anthropic::messages::{
     MessagesStreamDecoder, decode_response, encode_request_for_scope_with_resolver_and_rules,
+    resolve_effective_reasoning,
 };
 use siumai_transport::framing::{SseDecoder, SseFrameError};
 use siumai_transport::{
@@ -46,6 +47,80 @@ impl AnthropicCompatibleLanguageModel {
             runtime,
             descriptor,
         }
+    }
+
+    fn prepare_plan(
+        &self,
+        mut request: LanguageRequest,
+        options: &CallOptions,
+        stream: bool,
+    ) -> Result<RequestPlan, Error> {
+        let mut call_options = self
+            .runtime
+            .merge_options_for(self, options)
+            .map_err(option_error)?;
+        if options.tools_disabled() {
+            self.suppress_tools(&mut request)?;
+        }
+        let (thinking, effort) = resolve_effective_reasoning(
+            request.generation.reasoning,
+            call_options.thinking(),
+            call_options.output_effort(),
+        )?;
+        call_options.set_reasoning(thinking, effort);
+        let requirements = self.runtime.profile.request_policy().prepare(
+            self.model_id(),
+            &request,
+            &mut call_options,
+        )?;
+        if options.tools_disabled() {
+            call_options.suppress_tools();
+        }
+        let protocol_options = call_options.clone().into_protocol(stream);
+        let mut body = encode_request_for_scope_with_resolver_and_rules(
+            &self.runtime.scope,
+            self.model_id(),
+            &request,
+            &protocol_options,
+            self.runtime.profile.annotation_resolver().as_ref(),
+            self.runtime.profile.encoding_rules(),
+        )
+        .map_err(Error::from)?;
+        call_options
+            .apply_raw_body_overlay(&mut body)
+            .map_err(option_error)?;
+        self.request_plan(body, stream, &requirements)
+    }
+
+    fn suppress_tools(&self, request: &mut LanguageRequest) -> Result<(), Error> {
+        request.tools.clear();
+        request.tool_choice = None;
+
+        let resolver = self.runtime.profile.annotation_resolver();
+        let mut messages = Vec::with_capacity(request.messages.len());
+        for mut message in request.messages.drain(..) {
+            if message.role() == MessageRole::System && !message.content().is_empty() {
+                let content = message.content_mut();
+                for part in std::mem::take(content) {
+                    if matches!(part.content(), ContentPart::Text { text } if text.is_empty())
+                        && resolver
+                            .resolve_content(part.annotations())
+                            .map_err(Error::from)?
+                            .tool_change()
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    content.push(part);
+                }
+                if content.is_empty() {
+                    continue;
+                }
+            }
+            messages.push(message);
+        }
+        request.messages = messages;
+        Ok(())
     }
 
     fn request_plan(
@@ -115,6 +190,10 @@ impl Model for AnthropicCompatibleLanguageModel {
 
 #[async_trait]
 impl LanguageModel for AnthropicCompatibleLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
@@ -125,32 +204,8 @@ impl LanguageModel for AnthropicCompatibleLanguageModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let mut call_options = self
-            .runtime
-            .merge_options_for(self, &options)
-            .map_err(|source| self.contextualize(operation, option_error(source)))?;
-        let requirements = self
-            .runtime
-            .profile
-            .request_policy()
-            .prepare(self.model_id(), &request, &mut call_options)
-            .map_err(|error| self.contextualize(operation, error))?;
-        let protocol_options = call_options.clone().into_protocol(false);
-        let mut body = encode_request_for_scope_with_resolver_and_rules(
-            &self.runtime.scope,
-            self.model_id(),
-            &request,
-            &protocol_options,
-            self.runtime.profile.annotation_resolver().as_ref(),
-            self.runtime.profile.encoding_rules(),
-        )
-        .map_err(Error::from)
-        .map_err(|error| self.contextualize(operation, error))?;
-        call_options
-            .apply_raw_body_overlay(&mut body)
-            .map_err(|source| self.contextualize(operation, option_error(source)))?;
         let plan = self
-            .request_plan(body, false, &requirements)
+            .prepare_plan(request, &options, false)
             .map_err(|error| self.contextualize(operation, error))?;
         let response = self
             .runtime
@@ -179,32 +234,8 @@ impl LanguageModel for AnthropicCompatibleLanguageModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let mut call_options = self
-            .runtime
-            .merge_options_for(self, &options)
-            .map_err(|source| self.contextualize(operation, option_error(source)))?;
-        let requirements = self
-            .runtime
-            .profile
-            .request_policy()
-            .prepare(self.model_id(), &request, &mut call_options)
-            .map_err(|error| self.contextualize(operation, error))?;
-        let protocol_options = call_options.clone().into_protocol(true);
-        let mut body = encode_request_for_scope_with_resolver_and_rules(
-            &self.runtime.scope,
-            self.model_id(),
-            &request,
-            &protocol_options,
-            self.runtime.profile.annotation_resolver().as_ref(),
-            self.runtime.profile.encoding_rules(),
-        )
-        .map_err(Error::from)
-        .map_err(|error| self.contextualize(operation, error))?;
-        call_options
-            .apply_raw_body_overlay(&mut body)
-            .map_err(|source| self.contextualize(operation, option_error(source)))?;
         let plan = self
-            .request_plan(body, true, &requirements)
+            .prepare_plan(request, &options, true)
             .map_err(|error| self.contextualize(operation, error))?;
         let cancellation = options.cancellation().clone();
         let response = self

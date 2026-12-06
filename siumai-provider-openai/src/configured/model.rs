@@ -175,14 +175,14 @@ impl OpenAiResponsesModel {
         generate: bool,
     ) -> Result<PreparedOpenAiResponsesWebSocketCall, Error> {
         let operation = ModelOperation::Stream;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::Responses, options)
-            .map_err(|source| {
-                self.contextualize(operation, option_error(OpenAiApiMode::Responses, source))
-            })?;
-        let request = normalize_request(OpenAiApiMode::Responses, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::Responses,
+            request,
+            options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .encode_body(
                 scope,
@@ -209,14 +209,14 @@ impl OpenAiResponsesModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::Responses, &options)
-            .map_err(|source| {
-                self.contextualize(operation, option_error(OpenAiApiMode::Responses, source))
-            })?;
-        let request = normalize_request(OpenAiApiMode::Responses, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::Responses,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .background_body(&request, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -243,14 +243,14 @@ impl OpenAiResponsesModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::Responses, &options)
-            .map_err(|source| {
-                self.contextualize(operation, option_error(OpenAiApiMode::Responses, source))
-            })?;
-        let request = normalize_request(OpenAiApiMode::Responses, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::Responses,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .http_body(&request, false, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -283,14 +283,14 @@ impl OpenAiResponsesModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::Responses, &options)
-            .map_err(|source| {
-                self.contextualize(operation, option_error(OpenAiApiMode::Responses, source))
-            })?;
-        let request = normalize_request(OpenAiApiMode::Responses, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::Responses,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .http_body(&request, true, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -329,6 +329,10 @@ impl Model for OpenAiResponsesModel {
 
 #[async_trait]
 impl LanguageModel for OpenAiResponsesModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
@@ -423,6 +427,10 @@ impl Model for OpenAiChatCompletionsModel {
 
 #[async_trait]
 impl LanguageModel for OpenAiChatCompletionsModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
@@ -433,17 +441,14 @@ impl LanguageModel for OpenAiChatCompletionsModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::ChatCompletions, &options)
-            .map_err(|source| {
-                self.contextualize(
-                    operation,
-                    option_error(OpenAiApiMode::ChatCompletions, source),
-                )
-            })?;
-        let request = normalize_request(OpenAiApiMode::ChatCompletions, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::ChatCompletions,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .body(&request, false, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -475,17 +480,14 @@ impl LanguageModel for OpenAiChatCompletionsModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::ChatCompletions, &options)
-            .map_err(|source| {
-                self.contextualize(
-                    operation,
-                    option_error(OpenAiApiMode::ChatCompletions, source),
-                )
-            })?;
-        let request = normalize_request(OpenAiApiMode::ChatCompletions, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::ChatCompletions,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .body(&request, true, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -513,6 +515,23 @@ fn official_chat_dialect() -> ChatCompletionsDialect {
         .with_developer_role(true)
         .with_max_output_tokens_field(MaxOutputTokensField::MaxCompletionTokens)
         .with_stream_usage(true)
+}
+
+fn prepare_request(
+    runtime: &OpenAiRuntime,
+    model: &impl Model,
+    mode: OpenAiApiMode,
+    mut request: LanguageRequest,
+    call: &CallOptions,
+) -> Result<(LanguageRequest, OpenAiMergedOptions), Error> {
+    let merged = runtime
+        .merge_options_for(model, mode, call)
+        .map_err(|source| option_error(mode, source))?;
+    if call.tools_disabled() {
+        request.tools.clear();
+        request.tool_choice = None;
+    }
+    Ok((normalize_request(mode, request)?, merged))
 }
 
 fn normalize_request(
@@ -1075,6 +1094,32 @@ mod tests {
     }
 
     #[test]
+    fn unified_max_uses_the_same_wire_values_as_native_reasoning() {
+        let provider = provider();
+        let responses = provider.responses("private-reasoning-model").unwrap();
+        let chat = provider
+            .chat_completions("private-reasoning-model")
+            .unwrap();
+        let call = CallOptions::default();
+        let mut request = request();
+        request.generation.reasoning = Some(siumai_core::ReasoningEffort::Max);
+        let (normalized, merged) = prepare_request(
+            &responses.runtime,
+            &responses,
+            responses.api_mode(),
+            request.clone(),
+            &call,
+        )
+        .unwrap();
+        let body = responses.http_body(&normalized, false, merged).unwrap();
+        assert_eq!(body["reasoning"], json!({"effort": "max"}));
+        let (normalized, merged) =
+            prepare_request(&chat.runtime, &chat, chat.api_mode(), request, &call).unwrap();
+        let body = chat.body(&normalized, false, merged).unwrap();
+        assert_eq!(body["reasoning_effort"], "max");
+    }
+
+    #[test]
     fn prompt_cache_controls_are_not_filtered_by_model_identity() {
         let provider = provider();
 
@@ -1272,6 +1317,96 @@ mod tests {
 
         assert_eq!(responses.descriptor().protocol(), Some("openai.responses"));
         assert_eq!(chat.descriptor().protocol(), Some("openai"));
+    }
+
+    #[tokio::test]
+    async fn tool_suppression_removes_local_default_and_call_tools_in_both_modes() {
+        let server = MockServer::start().await;
+        for (target, response) in [
+            (
+                "/v1/responses",
+                json!({
+                    "id": "resp_suppressed",
+                    "model": GPT_5_6_SOL,
+                    "status": "completed",
+                    "output": [{"id": "msg_suppressed", "type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}]}]
+                }),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({
+                    "id": "chat_suppressed",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                }),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(target))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let provider = OpenAiProvider::builder(OpenAiCredential::unauthenticated())
+            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.uri())).unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("tool-suppression").unwrap(),
+            ))
+            .with_responses_defaults(OpenAiResponsesOptions {
+                parallel_tool_calls: Some(true),
+                ..OpenAiResponsesOptions::default().with_tool(OpenAiResponsesTool::web_search())
+            })
+            .with_chat_completions_defaults(OpenAiChatCompletionsOptions {
+                parallel_tool_calls: Some(true),
+                ..OpenAiChatCompletionsOptions::default()
+            })
+            .build()
+            .unwrap();
+        let request = request()
+            .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()])
+            .with_tool_choice(siumai_core::ToolChoice::Named {
+                name: "lookup".to_string(),
+            });
+        let responses = provider.responses(GPT_5_6_SOL).unwrap();
+        assert!(responses.supports_tool_suppression());
+        let options = CallOptions::default()
+            .with_tools_disabled(true)
+            .with_provider_options_for(
+                &responses,
+                &OpenAiResponsesOptions::default().with_function_tool_options(
+                    "lookup",
+                    OpenAiFunctionToolOptions::default().with_strict(true),
+                ),
+            )
+            .unwrap();
+        let response = responses.generate(request.clone(), options).await.unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
+
+        let chat = provider.chat_completions(GPT_5_6_SOL).unwrap();
+        assert!(chat.supports_tool_suppression());
+        let options = CallOptions::default()
+            .with_tools_disabled(true)
+            .with_raw_provider_options_for(
+                &chat,
+                json!({"web_search_options": {}, "tool_choice": "auto"}),
+            )
+            .unwrap();
+        let response = chat.generate(request, options).await.unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        for request in received {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            for field in [
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "web_search_options",
+            ] {
+                assert!(body.get(field).is_none(), "{field}");
+            }
+        }
     }
 
     #[tokio::test]

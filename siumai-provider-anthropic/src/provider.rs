@@ -174,17 +174,7 @@ impl AnthropicProviderBuilder {
         credential.validate()?;
         let mut builder = Self::new(credential);
         if let Some(base_url) = read_optional("ANTHROPIC_BASE_URL")? {
-            let endpoint = match EndpointConfig::local_explicit(&base_url) {
-                Ok(endpoint)
-                    if matches!(
-                        endpoint.audience().host(),
-                        "127.0.0.1" | "localhost" | "[::1]"
-                    ) =>
-                {
-                    endpoint
-                }
-                _ => EndpointConfig::public_custom(&base_url)?,
-            };
+            let endpoint = EndpointConfig::public_or_loopback(&base_url)?;
             builder = builder.with_endpoint(endpoint);
             let mut bytes = [0; 16];
             SysRng
@@ -405,6 +395,10 @@ impl Model for AnthropicLanguageModel {
 
 #[async_trait]
 impl LanguageModel for AnthropicLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
@@ -570,6 +564,35 @@ pub enum AnthropicConfigError {
 #[cfg(test)]
 mod environment_tests {
     use super::*;
+
+    #[test]
+    fn environment_checks_loopback_addresses_and_rejects_spoofed_authorities() {
+        let from_env = |url: &str| {
+            AnthropicProviderBuilder::from_env_with(|name| match name {
+                "ANTHROPIC_API_KEY" => Ok("offline-test-key".to_owned()),
+                "ANTHROPIC_BASE_URL" => Ok(url.to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+        };
+        assert!(
+            from_env("http://127.0.0.2:11434/v1")
+                .unwrap()
+                .build()
+                .is_ok()
+        );
+        assert!(matches!(
+            from_env("http://localhost.evil.test/v1"),
+            Err(AnthropicConfigError::Endpoint(
+                EndpointError::SchemeNotAllowed
+            ))
+        ));
+        assert!(matches!(
+            from_env("http://user:pass@127.0.0.1:11434/v1"),
+            Err(AnthropicConfigError::Endpoint(
+                EndpointError::UserInfoNotAllowed
+            ))
+        ));
+    }
 
     #[test]
     fn environment_requires_a_nonempty_key_and_accepts_a_custom_base() {

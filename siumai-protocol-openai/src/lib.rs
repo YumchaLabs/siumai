@@ -4,6 +4,7 @@
 #![deny(unsafe_code)]
 
 mod prompt_cache;
+mod usage;
 
 pub use prompt_cache::{
     NoPromptCacheAnnotations, PromptCacheAnnotationResolver, PromptCacheNodeOptions,

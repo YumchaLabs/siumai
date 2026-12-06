@@ -9,8 +9,8 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind, LanguageRequest, MediaData,
-    Message, MessageRole, ModelId, OpaqueProviderItem, ProviderScope, ReasoningEffort,
-    StructuredOutputSpec, ToolChoice, ToolOutcome, ToolResult,
+    Message, MessageRole, ModelId, OpaqueProviderItem, ProviderScope, StructuredOutputSpec,
+    ToolChoice, ToolOutcome, ToolResult,
 };
 
 use crate::{NoPromptCacheAnnotations, PromptCacheAnnotationResolver};
@@ -360,25 +360,6 @@ pub fn encode_request_with_options_and_resolver(
     );
     insert_optional_f64(&mut body, "temperature", request.generation.temperature)?;
     insert_optional_f64(&mut body, "top_p", request.generation.top_p)?;
-    if let Some(reasoning) = request.generation.reasoning
-        && !options.extra.contains_key("reasoning")
-    {
-        let effort = match reasoning {
-            ReasoningEffort::None
-            | ReasoningEffort::Minimal
-            | ReasoningEffort::Low
-            | ReasoningEffort::Medium
-            | ReasoningEffort::High
-            | ReasoningEffort::XHigh => reasoning.as_str(),
-            _ => {
-                return Err(Error::unsupported(
-                    "OpenAI Responses does not define a `max` reasoning effort; use `xhigh` or typed provider options",
-                ));
-            }
-        };
-        body.insert("reasoning".to_string(), json!({ "effort": effort }));
-    }
-
     let mut tools = Vec::new();
     let mut namespace_indexes = BTreeMap::<String, (String, usize)>::new();
     for tool in &request.tools {
@@ -495,6 +476,26 @@ pub fn encode_request_with_options_and_resolver(
             continue;
         }
         body.insert(key.clone(), value.clone());
+    }
+    if let Some(effort) = request.generation.reasoning {
+        let reasoning = body
+            .entry("reasoning")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if reasoning.is_null() {
+            *reasoning = Value::Object(Map::new());
+        }
+        let reasoning = reasoning.as_object_mut().ok_or_else(|| {
+            Error::invalid_input("OpenAI Responses reasoning options must be a JSON object")
+        })?;
+        if reasoning
+            .get("effort")
+            .is_some_and(|native| native.as_str() != Some(effort.as_str()))
+        {
+            return Err(Error::invalid_input(
+                "OpenAI Responses reasoning.effort conflicts with the unified reasoning effort",
+            ));
+        }
+        reasoning.insert("effort".to_string(), Value::from(effort.as_str()));
     }
     Ok(Value::Object(body))
 }

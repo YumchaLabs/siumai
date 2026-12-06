@@ -1,7 +1,7 @@
 //! Ollama's OpenAI-compatible Chat Completions preset.
 
 use secrecy::{ExposeSecret, SecretString};
-use siumai_transport::EndpointError;
+use siumai_transport::{EndpointError, ProviderHttpTransportSettings};
 use url::Url;
 
 use crate::OpenAiCompatibleProvider;
@@ -38,6 +38,7 @@ impl OllamaProvider {
 pub struct OllamaProviderBuilder {
     base_url: Option<SecretString>,
     api_key: Option<SecretString>,
+    http_transport_settings: ProviderHttpTransportSettings,
 }
 
 impl OllamaProviderBuilder {
@@ -52,6 +53,7 @@ impl OllamaProviderBuilder {
         Ok(Self {
             base_url: base_url.map(SecretString::from),
             api_key: optional_env(ENV_API_KEY)?.map(SecretString::from),
+            ..Self::default()
         })
     }
 
@@ -67,13 +69,20 @@ impl OllamaProviderBuilder {
         self
     }
 
+    /// Apply settings to the provider's shared stateless HTTP transport.
+    pub fn with_http_transport_settings(mut self, settings: ProviderHttpTransportSettings) -> Self {
+        self.http_transport_settings = settings;
+        self
+    }
+
     /// Construct the configured provider without contacting Ollama.
     pub fn build(self) -> Result<OllamaProvider, PresetConfigError> {
         let base_url = self
             .base_url
             .as_ref()
             .map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
-        let mut builder = OpenAiCompatibleProvider::custom("ollama", base_url)?;
+        let mut builder = OpenAiCompatibleProvider::custom("ollama", base_url)?
+            .with_http_transport_settings(self.http_transport_settings);
         if let Some(key) = self.api_key {
             builder = builder.with_api_key(key.expose_secret());
         }
@@ -82,14 +91,23 @@ impl OllamaProviderBuilder {
 }
 
 fn compatible_host_url(host: String) -> Result<String, EndpointError> {
-    let has_scheme = host.contains("://");
+    let host = host.trim();
+    let has_scheme = host
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '\\', '?', '#']));
+    let authority = host.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host_and_port = authority.rsplit('@').next().unwrap_or_default();
+    // Url::parse drops explicit default ports. A bracketed IPv6 host on its own ends in ']'.
+    let has_port = host_and_port
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.is_empty() && !port.ends_with(']'));
     let host = if has_scheme {
-        host
+        host.to_owned()
     } else {
         format!("http://{host}")
     };
     let mut url = Url::parse(&host).map_err(|_| EndpointError::InvalidUrl)?;
-    if !has_scheme && url.port().is_none() {
+    if !has_scheme && !has_port && url.port().is_none() {
         url.set_port(Some(11434))
             .map_err(|_| EndpointError::InvalidUrl)?;
     }
@@ -108,6 +126,11 @@ mod tests {
     fn ollama_host_accepts_authority_and_url_without_duplicating_v1() {
         for (host, expected) in [
             ("localhost", "http://localhost:11434/v1"),
+            ("[::1]", "http://[::1]:11434/v1"),
+            ("localhost:80", "http://localhost/v1"),
+            ("127.0.0.1:80", "http://127.0.0.1/v1"),
+            ("[::1]:80", "http://[::1]/v1"),
+            ("localhost:80/prefix", "http://localhost/prefix/v1"),
             ("[::1]:8000", "http://[::1]:8000/v1"),
             (
                 "https://relay.example/ollama/",

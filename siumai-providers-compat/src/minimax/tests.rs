@@ -592,7 +592,7 @@ async fn messages_is_recommended_and_uses_minimax_dialect_controls() {
 }
 
 #[tokio::test]
-async fn messages_rejects_forged_anthropic_controls_before_transport() {
+async fn messages_rejects_unverified_anthropic_controls_before_transport() {
     let server = MockServer::start().await;
     let options = ForgedMinimaxMessagesOptions {
         task_budget: json!({"total": 20_000}),
@@ -609,6 +609,15 @@ async fn messages_rejects_forged_anthropic_controls_before_transport() {
         .expect_err("Anthropic-only controls must fail closed");
 
     assert_eq!(error.kind(), ErrorKind::Unsupported);
+
+    let mut request = text_request("hello");
+    request.generation.reasoning = Some(siumai_core::ReasoningEffort::High);
+    let error = model
+        .generate(request, CallOptions::default())
+        .await
+        .expect_err("unified reasoning must obey the Messages output effort policy");
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.error().message().contains("output effort"));
     assert!(
         server
             .received_requests()

@@ -457,6 +457,76 @@ async fn anthropic_tool_annotations_project_wire_and_beta_contracts() {
         .expect("Anthropic tool request");
 }
 
+#[tokio::test]
+async fn tool_suppression_removes_hosted_tools_mcp_defaults_and_raw_options() {
+    use siumai_protocol_anthropic::messages::{
+        AnthropicToolReference, ContainerSkill, MessagesContainer, MidConversationToolChange,
+    };
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_json(json!({
+            "model": "future-model",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            "stream": false
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            "future-model",
+            "msg_suppressed",
+            "ok",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let defaults = AnthropicMessagesOptions::default()
+        .with_mcp_servers([crate::McpServer::new("docs", "https://mcp.example.test/sse").unwrap()])
+        .with_container(
+            MessagesContainer::configured()
+                .with_skill(ContainerSkill::anthropic("xlsx").unwrap())
+                .unwrap(),
+        );
+    let provider = AnthropicProvider::builder(AnthropicCredential::unauthenticated())
+        .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.uri())).unwrap())
+        .with_replay_domain(ReplayDomain::custom(
+            ReplayDomainId::new("tool-suppression").unwrap(),
+        ))
+        .with_default_options(defaults)
+        .build()
+        .unwrap();
+    let model = provider.language("future-model").unwrap();
+    assert!(model.supports_tool_suppression());
+    let hosted = AnthropicToolOptions::for_tool(AnthropicTool::advisor_20260301(
+        AdvisorToolOptions::new("claude-sonnet-5").unwrap(),
+    ))
+    .into_tool_spec()
+    .unwrap();
+    let local = ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap();
+    let mut request = request("hello", 64)
+        .with_tools([local, hosted])
+        .with_tool_choice(siumai_core::ToolChoice::Named {
+            name: "lookup".to_string(),
+        });
+    let change = MidConversationToolChange::add(AnthropicToolReference::tool("lookup").unwrap());
+    request.messages.push(Message::new(
+        MessageRole::System,
+        [AnthropicContentOptions::tool_change_part(change).unwrap()],
+    ));
+    let options = CallOptions::default()
+        .with_tools_disabled(true)
+        .with_raw_provider_options_for(
+            &model,
+            json!({"web_search": {"enabled": true}, "tool_choice": {"type": "auto"}}),
+        )
+        .unwrap();
+    let response = model.generate(request, options).await.unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("ok"));
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    assert!(!received[0].headers.contains_key("anthropic-beta"));
+}
+
 fn response(model: &str, id: &str, text: &str) -> serde_json::Value {
     json!({
         "id": id,

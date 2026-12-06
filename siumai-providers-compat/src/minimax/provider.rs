@@ -686,6 +686,10 @@ impl Model for MinimaxLanguageModel {
 
 #[async_trait]
 impl LanguageModel for MinimaxLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,

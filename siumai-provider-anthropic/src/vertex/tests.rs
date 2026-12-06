@@ -710,6 +710,39 @@ fn request_policy_preserves_structural_and_exact_model_restrictions() {
 }
 
 #[tokio::test]
+async fn unified_reasoning_is_rejected_by_the_same_vertex_model_policy_as_native_effort() {
+    use super::options::GoogleVertexAnthropicMessagesOptions;
+    use siumai_core::{GenerationConfig, ReasoningEffort};
+
+    let server = MockServer::start().await;
+    let provider = local_provider(&server, Arc::new(NoAuth));
+    let model = provider.language("claude-haiku-4-5@20251001").unwrap();
+    let native = GoogleVertexAnthropicMessagesOptions::new().with_output_effort(OutputEffort::High);
+    let native_call = CallOptions::default()
+        .with_provider_options_for(&model, &native)
+        .unwrap();
+    let native_error = model
+        .generate(request("hello", 64), native_call)
+        .await
+        .unwrap_err();
+    let mut unified = request("hello", 64);
+    unified.generation = GenerationConfig::default()
+        .with_max_output_tokens(64)
+        .with_reasoning(ReasoningEffort::High);
+    let unified_error = model
+        .generate(unified, CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(native_error.error().kind(), ErrorKind::InvalidInput);
+    assert_eq!(unified_error.error().kind(), native_error.error().kind());
+    assert_eq!(
+        unified_error.error().message(),
+        native_error.error().message()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn future_model_projects_one_hour_cache_at_message_content_and_tool_targets() {
     const FUTURE_MODEL: &str = "claude-private-2030";
 
