@@ -6,6 +6,7 @@
 
 mod approval;
 mod binding;
+mod dispatch;
 mod execution;
 
 pub use approval::{
@@ -19,10 +20,12 @@ pub use binding::{
 pub(crate) use binding::{
     PreparedVisibleToolCatalog, VisibleToolCatalogError, prepare_visible_tool_catalog,
 };
+pub(crate) use dispatch::{Delegation, ToolDispatch};
 pub(crate) use execution::AuthorizedToolCall;
 pub use execution::{
-    ApprovalPolicy, EffectCertainty, RecoveryPolicy, ToolArgumentError, ToolArgumentValidator,
-    ToolConcurrency, ToolEffect, ToolExecutionAttempt, ToolExecutionError, ToolExecutionFuture,
-    ToolExecutionRequest, ToolExecutor, ToolIdempotencyKey, ToolIdempotencyKeyError,
-    ToolIdempotencyKeyProvider, ToolOutputSerializationError,
+    ApprovalPolicy, EffectCertainty, IndeterminateDelegationError, RecoveryPolicy,
+    ToolArgumentError, ToolArgumentValidator, ToolConcurrency, ToolEffect, ToolExecutionAttempt,
+    ToolExecutionError, ToolExecutionFuture, ToolExecutionRequest, ToolExecutor,
+    ToolIdempotencyKey, ToolIdempotencyKeyError, ToolIdempotencyKeyProvider,
+    ToolOutputSerializationError,
 };

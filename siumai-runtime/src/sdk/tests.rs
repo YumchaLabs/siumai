@@ -756,6 +756,7 @@ async fn repair_uses_the_submitted_final_step_history_and_model() {
         ));
         let replacement = Arc::clone(&final_model);
         let deadline = Instant::now() + Duration::from_secs(5);
+        let finished_steps = Arc::new(Mutex::new(Vec::new()));
         let result = run_text(
             generate_text(Arc::clone(&first))
                 .system("Original instructions")
@@ -772,12 +773,17 @@ async fn repair_uses_the_submitted_final_step_history_and_model() {
                         PrepareStepResult::new()
                     }
                 })
+                .on_step_finish({
+                    let finished_steps = finished_steps.clone();
+                    move |record| finished_steps.lock().unwrap().push(record.clone())
+                })
                 .output(Output::json().repair_once()),
             streaming,
         )
         .await
         .unwrap();
         assert!(result.was_repaired());
+        assert_eq!(*finished_steps.lock().unwrap(), result.steps());
         assert_eq!(first.recorded_requests().len(), 1);
         let requests = final_model.recorded_requests();
         assert_eq!(requests.len(), 2);
@@ -1119,6 +1125,7 @@ async fn interrupting_an_authorized_tool_before_dispatch_has_no_indeterminate_ef
             None,
             permit,
             false,
+            &Delegation::root(1, 0),
         )
         .await
         .unwrap_err();
@@ -1225,6 +1232,7 @@ async fn typed_tool_serialization_error_retains_only_explicit_sensitive_detail()
     let tool = Tool::typed("write", "Write an entry", |_: CityArg| async {
         Ok::<_, std::convert::Infallible>(UnserializableToolOutput)
     });
+    let fingerprint = tool.as_binding().unwrap().identity().fingerprint.clone();
     let model = MockLanguageModel::new(
         "test",
         vec![tool_call_response(vec![local_call("call", "write")]).into()],
@@ -1234,10 +1242,18 @@ async fn typed_tool_serialization_error_retains_only_explicit_sensitive_detail()
         .tool(tool)
         .await
         .unwrap_err();
+    assert_indeterminate_effect(
+        &error,
+        "call",
+        &fingerprint,
+        "tool effect is indeterminate after executor failure",
+    );
     let source = error
         .sensitive_source()
         .unwrap()
         .expose()
+        .source()
+        .unwrap()
         .downcast_ref::<crate::tool::ToolExecutionError>()
         .unwrap();
     assert_eq!(source.effect_certainty(), EffectCertainty::Indeterminate);
@@ -2202,6 +2218,79 @@ async fn smooth_view_paces_text_without_changing_the_result_or_chunk_observer() 
     assert_eq!(*deltas.lock().unwrap(), ["hel", "lo 中", "文"]);
 }
 
+#[tokio::test]
+async fn smooth_view_stops_immediately_when_cancelled_during_pacing() {
+    for step_cancellation in [false, true] {
+        let model = MockLanguageModel::new(
+            "test",
+            vec![ScriptedStep {
+                response: text_response("ab", 1, 1),
+                chunks: vec!["ab".into()],
+                usage: vec![],
+            }],
+        );
+        let cancellation = Cancellation::new();
+        let call = stream_text(model).prompt("go");
+        let mut active = if step_cancellation {
+            call.prepare_step({
+                let cancellation = cancellation.clone();
+                move |_| {
+                    PrepareStepResult::new().with_call_options(
+                        CallOptions::default().with_cancellation(cancellation.clone()),
+                    )
+                }
+            })
+        } else {
+            call.cancellation(cancellation.clone())
+        }
+        .await
+        .unwrap();
+        let mut smooth =
+            Box::pin(active.smooth_text_stream(
+                SmoothStreamOptions::char().with_delay(Duration::from_secs(60)),
+            ));
+        let mut next = Box::pin(smooth.next());
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        cancellation.cancel();
+        assert!(watchdog(next).await.is_none());
+        drop(smooth);
+        assert_eq!(
+            active.finish().await.unwrap_err().kind(),
+            ErrorKind::Cancelled
+        );
+    }
+}
+
+#[tokio::test]
+async fn early_drop_of_smooth_views_preserves_unemitted_text() {
+    use futures::TryStreamExt;
+
+    let model = MockLanguageModel::new(
+        "test",
+        vec![ScriptedStep {
+            response: text_response("hi 世界\nnext", 1, 1),
+            chunks: vec!["hi 世界".into(), "\nnext".into()],
+            usage: vec![],
+        }],
+    );
+    let mut active = stream_text(model).prompt("go").await.unwrap();
+    {
+        let mut smooth = Box::pin(active.smooth_text_stream(SmoothStreamOptions::word()));
+        assert_eq!(smooth.next().await.unwrap().unwrap(), "hi ");
+    }
+    {
+        let mut smooth =
+            Box::pin(active.smooth_text_stream(
+                SmoothStreamOptions::line().with_delay(Duration::from_secs(60)),
+            ));
+        let mut next = Box::pin(smooth.next());
+        assert!(futures::poll!(next.as_mut()).is_pending());
+    }
+    let remaining: Vec<_> = active.text_stream().try_collect().await.unwrap();
+    assert_eq!(remaining.concat(), "世界\nnext");
+    assert_eq!(active.finish().await.unwrap().text(), "hi 世界\nnext");
+}
+
 #[test]
 fn stop_conditions_compose_and_keep_a_finite_cap() {
     let mut step = StepSummary {
@@ -2220,10 +2309,14 @@ fn stop_conditions_compose_and_keep_a_finite_cap() {
     step.has_tool_calls = false;
     step.tool_calls.clear();
     assert!(condition.should_stop(&step, 29));
-    assert_eq!(condition.hard_step_cap(), DEFAULT_MAX_STEPS);
+    assert_eq!(condition.hard_step_cap(), 2);
     assert_eq!(
         StopWhen::all([StopWhen::step_count(3), StopWhen::step_count(5)]).hard_step_cap(),
-        5
+        3
+    );
+    assert_eq!(
+        StopWhen::all([StopWhen::token_budget(1000), StopWhen::no_tool_calls()]).hard_step_cap(),
+        20
     );
     assert_eq!(StopWhen::all([]).hard_step_cap(), 1);
     assert!(StopWhen::all([]).should_stop(&step, 0));
@@ -2262,7 +2355,7 @@ async fn token_budget_counts_reported_totals_across_steps_with_unknown_usage() {
                 .prompt("look up values")
                 .tool(counting_tool("lookup", &Arc::new(AtomicUsize::new(0))))
                 .stop_when(StopWhen::all([
-                    StopWhen::step_count(2),
+                    StopWhen::custom(|step| step.steps_completed >= 2),
                     StopWhen::token_budget(30),
                 ])),
             streaming,

@@ -10,8 +10,8 @@ use futures::stream::FuturesUnordered;
 use siumai_core::{Cancellation, Error, ErrorKind, ToolOutcome, ToolResult};
 
 use crate::tool::{
-    AuthorizedToolCall, EffectCertainty, ToolConcurrency, ToolEffect, ToolExecutionError,
-    ToolExecutionRequest,
+    AuthorizedToolCall, Delegation, EffectCertainty, ToolConcurrency, ToolEffect,
+    ToolExecutionError, ToolExecutionRequest,
 };
 use crate::tool_loop::{ToolOutcomeAction, ToolOutcomePolicy};
 use crate::{IndeterminateEffect, RunBudget, RunReport, RunTimeoutKind};
@@ -41,6 +41,7 @@ pub(super) struct ToolDispatchContext<'a> {
     pub(super) cancellation: &'a Cancellation,
     pub(super) total_deadline: Instant,
     pub(super) outcome_policy: ToolOutcomePolicy,
+    pub(super) delegation: &'a Delegation,
 }
 
 pub(super) struct ToolDispatchOutcome {
@@ -170,8 +171,16 @@ impl ToolDispatchContext<'_> {
                 let cancellation = self.cancellation.clone();
                 let total_deadline = self.total_deadline;
                 let tool_timeout = self.budget_limits.timeouts().tool();
+                let delegation = self.delegation.clone();
                 active.push(Box::pin(async move {
-                    await_tool_attempt(request, cancellation, total_deadline, tool_timeout).await
+                    await_tool_attempt(
+                        request,
+                        cancellation,
+                        total_deadline,
+                        tool_timeout,
+                        delegation,
+                    )
+                    .await
                 }));
             }
 
@@ -216,6 +225,7 @@ impl ToolDispatchContext<'_> {
             self.cancellation.clone(),
             self.total_deadline,
             self.budget_limits.timeouts().tool(),
+            self.delegation.clone(),
         )
         .await
     }
@@ -228,6 +238,13 @@ impl ToolDispatchContext<'_> {
 
         let result = match attempt.outcome {
             ToolAttemptOutcome::Completed(Ok(result)) => result,
+            ToolAttemptOutcome::Completed(Err(ToolExecutionError::IndeterminateDelegation {
+                source,
+            })) => {
+                return ExecutionProgress::stopped(ToolDispatchStop::Indeterminate(
+                    source.into_effect(),
+                ));
+            }
             ToolAttemptOutcome::Completed(Err(error)) => {
                 if error.effect_certainty() == EffectCertainty::Indeterminate
                     && effect == ToolEffect::SideEffecting
@@ -247,30 +264,7 @@ impl ToolDispatchContext<'_> {
                     outcome: execution_error_outcome(error),
                 }
             }
-            ToolAttemptOutcome::TimedOut(kind) => {
-                if effect == ToolEffect::SideEffecting {
-                    return ExecutionProgress::stopped(ToolDispatchStop::Indeterminate(
-                        IndeterminateEffect {
-                            call_id,
-                            binding_fingerprint,
-                            reason: "tool execution timed out after dispatch".to_string(),
-                        },
-                    ));
-                }
-                return ExecutionProgress::stopped(ToolDispatchStop::TimedOut(kind));
-            }
-            ToolAttemptOutcome::Cancelled => {
-                if effect == ToolEffect::SideEffecting {
-                    return ExecutionProgress::stopped(ToolDispatchStop::Indeterminate(
-                        IndeterminateEffect {
-                            call_id,
-                            binding_fingerprint,
-                            reason: "tool execution was cancelled after dispatch".to_string(),
-                        },
-                    ));
-                }
-                return ExecutionProgress::stopped(ToolDispatchStop::Cancelled);
-            }
+            ToolAttemptOutcome::Stopped(stop) => return ExecutionProgress::stopped(stop),
         };
 
         let result_bytes = match serde_json::to_vec(&result) {
@@ -363,8 +357,7 @@ struct ToolAttempt {
 
 enum ToolAttemptOutcome {
     Completed(Result<ToolResult, ToolExecutionError>),
-    TimedOut(RunTimeoutKind),
-    Cancelled,
+    Stopped(ToolDispatchStop),
 }
 
 struct ExecutionProgress {
@@ -386,17 +379,37 @@ async fn await_tool_attempt(
     cancellation: Cancellation,
     total_deadline: Instant,
     tool_timeout: std::time::Duration,
+    delegation: Delegation,
 ) -> ToolAttempt {
     let tool_deadline = checked_deadline(Instant::now(), tool_timeout);
     let (deadline, kind) = classify_deadline(total_deadline, tool_deadline, RunTimeoutKind::Tool);
     let IndexedAuthorizedCall { ordinal, call } = request;
     let frozen_request = call.request().clone();
-    let outcome = match wait_for(call.dispatch(&cancellation), &cancellation, deadline, kind).await
+    let dispatch = delegation.start_attempt(&frozen_request, Some(deadline), None);
+    let outcome = match wait_for(
+        call.dispatch(&cancellation, &delegation, &dispatch),
+        &cancellation,
+        deadline,
+        kind,
+    )
+    .await
     {
         WaitResult::Ready(result) => ToolAttemptOutcome::Completed(result),
-        WaitResult::TimedOut(kind) => ToolAttemptOutcome::TimedOut(kind),
-        WaitResult::Cancelled => ToolAttemptOutcome::Cancelled,
+        WaitResult::TimedOut(kind) => ToolAttemptOutcome::Stopped(
+            dispatch
+                .interrupt("tool execution timed out after dispatch")
+                .map_or(
+                    ToolDispatchStop::TimedOut(kind),
+                    ToolDispatchStop::Indeterminate,
+                ),
+        ),
+        WaitResult::Cancelled => ToolAttemptOutcome::Stopped(
+            dispatch
+                .interrupt("tool execution was cancelled after dispatch")
+                .map_or(ToolDispatchStop::Cancelled, ToolDispatchStop::Indeterminate),
+        ),
     };
+    delegation.finish_attempt(&dispatch);
     ToolAttempt {
         ordinal,
         request: frozen_request,

@@ -11,10 +11,12 @@ use siumai_core::{
 };
 use thiserror::Error;
 
+use crate::IndeterminateEffect;
 use crate::call::CancelOnDrop;
 
 use super::binding::ToolBinding;
 use super::binding::canonical_arguments_digest;
+use super::dispatch::{Delegation, ToolDispatch};
 
 /// Whether a tool can change state outside the runtime.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -221,6 +223,7 @@ pub struct ToolExecutionRequest {
     recovery_policy: RecoveryPolicy,
     attempt: ToolExecutionAttempt,
     cancellation: Option<Cancellation>,
+    delegation: Option<(Delegation, ToolDispatch)>,
 }
 
 impl std::fmt::Debug for ToolExecutionRequest {
@@ -258,6 +261,7 @@ impl ToolExecutionRequest {
             recovery_policy,
             attempt: ToolExecutionAttempt::INITIAL,
             cancellation: None,
+            delegation: None,
         })
     }
 
@@ -319,6 +323,10 @@ impl ToolExecutionRequest {
 
     pub(crate) fn cancellation(&self) -> Cancellation {
         self.cancellation.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn delegation(&self) -> Option<&(Delegation, ToolDispatch)> {
+        self.delegation.as_ref()
     }
 
     /// Return whether this exact frozen request may be retried under the
@@ -431,10 +439,14 @@ impl AuthorizedToolCall {
     pub(crate) async fn dispatch(
         self,
         parent_cancellation: &Cancellation,
+        delegation: &Delegation,
+        dispatch: &ToolDispatch,
     ) -> Result<ToolResult, ToolExecutionError> {
         let Self { mut request, .. } = self;
         let cancellation = CancelOnDrop(parent_cancellation.child());
         request.cancellation = Some(cancellation.0.clone());
+        request.delegation = Some((delegation.clone(), dispatch.clone()));
+        dispatch.started();
         let outcome = request.binding.execute(&request).await?;
         Ok(ToolResult {
             call_id: request.call_id().to_owned(),
@@ -478,6 +490,46 @@ impl PartialEq for ToolOutputSerializationError {
 
 impl Eq for ToolOutputSerializationError {}
 
+/// Host evidence and the original SDK error from a delegated tool interruption.
+#[derive(Clone, Error)]
+#[error("delegated agent reported an indeterminate tool effect")]
+pub struct IndeterminateDelegationError {
+    effect: IndeterminateEffect,
+    #[source]
+    cause: Arc<siumai_core::Error>,
+}
+
+impl IndeterminateDelegationError {
+    pub fn effect(&self) -> &IndeterminateEffect {
+        &self.effect
+    }
+
+    /// Inspect the original child error in trusted code.
+    pub fn expose(&self) -> &siumai_core::Error {
+        &self.cause
+    }
+
+    pub(crate) fn into_effect(self) -> IndeterminateEffect {
+        self.effect
+    }
+}
+
+impl fmt::Debug for IndeterminateDelegationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IndeterminateDelegationError")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for IndeterminateDelegationError {
+    fn eq(&self, other: &Self) -> bool {
+        self.effect == other.effect && Arc::ptr_eq(&self.cause, &other.cause)
+    }
+}
+
+impl Eq for IndeterminateDelegationError {}
+
 /// Failure to resolve, validate, or dispatch a local tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -506,11 +558,30 @@ pub enum ToolExecutionError {
         retryable: bool,
         certainty: EffectCertainty,
     },
+    /// A delegated agent reported an interrupted side effect. The source is host evidence.
+    #[non_exhaustive]
+    #[error("delegated agent reported an indeterminate tool effect")]
+    IndeterminateDelegation {
+        #[source]
+        source: IndeterminateDelegationError,
+    },
     #[error("{0}")]
     OutputSerializationFailed(#[source] ToolOutputSerializationError),
 }
 
 impl ToolExecutionError {
+    pub(crate) fn indeterminate_delegation(
+        effect: IndeterminateEffect,
+        cause: siumai_core::Error,
+    ) -> Self {
+        Self::IndeterminateDelegation {
+            source: IndeterminateDelegationError {
+                effect,
+                cause: Arc::new(cause),
+            },
+        }
+    }
+
     pub fn executor_failed(
         tool: impl Into<String>,
         message: impl Into<String>,
@@ -533,7 +604,9 @@ impl ToolExecutionError {
     pub fn effect_certainty(&self) -> EffectCertainty {
         match self {
             Self::ExecutorFailed { certainty, .. } => *certainty,
-            Self::OutputSerializationFailed(_) => EffectCertainty::Indeterminate,
+            Self::IndeterminateDelegation { .. } | Self::OutputSerializationFailed(_) => {
+                EffectCertainty::Indeterminate
+            }
             _ => EffectCertainty::NotDispatched,
         }
     }

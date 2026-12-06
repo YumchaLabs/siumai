@@ -2,16 +2,51 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
-use siumai_core::{Error, ErrorKind, Message, MessageRole};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::error::Category;
+use siumai_core::{ContentPart, Error, ErrorKind, MediaData, Message, MessageRole};
 
-use crate::{Agent, GenerateTextResult, ModelSource, generate_text};
+use crate::{Agent, GenerateTextResult, ModelSource, ModelTarget, generate_text};
+
+const DEFAULT_MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_MESSAGES: usize = 2_048;
+
+/// A conversation snapshot error with input-independent diagnostics.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConversationError {
+    #[error("conversation contains URL-backed media")]
+    MediaUrls,
+    #[error("conversation JSON exceeds the {maximum}-byte limit")]
+    JsonTooLarge { maximum: usize },
+    #[error("conversation contains more than {maximum} messages")]
+    TooManyMessages { maximum: usize },
+    #[error("conversation JSON {kind:?} error at line {line}, column {column}")]
+    Json {
+        kind: Category,
+        line: usize,
+        column: usize,
+    },
+}
+
+impl ConversationError {
+    fn json(error: serde_json::Error) -> Self {
+        Self::Json {
+            kind: error.classify(),
+            line: error.line(),
+            column: error.column(),
+        }
+    }
+}
 
 /// Mutable history for a multi-turn conversation.
 ///
 /// Sending a turn updates the stored history only after generation succeeds. The history
-/// includes the assistant and tool messages produced by the runtime. JSON serialization
-/// includes the message contents.
+/// includes the assistant and tool messages produced by the runtime. Strict history projection
+/// checks replay provenance before submitting history. Snapshots include message contents and omit
+/// the in-memory source target. Imported provider-opaque history therefore requires a known
+/// source before it can be replayed. Serialization rejects URL-backed media by default.
 ///
 /// ```no_run
 /// use siumai_runtime::{Agent, Conversation};
@@ -24,9 +59,24 @@ use crate::{Agent, GenerateTextResult, ModelSource, generate_text};
 ///     Ok(())
 /// }
 /// ```
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Conversation {
     messages: Vec<Message>,
+    #[serde(skip)]
+    source: Option<ModelTarget>,
+}
+
+#[derive(Serialize)]
+#[serde(rename = "Conversation")]
+struct Snapshot<'a> {
+    messages: &'a [Message],
+}
+
+impl Serialize for Conversation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.check_media_urls().map_err(serde::ser::Error::custom)?;
+        self.snapshot().serialize(serializer)
+    }
 }
 
 impl fmt::Debug for Conversation {
@@ -51,7 +101,10 @@ impl Conversation {
 
     /// Start a conversation with existing history in chronological order.
     pub fn from_messages(messages: Vec<Message>) -> Self {
-        Self { messages }
+        Self {
+            messages,
+            source: None,
+        }
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -73,6 +126,7 @@ impl Conversation {
     /// Remove all messages.
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.source = None;
     }
 
     /// Append one canonical message to the history.
@@ -91,7 +145,8 @@ impl Conversation {
     }
 
     /// Keep at most `max_messages` messages, prioritizing leading system and developer
-    /// messages and then the most recent messages. The limit is applied per message.
+    /// messages and then the most recent messages. If an assistant tool-call message and its
+    /// consecutive tool-result messages would straddle the boundary, drop the entire group.
     pub fn truncate(&mut self, max_messages: usize) {
         let remove = self.len().saturating_sub(max_messages);
         if remove > 0 {
@@ -103,18 +158,66 @@ impl Conversation {
                     matches!(message.role(), MessageRole::System | MessageRole::Developer)
                 })
                 .count();
-            self.messages.drain(prefix..prefix + remove);
+            let suffix = prefix + remove;
+            let end = suffix
+                + self.messages[suffix..]
+                    .iter()
+                    .take_while(|message| message.role() == MessageRole::Tool)
+                    .count();
+            self.messages.drain(prefix..end);
+        }
+        if self.is_empty() {
+            self.source = None;
         }
     }
 
-    /// Serialize the entire message history to JSON.
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(self)
+    /// Truncate using the same instruction priority and tool-group boundaries as [`Self::truncate`].
+    pub fn truncate_keep_system(&mut self, max_messages: usize) {
+        self.truncate(max_messages);
     }
 
-    /// Deserialize a conversation previously serialized with [`Self::to_json`].
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+    /// Serialize the entire message history to JSON, rejecting all URL-backed media.
+    pub fn to_json(&self) -> Result<String, ConversationError> {
+        self.check_media_urls()?;
+        self.to_json_allowing_media_urls()
+    }
+
+    /// Serialize the history with media URLs verbatim. Use only with URLs safe to persist.
+    /// Signed URLs may grant access to private media and should be replaced before opting in.
+    pub fn to_json_allowing_media_urls(&self) -> Result<String, ConversationError> {
+        serde_json::to_string(&self.snapshot()).map_err(ConversationError::json)
+    }
+
+    /// Deserialize a conversation of at most 4 MiB and 2,048 messages.
+    pub fn from_json(json: &str) -> Result<Self, ConversationError> {
+        Self::from_json_with_limits(json, DEFAULT_MAX_JSON_BYTES, DEFAULT_MAX_MESSAGES)
+    }
+
+    /// Deserialize with caller-supplied encoded byte and message count limits.
+    pub fn from_json_with_limits(
+        json: &str,
+        max_bytes: usize,
+        max_messages: usize,
+    ) -> Result<Self, ConversationError> {
+        if json.len() > max_bytes {
+            return Err(ConversationError::JsonTooLarge { maximum: max_bytes });
+        }
+        let mut deserializer = serde_json::Deserializer::from_str(json);
+        let mut reader = SnapshotReader {
+            max_messages,
+            exceeded: false,
+        };
+        let messages = reader.deserialize(&mut deserializer).map_err(|error| {
+            if reader.exceeded {
+                ConversationError::TooManyMessages {
+                    maximum: max_messages,
+                }
+            } else {
+                ConversationError::json(error)
+            }
+        })?;
+        deserializer.end().map_err(ConversationError::json)?;
+        Ok(Self::from_messages(messages))
     }
 
     /// Send a user text message with the stored history and commit the successful turn.
@@ -125,6 +228,7 @@ impl Conversation {
     ) -> Result<GenerateTextResult<String>, Error> {
         let result = generate_text(model)
             .messages(self.next_messages(Message::user(user_message)))
+            .with_conversation_history(self.source.clone())
             .await?;
         self.commit_turn(0, result)
     }
@@ -148,7 +252,10 @@ impl Conversation {
         agent: &Agent,
         message: Message,
     ) -> Result<GenerateTextResult<String>, Error> {
-        let result = agent.generate(self.next_messages(message)).await?;
+        let result = agent
+            .generate(self.next_messages(message))
+            .with_conversation_history(self.source.clone())
+            .await?;
         self.commit_turn(agent.instruction_count(), result)
     }
 
@@ -158,23 +265,125 @@ impl Conversation {
         messages
     }
 
+    fn snapshot(&self) -> Snapshot<'_> {
+        Snapshot {
+            messages: &self.messages,
+        }
+    }
+
+    fn check_media_urls(&self) -> Result<(), ConversationError> {
+        let has_urls = self.messages.iter().flat_map(Message::content).any(|part| {
+            matches!(part.content(), ContentPart::Media(media) if matches!(media.data, MediaData::Url(_)))
+        });
+        if has_urls {
+            return Err(ConversationError::MediaUrls);
+        }
+        Ok(())
+    }
+
     fn commit_turn(
         &mut self,
         instruction_count: usize,
         result: GenerateTextResult<String>,
     ) -> Result<GenerateTextResult<String>, Error> {
-        let first_new = instruction_count + self.len();
-        let turn = result
+        let messages = result
             .messages
-            .get(first_new..)
-            .filter(|turn| !turn.is_empty());
-        let turn = turn.ok_or_else(|| {
-            Error::new(
-                ErrorKind::Internal,
-                "generation result is missing the conversation turn",
-            )
-        })?;
-        self.messages.extend_from_slice(turn);
+            .get(instruction_count..)
+            .filter(|messages| !messages.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Internal,
+                    "generation result is missing the conversation turn",
+                )
+            })?;
+        self.messages = messages.to_vec();
+        self.source = result.steps().last().map(|step| step.target().clone());
         Ok(result)
+    }
+}
+
+struct SnapshotReader {
+    max_messages: usize,
+    exceeded: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum SnapshotField {
+    Messages,
+    #[serde(other)]
+    Other,
+}
+
+impl<'de> DeserializeSeed<'de> for &mut SnapshotReader {
+    type Value = Vec<Message>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_struct("Conversation", &["messages"], self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut SnapshotReader {
+    type Value = Vec<Message>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a conversation snapshot")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut messages = None;
+        while let Some(field) = map.next_key()? {
+            match field {
+                SnapshotField::Messages => {
+                    if messages.is_some() {
+                        return Err(de::Error::duplicate_field("messages"));
+                    }
+                    messages = Some(map.next_value_seed(MessageReader(self))?);
+                }
+                SnapshotField::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        messages.ok_or_else(|| de::Error::missing_field("messages"))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        sequence
+            .next_element_seed(MessageReader(self))?
+            .ok_or_else(|| de::Error::missing_field("messages"))
+    }
+}
+
+struct MessageReader<'a>(&'a mut SnapshotReader);
+
+impl<'de> DeserializeSeed<'de> for MessageReader<'_> {
+    type Value = Vec<Message>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MessageReader<'_> {
+    type Value = Vec<Message>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a bounded sequence of messages")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        let mut messages = Vec::new();
+        while messages.len() < self.0.max_messages {
+            match sequence.next_element()? {
+                Some(message) => messages.push(message),
+                None => return Ok(messages),
+            }
+        }
+        if sequence.next_element::<IgnoredAny>()?.is_some() {
+            self.0.exceeded = true;
+            return Err(de::Error::custom("conversation message limit exceeded"));
+        }
+        Ok(messages)
     }
 }

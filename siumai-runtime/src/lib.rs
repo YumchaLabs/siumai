@@ -84,7 +84,7 @@ mod usage;
 
 pub use agent::{Agent, AgentBuilder, AgentConfigError};
 pub use budget::{BudgetError, BudgetKind, BudgetLedger, RunBudget, RunBudgetBuilder, RunTimeouts};
-pub use conversation::Conversation;
+pub use conversation::{Conversation, ConversationError};
 pub use history::{
     HistoryProjectionError, ProjectedHistory, ProjectionLocation, ProjectionLoss,
     ProjectionLossReason, ProjectionPolicy, ProjectionScope, ProjectionSeverity, project_history,

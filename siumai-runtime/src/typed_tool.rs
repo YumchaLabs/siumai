@@ -14,18 +14,21 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use siumai_core::{Cancellation, Error, ErrorKind, ToolOutcome, ToolSpec};
+use tokio::sync::Semaphore;
 
+use crate::call::CancelOnDrop;
 use crate::schema_dialect::schema_for;
 use crate::tool::{
-    ApprovalPolicy, EffectCertainty, RecoveryPolicy, ToolArgumentError, ToolBinding,
-    ToolConcurrency, ToolEffect, ToolExecutionAttempt, ToolExecutionError, ToolExecutionRequest,
-    ToolIdempotencyKey,
+    ApprovalPolicy, Delegation, EffectCertainty, RecoveryPolicy, ToolArgumentError, ToolBinding,
+    ToolConcurrency, ToolDispatch, ToolEffect, ToolExecutionAttempt, ToolExecutionError,
+    ToolExecutionRequest, ToolIdempotencyKey,
 };
 
 #[cfg(feature = "json-schema")]
 use crate::JsonSchemaValidator;
 
 const DEFAULT_PARALLEL_TOOL_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+static BLOCKING_TOOL_SLOTS: Semaphore = Semaphore::const_new(64);
 
 /// Runtime metadata passed to [context-aware typed tools](Tool::typed_with_context) and dynamic tools.
 #[derive(Clone)]
@@ -35,6 +38,7 @@ pub struct ToolContext {
     attempt: ToolExecutionAttempt,
     idempotency_key: Option<ToolIdempotencyKey>,
     cancellation: Cancellation,
+    delegation: Option<(Delegation, ToolDispatch)>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -57,6 +61,7 @@ impl ToolContext {
             attempt: request.attempt(),
             idempotency_key: request.idempotency_key().cloned(),
             cancellation: request.cancellation(),
+            delegation: request.delegation().cloned(),
         }
     }
 
@@ -88,6 +93,11 @@ impl ToolContext {
     /// directly only affects this invocation and its children.
     pub fn cancellation(&self) -> &Cancellation {
         &self.cancellation
+    }
+
+    pub(crate) fn child_delegation(&self, max_steps: u32) -> Option<Delegation> {
+        let (delegation, dispatch) = self.delegation.as_ref()?;
+        delegation.child(max_steps, dispatch)
     }
 }
 
@@ -181,6 +191,17 @@ mod typed_output {
 
 use typed_output::TypedToolOutput;
 
+fn finish_typed_tool<Out: TypedToolOutput, E>(
+    result: Result<Out, E>,
+) -> Result<ToolOutput, ToolExecutionError> {
+    match result {
+        Ok(output) => output
+            .into_tool_output()
+            .map_err(ToolExecutionError::output_serialization_failed),
+        Err(_) => Ok(ToolOutput::recoverable_error("tool execution failed")),
+    }
+}
+
 /// Ergonomic executable tool wrapper around [`ToolBinding`].
 ///
 /// Configuration errors (such as invalid tool names or invalid schemas) are deferred and
@@ -239,9 +260,75 @@ impl fmt::Debug for Tool {
 }
 
 impl Tool {
+    #[doc(hidden)]
+    pub async fn run_blocking_tool<F, Out, E>(
+        context: ToolContext,
+        run: F,
+    ) -> Result<ToolOutput, ToolExecutionError>
+    where
+        F: FnOnce() -> Result<Out, E> + Send + 'static,
+        Out: TypedToolOutput,
+    {
+        let failure = |message, certainty| {
+            ToolExecutionError::executor_failed(context.tool_name(), message, false, certainty)
+        };
+        let Some((_, dispatch)) = &context.delegation else {
+            return Err(failure(
+                "blocking tool is unavailable",
+                EffectCertainty::NotDispatched,
+            ));
+        };
+        dispatch.defer_to_worker();
+        let permit = tokio::select! {
+            biased;
+            () = context.cancellation().cancelled() => {
+                return Err(failure("blocking tool was cancelled", EffectCertainty::NotDispatched));
+            }
+            permit = BLOCKING_TOOL_SLOTS.acquire() => {
+                permit.map_err(|_| failure("blocking tool is unavailable", EffectCertainty::NotDispatched))?
+            }
+        };
+        let cancellation = CancelOnDrop(context.cancellation().clone());
+        let worker_cancellation = cancellation.0.clone();
+        let worker = dispatch.clone();
+        let mut task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            worker
+                .start_worker(&worker_cancellation)
+                .then(|| finish_typed_tool(run()))
+        });
+        tokio::select! {
+            biased;
+            result = &mut task => match result {
+                Ok(Some(result)) => result,
+                Ok(None) => Err(failure("blocking tool stopped before dispatch", EffectCertainty::NotDispatched)),
+                Err(_) => Err(failure("blocking tool interrupted", EffectCertainty::Indeterminate)),
+            },
+            () = context.cancellation().cancelled() => {
+                task.abort();
+                let certainty = if dispatch.was_started() {
+                    EffectCertainty::Indeterminate
+                } else {
+                    EffectCertainty::NotDispatched
+                };
+                Err(failure("blocking tool was cancelled", certainty))
+            }
+        }
+    }
+
     /// Wrap an existing low-level [`ToolBinding`].
     pub fn from_binding(binding: ToolBinding) -> Self {
         Self { inner: Ok(binding) }
+    }
+
+    pub(crate) fn unsupported(summary: &'static str, error: Error) -> Self {
+        Self {
+            inner: Err(ToolConfigFailure {
+                kind: error.kind(),
+                summary,
+                detail: Arc::from(error.to_string()),
+            }),
+        }
     }
 
     /// Define a strongly-typed async tool whose JSON Schema is derived from `Args`.
@@ -290,6 +377,23 @@ impl Tool {
         F: Fn(Args, ToolContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Out, E>> + Send + 'static,
     {
+        Self::typed_with_execution_context(name, description, move |args, ctx| {
+            let result = handler(args, ctx);
+            async move { finish_typed_tool(result.await) }
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn typed_with_execution_context<Args, F, Fut>(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        handler: F,
+    ) -> Self
+    where
+        Args: DeserializeOwned + JsonSchema + Send + 'static,
+        F: Fn(Args, ToolContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ToolOutput, ToolExecutionError>> + Send + 'static,
+    {
         let spec = match local_tool_spec(name, description, schema_for::<Args>()) {
             Ok(spec) => spec,
             Err(error) => return Self { inner: Err(error) },
@@ -333,17 +437,7 @@ impl Tool {
                             EffectCertainty::NotDispatched,
                         )
                     })?;
-                match handler(args, ctx).await {
-                    Ok(output) => output
-                        .into_tool_output()
-                        .map(ToolOutput::into_outcome)
-                        .map_err(ToolExecutionError::output_serialization_failed),
-                    Err(_) => Ok(ToolOutcome::ExecutionFailed {
-                        message: "tool execution failed".to_owned(),
-                        retryable: false,
-                        details: None,
-                    }),
-                }
+                handler(args, ctx).await.map(ToolOutput::into_outcome)
             }
         };
 
@@ -510,6 +604,21 @@ impl Tool {
         self
     }
 
+    /// Set the host-controlled revision included in the binding fingerprint.
+    ///
+    /// Use a new non-secret revision when changing injected `#[state]`, an [`Agent::as_tool`](crate::Agent::as_tool)
+    /// target, or other trusted executor behavior. Frozen calls and approvals are bound to the
+    /// resulting fingerprint. The revision must contain 1 to 128 bytes and no control characters.
+    /// Invalid revisions surface when the tool is registered or converted to a binding.
+    pub fn with_revision(mut self, revision: impl Into<String>) -> Self {
+        self.inner = self.inner.and_then(|binding| {
+            binding
+                .with_revision(revision.into())
+                .map_err(|error| ToolConfigFailure::invalid("invalid tool binding revision", error))
+        });
+        self
+    }
+
     /// Return the underlying [`ToolBinding`] or the deferred configuration error.
     pub fn try_into_binding(self) -> Result<ToolBinding, Error> {
         self.inner.map_err(ToolConfigFailure::into_error)
@@ -599,11 +708,13 @@ mod tests {
     }
 
     async fn execute(request: ToolExecutionRequest) -> Result<ToolResult, ToolExecutionError> {
+        let delegation = Delegation::root(1, 0);
+        let dispatch = delegation.start_attempt(&request, None, None);
         request
             .into_validated()?
             .authorize_not_required()
             .expect("test tools do not require approval")
-            .dispatch(&Cancellation::new())
+            .dispatch(&Cancellation::new(), &delegation, &dispatch)
             .await
     }
 
@@ -782,5 +893,36 @@ mod tests {
             .try_into_binding()
             .expect_err("empty name returns error");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn tool_revision_changes_the_fingerprint_and_rejects_frozen_calls() {
+        let first = weather_factory()
+            .needs_approval()
+            .with_revision("state-v1")
+            .try_into_binding()
+            .unwrap();
+        let second = weather_factory()
+            .needs_approval()
+            .with_revision("state-v2")
+            .try_into_binding()
+            .unwrap();
+        assert_eq!(second.approval_policy(), ApprovalPolicy::Required);
+        assert_eq!(second.effect(), ToolEffect::ReadOnly);
+        let request = resolve(first, json!({"city": "Tokyo"}));
+        assert_ne!(request.binding_identity(), second.identity());
+        let replacement = ToolSet::from_bindings([second]).unwrap();
+        let error = replacement
+            .resolve_frozen(request.call().clone(), request.binding_identity())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ToolExecutionError::BindingIdentityMismatch { .. }
+        ));
+        let error = weather_factory()
+            .with_revision("")
+            .try_into_binding()
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 }

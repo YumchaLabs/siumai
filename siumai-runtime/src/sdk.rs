@@ -27,6 +27,8 @@ use siumai_core::{
 use tracing::Instrument;
 
 use crate::call::CancelOnDrop;
+use crate::history::project_history_from;
+use crate::options::invalid_provider_option;
 use crate::output::{classify_response, permits_local_tools};
 use crate::partial_json::{
     ArrayElementExtractor, DEFAULT_MAX_PARTIAL_JSON_BYTES, repair_partial_json,
@@ -34,17 +36,18 @@ use crate::partial_json::{
 use crate::schema_dialect::{
     PreparedWireSchema, SchemaDialect, schema_for, validate_schema_budget,
 };
+use crate::smooth_stream::{TextBuffer, wait_for_chunk};
 use crate::tool::{
     ApprovalDecider, ApprovalDecision, ApprovalPolicy, ApprovalRequest, AuthorizedToolCall,
-    EffectCertainty, ExternalApprovalDecider, ToolBinding, ToolConcurrency, ToolEffect, ToolSet,
-    ToolSetBuilder, prepare_visible_tool_catalog,
+    Delegation, EffectCertainty, ExternalApprovalDecider, ToolBinding, ToolConcurrency, ToolEffect,
+    ToolExecutionError, ToolSet, ToolSetBuilder, prepare_visible_tool_catalog,
 };
 use crate::typed_tool::IntoTool;
 use crate::usage::CallUsageReconciler;
 use crate::{
     BudgetError, BudgetLedger, IndeterminateEffect, ModelTarget, OutputSchemaValidator,
     ProjectionPolicy, RepairPolicy, RunBudget, RunTimeouts, SmoothStreamOptions, StepRecord,
-    ToolLoop, ToolOutcomeAction, ToolOutcomePolicy, project_history, smooth_text_stream,
+    ToolLoop, ToolOutcomeAction, ToolOutcomePolicy,
 };
 
 #[cfg(feature = "json-schema")]
@@ -585,6 +588,7 @@ impl StopWhen {
     }
 
     /// Combine conditions with logical AND. An empty list matches the first completed step.
+    /// Explicit model-step safety caps apply independently of predicate satisfaction.
     pub fn all(conditions: impl IntoIterator<Item = StopWhen>) -> Self {
         Self::All(conditions.into_iter().collect())
     }
@@ -620,19 +624,25 @@ impl StopWhen {
 
     pub(crate) fn hard_step_cap(&self) -> u32 {
         match self {
-            Self::StepCount(max) => (*max).max(1),
             Self::Any(conditions) => conditions
                 .iter()
                 .map(Self::hard_step_cap)
                 .min()
                 .unwrap_or(PREDICATE_STEP_CAP),
-            Self::All(conditions) => conditions
+            _ => self.protective_step_cap().unwrap_or(PREDICATE_STEP_CAP),
+        }
+    }
+
+    fn protective_step_cap(&self) -> Option<u32> {
+        match self {
+            Self::StepCount(max) => Some((*max).max(1)),
+            Self::TokenBudget(_) => Some(DEFAULT_MAX_STEPS),
+            Self::All(conditions) if conditions.is_empty() => Some(1),
+            Self::Any(conditions) | Self::All(conditions) => conditions
                 .iter()
-                .map(Self::hard_step_cap)
-                .max()
-                .unwrap_or(1),
-            Self::TokenBudget(_) => DEFAULT_MAX_STEPS,
-            Self::HasToolCall(_) | Self::Custom(_) | Self::NoToolCalls => PREDICATE_STEP_CAP,
+                .filter_map(Self::protective_step_cap)
+                .min(),
+            Self::HasToolCall(_) | Self::Custom(_) | Self::NoToolCalls => None,
         }
     }
 }
@@ -951,6 +961,12 @@ struct SdkCallConfig<O> {
     on_finish: Option<OnFinishFn>,
     on_chunk: Option<OnChunkFn>,
     config_error: Option<Error>,
+    delegation: Option<Delegation>,
+    conversation_history: Option<ConversationHistory>,
+}
+
+struct ConversationHistory {
+    source: Option<ModelTarget>,
 }
 
 impl<O> SdkCallConfig<O> {
@@ -975,6 +991,8 @@ impl<O> SdkCallConfig<O> {
             on_finish: None,
             on_chunk: None,
             config_error: None,
+            delegation: None,
+            conversation_history: None,
         }
     }
 
@@ -999,6 +1017,8 @@ impl<O> SdkCallConfig<O> {
             on_finish: self.on_finish,
             on_chunk: self.on_chunk,
             config_error: self.config_error,
+            delegation: self.delegation,
+            conversation_history: self.conversation_history,
         }
     }
 
@@ -1064,6 +1084,17 @@ impl<O> SdkCallConfig<O> {
                 Some(tool_loop) => Arc::clone(tool_loop.approval_decider()),
                 None => Arc::new(ExternalApprovalDecider::default()),
             });
+        let max_model_steps = self.agent_loop.as_ref().map_or(u32::MAX, |agent| {
+            agent.runtime().run_budget().max_model_steps()
+        });
+        let step_cap = stop_when.hard_step_cap().min(max_model_steps);
+        let repair_allowance = u32::from(self.output.repair_policy().max_additional_steps());
+        let total_step_cap = step_cap
+            .saturating_add(repair_allowance)
+            .min(max_model_steps);
+        let delegation = self
+            .delegation
+            .unwrap_or_else(|| Delegation::root(total_step_cap, 0));
 
         Ok(ResolvedCall {
             model,
@@ -1079,6 +1110,9 @@ impl<O> SdkCallConfig<O> {
             on_step_finish: self.on_step_finish,
             on_finish: self.on_finish,
             on_chunk: self.on_chunk,
+            step_cap,
+            delegation,
+            conversation_history: self.conversation_history,
         })
     }
 }
@@ -1097,6 +1131,9 @@ struct ResolvedCall<O> {
     on_step_finish: Option<OnStepFinishFn>,
     on_finish: Option<OnFinishFn>,
     on_chunk: Option<OnChunkFn>,
+    step_cap: u32,
+    delegation: Delegation,
+    conversation_history: Option<ConversationHistory>,
 }
 
 /// Apply only the fields supplied by the overriding generation configuration.
@@ -1341,9 +1378,7 @@ macro_rules! impl_common_call_methods {
                     match self.cfg.call_options.clone().with_provider_options(option) {
                         Ok(updated) => self.cfg.call_options = updated,
                         Err(err) => {
-                            self.cfg.config_error = Some(
-                                Error::invalid_input("invalid provider option").with_source(err),
-                            );
+                            self.cfg.config_error = Some(invalid_provider_option(err));
                         }
                     }
                 }
@@ -1406,6 +1441,20 @@ impl_common_call_methods!(GenerateTextCall);
 impl_common_call_methods!(StreamTextCall);
 
 impl<O> GenerateTextCall<O> {
+    pub(crate) fn with_delegation(mut self, delegation: Delegation) -> Self {
+        if let Some(deadline) = delegation.deadline() {
+            self.cfg.call_options =
+                std::mem::take(&mut self.cfg.call_options).with_deadline(deadline);
+        }
+        self.cfg.delegation = Some(delegation);
+        self
+    }
+
+    pub(crate) fn with_conversation_history(mut self, source: Option<ModelTarget>) -> Self {
+        self.cfg.conversation_history = Some(ConversationHistory { source });
+        self
+    }
+
     /// Switch the typed output mode (e.g. `Output::object::<T>()`, `Output::array::<T>()`,
     /// `Output::choice(["a", "b"])`).
     pub fn output<U>(self, output: OutputMode<U>) -> GenerateTextCall<U> {
@@ -1481,11 +1530,14 @@ impl<O: Send + 'static> IntoFuture for StreamTextCall<O> {
 /// Dropping `StreamText<O>` immediately cancels the underlying child cancellation token.
 pub struct StreamText<O = String> {
     cancellation: CancelOnDrop,
+    step_cancellation: Option<Cancellation>,
     inner: Pin<Box<dyn Stream<Item = InternalStreamItem> + Send + 'static>>,
     output: OutputMode<O>,
     on_finish: Option<OnFinishFn>,
+    on_step_finish: Option<OnStepFinishFn>,
     on_chunk: Option<OnChunkFn>,
     last_wire_schema: Option<PreparedWireSchema>,
+    pending_text: TextBuffer,
     steps_completed: usize,
     terminal_error: Option<Arc<Error>>,
     completed: Option<Box<CompletedCall>>,
@@ -1505,6 +1557,7 @@ enum InternalStreamItem {
         step_index: u32,
         target: ModelTarget,
         wire_schema: Option<PreparedWireSchema>,
+        override_cancellation: Option<Cancellation>,
     },
     Part(StreamPart),
     Finished(Box<CompletedCall>),
@@ -1526,25 +1579,66 @@ impl<O> StreamText<O> {
     /// Borrow the single cursor as a stream of UTF-8 text deltas.
     pub fn text_stream(&mut self) -> impl Stream<Item = Result<String, Error>> + Send + '_ {
         stream! {
-            while let Some(part) = self.next_part().await {
-                match part {
-                    StreamPart::TextDelta { delta, .. } => yield Ok(delta),
-                    StreamPart::Error(err) => {
-                        yield Err(err);
-                        break;
-                    }
-                    _ => {}
-                }
+            if let Some(suffix) = self.pending_text.take_remaining() {
+                yield Ok(suffix);
+            }
+            while let Some(delta) = self.next_text_delta().await {
+                let failed = delta.is_err();
+                yield delta;
+                if failed { break; }
             }
         }
     }
 
     /// Borrow the text cursor and emit paced words, lines, or Unicode scalar values.
+    ///
+    /// Cancellation ends pacing immediately. Dropping this view leaves unconsumed text for the
+    /// next text view, including the chunk that was waiting to be emitted.
     pub fn smooth_text_stream(
         &mut self,
         options: SmoothStreamOptions,
     ) -> impl Stream<Item = Result<String, Error>> + Send + '_ {
-        smooth_text_stream(self.text_stream(), options)
+        stream! {
+            let mut scanned = 0;
+            loop {
+                if let Some(end) = self.pending_text.chunk_end(options.chunking, &mut scanned, self.done) {
+                    let cancelled = async {
+                        tokio::select! {
+                            () = self.cancellation.0.cancelled() => {},
+                            () = wait_for_optional_cancellation(self.step_cancellation.as_ref()) => {},
+                        }
+                    };
+                    if !wait_for_chunk(options.delay, cancelled).await {
+                        break;
+                    }
+                    scanned = 0;
+                    yield Ok(self.pending_text.take_prefix(end));
+                } else if self.done {
+                    break;
+                } else {
+                    match self.next_text_delta().await {
+                        Some(Ok(delta)) => self.pending_text.append(delta),
+                        Some(Err(error)) => {
+                            self.pending_text = TextBuffer::default();
+                            yield Err(error);
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn next_text_delta(&mut self) -> Option<Result<String, Error>> {
+        while let Some(part) = self.next_part().await {
+            match part {
+                StreamPart::TextDelta { delta, .. } => return Some(Ok(delta)),
+                StreamPart::Error(error) => return Some(Err(error)),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Borrow the single cursor as a full-fidelity stream of [`StreamPart`] events.
@@ -1654,6 +1748,7 @@ impl<O> StreamText<O> {
             &self.output,
             *completed,
             self.budget.as_ref(),
+            self.on_step_finish.as_ref(),
             self.on_finish.as_ref(),
         )
         .await
@@ -1668,13 +1763,16 @@ impl<O> StreamText<O> {
                 step_index,
                 target,
                 wire_schema,
+                override_cancellation,
             }) => {
                 self.last_wire_schema = wire_schema;
+                self.step_cancellation = override_cancellation;
                 Some(StreamPart::StepStart { step_index, target })
             }
             Some(InternalStreamItem::Part(part)) => {
                 if matches!(part, StreamPart::StepFinish { .. }) {
                     self.steps_completed += 1;
+                    self.step_cancellation = None;
                 }
                 Some(part)
             }
@@ -1906,12 +2004,8 @@ impl StepControl {
         operation: impl Future<Output = T>,
     ) -> Result<T, Error> {
         let cancellation = self.options.cancellation();
-        let override_cancelled = async {
-            match &self.override_cancellation {
-                Some(token) => token.cancelled().await,
-                None => pending().await,
-            }
-        };
+        let override_cancelled =
+            wait_for_optional_cancellation(self.override_cancellation.as_ref());
         let deadline = self.earliest_deadline(deadline);
         let expired = async {
             match deadline {
@@ -1935,6 +2029,13 @@ impl StepControl {
     }
 }
 
+async fn wait_for_optional_cancellation(cancellation: Option<&Cancellation>) {
+    match cancellation {
+        Some(token) => token.cancelled().await,
+        None => pending().await,
+    }
+}
+
 fn timeout_deadline(timeout: Option<Duration>) -> Option<Instant> {
     let now = Instant::now();
     timeout.map(|timeout| now.checked_add(timeout).unwrap_or(now))
@@ -1949,12 +2050,6 @@ impl<O> ResolvedCall<O> {
 
     fn timeouts(&self) -> Option<RunTimeouts> {
         self.budget().map(RunBudget::timeouts)
-    }
-
-    fn hard_step_cap(&self) -> u32 {
-        let cap = self.stop_when.hard_step_cap();
-        self.budget()
-            .map_or(cap, |budget| cap.min(budget.max_model_steps()))
     }
 
     fn start(&mut self) -> Result<CancelOnDrop, Error> {
@@ -1976,6 +2071,7 @@ impl<O> ResolvedCall<O> {
         index: u32,
         history: &mut CallHistory,
     ) -> Result<PreparedStep, Error> {
+        self.delegation.budget.charge_step().map_err(budget_error)?;
         if let Some(budget) = self.budget() {
             history
                 .ledger
@@ -2005,6 +2101,7 @@ impl<O> ResolvedCall<O> {
         }
         crate::call::validate_tool_suppression(model.as_ref(), &control.options)?;
 
+        let has_history_overrides = overrides.messages.is_some() || overrides.system.is_some();
         let mut messages = overrides
             .messages
             .unwrap_or_else(|| history.messages.clone());
@@ -2070,13 +2167,33 @@ impl<O> ResolvedCall<O> {
             }
         };
         let target = ModelTarget::from_model(model.as_ref());
-        if index > 0 && target != current_target {
-            request = project_history(request, &current_target, &target, ProjectionPolicy::Strict)
-                .map_err(|source| {
-                    Error::unsupported("selected model cannot replay the current history")
-                        .with_source(source)
-                })?
-                .into_request();
+        let projection_source = if index == 0 {
+            self.conversation_history
+                .as_ref()
+                .map(|history| history.source.as_ref())
+        } else if target != current_target {
+            Some(Some(&current_target))
+        } else {
+            None
+        };
+        if let Some(source) = projection_source {
+            let project = |request| {
+                project_history_from(request, source, &target, ProjectionPolicy::Strict)
+                    .map(|projected| projected.into_request())
+                    .map_err(|source| {
+                        Error::unsupported("selected model cannot replay the current history")
+                            .with_source(source)
+                    })
+            };
+            request = project(request)?;
+            if self.conversation_history.is_some() {
+                if has_history_overrides {
+                    let canonical = LanguageRequest::new(std::mem::take(&mut history.messages));
+                    history.messages = project(canonical)?.messages;
+                } else {
+                    history.messages.clone_from(&request.messages);
+                }
+            }
         }
         crate::call::validate_request(&request)?;
         self.model = Arc::clone(&model);
@@ -2124,6 +2241,7 @@ impl<O> ResolvedCall<O> {
                         budget: self.budget(),
                         ledger: &mut history.ledger,
                         policy,
+                        delegation: &self.delegation,
                     },
                 )
                 .await?
@@ -2135,10 +2253,7 @@ impl<O> ResolvedCall<O> {
                 .iter()
                 .any(|result| stops_on_outcome(policy, &result.outcome));
         let record = StepRecord::new(step.index, step.target.clone(), response, results);
-        if let Some(hook) = &self.on_step_finish {
-            hook(&record);
-        }
-        history.record(record, usage);
+        history.record(record, usage, self.on_step_finish.as_ref());
         Ok(continue_loop
             && !self
                 .stop_when
@@ -2156,7 +2271,10 @@ struct CallHistory {
 }
 
 impl CallHistory {
-    fn record(&mut self, step: StepRecord, usage: Usage) {
+    fn record(&mut self, step: StepRecord, usage: Usage, on_step_finish: Option<&OnStepFinishFn>) {
+        if let Some(hook) = on_step_finish {
+            hook(&step);
+        }
         if let Some(assistant) = step.response().project_assistant_history().into_message() {
             self.messages.push(assistant);
         }
@@ -2186,7 +2304,7 @@ async fn execute_generate<O>(
         ..CallHistory::default()
     };
     let timeouts = resolved.timeouts();
-    let cap = resolved.hard_step_cap();
+    let cap = resolved.step_cap;
     let mut index = 0;
     let repair_seed = loop {
         let prepared = resolved.prepare_step(index, &mut history)?;
@@ -2226,8 +2344,10 @@ async fn execute_generate<O>(
         CompletedCall {
             history,
             repair_seed,
+            delegation: resolved.delegation.clone(),
         },
         resolved.budget(),
+        resolved.on_step_finish.as_ref(),
         resolved.on_finish.as_ref(),
     )
     .await
@@ -2245,9 +2365,10 @@ async fn establish_stream_text<O: Send + 'static>(
     let timeouts = resolved.timeouts();
     let mut established = prepared.establish_stream(timeouts).await?;
     let output = resolved.output.clone();
-    let cap = resolved.hard_step_cap();
+    let cap = resolved.step_cap;
     let budget = resolved.budget().cloned();
     let on_finish = resolved.on_finish.take();
+    let on_step_finish = resolved.on_step_finish.clone();
     let on_chunk = resolved.on_chunk.take();
 
     let inner = async_stream::try_stream! {
@@ -2258,6 +2379,7 @@ async fn establish_stream_text<O: Send + 'static>(
                 step_index: prepared.index,
                 target: prepared.target.clone(),
                 wire_schema: prepared.wire_schema.clone(),
+                override_cancellation: prepared.control.override_cancellation.clone(),
             };
 
             let response = loop {
@@ -2313,7 +2435,11 @@ async fn establish_stream_text<O: Send + 'static>(
             });
             if !continue_loop || index + 1 >= cap {
                 let repair_seed = prepared.into_repair_seed();
-                yield InternalStreamItem::Finished(Box::new(CompletedCall { history, repair_seed }));
+                yield InternalStreamItem::Finished(Box::new(CompletedCall {
+                    history,
+                    repair_seed,
+                    delegation: resolved.delegation,
+                }));
                 break;
             }
             prepared = resolved.prepare_step(index + 1, &mut history)?;
@@ -2324,10 +2450,13 @@ async fn establish_stream_text<O: Send + 'static>(
     Ok(StreamText {
         inner: Box::pin(inner.map(|item| item.unwrap_or_else(InternalStreamItem::Failed))),
         cancellation,
+        step_cancellation: None,
         output,
         on_finish,
+        on_step_finish,
         on_chunk,
         last_wire_schema: None,
+        pending_text: TextBuffer::default(),
         steps_completed: 0,
         terminal_error: None,
         completed: None,
@@ -2348,17 +2477,20 @@ fn attach_partial(mut error: Error, partial: Option<siumai_core::PartialLanguage
 struct CompletedCall {
     history: CallHistory,
     repair_seed: RepairSeed,
+    delegation: Delegation,
 }
 
 async fn finalize_result<O>(
     output: &OutputMode<O>,
     completed: CompletedCall,
     budget: Option<&RunBudget>,
+    on_step_finish: Option<&OnStepFinishFn>,
     on_finish: Option<&OnFinishFn>,
 ) -> Result<GenerateTextResult<O>, Error> {
     let CompletedCall {
         mut history,
         repair_seed: seed,
+        delegation,
     } = completed;
     let last_step = history.steps.last().ok_or_else(Error::unexpected_eof)?;
     let mut response = last_step.response().clone();
@@ -2372,6 +2504,7 @@ async fn finalize_result<O>(
             let mut control = seed.control;
             control.options = control.options.with_tools_disabled(true);
             crate::call::validate_tool_suppression(seed.model.as_ref(), &control.options)?;
+            delegation.budget.charge_step().map_err(budget_error)?;
             if let Some(budget) = budget {
                 history
                     .ledger
@@ -2405,15 +2538,13 @@ async fn finalize_result<O>(
                     .charge_usage(&usage, budget)
                     .map_err(budget_error)?;
             }
-            history.record(
-                StepRecord::new(
-                    last_step.index().saturating_add(1),
-                    ModelTarget::from_model(seed.model.as_ref()),
-                    response.clone(),
-                    Vec::new(),
-                ),
-                usage,
+            let record = StepRecord::new(
+                last_step.index().saturating_add(1),
+                ModelTarget::from_model(seed.model.as_ref()),
+                response.clone(),
+                Vec::new(),
             );
+            history.record(record, usage, on_step_finish);
             was_repaired = true;
             output
                 .decode_response(&response, seed.wire_schema.as_ref())
@@ -2570,14 +2701,32 @@ async fn execute_local_tool_batch(
             }
             dispatch.parallel(batch, &mut results).await?
         } else {
+            let request = permit.request();
+            let effect =
+                (request.effect() == ToolEffect::SideEffecting).then(|| IndeterminateEffect {
+                    call_id: request.call_id().to_owned(),
+                    binding_fingerprint: request.binding_identity().fingerprint.clone(),
+                    reason: "tool result could not be recorded".to_owned(),
+                });
             let result = dispatch_authorized(
                 dispatch.control,
                 dispatch.tool_timeout(),
                 permit,
                 dispatch.policy.is_some(),
+                dispatch.delegation,
             )
             .await?;
-            dispatch.record(ordinal, result, &mut results)?
+            dispatch
+                .record(ordinal, result, &mut results)
+                .map_err(|error| {
+                    let Some(mut effect) = effect else {
+                        return error;
+                    };
+                    if error.kind() == ErrorKind::LimitExceeded {
+                        effect.reason = "tool result exceeded budget".to_owned();
+                    }
+                    effect.into_tool_error(error)
+                })?
         };
         if stop {
             break;
@@ -2601,6 +2750,7 @@ struct BatchDispatch<'a> {
     budget: Option<&'a RunBudget>,
     ledger: &'a mut BudgetLedger,
     policy: Option<ToolOutcomePolicy>,
+    delegation: &'a Delegation,
 }
 
 impl BatchDispatch<'_> {
@@ -2643,6 +2793,7 @@ impl BatchDispatch<'_> {
         let control = self.control;
         let timeout = self.tool_timeout();
         let settle_errors = self.policy.is_some();
+        let delegation = self.delegation;
         let mut stop = false;
         loop {
             while !stop && active.len() < max_concurrent {
@@ -2663,7 +2814,8 @@ impl BatchDispatch<'_> {
                     (
                         ordinal,
                         name,
-                        dispatch_authorized(control, timeout, permit, settle_errors).await,
+                        dispatch_authorized(control, timeout, permit, settle_errors, delegation)
+                            .await,
                     )
                 });
             }
@@ -2683,39 +2835,46 @@ async fn dispatch_authorized(
     timeout: Option<Duration>,
     permit: AuthorizedToolCall,
     settle_errors: bool,
+    delegation: &Delegation,
 ) -> Result<ToolResult, Error> {
-    let request = (settle_errors || permit.request().effect() == ToolEffect::SideEffecting)
-        .then(|| permit.request().clone());
-    let mut dispatched = false;
+    let attempt_deadline = timeout_deadline(timeout);
+    let dispatch = delegation.start_attempt(
+        permit.request(),
+        control.earliest_deadline(attempt_deadline),
+        control.override_cancellation.clone(),
+    );
+    let request = settle_errors.then(|| permit.request().clone());
     let result = control
-        .wait(timeout_deadline(timeout), async {
-            dispatched = true;
-            permit.dispatch(control.options.cancellation()).await
-        })
-        .await
-        .map_err(|error| {
-            let Some(request) = request
-                .as_ref()
-                .filter(|request| dispatched && request.effect() == ToolEffect::SideEffecting)
-            else {
-                return error;
-            };
-            let reason = match error.kind() {
-                ErrorKind::Timeout => "tool execution timed out after dispatch",
-                ErrorKind::Cancelled => "tool execution was cancelled after dispatch",
-                _ => return error,
-            };
-            Error::tool("tool effect is indeterminate after dispatch").with_source(
-                IndeterminateEffect {
-                    call_id: request.call_id().to_owned(),
-                    binding_fingerprint: request.binding_identity().fingerprint.clone(),
-                    reason: reason.to_owned(),
-                },
-            )
-        })?;
+        .wait(
+            attempt_deadline,
+            permit.dispatch(control.options.cancellation(), delegation, &dispatch),
+        )
+        .await;
+    delegation.finish_attempt(&dispatch);
+    let result = result.map_err(|error| {
+        let reason = match error.kind() {
+            ErrorKind::Timeout => "tool execution timed out after dispatch",
+            ErrorKind::Cancelled => "tool execution was cancelled after dispatch",
+            _ => return error,
+        };
+        match dispatch.interrupt(reason) {
+            Some(effect) => effect.into_tool_error(error),
+            None => error,
+        }
+    })?;
     match result {
         Ok(result) => Ok(result),
+        Err(error @ ToolExecutionError::IndeterminateDelegation { .. }) => Err(Error::tool(
+            "delegated agent reported an indeterminate tool effect",
+        )
+        .with_source(error)),
         Err(error) => {
+            if error.effect_certainty() == EffectCertainty::Indeterminate
+                && let Some(effect) =
+                    dispatch.effect("tool effect is indeterminate after executor failure")
+            {
+                return Err(effect.into_tool_error(error));
+            }
             if settle_errors
                 && let Some(request) = request
                 && (request.effect() == ToolEffect::ReadOnly
