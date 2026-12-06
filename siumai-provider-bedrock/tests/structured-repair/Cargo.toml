@@ -1,0 +1,21 @@
+[package]
+name = "bedrock-structured-repair-fixture"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+
+[[test]]
+name = "structured_repair"
+path = "structured_repair.rs"
+
+[dev-dependencies]
+serde_json = "1"
+siumai-core = { path = "../../../siumai-core" }
+siumai-provider-bedrock = { path = "../.." }
+siumai-runtime = { path = "../../../siumai-runtime", default-features = false, features = ["json-schema"] }
+siumai-transport = { path = "../../../siumai-transport", default-features = false }
+tokio = { version = "1", features = ["macros", "rt"] }
+wiremock = "0.6"

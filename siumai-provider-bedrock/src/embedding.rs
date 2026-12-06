@@ -12,7 +12,10 @@ use siumai_transport::{ProviderTransport, ReplaySafety};
 
 use crate::{
     BEDROCK_PROVIDER_ID, http,
-    models::{AMAZON_TITAN_EMBED_TEXT_V2, base_model},
+    models::{
+        AMAZON_TITAN_EMBED_TEXT_V2, COHERE_EMBED_ENGLISH_V3, COHERE_EMBED_MULTILINGUAL_V3,
+        COHERE_EMBED_V4, base_model,
+    },
     options::{rejected, typed_options},
 };
 
@@ -111,26 +114,56 @@ pub enum BedrockEmbeddingType {
     Ubinary,
 }
 
+/// The text-embedding wire contract behind a Bedrock model or inference profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BedrockEmbeddingDialect {
+    TitanTextV1,
+    TitanTextV2,
+    CohereV3,
+    CohereV4,
+}
+
 /// A native Bedrock text embedding model.
 #[derive(Debug, Clone)]
 pub struct BedrockEmbeddingModel {
     transport: ProviderTransport,
     descriptor: ModelDescriptor,
-    dialect: Dialect,
+    dialect: BedrockEmbeddingDialect,
+    max_input_chars: Option<usize>,
 }
 
 impl BedrockEmbeddingModel {
-    pub(crate) fn new(transport: ProviderTransport, descriptor: ModelDescriptor) -> Self {
-        let dialect = match base_model(descriptor.model().as_str()) {
-            AMAZON_TITAN_EMBED_TEXT_V2 => Dialect::TitanV2,
-            "cohere.embed-v4" | "cohere.embed-v4:0" => Dialect::Cohere { v4: true },
-            model if model.starts_with("cohere.embed-") => Dialect::Cohere { v4: false },
-            _ => Dialect::TitanBaseline,
+    pub(crate) fn new(
+        transport: ProviderTransport,
+        descriptor: ModelDescriptor,
+        dialect: Option<BedrockEmbeddingDialect>,
+    ) -> Self {
+        use BedrockEmbeddingDialect as Dialect;
+
+        let model = base_model(descriptor.model().as_str());
+        let recognized = match model {
+            AMAZON_TITAN_EMBED_TEXT_V2 => Some(Dialect::TitanTextV2),
+            COHERE_EMBED_V4 | "cohere.embed-v4" => Some(Dialect::CohereV4),
+            COHERE_EMBED_ENGLISH_V3 | COHERE_EMBED_MULTILINGUAL_V3 => Some(Dialect::CohereV3),
+            _ => None,
         };
+        let selected = dialect.or(recognized);
+        let max_input_chars = match selected {
+            Some(Dialect::TitanTextV2) => Some(50_000),
+            Some(Dialect::CohereV3) => Some(2_048),
+            _ => None,
+        };
+        let dialect = selected.unwrap_or(if model.starts_with("cohere.embed-") {
+            Dialect::CohereV3
+        } else {
+            Dialect::TitanTextV1
+        });
         Self {
             transport,
             descriptor,
             dialect,
+            max_input_chars,
         }
     }
 
@@ -140,12 +173,22 @@ impl BedrockEmbeddingModel {
         options: CallOptions,
     ) -> Result<EmbeddingResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
-        if !matches!(self.dialect, Dialect::Cohere { .. }) && request.inputs().len() > 1 {
+        if !self.dialect.is_cohere() && request.inputs().len() > 1 {
             return Err(Error::unsupported(
                 "Bedrock Titan text embeddings accept one input per call",
             ));
         }
         self.limits().validate(&request)?;
+        if let Some(maximum) = self.max_input_chars
+            && request
+                .inputs()
+                .iter()
+                .any(|input| input.chars().take(maximum + 1).count() > maximum)
+        {
+            return Err(Error::invalid_input(
+                "Bedrock embedding input exceeds the model's character limit",
+            ));
+        }
         let native: BedrockEmbeddingOptions = typed_options(&options, self)?;
         let portable = request.dimensions().map(std::num::NonZeroU32::get);
         if let (Some(portable), Some(native)) = (portable, native.dimensions)
@@ -209,11 +252,7 @@ impl Model for BedrockEmbeddingModel {
 impl EmbeddingModel for BedrockEmbeddingModel {
     fn limits(&self) -> EmbeddingLimits {
         EmbeddingLimits {
-            max_inputs: Some(if matches!(self.dialect, Dialect::Cohere { .. }) {
-                96
-            } else {
-                1
-            }),
+            max_inputs: Some(if self.dialect.is_cohere() { 96 } else { 1 }),
             max_input_tokens: None,
         }
     }
@@ -229,20 +268,17 @@ impl EmbeddingModel for BedrockEmbeddingModel {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Dialect {
-    TitanBaseline,
-    TitanV2,
-    Cohere { v4: bool },
-}
-
 struct DecodedEmbedding {
     vectors: Vec<Vec<f32>>,
     usage: Usage,
     extras: Map<String, Value>,
 }
 
-impl Dialect {
+impl BedrockEmbeddingDialect {
+    fn is_cohere(self) -> bool {
+        matches!(self, Self::CohereV3 | Self::CohereV4)
+    }
+
     fn encode(
         self,
         inputs: &[String],
@@ -251,7 +287,7 @@ impl Dialect {
     ) -> Result<Value, Error> {
         let mut payload = Map::new();
         match self {
-            Self::TitanBaseline | Self::TitanV2 => {
+            Self::TitanTextV1 | Self::TitanTextV2 => {
                 if options.input_type.is_some() || options.truncate.is_some() {
                     return Err(Error::unsupported(
                         "Cohere input type and truncation are unavailable for Titan embeddings",
@@ -261,7 +297,7 @@ impl Dialect {
                     .first()
                     .ok_or_else(|| Error::invalid_input("Bedrock embedding requires an input"))?;
                 payload.insert("inputText".into(), json!(input));
-                if matches!(self, Self::TitanV2) {
+                if matches!(self, Self::TitanTextV2) {
                     if let Some(dimensions) = dimensions {
                         if !matches!(dimensions, 256 | 512 | 1024) {
                             return Err(Error::invalid_input(
@@ -295,7 +331,8 @@ impl Dialect {
                     ));
                 }
             }
-            Self::Cohere { v4 } => {
+            Self::CohereV3 | Self::CohereV4 => {
+                let v4 = self == Self::CohereV4;
                 if options.normalize.is_some() {
                     return Err(Error::unsupported(
                         "Cohere Embed on Bedrock has no normalize parameter",
@@ -337,7 +374,7 @@ impl Dialect {
         count: usize,
     ) -> Result<DecodedEmbedding, Error> {
         let decoded = match self {
-            Self::TitanBaseline | Self::TitanV2 => {
+            Self::TitanTextV1 | Self::TitanTextV2 => {
                 let mut wire: TitanResponse = http::decode_json(bytes)?;
                 let vector = if let Some(embedding) = wire.embedding {
                     embedding
@@ -355,8 +392,11 @@ impl Dialect {
                         .remove("binary")
                         .ok_or_else(missing_encoding)?;
                     let binary = decode_vectors::<Vec<i8>>(binary)?;
-                    if binary.is_empty() {
-                        return Err(missing_encoding());
+                    // Titan returns one binary digit per dimension. Cohere packs eight per byte.
+                    if binary.len() != vector.len()
+                        || binary.iter().any(|&bit| !matches!(bit, 0 | 1))
+                    {
+                        return Err(invalid_quantized());
                     }
                     extras.insert("binary".into(), json!([binary]));
                 }
@@ -366,7 +406,7 @@ impl Dialect {
                     extras,
                 }
             }
-            Self::Cohere { .. } => {
+            Self::CohereV3 | Self::CohereV4 => {
                 let CohereResponse { embeddings } = http::decode_json(bytes)?;
                 let (vectors, values) = match embeddings {
                     CohereVectors::Float(vectors) => (vectors, Map::new()),
@@ -376,7 +416,8 @@ impl Dialect {
                         (vectors, values)
                     }
                 };
-                let extras = supplement_encodings(values, types, count)?;
+                let dimension = vectors.first().map_or(0, Vec::len);
+                let extras = supplement_encodings(values, types, count, dimension)?;
                 DecodedEmbedding {
                     vectors,
                     usage: Usage::default(),
@@ -399,21 +440,22 @@ fn supplement_encodings(
     mut values: Map<String, Value>,
     types: &[BedrockEmbeddingType],
     count: usize,
+    dimension: usize,
 ) -> Result<Map<String, Value>, Error> {
     let mut extras = Map::new();
     for kind in types {
-        let (key, signed) = match kind {
+        let (key, signed, width) = match kind {
             BedrockEmbeddingType::Float => continue,
-            BedrockEmbeddingType::Int8 => ("int8", true),
-            BedrockEmbeddingType::Uint8 => ("uint8", false),
-            BedrockEmbeddingType::Binary => ("binary", true),
-            BedrockEmbeddingType::Ubinary => ("ubinary", false),
+            BedrockEmbeddingType::Int8 => ("int8", true, dimension),
+            BedrockEmbeddingType::Uint8 => ("uint8", false, dimension),
+            BedrockEmbeddingType::Binary => ("binary", true, dimension.div_ceil(8)),
+            BedrockEmbeddingType::Ubinary => ("ubinary", false, dimension.div_ceil(8)),
         };
         let value = values.remove(key).ok_or_else(missing_encoding)?;
         let value = if signed {
-            checked_quantized::<i8>(value, count)?
+            checked_quantized::<i8>(value, count, width)?
         } else {
-            checked_quantized::<u8>(value, count)?
+            checked_quantized::<u8>(value, count, width)?
         };
         extras.insert(key.into(), value);
     }
@@ -423,16 +465,19 @@ fn supplement_encodings(
 fn checked_quantized<T: serde::de::DeserializeOwned + Serialize>(
     value: Value,
     count: usize,
+    width: usize,
 ) -> Result<Value, Error> {
     let vectors: Vec<Vec<T>> = decode_vectors(value)?;
-    if vectors.len() != count || vectors.iter().any(Vec::is_empty) {
-        return Err(Error::protocol_violation(
-            "Bedrock returned invalid supplementary embedding vectors",
-        ));
+    if width == 0 || vectors.len() != count || vectors.iter().any(|vector| vector.len() != width) {
+        return Err(invalid_quantized());
     }
     serde_json::to_value(vectors).map_err(|source| {
         Error::protocol_violation("could not retain Bedrock embedding vectors").with_source(source)
     })
+}
+
+fn invalid_quantized() -> Error {
+    Error::protocol_violation("Bedrock returned invalid supplementary embedding vectors")
 }
 
 fn decode_vectors<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {

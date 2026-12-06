@@ -1,13 +1,18 @@
 use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use siumai_core::{
     Error, MessageAnnotationTarget, ProviderAnnotationTarget, ProviderAnnotations,
     TypedProviderAnnotation,
 };
 
 use crate::BEDROCK_CONVERSE_API_MODE_ID;
+use crate::models::{
+    AMAZON_NOVA_2_LITE, AMAZON_NOVA_LITE, AMAZON_NOVA_MICRO, AMAZON_NOVA_PRO, CLAUDE_HAIKU_4_5,
+    CLAUDE_HAIKU_5_5, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6,
+    CLAUDE_SONNET_5_5,
+};
 
 /// Lifetime requested for a prompt cache checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,4 +82,90 @@ pub(crate) fn cache_point<Target: ProviderAnnotationTarget>(
         Some(ttl) => json!({"cachePoint": {"type": "default", "ttl": ttl}}),
         None => json!({"cachePoint": {"type": "default"}}),
     }))
+}
+
+pub(crate) fn validate_cache_points(
+    model: &str,
+    body: &Map<String, Value>,
+    additional: &Map<String, Value>,
+) -> Result<(), Error> {
+    let nova = matches!(
+        model,
+        AMAZON_NOVA_2_LITE | AMAZON_NOVA_LITE | AMAZON_NOVA_MICRO | AMAZON_NOVA_PRO
+    );
+    let claude = matches!(
+        model,
+        CLAUDE_HAIKU_4_5
+            | CLAUDE_HAIKU_5_5
+            | CLAUDE_OPUS_4_6
+            | CLAUDE_OPUS_4_8
+            | CLAUDE_OPUS_5_5
+            | CLAUDE_SONNET_4_6
+            | CLAUDE_SONNET_5_5
+            | "anthropic.claude-opus-4-7"
+            | "anthropic.claude-sonnet-5"
+            | "anthropic.claude-opus-5"
+            | "anthropic.claude-opus-4-5-20251101-v1:0"
+            | "anthropic.claude-fable-5"
+            | "anthropic.claude-fable-5-1"
+            | "anthropic.claude-fable-5-2"
+            | "anthropic.claude-mythos-5"
+            | "anthropic.claude-mythos-5-1"
+            | "anthropic.claude-mythos-5-2"
+    );
+    let tools = body
+        .get("toolConfig")
+        .and_then(|config| config.get("tools")?.as_array());
+    let system = body.get("system").and_then(Value::as_array);
+    let messages = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let sections = tools
+        .map(|blocks| (true, blocks))
+        .into_iter()
+        .chain(system.map(|blocks| (false, blocks)))
+        .chain(messages.filter_map(|message| Some((false, message.get("content")?.as_array()?))));
+
+    let mut count = 0;
+    let mut has_short_ttl = false;
+    for (in_tools, blocks) in sections {
+        let mut previous_is_checkpoint = false;
+        for block in blocks {
+            let Some(point) = block.get("cachePoint") else {
+                previous_is_checkpoint = false;
+                continue;
+            };
+            if previous_is_checkpoint {
+                return Err(Error::invalid_input(
+                    "Bedrock cache points require distinct content boundaries",
+                ));
+            }
+            previous_is_checkpoint = true;
+            count += 1;
+            let ttl = point.get("ttl").and_then(Value::as_str);
+            if nova && (in_tools || ttl.is_some()) {
+                return Err(Error::unsupported(
+                    "Bedrock Nova cache points require system or message placement and an implicit TTL",
+                ));
+            }
+            if model.starts_with("anthropic.claude-") && ttl == Some("1h") && has_short_ttl {
+                return Err(Error::invalid_input(
+                    "Bedrock Claude 1h cache points must precede 5m cache points",
+                ));
+            }
+            has_short_ttl |= ttl != Some("1h");
+        }
+    }
+    let automatic = claude
+        && additional.get("cache_control").is_some_and(|control| {
+            control.get("type").and_then(Value::as_str) == Some("ephemeral")
+        });
+    if (nova || claude) && count + usize::from(automatic) > 4 {
+        return Err(Error::invalid_input(
+            "this Bedrock model accepts at most four prompt cache checkpoints",
+        ));
+    }
+    Ok(())
 }

@@ -1,6 +1,8 @@
 use std::env::{self, VarError};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use siumai_core::{
     EmbeddingModelProvider, ImageModelProvider, InvalidId, LanguageModelProvider, ModelDescriptor,
@@ -17,10 +19,11 @@ use thiserror::Error;
 use crate::endpoint::{
     is_aws_bedrock_endpoint, official_endpoint, validate_model, validate_region,
 };
+use crate::http::BedrockRetryClassifier;
 use crate::profile::BedrockProfile;
 use crate::{
-    BedrockCredential, BedrockCredentialError, BedrockEmbeddingModel, BedrockImageModel,
-    BedrockLanguageModel,
+    BedrockCredential, BedrockCredentialError, BedrockEmbeddingDialect, BedrockEmbeddingModel,
+    BedrockImageModel, BedrockLanguageModel,
 };
 
 /// Configured Amazon Bedrock client. Clones share the transport and provider identity.
@@ -65,6 +68,29 @@ impl BedrockProvider {
         model: impl Into<String>,
     ) -> Result<BedrockEmbeddingModel, ModelLookupError> {
         self.embedding_model(ModelId::new(model)?)
+    }
+
+    /// Acquire an embedding model with an explicit codec, for example for an
+    /// application inference profile ARN that does not name its target model.
+    pub fn embedding_with_dialect(
+        &self,
+        model: impl Into<String>,
+        dialect: BedrockEmbeddingDialect,
+    ) -> Result<BedrockEmbeddingModel, ModelLookupError> {
+        self.embedding_handle(ModelId::new(model)?, Some(dialect))
+    }
+
+    fn embedding_handle(
+        &self,
+        model: ModelId,
+        dialect: Option<BedrockEmbeddingDialect>,
+    ) -> Result<BedrockEmbeddingModel, ModelLookupError> {
+        let descriptor = self.descriptor(&self.0.profile.invoke, model, ModelFamily::Embedding)?;
+        Ok(BedrockEmbeddingModel::new(
+            self.0.transport.clone(),
+            descriptor,
+            dialect,
+        ))
     }
 
     /// Acquire a TEXT_IMAGE model using InvokeModel.
@@ -137,11 +163,7 @@ impl EmbeddingModelProvider for BedrockProvider {
     type Model = BedrockEmbeddingModel;
 
     fn embedding_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
-        let descriptor = self.descriptor(&self.0.profile.invoke, model, ModelFamily::Embedding)?;
-        Ok(BedrockEmbeddingModel::new(
-            self.0.transport.clone(),
-            descriptor,
-        ))
+        self.embedding_handle(model, None)
     }
 }
 
@@ -201,7 +223,8 @@ impl BedrockProviderBuilder {
         self
     }
 
-    /// Distinguish accounts or deployments on the official regional endpoint.
+    /// Share replay state between official providers using the same account and region.
+    /// By default, each independently configured provider has its own replay scope.
     pub fn with_replay_scope(mut self, scope: ReplayDomainId) -> Self {
         self.official_replay_scope = Some(scope);
         self
@@ -237,7 +260,7 @@ impl BedrockProviderBuilder {
             None => match (
                 read("AWS_ACCESS_KEY_ID")?,
                 read("AWS_SECRET_ACCESS_KEY")?,
-                read("AWS_SESSION_TOKEN")?,
+                read("AWS_SESSION_TOKEN")?.filter(|token| !token.is_empty()),
             ) {
                 (Some(access), Some(secret), session) => {
                     let credential = BedrockCredential::sigv4(access, secret);
@@ -281,12 +304,14 @@ impl BedrockProviderBuilder {
                     return Err(BedrockConfigError::ReplayAudienceMismatch);
                 }
                 let region = region.as_deref().ok_or(BedrockConfigError::MissingRegion)?;
-                let mut replay = ReplayDomain::official(ReplayDomainId::new(format!(
+                let scope = match self.official_replay_scope {
+                    Some(scope) => scope,
+                    None => instance_replay_scope()?,
+                };
+                let replay = ReplayDomain::official(ReplayDomainId::new(format!(
                     "amazon-bedrock-{region}"
-                ))?);
-                if let Some(scope) = self.official_replay_scope {
-                    replay = replay.with_caller_scope(scope);
-                }
+                ))?)
+                .with_caller_scope(scope);
                 (official_endpoint(region)?, replay)
             }
         };
@@ -295,6 +320,7 @@ impl BedrockProviderBuilder {
         }
         let transport = ProviderTransport::builder(endpoint)
             .with_auth(credential.into_auth(region)?)
+            .with_retry_classifier(Arc::new(BedrockRetryClassifier))
             .with_http_transport_settings(self.settings)
             .build()?;
         Ok(BedrockProvider(Arc::new(Runtime {
@@ -303,6 +329,17 @@ impl BedrockProviderBuilder {
             instance: ProviderInstanceId::new(),
         })))
     }
+}
+
+fn instance_replay_scope() -> Result<ReplayDomainId, InvalidId> {
+    static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
+    let instance = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+    // The sequence distinguishes live instances. OS-seeded randomness also
+    // distinguishes instances when serialized history survives a restart.
+    let seed = RandomState::new();
+    let high = seed.hash_one((instance, 0_u8));
+    let low = seed.hash_one((instance, 1_u8));
+    ReplayDomainId::new(format!("instance-{high:016x}{low:016x}-{instance:x}"))
 }
 
 /// Sanitized Bedrock configuration failure.
@@ -392,6 +429,23 @@ mod tests {
                 "AWS_ACCESS_KEY_ID" => Some("FIXTUREKEY"),
                 "AWS_SECRET_ACCESS_KEY" => Some("fixture-secret"),
                 "AWS_SESSION_TOKEN" => Some("fixture-token"),
+                _ => None,
+            }
+            .map(str::to_owned))
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+    }
+
+    #[test]
+    fn environment_treats_empty_session_token_as_absent() {
+        BedrockProviderBuilder::read_environment(|name| {
+            Ok(match name {
+                "AWS_REGION" => Some("us-east-1"),
+                "AWS_ACCESS_KEY_ID" => Some("FIXTUREKEY"),
+                "AWS_SECRET_ACCESS_KEY" => Some("fixture-secret"),
+                "AWS_SESSION_TOKEN" => Some(""),
                 _ => None,
             }
             .map(str::to_owned))

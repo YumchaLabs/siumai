@@ -1,14 +1,37 @@
+use std::io::{self, Write};
+
 use http::{
-    Method, StatusCode,
+    HeaderMap, Method, StatusCode,
     header::{ACCEPT, HeaderValue},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use siumai_core::{
     Error, ErrorContext, ErrorKind, Model, ModelOperation, ResponseDiagnostics, ResponseMetadata,
 };
-use siumai_transport::{ReplaySafety, RequestBody, RequestHeaders, RequestPlan, ResponseHeaders};
+use siumai_transport::{
+    ReplaySafety, RequestBody, RequestHeaders, RequestPlan, ResponseHeaders, RetryClassifier,
+    RetryReason,
+};
 
 use crate::endpoint::model_target;
+
+pub(crate) struct BedrockRetryClassifier;
+
+impl RetryClassifier for BedrockRetryClassifier {
+    fn classify_status(&self, _status: StatusCode) -> Option<RetryReason> {
+        None
+    }
+
+    fn classify_response_head(
+        &self,
+        status: StatusCode,
+        headers: &HeaderMap,
+    ) -> Option<RetryReason> {
+        (status == StatusCode::FORBIDDEN
+            && error_type(headers).is_some_and(|code| code.starts_with("ExpiredTokenException")))
+        .then_some(RetryReason::Unauthorized)
+    }
+}
 
 pub(crate) fn plan(
     model: &impl Model,
@@ -34,6 +57,29 @@ pub(crate) fn decode_json<T: DeserializeOwned>(input: &[u8]) -> Result<T, Error>
     serde_json::from_slice(input).map_err(|source| {
         Error::protocol_violation("invalid Bedrock response JSON").with_source(source)
     })
+}
+
+/// Measure compact JSON without allocating another copy of the payload.
+pub(crate) fn json_len(value: &impl Serialize, limit: usize) -> Result<usize, serde_json::Error> {
+    struct Counter(usize);
+
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(io::ErrorKind::WriteZero)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter(limit);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(limit - counter.0)
 }
 
 pub(crate) fn request_id(headers: &ResponseHeaders) -> Option<String> {
@@ -74,16 +120,12 @@ pub(crate) fn response_error(status: StatusCode, headers: &ResponseHeaders, body
         #[serde(rename = "__type", alias = "code")]
         code: Option<&'a str>,
     }
-    let code = headers
-        .expose()
-        .get("x-amzn-errortype")
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| {
-            if body.len() > 64 * 1024 {
-                return None;
-            }
-            serde_json::from_slice::<Envelope<'_>>(body).ok()?.code
-        });
+    let code = error_type(headers.expose()).or_else(|| {
+        if body.len() > 64 * 1024 {
+            return None;
+        }
+        serde_json::from_slice::<Envelope<'_>>(body).ok()?.code
+    });
     let kind = code.and_then(aws_error_kind).unwrap_or(match status {
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
         StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
@@ -95,6 +137,10 @@ pub(crate) fn response_error(status: StatusCode, headers: &ResponseHeaders, body
     });
     Error::new(kind, "Bedrock Runtime rejected the request")
         .with_diagnostics(ResponseDiagnostics::default().with_status(status.as_u16()))
+}
+
+fn error_type(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-amzn-errortype")?.to_str().ok()
 }
 
 pub(crate) fn aws_error_kind(code: &str) -> Option<ErrorKind> {

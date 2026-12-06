@@ -410,11 +410,7 @@ async fn structured_repair_reuses_shared_completed_step_history_and_settlement_c
             .iter()
             .map(Message::role)
             .collect::<Vec<_>>(),
-        vec![
-            MessageRole::User,
-            MessageRole::Assistant,
-            MessageRole::Developer,
-        ]
+        vec![MessageRole::User, MessageRole::Assistant, MessageRole::User,]
     );
 }
 

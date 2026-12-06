@@ -8,6 +8,7 @@ use siumai_core::{
     TypedProviderOptions,
 };
 
+use crate::endpoint::bedrock_arn;
 use crate::{BEDROCK_CONVERSE_API_MODE_ID, BEDROCK_PROVIDER_ID};
 
 /// Bedrock Runtime options for Converse and ConverseStream.
@@ -23,6 +24,9 @@ pub struct BedrockConverseOptions {
     pub service_tier: Option<BedrockServiceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<BedrockReasoningConfig>,
+    /// Top-k sampling for Amazon Nova v1 understanding models (0 through 128).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nova_top_k: Option<u8>,
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub additional_model_request_fields: Map<String, Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -56,7 +60,7 @@ impl TypedProviderOptions for BedrockConverseOptions {
         {
             return Err(rejected(
                 "additional_model_response_field_paths",
-                "expected at most ten nonempty JSON Pointers of up to 256 bytes",
+                "expected at most ten nonempty JSON Pointers of up to 256 characters",
             ));
         }
         if self.request_metadata.len() > 16
@@ -71,6 +75,12 @@ impl TypedProviderOptions for BedrockConverseOptions {
         }
         if self.reasoning.is_some_and(|reasoning| matches!(reasoning, BedrockReasoningConfig::BudgetTokens(tokens) if !(1024..=i32::MAX as u64).contains(&tokens))) {
             return Err(rejected("reasoning", "Claude thinking budget must be at least 1024 tokens and fit a signed 32-bit integer"));
+        }
+        if self.nova_top_k.is_some_and(|top_k| top_k > 128) {
+            return Err(rejected(
+                "nova_top_k",
+                "Nova v1 top-k sampling accepts 0 through 128",
+            ));
         }
         validate_additional_fields(&self.additional_model_request_fields)
     }
@@ -119,13 +129,7 @@ impl BedrockGuardrailConfig {
                     .first()
                     .is_some_and(|byte| matches!(byte, b'1'..=b'9'))
                 && version.bytes().all(|b| b.is_ascii_digit()));
-        if id.is_empty()
-            || id.len() > 2048
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'-' | b'_'))
-            || !valid_version
-        {
+        if !valid_guardrail_identifier(id) || !valid_version {
             return Err(rejected(
                 "guardrail_config",
                 "expected a Bedrock guardrail identifier and a positive version or DRAFT",
@@ -133,6 +137,28 @@ impl BedrockGuardrailConfig {
         }
         Ok(())
     }
+}
+
+fn valid_guardrail_identifier(value: &str) -> bool {
+    let valid_id = |id: &str| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    if value.len() > 2048 {
+        return false;
+    }
+    if let Some((region, account, resource)) = bedrock_arn(value) {
+        return (1..=20).contains(&region.len())
+            && region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && account.len() == 12
+            && account.bytes().all(|b| b.is_ascii_digit())
+            && resource.strip_prefix("guardrail/").is_some_and(valid_id);
+    }
+    valid_id(value)
 }
 
 impl fmt::Debug for BedrockGuardrailConfig {
@@ -235,7 +261,7 @@ fn option_error(source: ProviderOptionError) -> Error {
 }
 
 fn valid_json_pointer(value: &str) -> bool {
-    if value.len() > 256 || !value.starts_with('/') || value.chars().any(char::is_control) {
+    if !within_field_budget(value) || !value.starts_with('/') {
         return false;
     }
     let mut bytes = value.bytes();
@@ -248,24 +274,21 @@ fn valid_json_pointer(value: &str) -> bool {
 }
 
 fn valid_metadata(value: &str) -> bool {
-    value.len() <= 256
+    within_field_budget(value)
         && value.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
+                || matches!(byte, b' ' | b'\t'..=b'\r')
                 || matches!(
                     byte,
-                    b' ' | b'_'
-                        | b'.'
-                        | b':'
-                        | b'/'
-                        | b'='
-                        | b'+'
-                        | b'-'
-                        | b'@'
-                        | b'$'
-                        | b'#'
-                        | b','
+                    b'_' | b'.' | b':' | b'/' | b'=' | b'+' | b'-' | b'@' | b'$' | b'#' | b','
                 )
         })
+}
+
+fn within_field_budget(value: &str) -> bool {
+    const MAX_CHARS: usize = 256;
+    const MAX_UTF8_BYTES: usize = 1024;
+    value.len() <= MAX_UTF8_BYTES && value.chars().count() <= MAX_CHARS
 }
 
 fn validate_additional_fields(fields: &Map<String, Value>) -> Result<(), ProviderOptionError> {
@@ -282,6 +305,7 @@ fn validate_additional_fields(fields: &Map<String, Value>) -> Result<(), Provide
                 | "toolchoice"
                 | "paralleltoolcalls"
                 | "toolconfig"
+                | "inferenceconfig"
                 | "hostedtools"
                 | "mcpservers"
         ) {

@@ -13,7 +13,7 @@ use siumai_transport::{ProviderTransport, ReplaySafety};
 
 use crate::{
     BEDROCK_PROVIDER_ID, http,
-    models::{AMAZON_NOVA_CANVAS, base_model},
+    models::{AMAZON_NOVA_CANVAS, AMAZON_TITAN_IMAGE_GENERATOR_V2, base_model},
     options::{rejected, typed_options},
 };
 
@@ -21,6 +21,34 @@ const PNG: &str = "image/png";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_SEED: u32 = 2_147_483_646;
+// Historical Titan Image Generator G1 TEXT_IMAGE resolutions from AWS.
+const TITAN_IMAGE_SIZES: &[(u32, u32)] = &[
+    (1024, 1024),
+    (768, 768),
+    (512, 512),
+    (768, 1152),
+    (384, 576),
+    (1152, 768),
+    (576, 384),
+    (768, 1280),
+    (384, 640),
+    (1280, 768),
+    (640, 384),
+    (896, 1152),
+    (448, 576),
+    (1152, 896),
+    (576, 448),
+    (768, 1408),
+    (384, 704),
+    (1408, 768),
+    (704, 384),
+    (640, 1408),
+    (320, 704),
+    (1408, 640),
+    (704, 320),
+    (1152, 640),
+    (1173, 640),
+];
 
 /// TEXT_IMAGE settings shared by Nova Canvas and Titan Image Generator.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -147,16 +175,23 @@ impl BedrockImageModel {
             return Err(http::response_error(status, &headers, &bytes));
         }
         let wire: ImageOutput = http::decode_json(&bytes)?;
-        if wire.error.is_some() {
-            return Err(Error::new(
-                ErrorKind::Provider,
-                "Bedrock image generation reported an in-band failure",
-            ));
-        }
         if wire.images.len() > request.count() as usize {
             return Err(Error::protocol_violation(
                 "Bedrock returned more images than requested",
             ));
+        }
+        if wire.error.is_some() {
+            if wire.images.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::Provider,
+                    "Bedrock image generation reported an in-band failure",
+                ));
+            }
+            if wire.images.len() == request.count() as usize {
+                return Err(Error::protocol_violation(
+                    "Bedrock reported an image generation error alongside all requested images",
+                ));
+            }
         }
         let images = wire
             .images
@@ -255,6 +290,12 @@ fn encode(
                     "image dimensions are outside Nova Canvas's supported resolutions",
                 ));
             }
+        } else if model == AMAZON_TITAN_IMAGE_GENERATOR_V2
+            && !TITAN_IMAGE_SIZES.contains(&(width, height))
+        {
+            return Err(Error::unsupported(
+                "image dimensions are outside Titan Image Generator v2's supported resolutions",
+            ));
         }
         config["width"] = json!(width);
         config["height"] = json!(height);

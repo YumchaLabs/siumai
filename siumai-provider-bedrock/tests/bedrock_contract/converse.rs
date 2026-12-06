@@ -1,24 +1,26 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
-use serde_json::{Value, json};
+use serde_json::json;
 use siumai_core::{
     CallOptions, ContentPart, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
     LanguageModel, LanguageRequest, LanguageStreamEvent, LanguageTermination, MediaPart, Message,
-    MessagePart, Model, ReasoningEffort, StreamTerminal, StructuredOutputSpec, ToolCall,
-    ToolChoice, ToolOutcome, ToolResult, ToolSpec, UsageValue,
+    MessagePart, MessageRole, Model, ReasoningEffort, StreamTerminal, StructuredOutputSpec,
+    ToolCall, ToolChoice, ToolOutcome, ToolResult, ToolSpec, TypedProviderOptions, UsageValue,
 };
 use siumai_provider_bedrock::{
-    BedrockCachePoint, BedrockCacheTtl, BedrockConverseOptions, BedrockGuardrailConfig,
-    BedrockGuardrailTrace, BedrockPerformanceLatency, BedrockReasoningConfig,
-    BedrockReasoningEffort, BedrockServiceTier, BedrockToolResultContent, models,
+    BedrockCachePoint, BedrockCacheTtl, BedrockConverseOptions, BedrockCredential,
+    BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockPerformanceLatency,
+    BedrockReasoningConfig, BedrockReasoningEffort, BedrockServiceTier, BedrockToolResultContent,
+    models,
 };
+use siumai_transport::{ProviderHttpTransportSettings, TransportLimits};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_json, header, path},
 };
 
-use super::{custom_builder, custom_provider, prompt};
-
-const STREAM_MIME: &str = "application/vnd.amazon.eventstream";
+use super::{PNG, custom_builder, custom_provider, prompt};
+use crate::eventstream::{STREAM_MIME, event, frame, stream_response, text_stream};
 
 pub(super) fn text_response() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({
@@ -38,18 +40,18 @@ async fn converse_encodes_multimodal_tools_checkpoints_and_structured_output() {
     let user = Message::user_parts([
         MessagePart::text("Review attachments")
             .with_provider_annotation(
-                &BedrockCachePoint::default().with_ttl(BedrockCacheTtl::OneHour),
+                &BedrockCachePoint::default().with_ttl(BedrockCacheTtl::FiveMinutes),
             )
             .unwrap(),
-        MessagePart::image_bytes("image/webp", vec![2_u8]),
+        MessagePart::image_bytes("image/png", STANDARD.decode(PNG).unwrap()),
         MessagePart::new(ContentPart::Media(
             MediaPart::bytes("application/pdf", vec![3_u8]).with_name("_Q2_[budget]   (draft).pdf"),
         )),
     ])
     .unwrap();
-    let assistant = Message::assistant_parts([ContentPart::ToolCall(
-        ToolCall::local("call-1", "lookup", json!({"q":"file"})).unwrap(),
-    )])
+    let assistant = Message::assistant_parts(["call-1", "call-2", "call-3"].map(|id| {
+        ContentPart::ToolCall(ToolCall::local(id, "lookup", json!({"q":"file"})).unwrap())
+    }))
     .unwrap();
     let success = BedrockToolResultContent::success(
         "call-1",
@@ -57,7 +59,10 @@ async fn converse_encodes_multimodal_tools_checkpoints_and_structured_output() {
         [
             BedrockToolResultContent::Text("Found".to_owned()),
             BedrockToolResultContent::Json(json!({"rows": 3})),
-            BedrockToolResultContent::Image(MediaPart::bytes("image/png", vec![4_u8])),
+            BedrockToolResultContent::Image(MediaPart::bytes(
+                "image/png",
+                STANDARD.decode(PNG).unwrap(),
+            )),
         ],
     )
     .unwrap();
@@ -74,15 +79,23 @@ async fn converse_encodes_multimodal_tools_checkpoints_and_structured_output() {
         json!({"type":"object"}),
     )
     .unwrap()
-    .with_provider_annotation(&BedrockCachePoint::default().with_ttl(BedrockCacheTtl::FiveMinutes))
+    .with_provider_annotation(&BedrockCachePoint::default().with_ttl(BedrockCacheTtl::OneHour))
     .unwrap();
+    let application_result = json!({"bedrockToolResultContent": [{"text": "application data"}]});
     let schema = json!({"type":"object","properties":{"status":{"type":"string"}},"required":["status"],"additionalProperties":false});
     let request = LanguageRequest::new(vec![
         system,
         user,
         assistant,
-        Message::tool_result(success),
+        Message::new(MessageRole::Tool, [success]),
         Message::tool_result(failure),
+        Message::tool_result(ToolResult {
+            call_id: "call-3".to_owned(),
+            name: "lookup".to_owned(),
+            outcome: ToolOutcome::Success {
+                value: application_result.clone(),
+            },
+        }),
     ])
     .with_tools([tool])
     .with_tool_choice(ToolChoice::Named {
@@ -122,15 +135,20 @@ async fn converse_encodes_multimodal_tools_checkpoints_and_structured_output() {
         .and(body_json(json!({
             "system":[{"text":"fixture instructions"},{"cachePoint":{"type":"default"}}],
             "messages":[
-                {"role":"user","content":[{"text":"Review attachments"},{"cachePoint":{"type":"default","ttl":"1h"}},{"image":{"format":"webp","source":{"bytes":"Ag=="}}},{"document":{"format":"pdf","name":"Q2 [budget] (draft) pdf","source":{"bytes":"Aw=="}}}]},
-                {"role":"assistant","content":[{"toolUse":{"toolUseId":"call-1","name":"lookup","input":{"q":"file"}}}]},
+                {"role":"user","content":[{"text":"Review attachments"},{"cachePoint":{"type":"default","ttl":"5m"}},{"image":{"format":"png","source":{"bytes":PNG}}},{"document":{"format":"pdf","name":"Q2 [budget] (draft) pdf","source":{"bytes":"Aw=="}}}]},
+                {"role":"assistant","content":[
+                    {"toolUse":{"toolUseId":"call-1","name":"lookup","input":{"q":"file"}}},
+                    {"toolUse":{"toolUseId":"call-2","name":"lookup","input":{"q":"file"}}},
+                    {"toolUse":{"toolUseId":"call-3","name":"lookup","input":{"q":"file"}}},
+                ]},
                 {"role":"user","content":[
-                    {"toolResult":{"toolUseId":"call-1","status":"success","content":[{"text":"Found"},{"json":{"rows":3}},{"image":{"format":"png","source":{"bytes":"BA=="}}}]}},
+                    {"toolResult":{"toolUseId":"call-1","content":[{"text":"Found"},{"json":{"rows":3}},{"image":{"format":"png","source":{"bytes":PNG}}}]}},
                     {"toolResult":{"toolUseId":"call-2","status":"error","content":[{"text":"denied"}]}},
+                    {"toolResult":{"toolUseId":"call-3","content":[{"json":application_result}]}},
                 ]}
             ],
             "inferenceConfig":{"maxTokens":4096,"temperature":0.5,"topP":0.75,"stopSequences":["END"]},
-            "toolConfig":{"tools":[{"toolSpec":{"name":"lookup","description":"Find a document","inputSchema":{"json":{"type":"object"}}}},{"cachePoint":{"type":"default","ttl":"5m"}}],"toolChoice":{"tool":{"name":"lookup"}}},
+            "toolConfig":{"tools":[{"toolSpec":{"name":"lookup","description":"Find a document","inputSchema":{"json":{"type":"object"}}}},{"cachePoint":{"type":"default","ttl":"1h"}}],"toolChoice":{"tool":{"name":"lookup"}}},
             "outputConfig":{"textFormat":{"type":"json_schema","structure":{"jsonSchema":{"schema":schema.to_string(),"name":"result","description":"Result schema"}}}},
             "guardrailConfig":{"guardrailIdentifier":"fixtureguardrail","guardrailVersion":"2","trace":"enabled_full"},
             "performanceConfig":{"latency":"optimized"}, "serviceTier":{"type":"flex"},
@@ -164,7 +182,7 @@ async fn converse_encodes_multimodal_tools_checkpoints_and_structured_output() {
 }
 
 #[tokio::test]
-async fn suppress_tools_omits_config_and_rejects_incompatible_choices() {
+async fn suppress_tools_clears_tools_and_choice_before_validation() {
     let server = MockServer::start().await;
     let model = custom_provider(&server)
         .language("fixture.model-v1")
@@ -175,12 +193,19 @@ async fn suppress_tools_omits_config_and_rejects_incompatible_choices() {
             json!({"messages":[{"role":"user","content":[{"text":"fixture prompt"}]}]}),
         ))
         .respond_with(text_response())
-        .expect(3)
+        .expect(5)
         .mount(&server)
         .await;
     let tool = ToolSpec::new("lookup", None, json!({"type":"object"})).unwrap();
     let request = prompt().with_tools([tool]);
-    for choice in [ToolChoice::Auto, ToolChoice::None] {
+    for choice in [
+        ToolChoice::Auto,
+        ToolChoice::None,
+        ToolChoice::Required,
+        ToolChoice::Named {
+            name: "undefined".to_owned(),
+        },
+    ] {
         model
             .generate(
                 request.clone().with_tool_choice(choice),
@@ -204,20 +229,105 @@ async fn suppress_tools_omits_config_and_rejects_incompatible_choices() {
         .await
         .unwrap_err();
     assert_eq!(no_none.kind(), ErrorKind::Unsupported);
-    for (request, disabled) in [
-        (request.with_tool_choice(ToolChoice::Required), true),
-        (prompt().with_tool_choice(ToolChoice::Required), false),
+    let error = model
+        .generate(
+            prompt().with_tool_choice(ToolChoice::Required),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn managed_prompts_allow_template_only_requests_and_reject_overrides() {
+    let server = MockServer::start().await;
+    let model = custom_provider(&server)
+        .language("arn:aws:bedrock:us-east-1:123456789012:prompt/ABCDEFGHIJ:1")
+        .unwrap();
+    assert!(!model.supports_tool_suppression());
+    let target = "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aprompt%2FABCDEFGHIJ%3A1";
+    for (action, response) in [
+        ("converse", text_response()),
+        (
+            "converse-stream",
+            stream_response(text_stream("fixture answer", "end_turn")),
+        ),
     ] {
-        let error = model
-            .generate(
-                request,
-                CallOptions::default().with_tools_disabled(disabled),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        Mock::given(path(format!("{target}/{action}")))
+            .and(body_json(json!({})))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
     }
-    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    let empty = LanguageRequest::new(Vec::new());
+    let defaults = CallOptions::default();
+    let disabled = defaults.clone().with_tools_disabled(true);
+    assert_eq!(
+        model
+            .generate(empty.clone(), disabled.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+    let Err(error) = model.stream(prompt(), disabled).await else {
+        panic!("managed prompt accepted a tool-free stream request");
+    };
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    let tool = ToolSpec::new("lookup", None, json!({"type":"object"})).unwrap();
+    for request in [
+        empty.clone().with_system("override"),
+        empty.clone().with_max_output_tokens(2),
+        empty.clone().with_tools([tool]),
+    ] {
+        assert_eq!(
+            model
+                .generate(request, defaults.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    let mut native = BedrockConverseOptions::default();
+    native
+        .additional_model_request_fields
+        .insert("top_k".into(), json!(8));
+    let options = defaults
+        .clone()
+        .with_provider_options_for(&model, &native)
+        .unwrap();
+    assert_eq!(
+        model
+            .generate(empty.clone(), options)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    assert_eq!(
+        model
+            .generate(empty.clone(), defaults.clone())
+            .await
+            .unwrap()
+            .output_text()
+            .as_deref(),
+        Some("fixture answer")
+    );
+    let events = model
+        .stream(empty, defaults)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) if response.output_text().as_deref() == Some("fixture answer"))
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -299,6 +409,242 @@ async fn unsafe_or_ambiguous_request_inputs_fail_before_submission() {
             .is_err()
     );
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tool_results_must_settle_distinct_calls_from_the_preceding_wire_turn() {
+    let server = MockServer::start().await;
+    let model = custom_provider(&server).language("fixture").unwrap();
+    let call = ContentPart::ToolCall(ToolCall::local("pending", "lookup", json!({})).unwrap());
+    let calls = Message::assistant_parts([call.clone()]).unwrap();
+    let result = |id: &str| {
+        Message::tool_result(ToolResult {
+            call_id: id.to_owned(),
+            name: "lookup".to_owned(),
+            outcome: ToolOutcome::Success {
+                value: json!("done"),
+            },
+        })
+    };
+    for history in [
+        vec![result("pending")],
+        vec![calls.clone(), result("orphan")],
+        vec![calls.clone(), result("pending"), result("pending")],
+        vec![
+            calls.clone(),
+            Message::user("next"),
+            Message::assistant("answer"),
+            result("pending"),
+        ],
+        vec![
+            Message::assistant_parts([call.clone(), call]).unwrap(),
+            result("pending"),
+        ],
+    ] {
+        let error = model
+            .generate(LanguageRequest::new(history), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn validates_tool_schema_type_and_documented_structured_output_constraints() {
+    let server = MockServer::start().await;
+    let model = custom_provider(&server).language("fixture").unwrap();
+    let tool = ToolSpec::new("lookup", None, json!({"type":"array"})).unwrap();
+    let error = model
+        .generate(prompt().with_tools([tool]), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    let with_schema = |schema| {
+        prompt().with_structured_output(StructuredOutputSpec {
+            name: "fixture".to_owned(),
+            description: None,
+            schema,
+            strict: true,
+        })
+    };
+    for schema in [
+        json!({"type":"object"}),
+        json!({"type":"object","additionalProperties":true}),
+        json!({"anyOf":[{"type":"null"},{"type":"string","maxLength":5}]}),
+        json!({"type":"array","items":{"type":"integer","minimum":0}}),
+        json!({"type":"array","minItems":2}),
+        json!({"type":"string","pattern":"a(?=b)"}),
+        json!({"$ref":"https://fixture.invalid/schema"}),
+        json!({"$ref":"#/$defs/loop","$defs":{"loop":{"$ref":"#/$defs/loop"}}}),
+    ] {
+        let error = model
+            .generate(with_schema(schema), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let schema = json!({"type":"object","additionalProperties":false,"properties":{"nullable":{"enum":[null, "known"]}}});
+    Mock::given(path("/model/fixture/converse"))
+        .respond_with(text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    model
+        .generate(with_schema(schema), CallOptions::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn merged_turns_enforce_document_count_and_encoded_request_budget() {
+    let server = MockServer::start().await;
+    let document = MessagePart::pdf_bytes(vec![7_u8; 16]);
+    let documents =
+        |count| Message::user_parts(std::iter::repeat_n(document.clone(), count)).unwrap();
+    let request = LanguageRequest::new(vec![Message::user("é"), documents(1)]);
+    let expected = json!({"messages":[{"role":"user","content":[{"text":"é"},
+        {"document":{"format":"pdf","name":"document","source":{"bytes":STANDARD.encode([7_u8; 16])}}}]}]});
+    let exact_budget = serde_json::to_vec(&expected).unwrap().len();
+    let configured_model = |max_request_bytes| {
+        custom_builder(&server, "fixture-media")
+            .with_credential(BedrockCredential::unauthenticated())
+            .with_http_transport_settings(
+                ProviderHttpTransportSettings::strict_direct()
+                    .with_limits(TransportLimits {
+                        max_request_bytes,
+                        ..TransportLimits::default()
+                    })
+                    .unwrap(),
+            )
+            .build()
+            .unwrap()
+            .language("fixture")
+            .unwrap()
+    };
+    let oversized = configured_model(exact_budget - 1)
+        .generate(request.clone(), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(oversized.kind(), ErrorKind::InvalidInput);
+    let model = custom_provider(&server).language("fixture").unwrap();
+    let error = model
+        .generate(
+            LanguageRequest::new(vec![Message::user("read"), documents(3), documents(3)]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    Mock::given(path("/model/fixture/converse"))
+        .and(body_json(expected))
+        .respond_with(text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    configured_model(exact_budget)
+        .generate(request, CallOptions::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cache_checkpoints_validate_wire_order_count_and_placement() {
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    let claude = provider.language(models::CLAUDE_SONNET_4_6).unwrap();
+    let tool = ToolSpec::new("lookup", None, json!({"type":"object"}))
+        .unwrap()
+        .with_provider_annotation(
+            &BedrockCachePoint::default().with_ttl(BedrockCacheTtl::FiveMinutes),
+        )
+        .unwrap();
+    let system = Message::system("instructions")
+        .with_provider_annotation(&BedrockCachePoint::default().with_ttl(BedrockCacheTtl::OneHour))
+        .unwrap();
+    let checkpointed_text = || {
+        MessagePart::text("text")
+            .with_provider_annotation(&BedrockCachePoint::default())
+            .unwrap()
+    };
+    let visible_reasoning = MessagePart::new(ContentPart::Reasoning {
+        text: "observed".to_owned(),
+    })
+    .with_provider_annotation(&BedrockCachePoint::default())
+    .unwrap();
+    for request in [
+        LanguageRequest::new(vec![system, Message::user("question")]).with_tools([tool.clone()]),
+        LanguageRequest::new(vec![
+            Message::user_parts(std::iter::repeat_with(checkpointed_text).take(5)).unwrap(),
+        ]),
+        LanguageRequest::new(vec![
+            Message::new(MessageRole::Assistant, [visible_reasoning]),
+            Message::user("next"),
+        ]),
+        LanguageRequest::new(vec![
+            Message::user_parts([checkpointed_text()])
+                .unwrap()
+                .with_provider_annotation(&BedrockCachePoint::default())
+                .unwrap(),
+        ]),
+    ] {
+        let error = claude
+            .generate(request, CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    let nova = provider.language(models::AMAZON_NOVA_LITE).unwrap();
+    let error = nova
+        .generate(prompt().with_tools([tool]), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[test]
+fn validates_guardrail_ids_and_counts_unicode_field_paths_by_character() {
+    let mut native = BedrockConverseOptions::default();
+    for (id, valid) in [
+        ("guardrail012", true),
+        ("Guardrail012", false),
+        ("guardrail-012", false),
+        (
+            "arn:aws-eusc:bedrock:eusc-de-east-1:123456789012:guardrail/gr012",
+            true,
+        ),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:guardrail/GR012",
+            false,
+        ),
+    ] {
+        native.guardrail_config = Some(BedrockGuardrailConfig::new(id, "2"));
+        assert_eq!(native.validate().is_ok(), valid, "{id}");
+    }
+    native.guardrail_config = None;
+    native.additional_model_response_field_paths = vec![format!("/{}", "🦀".repeat(255))];
+    native
+        .request_metadata
+        .insert("request".to_owned(), format!("{}\t\n", "x".repeat(254)));
+    assert!(native.validate().is_ok());
+    native.additional_model_response_field_paths[0].push('é');
+    assert!(native.validate().is_err());
+    native.additional_model_response_field_paths.clear();
+    native
+        .request_metadata
+        .get_mut("request")
+        .unwrap()
+        .push('x');
+    assert!(native.validate().is_err());
+    native
+        .request_metadata
+        .insert("request".to_owned(), "x\u{a0}y".to_owned());
+    assert!(native.validate().is_err());
 }
 
 #[tokio::test]
@@ -385,7 +731,7 @@ async fn claude_5_5_reasoning_follows_the_selected_model_contract() {
             json!({"thinking":{"type":"disabled"}}),
         ),
         (
-            "global.anthropic.claude-sonnet-5-5",
+            "ca.anthropic.claude-sonnet-5-5",
             ReasoningEffort::Low,
             json!({"thinking":{"type":"adaptive"}, "output_config":{"effort":"low"}}),
         ),
@@ -426,6 +772,125 @@ async fn claude_5_5_reasoning_follows_the_selected_model_contract() {
         assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn validates_model_combinations_after_merging_portable_and_native_options() {
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    let defaults = CallOptions::default();
+    let tool = ToolSpec::new("lookup", None, json!({"type":"object"})).unwrap();
+    let nova = provider.language(models::AMAZON_NOVA_2_LITE).unwrap();
+    let mut native = BedrockConverseOptions::default();
+    native.reasoning = Some(BedrockReasoningConfig::NovaEffort(
+        BedrockReasoningEffort::High,
+    ));
+    let error = nova
+        .generate(
+            prompt().with_max_output_tokens(2048),
+            defaults.clone().with_provider_options(&native).unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    let sonnet = provider.language(models::CLAUDE_SONNET_5_5).unwrap();
+    let request = prompt()
+        .with_tools([tool.clone()])
+        .with_tool_choice(ToolChoice::Named {
+            name: "lookup".to_owned(),
+        });
+    let error = sonnet
+        .generate(request, defaults.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+
+    let haiku = provider.language(models::CLAUDE_HAIKU_4_5).unwrap();
+    let request = prompt().with_temperature(0.5).with_top_p(0.75);
+    let error = haiku.generate(request, defaults.clone()).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    native.reasoning = None;
+    native
+        .additional_model_request_fields
+        .insert("top_p".into(), json!(0.75));
+    let error = haiku
+        .generate(
+            prompt().with_temperature(0.5),
+            defaults
+                .clone()
+                .with_provider_options_for(&haiku, &native)
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    let sonnet = provider.language(models::CLAUDE_SONNET_4_6).unwrap();
+    native.additional_model_request_fields.clear();
+    native.reasoning = Some(BedrockReasoningConfig::BudgetTokens(2048));
+    let request = prompt().with_tools([tool]).with_max_output_tokens(1024);
+    let error = sonnet
+        .generate(
+            request.clone(),
+            defaults.clone().with_provider_options(&native).unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    native.additional_model_request_fields.insert(
+        "anthropic_beta".into(),
+        json!(["interleaved-thinking-2025-05-14"]),
+    );
+    Mock::given(path("/model/anthropic.claude-sonnet-4-6/converse"))
+        .and(body_json(json!({
+            "messages":[{"role":"user","content":[{"text":"fixture prompt"}]}],
+            "toolConfig":{"tools":[{"toolSpec":{"name":"lookup","inputSchema":{"json":{"type":"object"}}}}]},
+            "inferenceConfig":{"maxTokens":1024},
+            "additionalModelRequestFields":{
+                "anthropic_beta":["interleaved-thinking-2025-05-14"],
+                "thinking":{"type":"enabled","budget_tokens":2048},
+            },
+        })))
+        .respond_with(text_response()).expect(1).mount(&server).await;
+    sonnet
+        .generate(
+            request,
+            defaults
+                .clone()
+                .with_provider_options_for(&sonnet, &native)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let nova = provider.language(models::AMAZON_NOVA_LITE).unwrap();
+    let mut native = BedrockConverseOptions::default();
+    native.nova_top_k = Some(128);
+    Mock::given(path("/model/amazon.nova-lite-v1%3A0/converse"))
+        .and(body_json(json!({
+            "messages":[{"role":"user","content":[{"text":"fixture prompt"}]}],
+            "additionalModelRequestFields":{"inferenceConfig":{"topK":128}},
+        })))
+        .respond_with(text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    nova.generate(
+        prompt(),
+        defaults.clone().with_provider_options(&native).unwrap(),
+    )
+    .await
+    .unwrap();
+    native.nova_top_k = Some(129);
+    assert!(native.validate().is_err());
+    native.nova_top_k = None;
+    native
+        .additional_model_request_fields
+        .insert("inferenceConfig".into(), json!({"topK":128}));
+    assert!(native.validate().is_err());
 }
 
 #[tokio::test]
@@ -547,6 +1012,248 @@ async fn converse_stream_orders_content_and_flushes_usage_after_message_stop() {
 }
 
 #[tokio::test]
+async fn buffered_and_streaming_tool_identity_fails_closed() {
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    let server_tool = json!({"toolUseId":"server-call","name":"lookup","type":"server_tool_use"});
+    let local_tool = json!({"toolUseId":"local-call","name":"lookup"});
+    for (name, identities, kind) in [
+        ("server-tool", vec![server_tool], ErrorKind::Unsupported),
+        (
+            "duplicate-tool",
+            vec![local_tool.clone(), local_tool],
+            ErrorKind::ProtocolViolation,
+        ),
+    ] {
+        let mut content = Vec::new();
+        let mut events = vec![event("messageStart", json!({"role":"assistant"}))];
+        for (index, identity) in identities.into_iter().enumerate() {
+            events.extend([
+                event(
+                    "contentBlockStart",
+                    json!({"contentBlockIndex":index,"start":{"toolUse":identity}}),
+                ),
+                event(
+                    "contentBlockDelta",
+                    json!({"contentBlockIndex":index,"delta":{"toolUse":{"input":"{}"}}}),
+                ),
+                event("contentBlockStop", json!({"contentBlockIndex":index})),
+            ]);
+            let mut tool = identity;
+            tool["input"] = json!({});
+            content.push(json!({"toolUse":tool}));
+        }
+        Mock::given(path(format!("/model/{name}/converse")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output":{"message":{"role":"assistant","content":content}},"stopReason":"tool_use"})))
+            .expect(1).mount(&server).await;
+        Mock::given(path(format!("/model/{name}/converse-stream")))
+            .respond_with(stream_response(events.concat()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let model = provider.language(name).unwrap();
+        let error = model
+            .generate(prompt(), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), kind);
+        let events = model
+            .stream(prompt(), CallOptions::default())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            matches!(events.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. })) if error.kind() == kind)
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LanguageStreamEvent::ToolCall(_)))
+        );
+        if kind == ErrorKind::Unsupported {
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                LanguageStreamEvent::ToolInputStart { .. }
+                    | LanguageStreamEvent::ToolInputDelta { .. }
+            )));
+        }
+    }
+}
+
+#[tokio::test]
+async fn incomplete_stops_keep_text_without_emitting_callable_tools() {
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    for (reason, input) in [
+        ("malformed_tool_use", "{"),
+        ("malformed_model_output", "{}"),
+        ("model_context_window_exceeded", "{"),
+        ("max_tokens", "{"),
+    ] {
+        let text = "observable partial answer";
+        let mut tool = json!({"toolUseId":"call","name":"lookup"});
+        let events = [
+            event("messageStart", json!({"role":"assistant"})),
+            event(
+                "contentBlockDelta",
+                json!({"contentBlockIndex":0,"delta":{"text":text}}),
+            ),
+            event("contentBlockStop", json!({"contentBlockIndex":0})),
+            event(
+                "contentBlockStart",
+                json!({"contentBlockIndex":1,"start":{"toolUse":tool}}),
+            ),
+            event(
+                "contentBlockDelta",
+                json!({"contentBlockIndex":1,"delta":{"toolUse":{"input":input}}}),
+            ),
+            event("contentBlockStop", json!({"contentBlockIndex":1})),
+            event("messageStop", json!({"stopReason":reason})),
+            event("metadata", json!({})),
+        ];
+        tool["input"] = serde_json::from_str(input).unwrap_or_else(|_| json!(input));
+        let content = json!([{"text":text}, {"toolUse":tool}]);
+        Mock::given(path(format!("/model/{reason}/converse")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output":{"message":{"role":"assistant","content":content}},"stopReason":reason})))
+            .expect(1).mount(&server).await;
+        Mock::given(path(format!("/model/{reason}/converse-stream")))
+            .respond_with(stream_response(events.concat()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let model = provider.language(reason).unwrap();
+        let buffered = model
+            .generate(prompt(), CallOptions::default())
+            .await
+            .unwrap();
+        let events = model
+            .stream(prompt(), CallOptions::default())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LanguageStreamEvent::ToolCall(_)))
+        );
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: streaming,
+        })) = events.last()
+        else {
+            panic!("expected a terminal response carrying partial text");
+        };
+        let expected = LanguageTermination::Incomplete(if reason == "max_tokens" {
+            LanguageIncompleteReason::MaxOutputTokens
+        } else {
+            LanguageIncompleteReason::Other(reason.to_owned())
+        });
+        for response in [&buffered, streaming.as_ref()] {
+            assert_eq!(response.termination(), &expected);
+            assert_eq!(response.content(), &[ContentPart::text(text)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_retain_citations_native_content_and_redacted_trace() {
+    let server = MockServer::start().await;
+    let model = custom_provider(&server).language("fixture.cited").unwrap();
+    let citation = json!({
+        "title":"Reference", "location":{"documentChar":{"documentIndex":0,"start":5,"end":12}},
+        "sourceContent":[{"text":"excerpt"}],
+    });
+    let metadata = json!({
+        "trace":{"guardrail":{"inputAssessment":{"fixture":"private-trace-canary"}}},
+        "metrics":{"latencyMs":14}, "serviceTier":{"type":"flex"},
+        "performanceConfig":{"latency":"optimized"}, "usage":{"inputTokens":2,"outputTokens":3},
+    });
+    let mut body = metadata.clone();
+    body["output"] = json!({"message":{"role":"assistant","content":[
+        {"citationsContent":{"content":[{"text":"Cited answer"}],"citations":[citation]}},
+        {"image":{"format":"png","source":{"bytes":PNG}}},
+    ]}});
+    body["stopReason"] = json!("end_turn");
+    Mock::given(path("/model/fixture.cited/converse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events = [
+        event("messageStart", json!({"role":"assistant"})),
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex":0,"delta":{"text":"Cited answer"}}),
+        ),
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex":0,"delta":{"citation":citation}}),
+        ),
+        event("contentBlockStop", json!({"contentBlockIndex":0})),
+        event(
+            "contentBlockStart",
+            json!({"contentBlockIndex":1,"start":{"image":{"format":"png"}}}),
+        ),
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex":1,"delta":{"image":{"source":{"bytes":PNG}}}}),
+        ),
+        event("contentBlockStop", json!({"contentBlockIndex":1})),
+        event("messageStop", json!({"stopReason":"end_turn"})),
+        event("metadata", metadata.clone()),
+    ]
+    .concat();
+    Mock::given(path("/model/fixture.cited/converse-stream"))
+        .respond_with(stream_response(events))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let buffered = model
+        .generate(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    let events = model
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+        response: streaming,
+    })) = events.last()
+    else {
+        panic!("expected cited response");
+    };
+    assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::Citation(citation) if citation.source_id == "document-0")));
+    assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::ProviderOpaque(item) if item.kind() == "bedrock-image")));
+    assert!(!format!("{events:?}").contains("private-trace-canary"));
+    for response in [&buffered, streaming.as_ref()] {
+        assert_eq!(response.output_text().as_deref(), Some("Cited answer"));
+        assert!(matches!(&response.content()[1], ContentPart::Citation(part)
+            if part.source_id == "document-0" && part.title.as_deref() == Some("Reference")
+                && part.start == Some(5) && part.end == Some(12)
+                && part.provider["bedrock"]["sourceContent"] == citation["sourceContent"]));
+        assert!(
+            matches!(&response.content()[2], ContentPart::ProviderOpaque(item)
+            if item.kind() == "bedrock-image" && item.provenance().matches_replay_target(model.descriptor().scope()))
+        );
+        assert!(
+            matches!(&response.content()[3], ContentPart::ProviderOpaque(item)
+            if item.kind() == "bedrock-converse-trace" && item.data() == &metadata["trace"])
+        );
+        let native = &response.provider_metadata()["bedrock"];
+        for key in ["metrics", "serviceTier", "performanceConfig"] {
+            assert_eq!(native[key], metadata[key]);
+        }
+        assert_eq!(native["trace"]["opaqueItemKind"], "bedrock-converse-trace");
+        assert!(!format!("{response:?}").contains("private-trace-canary"));
+    }
+}
+
+#[tokio::test]
 async fn stream_errors_preserve_partial_text_and_fail_closed_on_trailing_frames() {
     let server = MockServer::start().await;
     let provider = custom_provider(&server);
@@ -558,20 +1265,48 @@ async fn stream_errors_preserve_partial_text_and_fail_closed_on_trailing_frames(
         ),
     ]
     .concat();
-    let tail = [
+    let stop = [
         event("contentBlockStop", json!({"contentBlockIndex":0})),
         event("messageStop", json!({"stopReason":"end_turn"})),
-        event(
-            "metadata",
-            json!({"usage":{"inputTokens":5,"outputTokens":2}}),
-        ),
     ]
     .concat();
+    let metadata = event(
+        "metadata",
+        json!({"usage":{"inputTokens":5,"outputTokens":2}}),
+    );
+    let complete = [start.as_slice(), stop.as_slice(), metadata.as_slice()].concat();
     let cases = [
         ("early", start.clone(), ErrorKind::UnexpectedEof),
         (
+            "missing-metadata",
+            [start.as_slice(), stop.as_slice()].concat(),
+            ErrorKind::UnexpectedEof,
+        ),
+        (
+            "truncated-metadata",
+            [
+                start.as_slice(),
+                stop.as_slice(),
+                &metadata[..metadata.len() - 1],
+            ]
+            .concat(),
+            ErrorKind::UnexpectedEof,
+        ),
+        (
+            "early-metadata",
+            [
+                start.clone(),
+                event(
+                    "metadata",
+                    json!({"usage":{"inputTokens":5,"outputTokens":2}}),
+                ),
+            ]
+            .concat(),
+            ErrorKind::ProtocolViolation,
+        ),
+        (
             "partial",
-            [start.as_slice(), tail.as_slice(), b"unfinished"].concat(),
+            [complete.as_slice(), b"unfinished"].concat(),
             ErrorKind::ProtocolViolation,
         ),
         (
@@ -586,8 +1321,7 @@ async fn stream_errors_preserve_partial_text_and_fail_closed_on_trailing_frames(
         (
             "after-stop",
             [
-                start.as_slice(),
-                tail.as_slice(),
+                complete.as_slice(),
                 exception("error", ":error-code", "validationException").as_slice(),
             ]
             .concat(),
@@ -698,63 +1432,9 @@ async fn stream_setup_errors_and_in_band_aws_exceptions_have_distinct_boundaries
     }
 }
 
-fn stream_response(body: Vec<u8>) -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_raw(body, STREAM_MIME)
-}
-
-fn event(kind: &str, value: Value) -> Vec<u8> {
-    frame(
-        &[
-            (":message-type", "event"),
-            (":event-type", kind),
-            (":content-type", "application/json"),
-        ],
-        value,
-    )
-}
-
 fn exception(kind: &str, header: &str, code: &str) -> Vec<u8> {
     frame(
         &[(":message-type", kind), (header, code)],
         json!({"message":"fixture-private-exception"}),
     )
-}
-
-fn frame(headers: &[(&str, &str)], value: Value) -> Vec<u8> {
-    let mut encoded = Vec::new();
-    for (name, value) in headers {
-        encoded.push(u8::try_from(name.len()).unwrap());
-        encoded.extend_from_slice(name.as_bytes());
-        encoded.push(7);
-        encoded.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
-        encoded.extend_from_slice(value.as_bytes());
-    }
-    let body = serde_json::to_vec(&value).unwrap();
-    let mut wire = Vec::new();
-    wire.extend_from_slice(
-        &u32::try_from(16 + encoded.len() + body.len())
-            .unwrap()
-            .to_be_bytes(),
-    );
-    wire.extend_from_slice(&u32::try_from(encoded.len()).unwrap().to_be_bytes());
-    wire.extend_from_slice(&crc(&wire).to_be_bytes());
-    wire.extend(encoded);
-    wire.extend(body);
-    wire.extend_from_slice(&crc(&wire).to_be_bytes());
-    wire
-}
-
-fn crc(input: &[u8]) -> u32 {
-    let mut state = u32::MAX;
-    for byte in input {
-        state ^= u32::from(*byte);
-        for _ in 0..8 {
-            state = if state & 1 == 1 {
-                (state >> 1) ^ 0xedb8_8320
-            } else {
-                state >> 1
-            };
-        }
-    }
-    !state
 }
