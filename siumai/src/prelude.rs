@@ -6,22 +6,23 @@ pub use crate::middleware::{
     LanguageModelMiddleware, SimulateStreamingMiddleware, TracingMiddleware, WrappedLanguageModel,
     wrap_language_model, wrap_shared_language_model,
 };
-pub use crate::selectors::{EmbeddingSelector, ModelSelector};
 pub use crate::{
     CallOptions, Cancellation, ContentPart, EmbeddingClient, EmbeddingModel, EmbeddingRequest,
-    EmbeddingResponse, Error, GenerationConfig, ImageClient, ImageModel, ImageRequest,
-    ImageResponse, LanguageCallError, LanguageClient, LanguageCompletionReason,
+    EmbeddingResponse, EmbeddingSelector, Error, GenerateImageCall, GenerateSpeechCall,
+    GenerationConfig, ImageClient, ImageModel, ImageModelSource, ImageRequest, ImageResponse,
+    ImageSelector, ImageSize, LanguageCallError, LanguageClient, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageInput, LanguageModel, LanguageRequest, LanguageResponse,
     LanguageStream, LanguageStreamEvent, LanguageTermination, MediaData, MediaPart, Message,
-    MessagePart, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, PartialLanguageOutput,
-    Provider, ProviderId, ReasoningEffort, RerankCandidate, RerankClient, RerankModel,
-    RerankRequest, RerankResponse, ResponseMetadata, RetryIntent, Siumai, SiumaiBuilder,
-    SiumaiProviderBuilder, SpeechClient, SpeechModel, SpeechRequest, SpeechResponse,
-    StreamTerminal, ToolChoice, ToolSpec, TranscriptionClient, TranscriptionModel,
-    TranscriptionRequest, TranscriptionResponse, Usage, UsageUpdate, UsageUpdateKind,
-    cosine_similarity,
+    MessagePart, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, ModelSelector,
+    PartialLanguageOutput, Provider, ProviderId, ReasoningEffort, RerankCandidate, RerankClient,
+    RerankDocumentsCall, RerankModel, RerankModelSource, RerankRequest, RerankResponse,
+    RerankSelector, ResponseMetadata, RetryIntent, Siumai, SiumaiBuilder, SiumaiProviderBuilder,
+    SpeechClient, SpeechModel, SpeechModelSource, SpeechRequest, SpeechResponse, SpeechSelector,
+    StreamTerminal, ToolChoice, ToolSpec, TranscribeCall, TranscriptionClient, TranscriptionModel,
+    TranscriptionModelSource, TranscriptionRequest, TranscriptionResponse, TranscriptionSelector,
+    Usage, UsageUpdate, UsageUpdateKind, cosine_similarity, embedding, generate_image,
+    generate_speech, image, language, rerank, speech, transcribe, transcription,
 };
-pub use crate::{embedding, image, language, rerank, speech, transcription};
 
 #[cfg(feature = "runtime")]
 pub use crate::runtime::{
@@ -42,51 +43,58 @@ pub use crate::registry::{
 };
 
 // Feature-gated lazy model selectors
-#[cfg(feature = "alibaba")]
-pub use crate::selectors::alibaba;
 #[cfg(feature = "anthropic")]
-pub use crate::selectors::anthropic;
-#[cfg(feature = "azure-openai")]
-pub use crate::selectors::azure_openai;
+pub use crate::anthropic;
 #[cfg(feature = "cerebras")]
-pub use crate::selectors::cerebras;
+pub use crate::cerebras;
+#[cfg(feature = "deepinfra")]
+pub use crate::deepinfra;
 #[cfg(feature = "deepseek")]
-pub use crate::selectors::deepseek;
+pub use crate::deepseek;
 #[cfg(feature = "fireworks")]
-pub use crate::selectors::fireworks;
-#[cfg(feature = "groq")]
-pub use crate::selectors::groq;
-#[cfg(feature = "minimax")]
-pub use crate::selectors::minimax;
+pub use crate::fireworks;
+#[cfg(feature = "lmstudio")]
+pub use crate::lmstudio;
 #[cfg(feature = "mistral")]
-pub use crate::selectors::mistral;
+pub use crate::mistral;
 #[cfg(feature = "moonshotai")]
-pub use crate::selectors::moonshotai;
+pub use crate::moonshotai;
+#[cfg(feature = "nvidia")]
+pub use crate::nvidia;
 #[cfg(feature = "ollama")]
-pub use crate::selectors::ollama;
-#[cfg(feature = "openai")]
-pub use crate::selectors::openai;
+pub use crate::ollama;
 #[cfg(feature = "openrouter")]
-pub use crate::selectors::openrouter;
+pub use crate::openrouter;
 #[cfg(feature = "perplexity")]
-pub use crate::selectors::perplexity;
+pub use crate::perplexity;
+#[cfg(feature = "siliconflow")]
+pub use crate::siliconflow;
 #[cfg(feature = "together")]
-pub use crate::selectors::together;
-#[cfg(feature = "volcengine")]
-pub use crate::selectors::volcengine;
-#[cfg(feature = "xai")]
-pub use crate::selectors::xai;
-#[cfg(feature = "google")]
-pub use crate::selectors::{gemini, google};
-
-// Feature-gated lazy embedding selectors
+pub use crate::together;
+#[cfg(feature = "vllm")]
+pub use crate::vllm;
 #[cfg(feature = "alibaba")]
-pub use crate::selectors::alibaba_embedding;
+pub use crate::{alibaba, alibaba_embedding};
 #[cfg(feature = "azure-openai")]
-pub use crate::selectors::azure_openai_embedding;
+pub use crate::{azure_openai, azure_openai_embedding};
 #[cfg(feature = "cohere")]
-pub use crate::selectors::cohere_embedding;
-#[cfg(feature = "openai")]
-pub use crate::selectors::openai_embedding;
+pub use crate::{cohere_embedding, cohere_rerank};
+#[cfg(feature = "deepgram")]
+pub use crate::{deepgram_speech, deepgram_transcription};
+#[cfg(feature = "elevenlabs")]
+pub use crate::{elevenlabs_speech, elevenlabs_transcription};
 #[cfg(feature = "google")]
-pub use crate::selectors::{gemini_embedding, google_embedding};
+pub use crate::{
+    gemini, gemini_embedding, gemini_image, gemini_speech, google, google_embedding, google_image,
+    google_speech,
+};
+#[cfg(feature = "groq")]
+pub use crate::{groq, groq_speech, groq_transcription};
+#[cfg(feature = "minimax")]
+pub use crate::{minimax, minimax_image, minimax_speech};
+#[cfg(feature = "openai")]
+pub use crate::{openai, openai_embedding, openai_image, openai_speech, openai_transcription};
+#[cfg(feature = "volcengine")]
+pub use crate::{volcengine, volcengine_image};
+#[cfg(feature = "xai")]
+pub use crate::{xai, xai_image, xai_speech, xai_transcription};

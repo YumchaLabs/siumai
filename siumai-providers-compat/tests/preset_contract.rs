@@ -3,6 +3,11 @@
     feature = "openrouter",
     feature = "azure-openai",
     feature = "perplexity",
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+    feature = "lmstudio",
+    feature = "vllm",
 ))]
 
 use serde_json::json;
@@ -490,4 +495,282 @@ async fn perplexity_uses_the_documented_sonar_target() {
         requests[0].headers["authorization"],
         "Bearer perplexity-canary-key"
     );
+}
+
+#[cfg(any(
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+    feature = "lmstudio",
+    feature = "vllm"
+))]
+mod popular_presets {
+    use super::*;
+    use siumai_core::Model;
+
+    const KEY: &str = "preset-api-key-canary";
+    const ENDPOINT_MARKER: &str = "endpoint-canary";
+
+    fn check_model(model: &OpenAiCompatibleLanguageModel, provider: &str) {
+        assert_eq!(model.provider_id().as_str(), provider);
+        assert_eq!(model.model_id().as_str(), "future-model");
+        assert!(model.supports_tool_suppression());
+    }
+
+    fn check_redacted(value: &impl std::fmt::Debug) {
+        let debug = format!("{value:?}");
+        assert!(!debug.contains(KEY));
+        assert!(!debug.contains(ENDPOINT_MARKER));
+    }
+
+    #[cfg(any(feature = "deepinfra", feature = "siliconflow", feature = "nvidia"))]
+    macro_rules! cloud_preset_contract {
+        ($test:ident, $provider:ident, $id:literal, $url:literal, $key_env:literal) => {
+            #[tokio::test]
+            async fn $test() {
+                use siumai_providers_compat::$provider;
+
+                assert_eq!($provider::DEFAULT_BASE_URL, $url);
+                assert_eq!($provider::ENV_API_KEY, $key_env);
+                let default = $provider::with_api_key(KEY).unwrap();
+                check_model(&default.language_model("future-model").unwrap(), $id);
+
+                let server = MockServer::start().await;
+                let default_url = url::Url::parse($provider::DEFAULT_BASE_URL).unwrap();
+                let prefix = format!("/{ENDPOINT_MARKER}{}", default_url.path());
+                chat_completion(&format!("{prefix}/chat/completions"))
+                    .mount(&server)
+                    .await;
+                let builder = $provider::builder()
+                    .with_base_url(format!("{}{prefix}", server.uri()))
+                    .with_api_key(KEY);
+                check_redacted(&builder);
+                let provider = builder.build().unwrap();
+                check_redacted(&provider);
+                let model = provider.language_model("future-model").unwrap();
+                check_model(&model, $id);
+                generate(model).await;
+                let requests = server.received_requests().await.unwrap();
+                assert_eq!(
+                    requests[0].headers["authorization"],
+                    format!("Bearer {KEY}")
+                );
+            }
+        };
+    }
+
+    #[cfg(feature = "deepinfra")]
+    cloud_preset_contract!(
+        deepinfra_auth_and_base_path,
+        DeepInfraProvider,
+        "deepinfra",
+        "https://api.deepinfra.com/v1/openai",
+        "DEEPINFRA_API_KEY"
+    );
+    #[cfg(feature = "siliconflow")]
+    cloud_preset_contract!(
+        siliconflow_auth_and_base_path,
+        SiliconFlowProvider,
+        "siliconflow",
+        "https://api.siliconflow.cn/v1",
+        "SILICONFLOW_API_KEY"
+    );
+    #[cfg(feature = "nvidia")]
+    cloud_preset_contract!(
+        nvidia_auth_and_base_path,
+        NvidiaProvider,
+        "nvidia",
+        "https://integrate.api.nvidia.com/v1",
+        "NVIDIA_API_KEY"
+    );
+
+    #[cfg(any(feature = "lmstudio", feature = "vllm"))]
+    macro_rules! local_preset_contract {
+        ($test:ident, $provider:ident, $id:literal, $url:literal, $base_env:literal, $key_env:literal) => {
+            #[tokio::test]
+            async fn $test() {
+                use siumai_providers_compat::$provider;
+                use siumai_transport::{ProviderHttpTransportSettings, TransportLimits};
+
+                assert_eq!($provider::DEFAULT_BASE_URL, $url);
+                assert_eq!($provider::ENV_BASE_URL, $base_env);
+                assert_eq!($provider::ENV_API_KEY, $key_env);
+                let local = $provider::local()
+                    .unwrap()
+                    .language_model("future-model")
+                    .unwrap();
+                check_model(&local, $id);
+                assert_eq!(local.descriptor().platform(), Some("local"));
+
+                let server = MockServer::start().await;
+                let prefix = format!("/{ENDPOINT_MARKER}/v1");
+                let base_url = format!("{}{prefix}", server.uri());
+                let settings = ProviderHttpTransportSettings::strict_direct()
+                    .with_limits(TransportLimits {
+                        max_request_bytes: 1,
+                        ..TransportLimits::default()
+                    })
+                    .unwrap();
+                let limited = $provider::builder()
+                    .with_base_url(&base_url)
+                    .with_http_transport_settings(settings)
+                    .build()
+                    .unwrap()
+                    .language_model("future-model")
+                    .unwrap();
+                let error = limited
+                    .generate(
+                        LanguageRequest::new(vec![Message::user("hi")]),
+                        CallOptions::default(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), siumai_core::ErrorKind::InvalidInput);
+                assert!(server.received_requests().await.unwrap().is_empty());
+
+                for key in [None, Some(KEY)] {
+                    server.reset().await;
+                    chat_completion(&format!("{prefix}/chat/completions"))
+                        .mount(&server)
+                        .await;
+                    let builder = $provider::builder().with_base_url(&base_url);
+                    let builder = match key {
+                        Some(key) => builder.with_api_key(key),
+                        None => builder,
+                    };
+                    check_redacted(&builder);
+                    let provider = builder.build().unwrap();
+                    check_redacted(&provider);
+                    let model = provider.language_model("future-model").unwrap();
+                    check_model(&model, $id);
+                    generate(model).await;
+                    let requests = server.received_requests().await.unwrap();
+                    let authorization = requests[0]
+                        .headers
+                        .get("authorization")
+                        .map(|value| value.to_str().unwrap());
+                    assert_eq!(
+                        authorization,
+                        key.map(|key| format!("Bearer {key}")).as_deref()
+                    );
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "lmstudio")]
+    local_preset_contract!(
+        lmstudio_optional_bearer_and_local_defaults,
+        LmStudioProvider,
+        "lmstudio",
+        "http://127.0.0.1:1234/v1",
+        "LMSTUDIO_BASE_URL",
+        "LMSTUDIO_API_KEY"
+    );
+    #[cfg(feature = "vllm")]
+    local_preset_contract!(
+        vllm_optional_bearer_and_local_defaults,
+        VllmProvider,
+        "vllm",
+        "http://127.0.0.1:8000/v1",
+        "VLLM_BASE_URL",
+        "VLLM_API_KEY"
+    );
+
+    #[cfg(all(
+        feature = "deepinfra",
+        feature = "siliconflow",
+        feature = "nvidia",
+        feature = "lmstudio",
+        feature = "vllm"
+    ))]
+    #[tokio::test]
+    async fn presets_read_credentials_and_local_base_urls_from_the_environment() {
+        use siumai_providers_compat::{
+            DeepInfraProvider, LmStudioProvider, NvidiaProvider, PresetConfigError,
+            SiliconFlowProvider, VllmProvider,
+        };
+        use std::env;
+
+        const TEST_MODE: &str = "SIUMAI_POPULAR_PRESET_ENV_TEST";
+        let cloud_keys = ["DEEPINFRA_API_KEY", "SILICONFLOW_API_KEY", "NVIDIA_API_KEY"];
+        if let Ok(mode) = env::var(TEST_MODE) {
+            let cloud_models = [
+                DeepInfraProvider::from_env().map(|p| p.language_model("future-model").unwrap()),
+                SiliconFlowProvider::from_env().map(|p| p.language_model("future-model").unwrap()),
+                NvidiaProvider::from_env().map(|p| p.language_model("future-model").unwrap()),
+            ];
+            for ((model, key), id) in
+                cloud_models
+                    .into_iter()
+                    .zip(cloud_keys)
+                    .zip(["deepinfra", "siliconflow", "nvidia"])
+            {
+                if mode == "configured" {
+                    check_model(&model.unwrap(), id);
+                } else {
+                    assert!(
+                        matches!(model, Err(PresetConfigError::MissingSetting(name)) if name == key)
+                    );
+                }
+            }
+
+            let lmstudio = LmStudioProvider::from_env()
+                .unwrap()
+                .language_model("future-model")
+                .unwrap();
+            let vllm = VllmProvider::from_env()
+                .unwrap()
+                .language_model("future-model")
+                .unwrap();
+            check_model(&lmstudio, "lmstudio");
+            check_model(&vllm, "vllm");
+            if mode == "configured" {
+                generate(lmstudio).await;
+                generate(vllm).await;
+            }
+            return;
+        }
+
+        let server = MockServer::start().await;
+        chat_completion("/studio/v1/chat/completions")
+            .mount(&server)
+            .await;
+        chat_completion("/vllm/v1/chat/completions")
+            .mount(&server)
+            .await;
+        for mode in ["missing", "configured"] {
+            let mut child = tokio::process::Command::new(env::current_exe().unwrap());
+            child.args(["--exact", "popular_presets::presets_read_credentials_and_local_base_urls_from_the_environment"])
+                .env(TEST_MODE, mode);
+            for key in cloud_keys
+                .into_iter()
+                .chain(["LMSTUDIO_API_KEY", "VLLM_API_KEY"])
+            {
+                if mode == "configured" {
+                    child.env(key, KEY);
+                } else {
+                    child.env_remove(key);
+                }
+            }
+            for (base_url, suffix) in [("LMSTUDIO_BASE_URL", "studio"), ("VLLM_BASE_URL", "vllm")] {
+                if mode == "configured" {
+                    child.env(base_url, format!("{}/{suffix}/v1", server.uri()));
+                } else {
+                    child.env_remove(base_url);
+                }
+            }
+            let output = child.output().await.unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request.headers["authorization"], format!("Bearer {KEY}"));
+        }
+    }
 }

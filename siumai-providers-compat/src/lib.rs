@@ -42,6 +42,11 @@ pub use anthropic_compatible::{
     feature = "fireworks",
     feature = "perplexity",
     feature = "cerebras",
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+    feature = "lmstudio",
+    feature = "vllm",
 ))]
 pub mod presets;
 #[cfg(any(
@@ -53,6 +58,11 @@ pub mod presets;
     feature = "fireworks",
     feature = "perplexity",
     feature = "cerebras",
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+    feature = "lmstudio",
+    feature = "vllm",
 ))]
 pub use presets::*;
 

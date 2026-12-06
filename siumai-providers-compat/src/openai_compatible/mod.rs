@@ -18,6 +18,11 @@ pub(crate) use configured::instance_replay_domain;
     feature = "fireworks",
     feature = "perplexity",
     feature = "cerebras",
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+    feature = "lmstudio",
+    feature = "vllm",
 ))]
 pub(crate) use configured::{endpoint_for_url, instance_profile};
 

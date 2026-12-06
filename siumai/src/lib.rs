@@ -44,61 +44,77 @@ pub mod __private {
 }
 
 pub use self::embedding::{EmbedResult, EmbeddingModelSource, embed_many, embed_text};
-pub use self::selectors::{EmbeddingSelector, ModelSelector};
+pub use self::image::{GenerateImageCall, ImageModelSource, generate_image};
+pub use self::rerank::{RerankDocumentsCall, RerankModelSource, fluent::rerank};
+pub use self::selectors::{
+    EmbeddingSelector, ImageSelector, ModelSelector, RerankSelector, SpeechSelector,
+    TranscriptionSelector,
+};
 pub use self::siumai::{
     EmbeddingClient, ImageClient, LanguageClient, RerankClient, Siumai, SiumaiBuilder,
     SiumaiProviderBuilder, SpeechClient, TranscriptionClient,
 };
+pub use self::speech::{GenerateSpeechCall, SpeechModelSource, generate_speech};
+pub use self::transcription::{TranscribeCall, TranscriptionModelSource, fluent::transcribe};
 
 // Re-export feature-gated lazy model selectors directly at crate root.
-#[cfg(feature = "alibaba")]
-pub use self::selectors::alibaba;
 #[cfg(feature = "anthropic")]
 pub use self::selectors::anthropic;
-#[cfg(feature = "azure-openai")]
-pub use self::selectors::azure_openai;
 #[cfg(feature = "cerebras")]
 pub use self::selectors::cerebras;
+#[cfg(feature = "deepinfra")]
+pub use self::selectors::deepinfra;
 #[cfg(feature = "deepseek")]
 pub use self::selectors::deepseek;
 #[cfg(feature = "fireworks")]
 pub use self::selectors::fireworks;
-#[cfg(feature = "groq")]
-pub use self::selectors::groq;
-#[cfg(feature = "minimax")]
-pub use self::selectors::minimax;
+#[cfg(feature = "lmstudio")]
+pub use self::selectors::lmstudio;
 #[cfg(feature = "mistral")]
 pub use self::selectors::mistral;
 #[cfg(feature = "moonshotai")]
 pub use self::selectors::moonshotai;
+#[cfg(feature = "nvidia")]
+pub use self::selectors::nvidia;
 #[cfg(feature = "ollama")]
 pub use self::selectors::ollama;
-#[cfg(feature = "openai")]
-pub use self::selectors::openai;
 #[cfg(feature = "openrouter")]
 pub use self::selectors::openrouter;
 #[cfg(feature = "perplexity")]
 pub use self::selectors::perplexity;
+#[cfg(feature = "siliconflow")]
+pub use self::selectors::siliconflow;
 #[cfg(feature = "together")]
 pub use self::selectors::together;
-#[cfg(feature = "volcengine")]
-pub use self::selectors::volcengine;
-#[cfg(feature = "xai")]
-pub use self::selectors::xai;
-#[cfg(feature = "google")]
-pub use self::selectors::{gemini, google};
-
-// Re-export feature-gated lazy embedding selectors directly at crate root.
+#[cfg(feature = "vllm")]
+pub use self::selectors::vllm;
 #[cfg(feature = "alibaba")]
-pub use self::selectors::alibaba_embedding;
+pub use self::selectors::{alibaba, alibaba_embedding};
 #[cfg(feature = "azure-openai")]
-pub use self::selectors::azure_openai_embedding;
+pub use self::selectors::{azure_openai, azure_openai_embedding};
 #[cfg(feature = "cohere")]
-pub use self::selectors::cohere_embedding;
-#[cfg(feature = "openai")]
-pub use self::selectors::openai_embedding;
+pub use self::selectors::{cohere_embedding, cohere_rerank};
+#[cfg(feature = "deepgram")]
+pub use self::selectors::{deepgram_speech, deepgram_transcription};
+#[cfg(feature = "elevenlabs")]
+pub use self::selectors::{elevenlabs_speech, elevenlabs_transcription};
 #[cfg(feature = "google")]
-pub use self::selectors::{gemini_embedding, google_embedding};
+pub use self::selectors::{
+    gemini, gemini_embedding, gemini_image, gemini_speech, google, google_embedding, google_image,
+    google_speech,
+};
+#[cfg(feature = "groq")]
+pub use self::selectors::{groq, groq_speech, groq_transcription};
+#[cfg(feature = "minimax")]
+pub use self::selectors::{minimax, minimax_image, minimax_speech};
+#[cfg(feature = "openai")]
+pub use self::selectors::{
+    openai, openai_embedding, openai_image, openai_speech, openai_transcription,
+};
+#[cfg(feature = "volcengine")]
+pub use self::selectors::{volcengine, volcengine_image};
+#[cfg(feature = "xai")]
+pub use self::selectors::{xai, xai_image, xai_speech, xai_transcription};
 
 // Re-export high-level runtime primitives & `#[tool]` macro directly at crate root.
 #[cfg(feature = "runtime")]

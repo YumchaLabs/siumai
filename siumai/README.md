@@ -23,6 +23,13 @@ println!("{}", res.text());
 # fn main() {}
 ```
 
+The same selector pattern works with `embed_text`, `embed_many`, `generate_image`,
+`generate_speech`, `transcribe`, and `rerank`. Pass a typed client from `Siumai::builder()` to
+any of these calls when you need explicit provider configuration. See
+[`all_modalities`](examples/all_modalities.rs) for an OpenAI and Cohere example that uses
+only the `openai` and `cohere` features. Transcription accepts inline audio bytes or a
+`MediaPart`. With `transport` enabled, it can also load audio from public HTTPS and `data:` URLs.
+
 ### 2. Typed Provider Hubs (`Siumai::builder()`)
 
 ```rust,no_run
@@ -80,6 +87,6 @@ println!("{:?}", res.output);
 
 - Default: `runtime`, `json-schema`, `macros`, `registry`
 - Native providers: `openai`, `openai-realtime`, `openai-responses-websocket`, `anthropic`, `google-vertex-anthropic`, `google`
-- Presets & compatible engines: `ollama`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `openai-compatible`, `anthropic-compatible`
+- Presets & compatible engines: `ollama`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `lmstudio`, `vllm`, `openai-compatible`, `anthropic-compatible`
 - Focused vendors: `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs`
 - Integrations: `mcp`, `server`, `all-providers`

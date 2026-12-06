@@ -36,6 +36,11 @@ together = ["openai-compatible"]
 fireworks = ["openai-compatible"]
 perplexity = ["openai-compatible"]
 cerebras = ["openai-compatible"]
+deepinfra = ["openai-compatible"]
+siliconflow = ["openai-compatible"]
+nvidia = ["openai-compatible"]
+lmstudio = ["openai-compatible"]
+vllm = ["openai-compatible"]
 deepseek = ["openai-compatible", "anthropic-compatible", "dep:chrono"]
 groq = ["openai-compatible", "dep:chrono"]
 xai = ["openai-compatible", "dep:base64", "dep:bytes", "dep:chrono"]
@@ -58,6 +63,7 @@ elevenlabs = [
 all-compat = [
     "openai-compatible", "anthropic-compatible",
     "ollama", "openrouter", "azure-openai", "mistral", "together", "fireworks", "perplexity", "cerebras",
+    "deepinfra", "siliconflow", "nvidia", "lmstudio", "vllm",
     "deepseek", "groq", "xai", "alibaba", "moonshotai", "volcengine", "minimax", "cohere", "deepgram", "elevenlabs",
 ]
 

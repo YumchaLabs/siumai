@@ -362,7 +362,7 @@ impl SiumaiBuilder {
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI-compatible custom endpoint & 8 presets
+// OpenAI-compatible custom endpoints and presets
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "openai-compatible")]
@@ -426,9 +426,10 @@ impl SiumaiBuilder {
 }
 
 macro_rules! impl_preset_builder_methods {
-    ($feature:literal, $method:ident, $env_method:ident, $provider:path, $builder:path) => {
+    ($feature:literal, $method:ident, $env_method:ident, $provider:path, $builder:path $(, $local_method:ident)?) => {
         #[cfg(feature = $feature)]
         impl SiumaiBuilder {
+            /// Start configuring the provider hub with the preset's builder.
             pub fn $method(
                 self,
             ) -> SiumaiProviderBuilder<
@@ -439,12 +440,23 @@ macro_rules! impl_preset_builder_methods {
                 SiumaiProviderBuilder::new(<$provider>::builder(), <$builder>::build)
             }
 
+            /// Build a provider hub from the preset's environment variables.
             pub fn $env_method(
                 self,
             ) -> Result<Siumai<$provider>, siumai_providers_compat::presets::PresetConfigError>
             {
                 <$provider>::from_env().map(Siumai::from_provider)
             }
+
+            $(
+                /// Build a hub for the default loopback endpoint without authentication.
+                pub fn $local_method(
+                    self,
+                ) -> Result<Siumai<$provider>, siumai_providers_compat::presets::PresetConfigError>
+                {
+                    <$provider>::local().map(Siumai::from_provider)
+                }
+            )?
         }
     };
 }
@@ -497,6 +509,43 @@ impl_preset_builder_methods!(
     cerebras_from_env,
     siumai_providers_compat::CerebrasProvider,
     siumai_providers_compat::CerebrasProviderBuilder
+);
+impl_preset_builder_methods!(
+    "deepinfra",
+    deepinfra,
+    deepinfra_from_env,
+    siumai_providers_compat::DeepInfraProvider,
+    siumai_providers_compat::DeepInfraProviderBuilder
+);
+impl_preset_builder_methods!(
+    "siliconflow",
+    siliconflow,
+    siliconflow_from_env,
+    siumai_providers_compat::SiliconFlowProvider,
+    siumai_providers_compat::SiliconFlowProviderBuilder
+);
+impl_preset_builder_methods!(
+    "nvidia",
+    nvidia,
+    nvidia_from_env,
+    siumai_providers_compat::NvidiaProvider,
+    siumai_providers_compat::NvidiaProviderBuilder
+);
+impl_preset_builder_methods!(
+    "lmstudio",
+    lmstudio,
+    lmstudio_from_env,
+    siumai_providers_compat::LmStudioProvider,
+    siumai_providers_compat::LmStudioProviderBuilder,
+    lmstudio_local
+);
+impl_preset_builder_methods!(
+    "vllm",
+    vllm,
+    vllm_from_env,
+    siumai_providers_compat::VllmProvider,
+    siumai_providers_compat::VllmProviderBuilder,
+    vllm_local
 );
 
 // ---------------------------------------------------------------------------

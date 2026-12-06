@@ -109,6 +109,11 @@ impl_direct_registration!("together", siumai_providers_compat::TogetherProvider)
 impl_direct_registration!("fireworks", siumai_providers_compat::FireworksProvider);
 impl_direct_registration!("perplexity", siumai_providers_compat::PerplexityProvider);
 impl_direct_registration!("cerebras", siumai_providers_compat::CerebrasProvider);
+impl_direct_registration!("deepinfra", siumai_providers_compat::DeepInfraProvider);
+impl_direct_registration!("siliconflow", siumai_providers_compat::SiliconFlowProvider);
+impl_direct_registration!("nvidia", siumai_providers_compat::NvidiaProvider);
+impl_direct_registration!("lmstudio", siumai_providers_compat::LmStudioProvider);
+impl_direct_registration!("vllm", siumai_providers_compat::VllmProvider);
 impl_direct_registration!("cohere", siumai_providers_compat::CohereProvider);
 impl_direct_registration!("elevenlabs", siumai_providers_compat::ElevenLabsProvider);
 impl_direct_registration!("deepgram", siumai_providers_compat::DeepgramProvider);

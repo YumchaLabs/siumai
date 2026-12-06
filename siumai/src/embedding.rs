@@ -3,8 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::call::define_call_wrapper;
-use crate::selectors::EmbeddingSelector;
+use crate::call::{define_call_wrapper, impl_model_sources};
 use crate::{
     CallOptions, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error, ErrorKind,
     ResponseMetadata, Usage, Warning,
@@ -76,23 +75,13 @@ pub trait EmbeddingModelSource {
     fn resolve_embedding_model(self) -> Result<Arc<dyn EmbeddingModel>, Error>;
 }
 
-impl EmbeddingModelSource for EmbeddingSelector {
-    fn resolve_embedding_model(self) -> Result<Arc<dyn EmbeddingModel>, Error> {
-        self.resolve()
-    }
-}
-
-impl EmbeddingModelSource for Arc<dyn EmbeddingModel> {
-    fn resolve_embedding_model(self) -> Result<Arc<dyn EmbeddingModel>, Error> {
-        Ok(self)
-    }
-}
-
-impl<M: EmbeddingModel + 'static> EmbeddingModelSource for Arc<M> {
-    fn resolve_embedding_model(self) -> Result<Arc<dyn EmbeddingModel>, Error> {
-        Ok(self)
-    }
-}
+impl_model_sources!(
+    EmbeddingModelSource,
+    resolve_embedding_model,
+    EmbeddingSelector,
+    EmbeddingModel,
+    EmbeddingClient
+);
 
 /// Result returned by [`embed_text`] for a single embedded text input.
 #[derive(Clone, PartialEq)]

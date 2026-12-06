@@ -1,7 +1,12 @@
 //! Provider-neutral image generation facade.
 
-use crate::call::define_call_wrapper;
-use crate::{CallOptions, Error, ErrorKind, ImageModel, ImageRequest, ImageResponse};
+use std::sync::Arc;
+
+use crate::call::{
+    CallState, FluentCall, define_call_wrapper, impl_fluent_call, impl_model_sources,
+};
+use crate::{CallOptions, Error, ErrorKind, ImageModel, ImageRequest, ImageResponse, ImageSize};
+
 define_call_wrapper!(
     /// A single-use image call bound to one live model handle.
     ImageCall,
@@ -60,3 +65,68 @@ where
 {
     call(model, request).generate().await
 }
+
+/// Source of a shared [`ImageModel`] for [`generate_image`].
+pub trait ImageModelSource: Send + 'static {
+    fn resolve_image_model(self) -> Result<Arc<dyn ImageModel>, Error>;
+}
+
+impl_model_sources!(
+    ImageModelSource,
+    resolve_image_model,
+    ImageSelector,
+    ImageModel,
+    ImageClient
+);
+
+/// Build one image generation request from a lazy selector or a configured model.
+pub fn generate_image<M: ImageModelSource>(model: M) -> GenerateImageCall {
+    GenerateImageCall {
+        call: FluentCall::new(move || model.resolve_image_model()),
+        prompt: String::new(),
+        size: None,
+        count: 1,
+    }
+}
+
+/// Owned image generation request. Await it directly or execute it with [`Self::send`].
+#[must_use = "image generation calls must be awaited or sent"]
+pub struct GenerateImageCall {
+    call: FluentCall<dyn ImageModel>,
+    prompt: String,
+    size: Option<ImageSize>,
+    count: u32,
+}
+
+impl GenerateImageCall {
+    /// Set the image prompt.
+    pub fn prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = prompt.into();
+        self
+    }
+
+    /// Set the desired output dimensions.
+    pub fn size(mut self, size: ImageSize) -> Self {
+        self.size = Some(size);
+        self
+    }
+
+    /// Set the number of images to generate. The default is one.
+    pub fn count(mut self, count: u32) -> Self {
+        self.count = count;
+        self
+    }
+
+    async fn execute(self) -> Result<ImageResponse, Error> {
+        let mut request = ImageRequest::new(self.prompt)?.with_count(self.count)?;
+        if let Some(size) = self.size {
+            request = request.with_size(size.width(), size.height())?;
+        }
+
+        let (model, options) = self.call.resolve()?;
+        let state = CallState::with_base_options(model.as_ref(), request, options);
+        ImageCall { state }.generate().await
+    }
+}
+
+impl_fluent_call!(GenerateImageCall, ImageResponse);

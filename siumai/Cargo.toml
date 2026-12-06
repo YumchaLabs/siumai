@@ -80,6 +80,11 @@ together = ["dep:siumai-providers-compat", "siumai-providers-compat/together", "
 fireworks = ["dep:siumai-providers-compat", "siumai-providers-compat/fireworks", "transport"]
 perplexity = ["dep:siumai-providers-compat", "siumai-providers-compat/perplexity", "transport"]
 cerebras = ["dep:siumai-providers-compat", "siumai-providers-compat/cerebras", "transport"]
+deepinfra = ["dep:siumai-providers-compat", "siumai-providers-compat/deepinfra", "transport"]
+siliconflow = ["dep:siumai-providers-compat", "siumai-providers-compat/siliconflow", "transport"]
+nvidia = ["dep:siumai-providers-compat", "siumai-providers-compat/nvidia", "transport"]
+lmstudio = ["dep:siumai-providers-compat", "siumai-providers-compat/lmstudio", "transport"]
+vllm = ["dep:siumai-providers-compat", "siumai-providers-compat/vllm", "transport"]
 
 # Focused vendor integrations (via siumai-providers-compat)
 deepseek = ["dep:siumai-providers-compat", "siumai-providers-compat/deepseek", "transport"]
@@ -108,6 +113,11 @@ all-providers = [
     "fireworks",
     "perplexity",
     "cerebras",
+    "deepinfra",
+    "siliconflow",
+    "nvidia",
+    "lmstudio",
+    "vllm",
     "deepseek",
     "groq",
     "xai",
@@ -158,6 +168,11 @@ required-features = ["openai", "server"]
 name = "multimodal_and_embeddings"
 path = "examples/multimodal_and_embeddings.rs"
 required-features = ["openai", "runtime"]
+
+[[example]]
+name = "all_modalities"
+path = "examples/all_modalities.rs"
+required-features = ["openai", "cohere"]
 
 [dev-dependencies]
 axum.workspace = true
