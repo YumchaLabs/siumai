@@ -1,58 +1,47 @@
 # Architecture Overview
 
-Siumai is organized as a strictly layered 15-crate Rust workspace where dependencies flow from
-provider-neutral contracts toward concrete providers and ergonomic application assembly.
+Status is current for the V2 source tree. The workspace manifest defines crate membership and the
+minimum supported Rust version. The 15 crates compose provider-neutral contracts, provider-owned
+execution, and application assembly. [Workspace manifest](../../Cargo.toml)
 
-## Layer Map
+## Layer map
 
-1. **Shared Contracts (`siumai-core`)**
-   - Small, object-safe model-family traits (`LanguageModel`, `EmbeddingModel`, `RerankModel`,
-     `ImageModel`, `SpeechModel`, `TranscriptionModel`).
-   - Canonical messages, content parts, `GenerationConfig` (including portable `ReasoningEffort`),
-     `Usage` (preserving `Unknown` vs `Known(0)`), typed `Error` with redacted `PartialLanguageOutput`,
-     and composable `LanguageModelMiddleware` (`DefaultSettingsMiddleware`,
-     `ExtractReasoningMiddleware`, `ExtractJsonMiddleware`, `SimulateStreamingMiddleware`,
-     `TracingMiddleware`).
-   - Zero production `tokio` runtime dependency.
+| Layer | Crates | Ownership |
+|---|---|---|
+| Shared contracts | `siumai-core` | The object-safe `LanguageModel`, `EmbeddingModel`, `ImageModel`, `SpeechModel`, `TranscriptionModel`, and `RerankModel` traits. Canonical messages, stream events and terminal outcomes, model identity, typed options, redacted errors and partial output, `GenerationConfig` with portable `ReasoningEffort`, and `Usage` with explicit unknown counts. Includes language middleware and all six offline model mocks. Core has no production Tokio dependency. |
+| Transport | `siumai-transport` | Endpoints and credential audiences, HTTP framing and bounds, cancellation, admission, authenticated submission, and replay-aware retries. `SystemProxy` is the default HTTP route. `strict_direct()` and explicit trusted CONNECT provide other routing policies. WebSocket support is opt-in through `websocket`. |
+| Wire protocols | `siumai-protocol-openai`, `siumai-protocol-anthropic`, `siumai-protocol-gemini` | HTTP-independent wire mapping, SSE decoding, and protocol-specific stream state machines. The OpenAI and Anthropic codecs also encode downstream Chat Completions SSE and Messages JSON/SSE. |
+| Native providers | `siumai-provider-openai`, `siumai-provider-anthropic`, `siumai-provider-gemini` | Configured credentials and endpoints, typed options and annotations, dated model advice, model handles, and native resources. The Anthropic and Gemini crates each provide their Google Vertex AI surface through a `vertex` feature. |
+| Compatible providers | `siumai-providers-compat` | OpenAI-compatible and Anthropic-compatible execution engines, 13 compatible presets, and 10 focused vendor modules, all behind additive features with an empty default set. |
+| Runtime and macros | `siumai-runtime`, `siumai-macros` | In-memory text and tool loops, typed output with local validation and wire schema lowering, bounded partial JSON and array element streaming, `Agent`, delegation, `Conversation`, SmoothStream, and `#[siumai::tool]` with host-injected `#[state]`. |
+| Registry | `siumai-registry` | Immutable `route:model` lookup over configured registrations, with one binding per family in each registration and canonical route identity on the resolved handle. |
+| Integrations | `siumai-mcp`, `siumai-server` | Lifecycle-safe MCP discovery and catalog fingerprinting, bounded server trust and ingress, Vercel UI Message Stream v1 approval and abort projection, OpenAI Chat Completions SSE, and Anthropic Messages JSON/SSE. |
+| Facade | `siumai` | Curated exports, typed `Siumai::builder()` hubs, process-shared lazy selectors, and the six family entry points. The facade exposes optional runtime, Registry, MCP, and server namespaces. |
 
-2. **Transport (`siumai-transport`)**
-   - HTTP transport, endpoint policies, retries, replay safety, bounded bodies, and redacted
-     diagnostics.
-   - Default route is `HttpTransportRoute::SystemProxy` (respects `HTTP_PROXY`/`HTTPS_PROXY`/
-     `NO_PROXY`), with opt-in `ProviderHttpTransportSettings::strict_direct()` (`Direct` + DNS/peer
-     SSRF guards), `TrustedConnect`, and custom `reqwest::Client`.
-   - WebSocket support is strictly opt-in behind the `websocket` feature flag.
+The 13 compatible presets are `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`,
+`together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, and `nvidia`. The 10
+focused vendor features are `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`,
+`minimax`, `cohere`, `deepgram`, and `elevenlabs`. See the
+[provider support policy](../providers/support-policy.md) and [compatible endpoints](../providers/openai-compatible.md).
 
-3. **Protocol Codecs (`siumai-protocol-openai`, `siumai-protocol-anthropic`, `siumai-protocol-gemini`)**
-   - Pure HTTP-free wire request/response mapping, SSE decoders, stream state machines, and
-     outbound OpenAI Chat Completions SSE encoding (`ChatCompletionsSseEncoder`).
+## Call and dependency flow
 
-4. **Providers (`siumai-provider-openai`, `siumai-provider-anthropic`, `siumai-provider-gemini`, `siumai-providers-compat`)**
-   - Flagship native providers own official credentials, `from_env()`, typed options, model
-     advisories, and native resources (`siumai-provider-anthropic` includes Vertex AI Claude behind
-     the `vertex` feature).
-   - `siumai-providers-compat` consolidates the OpenAI-compatible and Anthropic-compatible engines,
-     8 zero-ceremony presets (`ollama`, `openrouter`, `azure-openai`, `mistral`, `together`,
-     `fireworks`, `perplexity`, `cerebras`), and 10 focused vendor modules (`deepseek`, `groq`,
-     `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs`)
-     behind additive Cargo features (`default = []`).
+1. The application selects a configured provider model through a lazy selector, typed hub,
+   provider crate, or Registry. Provider construction and model acquisition are synchronous and
+   network-free. `siumai::testing` supplies fixture models at this same boundary.
+2. Direct calls use the corresponding family traits. High-level language calls add runtime-owned
+   execution policy such as `StopWhen`, `PrepareStep`, approvals, tool dispatch, and schema
+   validation. Composable language middleware wraps the model call. The host owns persistence,
+   approval authorization, and business routing.
+3. The provider binds its exact API mode and credentials. Protocol codecs map canonical contracts
+   to wire data. Transport enforces delivery, authentication, and resource bounds. Protocol
+   decoders settle provider streams before the runtime consumes their terminal outcome.
+4. The server can project canonical responses or runtime streams into downstream JSON and SSE.
+   MCP enters through runtime tool bindings. Its session and catalog lifecycles belong to the
+   integration, independently of model calls.
 
-5. **Runtime, Macros, Routing, and Integrations**
-   - `siumai-runtime`: in-memory high-level SDK (`generate_text`, `stream_text`, `generate_object`,
-     `stream_object`, unified `Output<T>`, two-stage `SchemaDialect`, bounded O(N) `partial_json` +
-     `ArrayElementExtractor`, `StopWhen`, `PrepareStep`, single-reader `StreamText`, `Agent`,
-     `Tool::typed`, `ToolLoop`, `OutputDescriptor`).
-   - `siumai-macros`: thin `#[tool]` attribute macro desugaring onto `Tool::typed` + `schemars`.
-   - `siumai-registry`: immutable, network-free local route lookup (`route:model`).
-   - `siumai-mcp`: lifecycle-safe `rmcp` integration with catalog fingerprinting, stale-catalog
-     invalidation, and quickstart `McpClient::stdio_trusted(...).await?.into_tools().await?`.
-   - `siumai-server`: bounded Axum gateway projections including Vercel AI SDK UI Message Stream
-     Protocol v1 (`x-vercel-ai-ui-message-stream: v1`) and OpenAI `/v1/chat/completions` SSE
-     (reusing `ChatCompletionsSseEncoder`, zero branded provider dependencies).
-
-6. **Application Facade (`siumai`)**
-   - Process-shared lazy selectors (`openai("gpt-5")`, `anthropic(...)`, `google(...)`,
-     `ollama(...)`, etc.) with retryable environment initialization and middleware attachment.
-   - Unified `Siumai::builder()` hub construction without duplicated per-provider typestate stages.
-   - Curated `prelude::*`, provider namespaces, and optional `registry`, `runtime`, `macros`,
-     `mcp`, and `server` re-exports.
+The protocol and transport crates both depend on core. Providers compose these lower layers,
+while Registry and runtime depend on provider-neutral contracts. The server depends on the
+protocol codecs for downstream wire fidelity and on runtime for run events. The facade assembles
+feature combinations over those owners. See the [public API guide](public-api.md),
+[Registry contract](registry.md), and [transport contract](transport-contract.md).

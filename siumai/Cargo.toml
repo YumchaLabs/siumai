@@ -176,6 +176,26 @@ name = "all_modalities"
 path = "examples/all_modalities.rs"
 required-features = ["openai", "cohere"]
 
+[[example]]
+name = "agent_delegation_and_state"
+path = "examples/agent_delegation_and_state.rs"
+required-features = ["runtime", "macros"]
+
+[[example]]
+name = "middleware_and_testing"
+path = "examples/middleware_and_testing.rs"
+required-features = ["runtime"]
+
+[[example]]
+name = "anthropic_and_ui_approval_gateway"
+path = "examples/anthropic_and_ui_approval_gateway.rs"
+required-features = ["server", "runtime"]
+
+[[example]]
+name = "vertex_gemini"
+path = "examples/vertex_gemini.rs"
+required-features = ["google-vertex-gemini", "runtime"]
+
 [dev-dependencies]
 axum.workspace = true
 futures.workspace = true

@@ -68,11 +68,9 @@ deferred`, not implied defects in the implemented slice.
 
 ## Current facade surface
 
-The `0.11.0-beta.12` facade exposes the narrow provider slices below through typed `Siumai`
-construction and curated provider namespaces. The published `0.11.0-beta.10` crate has an earlier
-construction API. Every row is `claimed slice complete`; the last column
-is `intentionally deferred`. This inventory is not a promise that every account can use every model
-or endpoint.
+The V2 source tree exposes the provider slices below through typed `Siumai` construction and
+curated provider namespaces. Every row describes a `claimed slice complete`. The last column
+lists `intentionally deferred` surfaces. Account and model availability remain host inputs.
 
 | Facade feature | Public scope | `intentionally deferred` |
 |---|---|---|
@@ -80,12 +78,14 @@ or endpoint.
 | `openai-realtime` | Experimental native Realtime bootstrap and session transport | A stable provider-neutral realtime family |
 | `openai-responses-websocket` | Experimental provider-owned persistent Responses WebSocket sessions over the official OpenAI endpoint | A provider-neutral session family, concurrent turns on one connection, or an official claim for caller-controlled endpoints |
 | `anthropic` | Native Messages plus Anthropic-owned Files, Message Batches, token counting, and Skills metadata/version CRUD with bounded multipart uploads | Agents/Sessions, OpenAI-shaped language modes, hidden batch polling or result-count reconciliation, client-side ZIP inspection, Skill version-content download, or a universal native-resource client |
-| `google` | Stable-v1 Interactions language/image, explicit stable-v1 Legacy GenerateContent, text embedding, provider-native single-content v1beta multimodal embedding, buffered speech, Files metadata, and Veo submit/status | Multimodal batch embedding, stored/background Interactions, Live, File upload/register, broad Veo workflows, and broad Vertex support |
+| `google` | Gemini API stable-v1 Interactions language/image, explicit stable-v1 Legacy Generate Content, text embedding, single-content v1beta multimodal embedding, buffered speech, Files metadata, and Veo submit/status | Multimodal batch embedding, stored/background Interactions, Live, File upload/register, or broad Veo workflows |
+| `google-vertex-gemini` | Standard Generate Content and SSE with OAuth 2.0, text embedding and Imagen `predict` codecs, and key-authenticated Express Generate Content and SSE | Vertex `embedContent`, Express embedding/image, or a Vertex media catalog |
 | `google-vertex-anthropic` | Verified Anthropic Messages execution on the caller-selected Vertex project and location | Vertex Gemini/media APIs or an SDK-maintained region/model catalog |
 | `alibaba` | Verified Chat Completions, Responses, and Anthropic-compatible Messages modes, native embeddings, and experimental Wan video jobs | Complete Anthropic parity, a separate DashScope provider identity, or business-region routing |
 | `moonshotai` | Verified Moonshot AI Kimi Chat Completions dialect with typed Kimi options, Partial Mode, and Files lifecycle | Kimi Batch, token-estimate, Formula, or other resources not implemented by the branded provider |
 | `volcengine` | Verified Volcengine ARK Chat Completions/Responses dialects, portable Image, Remote MCP, and typed Video task lifecycle | Account-specific ARK deployments and media features outside the implemented Image/Video slices |
 | `openai-compatible` | Explicit generic-compatible configuration for caller-owned endpoints | Named-provider fidelity, model advice, or native-provider resources |
+| `anthropic-compatible` | Explicit generic-compatible Messages configuration for caller-owned endpoints | Named-provider fidelity, model advice, or native-provider resources |
 | `groq` | Verified Chat Completions and Responses dialects, final-result transcription, buffered Orpheus speech, typed Remote MCP, and provider-owned URL-audio/translation operations | Files, Batch, live audio sessions, or a universal OpenAI clone |
 | `xai` | Responses-primary language with explicit Chat Completions, typed hosted tools, portable image/speech/final transcription, Files lifecycle, and typed video jobs | Realtime, Batch, image/video editing, or a generic native-resource client |
 | `minimax` | Verified Messages, Chat Completions, and bounded Responses modes; portable image and buffered speech; native files, media, input-token counting, and voice lifecycle resources | WebSocket speech streaming, cross-provider media/voice abstractions, or hidden polling workflows |
@@ -94,9 +94,15 @@ or endpoint.
 | `deepgram` | Native final-result prerecorded transcription plus portable buffered Aura speech | Flux/live transcription or legacy-model lifecycle claims |
 | `elevenlabs` | Native buffered speech synthesis plus portable final-result/batch transcription | Streaming speech, realtime transcription sessions, or broad resource clients |
 
-`all-providers` activates the retained branded provider slices but intentionally does not enable
-the generic `openai-compatible` escape hatch, experimental `openai-realtime` transport, or
-experimental `openai-responses-websocket` session.
+`siumai-providers-compat` includes 13 compatible Chat Completions presets. `ollama`, `lmstudio`,
+and `vllm` default to loopback. The hosted presets are `openrouter`, `azure-openai`, `mistral`,
+`together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, and `nvidia`.
+`azure-openai` also binds the embedding family. Each preset carries the scopes in its own
+profile. See the [compatible endpoint guide](openai-compatible.md).
+
+`all-providers` activates the native and focused provider features, all 13 presets, and both
+compatible engines. Enable `openai-realtime` and `openai-responses-websocket` separately for
+OpenAI WebSocket sessions. See the [facade feature table](../../siumai/README.md#cargo-features).
 
 ## Exact portable claim matrix
 
@@ -117,6 +123,10 @@ names the exact execution surface; it is not provider-wide identity.
 | `google` / Google Gemini | `google` / `gemini-api` | Language | `gemini-generate-content` / `generate-content` | `native` | `stable` | https://ai.google.dev/gemini-api/docs/generate-content/text-generation | 2026-08-08 |
 | `google` / Google Gemini | `google` / `gemini-api` | Embedding | `gemini-embed-content` / `embed-content-v1` | `native` | `stable` | https://ai.google.dev/gemini-api/docs/embeddings | 2026-08-08 |
 | `google` / Google Gemini | `google` / `gemini-api` | Speech | `gemini-interactions` / `interactions-speech` | `native` | `experimental` | https://ai.google.dev/gemini-api/docs/speech-generation | 2026-08-08 |
+| `google-vertex-gemini` / Gemini on Vertex AI (Standard) | `google-vertex-gemini` / `vertex-ai` | Language | `gemini-generate-content` / `generate-content` | `native` | `stable` | https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/generateContent | 2026-12-06 |
+| `google-vertex-gemini` / Gemini on Vertex AI (Standard) | `google-vertex-gemini` / `vertex-ai` | Embedding | `vertex-predict` / `text-embedding-predict` | `native` | `stable` | https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/text-embeddings-api | 2026-12-06 |
+| `google-vertex-gemini` / Imagen on Vertex AI (Standard) | `google-vertex-gemini` / `vertex-ai` | Image | `vertex-predict` / `imagen-predict` | `native` | `stable` | https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions | 2026-12-06 |
+| `google-vertex-gemini` / Gemini on Vertex AI (Express) | `google-vertex-gemini` / `vertex-ai` | Language | `gemini-generate-content` / `generate-content` | `native` | `stable` | https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/express-mode/api-reference | 2026-12-06 |
 | `google-vertex-anthropic` / Claude on Vertex AI | `google` / `vertex-ai` | Language | `anthropic-messages` / `messages` | `verified-compatible` | `stable` | https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/use-claude | 2026-08-14 |
 | `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions | 2026-08-05 |
 | `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-responses | 2026-08-05 |
@@ -155,6 +165,10 @@ names the exact execution surface; it is not provider-wide identity.
 Model catalog entries are advisory rather than execution gates. The
 [2026-10-25 model advisory refresh](model-advisories.md) records newly checked IDs, lifecycle
 corrections, and the limits of this model-only update separately from protocol verification.
+
+The Vertex Gemini Standard image row covers the Imagen `predict` codec. Its upstream lifecycle
+evidence is `retired`. The Express language row has upstream `preview` maturity. Both use Siumai's
+stable facade. See [Vertex Gemini family support](google-vertex-gemini.md#families-and-support-evidence).
 
 As verified on 2026-08-15,
 `dall-e-2` and `dall-e-3` are retired, `gpt-image-1.5`, `gpt-image-1-mini`, and

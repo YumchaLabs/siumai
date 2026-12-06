@@ -1,7 +1,7 @@
 # Transport Contract
 
 - Status: Current repository contract
-- Date: 2026-10-25
+- Date: 2026-12-06
 - Owner: `siumai-transport`
 
 ## Purpose
@@ -48,7 +48,9 @@ environment proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY
 match the provider origin, requests route through that environment proxy (delegating
 destination DNS and peer selection to the configured proxy); whenever no proxy applies
 or `NO_PROXY` matches, requests connect directly with full local `EndpointConfig` DNS
-and peer validation. Hardened multi-tenant deployments use
+and peer validation. Provider transport captures these variables when building its HTTP client. With
+`REQUEST_METHOD` set, HTTP proxy selection reads `CGI_HTTP_PROXY` in place of `HTTP_PROXY`.
+`NO_PROXY` supports IPv6 address matching. Hardened multi-tenant deployments use
 `ProviderHttpTransportSettings::strict_direct()` (`HttpTransportRoute::Direct`), which
 ignores environment proxies completely. A custom endpoint remains a caller-selected
 reverse-gateway destination with its own endpoint and replay audience; it is not a forward proxy.
@@ -149,6 +151,11 @@ stream establishment, runtime steps, and structured-output repair. When an absol
 also present, the earlier deadline wins. Zero or platform-unrepresentable durations fail with a
 typed input error before network submission.
 
+The fluent image, speech, transcription, and rerank builders start their timeout on execution.
+This includes lazy model resolution and request preparation, including transcription input
+download. Binding a typed option can resolve a selector locally while building the call so that
+the option is bound to the exact model.
+
 Every Siumai-owned family implementation and wrapper performs this idempotent resolution. Because
 the family traits are open, a third-party implementation must invoke the public helper at its own
 outer call boundary; Siumai does not claim to enforce that behavior in external implementations.
@@ -166,8 +173,12 @@ defense: it includes metadata addresses. Unvalidated tenant/request configuratio
 output must not enter this constructor. HTTP exposes content and credentials in cleartext;
 prefer HTTPS. TLS certificate verification is not disabled.
 
-Restrictive policies remain available and retain their existing behavior. `Official` requires an
-`OfficialOrigin` created from provider-owned static metadata and an exact scheme/host/port match.
+`EndpointConfig::public_or_loopback(url)` selects the loopback grant for `localhost` or any
+IPv4/IPv6 loopback address. Other targets use the public HTTPS policy. The facade's concise
+OpenAI-compatible constructor uses this policy.
+
+`Official` requires an `OfficialOrigin` created from provider-owned static metadata and an exact
+scheme/host/port match.
 Both `Official` and `PublicCustom` require HTTPS and globally routable DNS answers. `LocalExplicit`
 permits HTTP/HTTPS only for one exact caller-selected grant: loopback, RFC 1918 or IPv6 ULA,
 link-local, or RFC 6598 shared address space (`100.64.0.0/10`). Grants do not imply adjacent scopes.
@@ -296,17 +307,20 @@ bodies, prompts, and tool input/output never appear in ordinary `Debug`, `Displa
 errors, or observer events. Raw bodies, headers, signed URLs, and underlying errors require explicit
 sensitive access and are captured only within fixed limits.
 
-MCP applies the same ownership rules at its integration boundary. Streamable HTTP defaults to
-Direct and may reuse `HttpTransportRoute` through
-`McpClientConfig::with_http_transport_route(...)`. MCP owns its endpoint policy, origin bearer
-authentication, message limits, session lifecycle, and never-replay behavior; it does not accept
-`ProviderHttpTransportSettings`, `ProviderTransport`, provider credentials, or provider retry
-policy. POST, GET/SSE, and DELETE/session-close requests use the same selected route. Proxy Basic
-authentication is sent only during CONNECT, while MCP-origin authentication remains inside the
-tunnel. Rotating proxy credentials requires rebuilding the configured MCP client.
+## MCP transport
 
-Streamable HTTP disables automatic redirects, environment proxy discovery, client retries, and
-rmcp session reinitialization. JSON responses and error bodies are byte-bounded before decoding;
+MCP applies the same ownership rules at its integration boundary. Streamable HTTP defaults to
+`SystemProxy` and delegates ambient proxy selection to reqwest. The host can select `Direct` to
+ignore ambient proxies, or configure one explicit trusted CONNECT proxy with
+`McpClientConfig::with_http_transport_route(...)`. MCP owns its HTTPS endpoint policy, origin
+bearer authentication, message limits, session lifecycle, and never-replay behavior. POST,
+GET/SSE, and DELETE/session-close requests all use the selected route. Proxy Basic authentication
+is sent during CONNECT and MCP-origin authentication is sent inside the tunnel. Rotating proxy
+credentials requires rebuilding the configured MCP client. Configure these routes and limits
+through `McpClientConfig`. Provider transport settings and credentials apply to provider requests.
+
+Streamable HTTP disables automatic redirects, client retries, and rmcp session reinitialization.
+JSON responses and error bodies are byte-bounded before decoding.
 SSE and stdio messages are incrementally bounded before protocol materialization.
 Backend errors cross the public API through static operation phases, with their
 original source available only through the explicit sensitive accessor. Progress
@@ -317,11 +331,10 @@ MCP call, and rmcp's high-level tool helper does not expose its request handle;
 therefore cancellation after dispatch is recorded as indeterminate rather than
 being treated as proof that replay is safe.
 
-The CONNECT claim is deliberately bounded. Siumai does not provide environment/system proxy
-discovery, SOCKS, PAC, proxy-selection callbacks, named proxy-product certification, opaque or
-bearer/Negotiate/NTLM/Kerberos proxy authentication, URL-userinfo credentials, raw
-client/custom-fetch injection, custom proxy CA or mTLS configuration, WebSocket or Realtime proxy
-routing, provider-returned external-download proxying, or a general route for arbitrary URLs.
+The explicit CONNECT route accepts a validated proxy for public HTTPS origins, with optional
+Basic proxy authentication over TLS. Its support scope covers this wire contract. Environment
+proxy selection belongs to `SystemProxy`. WebSocket sessions and external resource downloads use
+separate direct connections.
 
 ## Framing Boundary
 
@@ -335,9 +348,7 @@ finish path above this layer.
 
 This crate is the target transport contract for provider implementations. Provider packages use the
 shared HTTP settings and transports or a narrowly documented provider-owned transport when a
-protocol cannot fit the shared contract. New code must not reintroduce duplicated provider HTTP
-setters, environment proxy discovery, raw client/fetch hooks, merged proxy/provider
-authentication, outer retries, or detached stream readers that bypass endpoint,
-credential-audience, cancellation, replay, observation, or resource-bound rules. The public claim
-is bounded HTTPS-destination CONNECT behavior backed by deterministic fixtures, not certification
-for a named enterprise proxy product or deployment.
+protocol cannot fit the shared contract. Keep HTTP route selection, credential audiences, proxy
+and origin authentication, cancellation, retry budgets, observation, and resource limits at their
+owning transport boundaries. Deterministic fixtures cover the bounded CONNECT wire contract for
+public HTTPS destinations.
