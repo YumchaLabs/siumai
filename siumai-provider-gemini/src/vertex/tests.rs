@@ -903,7 +903,12 @@ async fn structured_output_and_thinking_preserve_tool_suppression() {
     let model = provider.language(FUTURE_MODEL).unwrap();
     let settings = VertexGeminiGenerateContentOptions::new()
         .with_top_k(20)
-        .with_thinking(GeminiGenerateContentThinking::new().with_include_thoughts(true));
+        .with_thinking(GeminiGenerateContentThinking::new().with_include_thoughts(true))
+        .with_google_search()
+        .with_hosted_tool(GeminiGenerateContentHostedTool::GoogleMaps {
+            enable_widget: Some(true),
+        })
+        .with_cached_content("projects/test-project/locations/us-central1/cachedContents/example");
     assert!(model.supports_tool_suppression());
     assert!(
         CallOptions::default()
@@ -928,6 +933,222 @@ async fn structured_output_and_thinking_preserve_tool_suppression() {
     let response = model.generate(request, options).await.unwrap();
     assert_eq!(response.output_text().as_deref(), Some("{\"ok\":true}"));
     mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn vertex_hosted_tools_and_cache_reference_use_native_publisher_requests() {
+    let mut server = Server::new_async().await;
+    let path = format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent");
+    let stream_path = format!("{PUBLISHER}/models/{FUTURE_MODEL}:streamGenerateContent");
+    let user_turn = json!({"role":"user","parts":[{"text":"hello"}]});
+    let settings =
+        json!([{"category":"HARM_CATEGORY_CIVIC_INTEGRITY","threshold":"BLOCK_ONLY_HIGH"}]);
+    let config = json!({"mediaResolution":"MEDIA_RESOLUTION_HIGH"});
+    let cache_name = "projects/123456789012/locations/us-central1/cachedContents/cache-example_1";
+    let body = generated_response(json!([{"text":"answer"}]));
+    let google_search = server.mock("POST", path.as_str())
+        .match_body(Matcher::Json(json!({"contents":[user_turn],"tools":[{"googleSearch":{"blockingConfidence":"BLOCK_HIGH_AND_ABOVE"}}],"safetySettings":settings,"generationConfig":config})))
+        .with_body(body.to_string()).create_async().await;
+    let code = json!({"executableCode":{"language":"PYTHON","code":"print(4)"}});
+    let output = json!({"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"4\n"}});
+    let code_execution = server
+        .mock("POST", path.as_str())
+        .match_body(Matcher::Json(
+            json!({"contents":[user_turn],"tools":[{"codeExecution":{}}]}),
+        ))
+        .with_body(generated_response(json!([code,output,{"text":"4"}])).to_string())
+        .create_async()
+        .await;
+    let url_context = server
+        .mock("POST", path.as_str())
+        .match_body(Matcher::Json(
+            json!({"contents":[user_turn],"tools":[{"urlContext":{}}]}),
+        ))
+        .with_body(body.to_string())
+        .create_async()
+        .await;
+    let maps = server
+        .mock("POST", path.as_str())
+        .match_body(Matcher::Json(
+            json!({"contents":[user_turn],"tools":[{"googleMaps":{"enableWidget":false}}]}),
+        ))
+        .with_body(body.to_string())
+        .create_async()
+        .await;
+    let stream = server.mock("POST", stream_path.as_str()).match_query("alt=sse")
+        .match_body(Matcher::Json(json!({"contents":[user_turn],"cachedContent":cache_name,"safetySettings":settings,"generationConfig":config})))
+        .with_body(format!("data: {body}\n\n")).create_async().await;
+
+    let model = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    )
+    .language(FUTURE_MODEL)
+    .unwrap();
+    let settings = VertexGeminiGenerateContentOptions::new()
+        .with_media_resolution(GeminiGenerateContentMediaResolution::High)
+        .with_safety_setting(GeminiGenerateContentSafetySetting::new(
+            GeminiGenerateContentHarmCategory::CivicIntegrity,
+            GeminiGenerateContentHarmBlockThreshold::BlockOnlyHigh,
+        ));
+    let request = LanguageRequest::new(vec![Message::user("hello")]);
+    let call = |options: &VertexGeminiGenerateContentOptions| {
+        CallOptions::default()
+            .with_provider_options_for(&model, options)
+            .unwrap()
+    };
+    for options in [
+        settings.clone().with_google_search_blocking_confidence(
+            GeminiGenerateContentPhishBlockThreshold::BlockHighAndAbove,
+        ),
+        VertexGeminiGenerateContentOptions::new().with_url_context(),
+        VertexGeminiGenerateContentOptions::new().with_hosted_tool(
+            GeminiGenerateContentHostedTool::GoogleMaps {
+                enable_widget: Some(false),
+            },
+        ),
+    ] {
+        assert_eq!(
+            model
+                .generate(request.clone(), call(&options))
+                .await
+                .unwrap()
+                .output_text()
+                .as_deref(),
+            Some("answer")
+        );
+    }
+    let response = model
+        .generate(
+            request.clone(),
+            call(&VertexGeminiGenerateContentOptions::new().with_code_execution()),
+        )
+        .await
+        .unwrap();
+    let opaque = response
+        .content()
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ProviderOpaque(item) => Some(item),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        opaque.iter().map(|item| item.data()).collect::<Vec<_>>(),
+        [&code, &output]
+    );
+    assert!(opaque.iter().all(|item| {
+        item.provenance()
+            .matches_replay_target(model.descriptor().scope())
+    }));
+    let events = model
+        .stream(request, call(&settings.with_cached_content(cache_name)))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last().and_then(LanguageStreamEvent::terminal), Some(StreamTerminal::Completed { response }) if response.output_text().as_deref() == Some("answer"))
+    );
+    for mock in [google_search, code_execution, url_context, maps, stream] {
+        mock.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn vertex_google_search_conflicts_are_rejected_before_transport() {
+    let mut server = Server::new_async().await;
+    let path = format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent");
+    let mock = server
+        .mock("POST", path.as_str())
+        .expect(0)
+        .create_async()
+        .await;
+    let model = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    )
+    .language(FUTURE_MODEL)
+    .unwrap();
+    let settings = VertexGeminiGenerateContentOptions::new().with_google_search();
+    let prompt = LanguageRequest::new(vec![Message::user("hello")]).with_tools([lookup_tool()]);
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &settings)
+        .unwrap();
+    assert_eq!(
+        model.generate(prompt, call).await.unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    for invalid in [
+        settings.clone().with_code_execution(),
+        settings.with_url_context(),
+        VertexGeminiGenerateContentOptions::new().with_hosted_tool(
+            GeminiGenerateContentHostedTool::GoogleSearch(
+                GeminiGenerateContentGoogleSearchConfig::SearchTypes {
+                    search_types: GeminiGenerateContentSearchTypes::Image,
+                },
+            ),
+        ),
+    ] {
+        assert!(
+            matches!(invalid.validate(), Err(siumai_core::ProviderOptionError::Rejected { path, .. }) if path == "hostedTools")
+        );
+    }
+    mock.assert_async().await;
+}
+
+#[test]
+fn vertex_validation_checks_cache_scope_syntax_and_unique_controls() {
+    for valid in [
+        "projects/my-project/locations/us-central1/cachedContents/Ab_12-xy",
+        "projects/123456789012/locations/global/cachedContents/1234567890123",
+    ] {
+        let options = VertexGeminiGenerateContentOptions::new().with_cached_content(valid);
+        options.validate().unwrap();
+        assert!(!format!("{options:?}").contains(valid));
+    }
+    for invalid in [
+        "cachedContents/demo",
+        "projects/p/locations/global/cachedContents/demo",
+        "projects/Test-project/locations/global/cachedContents/demo",
+        "projects/domain.test:project/locations/global/cachedContents/demo",
+        "projects/-test-project/locations/global/cachedContents/demo",
+        "projects/my-project/locations/us-central1./cachedContents/demo",
+        "projects/my-project/locations/us%2Fcentral1/cachedContents/demo",
+        "projects/my-project/locations/US-central1/cachedContents/demo",
+        "projects/my-project/locations/global/cachedContents/demo?x=sentinel",
+        "projects/my-project/locations/global/cachedContents/demo#sentinel",
+        "projects/my-project/locations/global/cachedContents/demo/sentinel",
+        "projects/my-project/locations/global/cachedContents/demo\\sentinel",
+        "projects/my-project/locations/global/cachedContents/..",
+        "projects/my-project/locations/global/cachedContents/",
+    ] {
+        let options = VertexGeminiGenerateContentOptions::new().with_cached_content(invalid);
+        assert!(
+            matches!(options.validate(), Err(siumai_core::ProviderOptionError::Rejected { path, .. }) if path == "cachedContent")
+        );
+        assert!(!format!("{options:?}").contains(invalid));
+    }
+    let setting = GeminiGenerateContentSafetySetting::new(
+        GeminiGenerateContentHarmCategory::CivicIntegrity,
+        GeminiGenerateContentHarmBlockThreshold::Off,
+    );
+    assert!(
+        VertexGeminiGenerateContentOptions::new()
+            .with_safety_setting(setting)
+            .with_safety_setting(setting)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        VertexGeminiGenerateContentOptions::new()
+            .with_url_context()
+            .with_url_context()
+            .validate()
+            .is_err()
+    );
 }
 
 #[tokio::test]

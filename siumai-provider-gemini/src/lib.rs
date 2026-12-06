@@ -1,6 +1,7 @@
 //! Product-level Google Gemini provider for Siumai.
 #![deny(unsafe_code)]
 
+mod cached_contents;
 mod embedding;
 mod files;
 mod generate_content;
@@ -18,6 +19,11 @@ mod veo;
 #[cfg(feature = "vertex")]
 pub mod vertex;
 
+pub use cached_contents::{
+    GeminiCachedContent, GeminiCachedContentExpiration, GeminiCachedContentListQuery,
+    GeminiCachedContentName, GeminiCachedContentNameError, GeminiCachedContentPage,
+    GeminiCachedContentUsageMetadata, GeminiCachedContents, GeminiCreateCachedContentRequest,
+};
 pub use embedding::{
     GEMINI_EMBEDDING_001, GEMINI_EMBEDDING_2, GEMINI_EMBEDDING_API_MODE_ID, GeminiEmbeddingModel,
     GeminiEmbeddingOptions, GeminiEmbeddingTaskType,
@@ -27,9 +33,13 @@ pub use files::{
     GeminiFilePage, GeminiFileProcessingError, GeminiFileSource, GeminiFileState, GeminiFiles,
 };
 pub use generate_content::{
-    GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentModel, GeminiGenerateContentOptions,
-    GeminiGenerateContentServiceTier, GeminiGenerateContentThinking,
-    GeminiGenerateContentThinkingLevel,
+    GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentGoogleSearchConfig,
+    GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,
+    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
+    GeminiGenerateContentModel, GeminiGenerateContentOptions,
+    GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
+    GeminiGenerateContentSearchTypes, GeminiGenerateContentServiceTier,
+    GeminiGenerateContentThinking, GeminiGenerateContentThinkingLevel,
 };
 pub use image::GeminiImageModel;
 pub use language::GeminiLanguageModel;

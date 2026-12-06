@@ -56,6 +56,8 @@ impl<T> fmt::Debug for OpenAiCursorPage<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum OpenAiResourceCodecError {
+    #[error("OpenAI batch endpoint must be a bounded /v1/ path with unreserved segments")]
+    InvalidBatchEndpoint,
     #[error("OpenAI conversation input item must be a JSON object")]
     ConversationItemNotObject,
     #[error("OpenAI conversation input item must contain a non-empty string type")]

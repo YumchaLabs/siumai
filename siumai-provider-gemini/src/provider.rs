@@ -24,6 +24,7 @@ use siumai_transport::{
 };
 use thiserror::Error;
 
+use crate::cached_contents::GeminiCachedContents;
 use crate::embedding::{GeminiEmbeddingModel, GeminiEmbeddingOptions};
 use crate::files::GeminiFiles;
 use crate::generate_content::{GeminiGenerateContentModel, GeminiGenerateContentOptions};
@@ -180,6 +181,35 @@ impl GeminiProvider {
         GeminiFiles::new(self.runtime.clone())
     }
 
+    /// Access the Gemini Developer API v1beta context cache lifecycle.
+    ///
+    /// Use the same model ID when referencing a created cache in Generate Content.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use siumai_core::{CallOptions, LanguageModel, LanguageRequest, LanguageResponse, Message};
+    /// use siumai_provider_gemini::{
+    ///     GeminiCachedContentExpiration, GeminiCreateCachedContentRequest,
+    ///     GeminiGenerateContentOptions, GeminiProvider,
+    /// };
+    ///
+    /// # async fn ask(
+    /// #     provider: &GeminiProvider, model_id: &str, context: String, question: &str,
+    /// # ) -> Result<LanguageResponse, Box<dyn std::error::Error>> {
+    /// let request = GeminiCreateCachedContentRequest::new(model_id, vec![Message::user(context)])
+    ///     .with_expiration(GeminiCachedContentExpiration::Ttl(Duration::from_secs(3600)));
+    /// let cache = provider.cached_contents().create(request).await?;
+    /// let model = provider.generate_content(model_id)?;
+    /// let settings = GeminiGenerateContentOptions::new().with_cached_content(cache.name.as_str());
+    /// let call = CallOptions::default().with_provider_options_for(&model, &settings)?;
+    /// let request = LanguageRequest::new(vec![Message::user(question)]);
+    /// Ok(model.generate(request, call).await?)
+    /// # }
+    /// ```
+    pub fn cached_contents(&self) -> GeminiCachedContents {
+        GeminiCachedContents::new(self.runtime.clone())
+    }
+
     /// Access typed Veo long-running submit and operation-status APIs.
     pub fn veo(&self) -> GeminiVeo {
         GeminiVeo::new(self.runtime.clone())
@@ -202,10 +232,11 @@ impl GeminiProvider {
         Ok(self.create_language_model(model))
     }
 
-    /// Create the explicit stable-v1 Generate Content language model handle.
+    /// Create the explicit Generate Content language model handle.
     ///
     /// This is a secondary compatibility mode. [`Self::language`] remains the primary
-    /// Interactions API path.
+    /// Interactions API path. Generate Content uses v1 by default and v1beta
+    /// when referencing Developer API cached content.
     pub fn generate_content(
         &self,
         model: impl Into<String>,
@@ -669,6 +700,28 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
         ))
     })
     .collect::<Result<Vec<_>, GeminiConfigError>>()?;
+    claims.push(VerifiedNativeSupportClaim::new(
+        NativeSupportScope::surface(
+            provider.clone(),
+            platform.clone(),
+            NativeSurfaceKind::Resource,
+            NativeSurfaceId::new("cached-contents-lifecycle")?,
+        ),
+        VerifiedFidelity::Native,
+        ApiStability::Stable,
+        NativeVerificationEvidence::new(
+            OfficialSource::new("https://ai.google.dev/api/caching")?,
+            VerificationDate::new(
+                NaiveDate::from_ymd_opt(2026, 12, 6)
+                    .ok_or(GeminiConfigError::SupportVerificationDate)?,
+            ),
+        )
+        .with_upstream(UpstreamLifecycle::new(
+            None,
+            Some(UpstreamSupportStatus::Active),
+            Some("v1beta".to_string()),
+        )),
+    ));
     claims.push(VerifiedNativeSupportClaim::new(
         NativeSupportScope::protocol(
             provider,

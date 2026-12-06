@@ -1,11 +1,13 @@
 //! Provider-owned OpenAI resource lifecycles.
 
+mod batches;
 pub(super) mod common;
 mod conversations;
 mod files;
 pub(crate) mod skills;
 mod vector_stores;
 
+pub use batches::{OpenAiBatchListOptions, OpenAiBatches};
 pub use common::OpenAiBinaryContent;
 pub use conversations::{OpenAiConversationItemsListOptions, OpenAiConversations};
 pub use files::{OpenAiFileListOptions, OpenAiFileUpload, OpenAiFiles};
@@ -15,6 +17,9 @@ pub use vector_stores::{
 };
 
 pub use siumai_protocol_openai::resources::{
+    OpenAiBatch, OpenAiBatchCompletionWindow, OpenAiBatchCreateRequest, OpenAiBatchEndpoint,
+    OpenAiBatchError, OpenAiBatchErrors, OpenAiBatchInputTokenDetails,
+    OpenAiBatchOutputTokenDetails, OpenAiBatchRequestCounts, OpenAiBatchStatus, OpenAiBatchUsage,
     OpenAiChunkingStrategy, OpenAiConversation, OpenAiConversationCreateRequest,
     OpenAiConversationDeleted, OpenAiConversationInputItem, OpenAiConversationItem,
     OpenAiConversationItemsCreateRequest, OpenAiConversationRole, OpenAiConversationUpdateRequest,

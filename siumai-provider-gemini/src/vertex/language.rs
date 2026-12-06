@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{
@@ -9,21 +11,32 @@ use siumai_protocol_gemini::generate_content::{
 };
 use siumai_transport::{RequestBuildError, RequestTarget};
 
+use crate::generate_content::validate_controls;
 use crate::{
-    GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentOptions,
-    GeminiGenerateContentThinking,
+    GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentGoogleSearchConfig,
+    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
+    GeminiGenerateContentOptions, GeminiGenerateContentPhishBlockThreshold,
+    GeminiGenerateContentSafetySetting, GeminiGenerateContentThinking,
 };
 
 use super::{endpoint::model_target, profile::VERTEX_GEMINI_PROVIDER_ID};
 
 /// Vertex-specific options for the Generate Content language model.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VertexGeminiGenerateContentOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<GeminiGenerateContentThinking>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosted_tools: Vec<GeminiGenerateContentHostedTool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub safety_settings: Vec<GeminiGenerateContentSafetySetting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_resolution: Option<GeminiGenerateContentMediaResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_content: Option<String>,
 }
 
 impl VertexGeminiGenerateContentOptions {
@@ -31,6 +44,10 @@ impl VertexGeminiGenerateContentOptions {
         Self {
             top_k: None,
             thinking: None,
+            hosted_tools: Vec::new(),
+            safety_settings: Vec::new(),
+            media_resolution: None,
+            cached_content: None,
         }
     }
 
@@ -43,6 +60,69 @@ impl VertexGeminiGenerateContentOptions {
         self.thinking = Some(thinking);
         self
     }
+
+    pub fn with_google_search(self) -> Self {
+        self.with_hosted_tool(GeminiGenerateContentHostedTool::google_search())
+    }
+
+    /// Enable Vertex Google Search with a minimum confidence for blocking risky links.
+    pub fn with_google_search_blocking_confidence(
+        self,
+        blocking_confidence: GeminiGenerateContentPhishBlockThreshold,
+    ) -> Self {
+        self.with_hosted_tool(GeminiGenerateContentHostedTool::GoogleSearch(
+            GeminiGenerateContentGoogleSearchConfig::BlockingConfidence {
+                blocking_confidence,
+            },
+        ))
+    }
+
+    pub fn with_code_execution(self) -> Self {
+        self.with_hosted_tool(GeminiGenerateContentHostedTool::CodeExecution {})
+    }
+
+    pub fn with_url_context(self) -> Self {
+        self.with_hosted_tool(GeminiGenerateContentHostedTool::UrlContext {})
+    }
+
+    pub fn with_hosted_tool(mut self, tool: GeminiGenerateContentHostedTool) -> Self {
+        self.hosted_tools.push(tool);
+        self
+    }
+
+    pub fn with_safety_setting(mut self, setting: GeminiGenerateContentSafetySetting) -> Self {
+        self.safety_settings.push(setting);
+        self
+    }
+
+    pub const fn with_media_resolution(
+        mut self,
+        resolution: GeminiGenerateContentMediaResolution,
+    ) -> Self {
+        self.media_resolution = Some(resolution);
+        self
+    }
+
+    /// Reference a Vertex `projects/{project}/locations/{location}/cachedContents/{id}` resource.
+    /// Tool-disabled calls omit the reference because a cache may contain tools.
+    pub fn with_cached_content(mut self, name: impl Into<String>) -> Self {
+        self.cached_content = Some(name.into());
+        self
+    }
+}
+
+impl fmt::Debug for VertexGeminiGenerateContentOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VertexGeminiGenerateContentOptions")
+            .field("top_k", &self.top_k)
+            .field("thinking", &self.thinking)
+            .field("hosted_tools", &self.hosted_tools)
+            .field("safety_settings", &self.safety_settings)
+            .field("media_resolution", &self.media_resolution)
+            .field("cached_content_present", &self.cached_content.is_some())
+            .finish()
+    }
 }
 
 impl TypedProviderOptions for VertexGeminiGenerateContentOptions {
@@ -51,15 +131,14 @@ impl TypedProviderOptions for VertexGeminiGenerateContentOptions {
     const API_MODE: Option<&'static str> = Some(GEMINI_GENERATE_CONTENT_API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
-        if let Some(thinking) = self.thinking {
-            thinking.protocol_config().validate().map_err(|error| {
-                ProviderOptionError::Rejected {
-                    path: "thinking".to_owned(),
-                    reason: error.message().to_owned(),
-                }
-            })?;
-        }
-        Ok(())
+        validate_controls(
+            self.top_k,
+            self.thinking,
+            &self.hosted_tools,
+            &self.safety_settings,
+            self.cached_content.as_deref(),
+            true,
+        )
     }
 }
 
@@ -75,6 +154,10 @@ pub(crate) fn decode_language_options(
     Ok(GeminiGenerateContentOptions {
         top_k: options.top_k,
         thinking: options.thinking,
+        hosted_tools: options.hosted_tools,
+        safety_settings: options.safety_settings,
+        media_resolution: options.media_resolution,
+        cached_content: options.cached_content,
         ..GeminiGenerateContentOptions::default()
     })
 }
@@ -99,6 +182,16 @@ pub(crate) fn encode_vertex_language_request(
     scope: &ProviderScope,
     config: &GenerateContentLanguageConfig,
 ) -> Result<Value, Error> {
+    if !request.tools.is_empty()
+        && config
+            .hosted_tools()
+            .iter()
+            .any(|tool| matches!(tool, GeminiGenerateContentHostedTool::GoogleSearch(_)))
+    {
+        return Err(Error::unsupported(
+            "Vertex v1 Google Search cannot be combined with function declarations",
+        ));
+    }
     if request.tools.iter().any(|tool| {
         let name = tool.name().as_bytes();
         name.len() > 64

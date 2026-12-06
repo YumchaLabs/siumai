@@ -21,7 +21,8 @@ mod provider;
 mod realtime;
 #[cfg(feature = "openai-realtime")]
 mod realtime_resource;
-mod resources;
+/// Provider-owned lifecycle clients and their native request and response types.
+pub mod resources;
 mod responses_native;
 mod responses_resource;
 #[cfg(feature = "openai-responses-websocket")]

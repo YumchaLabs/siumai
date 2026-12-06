@@ -16,7 +16,8 @@ use siumai_protocol_gemini::generate_content::{
     DecodedGenerateContent, GenerateContentLanguageConfig, GenerateContentStreamDecoder,
     GenerateContentThinkingConfig, LEGACY_STABLE_V1_GENERATE_CONTENT_TARGET,
     LEGACY_STABLE_V1_STREAM_GENERATE_CONTENT_TARGET, decode_language_response,
-    encode_language_request,
+    encode_language_request, valid_developer_cached_content_name, valid_vertex_cached_content_name,
+    validate_hosted_tools, validate_safety_settings,
 };
 use siumai_transport::{
     ProviderTransport, ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan,
@@ -36,6 +37,16 @@ pub use siumai_protocol_gemini::generate_content::GenerateContentThinkingLevel a
 
 /// Service tier accepted by the Generate Content API.
 pub use siumai_protocol_gemini::generate_content::GenerateContentServiceTier as GeminiGenerateContentServiceTier;
+pub use siumai_protocol_gemini::generate_content::{
+    GenerateContentGoogleSearchConfig as GeminiGenerateContentGoogleSearchConfig,
+    GenerateContentHarmBlockThreshold as GeminiGenerateContentHarmBlockThreshold,
+    GenerateContentHarmCategory as GeminiGenerateContentHarmCategory,
+    GenerateContentHostedTool as GeminiGenerateContentHostedTool,
+    GenerateContentMediaResolution as GeminiGenerateContentMediaResolution,
+    GenerateContentPhishBlockThreshold as GeminiGenerateContentPhishBlockThreshold,
+    GenerateContentSafetySetting as GeminiGenerateContentSafetySetting,
+    GenerateContentSearchTypes as GeminiGenerateContentSearchTypes,
+};
 
 /// Provider-owned thinking controls for Generate Content.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +100,15 @@ impl GeminiGenerateContentThinking {
 }
 
 /// Provider-owned options for the explicit Generate Content language mode.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Nonempty hosted tool and safety setting lists replace earlier lists of the
+/// same kind when defaults and call-specific options are combined.
+/// Model-specific availability of hosted tools remains subject to the API.
+/// The wire fields were verified on 2026-12-06 against the Gemini Developer API
+/// [v1](https://generativelanguage.googleapis.com/$discovery/rest?version=v1) and
+/// [v1beta](https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta)
+/// discovery documents and the [tool combination guide](https://ai.google.dev/gemini-api/docs/generate-content/tool-combination).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GeminiGenerateContentOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +119,14 @@ pub struct GeminiGenerateContentOptions {
     pub top_k: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<GeminiGenerateContentThinking>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosted_tools: Vec<GeminiGenerateContentHostedTool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub safety_settings: Vec<GeminiGenerateContentSafetySetting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_resolution: Option<GeminiGenerateContentMediaResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_content: Option<String>,
 }
 
 impl GeminiGenerateContentOptions {
@@ -109,6 +136,10 @@ impl GeminiGenerateContentOptions {
             store: None,
             top_k: None,
             thinking: None,
+            hosted_tools: Vec::new(),
+            safety_settings: Vec::new(),
+            media_resolution: None,
+            cached_content: None,
         }
     }
 
@@ -131,12 +162,87 @@ impl GeminiGenerateContentOptions {
         self.thinking = Some(thinking);
         self
     }
+
+    pub fn with_google_search(self) -> Self {
+        self.with_hosted_tool(GeminiGenerateContentHostedTool::google_search())
+    }
+
+    /// Enable Google Search with the selected Developer API result types.
+    pub fn with_google_search_types(self, search_types: GeminiGenerateContentSearchTypes) -> Self {
+        self.with_hosted_tool(GeminiGenerateContentHostedTool::GoogleSearch(
+            GeminiGenerateContentGoogleSearchConfig::SearchTypes { search_types },
+        ))
+    }
+
+    pub fn with_code_execution(self) -> Self {
+        self.with_hosted_tool(GeminiGenerateContentHostedTool::CodeExecution {})
+    }
+
+    pub fn with_url_context(self) -> Self {
+        self.with_hosted_tool(GeminiGenerateContentHostedTool::UrlContext {})
+    }
+
+    pub fn with_hosted_tool(mut self, tool: GeminiGenerateContentHostedTool) -> Self {
+        self.hosted_tools.push(tool);
+        self
+    }
+
+    pub fn with_safety_setting(mut self, setting: GeminiGenerateContentSafetySetting) -> Self {
+        self.safety_settings.push(setting);
+        self
+    }
+
+    pub const fn with_media_resolution(
+        mut self,
+        resolution: GeminiGenerateContentMediaResolution,
+    ) -> Self {
+        self.media_resolution = Some(resolution);
+        self
+    }
+
+    /// Reference a Developer API `cachedContents/{id}` resource via v1beta.
+    /// Tool-disabled calls omit the reference because a cache may contain tools.
+    pub fn with_cached_content(mut self, name: impl Into<String>) -> Self {
+        self.cached_content = Some(name.into());
+        self
+    }
+
+    pub(crate) fn validate_for_platform(&self, vertex: bool) -> Result<(), ProviderOptionError> {
+        validate_controls(
+            self.top_k,
+            self.thinking,
+            &self.hosted_tools,
+            &self.safety_settings,
+            self.cached_content.as_deref(),
+            vertex,
+        )
+    }
+}
+
+impl fmt::Debug for GeminiGenerateContentOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GeminiGenerateContentOptions")
+            .field("service_tier", &self.service_tier)
+            .field("store", &self.store)
+            .field("top_k", &self.top_k)
+            .field("thinking", &self.thinking)
+            .field("hosted_tools", &self.hosted_tools)
+            .field("safety_settings", &self.safety_settings)
+            .field("media_resolution", &self.media_resolution)
+            .field("cached_content_present", &self.cached_content.is_some())
+            .finish()
+    }
 }
 
 impl TypedProviderOptions for GeminiGenerateContentOptions {
     const NAMESPACE: &'static str = "google";
     const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
     const API_MODE: Option<&'static str> = Some(GENERATE_CONTENT_API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        self.validate_for_platform(false)
+    }
 }
 
 /// Lightweight handle for the stable-v1 Generate Content language mode.
@@ -185,18 +291,22 @@ impl GeminiGenerateContentModel {
 
     fn options(&self, call: &CallOptions) -> Result<GeminiGenerateContentOptions, Error> {
         let selection = call.provider_options_for(self).map_err(option_error)?;
-        let defaults = match &self.runtime {
-            GenerateContentRuntime::Developer(runtime) => &runtime.generate_content_defaults,
+        #[cfg(feature = "vertex")]
+        let vertex_defaults = GeminiGenerateContentOptions::new();
+        let (defaults, vertex) = match &self.runtime {
+            GenerateContentRuntime::Developer(runtime) => {
+                (&runtime.generate_content_defaults, false)
+            }
             #[cfg(feature = "vertex")]
-            GenerateContentRuntime::Vertex(_) => const { &GeminiGenerateContentOptions::new() },
+            GenerateContentRuntime::Vertex(_) => (&vertex_defaults, true),
         };
-        merge_options(defaults, &selection, call.tools_disabled()).map_err(option_error)
+        merge_options(defaults, &selection, call.tools_disabled(), vertex).map_err(option_error)
     }
 
     fn plan(
         &self,
         mut request: LanguageRequest,
-        options: &GeminiGenerateContentOptions,
+        options: GeminiGenerateContentOptions,
         stream: bool,
         tools_disabled: bool,
     ) -> Result<RequestPlan, Error> {
@@ -204,14 +314,16 @@ impl GeminiGenerateContentModel {
             request.tools.clear();
             request.tool_choice = None;
         }
-        let config = protocol_config(options);
+        let config = protocol_config(options).with_tools_disabled(tools_disabled);
         let model = self.model_id();
         let scope = self.descriptor.scope();
         let (body, target) = match &self.runtime {
-            GenerateContentRuntime::Developer(_) => (
-                encode_language_request(&request, model, scope, &config)?,
-                generate_content_target(model, stream)?,
-            ),
+            GenerateContentRuntime::Developer(_) => {
+                let body = encode_language_request(&request, model, scope, &config)?;
+                let target =
+                    generate_content_target(model, stream, body.get("cachedContent").is_some())?;
+                (body, target)
+            }
             #[cfg(feature = "vertex")]
             GenerateContentRuntime::Vertex(_) => (
                 crate::vertex::encode_vertex_language_request(request, model, scope, &config)?,
@@ -248,7 +360,7 @@ impl GeminiGenerateContentModel {
             .options(&options)
             .map_err(|error| self.contextualize(operation, error))?;
         let plan = self
-            .plan(request, &provider_options, false, options.tools_disabled())
+            .plan(request, provider_options, false, options.tools_disabled())
             .map_err(|error| self.contextualize(operation, error))?;
         let response = self
             .transport()
@@ -339,7 +451,7 @@ impl LanguageModel for GeminiGenerateContentModel {
             .options(&options)
             .map_err(|error| self.contextualize(operation, error))?;
         let plan = self
-            .plan(request, &provider_options, true, options.tools_disabled())
+            .plan(request, provider_options, true, options.tools_disabled())
             .map_err(|error| self.contextualize(operation, error))?;
         let cancellation = options.cancellation().clone();
         let response = self
@@ -380,18 +492,25 @@ impl LanguageModel for GeminiGenerateContentModel {
     }
 }
 
-fn generate_content_target(model: &ModelId, stream: bool) -> Result<RequestTarget, Error> {
+fn generate_content_target(
+    model: &ModelId,
+    stream: bool,
+    cached: bool,
+) -> Result<RequestTarget, Error> {
     let encoded = urlencoding::encode(model.as_str());
-    let template = if stream {
-        LEGACY_STABLE_V1_STREAM_GENERATE_CONTENT_TARGET
-    } else {
-        LEGACY_STABLE_V1_GENERATE_CONTENT_TARGET
+    let template = match (cached, stream) {
+        (false, false) => LEGACY_STABLE_V1_GENERATE_CONTENT_TARGET,
+        (false, true) => LEGACY_STABLE_V1_STREAM_GENERATE_CONTENT_TARGET,
+        (true, false) => "v1beta/models/{model}:generateContent",
+        (true, true) => "v1beta/models/{model}:streamGenerateContent?alt=sse",
     };
     RequestTarget::new(template.replace("{model}", encoded.as_ref())).map_err(request_build_error)
 }
 
-fn protocol_config(options: &GeminiGenerateContentOptions) -> GenerateContentLanguageConfig {
-    let mut config = GenerateContentLanguageConfig::new();
+fn protocol_config(options: GeminiGenerateContentOptions) -> GenerateContentLanguageConfig {
+    let mut config = GenerateContentLanguageConfig::new()
+        .with_hosted_tools(options.hosted_tools)
+        .with_safety_settings(options.safety_settings);
     if let Some(tier) = options.service_tier {
         config = config.with_service_tier(tier);
     }
@@ -404,6 +523,12 @@ fn protocol_config(options: &GeminiGenerateContentOptions) -> GenerateContentLan
     if let Some(thinking) = options.thinking {
         config = config.with_thinking(thinking.protocol_config());
     }
+    if let Some(resolution) = options.media_resolution {
+        config = config.with_media_resolution(resolution);
+    }
+    if let Some(name) = options.cached_content {
+        config = config.with_cached_content(name);
+    }
     config
 }
 
@@ -411,11 +536,11 @@ fn merge_options(
     defaults: &GeminiGenerateContentOptions,
     selection: &ProviderOptionSelection<'_>,
     tools_disabled: bool,
+    vertex: bool,
 ) -> Result<GeminiGenerateContentOptions, ProviderOptionError> {
     let mut merged = defaults.clone();
     for options in selection.typed() {
         let value = decode_options(options)?;
-        value.validate()?;
         if value.service_tier.is_some() {
             merged.service_tier = value.service_tier;
         }
@@ -428,6 +553,18 @@ fn merge_options(
         if value.thinking.is_some() {
             merged.thinking = value.thinking;
         }
+        if !value.hosted_tools.is_empty() {
+            merged.hosted_tools = value.hosted_tools;
+        }
+        if !value.safety_settings.is_empty() {
+            merged.safety_settings = value.safety_settings;
+        }
+        if value.media_resolution.is_some() {
+            merged.media_resolution = value.media_resolution;
+        }
+        if value.cached_content.is_some() {
+            merged.cached_content = value.cached_content;
+        }
     }
     if crate::options::has_raw_language_options(selection, tools_disabled) {
         return Err(ProviderOptionError::Rejected {
@@ -435,8 +572,95 @@ fn merge_options(
             reason: "Gemini Generate Content only accepts typed provider options".to_string(),
         });
     }
-    merged.validate()?;
+    merged.validate_for_platform(vertex)?;
     Ok(merged)
+}
+
+fn rejected(path: &str, reason: &str) -> ProviderOptionError {
+    ProviderOptionError::Rejected {
+        path: path.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+pub(crate) fn validate_controls(
+    top_k: Option<u32>,
+    thinking: Option<GeminiGenerateContentThinking>,
+    hosted_tools: &[GeminiGenerateContentHostedTool],
+    safety_settings: &[GeminiGenerateContentSafetySetting],
+    cached_content: Option<&str>,
+    vertex: bool,
+) -> Result<(), ProviderOptionError> {
+    if top_k.is_some_and(|value| value > i32::MAX as u32) {
+        return Err(rejected(
+            "topK",
+            "Gemini top-k exceeds the API integer range",
+        ));
+    }
+    if let Some(thinking) = thinking {
+        thinking
+            .protocol_config()
+            .validate()
+            .map_err(|error| rejected("thinking", error.message()))?;
+    }
+    validate_platform_hosted_tools(hosted_tools, vertex)
+        .map_err(|error| rejected("hostedTools", error.message()))?;
+    validate_safety_settings(safety_settings)
+        .map_err(|error| rejected("safetySettings", error.message()))?;
+    if let Some(name) = cached_content {
+        if vertex && !valid_vertex_cached_content_name(name) {
+            return Err(rejected(
+                "cachedContent",
+                "Vertex cached content must be a valid projects/{project}/locations/{location}/cachedContents/{id} name",
+            ));
+        }
+        if !vertex && !valid_developer_cached_content_name(name) {
+            return Err(rejected(
+                "cachedContent",
+                "Gemini cached content must be a valid cachedContents/{id} name",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_platform_hosted_tools(
+    tools: &[GeminiGenerateContentHostedTool],
+    vertex: bool,
+) -> Result<(), Error> {
+    use GeminiGenerateContentGoogleSearchConfig::{BlockingConfidence, SearchTypes};
+    use GeminiGenerateContentHostedTool::{CodeExecution, GoogleSearch, UrlContext};
+
+    validate_hosted_tools(tools)?;
+    let Some(search) = tools.iter().find_map(|tool| match tool {
+        GoogleSearch(config) => Some(config),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    match search {
+        SearchTypes { .. } if vertex => {
+            return Err(Error::invalid_input(
+                "Google Search result types require the Gemini Developer API",
+            ));
+        }
+        BlockingConfidence { .. } if !vertex => {
+            return Err(Error::invalid_input(
+                "Google Search blocking confidence requires Vertex Gemini",
+            ));
+        }
+        _ => {}
+    }
+    if vertex
+        && tools
+            .iter()
+            .any(|tool| matches!(tool, CodeExecution {} | UrlContext {}))
+    {
+        return Err(Error::unsupported(
+            "Vertex v1 Google Search cannot be combined with Code Execution or URL Context",
+        ));
+    }
+    Ok(())
 }
 
 fn decode_options(
@@ -472,6 +696,7 @@ fn request_build_error(source: RequestBuildError) -> Error {
 #[cfg(test)]
 mod tests {
     use futures::StreamExt;
+    use serde_json::json;
     use siumai_core::{
         CallOptions, ContentPart, LanguageModel, LanguageStreamEvent, Message, ReplayDomain,
         ReplayDomainId, StreamTerminal,
@@ -479,22 +704,22 @@ mod tests {
     use siumai_transport::EndpointConfig;
 
     use super::*;
-    use crate::{GeminiCredential, GeminiProvider};
+    use crate::{GeminiCredential, GeminiProvider, GeminiProviderBuilder};
 
-    fn provider(base_url: String) -> GeminiProvider {
+    fn provider_builder(base_url: String) -> GeminiProviderBuilder {
         GeminiProvider::builder(GeminiCredential::api_key("test-key"))
             .with_endpoint(EndpointConfig::local_explicit(base_url).unwrap())
             .with_replay_domain(ReplayDomain::custom(
                 ReplayDomainId::new("gemini-generate-content-test").unwrap(),
             ))
-            .build()
-            .unwrap()
+    }
+
+    fn provider(base_url: String) -> GeminiProvider {
+        provider_builder(base_url).build().unwrap()
     }
 
     #[tokio::test]
     async fn generate_and_stream_replay_each_image_with_its_original_signature() {
-        use serde_json::json;
-
         let mut server = mockito::Server::new_async().await;
         let model = provider(server.url())
             .generate_content("gemini-3.6-flash")
@@ -576,7 +801,6 @@ mod tests {
 
     #[tokio::test]
     async fn generate_content_omits_tools_and_choice_when_disabled() {
-        use serde_json::json;
         use siumai_core::{ToolChoice, ToolSpec};
 
         let mut server = mockito::Server::new_async().await;
@@ -601,11 +825,23 @@ mod tests {
             )
             .create_async()
             .await;
-        let provider = provider(server.url());
+        let provider = provider_builder(server.url())
+            .with_generate_content_defaults(
+                GeminiGenerateContentOptions::new()
+                    .with_google_search()
+                    .with_code_execution(),
+            )
+            .build()
+            .unwrap();
         let model = provider.generate_content("gemini-3.6-flash").unwrap();
         assert!(model.supports_tool_suppression());
         let options = GeminiGenerateContentOptions::new()
-            .with_service_tier(GeminiGenerateContentServiceTier::Priority);
+            .with_service_tier(GeminiGenerateContentServiceTier::Priority)
+            .with_url_context()
+            .with_hosted_tool(GeminiGenerateContentHostedTool::GoogleMaps {
+                enable_widget: None,
+            })
+            .with_cached_content("cachedContents/contains-tools");
         let call = CallOptions::default()
             .with_tools_disabled(true)
             .with_provider_options_for(&model, &options)
@@ -627,6 +863,155 @@ mod tests {
         let response = model.generate(request, call).await.unwrap();
         assert_eq!(response.output_text().as_deref(), Some("ok"));
         direct.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn developer_defaults_and_call_options_reach_the_v1_wire() {
+        use siumai_core::ToolSpec;
+        let mut server = mockito::Server::new_async().await;
+        let direct = server.mock("POST", "/v1/models/future-model:generateContent")
+            .match_body(mockito::Matcher::Json(json!({
+                "contents":[{"role":"user","parts":[{"text":"hello"}]}],
+                "tools":[{"functionDeclarations":[{"name":"local","parameters":{"type":"object"}}]},{"googleSearch":{"searchTypes":{"webSearch":{},"imageSearch":{}}}}],
+                "toolConfig":{"includeServerSideToolInvocations":true},
+                "generationConfig":{"topK":20,"mediaResolution":"MEDIA_RESOLUTION_MEDIUM"},
+                "safetySettings":[{"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_ONLY_HIGH"}]
+            })))
+            .with_body(r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"#)
+            .create_async().await;
+        let provider = provider_builder(server.url())
+            .with_generate_content_defaults(
+                GeminiGenerateContentOptions::new()
+                    .with_code_execution()
+                    .with_top_k(20),
+            )
+            .build()
+            .unwrap();
+        let model = provider.generate_content("future-model").unwrap();
+        let options = GeminiGenerateContentOptions::new()
+            .with_google_search_types(GeminiGenerateContentSearchTypes::WebAndImage)
+            .with_safety_setting(GeminiGenerateContentSafetySetting::new(
+                GeminiGenerateContentHarmCategory::Harassment,
+                GeminiGenerateContentHarmBlockThreshold::BlockOnlyHigh,
+            ))
+            .with_media_resolution(GeminiGenerateContentMediaResolution::Medium);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &options)
+            .unwrap();
+        let request = LanguageRequest::new(vec![Message::user("hello")])
+            .with_tools([ToolSpec::new("local", None, json!({"type":"object"})).unwrap()]);
+        assert_eq!(
+            model
+                .generate(request, call)
+                .await
+                .unwrap()
+                .output_text()
+                .as_deref(),
+            Some("ok")
+        );
+        direct.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn developer_cache_references_use_v1beta_for_direct_and_stream() {
+        let mut server = mockito::Server::new_async().await;
+        let body = json!({"contents":[{"role":"user","parts":[{"text":"question"}]}],"cachedContent":"cachedContents/example"});
+        let native = json!({"candidates":[{"index":0,"finishReason":"STOP","content":{"parts":[{"text":"answer"}]}}],"usageMetadata":{"cachedContentTokenCount":12}});
+        let direct = server
+            .mock("POST", "/v1beta/models/future-model:generateContent")
+            .match_body(mockito::Matcher::Json(body.clone()))
+            .with_body(native.to_string())
+            .create_async()
+            .await;
+        let stream = server
+            .mock("POST", "/v1beta/models/future-model:streamGenerateContent")
+            .match_query("alt=sse")
+            .match_body(mockito::Matcher::Json(body))
+            .with_body(format!("data: {native}\n\n"))
+            .create_async()
+            .await;
+        let model = provider(server.url())
+            .generate_content("future-model")
+            .unwrap();
+        let options =
+            GeminiGenerateContentOptions::new().with_cached_content("cachedContents/example");
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &options)
+            .unwrap();
+        let request = LanguageRequest::new(vec![Message::user("question")]);
+        let response = model.generate(request.clone(), call.clone()).await.unwrap();
+        assert_eq!(
+            response.usage().cache_read_tokens,
+            siumai_core::UsageValue::Known(12)
+        );
+        let events = model
+            .stream(request, call)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            matches!(events.last().and_then(LanguageStreamEvent::terminal), Some(StreamTerminal::Completed { response: streamed }) if streamed.as_ref() == &response)
+        );
+        direct.assert_async().await;
+        stream.assert_async().await;
+    }
+
+    #[test]
+    fn developer_typed_validation_rejects_invalid_controls_and_redacts_cache_reference() {
+        let setting = GeminiGenerateContentSafetySetting::new(
+            GeminiGenerateContentHarmCategory::HateSpeech,
+            GeminiGenerateContentHarmBlockThreshold::Off,
+        );
+        for (options, field) in [
+            (
+                GeminiGenerateContentOptions::new()
+                    .with_google_search()
+                    .with_google_search(),
+                "hostedTools",
+            ),
+            (
+                GeminiGenerateContentOptions::new().with_hosted_tool(
+                    GeminiGenerateContentHostedTool::GoogleSearch(
+                        GeminiGenerateContentGoogleSearchConfig::BlockingConfidence {
+                            blocking_confidence:
+                                GeminiGenerateContentPhishBlockThreshold::BlockHighAndAbove,
+                        },
+                    ),
+                ),
+                "hostedTools",
+            ),
+            (
+                GeminiGenerateContentOptions::new()
+                    .with_safety_setting(setting)
+                    .with_safety_setting(setting),
+                "safetySettings",
+            ),
+            (
+                GeminiGenerateContentOptions::new()
+                    .with_thinking(GeminiGenerateContentThinking::new().with_budget(-2)),
+                "thinking",
+            ),
+            (
+                GeminiGenerateContentOptions::new().with_top_k(u32::MAX),
+                "topK",
+            ),
+            (
+                GeminiGenerateContentOptions::new().with_cached_content(
+                    "projects/my-project/locations/global/cachedContents/sentinel",
+                ),
+                "cachedContent",
+            ),
+            (
+                GeminiGenerateContentOptions::new()
+                    .with_cached_content("cachedContents/sentinel%2Fbad"),
+                "cachedContent",
+            ),
+        ] {
+            let error = ProviderOptions::typed(&options).unwrap_err();
+            assert!(matches!(&error, ProviderOptionError::Rejected { path, .. } if path == field));
+            assert!(!format!("{error:?} {options:?}").contains("sentinel"));
+        }
     }
 
     #[tokio::test]

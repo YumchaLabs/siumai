@@ -54,7 +54,7 @@ use super::realtime::{
 };
 #[cfg(feature = "openai-realtime")]
 use super::realtime_resource::OpenAiRealtimeResource;
-use super::resources::{OpenAiConversations, OpenAiFiles, OpenAiVectorStores};
+use super::resources::{OpenAiBatches, OpenAiConversations, OpenAiFiles, OpenAiVectorStores};
 use super::responses_resource::OpenAiResponsesResource;
 #[cfg(feature = "openai-responses-websocket")]
 use super::responses_websocket::{
@@ -73,6 +73,8 @@ const CONVERSATIONS_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/conversations/methods/create";
 const FILES_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/files/methods/create";
+const BATCHES_SOURCE: &str = "https://developers.openai.com/api/reference/resources/batches/";
+const BATCHES_SUPPORT_VERIFIED_ON: &str = "2026-12-06";
 const VECTOR_STORES_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/vector-stores/methods/create";
 const SKILLS_SOURCE: &str =
@@ -190,6 +192,33 @@ impl OpenAiProvider {
     /// Access the provider-owned Files lifecycle.
     pub fn files(&self) -> OpenAiFiles {
         OpenAiFiles::new(self.runtime.clone())
+    }
+
+    /// Access the provider-owned Batches lifecycle.
+    ///
+    /// Submit an input file already uploaded with purpose `batch`.
+    ///
+    /// ```no_run
+    /// use siumai_provider_openai::OpenAiProvider;
+    /// use siumai_provider_openai::resources::{
+    ///     OpenAiBatch, OpenAiBatchCreateRequest, OpenAiBatchEndpoint,
+    /// };
+    ///
+    /// # async fn submit(
+    /// #     provider: &OpenAiProvider,
+    /// #     input_file_id: &str,
+    /// # ) -> Result<OpenAiBatch, siumai_core::Error> {
+    /// provider
+    ///     .batches()
+    ///     .create(OpenAiBatchCreateRequest::new(
+    ///         input_file_id,
+    ///         OpenAiBatchEndpoint::Responses,
+    ///     ))
+    ///     .await
+    /// # }
+    /// ```
+    pub fn batches(&self) -> OpenAiBatches {
+        OpenAiBatches::new(self.runtime.clone())
     }
 
     /// Access the provider-owned Vector Stores lifecycle.
@@ -869,6 +898,13 @@ impl OpenAiProviderBuilder {
                     ApiStability::Stable,
                     FILES_SOURCE,
                     RESOURCE_SUPPORT_VERIFIED_ON,
+                )?,
+                native_support_claim(
+                    "batches-lifecycle",
+                    NativeSurfaceKind::Resource,
+                    ApiStability::Stable,
+                    BATCHES_SOURCE,
+                    BATCHES_SUPPORT_VERIFIED_ON,
                 )?,
                 native_support_claim(
                     "vector-stores-basic-files",
@@ -2244,6 +2280,7 @@ mod tests {
             "responses-resource-lifecycle",
             "conversations-basic-items",
             "files-basic-lifecycle",
+            "batches-lifecycle",
             "vector-stores-basic-files",
         ] {
             assert!(manifest.native_claims().iter().any(|claim| {
