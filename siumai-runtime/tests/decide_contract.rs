@@ -6,7 +6,7 @@ use siumai_core::{
     CallOptions, Cancellation, ContentPart, ErrorKind, LanguageCompletionReason, LanguageResponse,
     Message, ReasoningEffort, Usage, UsageValue,
 };
-use siumai_runtime::{DecideChoice, SchemaDialect, decide, decide_bool};
+use siumai_runtime::{DecideCall, DecideChoice, SchemaDialect, decide, decide_bool};
 
 fn response(text: &str, input_tokens: u64) -> LanguageResponse {
     let mut usage = Usage::default();
@@ -23,7 +23,7 @@ fn response(text: &str, input_tokens: u64) -> LanguageResponse {
 async fn labeled_routing_forwards_input_settings_and_usage() {
     let model_response = response(r#""billing""#, 7);
     let model = MockLanguageModel::new().with_response(model_response.clone());
-    let result = decide(model.clone())
+    let call: DecideCall<String> = decide(model.clone())
         .system("Route customer tickets.")
         .messages([Message::user("Customer has an account.")])
         .prompt("I was charged twice.")
@@ -35,9 +35,8 @@ async fn labeled_routing_forwards_input_settings_and_usage() {
             CallOptions::default()
                 .with_timeout(Duration::from_secs(5))
                 .unwrap(),
-        )
-        .await
-        .unwrap();
+        );
+    let result = call.await.unwrap();
 
     assert_eq!(result.value, "billing");
     assert_eq!(result.reason, None);
@@ -107,12 +106,11 @@ async fn reasoning_requires_an_enumerated_choice_and_redacts_payloads() {
 #[tokio::test]
 async fn binary_labels_and_bool_use_the_choice_schema() {
     let labels = MockLanguageModel::new().with_json(json!("yes"));
-    let result = decide(labels.clone())
+    let call: DecideCall = decide(labels.clone())
         .prompt("Is this paid?")
         .choice("unused", "")
-        .binary()
-        .await
-        .unwrap();
+        .binary();
+    let result = call.await.unwrap();
     assert_eq!(result.value, "yes");
     assert_eq!(
         labels
@@ -141,6 +139,23 @@ async fn binary_labels_and_bool_use_the_choice_schema() {
         .unwrap();
     assert!(positive.value);
     assert_eq!(positive.reason.as_deref(), Some("Payment received."));
+}
+
+#[cfg(feature = "json-schema")]
+#[tokio::test]
+async fn typed_string_still_uses_the_fluent_builder() {
+    let model = MockLanguageModel::new().with_json(json!({
+        "choice": "billing",
+        "reason": "Asks about a charge.",
+    }));
+    let result = siumai_runtime::decide_typed::<String>(model)
+        .prompt("Classify this.")
+        .with_reason()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.value, "billing");
+    assert_eq!(result.reason.as_deref(), Some("Asks about a charge."));
 }
 
 #[cfg(feature = "json-schema")]
