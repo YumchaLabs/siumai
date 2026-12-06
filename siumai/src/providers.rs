@@ -25,6 +25,11 @@ pub mod cerebras {
 pub mod cohere;
 #[cfg(feature = "deepgram")]
 pub mod deepgram;
+#[cfg(feature = "deepinfra")]
+pub mod deepinfra {
+    pub use siumai_providers_compat::presets::PresetConfigError;
+    pub use siumai_providers_compat::presets::deepinfra::*;
+}
 #[cfg(feature = "deepseek")]
 pub mod deepseek;
 #[cfg(feature = "elevenlabs")]
@@ -40,6 +45,11 @@ pub mod google;
 pub mod google_vertex_anthropic;
 #[cfg(feature = "groq")]
 pub mod groq;
+#[cfg(feature = "lmstudio")]
+pub mod lmstudio {
+    pub use siumai_providers_compat::presets::PresetConfigError;
+    pub use siumai_providers_compat::presets::lmstudio::*;
+}
 #[cfg(feature = "minimax")]
 pub mod minimax;
 #[cfg(feature = "mistral")]
@@ -49,6 +59,11 @@ pub mod mistral {
 }
 #[cfg(feature = "moonshotai")]
 pub mod moonshotai;
+#[cfg(feature = "nvidia")]
+pub mod nvidia {
+    pub use siumai_providers_compat::presets::PresetConfigError;
+    pub use siumai_providers_compat::presets::nvidia::*;
+}
 #[cfg(feature = "ollama")]
 pub mod ollama {
     pub use siumai_providers_compat::presets::PresetConfigError;
@@ -68,6 +83,11 @@ pub mod perplexity {
     pub use siumai_providers_compat::presets::PresetConfigError;
     pub use siumai_providers_compat::presets::perplexity::*;
 }
+#[cfg(feature = "siliconflow")]
+pub mod siliconflow {
+    pub use siumai_providers_compat::presets::PresetConfigError;
+    pub use siumai_providers_compat::presets::siliconflow::*;
+}
 #[cfg(feature = "together")]
 pub mod together {
     pub use siumai_providers_compat::presets::PresetConfigError;
@@ -75,5 +95,10 @@ pub mod together {
 }
 #[cfg(feature = "volcengine")]
 pub mod volcengine;
+#[cfg(feature = "vllm")]
+pub mod vllm {
+    pub use siumai_providers_compat::presets::PresetConfigError;
+    pub use siumai_providers_compat::presets::vllm::*;
+}
 #[cfg(feature = "xai")]
 pub mod xai;

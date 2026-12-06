@@ -16,6 +16,10 @@ siumai-providers-compat = { version = "0.11.0-beta.12", features = ["ollama", "o
 to `OLLAMA_HOST` when needed. An address such as `localhost` defaults to port 11434, and
 `localhost:80` uses port 80. `OLLAMA_API_KEY` is optional.
 
+`LmStudioProvider::local()` and `VllmProvider::local()` also use unauthenticated loopback
+defaults. Their `from_env()` constructors read optional full compatible base URLs from
+`LMSTUDIO_BASE_URL` and `VLLM_BASE_URL` respectively, and optional bearer keys as shown below.
+
 ```rust
 use siumai_providers_compat::OllamaProvider;
 
@@ -36,8 +40,8 @@ defaults to `api-version=2024-10-21` and honors an explicit `api-version` query 
 [Azure OpenAI API reference](https://learn.microsoft.com/en-us/azure/foundry/openai/reference)
 [Azure OpenAI embedding limits](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/embeddings)
 
-The Azure OpenAI, OpenRouter, and Ollama builders accept `with_http_transport_settings` before
-`build()`. The same method is available on a builder loaded with `from_env()`. Use
+The Azure OpenAI, OpenRouter, Ollama, LM Studio, and vLLM builders accept
+`with_http_transport_settings` before `build()`. The same method is available on a builder loaded with `from_env()`. Use
 `ProviderHttpTransportSettings::strict_direct()` for direct routing or set an explicit trusted
 CONNECT route for a public HTTPS endpoint.
 
@@ -51,6 +55,11 @@ CONNECT route for a public HTTPS endpoint.
 | `fireworks` | `FIREWORKS_API_KEY` | `https://api.fireworks.ai/inference/v1` | [Fireworks Chat API](https://docs.fireworks.ai/api-reference/post-chatcompletions) |
 | `perplexity` | `PERPLEXITY_API_KEY` | `https://api.perplexity.ai/v1/sonar` | [Perplexity Sonar migration and compatibility](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) |
 | `cerebras` | `CEREBRAS_API_KEY` | `https://api.cerebras.ai/v1` | [Cerebras Chat API](https://inference-docs.cerebras.ai/api-reference/chat-completions) |
+| `deepinfra` | `DEEPINFRA_API_KEY` | `https://api.deepinfra.com/v1/openai` | [DeepInfra Chat Completions](https://docs.deepinfra.com/chat/overview) |
+| `siliconflow` | `SILICONFLOW_API_KEY` | `https://api.siliconflow.cn/v1` | [SiliconFlow Chat Completions](https://docs.siliconflow.cn/docs/api/chat-completions-post) |
+| `nvidia` | `NVIDIA_API_KEY` | `https://integrate.api.nvidia.com/v1` | [NVIDIA NIM LLM APIs](https://docs.api.nvidia.com/nim/reference/llm-apis) |
+| `lmstudio` | `LMSTUDIO_API_KEY` (optional) | `http://127.0.0.1:1234/v1` | [LM Studio compatibility](https://lmstudio.ai/docs/developer/openai-compat), [authentication](https://lmstudio.ai/docs/developer/core/authentication) |
+| `vllm` | `VLLM_API_KEY` (optional) | `http://127.0.0.1:8000/v1` | [vLLM OpenAI-compatible server](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/) |
 
 Endpoint and authentication evidence was checked on 2026-12-06. These presets expose the
 experimental compatible language-model profile with open model IDs and the shared Chat

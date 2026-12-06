@@ -32,6 +32,11 @@ pub use provider::{
     feature = "fireworks",
     feature = "perplexity",
     feature = "cerebras",
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+    feature = "lmstudio",
+    feature = "vllm",
 ))]
 pub(crate) use provider::{endpoint_for_url, instance_profile};
 pub use siumai_protocol_openai::responses::ResponsesWireDialect;

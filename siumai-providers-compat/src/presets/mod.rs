@@ -54,6 +54,11 @@ fn optional_env(name: &'static str) -> Result<Option<String>, PresetConfigError>
     feature = "fireworks",
     feature = "perplexity",
     feature = "cerebras",
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+    feature = "lmstudio",
+    feature = "vllm",
 ))]
 macro_rules! preset_provider {
     ($(#[$doc:meta])* $provider:ident, $builder:ident) => {
@@ -111,26 +116,43 @@ macro_rules! preset_provider {
     feature = "fireworks",
     feature = "perplexity",
     feature = "cerebras",
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
 ))]
 #[macro_use]
 mod bearer;
+
+#[cfg(any(feature = "lmstudio", feature = "vllm"))]
+#[macro_use]
+mod local;
 
 #[cfg(feature = "azure-openai")]
 pub mod azure_openai;
 #[cfg(feature = "cerebras")]
 pub mod cerebras;
+#[cfg(feature = "deepinfra")]
+pub mod deepinfra;
 #[cfg(feature = "fireworks")]
 pub mod fireworks;
+#[cfg(feature = "lmstudio")]
+pub mod lmstudio;
 #[cfg(feature = "mistral")]
 pub mod mistral;
+#[cfg(feature = "nvidia")]
+pub mod nvidia;
 #[cfg(feature = "ollama")]
 pub mod ollama;
 #[cfg(feature = "openrouter")]
 pub mod openrouter;
 #[cfg(feature = "perplexity")]
 pub mod perplexity;
+#[cfg(feature = "siliconflow")]
+pub mod siliconflow;
 #[cfg(feature = "together")]
 pub mod together;
+#[cfg(feature = "vllm")]
+pub mod vllm;
 
 #[cfg(feature = "azure-openai")]
 pub use azure_openai::{
@@ -138,15 +160,25 @@ pub use azure_openai::{
 };
 #[cfg(feature = "cerebras")]
 pub use cerebras::{CerebrasProvider, CerebrasProviderBuilder};
+#[cfg(feature = "deepinfra")]
+pub use deepinfra::{DeepInfraProvider, DeepInfraProviderBuilder};
 #[cfg(feature = "fireworks")]
 pub use fireworks::{FireworksProvider, FireworksProviderBuilder};
+#[cfg(feature = "lmstudio")]
+pub use lmstudio::{LmStudioProvider, LmStudioProviderBuilder};
 #[cfg(feature = "mistral")]
 pub use mistral::{MistralProvider, MistralProviderBuilder};
+#[cfg(feature = "nvidia")]
+pub use nvidia::{NvidiaProvider, NvidiaProviderBuilder};
 #[cfg(feature = "ollama")]
 pub use ollama::{OllamaProvider, OllamaProviderBuilder};
 #[cfg(feature = "openrouter")]
 pub use openrouter::{OpenRouterProvider, OpenRouterProviderBuilder};
 #[cfg(feature = "perplexity")]
 pub use perplexity::{PerplexityProvider, PerplexityProviderBuilder};
+#[cfg(feature = "siliconflow")]
+pub use siliconflow::{SiliconFlowProvider, SiliconFlowProviderBuilder};
 #[cfg(feature = "together")]
 pub use together::{TogetherProvider, TogetherProviderBuilder};
+#[cfg(feature = "vllm")]
+pub use vllm::{VllmProvider, VllmProviderBuilder};

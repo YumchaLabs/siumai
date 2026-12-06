@@ -1,15 +1,8 @@
-use futures::StreamExt;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
-
 #[cfg(all(feature = "runtime", feature = "macros"))]
 #[siumai::tool(read_only)]
 /// Look up the current temperature in Celsius for a city.
 async fn get_weather(city: String) -> Result<serde_json::Value, String> {
-    Ok(json!({ "city": city, "temp_c": 22 }))
+    Ok(serde_json::json!({ "city": city, "temp_c": 22 }))
 }
 
 #[cfg(all(
@@ -151,12 +144,6 @@ fn registry_accepts_anthropic_compatible_provider() {
     assert_eq!(model.descriptor().model().as_str(), "claude-sonnet-4-6");
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
-struct WeatherCard {
-    city: String,
-    temp_c: i32,
-}
-
 #[cfg(all(
     feature = "openai-compatible",
     feature = "runtime",
@@ -165,7 +152,19 @@ struct WeatherCard {
 ))]
 #[tokio::test]
 async fn end_to_end_wiremock_tool_loop_structured_output_and_ui_stream() {
+    use futures::StreamExt;
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
     use siumai::prelude::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
+    struct WeatherCard {
+        city: String,
+        temp_c: i32,
+    }
 
     let server = MockServer::start().await;
 
@@ -291,6 +290,7 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
     use std::sync::Arc;
 
     use siumai::prelude::*;
+    use siumai::{EmbeddingModelProvider, ModelLookupError};
 
     // Multimodal part constructors build valid portable user messages.
     let msg = Message::user_parts([
@@ -341,13 +341,31 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
         }
     }
 
-    let embedder = Arc::new(StubEmbedder(ModelDescriptor::new(
-        ProviderId::new("stub").unwrap(),
-        ModelId::new("stub-embed").unwrap(),
-        ModelFamily::Embedding,
-    )));
+    struct StubProvider(ProviderId);
 
-    let single = embed_text(Arc::clone(&embedder), "rust async")
+    impl Provider for StubProvider {
+        fn provider_id(&self) -> &ProviderId {
+            &self.0
+        }
+    }
+
+    impl EmbeddingModelProvider for StubProvider {
+        type Model = StubEmbedder;
+
+        fn embedding_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+            Ok(StubEmbedder(ModelDescriptor::new(
+                self.0.clone(),
+                model,
+                ModelFamily::Embedding,
+            )))
+        }
+    }
+
+    let hub = Siumai::from_provider(StubProvider(ProviderId::new("stub").unwrap()));
+    let client = hub.embedding("stub-embed").unwrap();
+    let embedder: Arc<dyn EmbeddingModel> = Arc::new(client.clone());
+
+    let single = embed_text(embedder, "rust async")
         .await
         .expect("embed_text succeeds");
     assert_eq!(single.embedding, vec![1.0, 0.0]);
@@ -357,7 +375,11 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
     assert!(!debug.contains("1.0"));
     assert!(!debug.contains("PRIVATE_PROVIDER_USAGE_SECRET"));
 
-    let batch = embed_many(embedder, ["rust tokio", "banana bread"])
+    assert_eq!(
+        embed_text(client.clone(), "rust async").await.unwrap(),
+        single
+    );
+    let batch = embed_many(client, ["rust tokio", "banana bread"])
         .await
         .expect("embed_many succeeds");
     assert_eq!(batch.embeddings.len(), 2);
@@ -394,4 +416,493 @@ fn facade_language_client_forwards_tool_suppression() {
     let hub = Siumai::builder().openai("sk-test").build().unwrap();
     let client = hub.language("gpt-5").unwrap();
     assert!(client.supports_tool_suppression());
+}
+
+mod fluent_modalities {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use siumai::prelude::*;
+    use siumai::{
+        ErrorKind, ImageArtifact, ImageLimits, ImageModelProvider, ModelLookupError,
+        RerankModelProvider, RerankResult, SpeechModelProvider, TranscriptionModelProvider,
+        TypedProviderOptions,
+    };
+
+    struct MockProvider(ProviderId);
+    struct MockModel(ModelDescriptor);
+
+    impl Provider for MockProvider {
+        fn provider_id(&self) -> &ProviderId {
+            &self.0
+        }
+    }
+
+    impl Model for MockModel {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.0
+        }
+    }
+
+    macro_rules! provide_mock_model {
+        ($provider_trait:ident, $lookup:ident, $family:ident) => {
+            impl $provider_trait for MockProvider {
+                type Model = MockModel;
+
+                fn $lookup(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+                    Ok(MockModel(ModelDescriptor::new(
+                        self.0.clone(),
+                        model,
+                        ModelFamily::$family,
+                    )))
+                }
+            }
+        };
+    }
+
+    provide_mock_model!(ImageModelProvider, image_model, Image);
+    provide_mock_model!(SpeechModelProvider, speech_model, Speech);
+    provide_mock_model!(
+        TranscriptionModelProvider,
+        transcription_model,
+        Transcription
+    );
+    provide_mock_model!(RerankModelProvider, rerank_model, Rerank);
+
+    fn hub() -> Siumai<MockProvider> {
+        Siumai::from_provider(MockProvider(ProviderId::new("mock").unwrap()))
+    }
+
+    #[derive(serde::Serialize)]
+    struct ImageOptions<'a> {
+        quality: &'a str,
+    }
+
+    impl TypedProviderOptions for ImageOptions<'_> {
+        const NAMESPACE: &'static str = "mock";
+        const MODEL_FAMILY: ModelFamily = ModelFamily::Image;
+    }
+
+    #[async_trait::async_trait]
+    impl ImageModel for MockModel {
+        fn limits(&self) -> ImageLimits {
+            ImageLimits {
+                max_outputs_per_call: Some(2),
+            }
+        }
+
+        async fn generate_image(
+            &self,
+            request: ImageRequest,
+            options: CallOptions,
+        ) -> Result<ImageResponse, Error> {
+            assert_eq!(request.prompt(), "A lighthouse");
+            assert_eq!(request.size(), Some(ImageSize::new(320, 240)?));
+            assert_eq!(request.count(), 2);
+            assert_eq!(options.retry().maximum_attempts(), Some(1));
+            assert!(options.deadline().is_some());
+            assert!(options.timeout().is_none());
+            assert!(options.cancellation().is_cancelled());
+            let provider_options = options.provider_options_for(self).unwrap();
+            assert_eq!(
+                provider_options.typed().next().unwrap().value()["quality"],
+                "high"
+            );
+
+            Ok(ImageResponse {
+                images: vec![
+                    ImageArtifact {
+                        media_type: "image/png".into(),
+                        data: MediaData::Bytes(b"fixture-image".as_slice().into()),
+                        revised_prompt: None,
+                    };
+                    2
+                ],
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default(),
+                warnings: Vec::new(),
+                provider: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SpeechModel for MockModel {
+        async fn synthesize(
+            &self,
+            request: SpeechRequest,
+            _: CallOptions,
+        ) -> Result<SpeechResponse, Error> {
+            assert_eq!(request.text(), "Hello from the coast");
+            assert_eq!(request.voice(), Some("alloy"));
+            assert_eq!(request.format(), Some("wav"));
+            assert_eq!(request.speed(), Some(1.25));
+            Ok(SpeechResponse {
+                media_type: "audio/wav".into(),
+                audio: b"fixture-audio".as_slice().into(),
+                duration_seconds: None,
+                sample_rate_hz: None,
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default(),
+                warnings: Vec::new(),
+                provider: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TranscriptionModel for MockModel {
+        async fn transcribe(
+            &self,
+            request: TranscriptionRequest,
+            _: CallOptions,
+        ) -> Result<TranscriptionResponse, Error> {
+            assert_eq!(request.audio().as_ref(), b"fixture-audio");
+            assert_eq!(request.media_type(), "audio/wav");
+            assert_eq!(request.language(), Some("en"));
+            assert_eq!(request.prompt(), Some("Coastal radio"));
+            Ok(TranscriptionResponse {
+                text: "Hello from the coast".into(),
+                language: request.language().map(str::to_owned),
+                confidence: None,
+                duration_seconds: None,
+                segments: Vec::new(),
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default(),
+                warnings: Vec::new(),
+                provider: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RerankModel for MockModel {
+        async fn rerank(
+            &self,
+            request: RerankRequest,
+            _: CallOptions,
+        ) -> Result<RerankResponse, Error> {
+            assert_eq!(request.query(), "lighthouse");
+            let documents: Vec<_> = request
+                .candidates()
+                .iter()
+                .map(RerankCandidate::text)
+                .collect();
+            assert_eq!(documents, ["Orchards", "Lighthouses", "Mountain trails"]);
+            assert_eq!(request.top_n(), Some(1));
+            Ok(RerankResponse {
+                results: vec![RerankResult::new(1, 0.75, None)?],
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default(),
+                warnings: Vec::new(),
+                provider: Default::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_image_applies_options_to_the_typed_client() {
+        let client = hub().image("image-model").unwrap();
+        let cancellation = Cancellation::new();
+        let call = generate_image(client)
+            .prompt("A lighthouse")
+            .size(ImageSize::new(320, 240).unwrap())
+            .count(2)
+            .call_options(CallOptions::default().without_retry())
+            .timeout(Duration::from_secs(2))
+            .cancellation(cancellation.clone())
+            .with_provider_option(&ImageOptions { quality: "high" });
+        cancellation.cancel();
+        assert_eq!(call.await.unwrap().images.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn generate_speech_accepts_typed_clients_and_erased_models() {
+        fn call(model: impl SpeechModelSource) -> GenerateSpeechCall {
+            generate_speech(model)
+                .text("Hello from the coast")
+                .voice("alloy")
+                .format("wav")
+                .speed(1.25)
+        }
+
+        let client = hub().speech("speech-model").unwrap();
+        let erased: Arc<dyn SpeechModel> = Arc::new(client.clone());
+        assert_eq!(call(client).await.unwrap().media_type, "audio/wav");
+        let response = tokio::spawn(call(erased).send()).await.unwrap().unwrap();
+        assert_eq!(response.audio.as_ref(), b"fixture-audio");
+    }
+
+    #[tokio::test]
+    async fn transcribe_accepts_byte_backed_media_and_shared_models() {
+        let hub = hub();
+        let client = hub.transcription("transcription-model").unwrap();
+        let response = transcribe(client)
+            .audio(MediaPart::bytes("audio/wav", b"fixture-audio".as_slice()))
+            .language("en")
+            .prompt("Coastal radio")
+            .await
+            .unwrap();
+        assert_eq!(response.text, "Hello from the coast");
+
+        let shared = Arc::new(
+            hub.provider()
+                .transcription_model(ModelId::new("model").unwrap())
+                .unwrap(),
+        );
+        let response = transcribe(shared)
+            .audio_bytes("audio/wav", b"fixture-audio".as_slice())
+            .language("en")
+            .prompt("Coastal radio")
+            .await
+            .unwrap();
+        assert_eq!(response.language.as_deref(), Some("en"));
+    }
+
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn transcribe_materializes_audio_urls_inside_the_call() {
+        let client = hub().transcription("transcription-model").unwrap();
+        let url = "data:audio/wav;base64,Zml4dHVyZS1hdWRpbw==";
+        let response = transcribe(client.clone())
+            .audio_url("audio/wav", url)
+            .language("en")
+            .prompt("Coastal radio")
+            .await
+            .unwrap();
+        assert_eq!(response.text, "Hello from the coast");
+
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let error = transcribe(client)
+            .audio_url("audio/wav", url)
+            .cancellation(cancellation)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn rerank_appends_documents_then_applies_the_result_limit() {
+        let client = hub().rerank("rerank-model").unwrap();
+        let response = rerank(client)
+            .query("lighthouse")
+            .document("Orchards")
+            .documents(["Lighthouses", "Mountain trails"])
+            .top_n(1)
+            .await
+            .unwrap();
+        assert_eq!(response.results[0].index(), 1);
+    }
+
+    #[tokio::test]
+    async fn fluent_calls_keep_existing_request_and_model_limit_checks() {
+        let hub = hub();
+        let image = hub.image("image-model").unwrap();
+        let error = generate_image(image.clone())
+            .prompt("Test")
+            .count(0)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let error = generate_image(image)
+            .prompt("Test")
+            .count(3)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+
+        let error = generate_speech(hub.speech("speech-model").unwrap())
+            .text("Test")
+            .speed(f32::NAN)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let error = rerank(hub.rerank("rerank-model").unwrap())
+            .query("Test")
+            .document("Single document")
+            .top_n(2)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+        let error = transcribe(hub.transcription("transcription-model").unwrap())
+            .audio_url("audio/wav", "http://127.0.0.1/audio?token=private-canary")
+            .await
+            .unwrap_err();
+        #[cfg(feature = "transport")]
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        #[cfg(not(feature = "transport"))]
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(!format!("{error:?}").contains("private-canary"));
+    }
+}
+
+#[cfg(all(feature = "openai", feature = "cohere"))]
+#[test]
+fn lazy_modalities_share_the_existing_provider_instances() {
+    use siumai::prelude::*;
+    use std::{env, process::Command};
+
+    const CHILD: &str = "SIUMAI_FACADE_SHARED_PROVIDER_TEST";
+    if env::var_os(CHILD).is_none() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lazy_modalities_share_the_existing_provider_instances",
+            ])
+            .env(CHILD, "1")
+            .env("OPENAI_API_KEY", "offline-openai-fixture")
+            .env("COHERE_API_KEY", "offline-cohere-fixture")
+            .env_remove("OPENAI_BASE_URL")
+            .env_remove("OPENAI_ORGANIZATION")
+            .env_remove("OPENAI_PROJECT")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    let language = openai("language-model").resolve().unwrap();
+    let image = openai_image("image-model").resolve().unwrap();
+    let speech = openai_speech("speech-model").resolve().unwrap();
+    let transcription = openai_transcription("transcription-model")
+        .resolve()
+        .unwrap();
+    let embedding = openai_embedding("embedding-model").resolve().unwrap();
+    for descriptor in [
+        image.descriptor(),
+        speech.descriptor(),
+        transcription.descriptor(),
+        embedding.descriptor(),
+    ] {
+        assert_eq!(
+            descriptor.instance_id(),
+            language.descriptor().instance_id()
+        );
+    }
+
+    let embedding = cohere_embedding("embedding-model").resolve().unwrap();
+    let rerank = cohere_rerank("rerank-model").resolve().unwrap();
+    assert_eq!(
+        embedding.descriptor().instance_id(),
+        rerank.descriptor().instance_id()
+    );
+}
+
+#[cfg(all(
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+    feature = "lmstudio",
+    feature = "vllm"
+))]
+#[test]
+fn facade_presets_build_hubs_and_resolve_lazy_language_models() {
+    use siumai::prelude::*;
+    use std::{env, process::Command};
+
+    const CHILD: &str = "SIUMAI_FACADE_PRESETS_TEST";
+    const KEY: &str = "offline-preset-fixture";
+    if env::var_os(CHILD).is_none() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "facade_presets_build_hubs_and_resolve_lazy_language_models",
+            ])
+            .env(CHILD, "1")
+            .env("DEEPINFRA_API_KEY", KEY)
+            .env("SILICONFLOW_API_KEY", KEY)
+            .env("NVIDIA_API_KEY", KEY)
+            .env_remove("LMSTUDIO_BASE_URL")
+            .env_remove("LMSTUDIO_API_KEY")
+            .env_remove("VLLM_BASE_URL")
+            .env_remove("VLLM_API_KEY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    macro_rules! assert_preset {
+        ($provider:ident, $explicit:expr, $environment:expr) => {{
+            let hub = $explicit.unwrap();
+            let env_hub = $environment.unwrap();
+            let model = hub.language("future-model").unwrap();
+            let env_model = env_hub.language("future-model").unwrap();
+            let lazy_model = $provider("future-model").resolve().unwrap();
+            assert_eq!(model.provider_id().as_str(), stringify!($provider));
+            assert_eq!(env_model.provider_id(), model.provider_id());
+            assert_eq!(env_model.model_id(), model.model_id());
+            assert_eq!(lazy_model.provider_id(), model.provider_id());
+            assert_eq!(lazy_model.model_id(), model.model_id());
+            assert!(lazy_model.supports_tool_suppression());
+
+            #[cfg(feature = "registry")]
+            {
+                let mut registry = RegistryBuilder::new();
+                registry
+                    .register_provider("preset", hub.provider())
+                    .unwrap();
+                assert!(
+                    registry
+                        .build()
+                        .unwrap()
+                        .language_model("preset:future-model")
+                        .is_ok()
+                );
+            }
+        }};
+    }
+
+    let builder = Siumai::builder();
+    assert_preset!(
+        deepinfra,
+        builder
+            .deepinfra()
+            .configure(|b| b.with_api_key(KEY))
+            .build(),
+        builder.deepinfra_from_env()
+    );
+    assert_preset!(
+        siliconflow,
+        builder
+            .siliconflow()
+            .configure(|b| b.with_api_key(KEY))
+            .build(),
+        builder.siliconflow_from_env()
+    );
+    assert_preset!(
+        nvidia,
+        builder.nvidia().configure(|b| b.with_api_key(KEY)).build(),
+        builder.nvidia_from_env()
+    );
+    assert_preset!(
+        lmstudio,
+        builder.lmstudio().build(),
+        builder.lmstudio_from_env()
+    );
+    assert_preset!(vllm, builder.vllm().build(), builder.vllm_from_env());
+    assert!(
+        builder
+            .lmstudio_local()
+            .unwrap()
+            .language("future-model")
+            .is_ok()
+    );
+    assert!(
+        builder
+            .vllm_local()
+            .unwrap()
+            .language("future-model")
+            .is_ok()
+    );
 }
