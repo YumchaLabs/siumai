@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error, ErrorKind, ExecutionOwner,
@@ -22,6 +22,9 @@ const MAX_STREAM_CONTENT_PARTS: usize = 256;
 const MAX_STREAM_STEP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Stable v1 Gemini Interactions SSE decoder.
+///
+/// The 2026-12-06 `store: false` capture omits the interaction IDs and initial
+/// status of the [Interactions lifecycle events](https://aistudio.google.com/api-reference/interactions-api?api-version=v1).
 pub struct InteractionsStreamDecoder {
     scope: ProviderScope,
     requested_model: ModelId,
@@ -40,11 +43,8 @@ impl std::fmt::Debug for InteractionsStreamDecoder {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("InteractionsStreamDecoder")
-            .field("scope", &self.scope)
-            .field("requested_model", &self.requested_model)
             .field("lifecycle", &self.lifecycle)
-            .field("interaction_id", &self.interaction_id)
-            .field("response_model", &self.response_model)
+            .field("has_interaction_id", &self.interaction_id.is_some())
             .field("started", &self.started)
             .field("open_step_count", &self.open_steps.len())
             .field("finished_step_count", &self.finished_steps.len())
@@ -77,18 +77,23 @@ impl InteractionsStreamDecoder {
             )
             .with_source(source)
         })?;
-        let EventEnvelope { event_type, value } = envelope;
+        let EventEnvelope {
+            event_type,
+            interaction_id,
+            value,
+        } = envelope;
+        self.ensure_interaction_id(interaction_id.as_deref())?;
         let value = Value::Object(value);
         match event_type.as_str() {
-            "interaction.created" => self.created(value),
+            "interaction.created" => self.created(value, interaction_id),
             "interaction.status_update" => self.status_update(value),
             "step.start" => self.step_start(value),
             "step.delta" => self.step_delta(value),
             "step.stop" => self.step_stop(value),
-            "interaction.completed" => self.completed(value),
-            "error" => Ok(vec![LanguageStreamEvent::Terminal(
-                self.failure_terminal(self.in_band_error(value)),
-            )]),
+            "interaction.completed" => self.completed(value, None),
+            "interaction.failed" => self.completed(value, Some(InteractionStatus::Failed)),
+            "interaction.cancelled" => self.completed(value, Some(InteractionStatus::Cancelled)),
+            "error" => self.error_event(value),
             // Interactions is an extensible event stream. Unknown events may
             // carry provider additions; the terminal event still settles the
             // portable response.
@@ -96,7 +101,11 @@ impl InteractionsStreamDecoder {
         }
     }
 
-    fn created(&mut self, value: Value) -> Result<Vec<LanguageStreamEvent>, Error> {
+    fn created(
+        &mut self,
+        value: Value,
+        interaction_id: Option<String>,
+    ) -> Result<Vec<LanguageStreamEvent>, Error> {
         let event =
             serde_json::from_value::<InteractionLifecycleEvent>(value).map_err(|source| {
                 Error::protocol_violation("Gemini interaction.created event is malformed")
@@ -107,35 +116,31 @@ impl InteractionsStreamDecoder {
                 "Gemini Interactions stream emitted interaction.created more than once",
             ));
         }
-        if event
-            .interaction
-            .status
-            .unwrap_or(InteractionStatus::InProgress)
+        let interaction = event.interaction.ok_or_else(|| {
+            Error::protocol_violation("Gemini interaction.created event omitted its interaction")
+        })?;
+        if interaction.status.unwrap_or(InteractionStatus::InProgress)
             != InteractionStatus::InProgress
         {
             return Err(Error::protocol_violation(
                 "Gemini interaction.created event carried a non-starting status",
             ));
         }
-        let id = checked_id(event.interaction.id)?;
-        let model = checked_model(event.interaction.model, &self.requested_model)?;
-        self.interaction_id = Some(id.clone());
+        self.ensure_interaction_id(interaction.id.as_deref())?;
+        let model = checked_model(interaction.model, &self.requested_model)?;
         self.response_model = Some(model.clone());
         self.started = true;
         Ok(vec![LanguageStreamEvent::Started {
-            id: Some(id),
+            id: interaction.id.or(interaction_id),
             model: Some(model),
         }])
     }
 
-    fn status_update(&mut self, value: Value) -> Result<Vec<LanguageStreamEvent>, Error> {
-        let event = serde_json::from_value::<StatusUpdateEvent>(value).map_err(|source| {
+    fn status_update(&self, value: Value) -> Result<Vec<LanguageStreamEvent>, Error> {
+        serde_json::from_value::<StatusUpdateEvent>(value).map_err(|source| {
             Error::protocol_violation("Gemini interaction status event is malformed")
                 .with_source(source)
         })?;
-        let id = checked_id(Some(event.interaction_id))?;
-        self.ensure_interaction_id(&id)?;
-        let _status = event.status;
         Ok(Vec::new())
     }
 
@@ -250,25 +255,36 @@ impl InteractionsStreamDecoder {
         Ok(events)
     }
 
-    fn completed(&mut self, value: Value) -> Result<Vec<LanguageStreamEvent>, Error> {
-        if !self.open_steps.is_empty() {
-            return Err(Error::protocol_violation(
-                "Gemini interaction completed before all open steps stopped",
-            ));
-        }
+    fn completed(
+        &mut self,
+        value: Value,
+        implied_status: Option<InteractionStatus>,
+    ) -> Result<Vec<LanguageStreamEvent>, Error> {
         let event =
             serde_json::from_value::<InteractionLifecycleEvent>(value).map_err(|source| {
-                Error::protocol_violation("Gemini interaction.completed event is malformed")
+                Error::protocol_violation("Gemini interaction terminal event is malformed")
                     .with_source(source)
             })?;
-        let id = checked_id(event.interaction.id)?;
-        self.ensure_interaction_id(&id)?;
-        let status = event.interaction.status.ok_or_else(|| {
-            Error::protocol_violation("Gemini interaction.completed event omitted its status")
+        let interaction = event.interaction.unwrap_or_default();
+        self.ensure_interaction_id(interaction.id.as_deref())?;
+        let status = interaction.status.or(implied_status).ok_or_else(|| {
+            Error::protocol_violation("Gemini interaction terminal event omitted its status")
         })?;
-        let model = checked_model(event.interaction.model, &self.requested_model)?;
-        if let Some(existing) = &self.response_model
-            && existing != &model
+        if implied_status.is_some_and(|expected| status != expected) {
+            return Err(Error::protocol_violation(
+                "Gemini interaction terminal event contradicted its status",
+            ));
+        }
+        let model = checked_model(
+            interaction.model,
+            self.response_model
+                .as_ref()
+                .unwrap_or(&self.requested_model),
+        )?;
+        if self
+            .response_model
+            .as_ref()
+            .is_some_and(|existing| existing != &model)
         {
             return Err(Error::protocol_violation(
                 "Gemini Interactions stream changed its response model",
@@ -276,93 +292,110 @@ impl InteractionsStreamDecoder {
         }
         self.response_model = Some(model.clone());
 
-        let mut steps = event.interaction.steps;
-        let reconstructed = self.finished_steps.values().cloned().collect::<Vec<_>>();
-        if steps.is_empty() {
-            steps = reconstructed;
-        } else if !reconstructed.is_empty() {
-            let streamed = project_interaction(
-                InteractionWire {
-                    id: Some(id.clone()),
-                    status,
-                    model: Some(model.as_str().to_string()),
-                    steps: reconstructed,
-                    usage: event
-                        .interaction
-                        .usage
-                        .clone()
-                        .or_else(|| self.usage.clone()),
-                    service_tier: event.interaction.service_tier.clone(),
-                    created: event.interaction.created.clone(),
-                    updated: event.interaction.updated.clone(),
-                },
-                &self.scope,
-                &self.requested_model,
-            )?;
-            let terminal = project_interaction(
-                InteractionWire {
-                    id: Some(id.clone()),
-                    status,
-                    model: Some(model.as_str().to_string()),
-                    steps: steps.clone(),
-                    usage: event
-                        .interaction
-                        .usage
-                        .clone()
-                        .or_else(|| self.usage.clone()),
-                    service_tier: event.interaction.service_tier.clone(),
-                    created: event.interaction.created.clone(),
-                    updated: event.interaction.updated.clone(),
-                },
-                &self.scope,
-                &self.requested_model,
-            )?;
-            if !outcomes_match(&streamed, &terminal) {
+        if !self.open_steps.is_empty() {
+            let error = match status {
+                InteractionStatus::Failed if interaction.steps.is_none() => {
+                    Error::new(ErrorKind::Provider, "Gemini interaction failed")
+                }
+                InteractionStatus::Cancelled if interaction.steps.is_none() => {
+                    Error::new(ErrorKind::Cancelled, "Gemini interaction was cancelled")
+                }
+                _ => {
+                    return Err(Error::protocol_violation(
+                        "Gemini interaction completed before all open steps stopped",
+                    ));
+                }
+            };
+            if interaction.usage.is_some() {
+                self.usage = interaction.usage;
+            }
+            return Ok(self.terminal_events(self.failure_terminal(error), model));
+        }
+
+        let has_terminal_steps = interaction.steps.is_some();
+        let streamed_steps = || self.finished_steps.values().cloned().collect();
+        let wire = InteractionWire {
+            id: self.interaction_id.clone(),
+            status,
+            model: Some(model.as_str().to_string()),
+            steps: interaction.steps.unwrap_or_else(streamed_steps),
+            usage: interaction.usage.or_else(|| self.usage.clone()),
+            service_tier: interaction.service_tier,
+            created: interaction.created,
+            updated: interaction.updated,
+        };
+        let has_usage = wire.usage.is_some();
+        let streamed = if has_terminal_steps && !self.finished_steps.is_empty() {
+            if wire.steps.is_empty() {
                 return Err(Error::protocol_violation(
                     "Gemini streamed steps disagree with the terminal interaction",
                 ));
             }
+            Some(project_interaction(
+                InteractionWire {
+                    steps: streamed_steps(),
+                    ..wire.clone()
+                },
+                &self.scope,
+                &self.requested_model,
+            )?)
+        } else {
+            None
+        };
+        let mut response = project_interaction(wire, &self.scope, &self.requested_model)?;
+        if streamed.is_some_and(|streamed| !outcomes_match(&streamed, &response)) {
+            return Err(Error::protocol_violation(
+                "Gemini streamed steps disagree with the terminal interaction",
+            ));
         }
-
-        let terminal_usage = event.interaction.usage.or_else(|| self.usage.clone());
-        let mut response = project_interaction(
-            InteractionWire {
-                id: Some(id.clone()),
-                status,
-                model: Some(model.as_str().to_string()),
-                steps,
-                usage: terminal_usage.clone(),
-                service_tier: event.interaction.service_tier,
-                created: event.interaction.created,
-                updated: event.interaction.updated,
-            },
-            &self.scope,
-            &self.requested_model,
-        )?;
-        if terminal_usage.is_none()
-            && let Some(step_usage) = self.step_usage.clone()
-        {
+        if !has_usage && let Some(step_usage) = self.step_usage.clone() {
             response = replace_outcome_usage(response, step_usage)?;
         }
+        Ok(self.terminal_events(terminal_event(response), model))
+    }
+
+    fn terminal_events(
+        &mut self,
+        terminal: StreamTerminal,
+        model: ModelId,
+    ) -> Vec<LanguageStreamEvent> {
         let mut events = Vec::new();
         if !self.started {
             self.started = true;
             events.push(LanguageStreamEvent::Started {
-                id: Some(id),
+                id: self.interaction_id.clone(),
                 model: Some(model),
             });
         }
-        events.push(LanguageStreamEvent::Terminal(terminal_event(response)));
-        Ok(events)
+        events.push(LanguageStreamEvent::Terminal(terminal));
+        events
     }
 
-    fn in_band_error(&self, value: Value) -> Error {
-        let event = serde_json::from_value::<ErrorEvent>(value).ok();
-        let code = event
-            .and_then(|event| event.error)
-            .and_then(|error| error.code)
-            .filter(|code| valid_bounded_text(code, 256));
-        let kind = match code.as_deref() {
+    fn error_event(&mut self, value: Value) -> Result<Vec<LanguageStreamEvent>, Error> {
+        let event = serde_json::from_value::<ErrorEvent>(value).map_err(|source| {
+            Error::protocol_violation("Gemini interaction error event is malformed")
+                .with_source(source)
+        })?;
+        self.ensure_interaction_id(
+            event
+                .interaction
+                .as_ref()
+                .and_then(|interaction| interaction.id.as_deref()),
+        )?;
+        let error = self.in_band_error(
+            event
+                .error
+                .as_ref()
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str),
+        );
+        Ok(vec![LanguageStreamEvent::Terminal(
+            self.failure_terminal(error),
+        )])
+    }
+
+    fn in_band_error(&self, code: Option<&str>) -> Error {
+        let kind = match code {
             Some("rate_limit_exceeded" | "resource_exhausted") => ErrorKind::RateLimited,
             Some("quota_exceeded") => ErrorKind::QuotaExceeded,
             Some("invalid_argument" | "not_found") => ErrorKind::InvalidInput,
@@ -370,10 +403,13 @@ impl InteractionsStreamDecoder {
             Some("permission_denied") => ErrorKind::Authorization,
             Some("context_length_exceeded") => ErrorKind::ContextWindowExceeded,
             Some("unavailable") => ErrorKind::Unavailable,
+            Some("cancelled") => ErrorKind::Cancelled,
             _ => ErrorKind::Provider,
         };
         let mut diagnostics = self.diagnostics.clone();
-        if let Some(code) = code.and_then(|code| PublicDiagnosticText::new(code).ok()) {
+        if kind != ErrorKind::Provider
+            && let Some(code) = code.and_then(|code| PublicDiagnosticText::new(code).ok())
+        {
             diagnostics = diagnostics.with_provider_code(code);
         }
         let message = match kind {
@@ -384,6 +420,7 @@ impl InteractionsStreamDecoder {
             ErrorKind::Authorization => "Gemini authorization failed during streaming",
             ErrorKind::ContextWindowExceeded => "Gemini context window was exceeded",
             ErrorKind::Unavailable => "Gemini was unavailable during streaming",
+            ErrorKind::Cancelled => "Gemini interaction was cancelled",
             _ => "Gemini streaming failed",
         };
         Error::new(kind, message).with_diagnostics(diagnostics)
@@ -426,7 +463,13 @@ impl InteractionsStreamDecoder {
         crate::generate_content::partial_output(&content, &usage)
     }
 
-    fn ensure_interaction_id(&mut self, id: &str) -> Result<(), Error> {
+    fn ensure_interaction_id(&mut self, id: Option<&str>) -> Result<(), Error> {
+        let Some(id) = id else { return Ok(()) };
+        if !valid_bounded_text(id, MAX_STREAM_ID_BYTES) {
+            return Err(Error::protocol_violation(
+                "Gemini interaction lifecycle event contained an invalid ID",
+            ));
+        }
         match &self.interaction_id {
             Some(existing) if existing != id => Err(Error::protocol_violation(
                 "Gemini Interactions stream changed its interaction ID",
@@ -997,19 +1040,6 @@ fn replace_outcome_usage(
     }
 }
 
-fn checked_id(value: Option<String>) -> Result<String, Error> {
-    let value = value.ok_or_else(|| {
-        Error::protocol_violation("Gemini interaction lifecycle event omitted its ID")
-    })?;
-    if valid_bounded_text(&value, MAX_STREAM_ID_BYTES) {
-        Ok(value)
-    } else {
-        Err(Error::protocol_violation(
-            "Gemini interaction lifecycle event contained an invalid ID",
-        ))
-    }
-}
-
 fn checked_model(value: Option<String>, fallback: &ModelId) -> Result<ModelId, Error> {
     value
         .map(ModelId::new)
@@ -1170,24 +1200,25 @@ fn merge_delta_value(target: &mut Value, delta: Value, depth: usize) -> Result<(
 #[derive(Deserialize)]
 struct EventEnvelope {
     event_type: String,
+    interaction_id: Option<String>,
     #[serde(flatten)]
     value: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
 struct InteractionLifecycleEvent {
-    interaction: PartialInteractionWire,
+    interaction: Option<PartialInteractionWire>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct PartialInteractionWire {
     #[serde(default)]
     id: Option<String>,
     status: Option<InteractionStatus>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
-    steps: Vec<Value>,
+    #[serde(default, alias = "outputs", deserialize_with = "present_steps")]
+    steps: Option<Vec<Value>>,
     #[serde(default)]
     usage: Option<InteractionUsageWire>,
     #[serde(default)]
@@ -1198,10 +1229,16 @@ struct PartialInteractionWire {
     updated: Option<String>,
 }
 
+fn present_steps<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Value>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct StatusUpdateEvent {
-    interaction_id: String,
-    status: InteractionStatus,
+    #[serde(rename = "status")]
+    _status: InteractionStatus,
 }
 
 #[derive(Deserialize)]
@@ -1235,14 +1272,13 @@ struct StepStopEvent {
 
 #[derive(Deserialize)]
 struct ErrorEvent {
-    #[serde(default)]
-    error: Option<ProviderErrorWire>,
+    interaction: Option<ErrorInteractionWire>,
+    error: Option<Value>,
 }
 
 #[derive(Deserialize)]
-struct ProviderErrorWire {
-    #[serde(default)]
-    code: Option<String>,
+struct ErrorInteractionWire {
+    id: Option<String>,
 }
 
 #[cfg(test)]
@@ -1290,6 +1326,164 @@ mod tests {
             )]
         ));
         assert!(decoder.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replays_live_store_false_stream_without_lifecycle_ids_or_terminal_steps() {
+        let mut decoder = decoder();
+        let capture = include_str!("../../tests/fixtures/interactions/store-false.sse");
+        let frames: Vec<_> = capture
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(frames.len(), 10);
+        let events: Vec<_> = frames
+            .into_iter()
+            .flat_map(|frame| decoder.decode(frame).unwrap())
+            .collect();
+        let [
+            LanguageStreamEvent::Started {
+                id: None,
+                model: Some(model),
+            },
+            LanguageStreamEvent::ReasoningStart { id: thought_start },
+            LanguageStreamEvent::ReasoningEnd { id: thought_end },
+            LanguageStreamEvent::ProviderOpaque(thought),
+            LanguageStreamEvent::TextStart { id: start },
+            LanguageStreamEvent::TextDelta {
+                id: first_id,
+                delta: first,
+            },
+            LanguageStreamEvent::TextDelta {
+                id: second_id,
+                delta: second,
+            },
+            LanguageStreamEvent::TextEnd { id: end },
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }),
+        ] = events.as_slice()
+        else {
+            panic!("unexpected event sequence: {events:?}")
+        };
+        assert_eq!(model.as_str(), "gemini-3.5-flash-lite");
+        assert_eq!(thought_start, thought_end);
+        assert_eq!(thought.data()["signature"], "...");
+        assert_eq!((first.as_str(), second.as_str()), ("1 ", "2 3"));
+        assert!(start == first_id && start == second_id && start == end);
+        assert_eq!(response.id(), None);
+        assert_eq!(response.model(), Some(model));
+        assert_eq!(response.output_text().as_deref(), Some("1 2 3"));
+        assert_eq!(response.usage().input_tokens_opt(), Some(9));
+        assert_eq!(response.usage().output_tokens_opt(), Some(5));
+        assert_eq!(response.usage().total_tokens_opt(), Some(14));
+        assert_eq!(response.usage().cache_read_tokens_opt(), Some(0));
+        assert_eq!(response.usage().reasoning_tokens_opt(), Some(0));
+        assert!(decoder.terminal_seen());
+        assert!(decoder.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lifecycle_pins_the_first_explicit_id_and_inherits_it_at_completion() {
+        for created in [json!({}), json!({"id": "interaction-1"})] {
+            for mismatch in [
+                json!({"event_type":"interaction.status_update", "interaction_id":"different", "status":"in_progress"}),
+                json!({"event_type":"step.start", "interaction_id":"different", "index":0, "step":{"type":"thought"}}),
+                json!({"event_type":"interaction.completed", "interaction":{"id":"different", "status":"completed"}}),
+                json!({"event_type":"interaction.failed", "interaction_id":"different"}),
+                json!({"event_type":"error", "interaction":{"id":"different"}}),
+            ] {
+                let mut decoder = decoder();
+                decoder
+                    .decode(
+                        &json!({"event_type":"interaction.created", "interaction":created})
+                            .to_string(),
+                    )
+                    .unwrap();
+                decoder.decode(r#"{"event_type":"interaction.status_update", "interaction_id":"interaction-1", "status":"in_progress"}"#).unwrap();
+                assert_eq!(
+                    decoder.decode(&mismatch.to_string()).unwrap_err().kind(),
+                    ErrorKind::ProtocolViolation
+                );
+            }
+        }
+        let mut decoder = decoder();
+        decoder
+            .decode(r#"{"event_type":"interaction.created", "interaction":{}}"#)
+            .unwrap();
+        decoder.decode(r#"{"event_type":"interaction.status_update", "interaction_id":"interaction-1", "status":"in_progress"}"#).unwrap();
+        let terminal = decoder
+            .decode(
+                r#"{"event_type":"interaction.completed", "interaction":{"status":"completed"}}"#,
+            )
+            .unwrap();
+        assert!(
+            matches!(terminal.as_slice(), [LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })] if response.id() == Some("interaction-1"))
+        );
+    }
+
+    #[test]
+    fn explicit_terminal_outputs_must_match_streamed_steps() {
+        let step = json!({"type":"model_output", "content":[{"type":"text", "text":"result"}]});
+        for (outputs, matches_stream) in [(json!([]), false), (json!([step.clone()]), true)] {
+            let mut decoder = decoder();
+            decoder
+                .decode(r#"{"event_type":"interaction.created", "interaction":{}}"#)
+                .unwrap();
+            decoder
+                .decode(&json!({"event_type":"step.start", "index":0, "step":step}).to_string())
+                .unwrap();
+            decoder
+                .decode(r#"{"event_type":"step.stop", "index":0}"#)
+                .unwrap();
+            let terminal = decoder.decode(&json!({"event_type":"interaction.completed", "interaction":{"status":"completed", "outputs": outputs}}).to_string());
+            if matches_stream {
+                assert!(
+                    matches!(terminal.unwrap().as_slice(), [LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })] if response.output_text().as_deref() == Some("result"))
+                );
+            } else {
+                assert_eq!(terminal.unwrap_err().kind(), ErrorKind::ProtocolViolation);
+            }
+        }
+    }
+
+    #[test]
+    fn failure_and_cancellation_without_id_keep_partial_output() {
+        for (event_type, kind) in [
+            ("interaction.failed", ErrorKind::Provider),
+            ("interaction.cancelled", ErrorKind::Cancelled),
+            ("error", ErrorKind::Provider),
+        ] {
+            let mut decoder = decoder();
+            decoder
+                .decode(r#"{"event_type":"interaction.created", "interaction":{}}"#)
+                .unwrap();
+            decoder
+                .decode(r#"{"event_type":"step.start", "index":0, "step":{"type":"model_output"}}"#)
+                .unwrap();
+            decoder.decode(r#"{"event_type":"step.delta", "index":0, "delta":{"type":"text", "text":"partial"}}"#).unwrap();
+            let events = decoder
+                .decode(
+                    &json!({"event_type":event_type, "error":{"code":"private-error-content"}})
+                        .to_string(),
+                )
+                .unwrap();
+            let partial = match &events[0] {
+                LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
+                    assert_eq!(error.kind(), kind);
+                    assert!(!format!("{error:?}").contains("private-error-content"));
+                    partial
+                }
+                LanguageStreamEvent::Terminal(StreamTerminal::Cancelled { partial, .. }) => {
+                    assert_eq!(kind, ErrorKind::Cancelled);
+                    partial
+                }
+                event => panic!("expected failure terminal, got {event:?}"),
+            };
+            assert_eq!(
+                partial.as_ref().unwrap().output_text().as_deref(),
+                Some("partial")
+            );
+            assert!(decoder.terminal_seen());
+        }
     }
 
     #[test]

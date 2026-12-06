@@ -27,19 +27,19 @@ pub const LEGACY_STABLE_V1_STREAM_GENERATE_CONTENT_TARGET: &str =
 /// Provider-native replay kind used for one Generate Content response part.
 pub const GENERATE_CONTENT_PART_KIND: &str = "google.generate_content.part";
 
-const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEDIA_ENCODED_BYTES: usize = (MAX_MEDIA_BYTES / 3 + 1) * 4;
-const MAX_CONTENTS: usize = 512;
-const MAX_PARTS_PER_CONTENT: usize = 256;
+pub(super) const MAX_CONTENTS: usize = 512;
+pub(super) const MAX_PARTS_PER_CONTENT: usize = 256;
 const MAX_CANDIDATES: usize = 1;
-const MAX_RESPONSE_ID_BYTES: usize = 4 * 1024;
-const MAX_METADATA_TEXT_BYTES: usize = 4 * 1024;
-const MAX_PROVIDER_METADATA_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_RESPONSE_ID_BYTES: usize = 4 * 1024;
+pub(super) const MAX_METADATA_TEXT_BYTES: usize = 4 * 1024;
+pub(super) const MAX_PROVIDER_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_MODALITY_ENTRIES: usize = 32;
 const MAX_MODALITY_BYTES: usize = 64;
-const MAX_STOP_SEQUENCES: usize = 5;
+pub(super) const MAX_STOP_SEQUENCES: usize = 5;
 const MAX_GROUNDING_URI_BYTES: usize = 16 * 1024;
 
 /// Service tier accepted by stable v1 Generate Content requests.
@@ -67,10 +67,16 @@ impl GenerateContentServiceTier {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum GenerateContentThinkingLevel {
+    #[serde(alias = "MINIMAL")]
     Minimal,
+    #[serde(alias = "LOW")]
     Low,
+    #[serde(alias = "MEDIUM")]
     Medium,
+    #[serde(alias = "HIGH")]
     High,
+    #[serde(alias = "XHIGH")]
+    XHigh,
 }
 
 impl GenerateContentThinkingLevel {
@@ -80,6 +86,7 @@ impl GenerateContentThinkingLevel {
             Self::Low => "LOW",
             Self::Medium => "MEDIUM",
             Self::High => "HIGH",
+            Self::XHigh => "XHIGH",
         }
     }
 }
@@ -604,9 +611,10 @@ fn encode_generation_config(
             ReasoningEffort::Low => thinking.with_level(GenerateContentThinkingLevel::Low),
             ReasoningEffort::Medium => thinking.with_level(GenerateContentThinkingLevel::Medium),
             ReasoningEffort::High => thinking.with_level(GenerateContentThinkingLevel::High),
+            ReasoningEffort::XHigh => thinking.with_level(GenerateContentThinkingLevel::XHigh),
             _ => {
                 return Err(Error::unsupported(
-                    "Gemini Generate Content does not define xhigh/max thinking levels",
+                    "Gemini Generate Content does not support this reasoning effort",
                 ));
             }
         };
@@ -920,12 +928,15 @@ fn validate_replay_item(
     Ok(())
 }
 
-enum InlineMedia {
+pub(super) enum InlineMedia {
     Base64,
     Measure(usize),
 }
 
-fn encode_media(media: &MediaPart, inline_media: &mut InlineMedia) -> Result<Value, Error> {
+pub(super) fn encode_media(
+    media: &MediaPart,
+    inline_media: &mut InlineMedia,
+) -> Result<Value, Error> {
     if media.name.is_some() {
         return Err(Error::new(
             ErrorKind::Unsupported,
@@ -1211,14 +1222,7 @@ fn grounding_citations(metadata: &Value) -> impl Iterator<Item = Citation> {
                         .map(|maps| ("maps", maps))
                 })?;
             let uri = source.get("uri")?.as_str()?;
-            if !valid_bounded_text(uri, MAX_GROUNDING_URI_BYTES)
-                || uri.chars().any(char::is_whitespace)
-                || !["https://", "http://"].iter().any(|prefix| {
-                    uri.strip_prefix(prefix)
-                        .is_some_and(|rest| !rest.is_empty())
-                })
-                || !seen.insert(uri)
-            {
+            if !valid_grounding_uri(uri) || !seen.insert(uri) {
                 return None;
             }
             let title = source
@@ -1233,6 +1237,15 @@ fn grounding_citations(metadata: &Value) -> impl Iterator<Item = Citation> {
                 end: None,
                 provider: BTreeMap::new(),
             })
+        })
+}
+
+pub(super) fn valid_grounding_uri(uri: &str) -> bool {
+    valid_bounded_text(uri, MAX_GROUNDING_URI_BYTES)
+        && !uri.chars().any(char::is_whitespace)
+        && ["https://", "http://"].iter().any(|prefix| {
+            uri.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
         })
 }
 
@@ -1443,7 +1456,6 @@ pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, 
                 == thought
             && compatible_text_part(previous)
             && compatible_text_part(&part)
-            && compatible_text_signatures(previous, &part)
         {
             let previous_text = previous
                 .get("text")
@@ -1451,9 +1463,6 @@ pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, 
                 .unwrap_or_default()
                 .to_string();
             previous["text"] = Value::String(previous_text + text);
-            if let Some(signature) = part.get("thoughtSignature") {
-                previous["thoughtSignature"] = signature.clone();
-            }
             continue;
         }
         normalized.push(part);
@@ -1461,16 +1470,12 @@ pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, 
     Ok(normalized)
 }
 
-fn compatible_text_part(part: &Value) -> bool {
+pub(super) fn compatible_text_part(part: &Value) -> bool {
     part.as_object().is_some_and(|object| {
         object
             .keys()
-            .all(|key| matches!(key.as_str(), "text" | "thought" | "thoughtSignature"))
+            .all(|key| matches!(key.as_str(), "text" | "thought"))
     })
-}
-
-fn compatible_text_signatures(left: &Value, right: &Value) -> bool {
-    left.get("thoughtSignature").is_none() && right.get("thoughtSignature").is_none()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1565,7 +1570,7 @@ pub(crate) fn is_code_part(part: &Value) -> bool {
     part.get("executableCode").is_some() || part.get("codeExecutionResult").is_some()
 }
 
-fn decode_media(part: &Value) -> Result<MediaPart, Error> {
+pub(super) fn decode_media(part: &Value) -> Result<MediaPart, Error> {
     if let Some(inline) = part.get("inlineData") {
         let media_type = required_text(
             inline,
@@ -1577,23 +1582,24 @@ fn decode_media(part: &Value) -> Result<MediaPart, Error> {
                 "Gemini returned an invalid inline-media MIME type",
             ));
         }
-        let encoded = required_text(
-            inline,
-            "data",
-            "Gemini inline media omitted its base64 data",
-        )?;
+        let encoded = inline.get("data").and_then(Value::as_str).ok_or_else(|| {
+            Error::protocol_violation("Gemini inline media omitted its base64 data")
+        })?;
         if encoded.len() > MAX_MEDIA_ENCODED_BYTES {
             return Err(Error::new(
                 ErrorKind::ResponseLimit,
                 "Gemini inline media exceeded the encoded media limit",
             ));
         }
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|source| {
-                Error::protocol_violation("Gemini returned invalid base64 media")
-                    .with_source(source)
-            })?;
+        use base64::engine::general_purpose::{STANDARD_PAD_INDIFFERENT, URL_SAFE_PAD_INDIFFERENT};
+        let engine = if encoded.contains(['-', '_']) {
+            URL_SAFE_PAD_INDIFFERENT
+        } else {
+            STANDARD_PAD_INDIFFERENT
+        };
+        let decoded = engine.decode(encoded).map_err(|source| {
+            Error::protocol_violation("Gemini returned invalid base64 media").with_source(source)
+        })?;
         if decoded.is_empty() || decoded.len() > MAX_MEDIA_BYTES {
             return Err(Error::new(
                 ErrorKind::ResponseLimit,
@@ -1609,7 +1615,10 @@ fn decode_media(part: &Value) -> Result<MediaPart, Error> {
     if let Some(file) = part.get("fileData") {
         let media_type =
             required_text(file, "mimeType", "Gemini file media omitted its MIME type")?;
-        let uri = required_text(file, "fileUri", "Gemini file media omitted its URI")?;
+        let uri = file
+            .get("fileUri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::protocol_violation("Gemini file media omitted its URI"))?;
         if !valid_media_type(media_type) || !valid_bounded_text(uri, MAX_METADATA_TEXT_BYTES * 4) {
             return Err(Error::protocol_violation(
                 "Gemini returned invalid file media",

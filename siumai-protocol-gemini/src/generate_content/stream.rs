@@ -11,7 +11,7 @@ use super::language::{
     project_response_part, project_response_value, valid_bounded_text,
 };
 
-const MAX_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STREAM_PARTS: usize = 256;
 const MAX_STREAM_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_ID_BYTES: usize = 4 * 1024;
@@ -42,14 +42,11 @@ impl std::fmt::Debug for GenerateContentStreamDecoder {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("GenerateContentStreamDecoder")
-            .field("scope", &self.scope)
-            .field("requested_model", &self.requested_model)
             .field("terminal_seen", &self.lifecycle.terminal_seen())
             .field("finish_seen", &self.lifecycle.finish_seen())
-            .field("response_id", &self.response_id)
-            .field("response_model", &self.response_model)
+            .field("has_response_id", &self.response_id.is_some())
             .field("parts", &self.parts.len())
-            .field("finish_reason", &self.finish_reason)
+            .field("has_finish_reason", &self.finish_reason.is_some())
             .field("prompt_blocked", &self.prompt_blocked)
             .finish()
     }
