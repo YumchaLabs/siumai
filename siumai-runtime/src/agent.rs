@@ -10,18 +10,25 @@ use thiserror::Error;
 
 use crate::sdk::{
     GenerateTextCall, ModelSource, PrepareStepContext, PrepareStepFn, PrepareStepResult, StopWhen,
-    StreamTextCall, generate_text, stream_text,
+    StreamTextCall, generate_text, merge_generation, stream_text,
 };
 use crate::tool::{ToolBinding, ToolSet, ToolSetBuildError, ToolSetBuilder};
 use crate::typed_tool::IntoTool;
-use crate::{ProjectionPolicy, RunStream, RunTerminal, StepModelSelector, ToolLoop};
+use crate::{
+    ProjectionPolicy, RunBudget, RunStream, RunTerminal, Runtime, StepModelSelector, ToolLoop,
+};
+
+const DEFAULT_MAX_STEPS: u32 = 20;
 
 /// Stateless facade for repeatedly running one configured agent.
+///
+/// Agent generation defaults fill fields that the request leaves unset.
+/// Use [`Self::generate`] or [`Self::stream_text`] for `prepare_step` hooks and
+/// stop predicates. Use [`Self::run`] or [`Self::stream`] for model selection
+/// and non-strict history projection.
 #[derive(Clone)]
 pub struct Agent {
-    model: Arc<dyn LanguageModel>,
     tool_loop: ToolLoop,
-    tools: ToolSet,
     instructions: Arc<[Message]>,
     generation: GenerationConfig,
     stop_when: StopWhen,
@@ -106,12 +113,13 @@ impl AgentBuilder {
     }
 
     /// Override the declarative stop condition (defaults to `StopWhen::step_count(20)`).
+    /// [`Agent::run`] and [`Agent::stream`] require [`StopWhen::StepCount`].
     pub fn stop_when(mut self, stop_when: StopWhen) -> Self {
         self.stop_when = stop_when;
         self
     }
 
-    /// Install a dynamic `prepare_step` hook applied to every run.
+    /// Install a dynamic step hook for [`Agent::generate`] and [`Agent::stream_text`].
     pub fn prepare_step<F>(mut self, hook: F) -> Self
     where
         F: Fn(&PrepareStepContext<'_>) -> PrepareStepResult + Send + Sync + 'static,
@@ -136,12 +144,9 @@ impl AgentBuilder {
                 Error::invalid_input("duplicate tool name in agent tool set").with_source(err)
             })?;
         }
-        let tools = builder.build();
-        let tool_loop = ToolLoop::new(Arc::clone(&model), tools.clone());
+        let tool_loop = build_tool_loop(model, builder.build(), &self.stop_when);
         Ok(Agent {
-            model,
             tool_loop,
-            tools,
             instructions: Arc::from(self.instructions),
             generation: self.generation,
             stop_when: self.stop_when,
@@ -159,7 +164,7 @@ impl Agent {
             tools: Vec::new(),
             tool_set: None,
             generation: GenerationConfig::default(),
-            stop_when: StopWhen::step_count(20),
+            stop_when: StopWhen::step_count(DEFAULT_MAX_STEPS),
             prepare_step: None,
         }
     }
@@ -174,30 +179,21 @@ impl Agent {
 
     /// Construct an agent from an already erased or Registry-resolved model.
     pub fn from_shared_model(model: Arc<dyn LanguageModel>) -> Self {
-        let tools = ToolSet::default();
-        let tool_loop = ToolLoop::new(Arc::clone(&model), tools.clone());
-        Self {
+        Self::from_tool_loop(build_tool_loop(
             model,
-            tool_loop,
-            tools,
-            instructions: Arc::from([]),
-            generation: GenerationConfig::default(),
-            stop_when: StopWhen::step_count(20),
-            prepare_step: None,
-        }
+            ToolSet::default(),
+            &StopWhen::step_count(DEFAULT_MAX_STEPS),
+        ))
     }
 
-    /// Use an advanced ToolLoop configuration without mirroring its interface.
+    /// Use a configured [`ToolLoop`] and its model-step budget.
     pub fn from_tool_loop(tool_loop: ToolLoop) -> Self {
-        let model = tool_loop.model().clone();
-        let tools = tool_loop.tools().clone();
+        let stop_when = StopWhen::step_count(tool_loop.runtime().run_budget().max_model_steps());
         Self {
-            model,
             tool_loop,
-            tools,
             instructions: Arc::from([]),
             generation: GenerationConfig::default(),
-            stop_when: StopWhen::step_count(20),
+            stop_when,
             prepare_step: None,
         }
     }
@@ -233,8 +229,7 @@ impl Agent {
     /// Replace the trusted local tool set used by this agent.
     pub fn with_tool_set(self, tools: ToolSet) -> Self {
         Self {
-            tool_loop: self.tool_loop.with_tools(tools.clone()),
-            tools,
+            tool_loop: self.tool_loop.with_tools(tools),
             ..self
         }
     }
@@ -247,6 +242,7 @@ impl Agent {
         Ok(self.with_tool_set(ToolSet::from_bindings(bindings)?))
     }
 
+    /// Install a model selector for [`Self::run`] and [`Self::stream`].
     pub fn with_model_selector<S>(self, selector: S) -> Self
     where
         S: StepModelSelector,
@@ -257,6 +253,7 @@ impl Agent {
         }
     }
 
+    /// Set the history projection policy for [`Self::run`] and [`Self::stream`].
     pub fn with_projection_policy(self, policy: ProjectionPolicy) -> Self {
         Self {
             tool_loop: self.tool_loop.with_projection_policy(policy),
@@ -267,20 +264,11 @@ impl Agent {
     /// Run one ergonomic high-level generation call configured with this agent's model,
     /// instructions, tools, stop conditions, and per-step hooks.
     pub fn generate<I: Into<LanguageInput>>(&self, input: I) -> GenerateTextCall<String> {
-        let mut call = generate_text(Arc::clone(&self.model))
-            .messages(self.instructions.iter().cloned())
-            .input(input)
-            .tool_set(self.tools.clone())
+        let mut call = generate_text(Arc::clone(self.tool_loop.model()))
+            .with_agent_loop(self.tool_loop.clone())
+            .input(self.prepare_request(input.into()))
+            .tool_set(self.tool_loop.tools().clone())
             .stop_when(self.stop_when.clone());
-        if let Some(temp) = self.generation.temperature {
-            call = call.temperature(temp);
-        }
-        if let Some(max_tokens) = self.generation.max_output_tokens {
-            call = call.max_tokens(max_tokens);
-        }
-        if let Some(reasoning) = self.generation.reasoning {
-            call = call.reasoning(reasoning);
-        }
         if let Some(hook) = &self.prepare_step {
             call = call.prepare_step_shared(Arc::clone(hook));
         }
@@ -290,27 +278,18 @@ impl Agent {
     /// Start one ergonomic streaming call configured with this agent's model, instructions,
     /// tools, stop conditions, and per-step hooks.
     pub fn stream_text<I: Into<LanguageInput>>(&self, input: I) -> StreamTextCall<String> {
-        let mut call = stream_text(Arc::clone(&self.model))
-            .messages(self.instructions.iter().cloned())
-            .input(input)
-            .tool_set(self.tools.clone())
+        let mut call = stream_text(Arc::clone(self.tool_loop.model()))
+            .with_agent_loop(self.tool_loop.clone())
+            .input(self.prepare_request(input.into()))
+            .tool_set(self.tool_loop.tools().clone())
             .stop_when(self.stop_when.clone());
-        if let Some(temp) = self.generation.temperature {
-            call = call.temperature(temp);
-        }
-        if let Some(max_tokens) = self.generation.max_output_tokens {
-            call = call.max_tokens(max_tokens);
-        }
-        if let Some(reasoning) = self.generation.reasoning {
-            call = call.reasoning(reasoning);
-        }
         if let Some(hook) = &self.prepare_step {
             call = call.prepare_step_shared(Arc::clone(hook));
         }
         call
     }
 
-    /// Stream one independent run with default call options.
+    /// Stream one independent run with default call options and a step-count limit.
     pub async fn stream<I>(&self, input: I) -> Result<RunStream, Error>
     where
         I: Into<LanguageInput>,
@@ -318,13 +297,13 @@ impl Agent {
         self.stream_with(input, CallOptions::default()).await
     }
 
-    /// Stream one independent run with explicit call options.
+    /// Stream one independent run with explicit call options and a step-count limit.
     pub async fn stream_with<I>(&self, input: I, options: CallOptions) -> Result<RunStream, Error>
     where
         I: Into<LanguageInput>,
     {
         self.tool_loop
-            .stream(self.prepare_request(input.into()), options)
+            .stream(self.prepare_run_request(input.into())?, options)
             .await
     }
 
@@ -336,14 +315,29 @@ impl Agent {
         self.run_with(input, CallOptions::default()).await
     }
 
-    /// Collect one independent run with explicit call options.
+    /// Collect one independent run with explicit call options and a step-count limit.
     pub async fn run_with<I>(&self, input: I, options: CallOptions) -> Result<RunTerminal, Error>
     where
         I: Into<LanguageInput>,
     {
         self.tool_loop
-            .run(self.prepare_request(input.into()), options)
+            .run(self.prepare_run_request(input.into())?, options)
             .await
+    }
+
+    fn prepare_run_request(&self, input: LanguageInput) -> Result<LanguageRequest, Error> {
+        if self.prepare_step.is_some() {
+            return Err(Error::unsupported(
+                "Agent prepare_step requires Agent::generate or Agent::stream_text",
+            ));
+        }
+        if !matches!(self.stop_when, StopWhen::StepCount(_)) {
+            return Err(Error::unsupported(
+                "Agent::run and Agent::stream require a StepCount stop condition",
+            ));
+        }
+
+        Ok(self.prepare_request(input))
     }
 
     fn prepare_request(&self, input: LanguageInput) -> LanguageRequest {
@@ -354,8 +348,26 @@ impl Agent {
             messages.append(&mut request.messages);
             request.messages = messages;
         }
+        let request_generation =
+            std::mem::replace(&mut request.generation, self.generation.clone());
+        merge_generation(&mut request.generation, request_generation);
         request
     }
+}
+
+fn build_tool_loop(
+    model: Arc<dyn LanguageModel>,
+    tools: ToolSet,
+    stop_when: &StopWhen,
+) -> ToolLoop {
+    let budget = RunBudget::builder()
+        .max_model_steps(stop_when.hard_step_cap())
+        .build()
+        .expect("the default budget with a positive model-step limit is valid");
+    Runtime::builder()
+        .with_run_budget(budget)
+        .build()
+        .tool_loop(model, tools)
 }
 
 /// Invalid reusable Agent configuration.

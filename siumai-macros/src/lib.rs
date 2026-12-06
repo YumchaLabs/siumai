@@ -13,7 +13,7 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
-    Attribute, Expr, ExprLit, FnArg, Ident, ItemFn, Lit, Meta, Pat, Path, ReturnType, Token, Type,
+    Attribute, Expr, ExprLit, FnArg, Ident, ItemFn, Lit, Meta, Pat, Path, Token, Type,
     parse_macro_input,
 };
 
@@ -160,10 +160,12 @@ fn is_tool_context_type(ty: &Type) -> bool {
     false
 }
 
-/// Transform an `async fn` into a zero-argument constructor returning a typed Siumai `Tool`.
+/// Transform a safe `async fn` into a zero-argument constructor returning a typed Siumai `Tool`.
 ///
 /// The generated function preserves visibility and name, so callers can register it with
 /// either `.tool(get_weather)` or `.tool(get_weather())`.
+/// The function may return a serializable value, `ToolOutput`, or `Result` with either
+/// success type. Return type aliases are resolved by the compiler.
 ///
 /// # Attributes
 /// - `description = "..."` — tool description (defaults to the function's `///` doc comments)
@@ -184,6 +186,12 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn expand_tool(args: ToolAttrArgs, func: ItemFn) -> syn::Result<TokenStream2> {
+    if let Some(unsafety) = func.sig.unsafety {
+        return Err(syn::Error::new_spanned(
+            unsafety,
+            "#[tool] does not support unsafe functions",
+        ));
+    }
     if func.sig.asyncness.is_none() {
         return Err(syn::Error::new_spanned(
             func.sig.fn_token,
@@ -208,8 +216,8 @@ fn expand_tool(args: ToolAttrArgs, func: ItemFn) -> syn::Result<TokenStream2> {
     let schemars_crate_str = format!("{rt_path_str}::__private::schemars");
 
     let mut arg_fields = Vec::new();
-    let mut arg_idents = Vec::new();
-    let mut ctx_param: Option<(Ident, Type)> = None;
+    let mut call_args = Vec::new();
+    let mut has_context = false;
 
     for input in &func.sig.inputs {
         let FnArg::Typed(pat_type) = input else {
@@ -224,17 +232,18 @@ fn expand_tool(args: ToolAttrArgs, func: ItemFn) -> syn::Result<TokenStream2> {
                 "#[tool] parameters must be simple identifiers",
             ));
         };
-        let ident = pat_ident.ident.clone();
-        let ty = (*pat_type.ty).clone();
+        let ident = &pat_ident.ident;
+        let ty = &pat_type.ty;
 
-        if is_tool_context_type(&ty) {
-            if ctx_param.is_some() {
+        if is_tool_context_type(ty) {
+            if has_context {
                 return Err(syn::Error::new_spanned(
                     pat_type,
                     "#[tool] accepts at most one ToolContext parameter",
                 ));
             }
-            ctx_param = Some((ident, ty));
+            has_context = true;
+            call_args.push(quote!(__ctx));
         } else {
             let doc_attrs: Vec<&Attribute> = pat_type
                 .attrs
@@ -245,7 +254,7 @@ fn expand_tool(args: ToolAttrArgs, func: ItemFn) -> syn::Result<TokenStream2> {
                 #(#doc_attrs)*
                 #ident: #ty
             });
-            arg_idents.push(ident);
+            call_args.push(quote!(__args.#ident));
         }
     }
 
@@ -261,35 +270,11 @@ fn expand_tool(args: ToolAttrArgs, func: ItemFn) -> syn::Result<TokenStream2> {
 
     let inner_params: Vec<TokenStream2> = func.sig.inputs.iter().map(|arg| quote!(#arg)).collect();
 
-    let call_args: Vec<TokenStream2> = func
-        .sig
-        .inputs
-        .iter()
-        .map(|input| {
-            let FnArg::Typed(pat_type) = input else {
-                unreachable!();
-            };
-            let Pat::Ident(pat_ident) = pat_type.pat.as_ref() else {
-                unreachable!();
-            };
-            let ident = &pat_ident.ident;
-            if is_tool_context_type(&pat_type.ty) {
-                quote!(__ctx)
-            } else {
-                quote!(__args.#ident)
-            }
-        })
-        .collect();
+    let invoke_expr = quote! {
+        use #rt_path::__private::IntoToolResult as _;
 
-    let is_result_return = matches!(
-        return_type,
-        ReturnType::Type(_, ty) if matches_result_type(ty)
-    );
-
-    let invoke_expr = if is_result_return {
-        quote! { #inner_fn_ident(#(#call_args),*).await }
-    } else {
-        quote! { ::std::result::Result::<_, ::std::convert::Infallible>::Ok(#inner_fn_ident(#(#call_args),*).await) }
+        let __tool_return = #inner_fn_ident(#(#call_args),*).await;
+        (&#rt_path::__private::ToolReturn::of(&__tool_return)).into_tool_result(__tool_return)
     };
 
     let mut modifiers = TokenStream2::new();
@@ -303,7 +288,7 @@ fn expand_tool(args: ToolAttrArgs, func: ItemFn) -> syn::Result<TokenStream2> {
         modifiers.extend(quote! { .needs_approval() });
     }
 
-    let constructor_expr = if ctx_param.is_some() {
+    let constructor_expr = if has_context {
         quote! {
             #rt_path::Tool::typed_with_context(
                 #tool_name,
@@ -327,9 +312,6 @@ fn expand_tool(args: ToolAttrArgs, func: ItemFn) -> syn::Result<TokenStream2> {
         }
     };
 
-    // Suppress unused struct warning when there are zero parameters.
-    let _ = &arg_idents;
-
     Ok(quote! {
         #(#doc_attrs)*
         #[allow(non_snake_case)]
@@ -352,11 +334,21 @@ fn expand_tool(args: ToolAttrArgs, func: ItemFn) -> syn::Result<TokenStream2> {
     })
 }
 
-fn matches_result_type(ty: &Type) -> bool {
-    if let Type::Path(tp) = ty
-        && let Some(last) = tp.path.segments.last()
-    {
-        return last.ident == "Result";
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_async_functions() {
+        let function = syn::parse_quote! {
+            async unsafe fn unsafe_tool() {}
+        };
+        let error = expand_tool(ToolAttrArgs::default(), function)
+            .expect_err("unsafe tools must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "#[tool] does not support unsafe functions"
+        );
     }
-    false
 }

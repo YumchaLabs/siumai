@@ -18,9 +18,50 @@ pub mod typed_tool;
 /// Re-exports used internally by `siumai-macros` generated code.
 #[doc(hidden)]
 pub mod __private {
+    use std::convert::Infallible;
+    use std::marker::PhantomData;
+
     pub use schemars;
     pub use serde;
     pub use serde_json;
+    // Used by macro integration tests to script model responses through the public runtime.
+    pub use siumai_core;
+
+    // A type witness lets generated code select an adapter while moving the output only once.
+    pub struct ToolReturn<T>(PhantomData<fn() -> T>);
+
+    impl<T> ToolReturn<T> {
+        pub fn of(_: &T) -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    pub trait IntoToolResult<T> {
+        type Output;
+        type Error;
+
+        fn into_tool_result(self, output: T) -> Result<Self::Output, Self::Error>;
+    }
+
+    // Method lookup on &ToolReturn selects this implementation for Result, including aliases.
+    impl<T, E> IntoToolResult<Result<T, E>> for &ToolReturn<Result<T, E>> {
+        type Output = T;
+        type Error = E;
+
+        fn into_tool_result(self, output: Result<T, E>) -> Result<T, E> {
+            output
+        }
+    }
+
+    // For other types, lookup adds a reference and selects the infallible adapter.
+    impl<T> IntoToolResult<T> for &&ToolReturn<T> {
+        type Output = T;
+        type Error = Infallible;
+
+        fn into_tool_result(self, output: T) -> Result<T, Infallible> {
+            Ok(output)
+        }
+    }
 }
 
 mod agent;

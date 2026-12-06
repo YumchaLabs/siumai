@@ -139,6 +139,36 @@ impl ToolLoop {
         &self.tools
     }
 
+    pub(crate) fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    pub(crate) fn step_options(&self) -> &StepOptions {
+        &self.step_options
+    }
+
+    pub(crate) fn outcome_policy(&self) -> ToolOutcomePolicy {
+        self.outcome_policy
+    }
+
+    pub(crate) fn approval_decider(&self) -> &Arc<dyn ApprovalDecider> {
+        &self.approval_decider
+    }
+
+    pub(crate) fn validate_sdk_policy(&self) -> Result<(), Error> {
+        if self.model_selector.is_some() {
+            return Err(Error::unsupported(
+                "ToolLoop model selection requires Agent::run or Agent::stream",
+            ));
+        }
+        if self.projection_policy != ProjectionPolicy::Strict {
+            return Err(Error::unsupported(
+                "non-strict ToolLoop history projection requires Agent::run or Agent::stream",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn with_outcome_policy(mut self, policy: ToolOutcomePolicy) -> Self {
         self.outcome_policy = policy;
         self

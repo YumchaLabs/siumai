@@ -28,7 +28,7 @@ struct Person {
 
 enum ScriptStep {
     Completed(Box<LanguageResponse>),
-    Failed(PartialLanguageOutput),
+    Failed(Box<PartialLanguageOutput>),
     HandshakeError,
     Pending,
 }
@@ -136,7 +136,7 @@ impl LanguageModel for ScriptedModel {
                     async_stream::stream! {
                         yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
                             error: Error::new(ErrorKind::Provider, "scripted provider failure"),
-                            partial: Some(partial),
+                            partial: Some(*partial),
                         }));
                     }
                 }))
@@ -213,7 +213,7 @@ fn completed_step(response: LanguageResponse) -> ScriptStep {
 }
 
 fn failed_step(partial: PartialLanguageOutput) -> ScriptStep {
-    ScriptStep::Failed(partial)
+    ScriptStep::Failed(Box::new(partial))
 }
 
 fn refusal_response(tokens: u64) -> LanguageResponse {

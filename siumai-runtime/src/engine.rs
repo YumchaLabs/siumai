@@ -10,7 +10,7 @@ use std::time::Instant;
 use futures::{Stream, stream};
 use siumai_core::{
     CallOptions, Cancellation, ContentPart, Error, ErrorKind, LanguageModel, LanguageRequest,
-    LanguageResponse, Message, MessagePart, MessageRole, ToolResult, Usage,
+    LanguageResponse, Message, MessagePart, MessageRole, ToolChoice, ToolResult, Usage,
 };
 
 use crate::provider_deferred::ProviderDeferredStep;
@@ -31,10 +31,10 @@ use self::completed_step::{
     CompletedStepContext, CompletedStepPlan, CompletedStepPlanningError, plan_completed_step,
 };
 use self::model_step::{ModelStepContext, ModelStepPoll, ModelStepState};
+pub(crate) use self::tool_dispatch::execution_error_outcome;
 use self::tool_dispatch::{
     IndexedAuthorizedCall, IndexedResult, PendingApprovalCall, ToolDispatchContext,
     ToolDispatchOutcome, ToolDispatchStop as ExecutionStop, dispatch_tools,
-    execution_error_outcome,
 };
 
 pub(crate) struct StepEngine {
@@ -163,6 +163,17 @@ impl StepEngine {
         establishment_failure_as_terminal: bool,
     ) -> Result<Self, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
+        let suppress_tools =
+            options.tools_disabled() || request.tool_choice == Some(ToolChoice::None);
+        let (tools, tool_handling) = if suppress_tools {
+            request.tools.clear();
+            if options.tools_disabled() {
+                request.tool_choice = None;
+            }
+            (ToolSet::default(), ToolHandling::ObserveOnly)
+        } else {
+            (tools, tool_handling)
+        };
         let visible_tools =
             prepare_visible_tool_catalog(std::mem::take(&mut request.tools), &tools)
                 .map_err(visible_catalog_error)?;

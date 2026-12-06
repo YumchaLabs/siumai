@@ -1,36 +1,47 @@
 //! Ergonomic high-level SDK: `generate_text`, `stream_text`, `generate_object`,
 //! `stream_object`, unified `Output<T>`, `StopWhen`, `PrepareStep`, and single-reader `StreamText`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::future::IntoFuture;
+use std::future::{Future, IntoFuture, pending};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_stream::stream;
 use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use siumai_core::stream::established_stream;
 use siumai_core::{
     CallOptions, Cancellation, Citation, ContentPart, Error, ErrorKind, ExecutionOwner,
     GenerationConfig, LanguageInput, LanguageModel, LanguageRequest, LanguageResponse,
-    LanguageStream, LanguageStreamEvent, LanguageTermination, Message, MessageRole,
-    ReasoningEffort, StreamTerminal, StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome,
-    ToolResult, TypedProviderOptions, Usage, UsageUpdate, UsageValue,
+    LanguageStream, LanguageStreamEvent, LanguageTermination, Message, MessageRole, ModelId,
+    OpaqueProviderItem, PublicDiagnosticText, ReasoningEffort, StreamTerminal,
+    StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome, ToolResult, TypedProviderOptions,
+    Usage, UsageUpdate,
 };
 use tracing::Instrument;
 
-use crate::partial_json::{ArrayElementExtractor, repair_partial_json};
+use crate::output::{classify_response, permits_local_tools};
+use crate::partial_json::{
+    ArrayElementExtractor, DEFAULT_MAX_PARTIAL_JSON_BYTES, repair_partial_json,
+};
 use crate::schema_dialect::{PreparedWireSchema, SchemaDialect, schema_for};
 use crate::tool::{
-    ApprovalDecider, ApprovalDecision, ApprovalPolicy, ApprovalRequest, ExternalApprovalDecider,
-    ToolBinding, ToolConcurrency, ToolExecutionError, ToolSet, ToolSetBuilder,
+    ApprovalDecider, ApprovalDecision, ApprovalPolicy, ApprovalRequest, AuthorizedToolCall,
+    EffectCertainty, ExternalApprovalDecider, ToolBinding, ToolConcurrency, ToolEffect, ToolSet,
+    ToolSetBuilder, prepare_visible_tool_catalog,
 };
 use crate::typed_tool::IntoTool;
-use crate::{ModelTarget, OutputSchemaValidator, RepairPolicy, StepRecord};
+use crate::usage::CallUsageReconciler;
+use crate::{
+    BudgetError, BudgetLedger, ModelTarget, OutputSchemaValidator, RepairPolicy, RunBudget,
+    RunTimeouts, StepRecord, ToolLoop, ToolOutcomeAction, ToolOutcomePolicy,
+};
 
 #[cfg(feature = "json-schema")]
 use crate::JsonSchemaValidator;
@@ -112,7 +123,15 @@ impl Output {
                 repair: RepairPolicy::Disabled,
                 strict_object_schema: false,
             },
-            decoder: Arc::new(Ok),
+            decoder: Arc::new(|value| {
+                if value.is_object() {
+                    Ok(value)
+                } else {
+                    Err(Error::structured_output(
+                        "structured output must be a JSON object",
+                    ))
+                }
+            }),
             validator: None,
             config_error: None,
         }
@@ -391,9 +410,9 @@ impl<O> OutputMode<O> {
                 (self.decoder)(Value::String(text)).map_err(DecodeOutcomeError::NonRepairable)
             }
             OutputModeSpec::Structured { raw_schema, .. } => {
-                if let LanguageTermination::Incomplete(_) = response.termination() {
+                if let Some((_, message)) = classify_response(response) {
                     return Err(DecodeOutcomeError::NonRepairable(Error::structured_output(
-                        "structured output response terminated before completion",
+                        message,
                     )));
                 }
                 let raw_text = response.output_text().ok_or_else(|| {
@@ -432,7 +451,7 @@ impl<O> OutputMode<O> {
                     })?;
                 }
 
-                (self.decoder)(unwrapped).map_err(DecodeOutcomeError::NonRepairable)
+                (self.decoder)(unwrapped).map_err(DecodeOutcomeError::Repairable)
             }
         }
     }
@@ -529,7 +548,7 @@ impl StopWhen {
         }
     }
 
-    fn hard_step_cap(&self) -> u32 {
+    pub(crate) fn hard_step_cap(&self) -> u32 {
         match self {
             Self::StepCount(max) => (*max).max(1),
             Self::Any(conditions) => conditions
@@ -610,7 +629,7 @@ pub type PrepareStepFn = Arc<dyn Fn(&PrepareStepContext<'_>) -> PrepareStepResul
 pub type OnStepFinishFn = Arc<dyn Fn(&StepRecord) + Send + Sync>;
 
 /// Terminal result produced by [`generate_text`], [`generate_object`], and [`StreamText::finish`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GenerateTextResult<O = String> {
     pub text: String,
     pub output: O,
@@ -621,6 +640,19 @@ pub struct GenerateTextResult<O = String> {
     pub total_usage: Usage,
     pub finish_reason: LanguageTermination,
     pub was_repaired: bool,
+}
+
+impl<O> fmt::Debug for GenerateTextResult<O> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GenerateTextResult")
+            .field("text_bytes", &self.text.len())
+            .field("reasoning_bytes", &self.reasoning.as_ref().map(String::len))
+            .field("steps", &self.steps.len())
+            .field("messages", &self.messages.len())
+            .field("was_repaired", &self.was_repaired)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<O> GenerateTextResult<O> {
@@ -686,12 +718,15 @@ impl<O> GenerateTextResult<O> {
 }
 
 /// Full-fidelity stream item yielded by [`StreamText::full_stream`].
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum StreamPart {
     StepStart {
         step_index: u32,
         target: ModelTarget,
+    },
+    Started {
+        id: Option<String>,
+        model: Option<ModelId>,
     },
     TextStart {
         id: String,
@@ -725,6 +760,14 @@ pub enum StreamPart {
     ToolCall(ToolCall),
     ToolResult(ToolResult),
     Citation(Citation),
+    Refusal {
+        reason: Option<String>,
+    },
+    ProviderDeferred {
+        id: String,
+        state: OpaqueProviderItem,
+    },
+    ProviderOpaque(OpaqueProviderItem),
     Usage(UsageUpdate),
     StepFinish {
         step_index: u32,
@@ -733,11 +776,67 @@ pub enum StreamPart {
     Error(Error),
 }
 
+impl fmt::Debug for StreamPart {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variant = match self {
+            Self::StepStart { step_index, .. } => {
+                return formatter
+                    .debug_struct("StepStart")
+                    .field("step_index", step_index)
+                    .finish_non_exhaustive();
+            }
+            Self::Started { .. } => "Started",
+            Self::TextStart { .. } => "TextStart",
+            Self::TextDelta { delta, .. } => {
+                return debug_delta(formatter, "TextDelta", delta.len());
+            }
+            Self::TextEnd { .. } => "TextEnd",
+            Self::ReasoningStart { .. } => "ReasoningStart",
+            Self::ReasoningDelta { delta, .. } => {
+                return debug_delta(formatter, "ReasoningDelta", delta.len());
+            }
+            Self::ReasoningEnd { .. } => "ReasoningEnd",
+            Self::ToolInputStart { .. } => "ToolInputStart",
+            Self::ToolInputDelta { delta, .. } => {
+                return debug_delta(formatter, "ToolInputDelta", delta.len());
+            }
+            Self::ToolCall(_) => "ToolCall",
+            Self::ToolResult(_) => "ToolResult",
+            Self::Citation(_) => "Citation",
+            Self::Refusal { .. } => "Refusal",
+            Self::ProviderDeferred { .. } => "ProviderDeferred",
+            Self::ProviderOpaque(_) => "ProviderOpaque",
+            Self::Usage(_) => "Usage",
+            Self::StepFinish { step_index, .. } => {
+                return formatter
+                    .debug_struct("StepFinish")
+                    .field("step_index", step_index)
+                    .finish_non_exhaustive();
+            }
+            Self::Error(error) => {
+                return formatter
+                    .debug_struct("Error")
+                    .field("kind", &error.kind())
+                    .finish_non_exhaustive();
+            }
+        };
+        formatter.debug_struct(variant).finish_non_exhaustive()
+    }
+}
+
+fn debug_delta(formatter: &mut fmt::Formatter<'_>, name: &str, bytes: usize) -> fmt::Result {
+    formatter
+        .debug_struct(name)
+        .field("bytes", &bytes)
+        .finish_non_exhaustive()
+}
+
 struct SdkCallConfig<O> {
     model_resolver: Box<dyn FnOnce() -> Result<Arc<dyn LanguageModel>, Error> + Send>,
     system: Option<String>,
-    messages: Vec<Message>,
+    request: LanguageRequest,
     generation: GenerationConfig,
+    stop_sequences: Option<Vec<String>>,
     tools: Vec<Result<ToolBinding, Error>>,
     tool_set: Option<ToolSet>,
     tool_choice: Option<ToolChoice>,
@@ -746,6 +845,7 @@ struct SdkCallConfig<O> {
     stop_when: Option<StopWhen>,
     prepare_step: Option<PrepareStepFn>,
     call_options: CallOptions,
+    agent_loop: Option<ToolLoop>,
     approval_decider: Option<Arc<dyn ApprovalDecider>>,
     on_step_finish: Option<OnStepFinishFn>,
     config_error: Option<Error>,
@@ -756,8 +856,9 @@ impl<O> SdkCallConfig<O> {
         Self {
             model_resolver: Box::new(move || model.resolve_model()),
             system: None,
-            messages: Vec::new(),
+            request: LanguageRequest::new(Vec::new()),
             generation: GenerationConfig::default(),
+            stop_sequences: None,
             tools: Vec::new(),
             tool_set: None,
             tool_choice: None,
@@ -766,6 +867,7 @@ impl<O> SdkCallConfig<O> {
             stop_when: None,
             prepare_step: None,
             call_options: CallOptions::default(),
+            agent_loop: None,
             approval_decider: None,
             on_step_finish: None,
             config_error: None,
@@ -776,8 +878,9 @@ impl<O> SdkCallConfig<O> {
         SdkCallConfig {
             model_resolver: self.model_resolver,
             system: self.system,
-            messages: self.messages,
+            request: self.request,
             generation: self.generation,
+            stop_sequences: self.stop_sequences,
             tools: self.tools,
             tool_set: self.tool_set,
             tool_choice: self.tool_choice,
@@ -786,15 +889,19 @@ impl<O> SdkCallConfig<O> {
             stop_when: self.stop_when,
             prepare_step: self.prepare_step,
             call_options: self.call_options,
+            agent_loop: self.agent_loop,
             approval_decider: self.approval_decider,
             on_step_finish: self.on_step_finish,
             config_error: self.config_error,
         }
     }
 
-    fn resolve_execution_state(self) -> Result<ResolvedCall<O>, Error> {
+    fn resolve_execution_state(mut self) -> Result<ResolvedCall<O>, Error> {
         if let Some(error) = self.config_error {
             return Err(error);
+        }
+        if let Some(tool_loop) = &self.agent_loop {
+            tool_loop.validate_sdk_policy()?;
         }
         let model = (self.model_resolver)()?;
 
@@ -814,12 +921,24 @@ impl<O> SdkCallConfig<O> {
         }
         let tools = builder.build();
 
-        let mut messages = Vec::new();
-        if let Some(system) = &self.system {
-            messages.push(Message::text(MessageRole::System, system.clone()));
+        prepare_visible_tool_catalog(self.request.tools.clone(), &tools).map_err(|err| {
+            Error::configuration("LanguageRequest tools conflict with the SDK tool catalog")
+                .with_source(err)
+        })?;
+        if self.request.structured_output.is_some() && self.output.is_structured() {
+            return Err(Error::configuration(
+                "LanguageRequest structured output conflicts with the configured Output mode",
+            ));
         }
-        messages.extend(self.messages);
-        if messages.is_empty() {
+        merge_generation(&mut self.request.generation, self.generation);
+        if let Some(sequences) = self.stop_sequences {
+            self.request.generation.stop_sequences = sequences;
+        }
+        self.request.tool_choice = self.tool_choice.or(self.request.tool_choice);
+        if let Some(system) = self.system {
+            self.request.messages.insert(0, Message::system(system));
+        }
+        if self.request.messages.is_empty() {
             return Err(Error::invalid_input(
                 "request requires at least one prompt or message",
             ));
@@ -833,22 +952,24 @@ impl<O> SdkCallConfig<O> {
             }
         });
 
-        let call_options = self.call_options.resolve_deadline().map_err(Error::from)?;
+        let approval_decider = self
+            .approval_decider
+            .unwrap_or_else(|| match &self.agent_loop {
+                Some(tool_loop) => Arc::clone(tool_loop.approval_decider()),
+                None => Arc::new(ExternalApprovalDecider::default()),
+            });
 
         Ok(ResolvedCall {
             model,
-            messages,
-            generation: self.generation,
+            request: self.request,
             tools,
-            tool_choice: self.tool_choice,
             output: self.output,
             schema_dialect: self.schema_dialect,
             stop_when,
             prepare_step: self.prepare_step,
-            call_options,
-            approval_decider: self
-                .approval_decider
-                .unwrap_or_else(|| Arc::new(ExternalApprovalDecider::default())),
+            call_options: self.call_options,
+            agent_loop: self.agent_loop,
+            approval_decider,
             on_step_finish: self.on_step_finish,
         })
     }
@@ -856,17 +977,28 @@ impl<O> SdkCallConfig<O> {
 
 struct ResolvedCall<O> {
     model: Arc<dyn LanguageModel>,
-    messages: Vec<Message>,
-    generation: GenerationConfig,
+    request: LanguageRequest,
     tools: ToolSet,
-    tool_choice: Option<ToolChoice>,
     output: OutputMode<O>,
     schema_dialect: Option<SchemaDialect>,
     stop_when: StopWhen,
     prepare_step: Option<PrepareStepFn>,
     call_options: CallOptions,
+    agent_loop: Option<ToolLoop>,
     approval_decider: Arc<dyn ApprovalDecider>,
     on_step_finish: Option<OnStepFinishFn>,
+}
+
+/// Apply only the fields supplied by the overriding generation configuration.
+pub(crate) fn merge_generation(base: &mut GenerationConfig, overrides: GenerationConfig) {
+    base.max_output_tokens = overrides.max_output_tokens.or(base.max_output_tokens);
+    base.temperature = overrides.temperature.or(base.temperature);
+    base.top_p = overrides.top_p.or(base.top_p);
+    base.seed = overrides.seed.or(base.seed);
+    base.reasoning = overrides.reasoning.or(base.reasoning);
+    if !overrides.stop_sequences.is_empty() {
+        base.stop_sequences = overrides.stop_sequences;
+    }
 }
 
 /// Start building a high-level text (or structured output) generation call.
@@ -933,14 +1065,14 @@ macro_rules! impl_common_call_methods {
             /// Append a single user text prompt.
             pub fn prompt(mut self, prompt: impl Into<String>) -> Self {
                 self.cfg
-                    .messages
+                    .request.messages
                     .push(Message::text(MessageRole::User, prompt.into()));
                 self
             }
 
             /// Append a single message to the conversation history.
             pub fn message(mut self, message: Message) -> Self {
-                self.cfg.messages.push(message);
+                self.cfg.request.messages.push(message);
                 self
             }
 
@@ -949,17 +1081,31 @@ macro_rules! impl_common_call_methods {
             where
                 I: IntoIterator<Item = Message>,
             {
-                self.cfg.messages.extend(messages);
+                self.cfg.request.messages.extend(messages);
                 self
             }
 
             /// Populate messages/config from a canonical [`LanguageInput`].
             pub fn input<I: Into<LanguageInput>>(mut self, input: I) -> Self {
                 let request = input.into().into_request();
-                self.cfg.messages.extend(request.messages);
-                if self.cfg.generation == GenerationConfig::default() {
-                    self.cfg.generation = request.generation;
+                let base = &mut self.cfg.request;
+                base.messages.extend(request.messages);
+                base.tools.extend(request.tools);
+                merge_generation(&mut base.generation, request.generation);
+                base.tool_choice = request.tool_choice.or(base.tool_choice.take());
+                if let Some(spec) = request.structured_output
+                    && base.structured_output.replace(spec).is_some()
+                    && self.cfg.config_error.is_none()
+                {
+                    self.cfg.config_error = Some(Error::configuration(
+                        "multiple LanguageRequest inputs supplied a structured output specification",
+                    ));
                 }
+                self
+            }
+
+            pub(crate) fn with_agent_loop(mut self, tool_loop: ToolLoop) -> Self {
+                self.cfg.agent_loop = Some(tool_loop);
                 self
             }
 
@@ -987,14 +1133,13 @@ macro_rules! impl_common_call_methods {
                 self
             }
 
-            /// Set stop sequences.
+            /// Replace the input's stop sequences. Pass an empty iterator to clear them.
             pub fn stop_sequences<I, S>(mut self, sequences: I) -> Self
             where
                 I: IntoIterator<Item = S>,
                 S: Into<String>,
             {
-                self.cfg.generation.stop_sequences =
-                    sequences.into_iter().map(Into::into).collect();
+                self.cfg.stop_sequences = Some(sequences.into_iter().map(Into::into).collect());
                 self
             }
 
@@ -1196,33 +1341,28 @@ pub struct StreamText<O = String> {
     cancellation: Cancellation,
     output: OutputMode<O>,
     last_wire_schema: Option<PreparedWireSchema>,
-    steps: Vec<StepRecord>,
-    messages: Vec<Message>,
-    total_usage: Usage,
-    final_response: Option<LanguageResponse>,
+    steps_completed: usize,
     terminal_error: Option<Error>,
-    terminal_error_emitted: bool,
-    repair_seed: Option<RepairSeed>,
+    completed: Option<Box<CompletedCall>>,
+    budget: Option<RunBudget>,
     done: bool,
 }
 
 struct RepairSeed {
     model: Arc<dyn LanguageModel>,
     base_request: LanguageRequest,
-    call_options: CallOptions,
-    dialect: SchemaDialect,
+    control: StepControl,
+    wire_schema: Option<PreparedWireSchema>,
 }
 
 enum InternalStreamItem {
-    Part(StreamPart),
-    StepCompleted {
-        record: Box<StepRecord>,
+    StepStart {
+        step_index: u32,
+        target: ModelTarget,
         wire_schema: Option<PreparedWireSchema>,
     },
-    Finished {
-        messages: Vec<Message>,
-        repair_seed: Option<Box<RepairSeed>>,
-    },
+    Part(StreamPart),
+    Finished(Box<CompletedCall>),
     Failed(Error),
 }
 
@@ -1237,7 +1377,7 @@ impl<O> fmt::Debug for StreamText<O> {
         formatter
             .debug_struct("StreamText")
             .field("done", &self.done)
-            .field("steps_completed", &self.steps.len())
+            .field("steps_completed", &self.steps_completed)
             .field("is_cancelled", &self.cancellation.is_cancelled())
             .finish_non_exhaustive()
     }
@@ -1281,31 +1421,48 @@ impl<O> StreamText<O> {
         stream! {
             let mut text_buffer = String::new();
             let mut last_emitted: Option<Value> = None;
+            let mut last_preview_bytes = 0;
+            let mut limit_exceeded = false;
             while let Some(part) = self.next_part().await {
                 match part {
                     StreamPart::StepStart { .. } => {
                         text_buffer.clear();
+                        last_emitted = None;
+                        last_preview_bytes = 0;
+                        limit_exceeded = false;
+                        continue;
                     }
-                    StreamPart::TextDelta { delta, .. } => {
+                    StreamPart::TextDelta { delta, .. } if !limit_exceeded => {
+                        if delta.len() > DEFAULT_MAX_PARTIAL_JSON_BYTES - text_buffer.len() {
+                            limit_exceeded = true;
+                            text_buffer.clear();
+                            continue;
+                        }
                         text_buffer.push_str(&delta);
-                        if let Some(parsed) = repair_partial_json(&text_buffer) {
-                            let unwrapped = match &self.last_wire_schema {
-                                Some(wire) => wire.unwrap_partial(parsed),
-                                None => Some(parsed),
-                            };
-                            if let Some(val) = unwrapped
-                                && last_emitted.as_ref() != Some(&val)
-                            {
-                                last_emitted = Some(val.clone());
-                                yield Ok(val);
-                            }
+                        // Require proportionate growth before scanning the entire prefix again.
+                        let stride = (text_buffer.len() / 32).max(1);
+                        if text_buffer.len() - last_preview_bytes < stride {
+                            continue;
                         }
                     }
+                    StreamPart::StepFinish { .. } if !limit_exceeded && last_preview_bytes < text_buffer.len() => {}
                     StreamPart::Error(err) => {
                         yield Err(err);
                         break;
                     }
-                    _ => {}
+                    _ => continue,
+                }
+                last_preview_bytes = text_buffer.len();
+                let Some(parsed) = repair_partial_json(&text_buffer) else {
+                    continue;
+                };
+                let unwrapped = match &self.last_wire_schema {
+                    Some(wire) => wire.unwrap_partial(parsed),
+                    None => Some(parsed),
+                };
+                if let Some(value) = unwrapped && last_emitted.as_ref() != Some(&value) {
+                    last_emitted = Some(value.clone());
+                    yield Ok(value);
                 }
             }
         }
@@ -1343,77 +1500,68 @@ impl<O> StreamText<O> {
                 return Err(err);
             }
         }
-
         if let Some(error) = self.terminal_error.take() {
             return Err(error);
         }
-        if self.terminal_error_emitted {
-            return Err(Error::new(
-                ErrorKind::Protocol,
-                "stream already terminated with an error",
-            ));
-        }
-
-        let response = self
-            .final_response
-            .take()
-            .ok_or_else(Error::unexpected_eof)?;
-        let steps = std::mem::take(&mut self.steps);
-        let messages = std::mem::take(&mut self.messages);
-        let total_usage = std::mem::take(&mut self.total_usage);
-        let repair_seed = self.repair_seed.take();
-
-        finalize_result(
-            &self.output,
-            response,
-            self.last_wire_schema.as_ref(),
-            repair_seed,
-            steps,
-            messages,
-            total_usage,
-        )
-        .await
+        let completed = self.completed.take().ok_or_else(Error::unexpected_eof)?;
+        finalize_result(&self.output, *completed, self.budget.as_ref()).await
     }
 
     async fn next_part(&mut self) -> Option<StreamPart> {
         if self.done {
             return None;
         }
-        if let Some(item) = self.inner.next().await {
-            match item {
-                InternalStreamItem::Part(part) => return Some(part),
-                InternalStreamItem::StepCompleted {
-                    record,
-                    wire_schema,
-                } => {
-                    accumulate_step_usage(&mut self.total_usage, record.response().usage());
-                    self.final_response = Some(record.response().clone());
-                    if wire_schema.is_some() {
-                        self.last_wire_schema = wire_schema;
-                    }
-                    let step_index = record.index();
-                    self.steps.push(*record.clone());
-                    return Some(StreamPart::StepFinish { step_index, record });
-                }
-                InternalStreamItem::Finished {
-                    messages,
-                    repair_seed,
-                } => {
-                    self.messages = messages;
-                    self.repair_seed = repair_seed.map(|boxed| *boxed);
-                    self.done = true;
-                    return None;
-                }
-                InternalStreamItem::Failed(error) => {
-                    self.terminal_error_emitted = true;
-                    self.done = true;
-                    return Some(StreamPart::Error(error));
-                }
+        match self.inner.next().await {
+            Some(InternalStreamItem::StepStart {
+                step_index,
+                target,
+                wire_schema,
+            }) => {
+                self.last_wire_schema = wire_schema;
+                Some(StreamPart::StepStart { step_index, target })
             }
+            Some(InternalStreamItem::Part(part)) => {
+                if matches!(part, StreamPart::StepFinish { .. }) {
+                    self.steps_completed += 1;
+                }
+                Some(part)
+            }
+            Some(InternalStreamItem::Finished(completed)) => {
+                self.completed = Some(completed);
+                self.clear_inner();
+                None
+            }
+            Some(InternalStreamItem::Failed(error)) => Some(self.fail(error)),
+            None => Some(self.fail(Error::unexpected_eof())),
         }
-        self.done = true;
-        None
     }
+
+    fn clear_inner(&mut self) {
+        self.inner = Box::pin(futures::stream::empty());
+        self.done = true;
+    }
+
+    fn fail(&mut self, error: Error) -> StreamPart {
+        self.clear_inner();
+        self.terminal_error = Some(terminal_error_snapshot(&error));
+        StreamPart::Error(error)
+    }
+}
+
+/// Copy the public diagnostic and bounded observational fields of a single-owner error.
+fn terminal_error_snapshot(error: &Error) -> Error {
+    let message = PublicDiagnosticText::new(error.message()).expect("Error messages are validated");
+    let mut snapshot = Error::new(error.kind(), message).with_context(error.context().clone());
+    if let Some(detail) = error.detail() {
+        snapshot = snapshot.with_detail(detail.clone());
+    }
+    if let Some(diagnostics) = error.diagnostics() {
+        snapshot = snapshot.with_diagnostics(diagnostics.clone());
+    }
+    if let Some(partial) = error.partial() {
+        snapshot = snapshot.with_partial(partial.clone());
+    }
+    snapshot
 }
 
 impl<T> StreamText<Vec<T>>
@@ -1422,34 +1570,33 @@ where
 {
     /// Incrementally stream each completed `T` element of an `Output::array::<T>()` response.
     pub fn element_stream(&mut self) -> impl Stream<Item = Result<T, Error>> + '_ {
-        let unwrap_key = self
-            .last_wire_schema
-            .as_ref()
-            .and_then(PreparedWireSchema::unwrap_key);
         stream! {
-            let mut extractor = ArrayElementExtractor::new(unwrap_key);
+            let mut extractor = ArrayElementExtractor::new(self.unwrap_key());
+            let mut index = 0;
             while let Some(part) = self.next_part().await {
                 match part {
                     StreamPart::StepStart { .. } => {
-                        let key = self
-                            .last_wire_schema
-                            .as_ref()
-                            .and_then(PreparedWireSchema::unwrap_key);
-                        extractor = ArrayElementExtractor::new(key);
+                        extractor = ArrayElementExtractor::new(self.unwrap_key());
+                        index = 0;
                     }
                     StreamPart::TextDelta { delta, .. } => {
-                        for raw in extractor.push_delta(&delta) {
-                            match serde_json::from_value::<T>(raw) {
-                                Ok(item) => yield Ok(item),
-                                Err(err) => {
-                                    yield Err(
-                                        Error::structured_output(
-                                            "failed to decode streamed array element",
-                                        )
-                                        .with_source(err),
-                                    );
-                                    return;
-                                }
+                        let elements = extractor.push_delta(&delta);
+                        if extractor.is_limit_exceeded() {
+                            yield Err(Error::new(ErrorKind::ResponseLimit, "streamed array exceeded the partial JSON byte limit"));
+                            return;
+                        }
+                        for mut raw in elements {
+                            if let Some(wire) = &self.last_wire_schema {
+                                wire.restore_array_element(index, &mut raw);
+                            }
+                            index += 1;
+                            let result = serde_json::from_value::<T>(raw).map_err(|err| {
+                                Error::structured_output("failed to decode streamed array element").with_source(err)
+                            });
+                            let invalid = result.is_err();
+                            yield result;
+                            if invalid {
+                                return;
                             }
                         }
                     }
@@ -1460,616 +1607,638 @@ where
                     _ => {}
                 }
             }
-            for raw in extractor.finish() {
-                match serde_json::from_value::<T>(raw) {
-                    Ok(item) => yield Ok(item),
-                    Err(err) => {
-                        yield Err(
-                            Error::structured_output(
-                                "failed to decode final streamed array element",
-                            )
-                            .with_source(err),
-                        );
-                        return;
-                    }
-                }
-            }
         }
+    }
+
+    fn unwrap_key(&self) -> Option<&'static str> {
+        self.last_wire_schema
+            .as_ref()
+            .and_then(PreparedWireSchema::unwrap_key)
     }
 }
 
 struct PreparedStep {
+    index: u32,
     model: Arc<dyn LanguageModel>,
     request: LanguageRequest,
-    call_options: CallOptions,
+    control: StepControl,
     wire_schema: Option<PreparedWireSchema>,
-    dialect: SchemaDialect,
+    active_tools: ToolSet,
     target: ModelTarget,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_step_for_execution<O>(
-    step_index: u32,
-    active_model: &Arc<dyn LanguageModel>,
-    messages: &[Message],
-    steps: &[StepRecord],
-    generation: &GenerationConfig,
-    tools: &ToolSet,
-    tool_choice: Option<&ToolChoice>,
-    base_call_options: &CallOptions,
-    output: &OutputMode<O>,
-    explicit_dialect: Option<SchemaDialect>,
-    prepare_step: Option<&PrepareStepFn>,
-) -> Result<PreparedStep, Error> {
-    let mut model = Arc::clone(active_model);
-    let mut step_messages = messages.to_vec();
-    let mut active_tool_filter: Option<BTreeSet<String>> = None;
-    let mut step_tool_choice = tool_choice.cloned();
-    let mut step_call_options = base_call_options.clone();
+impl PreparedStep {
+    async fn establish_stream(
+        &self,
+        timeouts: Option<RunTimeouts>,
+    ) -> Result<LanguageStream, Error> {
+        let model_deadline = timeout_deadline(timeouts.map(RunTimeouts::model_step));
+        let mut provider_stream = self
+            .control
+            .wait(
+                model_deadline,
+                self.model.stream(
+                    self.request.clone(),
+                    self.control.model_options(model_deadline),
+                ),
+            )
+            .await??;
 
-    if let Some(hook) = prepare_step {
-        let current_target = ModelTarget::from_model(model.as_ref());
-        let ctx = PrepareStepContext {
-            step_index,
-            messages: &step_messages,
-            steps,
-            model_target: &current_target,
-        };
-        let overrides = hook(&ctx);
-        if let Some(next_model) = overrides.model {
-            model = next_model;
-        }
-        if let Some(replacement_messages) = overrides.messages {
-            step_messages = replacement_messages;
-        }
-        if let Some(system_override) = overrides.system {
-            if let Some(first) = step_messages.first_mut() {
-                if first.role() == MessageRole::System {
-                    *first = Message::text(MessageRole::System, system_override);
-                } else {
-                    step_messages.insert(0, Message::text(MessageRole::System, system_override));
+        // Keep the canonical stream's bounded partial observations when a runtime limit fires.
+        let control = self.control.clone();
+        Ok(established_stream(
+            control.options.cancellation().clone(),
+            move |_| {
+                async_stream::try_stream! {
+                    let mut chunk_timeout = timeouts.map(RunTimeouts::first_chunk);
+                    loop {
+                        let deadline = model_deadline.into_iter().chain(timeout_deadline(chunk_timeout)).min();
+                        let Some(event) = control.wait(deadline, provider_stream.next()).await? else {
+                            break;
+                        };
+                        let terminal = event.terminal().is_some();
+                        yield event;
+                        if terminal {
+                            break;
+                        }
+                        chunk_timeout = timeouts.map(RunTimeouts::inter_chunk);
+                    }
                 }
-            } else {
-                step_messages.push(Message::text(MessageRole::System, system_override));
-            }
+            },
+        ))
+    }
+
+    fn into_repair_seed(self) -> RepairSeed {
+        RepairSeed {
+            model: self.model,
+            base_request: self.request,
+            control: self.control,
+            wire_schema: self.wire_schema,
         }
-        if let Some(active) = overrides.active_tools {
-            active_tool_filter = Some(active.into_iter().collect());
+    }
+}
+
+#[derive(Clone)]
+struct StepControl {
+    options: CallOptions,
+    override_cancellation: Option<Cancellation>,
+}
+
+impl StepControl {
+    fn new(parent: &CallOptions, overrides: Option<CallOptions>) -> Result<Self, Error> {
+        let Some(overrides) = overrides else {
+            return Ok(Self {
+                options: parent.clone(),
+                override_cancellation: None,
+            });
+        };
+        let mut options = overrides.resolve_deadline().map_err(Error::from)?;
+        let override_cancellation = options.cancellation().clone();
+        let tools_disabled = parent.tools_disabled() || options.tools_disabled();
+        options = options
+            .with_cancellation(parent.cancellation().child())
+            .with_tools_disabled(tools_disabled);
+        if let Some(deadline) = parent
+            .deadline()
+            .into_iter()
+            .chain(options.deadline())
+            .min()
+        {
+            options = options.with_deadline(deadline);
         }
-        if let Some(choice) = overrides.tool_choice {
-            step_tool_choice = Some(choice);
-        }
-        if let Some(opts) = overrides.call_options {
-            step_call_options = opts;
+        Ok(Self {
+            options,
+            override_cancellation: Some(override_cancellation),
+        })
+    }
+
+    fn model_options(&self, model_deadline: Option<Instant>) -> CallOptions {
+        let options = self.options.clone();
+        match self.earliest_deadline(model_deadline) {
+            Some(deadline) => options.with_deadline(deadline),
+            None => options,
         }
     }
 
-    let dialect = explicit_dialect
-        .unwrap_or_else(|| SchemaDialect::for_provider(model.descriptor().provider()));
-    let wire = output.prepare_wire(dialect)?;
-    let (structured_output, wire_schema) = match wire {
-        Some((spec, prepared)) => (Some(spec), Some(prepared)),
-        None => (None, None),
-    };
+    fn earliest_deadline(&self, deadline: Option<Instant>) -> Option<Instant> {
+        self.options.deadline().into_iter().chain(deadline).min()
+    }
 
-    let visible_tools = match &active_tool_filter {
-        Some(allowed) => tools
-            .specs()
-            .iter()
-            .filter(|spec| allowed.contains(spec.name()))
-            .cloned()
-            .collect(),
-        None => tools.specs().to_vec(),
-    };
-
-    let mut request = LanguageRequest::new(step_messages);
-    request.generation = generation.clone();
-    request.tools = visible_tools;
-    request.tool_choice = step_tool_choice;
-    request.structured_output = structured_output;
-
-    let target = ModelTarget::from_model(model.as_ref());
-
-    Ok(PreparedStep {
-        model,
-        request,
-        call_options: step_call_options,
-        wire_schema,
-        dialect,
-        target,
-    })
+    async fn wait<T>(
+        &self,
+        deadline: Option<Instant>,
+        operation: impl Future<Output = T>,
+    ) -> Result<T, Error> {
+        let cancellation = self.options.cancellation();
+        let override_cancelled = async {
+            match &self.override_cancellation {
+                Some(token) => token.cancelled().await,
+                None => pending().await,
+            }
+        };
+        let deadline = self.earliest_deadline(deadline);
+        let expired = async {
+            match deadline {
+                Some(deadline) if Instant::now() < deadline => {
+                    tokio::time::sleep_until(deadline.into()).await;
+                }
+                Some(_) => {}
+                None => pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(Error::cancelled("language call cancelled")),
+            _ = override_cancelled => {
+                cancellation.cancel();
+                Err(Error::cancelled("language step cancelled"))
+            }
+            _ = expired => Err(Error::new(ErrorKind::Timeout, "language call deadline exceeded")),
+            value = operation => Ok(value),
+        }
+    }
 }
 
-async fn execute_generate<O>(resolved: ResolvedCall<O>) -> Result<GenerateTextResult<O>, Error> {
-    let ResolvedCall {
-        mut model,
-        mut messages,
-        generation,
-        tools,
-        tool_choice,
-        output,
-        schema_dialect,
-        stop_when,
-        prepare_step,
-        call_options,
-        approval_decider,
-        on_step_finish,
-    } = resolved;
+fn timeout_deadline(timeout: Option<Duration>) -> Option<Instant> {
+    let now = Instant::now();
+    timeout.map(|timeout| now.checked_add(timeout).unwrap_or(now))
+}
 
-    let hard_cap = stop_when.hard_step_cap();
-    let mut steps: Vec<StepRecord> = Vec::new();
-    let mut total_usage = Usage::default();
-    let mut last_wire_schema: Option<PreparedWireSchema> = None;
-    let mut last_request: Option<LanguageRequest> = None;
-    let mut last_call_options = call_options.clone();
-    let mut last_dialect = SchemaDialect::Generic;
-    let mut final_response: Option<LanguageResponse> = None;
+impl<O> ResolvedCall<O> {
+    fn budget(&self) -> Option<&RunBudget> {
+        self.agent_loop
+            .as_ref()
+            .map(|tool_loop| tool_loop.runtime().run_budget())
+    }
 
-    for step_index in 0..hard_cap {
-        let prepared = prepare_step_for_execution(
-            step_index,
-            &model,
-            &messages,
-            &steps,
-            &generation,
-            &tools,
-            tool_choice.as_ref(),
-            &call_options,
-            &output,
-            schema_dialect,
-            prepare_step.as_ref(),
-        )?;
-        model = Arc::clone(&prepared.model);
-        last_dialect = prepared.dialect;
-        last_wire_schema = prepared.wire_schema;
-        last_request = Some(prepared.request.clone());
-        last_call_options = prepared.call_options.clone();
+    fn timeouts(&self) -> Option<RunTimeouts> {
+        self.budget().map(RunBudget::timeouts)
+    }
 
+    fn hard_step_cap(&self) -> u32 {
+        let cap = self.stop_when.hard_step_cap();
+        self.budget()
+            .map_or(cap, |budget| cap.min(budget.max_model_steps()))
+    }
+
+    fn start(&mut self) -> Result<Cancellation, Error> {
+        let options = std::mem::take(&mut self.call_options)
+            .resolve_deadline()
+            .map_err(Error::from)?;
+        let cancellation = options.cancellation().child();
+        let mut options = options.with_cancellation(cancellation.clone());
+        if let Some(budget) = self.budget() {
+            let deadline = budget.deadline_from(Instant::now(), options.deadline());
+            options = options.with_deadline(deadline);
+        }
+        self.call_options = options;
+        Ok(cancellation)
+    }
+
+    fn prepare_step(
+        &mut self,
+        index: u32,
+        history: &mut CallHistory,
+    ) -> Result<PreparedStep, Error> {
+        if let Some(budget) = self.budget() {
+            history
+                .ledger
+                .charge_model_step(budget)
+                .map_err(budget_error)?;
+        }
+        let current_target = ModelTarget::from_model(self.model.as_ref());
+        let overrides = self
+            .prepare_step
+            .as_ref()
+            .map_or_else(PrepareStepResult::new, |hook| {
+                hook(&PrepareStepContext {
+                    step_index: index,
+                    messages: &history.messages,
+                    steps: &history.steps,
+                    model_target: &current_target,
+                })
+            });
+        let model = overrides.model.unwrap_or_else(|| Arc::clone(&self.model));
+        let mut control = StepControl::new(&self.call_options, overrides.call_options)?;
+        if let Some(tool_loop) = &self.agent_loop {
+            control.options = tool_loop.runtime().prepare_options(
+                model.as_ref(),
+                tool_loop.step_options(),
+                control.options,
+            )?;
+        }
+
+        let mut messages = overrides
+            .messages
+            .unwrap_or_else(|| history.messages.clone());
+        if let Some(system) = overrides.system {
+            if let Some(first) = messages
+                .first_mut()
+                .filter(|message| message.role() == MessageRole::System)
+            {
+                *first = Message::system(system);
+            } else {
+                messages.insert(0, Message::system(system));
+            }
+        }
+        let mut request = LanguageRequest::new(messages);
+        request.generation = self.request.generation.clone();
+        request.tool_choice = overrides
+            .tool_choice
+            .or_else(|| self.request.tool_choice.clone());
+        if control.options.tools_disabled() {
+            request.tool_choice = None;
+        }
+        let suppressed =
+            control.options.tools_disabled() || request.tool_choice == Some(ToolChoice::None);
+        let filter = overrides
+            .active_tools
+            .map(|names| names.into_iter().collect::<BTreeSet<_>>());
+        let allowed = |name: &str| filter.as_ref().is_none_or(|names| names.contains(name));
+        let active_tools = if suppressed {
+            ToolSet::default()
+        } else if filter.is_some() {
+            ToolSet::from_bindings(
+                self.tools
+                    .bindings()
+                    .filter(|binding| allowed(binding.name()))
+                    .cloned(),
+            )
+            .map_err(|err| Error::configuration("invalid active tool set").with_source(err))?
+        } else {
+            self.tools.clone()
+        };
+        if !suppressed {
+            request.tools.extend(
+                self.request
+                    .tools
+                    .iter()
+                    .filter(|spec| allowed(spec.name()))
+                    .cloned(),
+            );
+            request.tools.extend_from_slice(active_tools.specs());
+        }
+
+        let dialect = self
+            .schema_dialect
+            .unwrap_or_else(|| SchemaDialect::for_model(model.descriptor()));
+        let wire_schema = match self.output.prepare_wire(dialect)? {
+            Some((spec, schema)) => {
+                request.structured_output = Some(spec);
+                Some(schema)
+            }
+            None => {
+                request.structured_output = self.request.structured_output.clone();
+                None
+            }
+        };
+        crate::call::validate_request(&request)?;
+        let target = ModelTarget::from_model(model.as_ref());
+        self.model = Arc::clone(&model);
+        Ok(PreparedStep {
+            index,
+            model,
+            request,
+            control,
+            wire_schema,
+            active_tools,
+            target,
+        })
+    }
+
+    async fn complete_step(
+        &self,
+        step: &PreparedStep,
+        history: &mut CallHistory,
+        response: LanguageResponse,
+        usage: Usage,
+    ) -> Result<bool, Error> {
+        if let Some(budget) = self.budget() {
+            history
+                .ledger
+                .charge_usage(&usage, budget)
+                .map_err(budget_error)?;
+        }
+        let calls = extract_local_tool_calls(&response);
+        let summary = StepSummary {
+            step_index: step.index,
+            steps_completed: step.index + 1,
+            has_tool_calls: !calls.is_empty(),
+            tool_calls: calls.iter().map(|call| call.name().to_owned()).collect(),
+            finish_reason: response.termination().clone(),
+        };
+        let policy = self.agent_loop.as_ref().map(ToolLoop::outcome_policy);
+        let results =
+            if !calls.is_empty() && !self.tools.is_empty() && permits_local_tools(&response) {
+                execute_local_tool_batch(
+                    step,
+                    calls,
+                    self.approval_decider.as_ref(),
+                    BatchDispatch {
+                        control: &step.control,
+                        budget: self.budget(),
+                        ledger: &mut history.ledger,
+                        policy,
+                    },
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+        let continue_loop = !results.is_empty()
+            && !results
+                .iter()
+                .any(|result| stops_on_outcome(policy, &result.outcome));
+        let record = StepRecord::new(step.index, step.target.clone(), response, results);
+        if let Some(hook) = &self.on_step_finish {
+            hook(&record);
+        }
+        history.record(record, usage);
+        Ok(continue_loop && !self.stop_when.should_stop(&summary))
+    }
+}
+
+#[derive(Default)]
+struct CallHistory {
+    messages: Vec<Message>,
+    steps: Vec<StepRecord>,
+    total_usage: Option<Usage>,
+    ledger: BudgetLedger,
+}
+
+impl CallHistory {
+    fn record(&mut self, step: StepRecord, usage: Usage) {
+        if let Some(assistant) = step.response().project_assistant_history().into_message() {
+            self.messages.push(assistant);
+        }
+        self.messages.extend(
+            step.tool_results()
+                .iter()
+                .cloned()
+                .map(Message::tool_result),
+        );
+        self.total_usage = Some(match &self.total_usage {
+            Some(total) => total.checked_add(&usage),
+            None => usage,
+        });
+        self.steps.push(step);
+    }
+}
+
+async fn execute_generate<O>(
+    mut resolved: ResolvedCall<O>,
+) -> Result<GenerateTextResult<O>, Error> {
+    resolved.start()?;
+    let mut history = CallHistory {
+        messages: std::mem::take(&mut resolved.request.messages),
+        ..CallHistory::default()
+    };
+    let timeouts = resolved.timeouts();
+    let cap = resolved.hard_step_cap();
+    let mut index = 0;
+    let repair_seed = loop {
+        let prepared = resolved.prepare_step(index, &mut history)?;
         let span = tracing::info_span!(
             "siumai.generate_step",
-            step = step_index,
+            step = index,
             provider = %prepared.target.provider(),
             model = %prepared.target.model(),
         );
-        let response = model
-            .generate(prepared.request, prepared.call_options)
-            .instrument(span)
-            .await
-            .map_err(Error::from)?;
-
-        accumulate_step_usage(&mut total_usage, response.usage());
-
-        let local_calls = extract_local_tool_calls(&response);
-        let tool_call_names: Vec<String> = local_calls
-            .iter()
-            .map(|call| call.name().to_string())
-            .collect();
-
-        let executed_results = if !local_calls.is_empty() && !tools.is_empty() {
-            execute_local_tool_batch(
-                step_index,
-                &prepared.target,
-                &tools,
-                &local_calls,
-                &approval_decider,
-                call_options.cancellation(),
+        let deadline = timeout_deadline(timeouts.map(RunTimeouts::model_step));
+        let response = prepared
+            .control
+            .wait(
+                deadline,
+                prepared
+                    .model
+                    .generate(
+                        prepared.request.clone(),
+                        prepared.control.model_options(deadline),
+                    )
+                    .instrument(span),
             )
             .await?
-        } else {
-            Vec::new()
-        };
-
-        let record = StepRecord::new(
-            step_index,
-            prepared.target,
-            response.clone(),
-            executed_results.clone(),
-        );
-        if let Some(hook) = &on_step_finish {
-            hook(&record);
+            .map_err(Error::from)?;
+        let usage = response.usage().clone();
+        if !resolved
+            .complete_step(&prepared, &mut history, response, usage)
+            .await?
+            || index + 1 >= cap
+        {
+            break prepared.into_repair_seed();
         }
-        steps.push(record);
-
-        if let Some(assistant_msg) = response.project_assistant_history().into_message() {
-            messages.push(assistant_msg);
-        }
-        for result in &executed_results {
-            messages.push(Message::tool_result(result.clone()));
-        }
-
-        let summary = StepSummary {
-            step_index,
-            steps_completed: step_index + 1,
-            has_tool_calls: !tool_call_names.is_empty(),
-            tool_calls: tool_call_names,
-            finish_reason: response.termination().clone(),
-        };
-        final_response = Some(response);
-
-        if executed_results.is_empty() || stop_when.should_stop(&summary) {
-            break;
-        }
-    }
-
-    let response = final_response.ok_or_else(Error::unexpected_eof)?;
-    let repair_seed = last_request.map(|base_request| RepairSeed {
-        model,
-        base_request,
-        call_options: last_call_options,
-        dialect: last_dialect,
-    });
-
+        index += 1;
+    };
     finalize_result(
-        &output,
-        response,
-        last_wire_schema.as_ref(),
-        repair_seed,
-        steps,
-        messages,
-        total_usage,
+        &resolved.output,
+        CompletedCall {
+            history,
+            repair_seed,
+        },
+        resolved.budget(),
     )
     .await
 }
 
 async fn establish_stream_text<O: Send + 'static>(
-    resolved: ResolvedCall<O>,
+    mut resolved: ResolvedCall<O>,
 ) -> Result<StreamText<O>, Error> {
-    let ResolvedCall {
-        mut model,
-        mut messages,
-        generation,
-        tools,
-        tool_choice,
-        output,
-        schema_dialect,
-        stop_when,
-        prepare_step,
-        call_options,
-        approval_decider,
-        on_step_finish,
-    } = resolved;
+    let cancellation = resolved.start()?;
+    let mut history = CallHistory {
+        messages: std::mem::take(&mut resolved.request.messages),
+        ..CallHistory::default()
+    };
+    let mut prepared = resolved.prepare_step(0, &mut history)?;
+    let timeouts = resolved.timeouts();
+    let mut established = prepared.establish_stream(timeouts).await?;
+    let output = resolved.output.clone();
+    let cap = resolved.hard_step_cap();
+    let budget = resolved.budget().cloned();
 
-    let cancellation = call_options.cancellation().child();
-    let step_call_options = call_options.with_cancellation(cancellation.clone());
-
-    // Establish step 0 eagerly so auth/config/handshake errors surface as outer Result::Err.
-    let step0 = prepare_step_for_execution(
-        0,
-        &model,
-        &messages,
-        &[],
-        &generation,
-        &tools,
-        tool_choice.as_ref(),
-        &step_call_options,
-        &output,
-        schema_dialect,
-        prepare_step.as_ref(),
-    )?;
-    model = Arc::clone(&step0.model);
-    let initial_wire_schema = step0.wire_schema.clone();
-    let first_stream = model
-        .stream(step0.request.clone(), step0.call_options.clone())
-        .await?;
-
-    let output_for_loop = output.clone();
-    let hard_cap = stop_when.hard_step_cap();
-    let loop_cancellation = cancellation.clone();
-
-    let inner_stream = stream! {
-        let mut steps_history: Vec<StepRecord> = Vec::new();
-        let mut current_step_index: u32 = 0;
-        let mut current_prepared = step0;
-        let mut current_stream: Option<LanguageStream> = Some(first_stream);
-
+    let inner = async_stream::try_stream! {
         loop {
-            let target = current_prepared.target.clone();
-            yield InternalStreamItem::Part(StreamPart::StepStart {
-                step_index: current_step_index,
-                target: target.clone(),
-            });
+            let mut lang_stream = established;
+            let mut usage = CallUsageReconciler::default();
+            yield InternalStreamItem::StepStart {
+                step_index: prepared.index,
+                target: prepared.target.clone(),
+                wire_schema: prepared.wire_schema.clone(),
+            };
 
-            let mut lang_stream = match current_stream.take() {
-                Some(s) => s,
-                None => {
-                    match current_prepared
-                        .model
-                        .stream(
-                            current_prepared.request.clone(),
-                            current_prepared.call_options.clone(),
-                        )
-                        .await
-                    {
-                        Ok(s) => s,
-                        Err(err) => {
-                            yield InternalStreamItem::Failed(err);
-                            return;
+            let response = loop {
+                let event = lang_stream.next().await.ok_or_else(Error::unexpected_eof)?;
+                let part = match event {
+                    LanguageStreamEvent::Started { id, model } => StreamPart::Started { id, model },
+                    LanguageStreamEvent::TextStart { id } => StreamPart::TextStart { id },
+                    LanguageStreamEvent::TextDelta { id, delta } => StreamPart::TextDelta { id, delta },
+                    LanguageStreamEvent::TextEnd { id } => StreamPart::TextEnd { id },
+                    LanguageStreamEvent::ReasoningStart { id } => StreamPart::ReasoningStart { id },
+                    LanguageStreamEvent::ReasoningDelta { id, delta } => StreamPart::ReasoningDelta { id, delta },
+                    LanguageStreamEvent::ReasoningEnd { id } => StreamPart::ReasoningEnd { id },
+                    LanguageStreamEvent::ToolInputStart { id, name, owner } => StreamPart::ToolInputStart { id, name, owner },
+                    LanguageStreamEvent::ToolInputDelta { id, delta } => StreamPart::ToolInputDelta { id, delta },
+                    LanguageStreamEvent::ToolCall(call) => StreamPart::ToolCall(call),
+                    LanguageStreamEvent::ToolResult(result) => StreamPart::ToolResult(result),
+                    LanguageStreamEvent::Citation(citation) => StreamPart::Citation(citation),
+                    LanguageStreamEvent::Refusal { reason } => StreamPart::Refusal { reason },
+                    LanguageStreamEvent::ProviderDeferred { id, state } => StreamPart::ProviderDeferred { id, state },
+                    LanguageStreamEvent::ProviderOpaque(item) => StreamPart::ProviderOpaque(item),
+                    LanguageStreamEvent::Usage(update) => {
+                        usage.observe(&update);
+                        StreamPart::Usage(update)
+                    }
+                    LanguageStreamEvent::Terminal(terminal) => match terminal {
+                        StreamTerminal::Completed { response } => break *response,
+                        StreamTerminal::Failed { error, partial } => {
+                            Err(attach_partial(error, partial))?
                         }
-                    }
-                }
-            };
-
-            let mut step_response: Option<LanguageResponse> = None;
-            while let Some(event) = lang_stream.next().await {
-                match event {
-                    LanguageStreamEvent::TextStart { id } => {
-                        yield InternalStreamItem::Part(StreamPart::TextStart { id });
-                    }
-                    LanguageStreamEvent::TextDelta { id, delta } => {
-                        yield InternalStreamItem::Part(StreamPart::TextDelta { id, delta });
-                    }
-                    LanguageStreamEvent::TextEnd { id } => {
-                        yield InternalStreamItem::Part(StreamPart::TextEnd { id });
-                    }
-                    LanguageStreamEvent::ReasoningStart { id } => {
-                        yield InternalStreamItem::Part(StreamPart::ReasoningStart { id });
-                    }
-                    LanguageStreamEvent::ReasoningDelta { id, delta } => {
-                        yield InternalStreamItem::Part(StreamPart::ReasoningDelta { id, delta });
-                    }
-                    LanguageStreamEvent::ReasoningEnd { id } => {
-                        yield InternalStreamItem::Part(StreamPart::ReasoningEnd { id });
-                    }
-                    LanguageStreamEvent::ToolInputStart { id, name, owner } => {
-                        yield InternalStreamItem::Part(StreamPart::ToolInputStart { id, name, owner });
-                    }
-                    LanguageStreamEvent::ToolInputDelta { id, delta } => {
-                        yield InternalStreamItem::Part(StreamPart::ToolInputDelta { id, delta });
-                    }
-                    LanguageStreamEvent::ToolCall(call) => {
-                        yield InternalStreamItem::Part(StreamPart::ToolCall(call));
-                    }
-                    LanguageStreamEvent::ToolResult(result) => {
-                        yield InternalStreamItem::Part(StreamPart::ToolResult(result));
-                    }
-                    LanguageStreamEvent::Citation(citation) => {
-                        yield InternalStreamItem::Part(StreamPart::Citation(citation));
-                    }
-                    LanguageStreamEvent::Usage(usage) => {
-                        yield InternalStreamItem::Part(StreamPart::Usage(usage));
-                    }
-                    LanguageStreamEvent::Terminal(terminal) => {
-                        match terminal {
-                            StreamTerminal::Completed { response } => {
-                                step_response = Some(*response);
-                            }
-                            StreamTerminal::Failed { error, partial } => {
-                                let err = match partial {
-                                    Some(p) => error.with_partial(p),
-                                    None => error,
-                                };
-                                yield InternalStreamItem::Failed(err);
-                                return;
-                            }
-                            StreamTerminal::Cancelled { reason, partial } => {
-                                let mut err = Error::cancelled("language stream cancelled")
-                                    .with_source(std::io::Error::other(reason));
-                                if let Some(p) = partial {
-                                    err = err.with_partial(p);
-                                }
-                                yield InternalStreamItem::Failed(err);
-                                return;
-                            }
-                            _ => {
-                                yield InternalStreamItem::Failed(Error::unexpected_eof());
-                                return;
-                            }
+                        StreamTerminal::Cancelled { reason, partial } => {
+                            let error = Error::cancelled("language stream cancelled")
+                                .with_source(std::io::Error::other(reason));
+                            Err(attach_partial(error, partial))?
                         }
-                    }
-                    _ => {}
-                }
-            }
-
-            let Some(response) = step_response else {
-                yield InternalStreamItem::Failed(Error::unexpected_eof());
-                return;
+                        _ => Err(Error::unexpected_eof())?,
+                    },
+                    _ => continue,
+                };
+                yield InternalStreamItem::Part(part);
             };
+            drop(lang_stream);
 
-            let local_calls = extract_local_tool_calls(&response);
-            let tool_call_names: Vec<String> = local_calls
-                .iter()
-                .map(|call| call.name().to_string())
-                .collect();
-
-            let executed_results = if !local_calls.is_empty() && !tools.is_empty() {
-                match execute_local_tool_batch(
-                    current_step_index,
-                    &target,
-                    &tools,
-                    &local_calls,
-                    &approval_decider,
-                    &loop_cancellation,
-                )
-                .await
-                {
-                    Ok(results) => results,
-                    Err(err) => {
-                        yield InternalStreamItem::Failed(err);
-                        return;
-                    }
-                }
-            } else {
-                Vec::new()
-            };
-
-            for result in &executed_results {
+            let usage = usage.settle(Some(response.usage()));
+            let continue_loop = resolved.complete_step(&prepared, &mut history, response, usage).await?;
+            let record = history.steps.last().ok_or_else(Error::unexpected_eof)?;
+            for result in record.tool_results() {
                 yield InternalStreamItem::Part(StreamPart::ToolResult(result.clone()));
             }
-
-            let record = StepRecord::new(
-                current_step_index,
-                target,
-                response.clone(),
-                executed_results.clone(),
-            );
-            if let Some(hook) = &on_step_finish {
-                hook(&record);
+            let index = prepared.index;
+            yield InternalStreamItem::Part(StreamPart::StepFinish {
+                step_index: index,
+                record: Box::new(record.clone()),
+            });
+            if !continue_loop || index + 1 >= cap {
+                let repair_seed = prepared.into_repair_seed();
+                yield InternalStreamItem::Finished(Box::new(CompletedCall { history, repair_seed }));
+                break;
             }
-            steps_history.push(record.clone());
-
-            yield InternalStreamItem::StepCompleted {
-                record: Box::new(record),
-                wire_schema: current_prepared.wire_schema.clone(),
-            };
-
-            if let Some(assistant_msg) = response.project_assistant_history().into_message() {
-                messages.push(assistant_msg);
-            }
-            for result in &executed_results {
-                messages.push(Message::tool_result(result.clone()));
-            }
-
-            let summary = StepSummary {
-                step_index: current_step_index,
-                steps_completed: current_step_index + 1,
-                has_tool_calls: !tool_call_names.is_empty(),
-                tool_calls: tool_call_names,
-                finish_reason: response.termination().clone(),
-            };
-
-            if executed_results.is_empty()
-                || stop_when.should_stop(&summary)
-                || current_step_index + 1 >= hard_cap
-            {
-                let repair_seed = Some(Box::new(RepairSeed {
-                    model: Arc::clone(&current_prepared.model),
-                    base_request: current_prepared.request,
-                    call_options: current_prepared.call_options,
-                    dialect: current_prepared.dialect,
-                }));
-                yield InternalStreamItem::Finished {
-                    messages,
-                    repair_seed,
-                };
-                return;
-            }
-
-            current_step_index += 1;
-            let next_model = Arc::clone(&current_prepared.model);
-            match prepare_step_for_execution(
-                current_step_index,
-                &next_model,
-                &messages,
-                &steps_history,
-                &generation,
-                &tools,
-                tool_choice.as_ref(),
-                &step_call_options,
-                &output_for_loop,
-                schema_dialect,
-                prepare_step.as_ref(),
-            ) {
-                Ok(next) => {
-                    current_prepared = next;
-                }
-                Err(err) => {
-                    yield InternalStreamItem::Failed(err);
-                    return;
-                }
-            }
+            prepared = resolved.prepare_step(index + 1, &mut history)?;
+            established = prepared.establish_stream(timeouts).await?;
         }
     };
 
     Ok(StreamText {
-        inner: Box::pin(inner_stream),
+        inner: Box::pin(inner.map(|item| item.unwrap_or_else(InternalStreamItem::Failed))),
         cancellation,
         output,
-        last_wire_schema: initial_wire_schema,
-        steps: Vec::new(),
-        messages: Vec::new(),
-        total_usage: Usage::default(),
-        final_response: None,
+        last_wire_schema: None,
+        steps_completed: 0,
         terminal_error: None,
-        terminal_error_emitted: false,
-        repair_seed: None,
+        completed: None,
+        budget,
         done: false,
     })
 }
 
+fn attach_partial(mut error: Error, partial: Option<siumai_core::PartialLanguageOutput>) -> Error {
+    if error.partial().is_none()
+        && let Some(partial) = partial
+    {
+        error = error.with_partial(partial);
+    }
+    error
+}
+
+struct CompletedCall {
+    history: CallHistory,
+    repair_seed: RepairSeed,
+}
+
 async fn finalize_result<O>(
     output: &OutputMode<O>,
-    mut response: LanguageResponse,
-    wire_schema: Option<&PreparedWireSchema>,
-    repair_seed: Option<RepairSeed>,
-    mut steps: Vec<StepRecord>,
-    mut messages: Vec<Message>,
-    mut total_usage: Usage,
+    completed: CompletedCall,
+    budget: Option<&RunBudget>,
 ) -> Result<GenerateTextResult<O>, Error> {
+    let CompletedCall {
+        mut history,
+        repair_seed: seed,
+    } = completed;
+    let last_step = history.steps.last().ok_or_else(Error::unexpected_eof)?;
+    let mut response = last_step.response().clone();
     let mut was_repaired = false;
-
-    let decoded = match output.decode_response(&response, wire_schema) {
+    let decoded = match output.decode_response(&response, seed.wire_schema.as_ref()) {
         Ok(value) => value,
-        Err(initial_err) => {
-            if output.is_structured()
-                && output.repair_policy() == RepairPolicy::OneAttempt
-                && initial_err.is_repairable()
-            {
-                if let Some(seed) = repair_seed {
-                    // Build a strictly tool-free repair request so write tools NEVER re-execute.
-                    let mut repair_messages = messages.clone();
-                    repair_messages.push(Message::text(MessageRole::User, REPAIR_INSTRUCTION));
-
-                    let (wire_spec, repair_wire_schema) = match output.prepare_wire(seed.dialect)? {
-                        Some((spec, prepared)) => (Some(spec), Some(prepared)),
-                        None => (None, None),
-                    };
-
-                    let mut repair_request = LanguageRequest::new(repair_messages);
-                    repair_request.generation = seed.base_request.generation;
-                    repair_request.tools = Vec::new();
-                    repair_request.tool_choice = None;
-                    repair_request.structured_output = wire_spec;
-
-                    let repair_response = seed
-                        .model
-                        .generate(repair_request, seed.call_options)
-                        .await
-                        .map_err(Error::from)?;
-
-                    accumulate_step_usage(&mut total_usage, repair_response.usage());
-                    let next_index = steps
-                        .last()
-                        .map_or(0, |record| record.index().saturating_add(1));
-                    let repair_target = ModelTarget::from_model(seed.model.as_ref());
-                    steps.push(StepRecord::new(
-                        next_index,
-                        repair_target,
-                        repair_response.clone(),
-                        Vec::new(),
-                    ));
-                    if let Some(assistant_msg) =
-                        repair_response.project_assistant_history().into_message()
-                    {
-                        messages.push(assistant_msg);
-                    }
-                    response = repair_response;
-                    was_repaired = true;
-
-                    output
-                        .decode_response(&response, repair_wire_schema.as_ref())
-                        .map_err(DecodeOutcomeError::into_error)?
-                } else {
-                    return Err(initial_err.into_error());
-                }
-            } else {
-                return Err(initial_err.into_error());
+        Err(initial_err)
+            if output.repair_policy() == RepairPolicy::OneAttempt
+                && initial_err.is_repairable() =>
+        {
+            if !seed.model.supports_tool_suppression() {
+                return Err(Error::unsupported(
+                    "structured-output repair requires a model that enforces tool suppression",
+                ));
             }
+            if let Some(budget) = budget {
+                history
+                    .ledger
+                    .charge_model_step(budget)
+                    .map_err(budget_error)?;
+            }
+
+            let mut repair_request = seed.base_request;
+            if let Some(assistant) = response.project_assistant_history().into_message() {
+                repair_request.messages.push(assistant);
+            }
+            repair_request
+                .messages
+                .push(Message::text(MessageRole::User, REPAIR_INSTRUCTION));
+            repair_request.tools.clear();
+            repair_request.tool_choice = None;
+            let deadline = timeout_deadline(budget.map(|budget| budget.timeouts().model_step()));
+            let repair_call_options = seed
+                .control
+                .model_options(deadline)
+                .with_tools_disabled(true);
+            response = seed
+                .control
+                .wait(
+                    deadline,
+                    seed.model.generate(repair_request, repair_call_options),
+                )
+                .await?
+                .map_err(Error::from)?;
+
+            let usage = response.usage().clone();
+            if let Some(budget) = budget {
+                history
+                    .ledger
+                    .charge_usage(&usage, budget)
+                    .map_err(budget_error)?;
+            }
+            history.record(
+                StepRecord::new(
+                    last_step.index().saturating_add(1),
+                    ModelTarget::from_model(seed.model.as_ref()),
+                    response.clone(),
+                    Vec::new(),
+                ),
+                usage,
+            );
+            was_repaired = true;
+            output
+                .decode_response(&response, seed.wire_schema.as_ref())
+                .map_err(DecodeOutcomeError::into_error)?
         }
+        Err(error) => return Err(error.into_error()),
     };
 
-    let text = response.output_text().unwrap_or_default();
-    let reasoning = extract_reasoning_text(&response);
-    let finish_reason = response.termination().clone();
-
     Ok(GenerateTextResult {
-        text,
+        text: response.output_text().unwrap_or_default(),
         output: decoded,
-        reasoning,
-        steps,
+        reasoning: extract_reasoning_text(&response),
+        steps: history.steps,
+        messages: history.messages,
+        total_usage: history.total_usage.unwrap_or_default(),
+        finish_reason: response.termination().clone(),
         response,
-        messages,
-        total_usage,
-        finish_reason,
         was_repaired,
     })
 }
@@ -2100,88 +2269,80 @@ fn extract_reasoning_text(response: &LanguageResponse) -> Option<String> {
 }
 
 async fn execute_local_tool_batch(
-    step_index: u32,
-    target: &ModelTarget,
-    tools: &ToolSet,
-    calls: &[ToolCall],
-    approval_decider: &Arc<dyn ApprovalDecider>,
-    cancellation: &Cancellation,
+    step: &PreparedStep,
+    calls: Vec<ToolCall>,
+    approval_decider: &dyn ApprovalDecider,
+    mut dispatch: BatchDispatch<'_>,
 ) -> Result<Vec<ToolResult>, Error> {
-    if cancellation.is_cancelled() {
-        return Err(Error::cancelled("tool batch cancelled before dispatch"));
+    step.control.wait(None, async {}).await?;
+    let mut ids = BTreeSet::new();
+    if calls.iter().any(|call| !ids.insert(call.id())) {
+        return Err(Error::tool(
+            "completed model step contains duplicate local tool call identifiers",
+        ));
     }
 
-    let mut ordered_results: Vec<Option<ToolResult>> = vec![None; calls.len()];
-    let mut parallel_batch = Vec::new();
-    let mut sequential_batch = Vec::new();
-
-    for (ordinal, call) in calls.iter().enumerate() {
-        let request = match tools.resolve(call.clone()) {
-            Ok(req) => req,
-            Err(ToolExecutionError::InvalidArguments { message, .. }) => {
-                ordered_results[ordinal] = Some(ToolResult {
-                    call_id: call.id().to_string(),
-                    name: call.name().to_string(),
-                    outcome: ToolOutcome::ExecutionFailed {
-                        message,
-                        retryable: false,
-                        details: None,
-                    },
-                });
-                continue;
+    // Resolve and validate the entire batch before consulting the host or dispatching a call.
+    let requests = calls
+        .into_iter()
+        .map(|call| {
+            let request = step.active_tools.resolve(call).map_err(|err| {
+                Error::tool("local tool call does not resolve to an active binding")
+                    .with_source(err)
+            })?;
+            let validated = request.into_validated().map_err(|err| {
+                Error::tool("local tool call has invalid arguments").with_source(err)
+            })?;
+            if let Some(budget) = dispatch.budget {
+                dispatch
+                    .ledger
+                    .charge_tool_call(
+                        validated.request().call().input().encoded_json_bytes(),
+                        budget,
+                    )
+                    .map_err(budget_error)?;
             }
-            Err(ToolExecutionError::UnknownLocalTool { tool, .. }) => {
-                ordered_results[ordinal] = Some(ToolResult {
-                    call_id: call.id().to_string(),
-                    name: call.name().to_string(),
-                    outcome: ToolOutcome::ExecutionFailed {
-                        message: format!("unknown tool `{tool}`"),
-                        retryable: false,
-                        details: None,
-                    },
-                });
-                continue;
+            Ok(validated)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let mut results = vec![None; requests.len()];
+    let mut authorized = VecDeque::new();
+    for (ordinal, validated) in requests.into_iter().enumerate() {
+        let request = validated.request();
+        match request.approval_policy() {
+            ApprovalPolicy::NotRequired => {
+                let permit = validated.authorize_not_required().map_err(|err| {
+                    Error::tool("failed to authorize local tool call").with_source(err)
+                })?;
+                authorized.push_back((ordinal, permit));
             }
-            Err(err) => {
-                return Err(Error::tool("failed to resolve local tool call").with_source(err));
-            }
-        };
-
-        if let Err(err) = request.validate() {
-            ordered_results[ordinal] = Some(ToolResult {
-                call_id: call.id().to_string(),
-                name: call.name().to_string(),
-                outcome: ToolOutcome::ExecutionFailed {
-                    message: err.to_string(),
-                    retryable: false,
-                    details: None,
-                },
-            });
-            continue;
-        }
-
-        let authorized = match request.approval_policy() {
-            ApprovalPolicy::NotRequired => request.authorize_not_required().map_err(|err| {
-                Error::tool("failed to authorize local tool call").with_source(err)
-            })?,
             ApprovalPolicy::Required => {
                 let approval_req =
-                    ApprovalRequest::from_frozen(step_index, ordinal, target.clone(), &request);
-                let decision = approval_decider
-                    .decide(&approval_req)
-                    .await
+                    ApprovalRequest::from_frozen(step.index, ordinal, step.target.clone(), request);
+                let decision = step
+                    .control
+                    .wait(None, async { approval_decider.decide(&approval_req).await })
+                    .await?
                     .map_err(|err| Error::tool("host approval decider failed").with_source(err))?;
                 match decision {
-                    ApprovalDecision::Approve => request.authorize_host_auto_approved(),
+                    ApprovalDecision::Approve => {
+                        authorized.push_back((ordinal, validated.authorize_host_auto_approved()));
+                    }
                     ApprovalDecision::Deny(denial) => {
-                        ordered_results[ordinal] = Some(ToolResult {
-                            call_id: call.id().to_string(),
-                            name: call.name().to_string(),
-                            outcome: ToolOutcome::Denied {
-                                reason: denial.reason().to_string(),
+                        let stop = dispatch.record(
+                            ordinal,
+                            ToolResult {
+                                call_id: request.call_id().to_owned(),
+                                name: request.name().to_owned(),
+                                outcome: ToolOutcome::Denied {
+                                    reason: denial.reason().to_owned(),
+                                },
                             },
-                        });
-                        continue;
+                            &mut results,
+                        )?;
+                        if stop {
+                            return Ok(results.into_iter().flatten().collect());
+                        }
                     }
                     ApprovalDecision::AwaitExternal => {
                         return Err(Error::unsupported(
@@ -2190,78 +2351,164 @@ async fn execute_local_tool_batch(
                     }
                 }
             }
-        };
+        }
+    }
 
-        if matches!(
-            authorized.request().concurrency(),
-            ToolConcurrency::SafeParallel { .. }
-        ) {
-            parallel_batch.push((ordinal, authorized));
+    while let Some((ordinal, permit)) = authorized.pop_front() {
+        let stop = if let Some(limit) = parallel_limit(&permit) {
+            let mut batch = VecDeque::from([(ordinal, permit, limit)]);
+            while let Some(limit) = authorized
+                .front()
+                .and_then(|(_, permit)| parallel_limit(permit))
+            {
+                if let Some((ordinal, permit)) = authorized.pop_front() {
+                    batch.push_back((ordinal, permit, limit));
+                }
+            }
+            dispatch.parallel(batch, &mut results).await?
         } else {
-            sequential_batch.push((ordinal, authorized));
+            let result = dispatch_authorized(
+                dispatch.control,
+                dispatch.tool_timeout(),
+                permit,
+                dispatch.policy.is_some(),
+            )
+            .await?;
+            dispatch.record(ordinal, result, &mut results)?
+        };
+        if stop {
+            break;
         }
     }
+    Ok(results.into_iter().flatten().collect())
+}
 
-    if !parallel_batch.is_empty() {
-        let futs = parallel_batch
-            .into_iter()
-            .map(|(ordinal, permit)| async move {
-                let result = permit.dispatch().await;
-                (ordinal, result)
-            });
-        let batch_out = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => {
-                return Err(Error::cancelled("parallel tool execution cancelled"));
+fn parallel_limit(permit: &AuthorizedToolCall) -> Option<usize> {
+    let request = permit.request();
+    match (request.effect(), request.concurrency()) {
+        (ToolEffect::ReadOnly, ToolConcurrency::SafeParallel { max_in_flight }) => {
+            Some(max_in_flight.get())
+        }
+        _ => None,
+    }
+}
+
+struct BatchDispatch<'a> {
+    control: &'a StepControl,
+    budget: Option<&'a RunBudget>,
+    ledger: &'a mut BudgetLedger,
+    policy: Option<ToolOutcomePolicy>,
+}
+
+impl BatchDispatch<'_> {
+    fn tool_timeout(&self) -> Option<Duration> {
+        self.budget.map(|budget| budget.timeouts().tool())
+    }
+
+    fn record(
+        &mut self,
+        ordinal: usize,
+        result: ToolResult,
+        results: &mut [Option<ToolResult>],
+    ) -> Result<bool, Error> {
+        if let Some(budget) = self.budget {
+            let bytes = serde_json::to_vec(&result)
+                .map_err(|err| {
+                    Error::tool("local tool result could not be measured for budget accounting")
+                        .with_source(err)
+                })?
+                .len();
+            self.ledger
+                .charge_tool_result(bytes, budget)
+                .map_err(budget_error)?;
+        }
+        let stop = stops_on_outcome(self.policy, &result.outcome);
+        results[ordinal] = Some(result);
+        Ok(stop)
+    }
+
+    async fn parallel(
+        &mut self,
+        mut pending: VecDeque<(usize, AuthorizedToolCall, usize)>,
+        results: &mut [Option<ToolResult>],
+    ) -> Result<bool, Error> {
+        let mut active = FuturesUnordered::new();
+        let mut active_by_binding = BTreeMap::<String, usize>::new();
+        let max_concurrent = self
+            .budget
+            .map_or(usize::MAX, RunBudget::max_concurrent_tools);
+        let control = self.control;
+        let timeout = self.tool_timeout();
+        let settle_errors = self.policy.is_some();
+        let mut stop = false;
+        loop {
+            while !stop && active.len() < max_concurrent {
+                let eligible = pending.iter().position(|(_, permit, limit)| {
+                    active_by_binding
+                        .get(permit.request().name())
+                        .copied()
+                        .unwrap_or(0)
+                        < *limit
+                });
+                let Some((ordinal, permit, _)) = eligible.and_then(|index| pending.remove(index))
+                else {
+                    break;
+                };
+                let name = permit.request().name().to_owned();
+                *active_by_binding.entry(name.clone()).or_default() += 1;
+                active.push(async move {
+                    (
+                        ordinal,
+                        name,
+                        dispatch_authorized(control, timeout, permit, settle_errors).await,
+                    )
+                });
             }
-            results = futures::future::join_all(futs) => results,
-        };
-        for (ordinal, res) in batch_out {
-            let tool_result =
-                res.map_err(|err| Error::tool("local tool execution failed").with_source(err))?;
-            ordered_results[ordinal] = Some(tool_result);
+            let Some((ordinal, name, result)) = active.next().await else {
+                return Ok(stop);
+            };
+            if let Some(count) = active_by_binding.get_mut(&name) {
+                *count -= 1;
+            }
+            stop |= self.record(ordinal, result?, results)?;
         }
     }
+}
 
-    for (ordinal, permit) in sequential_batch {
-        let res = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => {
-                return Err(Error::cancelled("sequential tool execution cancelled"));
+async fn dispatch_authorized(
+    control: &StepControl,
+    timeout: Option<Duration>,
+    permit: AuthorizedToolCall,
+    settle_errors: bool,
+) -> Result<ToolResult, Error> {
+    let request = settle_errors.then(|| permit.request().clone());
+    let result = control
+        .wait(timeout_deadline(timeout), permit.dispatch())
+        .await?;
+    match result {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            if let Some(request) = request
+                && (request.effect() == ToolEffect::ReadOnly
+                    || error.effect_certainty() != EffectCertainty::Indeterminate)
+            {
+                return Ok(ToolResult {
+                    call_id: request.call_id().to_owned(),
+                    name: request.name().to_owned(),
+                    outcome: crate::engine::execution_error_outcome(error),
+                });
             }
-            res = permit.dispatch() => res,
-        };
-        let tool_result =
-            res.map_err(|err| Error::tool("local tool execution failed").with_source(err))?;
-        ordered_results[ordinal] = Some(tool_result);
+            Err(Error::tool("local tool execution failed").with_source(error))
+        }
     }
-
-    Ok(ordered_results.into_iter().flatten().collect())
 }
 
-fn accumulate_step_usage(total: &mut Usage, step: &Usage) {
-    total.input_tokens = add_usage_value(total.input_tokens, step.input_tokens);
-    total.output_tokens = add_usage_value(total.output_tokens, step.output_tokens);
-    total.total_tokens = add_usage_value(total.total_tokens, step.total_tokens);
-    total.reasoning_tokens = add_usage_value(total.reasoning_tokens, step.reasoning_tokens);
-    total.cache_read_tokens = add_usage_value(total.cache_read_tokens, step.cache_read_tokens);
-    total.cache_write_tokens = add_usage_value(total.cache_write_tokens, step.cache_write_tokens);
-    total.audio_input_tokens = add_usage_value(total.audio_input_tokens, step.audio_input_tokens);
-    total.audio_output_tokens =
-        add_usage_value(total.audio_output_tokens, step.audio_output_tokens);
-    total.orchestration_tokens =
-        add_usage_value(total.orchestration_tokens, step.orchestration_tokens);
+fn stops_on_outcome(policy: Option<ToolOutcomePolicy>, outcome: &ToolOutcome) -> bool {
+    policy.is_some_and(|policy| policy.action(outcome) == ToolOutcomeAction::Stop)
 }
 
-fn add_usage_value(current: UsageValue, delta: UsageValue) -> UsageValue {
-    match (current, delta) {
-        (UsageValue::Unknown, UsageValue::Unknown) => UsageValue::Unknown,
-        (UsageValue::Unknown, UsageValue::Known(v)) => UsageValue::Known(v),
-        (UsageValue::Known(v), UsageValue::Unknown) => UsageValue::Known(v),
-        (UsageValue::Known(a), UsageValue::Known(b)) => a
-            .checked_add(b)
-            .map_or(UsageValue::Unknown, UsageValue::Known),
-    }
+fn budget_error(error: BudgetError) -> Error {
+    Error::new(ErrorKind::LimitExceeded, "agent run budget exceeded").with_source(error)
 }
 
 fn sanitize_schema_name(raw: &str) -> String {
@@ -2285,269 +2532,4 @@ fn sanitize_schema_name(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use async_trait::async_trait;
-    use serde::{Deserialize, Serialize};
-    use siumai_core::stream::established_stream;
-    use siumai_core::{
-        LanguageCallError, LanguageCompletionReason, Model, ModelDescriptor, ModelFamily, ModelId,
-        ProviderId,
-    };
-
-    use super::*;
-    use crate::typed_tool::Tool;
-
-    struct ScriptedStep {
-        response: LanguageResponse,
-        chunks: Vec<String>,
-    }
-
-    struct MockLanguageModel {
-        descriptor: ModelDescriptor,
-        steps: Mutex<VecDeque<ScriptedStep>>,
-        seen_requests: Mutex<Vec<LanguageRequest>>,
-    }
-
-    impl MockLanguageModel {
-        fn new(provider: &str, steps: Vec<ScriptedStep>) -> Self {
-            Self {
-                descriptor: ModelDescriptor::new(
-                    ProviderId::new(provider).unwrap(),
-                    ModelId::new("mock-model").unwrap(),
-                    ModelFamily::Language,
-                ),
-                steps: Mutex::new(steps.into()),
-                seen_requests: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn recorded_requests(&self) -> Vec<LanguageRequest> {
-            self.seen_requests.lock().unwrap().clone()
-        }
-    }
-
-    impl Model for MockLanguageModel {
-        fn descriptor(&self) -> &ModelDescriptor {
-            &self.descriptor
-        }
-    }
-
-    #[async_trait]
-    impl LanguageModel for MockLanguageModel {
-        async fn generate(
-            &self,
-            request: LanguageRequest,
-            _options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
-            self.seen_requests.lock().unwrap().push(request);
-            let step = self
-                .steps
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("scripted step available");
-            Ok(step.response)
-        }
-
-        async fn stream(
-            &self,
-            request: LanguageRequest,
-            options: CallOptions,
-        ) -> Result<LanguageStream, Error> {
-            self.seen_requests.lock().unwrap().push(request);
-            let step = self
-                .steps
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("scripted step available");
-            let child = options.cancellation().child();
-            Ok(established_stream(child, move |_| {
-                stream! {
-                    if !step.chunks.is_empty() {
-                        yield Ok(LanguageStreamEvent::TextStart { id: "t1".into() });
-                        for chunk in step.chunks {
-                            yield Ok(LanguageStreamEvent::TextDelta { id: "t1".into(), delta: chunk });
-                        }
-                        yield Ok(LanguageStreamEvent::TextEnd { id: "t1".into() });
-                    }
-                    yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
-                        response: Box::new(step.response),
-                    }));
-                }
-            }))
-        }
-    }
-
-    fn text_response(text: &str, input: u64, output: u64) -> LanguageResponse {
-        LanguageResponse::completed(
-            vec![ContentPart::Text {
-                text: text.to_string(),
-            }],
-            LanguageCompletionReason::Stop,
-            Usage::default()
-                .with_input_tokens(Some(input))
-                .with_output_tokens(Some(output))
-                .with_total_tokens(Some(input + output)),
-        )
-        .unwrap()
-    }
-
-    fn tool_call_response(calls: Vec<ToolCall>) -> LanguageResponse {
-        LanguageResponse::completed(
-            calls.into_iter().map(ContentPart::ToolCall).collect(),
-            LanguageCompletionReason::ToolCalls,
-            Usage::default()
-                .with_input_tokens(Some(10))
-                .with_output_tokens(Some(5))
-                .with_total_tokens(Some(15)),
-        )
-        .unwrap()
-    }
-
-    #[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
-    struct CityArg {
-        city: String,
-    }
-
-    #[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
-    struct WeatherSummary {
-        city: String,
-        temp_c: i32,
-        #[serde(default)]
-        note: Option<String>,
-    }
-
-    #[tokio::test]
-    async fn generate_text_combines_tools_and_structured_output_with_tool_free_repair() {
-        let call_count = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&call_count);
-
-        let weather_tool = Tool::typed(
-            "get_weather",
-            "Fetch weather for a city",
-            move |args: CityArg| {
-                let counter = Arc::clone(&counter);
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Ok::<_, std::convert::Infallible>(json!({
-                        "city": args.city,
-                        "temp_c": 24
-                    }))
-                }
-            },
-        )
-        .read_only();
-
-        let model = Arc::new(MockLanguageModel::new(
-            "openai",
-            vec![
-                ScriptedStep {
-                    response: tool_call_response(vec![
-                        ToolCall::new(
-                            "c1",
-                            "get_weather",
-                            json!({"city": "Tokyo"}),
-                            ExecutionOwner::Local,
-                        )
-                        .unwrap(),
-                    ]),
-                    chunks: vec![],
-                },
-                ScriptedStep {
-                    response: text_response("not json at all", 12, 4),
-                    chunks: vec![],
-                },
-                ScriptedStep {
-                    response: text_response(r#"{"city":"Tokyo","temp_c":24,"note":null}"#, 15, 8),
-                    chunks: vec![],
-                },
-            ],
-        ));
-
-        let result = generate_text(Arc::clone(&model))
-            .system("You are a weather assistant.")
-            .prompt("Summarize weather in Tokyo")
-            .tool(weather_tool)
-            .output(Output::object::<WeatherSummary>().repair_once())
-            .await
-            .expect("tool loop + repair succeeds");
-
-        assert!(result.was_repaired());
-        assert_eq!(
-            result.output,
-            WeatherSummary {
-                city: "Tokyo".into(),
-                temp_c: 24,
-                note: None,
-            }
-        );
-        assert_eq!(call_count.load(Ordering::SeqCst), 1);
-
-        let recorded = model.recorded_requests();
-        assert_eq!(recorded.len(), 3);
-        assert_eq!(recorded[0].tools.len(), 1);
-        assert!(
-            recorded[2].tools.is_empty(),
-            "repair step must clear executable tools"
-        );
-        assert_eq!(result.total_usage.total_tokens, UsageValue::Known(54));
-    }
-
-    #[tokio::test]
-    async fn stream_array_yields_incremental_elements_and_finishes_strictly() {
-        let model = Arc::new(MockLanguageModel::new(
-            "openai",
-            vec![ScriptedStep {
-                response: text_response(
-                    r#"{"elements":[{"city":"Tokyo","temp_c":24,"note":null},{"city":"Osaka","temp_c":26,"note":"sunny"}]}"#,
-                    10,
-                    20,
-                ),
-                chunks: vec![
-                    r#"{"elements":[{"city":"Tok"#.into(),
-                    r#"yo","temp_c":24,"note":null},{"city":"Osa"#.into(),
-                    r#"ka","temp_c":26,"note":"sunny"}]}"#.into(),
-                ],
-            }],
-        ));
-
-        let mut stream = stream_text(Arc::clone(&model))
-            .prompt("List two cities")
-            .output(Output::array::<WeatherSummary>())
-            .await
-            .expect("stream establishes");
-
-        let mut streamed_items = Vec::new();
-        {
-            let mut elements = Box::pin(stream.element_stream());
-            while let Some(item) = elements.next().await {
-                streamed_items.push(item.expect("valid element"));
-            }
-        }
-        assert_eq!(streamed_items.len(), 2);
-        assert_eq!(streamed_items[0].city, "Tokyo");
-        assert_eq!(streamed_items[1].city, "Osaka");
-
-        let final_res = stream.finish().await.expect("strict finish succeeds");
-        assert_eq!(final_res.output, streamed_items);
-    }
-
-    #[tokio::test]
-    async fn generate_text_is_send_and_spawnable() {
-        let model = MockLanguageModel::new(
-            "anthropic",
-            vec![ScriptedStep {
-                response: text_response("hello rust", 3, 2),
-                chunks: vec!["hello ".into(), "rust".into()],
-            }],
-        );
-        let handle = tokio::spawn(generate_text(model).prompt("hi").send());
-        let res = handle.await.unwrap().unwrap();
-        assert_eq!(res.text(), "hello rust");
-    }
-}
+mod tests;
