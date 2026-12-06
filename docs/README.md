@@ -27,6 +27,7 @@ rules below before relying on it.
 | Amazon Bedrock | [Amazon Bedrock guide](providers/amazon-bedrock.md) | Converse, InvokeModel, credential rotation, and image model lifecycle |
 | Other provider guides | [Cohere](providers/cohere.md), [DeepSeek](providers/deepseek.md), [MiniMax](providers/minimax.md) | Dated provider/API-mode and resource evidence |
 | Breaking API migration | [0.11.x to V2](migration/siumai-next.md) | Construction, family calls, runtime, and transport migration |
+| Migrating from other SDKs | [From Vercel AI SDK, rig, and async-openai](migration/from-other-sdks.md) | Side-by-side API mapping, failover, deferred tools, and gateway patterns |
 | Release process | [Releasing](releasing.md) | Current manual workflow and known release-plz restart limitation |
 
 ## Examples

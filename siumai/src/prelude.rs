@@ -1,6 +1,10 @@
 //! Common imports for the flagship Siumai surface.
 
 pub use crate::embedding::{EmbedResult, EmbeddingModelSource, embed_many, embed_text};
+pub use crate::fallback::{
+    FallbackConfigError, FallbackEvent, FallbackLanguageModel, FallbackLanguageModelBuilder,
+    FallbackObserver, FallbackPolicy,
+};
 pub use crate::middleware::{
     CacheMiddleware, DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
     GuardrailDecision, GuardrailMiddleware, InMemoryResponseCache, LanguageModelMiddleware,
@@ -26,14 +30,18 @@ pub use crate::{
     transcribe, transcription,
 };
 
+#[cfg(feature = "json-schema")]
+pub use crate::runtime::decide_typed;
 #[cfg(feature = "runtime")]
 pub use crate::runtime::{
-    Agent, AgentBuilder, Conversation, ConversationError, FinishEvent, GenerateTextCall,
-    GenerateTextResult, IntoTool, LazyModel, ModelSource, Output, OutputMode, PrepareStepContext,
-    PrepareStepResult, RepairPolicy, RunBudget, RunTimeouts, Runtime, SchemaDialect,
-    SmoothChunking, SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StopWhen,
-    StreamPart, StreamText, StreamTextCall, Tool, ToolContext, ToolOutput, generate_object,
-    generate_text, smooth_text_stream, stream_object, stream_text,
+    Agent, AgentBuilder, BatchOptions, Conversation, ConversationError, DecideCall, DecideChoice,
+    DecideResult, DeferredTool, DeferredToolSet, FinishEvent, GenerateTextCall, GenerateTextResult,
+    IntoTool, LazyModel, ModelSource, Output, OutputMode, PrepareStepContext, PrepareStepResult,
+    RepairPolicy, RunBudget, RunTimeouts, Runtime, SchemaDialect, SmoothChunking,
+    SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StopWhen, StreamPart, StreamText,
+    StreamTextCall, Tool, ToolContext, ToolOutput, ToolSearchOptions, batch_map, batch_map_bounded,
+    decide, decide_bool, generate_object, generate_text, smooth_text_stream, stream_object,
+    stream_text,
 };
 
 #[cfg(feature = "macros")]

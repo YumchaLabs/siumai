@@ -2392,6 +2392,7 @@ dependencies = [
  "serde_json",
  "siumai-core",
  "siumai-protocol-anthropic",
+ "siumai-protocol-gemini",
  "siumai-protocol-openai",
  "siumai-runtime",
  "thiserror",

@@ -85,16 +85,22 @@ supported, with `#[siumai::tool(blocking)]` for blocking synchronous work and `r
 for versioning the tool binding.
 
 Use `.output(Output::object::<T>().repair_once())` for a typed final result with one tool-free
-repair attempt. `Agent::as_tool` delegates a prompt to a specialist, and `Conversation` commits
+repair attempt. Use `decide` / `decide_bool` / `decide_typed` for classification and routing,
+`batch_map_bounded` for bounded order-preserving concurrency, and `.deferred_tool(DeferredTool::new(...))`
+to keep large tool catalogs off the wire until discovered through the built-in `search_tools` tool.
+`Agent::as_tool` delegates a prompt to a specialist, and `Conversation` commits
 canonical tool and message history after each successful turn. Stream several kinds of events
 through one `StreamText` cursor, or use SmoothStream (`smooth_text_stream`) for word, line, or
-character display chunks. See [structured output](siumai/examples/structured_and_tools.rs) and
-[offline delegation and state](siumai/examples/agent_delegation_and_state.rs).
+character display chunks. See [structured output](siumai/examples/structured_and_tools.rs),
+[offline delegation and state](siumai/examples/agent_delegation_and_state.rs), and
+[migrating from Vercel AI SDK, rig, and async-openai](docs/migration/from-other-sdks.md).
 
-## Compose middleware and test offline
+## Compose middleware, failover, and test offline
 
 Wrap a language model with `wrap_language_model(model).layer(...)` or attach a layer to a language
-selector with `.with_middleware(...)`. Layers compose in registration order, outermost first.
+selector with `.with_middleware(...)`. Layers compose in registration order, outermost first. Use
+`FallbackLanguageModel::builder(primary).fallback(secondary).build()?` for ordered cross-provider
+failover on transient errors without mid-stream switching.
 
 | Use | Middleware |
 |---|---|
@@ -112,8 +118,10 @@ See the [offline middleware example](siumai/examples/middleware_and_testing.rs).
 | Downstream client | `siumai::server` projection |
 |---|---|
 | Vercel AI SDK `useChat` | UI Message Stream Protocol v1 with `x-vercel-ai-ui-message-stream: v1`. It carries `tool-approval-request`, `tool-approval-response`, and `abort` chunks. Decode submitted approval decisions from UI history with `extract_ui_approval_decisions` and authorize them in the host. |
-| OpenAI Chat Completions | SSE for `/v1/chat/completions` through `into_openai_chat_sse_response`. |
-| Anthropic Messages | JSON and SSE for `/v1/messages` through the `anthropic-sse` adapter and its Axum response helpers. |
+| OpenAI Chat Completions | Inbound decoding, JSON, and SSE for `/v1/chat/completions` (`decode_openai_chat_request`, `into_openai_chat_json_response`, `into_openai_chat_sse_response`). |
+| OpenAI Responses | Inbound decoding, JSON, and SSE for `/v1/responses` (`decode_openai_responses_request`, `into_openai_responses_json_response`, `into_openai_responses_sse_response`). |
+| Anthropic Messages | Inbound decoding, JSON, and SSE for `/v1/messages` (`decode_anthropic_messages_request`, strict and `MessagesProjectionMode::CrossProtocol` JSON/SSE helpers). |
+| Gemini GenerateContent | Inbound decoding, JSON, and SSE for `:generateContent` / `:streamGenerateContent?alt=sse` (`decode_gemini_generate_content_request`, `into_gemini_json_response`, `into_gemini_sse_response`). |
 
 The [Axum gateway example](siumai/examples/anthropic_and_ui_approval_gateway.rs) runs both the
 Anthropic and UI routes with an offline model. See the [public API guide](docs/architecture/public-api.md#server-and-mcp-integrations).

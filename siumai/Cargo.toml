@@ -60,7 +60,7 @@ macros = ["runtime", "dep:siumai-macros"]
 registry = ["dep:siumai-registry"]
 transport = ["dep:siumai-transport"]
 mcp = ["runtime", "transport", "dep:siumai-mcp"]
-server = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/ui-stream", "siumai-server/openai-sse", "siumai-server/anthropic-sse"]
+server = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/ui-stream", "siumai-server/openai-sse", "siumai-server/openai-responses-sse", "siumai-server/anthropic-sse", "siumai-server/gemini-sse"]
 
 # Flagship native providers
 openai = ["dep:siumai-provider-openai", "transport"]
@@ -138,6 +138,10 @@ all-providers = [
 [[test]]
 name = "facade_v2_contract"
 path = "tests/facade_v2_contract.rs"
+
+[[test]]
+name = "live_smoke"
+path = "tests/live_smoke.rs"
 
 [[example]]
 name = "quickstart"

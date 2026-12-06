@@ -161,8 +161,10 @@ See the [middleware and SmoothStream example](https://github.com/YumchaLabs/sium
 | Downstream protocol | `siumai::server` API |
 |---|---|
 | Vercel AI SDK UI Message Stream Protocol v1 (`x-vercel-ai-ui-message-stream: v1`) | Convert `useChat` history with `convert_ui_messages_to_model_messages`. Project text or agent runs with `into_ui_message_sse_response` or `into_run_ui_message_sse_response`. |
-| OpenAI `/v1/chat/completions` SSE | `into_openai_chat_sse_response` |
-| Anthropic `/v1/messages` JSON and SSE | `into_anthropic_messages_json_response` and `into_anthropic_messages_sse_response`, provided by the server crate's `anthropic-sse` feature. |
+| OpenAI `/v1/chat/completions` | `decode_openai_chat_request`, `into_openai_chat_json_response`, `into_openai_chat_sse_response` (`openai-sse`) |
+| OpenAI `/v1/responses` | `decode_openai_responses_request`, `into_openai_responses_json_response`, `into_openai_responses_sse_response` (`openai-responses-sse`) |
+| Anthropic `/v1/messages` | `decode_anthropic_messages_request`, `into_anthropic_messages_json_response` / `into_anthropic_messages_sse_response`, and `_with_mode(..., MessagesProjectionMode::CrossProtocol)` (`anthropic-sse`) |
+| Gemini GenerateContent | `decode_gemini_generate_content_request`, `into_gemini_json_response`, `into_gemini_sse_response` (`gemini-sse`) |
 
 The UI stream carries `tool-approval-request`, `tool-approval-response`, and `abort`. When the
 client submits `approval-responded` parts, `extract_ui_approval_decisions` decodes the decisions.
@@ -234,4 +236,4 @@ dynamic `BedrockCredentialSource` there when a service rotates temporary STS cre
 | Compatible presets | `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` |
 | Focused vendor features | `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs` |
 | `all-providers` | Native providers, compatible engines, compatible presets, and focused vendors. Enable the optional OpenAI sessions and application integrations separately. |
-| `server`, `mcp` | Axum and the three stream projections, or MCP stdio and Streamable HTTP. Both enable `runtime`. |
+| `server`, `mcp` | Axum and all five bidirectional protocol adapters (UI Stream v1, OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini GenerateContent), or MCP stdio and Streamable HTTP. Both enable `runtime`. |

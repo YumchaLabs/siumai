@@ -1595,3 +1595,219 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
         );
     }
 }
+
+#[tokio::test]
+async fn fallback_language_model_facade_export_fails_over_on_transient_error() {
+    use siumai::prelude::*;
+    use siumai::testing::MockLanguageModel;
+
+    let primary = MockLanguageModel::new().with_error(Error::new(
+        siumai::ErrorKind::RateLimited,
+        "primary throttled",
+    ));
+    let secondary = MockLanguageModel::new().with_text("served-by-backup");
+
+    let chain = FallbackLanguageModel::builder(primary)
+        .fallback(secondary)
+        .build()
+        .unwrap();
+
+    let response = chain
+        .generate(
+            LanguageRequest::new(vec![Message::user("ping")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("served-by-backup"));
+}
+
+#[cfg(feature = "runtime")]
+#[tokio::test]
+async fn runtime_decide_batch_and_deferred_tool_search_work_through_facade() {
+    use serde_json::json;
+    use siumai::prelude::*;
+    use siumai::testing::MockLanguageModel;
+
+    // 1. decide + decide_bool
+    let router = MockLanguageModel::new().with_json(json!("billing"));
+    let routed = decide(router)
+        .prompt("Duplicate invoice charge")
+        .choice("billing", "Payment and invoice issues")
+        .choice("support", "Technical troubleshooting")
+        .await
+        .unwrap();
+    assert_eq!(routed.value, "billing");
+
+    let gate = MockLanguageModel::new().with_json(json!("yes"));
+    let allowed = decide_bool(gate).prompt("Is this urgent?").await.unwrap();
+    assert!(allowed.value);
+
+    #[cfg(feature = "json-schema")]
+    {
+        #[derive(Debug, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+        #[serde(rename_all = "snake_case")]
+        enum Intent {
+            Billing,
+            Support,
+        }
+        let typed_model = MockLanguageModel::new().with_json(json!("support"));
+        let typed = decide_typed::<Intent>(typed_model)
+            .prompt("My app crashes on login")
+            .await
+            .unwrap();
+        assert_eq!(typed.value, Intent::Support);
+    }
+
+    // 2. batch_map_bounded
+    let echo = MockLanguageModel::echo();
+    let results = batch_map_bounded(["one", "two", "three"], 2, |prompt| {
+        generate_text(echo.clone()).prompt(prompt)
+    })
+    .await
+    .unwrap();
+    let texts: Vec<String> = results
+        .into_iter()
+        .map(|r| r.unwrap().text().to_owned())
+        .collect();
+    assert_eq!(texts, vec!["one", "two", "three"]);
+
+    // 3. DeferredTool dynamic discovery
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct InvoiceArgs {
+        id: String,
+    }
+    let invoice_tool = Tool::typed(
+        "lookup_invoice",
+        "Fetch invoice status by invoice ID",
+        |args: InvoiceArgs| async move {
+            Ok::<_, std::convert::Infallible>(json!({ "id": args.id, "status": "paid" }))
+        },
+    );
+    let model = MockLanguageModel::new()
+        .with_tool_call("search_tools", json!({ "query": "invoice" }))
+        .with_tool_call("lookup_invoice", json!({ "id": "INV-42" }))
+        .with_text("Invoice INV-42 is paid.");
+    let result = generate_text(model.clone())
+        .prompt("Check invoice INV-42")
+        .deferred_tool(DeferredTool::new(invoice_tool).with_keywords(["billing", "invoice"]))
+        .await
+        .unwrap();
+    assert_eq!(result.text(), "Invoice INV-42 is paid.");
+    let calls = model.recorded_requests();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].tools.iter().any(|t| t.name() == "search_tools"));
+    assert!(!calls[0].tools.iter().any(|t| t.name() == "lookup_invoice"));
+    assert!(calls[1].tools.iter().any(|t| t.name() == "lookup_invoice"));
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn five_protocol_server_surface_works_through_facade() {
+    use futures::StreamExt;
+    use siumai::prelude::*;
+    use siumai::server::{
+        MessagesProjectionMode, decode_anthropic_messages_request,
+        decode_gemini_generate_content_request, decode_openai_chat_request,
+        decode_openai_responses_request, encode_language_response_as_gemini_json,
+        encode_language_response_as_openai_responses_json,
+        encode_language_stream_as_anthropic_sse_with_mode, encode_language_stream_as_gemini_sse,
+        encode_language_stream_as_openai_responses_sse,
+    };
+    use siumai::testing::MockLanguageModel;
+
+    // Inbound decoding across all 4 model wire protocols
+    let chat = decode_openai_chat_request(
+        br#"{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(chat.model.as_str(), "gpt-5");
+
+    let responses =
+        decode_openai_responses_request(br#"{"model":"gpt-5","input":"hi","stream":true}"#)
+            .unwrap();
+    assert_eq!(responses.model.as_str(), "gpt-5");
+    assert!(responses.stream);
+
+    let anthropic = decode_anthropic_messages_request(
+        br#"{"model":"claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(anthropic.model.as_str(), "claude-sonnet-4-6");
+
+    let gemini = decode_gemini_generate_content_request(
+        br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+        "gemini-2.5-flash",
+        true,
+    )
+    .unwrap();
+    assert_eq!(gemini.model.as_str(), "gemini-2.5-flash");
+    assert!(gemini.stream);
+
+    // Outbound JSON and SSE across OpenAI Responses, Anthropic (CrossProtocol), and Gemini
+    let mut usage = Usage::default();
+    usage.input_tokens = siumai::UsageValue::Known(3);
+    usage.output_tokens = siumai::UsageValue::Known(2);
+    usage.total_tokens = siumai::UsageValue::Known(5);
+    let canned = || {
+        LanguageResponse::new(
+            LanguageTermination::Completed(LanguageCompletionReason::Stop),
+            vec![ContentPart::text("bridge ok")],
+            usage.clone(),
+        )
+        .unwrap()
+    };
+    let model = MockLanguageModel::new()
+        .with_response(canned())
+        .with_response(canned())
+        .with_response(canned())
+        .with_response(canned());
+    let response = model
+        .generate(responses.request.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    let resp_json = encode_language_response_as_openai_responses_json(&response, "gpt-5").unwrap();
+    assert_eq!(resp_json["status"], "completed");
+    let gem_json = encode_language_response_as_gemini_json(&response, "gemini-2.5-flash").unwrap();
+    assert_eq!(
+        gem_json["candidates"][0]["content"]["parts"][0]["text"],
+        "bridge ok"
+    );
+
+    let stream1 = model
+        .stream(responses.request.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    let resp_sse: String = encode_language_stream_as_openai_responses_sse(stream1, "gpt-5")
+        .map(|chunk| String::from_utf8_lossy(&chunk.unwrap()).into_owned())
+        .collect::<Vec<_>>()
+        .await
+        .concat();
+    assert!(resp_sse.contains("event: response.completed\n"));
+
+    let stream2 = model
+        .stream(responses.request.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    let anth_sse: String = encode_language_stream_as_anthropic_sse_with_mode(
+        stream2,
+        "claude-sonnet-4-6",
+        MessagesProjectionMode::CrossProtocol,
+    )
+    .map(|chunk| String::from_utf8_lossy(&chunk.unwrap()).into_owned())
+    .collect::<Vec<_>>()
+    .await
+    .concat();
+    assert!(anth_sse.contains("event: message_stop\n"));
+
+    let stream3 = model
+        .stream(responses.request, CallOptions::default())
+        .await
+        .unwrap();
+    let gem_sse: String = encode_language_stream_as_gemini_sse(stream3, "gemini-2.5-flash")
+        .map(|chunk| String::from_utf8_lossy(&chunk.unwrap()).into_owned())
+        .collect::<Vec<_>>()
+        .await
+        .concat();
+    assert!(gem_sse.contains("\"finishReason\":\"STOP\""));
+}
