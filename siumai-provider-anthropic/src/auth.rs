@@ -34,14 +34,19 @@ impl AnthropicCredential {
         matches!(self, Self::Unauthenticated)
     }
 
-    pub(crate) fn into_auth(self) -> Result<Arc<dyn AuthApplier>, AnthropicCredentialError> {
+    pub(crate) fn validate(&self) -> Result<(), AnthropicCredentialError> {
         match self {
-            Self::ApiKey(value) => {
-                validate_secret(value.expose_secret())?;
-                Ok(Arc::new(AnthropicApiKeyAuth { value }))
-            }
-            Self::Unauthenticated => Ok(Arc::new(NoAuth)),
+            Self::ApiKey(value) => validate_secret(value.expose_secret()),
+            Self::Unauthenticated => Ok(()),
         }
+    }
+
+    pub(crate) fn into_auth(self) -> Result<Arc<dyn AuthApplier>, AnthropicCredentialError> {
+        self.validate()?;
+        Ok(match self {
+            Self::ApiKey(value) => Arc::new(AnthropicApiKeyAuth { value }),
+            Self::Unauthenticated => Arc::new(NoAuth),
+        })
     }
 }
 

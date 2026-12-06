@@ -1,5 +1,8 @@
+use std::env::{self, VarError};
 use std::fmt;
 use std::sync::Arc;
+
+use rand::{TryRng, rngs::SysRng};
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
@@ -133,6 +136,12 @@ pub struct GeminiProvider {
 }
 
 impl GeminiProvider {
+    /// Build a Gemini provider from `GEMINI_API_KEY` or `GOOGLE_GENERATIVE_AI_API_KEY`.
+    /// See [`GeminiProviderBuilder::from_env`] for optional settings.
+    pub fn from_env() -> Result<Self, GeminiConfigError> {
+        GeminiProviderBuilder::from_env()?.build()
+    }
+
     pub fn builder(credential: GeminiCredential) -> GeminiProviderBuilder {
         GeminiProviderBuilder::new(credential)
     }
@@ -366,6 +375,56 @@ pub struct GeminiProviderBuilder {
 }
 
 impl GeminiProviderBuilder {
+    /// Load `GEMINI_API_KEY`, falling back to `GOOGLE_GENERATIVE_AI_API_KEY`, and optional
+    /// `GEMINI_BASE_URL`.
+    /// A URL override uses public HTTPS or a loopback-only grant and an instance-specific
+    /// replay domain. Blank optional settings are ignored.
+    pub fn from_env() -> Result<Self, GeminiConfigError> {
+        Self::from_env_with(|name| env::var(name))
+    }
+
+    fn from_env_with(
+        read: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<Self, GeminiConfigError> {
+        let read_optional = |name| match read(name) {
+            Ok(value) => Ok((!value.trim().is_empty()).then_some(value)),
+            Err(VarError::NotPresent) => Ok(None),
+            Err(VarError::NotUnicode(_)) => {
+                Err(GeminiConfigError::InvalidEnvironmentVariable(name))
+            }
+        };
+        let key = match read_optional("GEMINI_API_KEY")? {
+            Some(key) => key,
+            None => read_optional("GOOGLE_GENERATIVE_AI_API_KEY")?
+                .ok_or(GeminiConfigError::MissingApiKey)?,
+        };
+        let credential = GeminiCredential::api_key(key);
+        credential.validate()?;
+        let mut builder = Self::new(credential);
+        if let Some(base_url) = read_optional("GEMINI_BASE_URL")? {
+            let endpoint = match EndpointConfig::local_explicit(&base_url) {
+                Ok(endpoint)
+                    if matches!(
+                        endpoint.audience().host(),
+                        "127.0.0.1" | "localhost" | "[::1]"
+                    ) =>
+                {
+                    endpoint
+                }
+                _ => EndpointConfig::public_custom(&base_url)?,
+            };
+            builder = builder.with_endpoint(endpoint);
+            let mut bytes = [0; 16];
+            SysRng
+                .try_fill_bytes(&mut bytes)
+                .map_err(GeminiConfigError::ReplayIdentityUnavailable)?;
+            let audience =
+                ReplayDomainId::new(format!("instance-{:032x}", u128::from_be_bytes(bytes)))?;
+            builder = builder.with_replay_domain(ReplayDomain::custom(audience));
+        }
+        Ok(builder)
+    }
+
     fn new(credential: GeminiCredential) -> Self {
         let endpoint = OfficialOrigin::new(OFFICIAL_ORIGIN)
             .and_then(|origin| EndpointConfig::official(OFFICIAL_BASE_URL, origin));
@@ -502,6 +561,12 @@ impl GeminiProviderBuilder {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum GeminiConfigError {
+    #[error("GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY must be set to a non-empty API key")]
+    MissingApiKey,
+    #[error("{0} must contain valid Unicode")]
+    InvalidEnvironmentVariable(&'static str),
+    #[error("could not generate an instance replay identity")]
+    ReplayIdentityUnavailable(#[source] rand::rngs::SysError),
     #[error("Gemini API key must be non-empty and at most 16 KiB")]
     InvalidCredential,
     #[error("invalid Gemini profile: {0}")]
@@ -659,6 +724,43 @@ mod tests {
     use crate::{GEMINI_3_1_FLASH_TTS_PREVIEW, GEMINI_EMBEDDING_001, GEMINI_EMBEDDING_2};
 
     use super::*;
+
+    #[test]
+    fn environment_prefers_gemini_key_and_supports_google_key_fallback() {
+        for primary in [None, Some("  "), Some("gemini-env-key")] {
+            let builder = GeminiProviderBuilder::from_env_with(|name| match name {
+                "GEMINI_API_KEY" => primary.map(str::to_owned).ok_or(VarError::NotPresent),
+                "GOOGLE_GENERATIVE_AI_API_KEY" => Ok("google-env-key".to_owned()),
+                "GEMINI_BASE_URL" => Ok("http://localhost:1234/gemini".to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+            .unwrap();
+            let GeminiCredential::ApiKey(key) = &builder.credential else {
+                panic!("environment credential should use an API key");
+            };
+            let expected = if primary == Some("gemini-env-key") {
+                "gemini-env-key"
+            } else {
+                "google-env-key"
+            };
+            assert_eq!(key.expose_secret(), expected);
+            let provider = builder.build().unwrap();
+            let endpoint = provider.runtime.transport.endpoint();
+            assert_eq!(endpoint.expose_base_url().path(), "/gemini");
+            assert!(matches!(
+                endpoint.policy(),
+                siumai_transport::EndpointPolicy::LocalExplicit(
+                    siumai_transport::LocalNetworkGrant::Loopback
+                )
+            ));
+            let debug = format!("{provider:?}");
+            assert!(!debug.contains(expected));
+        }
+        assert!(matches!(
+            GeminiProviderBuilder::from_env_with(|_| Err(VarError::NotPresent)),
+            Err(GeminiConfigError::MissingApiKey)
+        ));
+    }
 
     #[derive(Default)]
     struct RecordingObserver {
