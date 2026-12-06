@@ -110,7 +110,7 @@ pub fn into_openai_responses_json_response(
     response: &LanguageResponse,
     model: &str,
 ) -> axum::response::Response {
-    crate::axum::openai_json_response(encode_responses_response(response, model))
+    crate::axum::openai_json_response(model, |model| encode_responses_response(response, model))
 }
 
 /// Turn a canonical stream into an Axum Responses SSE response with sanitized projection errors.

@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::marker::PhantomData;
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, Error, ErrorKind, GenerationConfig, LanguageRequest, Message, MessageRole,
@@ -15,14 +17,16 @@ use super::controls::{
     validate_safety_settings,
 };
 use super::language::{
-    ContentWire, GenerateContentThinkingConfig, GenerateContentThinkingLevel, MAX_CONTENTS,
-    MAX_PARTS_PER_CONTENT, MAX_REQUEST_BODY_BYTES, MAX_STOP_SEQUENCES, decode_media,
+    GenerateContentServiceTier, GenerateContentThinkingConfig, GenerateContentThinkingLevel,
+    MAX_CONTENTS, MAX_PARTS_PER_CONTENT, MAX_PROVIDER_METADATA_BYTES, MAX_REQUEST_BODY_BYTES,
+    MAX_STOP_SEQUENCES, decode_media, valid_bounded_text,
 };
 
 /// Maximum size of an inbound Generate Content JSON body, in bytes.
 pub const MAX_INBOUND_REQUEST_BYTES: usize = MAX_REQUEST_BODY_BYTES;
 const MAX_INBOUND_PARTS: usize = 4096;
 const MAX_INBOUND_TOOLS: usize = 128;
+const ARRAY_LIMIT: &str = "Gemini request exceeded an inbound array limit";
 
 /// Portable Generate Content request and its Gemini-specific controls.
 ///
@@ -42,6 +46,11 @@ pub struct DecodedGenerateContentRequest {
     pub media_resolution: Option<GenerateContentMediaResolution>,
     pub cached_content: Option<String>,
     pub hosted_tools: Vec<GenerateContentHostedTool>,
+    /// Explicit request logging override, including `Some(false)`.
+    pub store: Option<bool>,
+    pub service_tier: Option<GenerateContentServiceTier>,
+    /// The explicit wire mode, including `Validated` when the portable choice is `Auto`.
+    pub function_calling_mode: Option<GenerateContentFunctionCallingMode>,
 }
 
 impl fmt::Debug for DecodedGenerateContentRequest {
@@ -59,8 +68,10 @@ impl fmt::Debug for DecodedGenerateContentRequest {
 /// Decode a Generate Content request using the model and streaming mode from its route.
 ///
 /// This projects the supported request fields into one portable candidate.
-/// ProtoJSON aliases use camelCase precedence, and arguments, results, schemas,
-/// and labels retain their original keys. The serde_json parser bounds nesting.
+/// Known ProtoJSON aliases use camelCase precedence, and arguments, results,
+/// schemas, and labels retain their original keys. The parser bounds nesting
+/// and the sizes of the content, part, and tool arrays. Inbound thought
+/// signatures are rejected because this decoder cannot establish their provenance.
 /// See the [Gemini v1 discovery document](https://generativelanguage.googleapis.com/$discovery/rest?version=v1)
 /// and [ProtoJSON guide](https://protobuf.dev/programming-guides/json/), checked on 2026-12-07.
 pub fn decode_generate_content_request(
@@ -74,20 +85,32 @@ pub fn decode_generate_content_request(
     let model = ModelId::new(model).map_err(|source| {
         Error::invalid_input("Gemini request model is invalid").with_source(source)
     })?;
-    let mut value = serde_json::from_slice(body).map_err(|source| {
-        Error::invalid_input("Gemini request body is not valid bounded JSON").with_source(source)
+    let mut wire: RequestWire = serde_json::from_slice(body).map_err(|source| {
+        if source.to_string().starts_with(ARRAY_LIMIT) {
+            limit(ARRAY_LIMIT).with_source(source)
+        } else {
+            Error::invalid_input("Gemini request body is malformed").with_source(source)
+        }
     })?;
-    normalize_proto_keys(&mut value);
-    let wire: RequestWire = decode_value(value, "Gemini request body is malformed")?;
+    normalize_proto_fields(&mut wire.controls);
+    let controls: RequestControls = decode_value(
+        Value::Object(wire.controls),
+        "Gemini request controls are malformed",
+    )?;
 
-    let messages = decode_messages(wire.system_instruction, wire.contents)?;
-    let (mut tools, hosted_tools) = decode_tools(wire.tools)?;
-    let tool_choice = wire
+    let system = wire
+        .system_instruction
+        .unwrap_or(wire.system_instruction_alias);
+    let messages = decode_messages(system, wire.contents.0)?;
+    let (mut tools, hosted_tools) = decode_tools(wire.tools.0)?;
+    let function_calling = controls
         .tool_config
-        .and_then(|config| config.function_calling_config)
+        .and_then(|config| config.function_calling_config);
+    let function_calling_mode = function_calling.as_ref().and_then(|config| config.mode);
+    let tool_choice = function_calling
         .map(|config| config.into_choice(&mut tools))
         .transpose()?;
-    let mut generation = wire.generation_config.unwrap_or_default();
+    let mut generation = controls.generation_config.unwrap_or_default();
     let thinking = generation
         .thinking_config
         .map(ThinkingWire::into_config)
@@ -105,8 +128,8 @@ pub fn decode_generate_content_request(
             .with_source(source)
     })?;
 
-    validate_safety_settings(&wire.safety_settings)?;
-    if wire.cached_content.as_deref().is_some_and(|name| {
+    validate_safety_settings(&controls.safety_settings)?;
+    if controls.cached_content.as_deref().is_some_and(|name| {
         !valid_developer_cached_content_name(name) && !valid_vertex_cached_content_name(name)
     }) {
         return Err(Error::invalid_input(
@@ -119,55 +142,93 @@ pub fn decode_generate_content_request(
         stream,
         top_k,
         thinking,
-        safety_settings: wire.safety_settings,
+        safety_settings: controls.safety_settings,
         media_resolution,
-        cached_content: wire.cached_content,
+        cached_content: controls.cached_content,
         hosted_tools,
+        store: controls.store,
+        service_tier: controls.service_tier,
+        function_calling_mode,
     })
 }
 
 fn normalize_proto_keys(value: &mut Value) {
     match value {
-        Value::Object(fields) => {
-            for (key, mut value) in std::mem::take(fields) {
-                let normalized = key.split_once('_').map(|(first, rest)| {
-                    let mut normalized = String::with_capacity(key.len());
-                    normalized.push_str(first);
-                    for segment in rest.split('_') {
-                        let mut chars = segment.chars();
-                        if let Some(initial) = chars.next() {
-                            normalized.extend(initial.to_uppercase());
-                            normalized.push_str(chars.as_str());
-                        }
-                    }
-                    normalized
-                });
-                if normalized
-                    .as_ref()
-                    .is_some_and(|key| fields.contains_key(key))
-                {
-                    continue;
-                }
-                let key = normalized.unwrap_or(key);
-                if !matches!(
-                    key.as_str(),
-                    "args"
-                        | "response"
-                        | "parameters"
-                        | "parametersJsonSchema"
-                        | "responseSchema"
-                        | "responseJsonSchema"
-                        | "schema"
-                        | "labels"
-                ) {
-                    normalize_proto_keys(&mut value);
-                }
-                fields.insert(key, value);
-            }
-        }
+        Value::Object(fields) => normalize_proto_fields(fields),
         Value::Array(values) => values.iter_mut().for_each(normalize_proto_keys),
         _ => {}
     }
+}
+
+fn normalize_proto_fields(fields: &mut Map<String, Value>) {
+    for (key, mut value) in std::mem::take(fields) {
+        let key = if let Some(canonical) = proto_alias(&key) {
+            if fields.contains_key(canonical) {
+                continue;
+            }
+            canonical.to_owned()
+        } else {
+            key
+        };
+        if !matches!(
+            key.as_str(),
+            "args"
+                | "response"
+                | "parameters"
+                | "parametersJsonSchema"
+                | "responseSchema"
+                | "responseJsonSchema"
+                | "schema"
+                | "labels"
+        ) {
+            normalize_proto_keys(&mut value);
+        }
+        fields.insert(key, value);
+    }
+}
+
+fn proto_alias(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "generation_config" => "generationConfig",
+        "tool_config" => "toolConfig",
+        "cached_content" => "cachedContent",
+        "safety_settings" => "safetySettings",
+        "service_tier" => "serviceTier",
+        "inline_data" => "inlineData",
+        "file_data" => "fileData",
+        "mime_type" => "mimeType",
+        "file_uri" => "fileUri",
+        "function_call" => "functionCall",
+        "function_response" => "functionResponse",
+        "thought_signature" => "thoughtSignature",
+        "parameters_json_schema" => "parametersJsonSchema",
+        "google_search" => "googleSearch",
+        "search_types" => "searchTypes",
+        "web_search" => "webSearch",
+        "image_search" => "imageSearch",
+        "blocking_confidence" => "blockingConfidence",
+        "code_execution" => "codeExecution",
+        "url_context" => "urlContext",
+        "google_maps" => "googleMaps",
+        "enable_widget" => "enableWidget",
+        "function_calling_config" => "functionCallingConfig",
+        "allowed_function_names" => "allowedFunctionNames",
+        "max_output_tokens" => "maxOutputTokens",
+        "top_p" => "topP",
+        "top_k" => "topK",
+        "stop_sequences" => "stopSequences",
+        "candidate_count" => "candidateCount",
+        "response_mime_type" => "responseMimeType",
+        "response_json_schema" => "responseJsonSchema",
+        "response_schema" => "responseSchema",
+        "response_format" => "responseFormat",
+        "thinking_config" => "thinkingConfig",
+        "include_thoughts" => "includeThoughts",
+        "thinking_budget" => "thinkingBudget",
+        "thinking_level" => "thinkingLevel",
+        "media_resolution" => "mediaResolution",
+        _ => return None,
+    })
 }
 
 fn decode_messages(
@@ -180,21 +241,16 @@ fn decode_messages(
         ));
     }
     let system_part_count = match &system {
-        Some(SystemInstructionWire::Content(content)) => content.parts.len(),
+        Some(SystemInstructionWire::Content(content)) => content.parts.0.len(),
         Some(SystemInstructionWire::Text(_)) => 1,
         None => 0,
     };
-    if contents.len() > MAX_CONTENTS
-        || system_part_count > MAX_PARTS_PER_CONTENT
-        || contents
+    if system_part_count
+        + contents
             .iter()
-            .any(|content| content.parts.len() > MAX_PARTS_PER_CONTENT)
-        || system_part_count
-            + contents
-                .iter()
-                .map(|content| content.parts.len())
-                .sum::<usize>()
-            > MAX_INBOUND_PARTS
+            .map(|content| content.parts.0.len())
+            .sum::<usize>()
+        > MAX_INBOUND_PARTS
     {
         return Err(limit(
             "Gemini request exceeded the inbound content or part limit",
@@ -207,8 +263,9 @@ fn decode_messages(
         Some(SystemInstructionWire::Content(content)) => {
             let parts = content
                 .parts
+                .0
                 .into_iter()
-                .map(|mut part| {
+                .map(|AliasedValue(mut part)| {
                     if payload_key(&part)? != "text"
                         || part.get("thought") == Some(&Value::Bool(true))
                     {
@@ -239,13 +296,13 @@ fn decode_messages(
                 ));
             }
         };
-        if content.parts.is_empty() {
+        if content.parts.0.is_empty() {
             return Err(Error::invalid_input(
                 "Gemini request content requires parts",
             ));
         }
         let mut turn = None::<Message>;
-        for part in content.parts {
+        for AliasedValue(part) in content.parts.0 {
             let part = decode_part(part, &mut calls)?;
             let part_role = match &part {
                 ContentPart::ToolResult(_) => {
@@ -272,6 +329,19 @@ fn decode_messages(
 }
 
 fn payload_key(part: &Value) -> Result<&'static str, Error> {
+    if let Some(signature) = part.get("thoughtSignature") {
+        if !signature
+            .as_str()
+            .is_some_and(|text| valid_bounded_text(text, MAX_PROVIDER_METADATA_BYTES))
+        {
+            return Err(Error::invalid_input(
+                "Gemini request thought signature is invalid",
+            ));
+        }
+        return Err(Error::unsupported(
+            "Gemini request thought signature requires trusted replay",
+        ));
+    }
     let mut keys = [
         "text",
         "inlineData",
@@ -343,8 +413,8 @@ impl CallHistory {
         let mut explicit_ids = HashSet::new();
         for id in contents
             .iter()
-            .flat_map(|content| &content.parts)
-            .filter_map(|part| part.get("functionCall")?.get("id")?.as_str())
+            .flat_map(|content| &content.parts.0)
+            .filter_map(|AliasedValue(part)| part.get("functionCall")?.get("id")?.as_str())
         {
             if !explicit_ids.insert(id.to_owned()) {
                 return Err(Error::invalid_input(
@@ -387,7 +457,8 @@ impl CallHistory {
         let unmatched =
             || Error::invalid_input("Gemini function response has no matching unanswered call");
         let id = match result.id {
-            Some(id) => id,
+            Some(id) if self.explicit_ids.contains(&id) => id,
+            Some(_) => return Err(unmatched()),
             None => self
                 .pending_names
                 .get_mut(&result.name)
@@ -413,19 +484,23 @@ impl CallHistory {
 fn decode_tools(
     groups: Vec<ToolWire>,
 ) -> Result<(Vec<ToolSpec>, Vec<GenerateContentHostedTool>), Error> {
-    if groups.len() > MAX_INBOUND_TOOLS
-        || groups
-            .iter()
-            .map(|group| group.function_declarations.len() + group.hosted.len())
-            .sum::<usize>()
-            > MAX_INBOUND_TOOLS
-    {
-        return Err(limit("Gemini request exceeded the inbound tool limit"));
-    }
     let mut tools = Vec::new();
     let mut hosted_tools = Vec::new();
-    for group in groups {
-        for declaration in group.function_declarations {
+    for mut group in groups {
+        normalize_proto_fields(&mut group.hosted);
+        let declarations = group
+            .function_declarations
+            .or(group.function_declarations_alias)
+            .unwrap_or_default()
+            .0;
+        if tools.len() + hosted_tools.len() + declarations.len() + group.hosted.len()
+            > MAX_INBOUND_TOOLS
+        {
+            return Err(limit("Gemini request exceeded the inbound tool limit"));
+        }
+        for declaration in declarations {
+            let declaration: FunctionDeclarationWire =
+                decode_value(declaration.0, "Gemini function declaration is malformed")?;
             let schema = declaration
                 .parameters_json_schema
                 .or(declaration.parameters)
@@ -462,22 +537,132 @@ fn limit(message: &'static str) -> Error {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RequestWire {
-    contents: Vec<ContentWire>,
-    system_instruction: Option<SystemInstructionWire>,
+    contents: BoundedSequence<ContentWire, MAX_CONTENTS>,
+    // Distinguish explicit null from absence so the canonical spelling takes precedence.
+    #[serde(default, deserialize_with = "present")]
+    system_instruction: Option<Option<SystemInstructionWire>>,
+    #[serde(rename = "system_instruction")]
+    system_instruction_alias: Option<SystemInstructionWire>,
+    #[serde(default)]
+    tools: BoundedSequence<ToolWire, MAX_INBOUND_TOOLS>,
+    #[serde(flatten)]
+    controls: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestControls {
     generation_config: Option<GenerationWire>,
     tool_config: Option<ToolConfigWire>,
     cached_content: Option<String>,
-    #[serde(default)]
-    tools: Vec<ToolWire>,
+    store: Option<bool>,
+    service_tier: Option<GenerateContentServiceTier>,
     #[serde(default)]
     safety_settings: Vec<GenerateContentSafetySetting>,
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+struct ContentWire {
+    role: Option<String>,
+    #[serde(default)]
+    parts: BoundedSequence<AliasedValue, MAX_PARTS_PER_CONTENT>,
+}
+
+#[derive(Deserialize)]
+#[serde(from = "Value")]
+struct AliasedValue(Value);
+
+impl From<Value> for AliasedValue {
+    fn from(mut value: Value) -> Self {
+        normalize_proto_keys(&mut value);
+        Self(value)
+    }
+}
+
 enum SystemInstructionWire {
     Text(String),
     Content(ContentWire),
+}
+
+impl<'de> Deserialize<'de> for SystemInstructionWire {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SystemVisitor;
+
+        impl<'de> Visitor<'de> for SystemVisitor {
+            type Value = SystemInstructionWire;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Gemini system instruction string or object")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                Ok(SystemInstructionWire::Text(text.to_owned()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                ContentWire::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(SystemInstructionWire::Content)
+            }
+        }
+
+        deserializer.deserialize_any(SystemVisitor)
+    }
+}
+
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+struct BoundedSequence<T, const LIMIT: usize>(Vec<T>);
+
+impl<T, const LIMIT: usize> Default for BoundedSequence<T, LIMIT> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const LIMIT: usize> Deserialize<'de> for BoundedSequence<T, LIMIT> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SequenceVisitor<T, const LIMIT: usize>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>, const LIMIT: usize> Visitor<'de> for SequenceVisitor<T, LIMIT> {
+            type Value = BoundedSequence<T, LIMIT>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "a Gemini array of at most {LIMIT} elements")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while items.len() < LIMIT {
+                    let Some(item) = sequence.next_element()? else {
+                        return Ok(BoundedSequence(items));
+                    };
+                    items.push(item);
+                }
+                // Refuse the first excess element before reading its JSON subtree.
+                sequence.next_element_seed(RejectExcessElement)?;
+                Ok(BoundedSequence(items))
+            }
+        }
+
+        deserializer.deserialize_seq(SequenceVisitor(PhantomData))
+    }
+}
+
+struct RejectExcessElement;
+
+impl<'de> DeserializeSeed<'de> for RejectExcessElement {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+        Err(de::Error::custom(ARRAY_LIMIT))
+    }
 }
 
 #[derive(Deserialize)]
@@ -498,8 +683,14 @@ struct FunctionResponseWire {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolWire {
-    #[serde(default)]
-    function_declarations: Vec<FunctionDeclarationWire>,
+    #[serde(default, deserialize_with = "present")]
+    function_declarations: Option<BoundedSequence<AliasedValue, MAX_INBOUND_TOOLS>>,
+    #[serde(
+        rename = "function_declarations",
+        default,
+        deserialize_with = "present"
+    )]
+    function_declarations_alias: Option<BoundedSequence<AliasedValue, MAX_INBOUND_TOOLS>>,
     #[serde(flatten)]
     hosted: Map<String, Value>,
 }
@@ -522,17 +713,18 @@ struct ToolConfigWire {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FunctionCallingWire {
-    #[serde(default)]
-    mode: FunctionCallingMode,
+    mode: Option<GenerateContentFunctionCallingMode>,
     #[serde(default)]
     allowed_function_names: Vec<String>,
 }
 
-#[derive(Default, Deserialize)]
+/// Gemini Generate Content `functionCallingConfig.mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum FunctionCallingMode {
-    #[default]
-    #[serde(alias = "MODE_UNSPECIFIED")]
+#[non_exhaustive]
+pub enum GenerateContentFunctionCallingMode {
+    #[serde(rename = "MODE_UNSPECIFIED")]
+    Unspecified,
     Auto,
     None,
     Any,
@@ -541,12 +733,10 @@ enum FunctionCallingMode {
 
 impl FunctionCallingWire {
     fn into_choice(self, tools: &mut Vec<ToolSpec>) -> Result<ToolChoice, Error> {
+        use GenerateContentFunctionCallingMode::{Any, Auto, None, Unspecified, Validated};
+        let mode = self.mode.unwrap_or(Auto);
         let mut allowed = self.allowed_function_names;
-        if matches!(
-            self.mode,
-            FunctionCallingMode::Any | FunctionCallingMode::Validated
-        ) && !allowed.is_empty()
-        {
+        if matches!(mode, Any | Validated) && !allowed.is_empty() {
             if allowed.len() > MAX_INBOUND_TOOLS {
                 return Err(limit(
                     "Gemini function allowlist exceeded the inbound tool limit",
@@ -560,13 +750,13 @@ impl FunctionCallingWire {
                 ));
             }
         }
-        Ok(match self.mode {
-            FunctionCallingMode::Auto | FunctionCallingMode::Validated => ToolChoice::Auto,
-            FunctionCallingMode::None => ToolChoice::None,
-            FunctionCallingMode::Any if allowed.len() == 1 => ToolChoice::Named {
+        Ok(match mode {
+            Unspecified | Auto | Validated => ToolChoice::Auto,
+            None => ToolChoice::None,
+            Any if allowed.len() == 1 => ToolChoice::Named {
                 name: allowed.swap_remove(0),
             },
-            FunctionCallingMode::Any => ToolChoice::Required,
+            Any => ToolChoice::Required,
         })
     }
 }

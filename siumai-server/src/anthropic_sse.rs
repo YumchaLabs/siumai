@@ -165,7 +165,8 @@ fn messages_json_response(
     use axum::http::StatusCode;
 
     crate::axum::protocol_json_response(
-        project_messages(response, model, mode),
+        model,
+        |model| encode_messages_response_with_mode(response, model, mode),
         |status, message| {
             let kind = if status == StatusCode::BAD_REQUEST {
                 "invalid_request_error"

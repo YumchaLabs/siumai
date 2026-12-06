@@ -39,8 +39,6 @@ pub(crate) fn protocol_sse_response(
     + 'static,
     error_frame: fn(u64, siumai_core::ErrorKind) -> axum::body::Bytes,
 ) -> Response {
-    use axum::http::header::{HeaderValue, X_CONTENT_TYPE_OPTIONS};
-
     let downstream = async_stream::stream! {
         let mut sequence = 0;
         while let Some(item) = frames.next().await {
@@ -57,9 +55,7 @@ pub(crate) fn protocol_sse_response(
         }
     };
     let mut response = data_sse_response(Body::from_stream(downstream));
-    response
-        .headers_mut()
-        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    apply_gateway_headers(&mut response, None, &GatewayPolicy::default());
     response
 }
 

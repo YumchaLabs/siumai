@@ -506,7 +506,7 @@ impl LanguageStreamDecoder for InteractionsStreamDecoder {
     fn decode(&mut self, frame: &str) -> Result<Vec<LanguageStreamEvent>, Error> {
         // Live v1/v1beta Interactions streams may follow the terminal lifecycle
         // event with a single `event: done` / `data: [DONE]` sentinel frame.
-        if frame.trim() == "[DONE]" {
+        if frame.trim() == "[DONE]" && !self.lifecycle.finish_seen() {
             if self.lifecycle.terminal_seen() {
                 if self.done_seen {
                     return Err(Error::protocol_violation(
@@ -1851,5 +1851,9 @@ mod tests {
             ErrorKind::ProtocolViolation
         );
         assert!(dec.finish().unwrap().is_empty());
+        assert_eq!(
+            dec.decode("[DONE]").unwrap_err().kind(),
+            ErrorKind::Protocol
+        );
     }
 }

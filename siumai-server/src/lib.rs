@@ -83,8 +83,9 @@ pub use anthropic_sse::{
 };
 #[cfg(feature = "gemini-sse")]
 pub use gemini_sse::{
-    DecodedGenerateContentRequest, decode_gemini_generate_content_request,
-    encode_language_response_as_gemini_json, encode_language_stream_as_gemini_sse,
+    DecodedGenerateContentRequest, GenerateContentFunctionCallingMode, GenerateContentServiceTier,
+    decode_gemini_generate_content_request, encode_language_response_as_gemini_json,
+    encode_language_stream_as_gemini_sse,
 };
 #[cfg(all(feature = "gemini-sse", feature = "axum"))]
 pub use gemini_sse::{into_gemini_json_response, into_gemini_sse_response};

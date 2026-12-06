@@ -14,7 +14,7 @@ fn text_request() -> Value {
 #[test]
 fn snake_case_controls_and_media_decode_without_rewriting_schemas() {
     let schema =
-        json!({"type":"object", "properties":{"item_id":{"type":"string", "user_format":"plain"}}});
+        json!({"type":"object", "properties":{"top_p":{"type":"string", "user_format":"plain"}}});
     let data = vec![9; 4097];
     let encoded = base64::engine::general_purpose::STANDARD.encode(&data);
     let decoded = decode(json!({
@@ -100,9 +100,9 @@ fn pairs_both_explicit_and_fifo_tool_responses_without_id_collisions() {
                 {"functionCall":{"id":"call_0", "name":"lookup"}}
             ]},
             {"role":"model", "parts":[
-                {"function_response":{"id":"call_0", "name":"lookup", "response":{"snake_result":"explicit"}}},
-                {"function_response":{"name":"lookup", "response":{"snake_result":"first"}}},
-                {"function_response":{"name":"lookup", "response":{"snake_result":"second"}}},
+                {"function_response":{"id":"call_0", "name":"lookup", "response":{"top_p":"explicit"}}},
+                {"function_response":{"name":"lookup", "response":{"top_p":"first"}}},
+                {"function_response":{"name":"lookup", "response":{"top_p":"second"}}},
                 {"text":"user follow-up"}
             ]}
         ],
@@ -137,7 +137,7 @@ fn pairs_both_explicit_and_fifo_tool_responses_without_id_collisions() {
                 call_id: id.into(),
                 name: "lookup".into(),
                 outcome: ToolOutcome::Success {
-                    value: json!({"snake_result":value})
+                    value: json!({"top_p":value})
                 },
             })
         );
@@ -149,24 +149,18 @@ fn pairs_both_explicit_and_fifo_tool_responses_without_id_collisions() {
 
 #[test]
 fn normalizes_only_protocol_keys_and_keeps_camel_case_in_either_order() {
-    let mut wire: Value = serde_json::from_str(
-        r#"{
-        "generation_config":{"top_p":0.1}, "generationConfig":{"topP":0.9},
-        "systemInstruction":"A", "system_instruction":"B",
-        "labels":{"retry_count":1,"retryCount":2},
-        "response_schema":{"properties":{"inline_data":{"property_name":1}}}
-    }"#,
-    )
-    .unwrap();
-    normalize_proto_keys(&mut wire);
-    assert_eq!(
-        wire,
-        json!({
-            "generationConfig":{"topP":0.9}, "systemInstruction":"A",
-            "labels":{"retry_count":1,"retryCount":2},
-            "responseSchema":{"properties":{"inline_data":{"property_name":1}}}
-        })
-    );
+    for fields in [
+        r#""generation_config":{"top_p":0.1},"generationConfig":{"topP":0.9},"systemInstruction":"A","system_instruction":"B""#,
+        r#""generationConfig":{"topP":0.9},"generation_config":{"top_p":0.1},"system_instruction":"B","systemInstruction":"A""#,
+    ] {
+        let body = format!(r#"{{"contents":[{{"parts":[{{"text":"x"}}]}}],{fields}}}"#);
+        let decoded = decode_generate_content_request(body.as_bytes(), "m", false).unwrap();
+        assert_eq!(decoded.request.generation.top_p, Some(0.9));
+        assert_eq!(decoded.request.messages[0], Message::system("A"));
+    }
+    let mut body = text_request();
+    body["generationConfig"] = json!({"top__p": 0.1});
+    assert_eq!(decode(body).unwrap().request.generation.top_p, None);
 }
 
 #[test]
@@ -214,10 +208,13 @@ fn maps_legacy_and_current_structured_output_and_budget_controls() {
 
 #[test]
 fn maps_tool_modes_and_preserves_a_multi_function_allowlist() {
-    for (mode, expected, tool_count) in [
-        ("AUTO", ToolChoice::Auto, 3),
-        ("NONE", ToolChoice::None, 3),
-        ("ANY", ToolChoice::Required, 2),
+    use GenerateContentFunctionCallingMode as Mode;
+    for (mode, native_mode, expected, tool_count) in [
+        ("AUTO", Mode::Auto, ToolChoice::Auto, 3),
+        ("NONE", Mode::None, ToolChoice::None, 3),
+        ("ANY", Mode::Any, ToolChoice::Required, 2),
+        ("VALIDATED", Mode::Validated, ToolChoice::Auto, 2),
+        ("MODE_UNSPECIFIED", Mode::Unspecified, ToolChoice::Auto, 3),
     ] {
         let mut request = text_request();
         request["tools"] =
@@ -225,9 +222,27 @@ fn maps_tool_modes_and_preserves_a_multi_function_allowlist() {
         request["toolConfig"] =
             json!({"functionCallingConfig":{"mode":mode,"allowedFunctionNames":["a","b"]}});
         let decoded = decode(request).unwrap();
+        assert_eq!(decoded.function_calling_mode, Some(native_mode));
         assert_eq!(decoded.request.tool_choice, Some(expected));
         assert_eq!(decoded.request.tools.len(), tool_count);
     }
+}
+
+#[test]
+fn preserves_explicit_storage_and_service_tier_controls() {
+    let mut body = text_request();
+    let default = decode(body.clone()).unwrap();
+    assert_eq!(default.store, None);
+    assert_eq!(default.service_tier, None);
+    assert_eq!(default.function_calling_mode, None);
+    body["store"] = json!(false);
+    body["serviceTier"] = json!("priority");
+    let decoded = decode(body).unwrap();
+    assert_eq!(decoded.store, Some(false));
+    assert_eq!(
+        decoded.service_tier,
+        Some(GenerateContentServiceTier::Priority)
+    );
 }
 
 #[test]
@@ -264,6 +279,41 @@ fn rejects_bad_pairing_and_invalid_payloads_with_redacted_diagnostics() {
     let debug = format!("{:?}", decode(text_request()).unwrap());
     assert!(!debug.contains("payload marker"));
     assert!(!debug.contains("route-model"));
+}
+
+#[test]
+fn rejects_an_explicit_response_id_for_a_synthesized_call() {
+    let error = decode(json!({"contents":[
+        {"role":"model", "parts":[{"functionCall":{"name":"lookup"}}]},
+        {"role":"user", "parts":[{"functionResponse":{
+            "id":"call_0", "name":"lookup", "response":{"answer":"complete"}
+        }}]}
+    ]}))
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn rejects_untrusted_and_malformed_thought_signatures() {
+    for part in [
+        json!({"functionCall":{"name":"lookup"}, "thoughtSignature":"private-signature"}),
+        json!({"text":"analysis", "thought":true, "thought_signature":"private-signature"}),
+    ] {
+        let error = decode(json!({"contents":[{"role":"model", "parts":[part]}]})).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(!format!("{error:?} {error}").contains("private-signature"));
+    }
+    for invalid in [
+        json!(false),
+        json!("private\nmarker"),
+        json!("s".repeat(MAX_PROVIDER_METADATA_BYTES + 1)),
+    ] {
+        let error = decode(json!({"contents":[{"role":"model", "parts":[{
+            "text":"analysis", "thought":true, "thoughtSignature":invalid
+        }]}]}))
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
 }
 
 #[test]
@@ -305,4 +355,27 @@ fn checks_bounds_on_body_depth_contents_parts_and_tools() {
             .kind(),
         ErrorKind::InvalidInput
     );
+}
+
+#[test]
+fn detects_array_overflow_before_deserializing_the_excess_element() {
+    let contents = r#""contents":[{"parts":[{"text":"x"}]}]"#;
+    let excess_contents = r#"{"parts":[{"text":"x"}]},"#.repeat(MAX_CONTENTS);
+    let excess_parts = r#"{"text":"x"},"#.repeat(MAX_PARTS_PER_CONTENT);
+    let excess_tools = "{},".repeat(MAX_INBOUND_TOOLS);
+    let excess_declarations = r#"{"name":"x"},"#.repeat(MAX_INBOUND_TOOLS);
+    for body in [
+        format!(r#"{{"contents":[{excess_contents}{{"#),
+        format!(r#"{{"contents":[{{"parts":[{excess_parts}{{"#),
+        format!(r#"{{{contents},"system_instruction":{{"parts":[{excess_parts}{{"#),
+        format!(r#"{{{contents},"tools":[{excess_tools}{{"#),
+        format!(r#"{{{contents},"tools":[{{"function_declarations":[{excess_declarations}{{"#),
+    ] {
+        assert_eq!(
+            decode_generate_content_request(body.as_bytes(), "m", false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+    }
 }

@@ -36,7 +36,7 @@ pub fn encode_generate_content_response(
 ) -> Result<Value, Error> {
     let model = checked_model(model)?;
     let id = checked_response_id(response.id())?.unwrap_or_else(generate_response_id);
-    let output = project_output(response)?;
+    let output = project_output(response, false)?;
     let value = payload(
         &model,
         &id,
@@ -52,8 +52,8 @@ pub fn encode_generate_content_response(
 /// Encodes one canonical language stream as Gemini Generate Content SSE frames.
 ///
 /// Construct with the model name exposed on the downstream route. The response
-/// ID stays fixed after the first frame. Gemini uses `ToolCall` as the complete
-/// projection of buffered `ToolInputDelta` events and settles at clean EOF.
+/// ID stays fixed after the first frame. Function calls are projected as atomic
+/// parts at the terminal event, where native Gemini signatures can be attached.
 pub struct GenerateContentSseEncoder {
     model: ModelId,
     id: Option<String>,
@@ -64,6 +64,8 @@ pub struct GenerateContentSseEncoder {
     grounding: Grounding,
     pending: Vec<PendingCall>,
     pending_bytes: usize,
+    committed_calls: Vec<Value>,
+    committed_budget: PartBudget,
     usage: UsageProjection,
 }
 
@@ -76,6 +78,7 @@ impl fmt::Debug for GenerateContentSseEncoder {
             .field("part_count", &self.parts.len())
             .field("grounding_count", &self.grounding.chunks.len())
             .field("pending_call_count", &self.pending.len())
+            .field("committed_call_count", &self.committed_calls.len())
             .finish_non_exhaustive()
     }
 }
@@ -93,6 +96,8 @@ impl GenerateContentSseEncoder {
             grounding: Grounding::default(),
             pending: Vec::new(),
             pending_bytes: 0,
+            committed_calls: Vec::new(),
+            committed_budget: PartBudget::default(),
             usage: UsageProjection::default(),
         })
     }
@@ -100,9 +105,8 @@ impl GenerateContentSseEncoder {
     /// Encode an event into complete `data:` frames, including their trailing blank lines.
     ///
     /// Terminal events append any remaining output and the finish reason. An
-    /// authoritative response that contradicts already-streamed content is a
-    /// protocol error. Native metadata that accompanies an already-emitted
-    /// portable part cannot be retroactively attached to that part.
+    /// authoritative response that contradicts a committed call or already-streamed
+    /// content is a protocol error. Input deltas without a confirmed call are discarded.
     pub fn encode(&mut self, event: &LanguageStreamEvent) -> Result<Vec<Bytes>, Error> {
         if self.terminal {
             return Err(Error::protocol_violation(
@@ -132,11 +136,12 @@ impl GenerateContentSseEncoder {
                 self.start_tool(id, name, owner)?;
             }
             LanguageStreamEvent::ToolInputDelta { id, delta } => self.tool_delta(id, delta)?,
-            LanguageStreamEvent::ToolCall(call) => return self.emit_call(call),
+            LanguageStreamEvent::ToolCall(call) => self.commit_call(call)?,
             LanguageStreamEvent::Citation(citation) => return self.emit_citation(citation),
             LanguageStreamEvent::ProviderOpaque(item) => {
                 if let Some(part) = native_part(item)?
-                    && !self.emitted_companion(item, part)
+                    && part.get("functionCall").is_none()
+                    && !self.emitted_companion(part)
                 {
                     return self.emit_part(part.clone());
                 }
@@ -173,6 +178,7 @@ impl GenerateContentSseEncoder {
     fn emit_part(&mut self, part: Value) -> Result<Vec<Bytes>, Error> {
         let mut budget = self.budget;
         let merge = budget.record(&part)?;
+        budget.check_combined(self.committed_budget)?;
         let id = self.id.clone().unwrap_or_else(generate_response_id);
         let frame = data_frame(payload(
             &self.model,
@@ -228,7 +234,7 @@ impl GenerateContentSseEncoder {
                 "Gemini SSE function calls require local execution",
             ));
         }
-        if self.pending.iter().any(|call| call.id == id) || self.sent_call(id) {
+        if self.pending.iter().any(|call| call.id == id) || self.committed_call(id).is_some() {
             return Err(duplicate_call());
         }
         if self.pending.len() == MAX_PARTS_PER_CONTENT {
@@ -264,25 +270,13 @@ impl GenerateContentSseEncoder {
         Ok(())
     }
 
-    fn sent_call(&self, id: &str) -> bool {
-        self.parts.iter().any(|part| call_id(part) == Some(id))
+    fn committed_call(&self, id: &str) -> Option<&Value> {
+        self.committed_calls
+            .iter()
+            .find(|part| call_id(part) == Some(id))
     }
 
-    fn emitted_companion(&self, item: &OpaqueProviderItem, part: &Value) -> bool {
-        let related = item
-            .relations()
-            .iter()
-            .find(|relation| relation.kind() == "call")
-            .map(|relation| relation.target_id())
-            .or_else(|| call_id(part));
-        if let Some(id) = related
-            && self
-                .parts
-                .iter()
-                .any(|previous| call_id(previous) == Some(id) && is_companion(previous, part))
-        {
-            return true;
-        }
+    fn emitted_companion(&self, part: &Value) -> bool {
         self.parts
             .last()
             .is_some_and(|last| match (text_content(last), text_content(part)) {
@@ -293,8 +287,8 @@ impl GenerateContentSseEncoder {
             })
     }
 
-    fn emit_call(&mut self, call: &ToolCall) -> Result<Vec<Bytes>, Error> {
-        if self.sent_call(call.id()) {
+    fn commit_call(&mut self, call: &ToolCall) -> Result<(), Error> {
+        if self.committed_call(call.id()).is_some() {
             return Err(duplicate_call());
         }
         let pending = self
@@ -305,11 +299,15 @@ impl GenerateContentSseEncoder {
         if let Some(index) = pending {
             self.pending[index].check_completion(&part, false)?;
         }
-        let frames = self.emit_part(part)?;
+        let mut budget = self.committed_budget;
+        budget.record(&part)?;
+        budget.check_combined(self.budget)?;
+        self.committed_budget = budget;
+        self.committed_calls.push(part);
         if let Some(index) = pending {
             self.pending_bytes -= self.pending.remove(index).input.len();
         }
-        Ok(frames)
+        Ok(())
     }
 
     fn encode_terminal(&mut self, terminal: &StreamTerminal) -> Result<Vec<Bytes>, Error> {
@@ -324,6 +322,8 @@ impl GenerateContentSseEncoder {
             }
         };
         self.terminal = true;
+        self.pending.clear();
+        self.committed_calls.clear();
         Ok(frames)
     }
 
@@ -333,40 +333,30 @@ impl GenerateContentSseEncoder {
             .clone()
             .or(checked_response_id(response.id())?)
             .unwrap_or_else(generate_response_id);
-        let Output { parts, grounding } = project_output(response)?;
+        let Output { parts, grounding } = project_output(response, true)?;
         let mut sent = SentParts::new(&self.parts);
         let mut budget = self.budget;
         let mut frames = Vec::new();
-        let mut settled_calls = HashSet::new();
+        let mut matched_calls = 0;
         for part in parts {
             if let Some(id) = call_id(&part) {
+                if let Some(call) = self.committed_call(id) {
+                    if !is_companion(call, &part) {
+                        return Err(terminal_mismatch());
+                    }
+                    matched_calls += 1;
+                }
                 if let Some(pending) = self.pending.iter().find(|pending| pending.id == id) {
                     pending.check_completion(&part, true)?;
                 }
-                settled_calls.insert(id.to_owned());
             }
             if let Some(part) = sent.remaining(part)? {
                 self.append_final_part(&id, part, &mut budget, &mut frames)?;
             }
         }
         sent.finish()?;
-
-        for pending in &self.pending {
-            if settled_calls.contains(&pending.id) {
-                continue;
-            }
-            let args = match pending.arguments() {
-                Ok(args) => args,
-                Err(source)
-                    if source.is_eof() && finish_reason(response.termination()) != "STOP" =>
-                {
-                    continue;
-                }
-                Err(source) => return Err(invalid_tool_arguments(source)),
-            };
-            let part =
-                json!({"functionCall": {"id": pending.id, "name": pending.name, "args": args}});
-            self.append_final_part(&id, part, &mut budget, &mut frames)?;
+        if matched_calls != self.committed_calls.len() {
+            return Err(terminal_mismatch());
         }
         let mut observed = self.grounding.clone();
         let mut chunks = Vec::new();
@@ -413,7 +403,10 @@ struct Output {
     grounding: Grounding,
 }
 
-fn project_output(response: &LanguageResponse) -> Result<Output, Error> {
+fn project_output(
+    response: &LanguageResponse,
+    require_canonical_calls: bool,
+) -> Result<Output, Error> {
     let mut output = Output::default();
     let mut budget = PartBudget::default();
     let mut calls = HashSet::new();
@@ -439,8 +432,10 @@ fn project_output(response: &LanguageResponse) -> Result<Output, Error> {
                 continue;
             }
             ContentPart::ProviderOpaque(item) => match native_part(item)? {
-                Some(part) => part.clone(),
-                None => continue,
+                Some(part) if !require_canonical_calls || part.get("functionCall").is_none() => {
+                    part.clone()
+                }
+                _ => continue,
             },
             _ => continue,
         };
@@ -507,9 +502,6 @@ fn is_companion(portable: &Value, native: &Value) -> bool {
     if is_code_part(native) {
         return false;
     }
-    if let Some((text, thought)) = text_content(portable) {
-        return text_content(native) == Some((text, thought));
-    }
     if let Some(call) = native.get("functionCall") {
         return portable.get("functionCall").is_some_and(|portable| {
             call.get("id")
@@ -525,6 +517,9 @@ fn is_companion(portable: &Value, native: &Value) -> bool {
                     |args| Some(args) == portable.get("args"),
                 )
         });
+    }
+    if let Some((text, thought)) = text_content(portable) {
+        return text_content(native) == Some((text, thought));
     }
     if (portable.get("inlineData").is_some() || portable.get("fileData").is_some())
         && (native.get("inlineData").is_some() || native.get("fileData").is_some())
@@ -654,18 +649,9 @@ impl<'a> SentParts<'a> {
             return Ok(Some(part));
         }
 
-        let previous = match call_id(&part) {
-            Some(id) => self
-                .other
-                .iter()
-                .position(|other| call_id(other) == Some(id)),
-            None => self.other.iter().position(|other| **other == part),
-        };
+        let previous = self.other.iter().position(|other| **other == part);
         if let Some(index) = previous {
-            let observed = self.other.swap_remove(index);
-            if *observed != part && !is_companion(observed, &part) {
-                return Err(terminal_mismatch());
-            }
+            self.other.swap_remove(index);
             return Ok(None);
         }
         Ok(Some(part))
@@ -705,6 +691,11 @@ struct PartBudget {
 }
 
 impl PartBudget {
+    fn check_combined(self, other: Self) -> Result<(), Error> {
+        check_size(self.count + other.count, MAX_PARTS_PER_CONTENT)?;
+        check_size(self.bytes + other.bytes, MAX_RESPONSE_BODY_BYTES)
+    }
+
     fn record(&mut self, part: &Value) -> Result<bool, Error> {
         let part_bytes = checked_part_size(part)?;
         let plain = text_content(part).filter(|_| compatible_text_part(part));
@@ -764,12 +755,13 @@ fn grounding_chunk(citation: &Citation) -> Option<Value> {
     Some(json!({"web": web}))
 }
 
-const USAGE_FIELDS: [&str; 5] = [
+const USAGE_FIELDS: [&str; 6] = [
     "promptTokenCount",
     "candidatesTokenCount",
     "totalTokenCount",
     "cachedContentTokenCount",
     "thoughtsTokenCount",
+    "toolUsePromptTokenCount",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -779,10 +771,11 @@ impl UsageProjection {
     fn from_usage(usage: &Usage) -> Self {
         Self([
             usage.input_tokens_opt(),
-            usage.output_tokens_opt(),
+            usage.text_output_tokens().value(),
             usage.total_tokens_opt(),
             usage.cache_read_tokens_opt(),
             usage.reasoning_tokens_opt(),
+            usage.orchestration_tokens.value(),
         ])
     }
 

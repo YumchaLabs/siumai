@@ -112,7 +112,9 @@ pub fn into_openai_chat_json_response(
     response: &LanguageResponse,
     model: &str,
 ) -> axum::response::Response {
-    crate::axum::openai_json_response(encode_chat_completions_response(response, model))
+    crate::axum::openai_json_response(model, |model| {
+        encode_chat_completions_response(response, model)
+    })
 }
 
 /// Turn a canonical model stream into an Axum Chat Completions SSE response.

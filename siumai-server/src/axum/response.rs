@@ -157,16 +157,21 @@ pub(crate) fn apply_gateway_headers(
 
 #[cfg(any(feature = "openai-responses-sse", feature = "openai-sse"))]
 pub(crate) fn openai_json_response(
-    value: Result<serde_json::Value, siumai_core::Error>,
+    model: &str,
+    project: impl FnOnce(&str) -> Result<serde_json::Value, siumai_core::Error>,
 ) -> Response<Body> {
-    protocol_json_response(value, |status, message| {
-        let kind = if status == StatusCode::BAD_REQUEST {
-            "invalid_request_error"
-        } else {
-            "server_error"
-        };
-        json!({"error": {"type": kind, "message": message}})
-    })
+    protocol_json_response(
+        model,
+        |model| project(model.as_str()),
+        |status, message| {
+            let kind = if status == StatusCode::BAD_REQUEST {
+                "invalid_request_error"
+            } else {
+                "server_error"
+            };
+            json!({"error": {"type": kind, "message": message}})
+        },
+    )
 }
 
 #[cfg(any(
@@ -176,28 +181,45 @@ pub(crate) fn openai_json_response(
     feature = "openai-sse"
 ))]
 pub(crate) fn protocol_json_response(
-    value: Result<serde_json::Value, siumai_core::Error>,
+    model: impl Into<String>,
+    project: impl FnOnce(&siumai_core::ModelId) -> Result<serde_json::Value, siumai_core::Error>,
     error_body: impl FnOnce(StatusCode, &'static str) -> serde_json::Value,
 ) -> Response<Body> {
-    use siumai_core::ErrorKind;
+    use siumai_core::{ErrorKind, ModelId};
 
+    let Ok(model) = ModelId::new(model) else {
+        return invalid_public_model_response(error_body);
+    };
     let policy = GatewayPolicy::default();
     let mut body = Vec::new();
-    let (status, message) = match value.and_then(|value| {
+    let message = match project(&model).and_then(|value| {
         crate::protocol::bounded_json(value, &mut body, "response exceeded the JSON byte limit")
     }) {
         Ok(_) => return build_json_response(StatusCode::OK, body, None, &policy),
-        Err(error) if error.kind() == ErrorKind::InvalidInput => {
-            (StatusCode::BAD_REQUEST, "invalid public model ID")
+        Err(error) if error.kind() == ErrorKind::ResponseLimit => {
+            "response exceeded the JSON byte limit"
         }
-        Err(error) if error.kind() == ErrorKind::ResponseLimit => (
-            StatusCode::BAD_GATEWAY,
-            "response exceeded the JSON byte limit",
-        ),
-        Err(_) => (StatusCode::BAD_GATEWAY, "response could not be encoded"),
+        Err(_) => "response could not be encoded",
     };
+    let status = StatusCode::BAD_GATEWAY;
     let body = error_body(status, message).to_string().into_bytes();
     build_json_response(status, body, None, &policy)
+}
+
+#[cfg(any(
+    feature = "anthropic-sse",
+    feature = "gemini-sse",
+    feature = "openai-responses-sse",
+    feature = "openai-sse"
+))]
+pub(crate) fn invalid_public_model_response(
+    error_body: impl FnOnce(StatusCode, &'static str) -> serde_json::Value,
+) -> Response<Body> {
+    let status = StatusCode::BAD_REQUEST;
+    let body = error_body(status, "invalid public model ID")
+        .to_string()
+        .into_bytes();
+    build_json_response(status, body, None, &GatewayPolicy::default())
 }
 
 fn event_response(
