@@ -6,8 +6,7 @@ use std::sync::LazyLock;
 
 #[cfg(feature = "transport")]
 use siumai_transport::{
-    DownloadedResource, ResourceDownloadOptions, ResourceDownloader, ResourceUrl,
-    TransportConfigError,
+    DownloadedResource, ResourceDownloadOptions, ResourceDownloader, TransportConfigError,
 };
 
 use crate::call::{
@@ -176,7 +175,8 @@ impl TranscribeCall {
                     options
                         .provider_options_for(model.as_ref())
                         .map_err(invalid_provider_options)?;
-                    let downloaded = download_audio(url, &options).await?;
+                    let downloaded =
+                        download_audio(url, &options, model.limits().max_audio_bytes).await?;
                     validate_download_media_type(
                         &audio.media_type,
                         downloaded.declared_media_type(),
@@ -249,7 +249,11 @@ fn validate_download_media_type(
 }
 
 #[cfg(feature = "transport")]
-async fn download_audio(url: String, options: &CallOptions) -> Result<DownloadedResource, Error> {
+async fn download_audio(
+    url: String,
+    options: &CallOptions,
+    max_bytes: Option<usize>,
+) -> Result<DownloadedResource, Error> {
     static DOWNLOADER: LazyLock<Result<ResourceDownloader, TransportConfigError>> =
         LazyLock::new(|| ResourceDownloader::builder().build());
 
@@ -257,9 +261,6 @@ async fn download_audio(url: String, options: &CallOptions) -> Result<Downloaded
         return Err(Error::cancelled("resource download was cancelled"));
     }
     check_deadline(options)?;
-    let url = ResourceUrl::public(url).map_err(|source| {
-        Error::invalid_input("invalid transcription audio URL").with_source(source)
-    })?;
     let downloader = DOWNLOADER.as_ref().map_err(|source| {
         Error::configuration("failed to configure the audio downloader").with_source(source)
     })?;
@@ -268,7 +269,10 @@ async fn download_audio(url: String, options: &CallOptions) -> Result<Downloaded
     if let Some(deadline) = options.deadline() {
         download_options = download_options.with_deadline(deadline);
     }
-    downloader.download(url, download_options).await
+    if let Some(max_bytes) = max_bytes {
+        download_options = download_options.with_max_bytes(max_bytes);
+    }
+    downloader.download_public_url(url, download_options).await
 }
 
 #[cfg(all(test, feature = "transport"))]
