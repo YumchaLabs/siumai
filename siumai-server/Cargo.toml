@@ -15,6 +15,7 @@ categories = ["api-bindings", "web-programming"]
 [dependencies]
 async-stream = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 futures.workspace = true
 http-body-util = { workspace = true, optional = true }
@@ -29,7 +30,7 @@ tokio = { workspace = true, optional = true }
 [features]
 default = ["axum", "ui-stream", "openai-sse"]
 axum = ["dep:async-stream", "dep:axum", "dep:http-body-util", "dep:tokio"]
-ui-stream = ["dep:async-stream"]
+ui-stream = ["dep:async-stream", "dep:base64", "dep:bytes"]
 openai-sse = ["dep:siumai-protocol-openai", "dep:bytes", "dep:async-stream"]
 
 [dev-dependencies]

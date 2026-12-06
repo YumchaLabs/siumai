@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::{fmt, io};
 
+use base64::Engine as _;
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{
@@ -15,6 +17,7 @@ use super::{TOOL_EXECUTION_FAILED_TEXT, json_value_within_limits, write_bounded_
 const MAX_MESSAGES: usize = 1024;
 const MAX_PARTS_PER_MESSAGE: usize = 256;
 const MAX_MESSAGE_ID_BYTES: usize = 512;
+const MAX_INLINE_DATA_BYTES: usize = DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 
 /// A message submitted by `useChat`. Additional UI metadata is ignored.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -209,6 +212,7 @@ pub fn convert_ui_messages_to_model_messages(
 ) -> Result<Vec<Message>, UiMessageError> {
     validate_history_limits(messages)?;
     let mut output = Vec::with_capacity(messages.len());
+    let mut inline_data_remaining = MAX_INLINE_DATA_BYTES;
     for (message_index, message) in messages.iter().enumerate() {
         let role = match message.role {
             UiMessageRole::User => MessageRole::User,
@@ -259,15 +263,16 @@ pub fn convert_ui_messages_to_model_messages(
                     url,
                     filename,
                 } => {
-                    if media_type.trim().is_empty()
-                        || media_type.chars().any(char::is_control)
-                        || !is_file_url(url)
-                    {
-                        return Err(invalid_part);
-                    }
+                    let data = parse_ui_file_data(
+                        media_type,
+                        url,
+                        &mut inline_data_remaining,
+                        message_index,
+                        part_index,
+                    )?;
                     content.push(ContentPart::Media(MediaPart {
                         media_type: media_type.clone(),
-                        data: MediaData::Url(url.clone()),
+                        data,
                         name: filename.clone(),
                     }));
                 }
@@ -378,23 +383,166 @@ fn validate_history_limits(messages: &[UiMessage]) -> Result<(), UiMessageError>
         .map_err(|_| UiMessageError::JsonLimit)
 }
 
-fn is_file_url(url: &str) -> bool {
-    if url.chars().any(char::is_control) {
-        return false;
+fn parse_ui_file_data(
+    declared_media_type: &str,
+    url: &str,
+    inline_data_remaining: &mut usize,
+    message_index: usize,
+    part_index: usize,
+) -> Result<MediaData, UiMessageError> {
+    let invalid_part = || UiMessageError::InvalidPart {
+        message_index,
+        part_index,
+    };
+    if !is_valid_media_type(declared_media_type) || url.chars().any(char::is_control) {
+        return Err(invalid_part());
     }
     let Some((scheme, rest)) = url.split_once(':') else {
-        return false;
+        return Err(invalid_part());
     };
     if scheme.eq_ignore_ascii_case("data") {
-        return rest.contains(',');
+        let bytes = decode_data_url(
+            declared_media_type,
+            rest,
+            inline_data_remaining,
+            message_index,
+            part_index,
+        )?;
+        return Ok(MediaData::Bytes(bytes));
     }
-    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-        return rest
+    if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && rest
             .strip_prefix("//")
             .and_then(|authority_and_path| authority_and_path.split(['/', '?', '#']).next())
             .is_some_and(|authority| {
                 !authority.is_empty() && !authority.contains(char::is_whitespace)
-            });
+            })
+    {
+        return Ok(MediaData::Url(url.to_owned()));
     }
-    false
+    Err(invalid_part())
+}
+
+fn is_valid_media_type(media_type: &str) -> bool {
+    let base = media_type.split(';').next().unwrap_or("").trim();
+    if media_type.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((kind, subtype)) = base.split_once('/') else {
+        return false;
+    };
+    !kind.is_empty()
+        && !subtype.is_empty()
+        && !kind.contains(char::is_whitespace)
+        && !subtype.contains(char::is_whitespace)
+        && !subtype.contains('/')
+}
+
+fn normalize_media_essence(media_type: &str) -> &str {
+    media_type.split(';').next().unwrap_or("").trim()
+}
+
+fn decode_data_url(
+    declared_media_type: &str,
+    rest: &str,
+    inline_data_remaining: &mut usize,
+    message_index: usize,
+    part_index: usize,
+) -> Result<Bytes, UiMessageError> {
+    let invalid_part = || UiMessageError::InvalidPart {
+        message_index,
+        part_index,
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return Err(invalid_part());
+    };
+    let mut is_base64 = false;
+    let mut url_media_type: Option<&str> = None;
+    for (idx, segment) in meta.split(';').enumerate() {
+        let trimmed = segment.trim();
+        if idx == 0 {
+            if !trimmed.is_empty() {
+                if !is_valid_media_type(trimmed) {
+                    return Err(invalid_part());
+                }
+                url_media_type = Some(trimmed);
+            }
+        } else if trimmed.eq_ignore_ascii_case("base64") {
+            if is_base64 {
+                return Err(invalid_part());
+            }
+            is_base64 = true;
+        } else if trimmed.contains('=') {
+            // Optional RFC 2397 parameter such as `charset=utf-8`.
+            let (k, v) = trimmed.split_once('=').ok_or_else(invalid_part)?;
+            if k.trim().is_empty() || v.trim().is_empty() {
+                return Err(invalid_part());
+            }
+        } else {
+            return Err(invalid_part());
+        }
+    }
+
+    if let Some(url_mt) = url_media_type
+        && !normalize_media_essence(url_mt)
+            .eq_ignore_ascii_case(normalize_media_essence(declared_media_type))
+    {
+        return Err(invalid_part());
+    }
+
+    let decoded = if is_base64 {
+        let estimated_max = payload.len() / 4 * 3 + 3;
+        if estimated_max > *inline_data_remaining + 3 {
+            return Err(UiMessageError::JsonLimit);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|_| invalid_part())?;
+        if bytes.len() > *inline_data_remaining {
+            return Err(UiMessageError::JsonLimit);
+        }
+        bytes
+    } else {
+        decode_percent_encoded(payload, *inline_data_remaining, invalid_part)?
+    };
+
+    *inline_data_remaining -= decoded.len();
+    Ok(Bytes::from(decoded))
+}
+
+fn decode_percent_encoded(
+    input: &str,
+    limit: usize,
+    invalid_part: impl Fn() -> UiMessageError,
+) -> Result<Vec<u8>, UiMessageError> {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len().min(limit));
+    let mut i = 0;
+    while i < raw.len() {
+        if out.len() >= limit {
+            return Err(UiMessageError::JsonLimit);
+        }
+        if raw[i] == b'%' {
+            if i + 2 >= raw.len() {
+                return Err(invalid_part());
+            }
+            let hi = hex_nibble(raw[i + 1]).ok_or_else(&invalid_part)?;
+            let lo = hex_nibble(raw[i + 2]).ok_or_else(&invalid_part)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }

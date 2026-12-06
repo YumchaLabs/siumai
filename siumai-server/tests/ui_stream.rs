@@ -249,3 +249,47 @@ async fn ui_response_sanitizes_midstream_errors_and_terminates() {
         ]
     );
 }
+
+#[tokio::test]
+async fn ui_response_reports_error_when_final_structured_output_validation_fails() {
+    use siumai_runtime::Output;
+
+    let bad_json = LanguageResponse::completed(
+        vec![ContentPart::Text {
+            text: "not-valid-json".to_owned(),
+        }],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = ScriptedModel::new([vec![
+        Ok(LanguageStreamEvent::TextStart {
+            id: "text-0".to_owned(),
+        }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "text-0".to_owned(),
+            delta: "not-valid-json".to_owned(),
+        }),
+        Ok(LanguageStreamEvent::TextEnd {
+            id: "text-0".to_owned(),
+        }),
+        Ok(completed(bad_json)),
+    ]]);
+    let stream = stream_text(model)
+        .prompt("return json")
+        .output(Output::json())
+        .await
+        .unwrap();
+
+    let response = into_ui_message_sse_response(stream);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let chunks = decode_body(std::str::from_utf8(&bytes).unwrap());
+    assert!(
+        !chunks.iter().any(|c| c["type"] == "finish"),
+        "invalid structured output must never emit a finish chunk: {chunks:?}"
+    );
+    assert_eq!(
+        chunks.last(),
+        Some(&json!({"type": "error", "errorText": "The response stream failed."}))
+    );
+}

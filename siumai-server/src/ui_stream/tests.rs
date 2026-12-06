@@ -208,7 +208,7 @@ fn converts_roles_text_files_and_legacy_content() {
         matches!(model[1].content()[1].content(), ContentPart::Media(media)
         if media.media_type == "image/png"
             && media.name.as_deref() == Some("sample.png")
-            && media.data == MediaData::Url("data:image/png;base64,AA==".to_owned()))
+            && media.data == MediaData::Bytes(bytes::Bytes::from_static(&[0])))
     );
     assert_eq!(
         model[2],
@@ -305,4 +305,38 @@ fn invalid_ui_history_is_rejected_without_echoing_input() {
         }]),
         Err(UiMessageError::JsonLimit)
     ));
+}
+
+#[test]
+fn inline_data_urls_decode_to_bytes_and_http_urls_stay_urls() {
+    let messages: Vec<UiMessage> = serde_json::from_value(json!([
+        {"id": "u1", "role": "user", "parts": [
+            {"type": "file", "mediaType": "text/plain", "url": "data:text/plain,hello%20world"},
+            {"type": "file", "mediaType": "image/png", "url": "https://cdn.example.test/pic.png"}
+        ]}
+    ]))
+    .unwrap();
+    let converted = convert_ui_messages_to_model_messages(&messages).unwrap();
+    assert!(matches!(
+        converted[0].content()[0].content(),
+        ContentPart::Media(media)
+            if media.media_type == "text/plain"
+                && media.data == MediaData::Bytes(bytes::Bytes::from_static(b"hello world"))
+    ));
+    assert!(matches!(
+        converted[0].content()[1].content(),
+        ContentPart::Media(media)
+            if media.media_type == "image/png"
+                && media.data == MediaData::Url("https://cdn.example.test/pic.png".to_owned())
+    ));
+
+    // Reject mismatched media type and invalid base64.
+    for bad in [
+        json!([{"id": "b1", "role": "user", "parts": [{"type": "file", "mediaType": "image/png", "url": "data:text/html;base64,AA=="}]}]),
+        json!([{"id": "b2", "role": "user", "parts": [{"type": "file", "mediaType": "image/png", "url": "data:image/png;base64,%%%not-base64"}]}]),
+        json!([{"id": "b3", "role": "user", "parts": [{"type": "file", "mediaType": "text/plain", "url": "data:text/plain,bad%ZZescape"}]}]),
+    ] {
+        let msgs: Vec<UiMessage> = serde_json::from_value(bad).unwrap();
+        assert!(convert_ui_messages_to_model_messages(&msgs).is_err());
+    }
 }

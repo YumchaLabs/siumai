@@ -218,67 +218,74 @@ pub fn project_stream_text_to_ui_chunks<O: Send + 'static>(
             message_id: options.message_id,
             message_metadata: options.message_metadata,
         };
-        let mut parts = std::pin::pin!(stream.full_stream());
-        let mut finish_reason = None;
+        let mut saw_error = false;
+        {
+            let mut parts = std::pin::pin!(stream.full_stream());
 
-        while let Some(part) = parts.next().await {
-            let chunk = match part {
-                StreamPart::StepStart { .. } => {
-                    finish_reason = None;
-                    UiMessageChunk::StartStep
-                }
-                StreamPart::TextStart { id } => UiMessageChunk::TextStart { id },
-                StreamPart::TextDelta { id, delta } => UiMessageChunk::TextDelta { id, delta },
-                StreamPart::TextEnd { id } => UiMessageChunk::TextEnd { id },
-                StreamPart::ReasoningStart { id } => UiMessageChunk::ReasoningStart { id },
-                StreamPart::ReasoningDelta { id, delta } => UiMessageChunk::ReasoningDelta { id, delta },
-                StreamPart::ReasoningEnd { id } => UiMessageChunk::ReasoningEnd { id },
-                StreamPart::ToolInputStart { id, name, owner } => UiMessageChunk::ToolInputStart {
-                    tool_call_id: id,
-                    tool_name: name,
-                    provider_executed: provider_executed(&owner),
-                },
-                StreamPart::ToolInputDelta { id, delta } => UiMessageChunk::ToolInputDelta {
-                    tool_call_id: id,
-                    input_text_delta: delta,
-                },
-                StreamPart::ToolCall(call) => {
-                    let call = call.into_parts();
-                    UiMessageChunk::ToolInputAvailable {
-                        tool_call_id: call.id,
-                        tool_name: call.name,
-                        input: call.input.into_value(),
-                        provider_executed: provider_executed(&call.owner),
+            while let Some(part) = parts.next().await {
+                let chunk = match part {
+                    StreamPart::StepStart { .. } => UiMessageChunk::StartStep,
+                    StreamPart::TextStart { id } => UiMessageChunk::TextStart { id },
+                    StreamPart::TextDelta { id, delta } => UiMessageChunk::TextDelta { id, delta },
+                    StreamPart::TextEnd { id } => UiMessageChunk::TextEnd { id },
+                    StreamPart::ReasoningStart { id } => UiMessageChunk::ReasoningStart { id },
+                    StreamPart::ReasoningDelta { id, delta } => {
+                        UiMessageChunk::ReasoningDelta { id, delta }
                     }
-                }
-                StreamPart::ToolResult(result) => tool_result_chunk(result),
-                StreamPart::Citation(citation) => {
-                    let Some(url) = citation.url else { continue };
-                    UiMessageChunk::SourceUrl {
-                        source_id: citation.source_id,
-                        url,
-                        title: citation.title,
+                    StreamPart::ReasoningEnd { id } => UiMessageChunk::ReasoningEnd { id },
+                    StreamPart::ToolInputStart { id, name, owner } => {
+                        UiMessageChunk::ToolInputStart {
+                            tool_call_id: id,
+                            tool_name: name,
+                            provider_executed: provider_executed(&owner),
+                        }
                     }
-                }
-                StreamPart::StepFinish { record, .. } => {
-                    finish_reason = Some(ui_finish_reason(record.response().termination()));
-                    UiMessageChunk::FinishStep
-                }
-                StreamPart::Error(_) => {
-                    yield stream_error_chunk();
-                    return;
-                }
-                _ => continue,
-            };
-            yield chunk;
+                    StreamPart::ToolInputDelta { id, delta } => UiMessageChunk::ToolInputDelta {
+                        tool_call_id: id,
+                        input_text_delta: delta,
+                    },
+                    StreamPart::ToolCall(call) => {
+                        let call = call.into_parts();
+                        UiMessageChunk::ToolInputAvailable {
+                            tool_call_id: call.id,
+                            tool_name: call.name,
+                            input: call.input.into_value(),
+                            provider_executed: provider_executed(&call.owner),
+                        }
+                    }
+                    StreamPart::ToolResult(result) => tool_result_chunk(result),
+                    StreamPart::Citation(citation) => {
+                        let Some(url) = citation.url else { continue };
+                        UiMessageChunk::SourceUrl {
+                            source_id: citation.source_id,
+                            url,
+                            title: citation.title,
+                        }
+                    }
+                    StreamPart::StepFinish { .. } => UiMessageChunk::FinishStep,
+                    StreamPart::Error(_) => {
+                        saw_error = true;
+                        yield stream_error_chunk();
+                        break;
+                    }
+                    _ => continue,
+                };
+                yield chunk;
+            }
         }
 
-        yield match finish_reason {
-            Some(reason) => UiMessageChunk::Finish {
-                finish_reason: Some(reason.to_owned()),
+        if saw_error {
+            return;
+        }
+
+        // Run final validation (and optional structured-output repair) before
+        // signaling success to the browser client.
+        yield match stream.finish().await {
+            Ok(result) => UiMessageChunk::Finish {
+                finish_reason: Some(ui_finish_reason(&result.finish_reason).to_owned()),
                 message_metadata: None,
             },
-            None => stream_error_chunk(),
+            Err(_) => stream_error_chunk(),
         };
     })
 }

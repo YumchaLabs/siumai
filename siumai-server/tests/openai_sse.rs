@@ -80,6 +80,76 @@ async fn openai_error_frames_redact_provider_diagnostics() {
     assert_eq!(frames[2], &b"data: [DONE]\n\n"[..]);
 }
 
+#[tokio::test]
+async fn openai_sse_emits_error_and_done_when_failing_or_cancelling_after_text_deltas() {
+    let source = established_stream(Cancellation::new(), |_| {
+        stream::iter([
+            Ok(LanguageStreamEvent::Started {
+                id: Some("chatcmpl-after-text".to_owned()),
+                model: None,
+            }),
+            Ok(LanguageStreamEvent::TextStart {
+                id: "text-0".to_owned(),
+            }),
+            Ok(LanguageStreamEvent::TextDelta {
+                id: "text-0".to_owned(),
+                delta: "Partial answer".to_owned(),
+            }),
+            Err(Error::new(
+                ErrorKind::Unavailable,
+                "PRIVATE_UPSTREAM_FAILURE",
+            )),
+        ])
+    });
+    let frames: Vec<_> = encode_language_stream_as_openai_sse(source, "public-model")
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(
+        decode_frame(&frames[1])["choices"][0]["delta"]["content"],
+        "Partial answer"
+    );
+    assert_eq!(
+        decode_frame(&frames[2]),
+        json!({"error": {
+            "message": "language stream failed", "type": "stream_error", "code": "unavailable",
+        }})
+    );
+    assert_eq!(frames[3], &b"data: [DONE]\n\n"[..]);
+
+    let cancelled_source = established_stream(Cancellation::new(), |_| {
+        stream::iter([
+            Ok(LanguageStreamEvent::Started {
+                id: Some("chatcmpl-cancelled".to_owned()),
+                model: None,
+            }),
+            Ok(LanguageStreamEvent::TextStart {
+                id: "text-0".to_owned(),
+            }),
+            Ok(LanguageStreamEvent::TextDelta {
+                id: "text-0".to_owned(),
+                delta: "Cut short".to_owned(),
+            }),
+            Ok(LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                reason: "PRIVATE_CANCEL_REASON".to_string(),
+                partial: None,
+            })),
+        ])
+    });
+    let cancelled_frames: Vec<_> =
+        encode_language_stream_as_openai_sse(cancelled_source, "public-model")
+            .try_collect()
+            .await
+            .unwrap();
+    assert_eq!(cancelled_frames.len(), 4);
+    assert_eq!(
+        decode_frame(&cancelled_frames[2])["error"]["code"],
+        "cancelled"
+    );
+    assert_eq!(cancelled_frames[3], &b"data: [DONE]\n\n"[..]);
+}
+
 #[cfg(feature = "axum")]
 #[tokio::test]
 async fn axum_response_emits_codec_frames_and_done() {

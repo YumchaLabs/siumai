@@ -51,10 +51,18 @@ pub fn encode_language_stream_as_openai_sse(
                         response: Box::new(response.with_model(model.clone())),
                     })
                 }
-                LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
+                LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. }) => {
+                    // Digest unrepresentable partial output at the client-facing SSE boundary
+                    // so clients still receive a sanitized error frame and `[DONE]`.
                     LanguageStreamEvent::Terminal(StreamTerminal::Failed {
                         error: Error::new(error.kind(), "language stream failed"),
-                        partial,
+                        partial: None,
+                    })
+                }
+                LanguageStreamEvent::Terminal(StreamTerminal::Cancelled { .. }) => {
+                    LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                        reason: "language stream cancelled".to_string(),
+                        partial: None,
                     })
                 }
                 event => event,

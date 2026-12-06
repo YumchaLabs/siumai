@@ -97,6 +97,10 @@ impl_direct_registration!(
     "openai-compatible",
     siumai_providers_compat::OpenAiCompatibleProvider
 );
+impl_direct_registration!(
+    "anthropic-compatible",
+    siumai_providers_compat::AnthropicCompatibleProvider
+);
 impl_direct_registration!("ollama", siumai_providers_compat::OllamaProvider);
 impl_direct_registration!("openrouter", siumai_providers_compat::OpenRouterProvider);
 impl_direct_registration!("azure-openai", siumai_providers_compat::AzureOpenAiProvider);
