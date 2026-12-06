@@ -7,7 +7,6 @@ authors.workspace = true
 description = "Anthropic provider implementation for siumai"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/siumai-provider-anthropic"
 readme = "../README.md"
 keywords = ["llm", "ai", "anthropic"]
@@ -18,7 +17,7 @@ doctest = false
 
 [dependencies]
 siumai-core = { workspace = true, default-features = false }
-siumai-anthropic-compatible = { version = "0.11.0-beta.12", path = "../siumai-anthropic-compatible", default-features = false }
+siumai-providers-compat = { workspace = true, default-features = false, features = ["anthropic-compatible"] }
 siumai-protocol-anthropic = { version = "0.11.0-beta.12", path = "../siumai-protocol-anthropic", default-features = false }
 siumai-transport = { workspace = true, default-features = false }
 
@@ -27,6 +26,7 @@ bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 http.workspace = true
+rand.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +36,7 @@ url.workspace = true
 
 [features]
 default = []
+vertex = []
 
 [dev-dependencies]
 tokio.workspace = true

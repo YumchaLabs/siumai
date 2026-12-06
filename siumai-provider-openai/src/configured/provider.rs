@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::env::{self, VarError};
 use std::fmt;
 use std::sync::Arc;
 #[cfg(any(
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use rand::{TryRng, rngs::SysRng};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -92,6 +94,12 @@ pub struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// Build an OpenAI provider using `OPENAI_API_KEY`.
+    /// See [`OpenAiProviderBuilder::from_env`] for optional settings.
+    pub fn from_env() -> Result<Self, OpenAiConfigError> {
+        OpenAiProviderBuilder::from_env()?.build()
+    }
+
     pub fn builder(credential: OpenAiCredential) -> OpenAiProviderBuilder {
         OpenAiProviderBuilder::new(credential)
     }
@@ -491,6 +499,65 @@ pub struct OpenAiProviderBuilder {
 }
 
 impl OpenAiProviderBuilder {
+    /// Load `OPENAI_API_KEY` and optional `OPENAI_BASE_URL`, `OPENAI_ORGANIZATION`, and
+    /// `OPENAI_PROJECT`.
+    /// A URL override uses public HTTPS or a loopback-only grant and an instance-specific
+    /// replay domain. Blank optional settings are ignored.
+    pub fn from_env() -> Result<Self, OpenAiConfigError> {
+        Self::from_env_with(|name| env::var(name))
+    }
+
+    fn from_env_with(
+        read: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<Self, OpenAiConfigError> {
+        let read_optional = |name| match read(name) {
+            Ok(value) => Ok((!value.trim().is_empty()).then_some(value)),
+            Err(VarError::NotPresent) => Ok(None),
+            Err(VarError::NotUnicode(_)) => {
+                Err(OpenAiConfigError::InvalidEnvironmentVariable(name))
+            }
+        };
+        let key = read_optional("OPENAI_API_KEY")?.ok_or(OpenAiConfigError::MissingApiKey)?;
+        let credential = OpenAiCredential::api_key(key);
+        credential.validate()?;
+        let mut builder = Self::new(credential);
+        if let Some(base_url) = read_optional("OPENAI_BASE_URL")? {
+            let endpoint = match EndpointConfig::local_explicit(&base_url) {
+                Ok(endpoint)
+                    if matches!(
+                        endpoint.audience().host(),
+                        "127.0.0.1" | "localhost" | "[::1]"
+                    ) =>
+                {
+                    endpoint
+                }
+                _ => EndpointConfig::public_custom(&base_url)?,
+            };
+            builder = builder.with_endpoint(endpoint);
+        }
+        builder.organization = read_optional("OPENAI_ORGANIZATION")?;
+        builder.project = read_optional("OPENAI_PROJECT")?;
+        let has_account_scope = builder.organization.is_some() || builder.project.is_some();
+        if builder.custom_endpoint || has_account_scope {
+            let mut bytes = [0; 16];
+            SysRng
+                .try_fill_bytes(&mut bytes)
+                .map_err(OpenAiConfigError::ReplayIdentityUnavailable)?;
+            let scope =
+                ReplayDomainId::new(format!("instance-{:032x}", u128::from_be_bytes(bytes)))?;
+            let mut domain = if builder.custom_endpoint {
+                ReplayDomain::custom(scope.clone())
+            } else {
+                ReplayDomain::official(ReplayDomainId::new("official")?)
+            };
+            if has_account_scope {
+                domain = domain.with_caller_scope(scope);
+            }
+            builder = builder.with_replay_domain(domain);
+        }
+        Ok(builder)
+    }
+
     fn new(credential: OpenAiCredential) -> Self {
         let endpoint = OfficialOrigin::new(OFFICIAL_ORIGIN)
             .and_then(|origin| EndpointConfig::official(OFFICIAL_BASE_URL, origin));
@@ -1621,6 +1688,12 @@ fn parse_model_id(model: impl Into<String>) -> Result<ModelId, ModelLookupError>
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum OpenAiConfigError {
+    #[error("OPENAI_API_KEY must be set to a non-empty API key")]
+    MissingApiKey,
+    #[error("{0} must contain valid Unicode")]
+    InvalidEnvironmentVariable(&'static str),
+    #[error("could not generate an instance replay identity")]
+    ReplayIdentityUnavailable(#[source] rand::rngs::SysError),
     #[error(transparent)]
     InvalidIdentity(#[from] InvalidId),
     #[error(transparent)]
@@ -1667,6 +1740,72 @@ pub enum OpenAiConfigError {
     InvalidSpeechDefaults(ProviderOptionError),
     #[error("invalid default transcription options: {0}")]
     InvalidTranscriptionDefaults(ProviderOptionError),
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+    use siumai_core::{LanguageRequest, Message};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn missing_and_blank_api_keys_return_typed_errors() {
+        for key in [None, Some("   ")] {
+            assert!(matches!(
+                OpenAiProviderBuilder::from_env_with(|_| key
+                    .map(str::to_owned)
+                    .ok_or(VarError::NotPresent)),
+                Err(OpenAiConfigError::MissingApiKey)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn env_configures_the_endpoint_and_account_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer openai-env-canary"))
+            .and(header("openai-organization", "org-canary"))
+            .and(header("openai-project", "project-canary"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chat-1",
+                "model": "future-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "hello"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let builder = OpenAiProviderBuilder::from_env_with(|name| match name {
+            "OPENAI_API_KEY" => Ok("openai-env-canary".to_owned()),
+            "OPENAI_BASE_URL" => Ok(format!("{}/v1", server.uri())),
+            "OPENAI_ORGANIZATION" => Ok("org-canary".to_owned()),
+            "OPENAI_PROJECT" => Ok("project-canary".to_owned()),
+            _ => Err(VarError::NotPresent),
+        })
+        .unwrap();
+        let debug = format!("{builder:?}");
+        for secret in ["openai-env-canary", "org-canary", "project-canary"] {
+            assert!(!debug.contains(secret));
+        }
+        let provider = builder.build().unwrap();
+        let model = provider.chat_completions("future-model").unwrap();
+        let replay = model.descriptor().scope().replay_domain().unwrap();
+        assert!(!replay.audience().is_official());
+        assert!(replay.caller_scope().is_some());
+        model
+            .generate(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
 }
 
 #[cfg(test)]

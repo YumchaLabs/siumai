@@ -13,6 +13,7 @@ members = [
     "siumai-provider-alibaba",
     "siumai-provider-moonshotai",
     "siumai-provider-volcengine",
+    "siumai-providers-compat",
     "siumai-openai-compatible",
     "siumai-anthropic-compatible",
     "siumai-protocol-openai",
@@ -85,6 +86,7 @@ infer = "0.22"
 # Core crate (for workspace consumption)
 # Disable default features; downstream crates must opt-in provider features explicitly
 siumai-core = { version = "0.11.0-beta.12", path = "siumai-core", default-features = false }
+siumai-providers-compat = { version = "0.11.0-beta.12", path = "siumai-providers-compat", default-features = false }
 siumai-anthropic-compatible = { version = "0.11.0-beta.12", path = "siumai-anthropic-compatible", default-features = false }
 siumai-protocol-anthropic = { version = "0.11.0-beta.12", path = "siumai-protocol-anthropic", default-features = false }
 siumai-protocol-gemini = { version = "0.11.0-beta.12", path = "siumai-protocol-gemini", default-features = false }

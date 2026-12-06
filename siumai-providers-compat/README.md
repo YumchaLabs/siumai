@@ -1,0 +1,75 @@
+# Siumai Compatible Providers
+
+Enable the provider features you use. The crate has no default features. `all-compat` enables
+both engines, all presets, and all bundled vendor integrations.
+
+```toml
+[dependencies]
+siumai-providers-compat = { version = "0.11.0-beta.12", features = ["ollama", "openrouter"] }
+```
+
+## Presets
+
+`OllamaProvider::local()` uses the local Ollama endpoint without authentication. Set
+`OLLAMA_BASE_URL` to the full compatible base URL or `OLLAMA_HOST` to a server address for
+`OllamaProvider::from_env()`. `OLLAMA_BASE_URL` takes precedence. The provider appends `/v1`
+to `OLLAMA_HOST` when needed. `OLLAMA_API_KEY` is optional.
+
+```rust
+use siumai_providers_compat::OllamaProvider;
+
+let provider = OllamaProvider::local()?;
+let model = provider.language_model("your-served-model")?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Cloud presets use `from_env()` or `with_api_key(...)`. Use the OpenRouter builder to attach
+an application URL and name before building. Azure OpenAI also needs `AZURE_OPENAI_ENDPOINT`
+or an endpoint supplied to its builder. Its v1 endpoint uses the deployment name as the model
+ID. A legacy Azure deployment URL defaults to `api-version=2024-10-21` and honors an explicit
+`api-version` query parameter.
+
+| Feature | Environment key | Chat endpoint or base URL | Official source |
+| --- | --- | --- | --- |
+| `ollama` | `OLLAMA_API_KEY` (optional) | `http://127.0.0.1:11434/v1` | [Ollama OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility) |
+| `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | [OpenRouter API and attribution headers](https://openrouter.ai/docs/api_reference/overview) |
+| `azure-openai` | `AZURE_OPENAI_API_KEY` | `<endpoint>/openai/v1` or `/openai/deployments/<deployment>` | [Azure OpenAI v1](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle), [deployment routes](https://learn.microsoft.com/en-us/azure/ai-foundry/agents/how-to/ai-gateway) |
+| `mistral` | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` | [Mistral Chat API](https://docs.mistral.ai/api/endpoint/chat) |
+| `together` | `TOGETHER_API_KEY` | `https://api.together.xyz/v1` | [Together serverless inference](https://www.together.ai/serverless-inference), [Chat API](https://docs.together.ai/reference/chat-completions) |
+| `fireworks` | `FIREWORKS_API_KEY` | `https://api.fireworks.ai/inference/v1` | [Fireworks Chat API](https://docs.fireworks.ai/api-reference/post-chatcompletions) |
+| `perplexity` | `PERPLEXITY_API_KEY` | `https://api.perplexity.ai/v1/sonar` | [Perplexity Sonar migration and compatibility](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) |
+| `cerebras` | `CEREBRAS_API_KEY` | `https://api.cerebras.ai/v1` | [Cerebras Chat API](https://inference-docs.cerebras.ai/api-reference/chat-completions) |
+
+Endpoint and authentication evidence was checked on 2026-12-06. These presets expose the
+experimental compatible language-model profile with open model IDs and the shared Chat
+Completions request and response handling. Perplexity ended Sonar support on 2026-09-27 and
+continues to document synchronous and streaming compatibility through `/v1/sonar` during its
+Agent API migration.
+
+## Custom endpoints
+
+```rust
+use siumai_providers_compat::OpenAiCompatibleProvider;
+
+let provider = OpenAiCompatibleProvider::custom("local-server", "http://localhost:8000/v1")?
+    .without_auth()
+    .build()?;
+let model = provider.language("your-served-model")?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The custom constructor grants loopback access to `127.0.0.1`, `localhost`, and `[::1]`.
+Other endpoints require public HTTPS. Use `.with_api_key(...)` for bearer authentication.
+Each construction creates a distinct non-secret replay domain. For replay across independently
+configured instances, configure an explicit [`OpenAiCompatibleProfile`](https://docs.rs/siumai-providers-compat/latest/siumai_providers_compat/struct.OpenAiCompatibleProfile.html)
+with the intended replay domain. The OpenAI-compatible engine exposes `extension::v1` and
+`extension::v2`. The Anthropic-compatible engine exposes `anthropic_compatible`.
+
+## Bundled vendor APIs
+
+Enable `alibaba`, `cohere`, `deepgram`, `deepseek`, `elevenlabs`, `groq`, `minimax`, `moonshotai`,
+`volcengine`, or `xai` for its provider module. Each module carries its original typed options,
+model advisories, and native resources. `from_env()` loads the module's provider API key and
+constructs a provider. Alibaba also requires `DASHSCOPE_BASE_URL` with the full
+OpenAI-compatible base URL for the selected Model Studio workspace or regional endpoint.
+Its builder exposes other Model Studio API modes and native resources.

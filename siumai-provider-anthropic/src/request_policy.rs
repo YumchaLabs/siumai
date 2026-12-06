@@ -1,10 +1,10 @@
-use siumai_anthropic_compatible::{
-    MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
-};
 use siumai_core::{ContentPart, Error, ErrorKind, LanguageRequest, MessageRole, ModelId};
 use siumai_protocol_anthropic::messages::{
     AnthropicTool, ContextManagementEdit, InferenceSpeed, OPAQUE_CONTENT_BLOCK_KIND, PROTOCOL_ID,
     ServerFallbacks,
+};
+use siumai_providers_compat::anthropic_compatible::{
+    MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
 };
 
 use crate::annotations::{AnthropicContentOptions, AnthropicToolOptions};

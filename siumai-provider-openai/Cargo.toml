@@ -7,7 +7,6 @@ authors.workspace = true
 description = "OpenAI provider implementation for siumai"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/siumai-provider-openai"
 readme = "../README.md"
 keywords = ["llm", "ai", "openai"]
@@ -38,6 +37,7 @@ uuid = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 urlencoding.workspace = true
 secrecy.workspace = true
+rand.workspace = true
 
 [features]
 default = []

@@ -15,6 +15,8 @@ mod profile;
 mod provider;
 mod request_policy;
 pub mod resources;
+#[cfg(feature = "vertex")]
+pub mod vertex;
 
 pub use annotations::{
     AnthropicAnnotationResolver, AnthropicCacheTtl, AnthropicContentOptions,

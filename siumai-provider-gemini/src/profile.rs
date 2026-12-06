@@ -203,11 +203,12 @@ impl GeminiProfile {
             model_verified_at,
             ProtocolContractId::new("gemini-speech-deprecations-2026-10-25")?,
         );
+        let replacement_language_model = ModelId::new(GEMINI_3_6_FLASH)?;
         let language_advisory = |model: &str, baseline: &VerificationEvidence| {
             if model == GEMINI_3_5_FLASH {
                 (
                     ModelLifecycle::Deprecated {
-                        replacement: Some(ModelId::new(GEMINI_3_6_FLASH).expect("static model ID")),
+                        replacement: Some(replacement_language_model.clone()),
                     },
                     deprecation_evidence.clone(),
                 )
@@ -215,18 +216,17 @@ impl GeminiProfile {
                 (ModelLifecycle::Active, baseline.clone())
             }
         };
-        models.extend(current_interactions_models().into_iter().map(|model| {
+        for model in current_interactions_models() {
             let (lifecycle, evidence) = language_advisory(model, &language_evidence);
-            ModelProfile::new(
-                ModelId::new(model).expect("Google model IDs are static"),
+            models.push(ModelProfile::new(
+                ModelId::new(model)?,
                 language_scope.clone(),
                 [ModelOperation::Generate, ModelOperation::Stream],
                 lifecycle,
                 evidence,
-            )
-            .expect("Gemini language model profiles declare two operations")
-        }));
-        models.extend(current_image_models().into_iter().map(|model| {
+            )?);
+        }
+        for model in current_image_models() {
             let (lifecycle, evidence) = if model == GEMINI_3_1_FLASH_IMAGE {
                 (
                     ModelLifecycle::Deprecated { replacement: None },
@@ -235,53 +235,46 @@ impl GeminiProfile {
             } else {
                 (ModelLifecycle::Active, image_evidence.clone())
             };
-            ModelProfile::new(
-                ModelId::new(model).expect("Google model IDs are static"),
+            models.push(ModelProfile::new(
+                ModelId::new(model)?,
                 image_support_scope.clone(),
                 [ModelOperation::GenerateImage],
                 lifecycle,
                 evidence,
-            )
-            .expect("Gemini image model profiles declare one operation")
-        }));
-        models.extend([GEMINI_EMBEDDING_2, GEMINI_EMBEDDING_001].map(|model| {
-            ModelProfile::new(
-                ModelId::new(model).expect("Google model IDs are static"),
+            )?);
+        }
+        for model in [GEMINI_EMBEDDING_2, GEMINI_EMBEDDING_001] {
+            models.push(ModelProfile::new(
+                ModelId::new(model)?,
                 embedding_support_scope.clone(),
                 [ModelOperation::Embed],
                 ModelLifecycle::Active,
                 embedding_evidence.clone(),
-            )
-            .expect("Gemini embedding model profiles declare one operation")
-        }));
-        models.extend(
-            [
-                GEMINI_3_1_FLASH_TTS_PREVIEW,
-                GEMINI_2_5_FLASH_PREVIEW_TTS,
-                GEMINI_2_5_PRO_PREVIEW_TTS,
-            ]
-            .map(|model| {
-                ModelProfile::new(
-                    ModelId::new(model).expect("Google model IDs are static"),
-                    speech_support_scope.clone(),
-                    [ModelOperation::SynthesizeSpeech],
-                    ModelLifecycle::Deprecated { replacement: None },
-                    speech_deprecation_evidence.clone(),
-                )
-                .expect("Gemini speech model profiles declare one operation")
-            }),
-        );
-        models.extend(current_interactions_models().into_iter().map(|model| {
+            )?);
+        }
+        for model in [
+            GEMINI_3_1_FLASH_TTS_PREVIEW,
+            GEMINI_2_5_FLASH_PREVIEW_TTS,
+            GEMINI_2_5_PRO_PREVIEW_TTS,
+        ] {
+            models.push(ModelProfile::new(
+                ModelId::new(model)?,
+                speech_support_scope.clone(),
+                [ModelOperation::SynthesizeSpeech],
+                ModelLifecycle::Deprecated { replacement: None },
+                speech_deprecation_evidence.clone(),
+            )?);
+        }
+        for model in current_interactions_models() {
             let (lifecycle, evidence) = language_advisory(model, &generate_content_evidence);
-            ModelProfile::new(
-                ModelId::new(model).expect("Google model IDs are static"),
+            models.push(ModelProfile::new(
+                ModelId::new(model)?,
                 generate_content_support_scope.clone(),
                 [ModelOperation::Generate, ModelOperation::Stream],
                 lifecycle,
                 evidence,
-            )
-            .expect("Gemini Generate Content model profiles declare two operations")
-        }));
+            )?);
+        }
         let profile = ProviderProfile::verified(
             ProfileId::new(PROVIDER_ID)?,
             claims,

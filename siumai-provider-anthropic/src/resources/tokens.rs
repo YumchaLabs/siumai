@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use http::Method;
 use serde::{Deserialize, Serialize};
-use siumai_anthropic_compatible::MessagesRequestPolicy;
 use siumai_core::{CallOptions, Error, ErrorKind, LanguageRequest, ModelId};
 use siumai_protocol_anthropic::messages::{
     MESSAGES_COUNT_TOKENS_TARGET, MessagesEncodingRules,
     encode_count_tokens_request_for_scope_with_resolver_and_rules,
 };
+use siumai_providers_compat::anthropic_compatible::MessagesRequestPolicy;
 use siumai_transport::{ReplaySafety, RequestBody};
 
 use crate::AnthropicTokenCountOptions;
