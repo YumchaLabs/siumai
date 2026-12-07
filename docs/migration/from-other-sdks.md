@@ -112,7 +112,7 @@ If you use `async-openai` for OpenAI endpoints, Siumai offers both:
 
 | To migrate | Siumai API |
 |---|---|
-| Bedrock Agent Runtime Rerank | Use `bedrock_rerank` with SigV4 credentials. For an explicit next-page token, call `BedrockRerankModel::rerank_page`. [Amazon Bedrock guide](../providers/amazon-bedrock.md#rerank-text-candidates) |
+| Bedrock Agent Runtime Rerank | Use `bedrock_rerank` with SigV4 credentials for portable `rerank(...)` calls (auto-paginating within call limits). For an explicit next-page token, obtain a concrete handle and call `provider.rerank(id)?.rerank_page(request, options).await?`. [Amazon Bedrock guide](../providers/amazon-bedrock.md#rerank-text-candidates) |
 | Cohere v2 Chat | Use `cohere` for buffered or streaming language calls with tools. `CohereChatOptions` exposes typed thinking, JSON output, and strict tool controls. [Cohere guide](../providers/cohere.md#v2-chat) |
 | Azure OpenAI | Use the deployment name with the Language, Embedding, Image, Speech, or Transcription selector. Resource v1 accepts an explicit Responses handle. [Azure OpenAI guide](../providers/openai-compatible.md#azure-openai-deployments) |
 | Mistral | Use `mistral` for Chat Completions, `mistral_embedding` for text vectors, and `mistral_transcription` for final-result transcription. [Mistral guide](../providers/openai-compatible.md#mistral-chat-embeddings-and-transcription) |

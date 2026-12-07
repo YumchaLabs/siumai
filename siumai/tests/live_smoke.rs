@@ -119,13 +119,16 @@ async fn live_gemini_interactions_text_and_streaming() {
 #[ignore = "live network test requiring DEEPSEEK_API_KEY"]
 async fn live_deepseek_chat() {
     use siumai::prelude::*;
+    use siumai::providers::deepseek::models::DEEPSEEK_FLASH;
 
     if !env_present("DEEPSEEK_API_KEY") {
         eprintln!("skipping live_deepseek_chat: DEEPSEEK_API_KEY unset");
         return;
     }
 
-    let result = generate_text(deepseek("deepseek-chat"))
+    let model_id =
+        std::env::var("SIUMAI_LIVE_DEEPSEEK_MODEL").unwrap_or_else(|_| DEEPSEEK_FLASH.to_string());
+    let result = generate_text(deepseek(model_id))
         .prompt("Reply with exactly: DEEPSEEK-OK")
         .max_tokens(16)
         .await
@@ -268,6 +271,7 @@ async fn live_cross_protocol_gemini_to_openai_responses_and_anthropic_sse() {
 async fn live_cross_protocol_deepseek_to_openai_responses_sse() {
     use futures::StreamExt;
     use siumai::prelude::*;
+    use siumai::providers::deepseek::models::DEEPSEEK_FLASH;
     use siumai::server::encode_language_stream_as_openai_responses_sse;
 
     if !env_present("DEEPSEEK_API_KEY") {
@@ -277,7 +281,9 @@ async fn live_cross_protocol_deepseek_to_openai_responses_sse() {
         return;
     }
 
-    let model = deepseek("deepseek-chat")
+    let model_id =
+        std::env::var("SIUMAI_LIVE_DEEPSEEK_MODEL").unwrap_or_else(|_| DEEPSEEK_FLASH.to_string());
+    let model = deepseek(model_id.as_str())
         .resolve()
         .expect("resolve DeepSeek");
     let mut request = LanguageRequest::new(vec![Message::user("Reply with 2 words: deepseek ok")]);
@@ -287,7 +293,7 @@ async fn live_cross_protocol_deepseek_to_openai_responses_sse() {
         .stream(request, CallOptions::default())
         .await
         .expect("DeepSeek stream setup");
-    let body: String = encode_language_stream_as_openai_responses_sse(stream, "deepseek-chat")
+    let body: String = encode_language_stream_as_openai_responses_sse(stream, &model_id)
         .map(|frame| String::from_utf8_lossy(&frame.expect("Responses SSE frame")).into_owned())
         .collect::<Vec<_>>()
         .await

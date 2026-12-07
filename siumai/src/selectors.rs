@@ -1,4 +1,4 @@
-//! Process-shared lazy model selectors (`openai("gpt-5")`, `anthropic(...)`, `ollama(...)`, etc.).
+//! Process-shared lazy model selectors (`openai("gpt-6.2-sol")`, `anthropic(...)`, `ollama(...)`, etc.).
 //!
 //! Each selector initializes its provider from the process environment on first resolution and
 //! caches it in a retryable slot. Selectors reuse the provider's configured transports and their
@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use siumai_core::middleware::{LanguageModelMiddleware, wrap_shared_language_model};
-use siumai_core::{Error, LanguageModel, LanguageModelProvider, ModelId};
+use siumai_core::{Error, LanguageModel, LanguageModelProvider, ModelId, ModelLookupError};
 
 #[allow(dead_code)]
 struct RetryableSlot<P> {
@@ -47,7 +47,7 @@ impl<P> RetryableSlot<P> {
 
 type SelectorResolver = Box<dyn FnOnce(ModelId) -> Result<Arc<dyn LanguageModel>, Error> + Send>;
 
-/// Owned lazy model handle returned by ergonomic selectors such as `openai("gpt-5")`.
+/// Owned lazy model handle returned by ergonomic selectors such as `openai("gpt-6.2-sol")`.
 ///
 /// Implements [`siumai_runtime::ModelSource`] when the `runtime` feature is enabled so it can
 /// be passed directly to `generate_text(...)`, `stream_text(...)`, `generate_object(...)`,
@@ -123,6 +123,30 @@ impl siumai_runtime::ModelSource for ModelSelector {
 }
 
 #[allow(dead_code)]
+fn map_model_lookup_error(construction_message: &'static str, err: ModelLookupError) -> Error {
+    match err {
+        ModelLookupError::Construction { source } => {
+            Error::new(source.kind(), construction_message).with_source(source)
+        }
+        ModelLookupError::InvalidModelReference { source } => {
+            Error::new(source.kind(), "invalid model reference for selector").with_source(source)
+        }
+        other @ ModelLookupError::UnsupportedFamily { .. } => {
+            Error::unsupported("provider does not expose the requested model family")
+                .with_source(other)
+        }
+        other @ ModelLookupError::InvalidModelId(_) => {
+            Error::invalid_input("invalid model identifier for selector").with_source(other)
+        }
+        other @ ModelLookupError::IdentityMismatch { .. } => {
+            Error::configuration("provider returned an inconsistent model descriptor")
+                .with_source(other)
+        }
+        other => Error::invalid_input(construction_message).with_source(other),
+    }
+}
+
+#[allow(dead_code)]
 fn resolve_from_slot<P, E>(
     slot: &'static RetryableSlot<P>,
     init: fn() -> Result<P, E>,
@@ -135,8 +159,7 @@ where
 {
     let provider = slot.get_or_init(init)?;
     let model = provider.language_model(model_id).map_err(|err| {
-        Error::invalid_input("provider could not construct requested language model")
-            .with_source(err)
+        map_model_lookup_error("provider could not construct requested language model", err)
     })?;
     Ok(Arc::new(model))
 }
@@ -458,10 +481,14 @@ macro_rules! define_family_selectors {
                         let provider = $slot.get_or_init(<$provider>::from_env)?;
                         let model = siumai_core::$provider_trait::$lookup(provider.as_ref(), model_id)
                             .map_err(|err| {
-                                Error::invalid_input(concat!(
-                                    "provider could not construct requested ", $family, " model"
-                                ))
-                                .with_source(err)
+                                map_model_lookup_error(
+                                    concat!(
+                                        "provider could not construct requested ",
+                                        $family,
+                                        " model"
+                                    ),
+                                    err,
+                                )
                             })?;
                         Ok(Arc::new(model))
                     }),

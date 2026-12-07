@@ -30,7 +30,7 @@ pub mod options {
 
 pub mod tools {
     pub use siumai_providers_compat::xai::tools::{
-        XaiFileSearchTool, XaiImageGenerationAction, XaiMcpTool, XaiResponsesTool,
+        XaiFileSearchTool, XaiImageGenerationAction, XaiMcpSecret, XaiMcpTool, XaiResponsesTool,
         XaiWebSearchLocation, XaiWebSearchTool, XaiXSearchTool, code_execution, file_search,
         image_generation, mcp, view_image, view_x_video, web_search, web_search_with, x_search,
         x_search_with,

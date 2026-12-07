@@ -43,6 +43,11 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ### Changed
 
+- *(providers)* **Source-compatibility updates from the Wave 10 provider refresh**:
+  - `OpenAiSpeechOptions` added `custom_voice_id: Option<String>` (construct with builder methods or `..Default::default()` instead of exhaustive struct literals).
+  - `OpenAiTranscriptionOptions::known_speakers` changed from `Vec<OpenAiTranscriptionSpeakerReference>` to `Option<Vec<OpenAiTranscriptionSpeakerReference>>` so per-call `with_known_speakers([])` explicitly clears provider defaults instead of falling back to them.
+  - `OpenAiServiceTier` added the `Ultrafast` variant (update exhaustive `match` arms accordingly).
+  - `XaiMcpTool::server_url` now stores `XaiMcpSecret` for diagnostic redaction (assign via `.into()` and inspect via `.expose_secret()`).
 - *(workspace)* [**breaking**] Consolidated the workspace from 26 legacy crates into **16 focused crates** (including the new native `siumai-provider-bedrock` crate):
   - Merged `siumai-openai-compatible`, `siumai-anthropic-compatible`, and 10 focused vendor crates (`deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs`) behind additive Cargo features in `siumai-providers-compat`, and deduplicated shared auth, configured-client, HTTP, language-codec, and media internals across all 28 single-feature configurations (-2,513 LOC with public API preservation).
   - Absorbed `siumai-provider-google-vertex` into `siumai-provider-anthropic` behind feature `vertex`.

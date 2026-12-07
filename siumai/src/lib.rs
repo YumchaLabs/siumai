@@ -2,7 +2,7 @@
 //!
 //! Siumai offers three complementary entry paths sharing one type-safe core:
 //!
-//! 1. **Zero-ceremony selectors**: `generate_text(openai("gpt-5")).prompt("...").await?`
+//! 1. **Zero-ceremony selectors**: `generate_text(openai("gpt-6.2-sol")).prompt("...").await?`
 //!    (reads env once into a process-shared provider pool).
 //! 2. **Typed provider hub**: `Siumai::builder().openai_from_env()?` /
 //!    `Siumai::builder().ollama().build()?` / `Siumai::builder().openai_compatible(name, url)?.build()?`.

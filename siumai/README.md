@@ -6,9 +6,11 @@ the same model-family contracts. Native resources and typed options live under `
 
 ## Generate and stream text
 
-Enable `openai` and `runtime` and set `OPENAI_API_KEY`. Lazy selectors resolve a provider from its
-environment on first use. Models from that provider share the HTTP connection pool, and a failed
-initialization can be retried.
+Enable `openai` and `runtime` and set `OPENAI_API_KEY`. Lazy selectors resolve a process-shared
+provider from its environment on first use, and a failed initialization can be retried. Models from
+that provider share its configured transports (providers with separate service hosts, such as
+official SigV4 Amazon Bedrock Runtime for Converse and Agent Runtime for Rerank, maintain one
+transport per endpoint under the shared provider).
 
 ```rust,no_run
 # #[cfg(all(feature = "openai", feature = "runtime"))]

@@ -1682,6 +1682,32 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
     );
 }
 
+#[cfg(feature = "aws-bedrock")]
+#[test]
+fn facade_bedrock_rerank_selector_preserves_bearer_configuration_error() {
+    use siumai::prelude::*;
+    use siumai::providers::aws_bedrock::models;
+
+    if !in_selector_test_child(
+        "facade_bedrock_rerank_selector_preserves_bearer_configuration_error",
+        |command| {
+            command
+                .env("AWS_REGION", "us-east-1")
+                .env("AWS_BEARER_TOKEN_BEDROCK", "offline-bearer-token")
+                .env_remove("AWS_ACCESS_KEY_ID")
+                .env_remove("AWS_SECRET_ACCESS_KEY")
+                .env_remove("AWS_SESSION_TOKEN");
+        },
+    ) {
+        return;
+    }
+
+    let Err(err) = bedrock_rerank(models::AMAZON_RERANK_1_0).resolve() else {
+        panic!("official Bedrock rerank must reject bearer credentials");
+    };
+    assert_eq!(err.kind(), siumai::ErrorKind::Configuration);
+}
+
 #[cfg(feature = "cohere")]
 #[test]
 fn facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot() {
@@ -1693,6 +1719,7 @@ fn facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot() {
             CohereThinking, CohereToolPlan,
         },
     };
+    use siumai::{ErrorKind, MessageRole, ToolCall};
 
     const KEY: &str = "offline-cohere-key";
     if !in_selector_test_child(
@@ -1709,16 +1736,40 @@ fn facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot() {
     let _: &CohereLanguageModel = language.model();
     assert_eq!(language.descriptor().api_mode(), Some("v2-chat"));
 
-    let options = CohereChatOptions::new()
+    let grounded_options = CohereChatOptions::new()
         .with_thinking(CohereThinking::Disabled)
         .with_safety_mode(CohereSafetyMode::Contextual)
+        .with_documents(vec![CohereDocument::Text("fixture document".into())]);
+    CallOptions::default()
+        .with_provider_options_for(&language, &grounded_options)
+        .unwrap();
+    let formatted_options =
+        CohereChatOptions::new().with_response_format(CohereResponseFormat::Text);
+    CallOptions::default()
+        .with_provider_options_for(&language, &formatted_options)
+        .unwrap();
+
+    let mutually_exclusive = CohereChatOptions::new()
         .with_documents(vec![CohereDocument::Text("fixture document".into())])
         .with_response_format(CohereResponseFormat::Text);
-    CallOptions::default()
-        .with_provider_options_for(&language, &options)
+    let invalid_call = CallOptions::default()
+        .with_provider_options_for(&language, &mutually_exclusive)
         .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = runtime
+        .block_on(language.model().generate(
+            LanguageRequest::new(vec![Message::user("hello")]),
+            invalid_call,
+        ))
+        .expect_err("Cohere must reject documents combined with response_format before submission");
+    assert_eq!(err.error().kind(), ErrorKind::Unsupported);
+
     let plan = CohereToolPlan::new("Look up the source document");
-    Message::assistant("Reading the source")
+    let tool_call = ToolCall::local("call_1", "lookup", serde_json::json!({"id": 1})).unwrap();
+    Message::new(MessageRole::Assistant, [ContentPart::ToolCall(tool_call)])
         .with_provider_annotation(&plan)
         .unwrap();
 
