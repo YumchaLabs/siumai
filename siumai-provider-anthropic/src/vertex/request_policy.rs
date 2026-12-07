@@ -1,7 +1,7 @@
 use siumai_core::{
     ContentPart, Error, ErrorKind, LanguageRequest, MediaData, MessageRole, ModelId,
 };
-use siumai_protocol_anthropic::messages::{OutputEffort, ThinkingConfig};
+use siumai_protocol_anthropic::messages::{InferenceSpeed, OutputEffort, ThinkingConfig};
 use siumai_providers_compat::anthropic_compatible::{
     MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
 };
@@ -27,6 +27,10 @@ impl MessagesRequestPolicy for GoogleVertexAnthropicRequestPolicy {
         options: &mut MessagesCallOptions,
     ) -> Result<MessagesRequestRequirements, Error> {
         prepare_claude_reasoning(model, request, options)?;
+        validate_speed(
+            model.as_str(),
+            options.speed() == Some(InferenceSpeed::Fast),
+        )?;
         validate_model_request(model, request, options)?;
         reject_mid_conversation_system_messages(request)?;
         reject_url_media(request)?;
@@ -93,15 +97,23 @@ fn validate_model_request(
     validate_output_limit(model.as_str(), request.generation.max_output_tokens)
 }
 
-fn validate_model_options(
+pub(super) fn validate_speed(model: &str, fast: bool) -> Result<(), Error> {
+    // Google-managed availability, verified 2026-12-07.
+    // https://platform.claude.com/docs/en/build-with-claude/fast-mode#feature-availability
+    if fast && !matches!(model, CLAUDE_FABLE_5_2 | CLAUDE_MYTHOS_5_2) {
+        return Err(Error::unsupported(
+            "fast mode is not verified for this Vertex Claude model",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_model_options(
     model: &str,
     thinking: Option<ThinkingConfig>,
     effort: Option<OutputEffort>,
 ) -> Result<(), Error> {
     match model {
-        CLAUDE_OPUS_5 | CLAUDE_SONNET_5 | CLAUDE_OPUS_4_8 | CLAUDE_OPUS_4_7 => {
-            reject_manual_thinking(thinking)?;
-        }
         CLAUDE_HAIKU_4_5_20251001
         | CLAUDE_SONNET_4_5_20250929
         | CLAUDE_OPUS_4_1_20250805
@@ -199,15 +211,6 @@ fn reject_unverified_options(options: &MessagesCallOptions) -> Result<(), Error>
         return Err(Error::new(
             ErrorKind::Unsupported,
             "Anthropic server-side fallbacks are not supported by Vertex AI",
-        ));
-    }
-    Ok(())
-}
-
-fn reject_manual_thinking(thinking: Option<ThinkingConfig>) -> Result<(), Error> {
-    if matches!(thinking, Some(ThinkingConfig::Enabled { .. })) {
-        return Err(invalid(
-            "this model accepts adaptive or disabled thinking, not legacy manual thinking",
         ));
     }
     Ok(())

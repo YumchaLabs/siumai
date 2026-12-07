@@ -15,6 +15,7 @@ use super::{MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND, PROTOCOL_ID};
 /// Decode one terminal Anthropic Messages response into the canonical response.
 ///
 /// Thinking blocks require a signature and retain their native replay state.
+/// Client toolset members are retained as opaque blocks with their toolset identity.
 pub fn decode_response(
     body: &[u8],
     scope: &ProviderScope,
@@ -172,7 +173,7 @@ pub(crate) fn decode_content_block(
             let caller = validate_caller(object)?;
             let toolset = super::native_content::toolset_name(object)?;
             let mut parts = Vec::new();
-            if caller_is_replayable(caller) {
+            if toolset.is_none() && caller_is_replayable(caller) {
                 parts.push(ContentPart::ToolCall(
                     ToolCall::local(id, name, input)
                         .map_err(MessagesCodecError::InvalidToolCall)?,

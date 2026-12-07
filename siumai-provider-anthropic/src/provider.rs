@@ -236,7 +236,8 @@ impl AnthropicProviderBuilder {
     ///
     /// The provider keeps ownership of the official or custom replay audience selected by the
     /// endpoint configuration. This method changes only the caller scope and is the preferred path
-    /// for Files-in-Messages and hosted-tool continuation on the official endpoint.
+    /// for replay across separately configured providers in the same account or workspace.
+    /// The official endpoint defaults to a fresh scope for each provider instance.
     pub fn with_caller_scope(mut self, caller_scope: ReplayDomainId) -> Self {
         self.caller_scope = Some(caller_scope);
         self
@@ -270,6 +271,16 @@ impl AnthropicProviderBuilder {
         };
         let replay_domain = match self.caller_scope {
             Some(caller_scope) => replay_domain.with_caller_scope(caller_scope),
+            None if provider_verified_endpoint && replay_domain.caller_scope().is_none() => {
+                let mut bytes = [0; 16];
+                SysRng
+                    .try_fill_bytes(&mut bytes)
+                    .map_err(AnthropicConfigError::ReplayIdentityUnavailable)?;
+                replay_domain.with_caller_scope(ReplayDomainId::new(format!(
+                    "instance-{:032x}",
+                    u128::from_be_bytes(bytes)
+                ))?)
+            }
             None => replay_domain,
         };
         if replay_domain.audience().is_official() != provider_verified_endpoint {
@@ -406,6 +417,10 @@ impl LanguageModel for AnthropicLanguageModel {
     ) -> Result<LanguageResponse, LanguageCallError> {
         let options = options.resolve_deadline().map_err(Error::from)?;
         crate::projection::validate_compaction_call_options(self, &options)?;
+        let mut request = request;
+        if options.tools_disabled() {
+            crate::request_policy::suppress_request_tools(&mut request)?;
+        }
         self.inner.generate(request, options).await
     }
 
@@ -416,6 +431,10 @@ impl LanguageModel for AnthropicLanguageModel {
     ) -> Result<LanguageStream, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
         crate::projection::validate_compaction_call_options(self, &options)?;
+        let mut request = request;
+        if options.tools_disabled() {
+            crate::request_policy::suppress_request_tools(&mut request)?;
+        }
         self.inner.stream(request, options).await
     }
 }

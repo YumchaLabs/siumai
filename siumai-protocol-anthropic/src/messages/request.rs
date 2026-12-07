@@ -13,7 +13,9 @@ use super::annotations::{
     MessagesAnnotationResolver, MessagesFileBlock, MidConversationToolChange,
     MidConversationToolChangeKind, NoMessagesAnnotations, file_scope_is_complete,
 };
-use super::compaction::{validate_compaction_block, validate_compaction_request};
+use super::compaction::{
+    is_signed_compaction, validate_compaction_block, validate_compaction_request,
+};
 use super::native_content::{
     AnthropicHostedToolBlockRef, caller_is_replayable, inspect_hosted_tool_value,
     is_maintained_hosted_kind, toolset_name, validate_caller,
@@ -248,6 +250,11 @@ fn encode_count_tokens_request_with_optional_scope(
         .map_err(MessagesCodecError::InvalidLanguageRequest)?;
     validate_count_tokens_generation_fields(request)?;
     options.validate(request)?;
+    let (thinking, effort) = resolve_reasoning(
+        request.generation.reasoning,
+        options.thinking,
+        options.output_effort,
+    )?;
 
     let cache_style = rules.cache_control();
     let (system, messages) = encode_prompt(
@@ -300,7 +307,7 @@ fn encode_count_tokens_request_with_optional_scope(
         body.insert("tool_choice".to_string(), encode_tool_choice(tool_choice)?);
     }
     if let Some(output_config) = encode_output_config(
-        options.output_effort,
+        effort,
         request.structured_output.as_ref(),
         options.task_budget,
     )? {
@@ -312,7 +319,7 @@ fn encode_count_tokens_request_with_optional_scope(
             encode_cache_control(cache_control, cache_style)?,
         );
     }
-    if let Some(thinking) = options.thinking {
+    if let Some(thinking) = thinking {
         body.insert("thinking".to_string(), encode_thinking(thinking));
     }
     if let Some(speed) = options.speed {
@@ -371,30 +378,57 @@ fn validate_count_tokens_generation_fields(
 
 /// Resolve portable reasoning into Messages controls for encoding and provider policy checks.
 ///
-/// Explicit native thinking or output effort takes precedence over portable reasoning.
+/// Each explicit native control takes precedence over its portable counterpart.
 pub fn resolve_effective_reasoning(
     generation_reasoning: Option<ReasoningEffort>,
     native_thinking: Option<ThinkingConfig>,
     native_effort: Option<OutputEffort>,
 ) -> Result<(Option<ThinkingConfig>, Option<OutputEffort>), Error> {
-    if native_thinking.is_some() || native_effort.is_some() {
-        return Ok((native_thinking, native_effort));
-    }
-    let effort = match generation_reasoning {
-        None => None,
-        Some(ReasoningEffort::None) => return Ok((Some(ThinkingConfig::Disabled), None)),
-        Some(ReasoningEffort::Low) => Some(OutputEffort::Low),
-        Some(ReasoningEffort::Medium) => Some(OutputEffort::Medium),
-        Some(ReasoningEffort::High) => Some(OutputEffort::High),
-        Some(ReasoningEffort::XHigh) => Some(OutputEffort::XHigh),
-        Some(ReasoningEffort::Max) => Some(OutputEffort::Max),
-        Some(_) => {
-            return Err(Error::unsupported(
-                "Anthropic Messages cannot encode the requested reasoning effort",
-            ));
+    resolve_reasoning(generation_reasoning, native_thinking, native_effort).map_err(Error::from)
+}
+
+fn resolve_reasoning(
+    generation_reasoning: Option<ReasoningEffort>,
+    native_thinking: Option<ThinkingConfig>,
+    native_effort: Option<OutputEffort>,
+) -> Result<(Option<ThinkingConfig>, Option<OutputEffort>), MessagesCodecError> {
+    let portable_thinking =
+        (generation_reasoning == Some(ReasoningEffort::None)).then_some(ThinkingConfig::Disabled);
+    let effort = match (native_effort, generation_reasoning) {
+        (Some(effort), _) => Some(effort),
+        (None, None | Some(ReasoningEffort::None)) => None,
+        (None, Some(ReasoningEffort::Low)) => Some(OutputEffort::Low),
+        (None, Some(ReasoningEffort::Medium)) => Some(OutputEffort::Medium),
+        (None, Some(ReasoningEffort::High)) => Some(OutputEffort::High),
+        (None, Some(ReasoningEffort::XHigh)) => Some(OutputEffort::XHigh),
+        (None, Some(ReasoningEffort::Max)) => Some(OutputEffort::Max),
+        (None, Some(_)) => {
+            return Err(MessagesCodecError::UnsupportedReasoning(Box::new(
+                Error::unsupported(
+                    "Anthropic Messages cannot encode the requested reasoning effort",
+                ),
+            )));
         }
     };
-    Ok((None, effort))
+    let thinking = native_thinking.or(portable_thinking);
+    validate_reasoning_combination(thinking, effort, "thinking")?;
+    Ok((thinking, effort))
+}
+
+pub(crate) fn validate_reasoning_combination(
+    thinking: Option<ThinkingConfig>,
+    effort: Option<OutputEffort>,
+    field: &'static str,
+) -> Result<(), MessagesCodecError> {
+    if thinking == Some(ThinkingConfig::BetweenTools)
+        && matches!(effort, Some(OutputEffort::XHigh | OutputEffort::Max))
+    {
+        return Err(MessagesCodecError::InvalidOption {
+            field,
+            reason: "between_tools requires low, medium, or high effort",
+        });
+    }
+    Ok(())
 }
 
 fn encode_request_with_optional_scope(
@@ -516,23 +550,11 @@ fn encode_request_with_optional_scope(
     if let Some(tool_choice) = &request.tool_choice {
         body.insert("tool_choice".to_string(), encode_tool_choice(tool_choice)?);
     }
-    let (effective_thinking, effective_output_effort) = resolve_effective_reasoning(
+    let (effective_thinking, effective_output_effort) = resolve_reasoning(
         request.generation.reasoning,
         options.thinking,
         options.output_effort,
-    )
-    .map_err(|error| MessagesCodecError::UnsupportedReasoning(Box::new(error)))?;
-    if effective_thinking == Some(ThinkingConfig::BetweenTools)
-        && matches!(
-            effective_output_effort,
-            Some(OutputEffort::XHigh | OutputEffort::Max)
-        )
-    {
-        return Err(MessagesCodecError::InvalidOption {
-            field: "thinking",
-            reason: "between_tools requires low, medium, or high effort",
-        });
-    }
+    )?;
     if let Some(output_config) = encode_output_config(
         effective_output_effort,
         request.structured_output.as_ref(),
@@ -992,7 +1014,10 @@ fn encode_content_part(
         ContentPart::Reasoning { .. } => Err(MessagesCodecError::Unsupported {
             feature: "reasoning history without its native signed Anthropic block",
         }),
-        ContentPart::ProviderOpaque(item) if role == MessageRole::Assistant => {
+        ContentPart::ProviderOpaque(item)
+            if role == MessageRole::Assistant
+                || (role == MessageRole::User && is_signed_compaction(item.data())) =>
+        {
             Ok(Some(encode_opaque_item(item, scope)?))
         }
         ContentPart::ProviderOpaque(_) => Err(MessagesCodecError::Unsupported {
@@ -1249,7 +1274,12 @@ fn encode_opaque_item(
                 });
             }
         }
-        "compaction" => validate_compaction_block(block)?,
+        "compaction" => {
+            validate_compaction_block(block)?;
+            if is_signed_compaction(block) {
+                validate_complete_native_replay_scope(item, scope)?;
+            }
+        }
         "tool_use" => {
             let object = block
                 .as_object()
@@ -1352,6 +1382,10 @@ fn validate_native_tool_call_projection(
             .iter()
             .filter(|(_, call)| call.id() == id)
             .collect::<Vec<_>>();
+        // Older histories may still carry a paired local projection of a toolset member.
+        if matching.is_empty() && toolset.is_some() {
+            continue;
+        }
         if matching.len() != 1 {
             return Err(MessagesCodecError::InvalidOption {
                 field: "messages.tool_use",
@@ -1489,7 +1523,7 @@ fn validate_complete_native_replay_scope(
     selected_scope: Option<&ProviderScope>,
 ) -> Result<(), MessagesCodecError> {
     let selected_scope = selected_scope.ok_or(MessagesCodecError::Unsupported {
-        feature: "native Anthropic hosted-tool replay without an exact provider scope",
+        feature: "native Anthropic replay without an exact provider scope",
     })?;
     let item_scope = item.provenance().scope();
     let complete = |scope: &ProviderScope| {
@@ -1506,7 +1540,7 @@ fn validate_complete_native_replay_scope(
         || !item.provenance().matches_replay_target(selected_scope)
     {
         return Err(MessagesCodecError::Unsupported {
-            feature: "native Anthropic hosted-tool content outside the complete replay scope",
+            feature: "native Anthropic content outside the complete replay scope",
         });
     }
     Ok(())
@@ -1966,13 +2000,66 @@ fn validate_toolset_choice(
 ) -> Result<(), MessagesCodecError> {
     if let Some(ToolChoice::Named { name }) = choice
         && tools.iter().any(|tool| match tool["type"].as_str() {
-            Some("computer_toolset_20260801") => name == "computer",
-            Some("browser_toolset_20260801") => name == "browser",
+            Some("computer_toolset_20260801") => matches!(
+                name.as_str(),
+                "computer"
+                    | "cursor_position"
+                    | "zoom"
+                    | "screenshot"
+                    | "left_click"
+                    | "right_click"
+                    | "middle_click"
+                    | "double_click"
+                    | "triple_click"
+                    | "left_click_drag"
+                    | "left_mouse_down"
+                    | "left_mouse_up"
+                    | "mouse_move"
+                    | "scroll"
+                    | "type"
+                    | "key"
+                    | "hold_key"
+                    | "wait"
+            ),
+            Some("browser_toolset_20260801") => matches!(
+                name.as_str(),
+                "browser"
+                    | "navigate"
+                    | "screenshot"
+                    | "zoom"
+                    | "scroll"
+                    | "left_click"
+                    | "right_click"
+                    | "middle_click"
+                    | "double_click"
+                    | "triple_click"
+                    | "hover"
+                    | "left_click_drag"
+                    | "left_mouse_down"
+                    | "left_mouse_up"
+                    | "mouse_move"
+                    | "type"
+                    | "key"
+                    | "hold_key"
+                    | "wait"
+                    | "read_page"
+                    | "find"
+                    | "get_page_text"
+                    | "form_input"
+                    | "file_upload"
+                    | "read_console"
+                    | "read_network"
+                    | "javascript_exec"
+                    | "new_tab"
+                    | "list_tabs"
+                    | "switch_tab"
+                    | "close_tab"
+            ),
             _ => false,
         })
     {
         return Err(MessagesCodecError::Unsupported {
-            feature: "forcing a client toolset by name",
+            feature: "forcing a client toolset or its members by name",
         });
     }
     Ok(())

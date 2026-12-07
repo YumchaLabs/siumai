@@ -6,10 +6,14 @@ use siumai_providers_compat::anthropic_compatible::{
 };
 use siumai_transport::RequestHeaders;
 
-use crate::projection::validate_projected_compaction;
+use super::request_policy::{validate_model_options, validate_speed};
+use crate::projection::{
+    has_forced_tool, projected_reasoning, projected_reasoning_beta, validate_projected_compaction,
+};
 use crate::request_policy::{
     COMPACTION_BETA, COMPUTER_USE_20250124_BETA, COMPUTER_USE_BETA, CONTEXT_MANAGEMENT_BETA,
-    ON_DEMAND_COMPACTION_BETA, TASK_BUDGET_BETA, THINKING_UPDATES_BETA,
+    ON_DEMAND_COMPACTION_BETA, TASK_BUDGET_BETA, THINKING_UPDATES_BETA, claude_reasoning_model,
+    validate_claude_reasoning,
 };
 
 /// Vertex AI envelope projection for one canonical Anthropic Messages body.
@@ -22,8 +26,20 @@ impl MessagesRequestProjection for GoogleVertexAnthropicProjection {
         context: &MessagesRequestProjectionContext<'_>,
         mut body: Value,
     ) -> Result<ProjectedMessagesRequest, Error> {
+        let model = context.model().as_str();
+        let (thinking, effort) = projected_reasoning(&body)?;
+        validate_claude_reasoning(
+            claude_reasoning_model(model),
+            has_forced_tool(&body),
+            thinking,
+            effort,
+        )?;
+        validate_model_options(model, thinking, effort)?;
+        validate_speed(model, body["speed"] == "fast")?;
+        let beta_header = projected_reasoning_beta(&body, context.beta_header());
+        let beta_header = beta_header.as_deref().or(context.beta_header());
         let mut headers = RequestHeaders::new();
-        if let Some(beta_header) = context.beta_header() {
+        if let Some(beta_header) = beta_header {
             if !beta_header.split(',').all(is_supported_beta) {
                 return Err(Error::unsupported(
                     "this Anthropic beta is not supported by Claude on Vertex AI",
@@ -45,13 +61,9 @@ impl MessagesRequestProjection for GoogleVertexAnthropicProjection {
         }
         validate_projected_compaction(
             &body,
-            context
-                .beta_header()
-                .into_iter()
-                .flat_map(|value| value.split(',')),
+            beta_header.into_iter().flat_map(|value| value.split(',')),
         )?;
         validate_vertex_controls(&body)?;
-        let model = context.model().as_str();
         validate_model_segment(model)?;
         let object = body.as_object_mut().ok_or_else(|| {
             Error::new(

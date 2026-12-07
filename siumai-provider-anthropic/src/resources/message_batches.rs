@@ -960,8 +960,9 @@ impl AnthropicMessageBatches {
             MAX_BATCH_REQUEST_BYTES.min(self.runtime.transport.limits().max_request_bytes);
         let mut body = BatchCreateBodyEncoder::new(maximum_body_bytes)?;
         let mut beta_features = BTreeSet::new();
+        let tools_disabled = call_options.tools_disabled();
         for item in request.requests {
-            let item = self.encode_item(item, &mut beta_features)?;
+            let item = self.encode_item(item, &mut beta_features, tools_disabled)?;
             body.push(&item)?;
         }
         let body = body.finish()?;
@@ -1112,9 +1113,14 @@ impl AnthropicMessageBatches {
 
     fn encode_item(
         &self,
-        item: AnthropicBatchItem,
+        mut item: AnthropicBatchItem,
         beta_features: &mut BTreeSet<String>,
+        tools_disabled: bool,
     ) -> Result<BatchItemWire, Error> {
+        if tools_disabled {
+            crate::request_policy::suppress_request_tools(&mut item.request)?;
+            item.options.suppress_tools();
+        }
         item.validate_for_batch()?;
         let mut engine_options = item.options.to_engine();
         let requirements =

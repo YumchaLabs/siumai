@@ -92,6 +92,7 @@ impl fmt::Debug for DecodedMessagesRequest {
 /// Explicitly enabled or adaptive thinking with no effort maps to medium
 /// portable effort, and disabled thinking takes precedence over effort.
 /// Unsupported block and tool types are rejected.
+/// On-demand compaction requires native execution and is rejected.
 ///
 /// ```
 /// use siumai_protocol_anthropic::messages::decode_messages_request;
@@ -114,6 +115,11 @@ pub fn decode_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Er
     check_json_depth(body)?;
     let ObjectWire(wire): ObjectWire<RequestWire> =
         serde_json::from_slice(body).map_err(invalid_wire)?;
+    if wire.compaction.is_some() {
+        return Err(Error::unsupported(
+            "on-demand compaction requires native Anthropic Messages execution",
+        ));
+    }
     let BoundedArray(turns) = wire.messages;
     if turns.is_empty() {
         return Err(Error::invalid_input(
@@ -220,6 +226,7 @@ struct RequestWire {
     service_tier: Option<MessagesServiceTierPreference>,
     metadata: Option<ObjectWire<MetadataWire>>,
     output_config: Option<ObjectWire<OutputConfigWire>>,
+    compaction: Option<IgnoredAny>,
     tool_choice: Option<ObjectWire<ToolChoiceWire>>,
     #[serde(default)]
     tools: BoundedArray<Map<String, Value>, MAX_TOOL_LIST>,

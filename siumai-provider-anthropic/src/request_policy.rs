@@ -2,14 +2,17 @@ use siumai_core::{
     ContentPart, Error, ErrorKind, LanguageRequest, MessageRole, ModelId, ToolChoice,
 };
 use siumai_protocol_anthropic::messages::{
-    AnthropicTool, ContextManagementEdit, InferenceSpeed, OPAQUE_CONTENT_BLOCK_KIND, OutputEffort,
-    PROTOCOL_ID, ServerFallbacks, ThinkingConfig, ThinkingDisplay, resolve_effective_reasoning,
+    AnthropicTool, ContextManagementEdit, InferenceSpeed, MessagesAnnotationResolver,
+    OPAQUE_CONTENT_BLOCK_KIND, OutputEffort, PROTOCOL_ID, ServerFallbacks, ThinkingConfig,
+    ThinkingDisplay, resolve_effective_reasoning,
 };
 use siumai_providers_compat::anthropic_compatible::{
     MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
 };
 
-use crate::annotations::{AnthropicContentOptions, AnthropicToolOptions};
+use crate::annotations::{
+    AnthropicAnnotationResolver, AnthropicContentOptions, AnthropicToolOptions,
+};
 use crate::models::*;
 
 const SERVER_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
@@ -199,17 +202,37 @@ pub(crate) fn prepare_claude_reasoning(
     request: &LanguageRequest,
     options: &mut MessagesCallOptions,
 ) -> Result<(), Error> {
-    let (portable_thinking, portable_effort) =
-        resolve_effective_reasoning(request.generation.reasoning, None, None)?;
-    let thinking = options.thinking().or(portable_thinking);
-    let effort = options.output_effort().or(portable_effort);
+    let (thinking, effort) = resolve_effective_reasoning(
+        request.generation.reasoning,
+        options.thinking(),
+        options.output_effort(),
+    )?;
     if let Some(thinking) = thinking {
         *options = std::mem::take(options).with_thinking(thinking);
     }
     if let Some(effort) = effort {
         *options = std::mem::take(options).with_output_effort(effort);
     }
-    validate_claude_reasoning(model.as_str(), request, thinking, effort)?;
+    let forced_tool = matches!(
+        request.tool_choice,
+        Some(ToolChoice::Required | ToolChoice::Named { .. })
+    );
+    validate_claude_reasoning(
+        claude_reasoning_model(model.as_str()),
+        forced_tool,
+        thinking,
+        effort,
+    )?;
+    if let Some(ServerFallbacks::Explicit(fallbacks)) = options.fallbacks() {
+        for fallback in fallbacks {
+            validate_claude_reasoning(
+                fallback.model_name(),
+                forced_tool,
+                fallback.thinking(),
+                fallback.output_config().and_then(|config| config.effort()),
+            )?;
+        }
+    }
 
     if options
         .task_budget()
@@ -238,12 +261,26 @@ pub(crate) fn prepare_claude_reasoning(
     Ok(())
 }
 
-fn validate_claude_reasoning(
+#[cfg(feature = "vertex")]
+pub(crate) fn claude_reasoning_model(model: &str) -> &str {
+    match model {
+        crate::vertex::CLAUDE_HAIKU_4_5_20251001 => CLAUDE_HAIKU_4_5_20251001,
+        _ => model,
+    }
+}
+
+#[cfg(not(feature = "vertex"))]
+fn claude_reasoning_model(model: &str) -> &str {
+    model
+}
+
+pub(crate) fn validate_claude_reasoning(
     model: &str,
-    request: &LanguageRequest,
+    forced_tool: bool,
     thinking: Option<ThinkingConfig>,
     effort: Option<OutputEffort>,
 ) -> Result<(), Error> {
+    resolve_effective_reasoning(None, thinking, effort)?;
     let always_adaptive = matches!(
         model,
         CLAUDE_OPUS_5_5
@@ -268,8 +305,17 @@ fn validate_claude_reasoning(
             "this Claude model requires adaptive thinking",
         ));
     }
-    if matches!(model, CLAUDE_SONNET_5_5 | CLAUDE_HAIKU_5_5)
-        && matches!(thinking, Some(ThinkingConfig::Enabled { .. }))
+    // The legacy thinking guide excludes manual budgets from Claude 4.7 onward.
+    // https://platform.claude.com/docs/en/build-with-claude/extended-thinking (2026-12-07)
+    if matches!(
+        model,
+        CLAUDE_OPUS_5
+            | CLAUDE_SONNET_5
+            | CLAUDE_OPUS_4_8
+            | CLAUDE_OPUS_4_7
+            | CLAUDE_SONNET_5_5
+            | CLAUDE_HAIKU_5_5
+    ) && matches!(thinking, Some(ThinkingConfig::Enabled { .. }))
     {
         return Err(Error::invalid_input(
             "this Claude model does not support a manual thinking budget",
@@ -290,43 +336,69 @@ fn validate_claude_reasoning(
         }
     }
     if thinking == Some(ThinkingConfig::BetweenTools)
-        && (matches!(effort, Some(OutputEffort::XHigh | OutputEffort::Max))
-            || matches!(
-                model,
-                CLAUDE_HAIKU_5_5
-                    | CLAUDE_OPUS_5
-                    | CLAUDE_SONNET_5
-                    | CLAUDE_OPUS_4_8
-                    | CLAUDE_OPUS_4_7
-                    | CLAUDE_OPUS_4_6
-                    | CLAUDE_SONNET_4_6
-                    | CLAUDE_HAIKU_4_5
-                    | CLAUDE_HAIKU_4_5_20251001
-                    | CLAUDE_MYTHOS_PREVIEW
-            ))
+        && matches!(
+            model,
+            CLAUDE_HAIKU_5_5
+                | CLAUDE_OPUS_5
+                | CLAUDE_SONNET_5
+                | CLAUDE_OPUS_4_8
+                | CLAUDE_OPUS_4_7
+                | CLAUDE_OPUS_4_6
+                | CLAUDE_SONNET_4_6
+                | CLAUDE_HAIKU_4_5
+                | CLAUDE_HAIKU_4_5_20251001
+                | CLAUDE_MYTHOS_PREVIEW
+        )
     {
         return Err(Error::invalid_input(
             "between_tools is unsupported for this Claude model or effort",
         ));
     }
-    if matches!(
-        request.tool_choice,
-        Some(ToolChoice::Required | ToolChoice::Named { .. })
-    ) && (matches!(thinking, Some(ThinkingConfig::Enabled { .. }))
-        || matches!(
-            model,
-            CLAUDE_OPUS_5_5
-                | CLAUDE_SONNET_5_5
-                | CLAUDE_FABLE_5_2
-                | CLAUDE_MYTHOS_5_2
-                | CLAUDE_FABLE_5_1
-                | CLAUDE_MYTHOS_5_1
-        ))
+    if forced_tool
+        && (matches!(thinking, Some(ThinkingConfig::Enabled { .. }))
+            || matches!(
+                model,
+                CLAUDE_OPUS_5_5
+                    | CLAUDE_SONNET_5_5
+                    | CLAUDE_FABLE_5_2
+                    | CLAUDE_MYTHOS_5_2
+                    | CLAUDE_FABLE_5_1
+                    | CLAUDE_MYTHOS_5_1
+            ))
     {
         return Err(Error::invalid_input(
             "forced tool choice is incompatible with this Claude model or thinking mode",
         ));
     }
+    Ok(())
+}
+
+/// Suppress new tool declarations and tool changes, preserving historical calls and results.
+pub(crate) fn suppress_request_tools(request: &mut LanguageRequest) -> Result<(), Error> {
+    request.tools.clear();
+    request.tool_choice = None;
+    let mut messages = Vec::with_capacity(request.messages.len());
+    for mut message in request.messages.drain(..) {
+        if message.role() == MessageRole::System && !message.content().is_empty() {
+            let content = message.content_mut();
+            for part in std::mem::take(content) {
+                if matches!(part.content(), ContentPart::Text { text } if text.is_empty())
+                    && AnthropicAnnotationResolver
+                        .resolve_content(part.annotations())?
+                        .tool_change()
+                        .is_some()
+                {
+                    continue;
+                }
+                content.push(part);
+            }
+            if content.is_empty() {
+                continue;
+            }
+        }
+        messages.push(message);
+    }
+    request.messages = messages;
     Ok(())
 }
 

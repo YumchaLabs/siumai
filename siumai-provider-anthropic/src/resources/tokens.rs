@@ -58,6 +58,12 @@ impl AnthropicTokens {
             )
             .with_source(source)
         })?;
+        let mut request = request;
+        let mut options = options;
+        if call_options.tools_disabled() {
+            crate::request_policy::suppress_request_tools(&mut request)?;
+            options.suppress_tools();
+        }
         let mut engine_options = options.to_engine();
         let requirements = AnthropicRequestPolicy.prepare(&model, &request, &mut engine_options)?;
         let mut protocol_options = options.to_protocol();

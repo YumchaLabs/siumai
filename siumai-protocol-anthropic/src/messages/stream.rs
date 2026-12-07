@@ -10,6 +10,7 @@ use siumai_core::{
 };
 
 use super::MessagesCodecError;
+use super::compaction::is_signed_compaction;
 use super::error::classify_stream_failure;
 use super::native_content::{
     caller_is_replayable, is_hosted_tool_use_kind, toolset_name, validate_caller,
@@ -502,6 +503,7 @@ enum ActiveBlock {
         object: Map<String, Value>,
         content: Option<String>,
         encrypted_content: Option<String>,
+        signed: bool,
     },
     ToolUse {
         object: Map<String, Value>,
@@ -610,16 +612,17 @@ impl ActiveBlock {
                     object,
                     content,
                     encrypted_content,
+                    signed: is_signed_compaction(&value),
                 })
             }
             "tool_use" => {
                 let id = required_object_string(&object, "id")?.to_string();
                 let name = required_object_string(&object, "name")?.to_string();
-                let caller_is_local = caller_is_replayable(validate_caller(&object)?);
-                toolset_name(&object)?;
+                let caller = validate_caller(&object)?;
+                let toolset = toolset_name(&object)?;
                 let initial_input = object.get("input").cloned();
                 ensure_initial_tool_input_bound(initial_input.as_ref())?;
-                if caller_is_local {
+                if toolset.is_none() && caller_is_replayable(caller) {
                     Ok(Self::ToolUse {
                         object,
                         id,
@@ -747,10 +750,15 @@ impl ActiveBlock {
                     object: block,
                     content,
                     encrypted_content,
-                    ..
+                    signed,
                 },
                 "compaction_delta",
             ) => {
+                if *signed {
+                    return Err(MessagesCodecError::ProtocolViolation {
+                        reason: "signed compaction block received a trailing delta",
+                    });
+                }
                 let encrypted_observed = object.contains_key("encrypted_content");
                 let content_delta = match object.get("content") {
                     None | Some(Value::Null) => None,
@@ -896,6 +904,7 @@ impl ActiveBlock {
                 object,
                 content,
                 encrypted_content,
+                ..
             } => {
                 object.insert(
                     "content".to_string(),
