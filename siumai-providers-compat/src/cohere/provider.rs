@@ -4,12 +4,12 @@ use std::sync::Arc;
 use http::header::AUTHORIZATION;
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{
-    ApiStability, EmbeddingModelProvider, ErrorKind, InvalidId, ModelId, ModelLookupError,
-    NativeSupportScope, NativeSurfaceId, NativeSurfaceKind, NativeVerificationEvidence,
-    OfficialSource, Provider, ProviderInstanceId, ProviderRegistration, ProviderRegistrationError,
-    ProviderScope, ProviderSupportManifest, RerankModelProvider, SupportManifestError,
-    UpstreamLifecycle, UpstreamMaturity, UpstreamSupportStatus, VerificationDate, VerifiedFidelity,
-    VerifiedNativeSupportClaim,
+    ApiStability, EmbeddingModelProvider, ErrorKind, InvalidId, LanguageModelProvider, ModelId,
+    ModelLookupError, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
+    NativeVerificationEvidence, OfficialSource, Provider, ProviderInstanceId, ProviderRegistration,
+    ProviderRegistrationError, ProviderScope, ProviderSupportManifest, RerankModelProvider,
+    SupportManifestError, UpstreamLifecycle, UpstreamMaturity, UpstreamSupportStatus,
+    VerificationDate, VerifiedFidelity, VerifiedNativeSupportClaim,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
@@ -20,6 +20,7 @@ use thiserror::Error;
 use crate::internal::auth::{HeaderAuth, MAX_CREDENTIAL_BYTES};
 use crate::internal::env;
 
+use super::chat::CohereLanguageModel;
 use super::model::{CohereEmbeddingModel, CohereRerankModel};
 use super::profile::{CohereProfile, CohereProfileError};
 use super::transcription::CohereTranscriptions;
@@ -47,6 +48,19 @@ impl CohereProvider {
     /// Start configuring Cohere with a static API key.
     pub fn builder(api_key: impl Into<String>) -> CohereProviderBuilder {
         CohereProviderBuilder::new(api_key)
+    }
+
+    /// Create a native v2 Chat model from an open model identifier.
+    pub fn language(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<CohereLanguageModel, ModelLookupError> {
+        self.language_model(parse_model_id(model)?)
+    }
+
+    /// Construct the canonical language family handle.
+    pub fn language_model(&self, model: ModelId) -> Result<CohereLanguageModel, ModelLookupError> {
+        Ok(CohereLanguageModel::new(self.runtime.clone(), model))
     }
 
     /// Create a lightweight embedding model from a textual open model ID.
@@ -93,9 +107,19 @@ impl CohereProvider {
     fn build_registration(
         runtime: Arc<CohereRuntime>,
     ) -> Result<ProviderRegistration, ProviderRegistrationError> {
+        let language_runtime = runtime.clone();
         let embedding_runtime = runtime.clone();
         let rerank_runtime = runtime.clone();
-        ProviderRegistration::from_embedding(
+        ProviderRegistration::from_language(
+            runtime.language_scope.clone(),
+            Arc::new(move |model| {
+                Ok(Arc::new(CohereLanguageModel::new(
+                    language_runtime.clone(),
+                    model,
+                )))
+            }),
+        )
+        .bind_embedding(
             runtime.scope.clone(),
             Arc::new(move |model| {
                 Ok(Arc::new(CohereEmbeddingModel::new(
@@ -103,7 +127,7 @@ impl CohereProvider {
                     model,
                 )))
             }),
-        )
+        )?
         .bind_rerank(
             runtime.scope.clone(),
             Arc::new(move |model| {
@@ -136,6 +160,14 @@ impl CohereProvider {
 impl Provider for CohereProvider {
     fn provider_id(&self) -> &siumai_core::ProviderId {
         self.support_manifest.provider_id()
+    }
+}
+
+impl LanguageModelProvider for CohereProvider {
+    type Model = CohereLanguageModel;
+
+    fn language_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        CohereProvider::language_model(self, model)
     }
 }
 
@@ -236,6 +268,7 @@ impl CohereProviderBuilder {
             .build()?;
         let runtime = Arc::new(CohereRuntime {
             scope,
+            language_scope: profile.language_scope(),
             instance_id: ProviderInstanceId::new(),
             transport,
             replay_safety: ReplaySafety::Never,
@@ -263,6 +296,7 @@ impl fmt::Debug for CohereProviderBuilder {
 
 pub(crate) struct CohereRuntime {
     pub(crate) scope: Arc<ProviderScope>,
+    pub(crate) language_scope: Arc<ProviderScope>,
     pub(crate) instance_id: ProviderInstanceId,
     pub(crate) transport: ProviderTransport,
     pub(crate) replay_safety: ReplaySafety,
@@ -366,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn default_registration_exposes_both_native_families() {
+    fn default_registration_exposes_native_families() {
         let provider = CohereProvider::builder("test-key")
             .with_endpoint(
                 EndpointConfig::local_explicit("http://127.0.0.1:9/v2").expect("local endpoint"),
@@ -375,6 +409,16 @@ mod tests {
             .expect("provider");
         let registration = provider.registration();
 
+        assert!(registration.supports_family(ModelFamily::Language));
+        assert_eq!(
+            registration
+                .scope(ModelFamily::Language)
+                .unwrap()
+                .api_mode()
+                .unwrap()
+                .as_str(),
+            "v2-chat"
+        );
         assert!(registration.supports_family(ModelFamily::Embedding));
         assert!(registration.supports_family(ModelFamily::Rerank));
         assert_eq!(

@@ -66,6 +66,24 @@ impl ElevenLabsTranscriptionFileFormat {
     }
 }
 
+/// How Scribe v3 writes spoken numbers in the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ElevenLabsNumbersFormat {
+    Digits,
+    Words,
+}
+
+impl ElevenLabsNumbersFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Digits => "digits",
+            Self::Words => "words",
+        }
+    }
+}
+
 /// Typed ElevenLabs options for final-result/batch transcription.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -80,6 +98,12 @@ pub struct ElevenLabsTranscriptionOptions {
     diarize: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_format: Option<ElevenLabsTranscriptionFileFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    numbers_format: Option<ElevenLabsNumbersFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secondary_language_codes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_verbatim: Option<bool>,
 }
 
 impl ElevenLabsTranscriptionOptions {
@@ -90,6 +114,9 @@ impl ElevenLabsTranscriptionOptions {
             timestamps_granularity: None,
             diarize: None,
             file_format: None,
+            numbers_format: None,
+            secondary_language_codes: None,
+            no_verbatim: None,
         }
     }
 
@@ -121,12 +148,37 @@ impl ElevenLabsTranscriptionOptions {
         self
     }
 
+    pub const fn with_numbers_format(mut self, value: ElevenLabsNumbersFormat) -> Self {
+        self.numbers_format = Some(value);
+        self
+    }
+
+    /// Set the expected secondary ISO 639-1 or ISO 639-3 languages for Scribe v3.
+    pub fn with_secondary_language_codes(
+        mut self,
+        codes: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.secondary_language_codes = Some(codes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Omit filler words, false starts, and non-speech sounds with Scribe v2 or v3.
+    pub const fn with_no_verbatim(mut self, enabled: bool) -> Self {
+        self.no_verbatim = Some(enabled);
+        self
+    }
+
     pub(crate) fn merge_from(&mut self, other: Self) {
         self.tag_audio_events = other.tag_audio_events.or(self.tag_audio_events);
         self.num_speakers = other.num_speakers.or(self.num_speakers);
         self.timestamps_granularity = other.timestamps_granularity.or(self.timestamps_granularity);
         self.diarize = other.diarize.or(self.diarize);
         self.file_format = other.file_format.or(self.file_format);
+        self.numbers_format = other.numbers_format.or(self.numbers_format);
+        self.secondary_language_codes = other
+            .secondary_language_codes
+            .or(self.secondary_language_codes.take());
+        self.no_verbatim = other.no_verbatim.or(self.no_verbatim);
     }
 }
 
@@ -143,6 +195,16 @@ impl TypedProviderOptions for ElevenLabsTranscriptionOptions {
             return Err(ProviderOptionError::Rejected {
                 path: "num_speakers".to_string(),
                 reason: "must be between 1 and 32".to_string(),
+            });
+        }
+        if self.secondary_language_codes.as_ref().is_some_and(|codes| {
+            codes.iter().any(|code| {
+                !matches!(code.len(), 2 | 3) || !code.bytes().all(|byte| byte.is_ascii_alphabetic())
+            })
+        }) {
+            return Err(ProviderOptionError::Rejected {
+                path: "secondary_language_codes".to_string(),
+                reason: "must contain ISO 639-1 or ISO 639-3 language codes".to_string(),
             });
         }
         Ok(())
@@ -175,10 +237,31 @@ impl ElevenLabsTranscriptionModel {
         request: &TranscriptionRequest,
         options: &ElevenLabsTranscriptionOptions,
     ) -> Result<RequestPlan, Error> {
-        if self.model_id().as_str() == models::SCRIBE_V2_REALTIME {
+        let model = self.model_id().as_str();
+        if matches!(model, models::SCRIBE_V2_REALTIME | models::SCRIBE_V3_LIVE) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "ElevenLabs realtime transcription is not callable through the final-result adapter",
+            ));
+        }
+        let secondary_languages = options
+            .secondary_language_codes
+            .as_deref()
+            .unwrap_or_default();
+        if matches!(
+            model,
+            models::SCRIBE_V1 | models::SCRIBE_V2 | models::SCRIBE_V2_MEDICAL
+        ) && (options.numbers_format.is_some() || !secondary_languages.is_empty())
+        {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "ElevenLabs number formatting and secondary languages require Scribe v3 on current batch models",
+            ));
+        }
+        if model == models::SCRIBE_V1 && options.no_verbatim.is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Scribe v1 does not support no_verbatim",
             ));
         }
         if request.prompt().is_some() {
@@ -199,7 +282,7 @@ impl ElevenLabsTranscriptionModel {
                 request.audio().clone(),
             )
             .map_err(request_build_error)?,
-            multipart_text("model_id", self.model_id().as_str(), REQUEST_BUILD_ERROR)?,
+            multipart_text("model_id", model, REQUEST_BUILD_ERROR)?,
         ];
         if let Some(language) = request.language() {
             parts.push(multipart_text(
@@ -228,12 +311,29 @@ impl ElevenLabsTranscriptionModel {
                 "file_format",
                 options.file_format.map(|value| value.as_str().to_string()),
             ),
+            (
+                "numbers_format",
+                options
+                    .numbers_format
+                    .map(|value| value.as_str().to_string()),
+            ),
+            (
+                "no_verbatim",
+                options.no_verbatim.map(|value| value.to_string()),
+            ),
         ] {
             if let Some(value) = value {
                 parts.push(
                     MultipartPart::field(name, value.into_bytes()).map_err(request_build_error)?,
                 );
             }
+        }
+        for code in secondary_languages {
+            parts.push(multipart_text(
+                "secondary_language_codes",
+                code,
+                REQUEST_BUILD_ERROR,
+            )?);
         }
         let headers = accept_headers("application/json").map_err(request_build_error)?;
         post_multipart(TARGET, headers, parts).map_err(request_build_error)
@@ -440,8 +540,13 @@ mod tests {
 
         let options = ElevenLabsTranscriptionOptions::new()
             .with_diarize(true)
-            .with_timestamps_granularity(ElevenLabsTimestampGranularity::Word);
-        let model = provider(&server).default_transcription_model().unwrap();
+            .with_timestamps_granularity(ElevenLabsTimestampGranularity::Word)
+            .with_numbers_format(ElevenLabsNumbersFormat::Digits)
+            .with_no_verbatim(true)
+            .with_secondary_language_codes(["es", "fra"]);
+        let model = provider(&server)
+            .transcription_model(ModelId::new(models::SCRIBE_V3).unwrap())
+            .unwrap();
         let call = CallOptions::default()
             .with_provider_options_for(&model, &options)
             .unwrap();
@@ -471,10 +576,14 @@ mod tests {
         for expected in [
             "name=\"file\"",
             "name=\"model_id\"",
-            models::SCRIBE_V2,
+            models::SCRIBE_V3,
             "name=\"language_code\"",
             "name=\"diarize\"",
             "name=\"timestamps_granularity\"",
+            "name=\"numbers_format\"\r\n\r\ndigits\r\n",
+            "name=\"no_verbatim\"\r\n\r\ntrue\r\n",
+            "name=\"secondary_language_codes\"\r\n\r\nes\r\n",
+            "name=\"secondary_language_codes\"\r\n\r\nfra\r\n",
         ] {
             assert!(
                 body.contains(expected),

@@ -3,9 +3,31 @@
 //! Hosted tools are provider-owned request semantics. They deliberately do not reuse the
 //! provider-neutral function-tool contract and do not expose a raw JSON escape hatch.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
+
+use http::header::{HeaderName, HeaderValue};
 
 use serde::{Deserialize, Serialize};
+
+/// Approximate location for localized xAI web-search results.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct XaiWebSearchLocation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
+impl fmt::Debug for XaiWebSearchLocation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("XaiWebSearchLocation(<redacted>)")
+    }
+}
 
 /// xAI web-search configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +40,8 @@ pub struct XaiWebSearchTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_image_search: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_location: Option<XaiWebSearchLocation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_image_understanding: Option<bool>,
 }
 
@@ -27,6 +51,7 @@ impl XaiWebSearchTool {
             allowed_domains: Vec::new(),
             excluded_domains: Vec::new(),
             enable_image_search: None,
+            user_location: None,
             enable_image_understanding: None,
         }
     }
@@ -51,6 +76,11 @@ impl XaiWebSearchTool {
 
     pub const fn with_image_understanding(mut self, enabled: bool) -> Self {
         self.enable_image_understanding = Some(enabled);
+        self
+    }
+
+    pub fn with_user_location(mut self, location: XaiWebSearchLocation) -> Self {
+        self.user_location = Some(location);
         self
     }
 
@@ -129,7 +159,7 @@ impl XaiXSearchTool {
     }
 }
 
-/// xAI file-search configuration.
+/// xAI Collections Search configuration, sent as a Responses `file_search` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct XaiFileSearchTool {
@@ -167,15 +197,24 @@ pub struct XaiMcpTool {
     pub server_description: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorization: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    headers: BTreeMap<String, String>,
 }
 
 impl XaiMcpTool {
+    /// Configure a server. The default wire label is `mcp`.
+    ///
+    /// Use distinct labels when configuring multiple servers in one call.
     pub fn new(server_url: impl Into<String>) -> Self {
         Self {
             server_url: server_url.into(),
             server_label: None,
             server_description: None,
             allowed_tools: Vec::new(),
+            authorization: None,
+            headers: BTreeMap::new(),
         }
     }
 
@@ -186,6 +225,19 @@ impl XaiMcpTool {
 
     pub fn with_server_description(mut self, description: impl Into<String>) -> Self {
         self.server_description = Some(description.into());
+        self
+    }
+
+    /// Set the authorization token xAI forwards to this MCP server.
+    pub fn with_authorization(mut self, token: impl Into<String>) -> Self {
+        self.authorization = Some(token.into());
+        self
+    }
+
+    /// Add a header xAI forwards to this MCP server. Header names are case-insensitive.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers
+            .insert(name.into().to_ascii_lowercase(), value.into());
         self
     }
 
@@ -207,8 +259,20 @@ impl fmt::Debug for XaiMcpTool {
             .field("server_label", &self.server_label)
             .field("server_description", &self.server_description)
             .field("allowed_tools", &self.allowed_tools)
+            .field("has_authorization", &self.authorization.is_some())
+            .field("header_count", &self.headers.len())
             .finish()
     }
+}
+
+/// Restrict the action of xAI's hosted image-generation tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum XaiImageGenerationAction {
+    Auto,
+    Generate,
+    Edit,
 }
 
 /// Provider-owned xAI hosted tool accepted by the Responses API.
@@ -216,13 +280,25 @@ impl fmt::Debug for XaiMcpTool {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum XaiResponsesTool {
-    WebSearch { options: XaiWebSearchTool },
-    XSearch { options: XaiXSearchTool },
+    WebSearch {
+        options: XaiWebSearchTool,
+    },
+    XSearch {
+        options: XaiXSearchTool,
+    },
     CodeExecution,
+    ImageGeneration {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        action: Option<XaiImageGenerationAction>,
+    },
     ViewImage,
     ViewXVideo,
-    FileSearch { options: XaiFileSearchTool },
-    Mcp { options: XaiMcpTool },
+    FileSearch {
+        options: XaiFileSearchTool,
+    },
+    Mcp {
+        options: XaiMcpTool,
+    },
 }
 
 impl XaiResponsesTool {
@@ -248,6 +324,16 @@ impl XaiResponsesTool {
 
     pub const fn code_execution() -> Self {
         Self::CodeExecution
+    }
+
+    pub const fn image_generation() -> Self {
+        Self::ImageGeneration { action: None }
+    }
+
+    pub const fn image_generation_with(action: XaiImageGenerationAction) -> Self {
+        Self::ImageGeneration {
+            action: Some(action),
+        }
     }
 
     pub const fn view_image() -> Self {
@@ -295,6 +381,18 @@ impl XaiResponsesTool {
                         "native_tools[{index}] web-search domain filters accept at most five entries"
                     ));
                 }
+                if options
+                    .user_location
+                    .as_ref()
+                    .and_then(|location| location.country.as_deref())
+                    .is_some_and(|code| {
+                        code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_alphabetic())
+                    })
+                {
+                    return Err(format!(
+                        "native_tools[{index}].user_location.country must be a two-letter code"
+                    ));
+                }
             }
             Self::XSearch { options } => {
                 if !options.allowed_x_handles.is_empty() && !options.excluded_x_handles.is_empty() {
@@ -332,6 +430,7 @@ impl XaiResponsesTool {
                     format!("native_tools[{index}].server_url must be an absolute HTTPS URL")
                 })?;
                 if server_url.scheme() != "https"
+                    || server_url.host_str().is_none()
                     || !server_url.username().is_empty()
                     || server_url.password().is_some()
                 {
@@ -339,8 +438,40 @@ impl XaiResponsesTool {
                         "native_tools[{index}].server_url must be an HTTPS URL without embedded credentials"
                     ));
                 }
+                if options.server_label.as_deref().is_some_and(|label| {
+                    label.trim().is_empty() || label.chars().any(char::is_control)
+                }) {
+                    return Err(format!(
+                        "native_tools[{index}].server_label must be non-empty and control-free"
+                    ));
+                }
+                if options.authorization.as_deref().is_some_and(|value| {
+                    value.trim().is_empty() || HeaderValue::from_str(value).is_err()
+                }) {
+                    return Err(format!(
+                        "native_tools[{index}].authorization must be a non-empty HTTP header value"
+                    ));
+                }
+                for (name, value) in &options.headers {
+                    if HeaderName::from_bytes(name.as_bytes()).is_err()
+                        || HeaderValue::from_str(value).is_err()
+                    {
+                        return Err(format!(
+                            "native_tools[{index}].headers contains an invalid header"
+                        ));
+                    }
+                    if options.authorization.is_some() && name.eq_ignore_ascii_case("authorization")
+                    {
+                        return Err(format!(
+                            "native_tools[{index}] specifies MCP authorization twice"
+                        ));
+                    }
+                }
             }
-            Self::CodeExecution | Self::ViewImage | Self::ViewXVideo => {}
+            Self::CodeExecution
+            | Self::ImageGeneration { .. }
+            | Self::ViewImage
+            | Self::ViewXVideo => {}
         }
         Ok(())
     }
@@ -354,6 +485,13 @@ impl XaiResponsesTool {
             Self::WebSearch { options } => ("web_search", serde_json::to_value(options)?),
             Self::XSearch { options } => ("x_search", serde_json::to_value(options)?),
             Self::CodeExecution => ("code_interpreter", serde_json::Value::Null),
+            Self::ImageGeneration { action } => (
+                "image_generation",
+                match action {
+                    Some(action) => serde_json::json!({"action": action}),
+                    None => serde_json::Value::Null,
+                },
+            ),
             Self::ViewImage => ("view_image", serde_json::Value::Null),
             Self::ViewXVideo => ("view_x_video", serde_json::Value::Null),
             Self::FileSearch { options } => ("file_search", serde_json::to_value(options)?),
@@ -369,6 +507,20 @@ impl XaiResponsesTool {
                 ));
             }
         };
+        if matches!(self, Self::Mcp { .. }) {
+            object
+                .entry("server_label".to_owned())
+                .or_insert_with(|| serde_json::Value::String("mcp".to_owned()));
+        }
+        if let Some(location) = object
+            .get_mut("user_location")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            location.insert(
+                "type".to_owned(),
+                serde_json::Value::String("approximate".to_owned()),
+            );
+        }
         object.insert(
             "type".to_string(),
             serde_json::Value::String(tool_type.to_string()),
@@ -408,6 +560,10 @@ pub fn x_search_with(options: XaiXSearchTool) -> XaiResponsesTool {
 
 pub fn code_execution() -> XaiResponsesTool {
     XaiResponsesTool::code_execution()
+}
+
+pub fn image_generation() -> XaiResponsesTool {
+    XaiResponsesTool::image_generation()
 }
 
 pub fn view_image() -> XaiResponsesTool {
@@ -460,9 +616,16 @@ mod tests {
 
     #[test]
     fn mcp_debug_redacts_server_url() {
-        let tool = XaiResponsesTool::mcp("https://mcp.example.test/path?token=secret");
+        let tool = XaiResponsesTool::mcp_with(
+            XaiMcpTool::new("https://mcp.example.test/path?token=secret")
+                .with_authorization("private-mcp-token")
+                .with_header("X-Private-Key", "private-header-key"),
+        );
         let debug = format!("{tool:?}");
         assert!(!debug.contains("token=secret"));
+        assert!(!debug.contains("private-mcp-token"));
+        assert!(!debug.contains("private-header-key"));
         assert!(debug.contains("[REDACTED]"));
+        assert_eq!(tool.as_value().unwrap()["server_label"], "mcp");
     }
 }

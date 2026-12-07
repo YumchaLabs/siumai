@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
 
-pub(crate) const VALID_OUTPUT_DIMENSIONS: &[u32] = &[256, 512, 1024, 1536];
+pub(crate) const VALID_OUTPUT_DIMENSIONS: &[u32] = &[256, 512, 768, 1024, 1536, 2048];
 
 /// Input type used by Cohere embeddings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +84,7 @@ impl TypedProviderOptions for CohereEmbeddingOptions {
         {
             return Err(ProviderOptionError::Rejected {
                 path: "outputDimension".to_string(),
-                reason: "must be one of 256, 512, 1024, or 1536".to_string(),
+                reason: "must be one of 256, 512, 768, 1024, 1536, or 2048".to_string(),
             });
         }
         Ok(())
@@ -194,8 +194,12 @@ mod tests {
     #[test]
     fn canonical_provider_options_reject_invalid_numeric_values() {
         assert!(
-            ProviderOptions::typed(&CohereEmbeddingOptions::new().with_output_dimension(2048))
+            ProviderOptions::typed(&CohereEmbeddingOptions::new().with_output_dimension(4096))
                 .is_err()
+        );
+        assert!(
+            ProviderOptions::typed(&CohereEmbeddingOptions::new().with_output_dimension(2048))
+                .is_ok()
         );
         assert!(
             ProviderOptions::typed(&CohereRerankOptions::new().with_max_tokens_per_doc(0)).is_err()

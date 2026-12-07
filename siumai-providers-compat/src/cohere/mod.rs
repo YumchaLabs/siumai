@@ -1,7 +1,13 @@
 //! Cohere provider and model APIs.
 //!
-//! Cohere embedding, rerank, and audio transcription provider for siumai.
+//! Native Cohere v2 Chat, embedding, rerank, and audio transcription APIs.
+//!
+//! Use [`CohereProvider::language`] for Chat generation and SSE streaming.
+//! Chat-specific controls live in [`provider_options::CohereChatOptions`].
 
+mod chat;
+mod chat_stream;
+mod chat_wire;
 mod model;
 pub mod models;
 mod options;
@@ -13,6 +19,7 @@ pub mod provider_options;
 mod transcription;
 mod wire;
 
+pub use chat::CohereLanguageModel;
 pub use model::{CohereEmbeddingModel, CohereRerankModel};
 pub use profile::{CohereProfile, CohereProfileError};
 pub use provider::{CohereConfigError, CohereProvider, CohereProviderBuilder};

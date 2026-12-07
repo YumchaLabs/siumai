@@ -175,6 +175,11 @@ pub fn browser_search() -> GroqLanguageOptions {
     GroqLanguageOptions::new().with_browser_search(true)
 }
 
+/// Enable Groq's hosted code interpreter on a Chat Completions model.
+pub fn code_execution() -> GroqLanguageOptions {
+    GroqLanguageOptions::new().with_code_execution(true)
+}
+
 /// Enable Groq browser search on a Responses model.
 pub fn responses_browser_search() -> GroqResponsesOptions {
     GroqResponsesOptions::new().with_browser_search(true)

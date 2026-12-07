@@ -41,9 +41,13 @@ pub enum GroqResponsesServiceTier {
 pub enum GroqReasoningEffort {
     None,
     Default,
+    Minimal,
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
+    Max,
 }
 
 /// Wire representation requested for model reasoning.
@@ -88,6 +92,9 @@ pub struct GroqLanguageOptions {
     /// Add Groq's built-in browser-search tool when the selected model supports it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_search: Option<bool>,
+    /// Add Groq's built-in `code_interpreter` tool when the selected model supports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_execution: Option<bool>,
 }
 
 impl GroqLanguageOptions {
@@ -147,6 +154,11 @@ impl GroqLanguageOptions {
 
     pub const fn with_browser_search(mut self, enabled: bool) -> Self {
         self.browser_search = Some(enabled);
+        self
+    }
+
+    pub const fn with_code_execution(mut self, enabled: bool) -> Self {
+        self.code_execution = Some(enabled);
         self
     }
 }

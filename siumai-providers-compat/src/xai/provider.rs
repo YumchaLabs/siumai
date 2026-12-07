@@ -148,12 +148,12 @@ impl XaiProvider {
             .expect("the static xAI TTS handle matches the fixed endpoint")
     }
 
-    /// Create the fixed xAI final-result STT endpoint handle.
+    /// Create a final-result STT handle that uses the endpoint's default model.
     pub fn transcription(&self) -> XaiTranscriptionModel {
-        self.create_transcription_model(
+        XaiTranscriptionModel::new(
+            self.transcription.clone(),
             ModelId::new(models::transcription::STT).expect("valid xAI STT handle"),
         )
-        .expect("the static xAI STT handle matches the fixed endpoint")
     }
 
     pub fn files(&self) -> XaiFiles {
@@ -192,13 +192,6 @@ impl XaiProvider {
     fn create_speech_model(&self, model: ModelId) -> Result<XaiSpeechModel, ModelLookupError> {
         XaiSpeechModel::new(self.speech.clone(), model)
     }
-
-    fn create_transcription_model(
-        &self,
-        model: ModelId,
-    ) -> Result<XaiTranscriptionModel, ModelLookupError> {
-        XaiTranscriptionModel::new(self.transcription.clone(), model)
-    }
 }
 
 impl Provider for XaiProvider {
@@ -235,7 +228,10 @@ impl TranscriptionModelProvider for XaiProvider {
     type Model = XaiTranscriptionModel;
 
     fn transcription_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
-        self.create_transcription_model(model)
+        Ok(XaiTranscriptionModel::new(
+            self.transcription.clone(),
+            model,
+        ))
     }
 }
 
@@ -389,7 +385,7 @@ impl XaiProviderBuilder {
             models: models::image::HINTS,
             source: IMAGE_SOURCE,
             verified_on: MEDIA_VERIFIED_ON,
-            contract: "xai-image-generations-2026-08",
+            contract: "xai-image-generations-2026-12",
         }
         .build(
             &image_scope,
@@ -402,7 +398,7 @@ impl XaiProviderBuilder {
             models: &[models::speech::TTS],
             source: SPEECH_SOURCE,
             verified_on: MEDIA_VERIFIED_ON,
-            contract: "xai-tts-2026-08",
+            contract: "xai-tts-2026-12",
         }
         .build(
             &speech_scope,
@@ -412,10 +408,13 @@ impl XaiProviderBuilder {
         let transcription_profile = MediaProfile {
             id: "xai-transcription",
             operation: ModelOperation::Transcribe,
-            models: &[models::transcription::STT],
+            models: &[
+                models::transcription::STT,
+                models::transcription::GROK_VOICE_TRANSCRIBE_2_0,
+            ],
             source: TRANSCRIPTION_SOURCE,
             verified_on: MEDIA_VERIFIED_ON,
-            contract: "xai-stt-2026-08",
+            contract: "xai-stt-2026-12",
         }
         .build(
             &transcription_scope,
@@ -463,10 +462,8 @@ impl XaiProviderBuilder {
             ProviderRegistration::from_transcription(transcription.scope.clone(), {
                 let runtime = transcription.clone();
                 Arc::new(move |model| {
-                    Ok(
-                        Arc::new(XaiTranscriptionModel::new(runtime.clone(), model)?)
-                            as Arc<dyn TranscriptionModel>,
-                    )
+                    Ok(Arc::new(XaiTranscriptionModel::new(runtime.clone(), model))
+                        as Arc<dyn TranscriptionModel>)
                 })
             });
         let media_registration = image_registration

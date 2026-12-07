@@ -9,7 +9,9 @@ use siumai_core::{
     RerankLimits, RerankModel, RerankRequest, RerankResponse, RerankResult, ResponseMetadata,
     Usage, UsageValue,
 };
-use siumai_transport::{ReplaySafety, RequestBuildError, RequestPlan, TransportResponse};
+use siumai_transport::{
+    ReplaySafety, RequestBuildError, RequestPlan, ResponseHeaders, TransportResponse,
+};
 
 use crate::cohere::provider_options::CohereEmbeddingInputType;
 use crate::cohere::provider_options::cohere::VALID_OUTPUT_DIMENSIONS;
@@ -28,7 +30,7 @@ const EMBEDDING_TARGET: &str = "embed";
 const RERANK_TARGET: &str = "rerank";
 const MAX_EMBEDDING_INPUTS: usize = 96;
 const MAX_RERANK_CANDIDATES: usize = 1000;
-const ERROR_CAPTURE_BYTES: usize = 64 * 1024;
+pub(super) const ERROR_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// Lightweight Cohere v2 embedding model handle.
 #[derive(Clone)]
@@ -245,7 +247,7 @@ fn resolve_dimensions(
     {
         return Err(Error::new(
             ErrorKind::InvalidInput,
-            "Cohere output dimension must be 256, 512, 1024, or 1536",
+            "Cohere output dimension must be 256, 512, 768, 1024, 1536, or 2048",
         ));
     }
     Ok(dimensions)
@@ -302,6 +304,18 @@ fn provider_metadata(meta: &serde_json::Value) -> BTreeMap<String, serde_json::V
 
 pub(crate) fn provider_status_error(response: TransportResponse) -> Error {
     let (status, headers, body) = response.into_parts();
+    provider_status_error_parts(
+        status,
+        &headers,
+        &body[..body.len().min(ERROR_CAPTURE_BYTES + 1)],
+    )
+}
+
+pub(super) fn provider_status_error_parts(
+    status: StatusCode,
+    headers: &ResponseHeaders,
+    body: &[u8],
+) -> Error {
     let kind = match status {
         StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
         StatusCode::FORBIDDEN => ErrorKind::Authorization,
@@ -312,17 +326,17 @@ pub(crate) fn provider_status_error(response: TransportResponse) -> Error {
         .diagnostics()
         .with_status(status.as_u16())
         .with_body_truncated(body.len() > ERROR_CAPTURE_BYTES);
-    if let Some(request_id) = diagnostic_header(&headers, "x-request-id")
+    if let Some(request_id) = diagnostic_header(headers, "x-request-id")
         .filter(|request_id| !request_id.as_str().is_empty())
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
     Error::new(kind, "Cohere rejected the provider request")
         .with_diagnostics(diagnostics)
-        .with_sensitive_response(sensitive_response(&headers, &body, ERROR_CAPTURE_BYTES))
+        .with_sensitive_response(sensitive_response(headers, body, ERROR_CAPTURE_BYTES))
 }
 
-fn option_error(source: ProviderOptionError) -> Error {
+pub(super) fn option_error(source: ProviderOptionError) -> Error {
     Error::new(
         ErrorKind::InvalidInput,
         "provider options are invalid for the selected Cohere model family",
@@ -330,7 +344,7 @@ fn option_error(source: ProviderOptionError) -> Error {
     .with_source(source)
 }
 
-fn request_build_error(source: RequestBuildError) -> Error {
+pub(super) fn request_build_error(source: RequestBuildError) -> Error {
     Error::new(
         ErrorKind::InvalidInput,
         "Cohere request violates the transport contract",
@@ -347,7 +361,11 @@ mod tests {
         let request = EmbeddingRequest::single("hello").expect("embedding request");
 
         assert_eq!(resolve_dimensions(&request, Some(512)).unwrap(), Some(512));
-        let error = resolve_dimensions(&request, Some(2048)).unwrap_err();
+        assert_eq!(
+            resolve_dimensions(&request, Some(2048)).unwrap(),
+            Some(2048)
+        );
+        let error = resolve_dimensions(&request, Some(4096)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 }

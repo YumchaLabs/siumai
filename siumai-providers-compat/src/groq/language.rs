@@ -23,9 +23,9 @@ use serde_json::{Map, Value};
 use siumai_core::{
     ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageCallError, LanguageRequest,
     LanguageResponse, LanguageStreamEvent, ModelCatalog, ModelId, ModelLifecycle, ModelProfile,
-    OfficialSource, PlatformId, ProfileError, ProfileId, ProtocolContractId, ProviderId,
-    ProviderScope, PublicDiagnosticText, ReplayDomain, StreamTerminal, SupportScope,
-    VerificationDate, VerificationEvidence, VerifiedFidelity,
+    PlatformId, ProfileError, ProfileId, ProviderId, ProviderScope, PublicDiagnosticText,
+    ReplayDomain, StreamTerminal, SupportScope, VerificationDate, VerificationEvidence,
+    VerifiedFidelity,
 };
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsDialect, ChatCompletionsStreamDecoder, DialectError, WireFieldName,
@@ -48,9 +48,10 @@ pub const CHAT_SOURCE: &str = "https://console.groq.com/docs/openai";
 pub const RESPONSES_SOURCE: &str = "https://console.groq.com/docs/responses-api";
 pub const MODEL_CATALOG_SOURCE: &str = "https://console.groq.com/docs/models";
 pub const DEPRECATIONS_SOURCE: &str = "https://console.groq.com/docs/deprecations";
-pub const VERIFIED_ON: &str = "2026-08-05";
+pub const VERIFIED_ON: &str = "2026-12-07";
 
 const BROWSER_SEARCH_MARKER: &str = "__siumai_groq_browser_search";
+const CODE_EXECUTION_MARKER: &str = "__siumai_groq_code_execution";
 const STRICT_JSON_SCHEMA_MARKER: &str = "__siumai_groq_strict_json_schema";
 
 pub(crate) fn profile(
@@ -86,37 +87,28 @@ fn verified_profile(
     let chat_evidence = protocol_evidence::<GroqProfileError>(
         CHAT_SOURCE,
         verified_at,
-        "groq-openai-chat-2026-08",
+        "groq-openai-chat-2026-12",
     )?;
     let responses_evidence = protocol_evidence::<GroqProfileError>(
         RESPONSES_SOURCE,
         verified_at,
-        "groq-openai-responses-2026-08",
+        "groq-openai-responses-2026-12",
     )?;
     let model_evidence = protocol_evidence::<GroqProfileError>(
         MODEL_CATALOG_SOURCE,
         verified_at,
-        "groq-model-catalog-2026-08",
+        "groq-model-catalog-2026-12",
     )?;
     let deprecation_evidence = protocol_evidence::<GroqProfileError>(
         DEPRECATIONS_SOURCE,
         verified_at,
-        "groq-model-deprecations-2026-08",
+        "groq-model-deprecations-2026-12",
     )?;
-    let compound_retirement_evidence = VerificationEvidence::new(
-        OfficialSource::new(DEPRECATIONS_SOURCE)?,
-        VerificationDate::new(
-            NaiveDate::from_ymd_opt(2026, 10, 25)
-                .ok_or(GroqProfileError::InvalidVerificationDate)?,
-        ),
-        ProtocolContractId::new("groq-compound-retirements-2026-10-25")?,
-    );
     let catalog = model_catalog(
         &chat_scope,
         &responses_scope,
         &model_evidence,
         &deprecation_evidence,
-        &compound_retirement_evidence,
     )?;
     Ok(build_verified_profile(
         ProfileId::new(PROVIDER_ID)?,
@@ -144,7 +136,6 @@ fn model_catalog(
     responses_scope: &SupportScope,
     model_evidence: &VerificationEvidence,
     deprecation_evidence: &VerificationEvidence,
-    compound_retirement_evidence: &VerificationEvidence,
 ) -> Result<ModelCatalog, GroqProfileError> {
     let replacement = |model: &str| ModelId::new(model).map(Some);
     let mut entries = Vec::new();
@@ -181,22 +172,28 @@ fn model_catalog(
             model_profile(
                 models::language::COMPOUND,
                 scope,
-                compound_retirement_evidence,
+                deprecation_evidence,
                 ModelLifecycle::Retired { replacement: None },
             )?,
             model_profile(
                 models::language::COMPOUND_MINI,
                 scope,
-                compound_retirement_evidence,
+                deprecation_evidence,
                 ModelLifecycle::Retired { replacement: None },
             )?,
             model_profile(
                 models::language::QWEN3_32B,
                 scope,
                 deprecation_evidence,
-                ModelLifecycle::Retired {
+                ModelLifecycle::Deprecated {
                     replacement: replacement(models::language::GPT_OSS_120B)?,
                 },
+            )?,
+            model_profile(
+                models::preview::QWEN3_6_27B,
+                scope,
+                deprecation_evidence,
+                ModelLifecycle::Deprecated { replacement: None },
             )?,
         ]);
     }
@@ -233,7 +230,7 @@ struct GroqChatCodecPolicy;
 
 impl ChatCodecPolicy for GroqChatCodecPolicy {
     fn name(&self) -> &'static str {
-        "groq-chat-2026-08"
+        "groq-chat-2026-12"
     }
 
     fn prepare(
@@ -249,13 +246,17 @@ impl ChatCodecPolicy for GroqChatCodecPolicy {
             "Groq language options are invalid",
         )?;
         let browser_search = options.browser_search == Some(true);
+        let code_execution = options.code_execution == Some(true);
         if browser_search && request.structured_output.is_some() {
             return Err(invalid(
                 "Groq browser search cannot be combined with structured output",
             ));
         }
         if options.reasoning_format == Some(GroqReasoningFormat::Raw)
-            && (browser_search || !request.tools.is_empty() || request.structured_output.is_some())
+            && (browser_search
+                || code_execution
+                || !request.tools.is_empty()
+                || request.structured_output.is_some())
         {
             return Err(invalid(
                 "Groq raw reasoning cannot be combined with tools or structured output",
@@ -270,6 +271,9 @@ impl ChatCodecPolicy for GroqChatCodecPolicy {
         let mut wire = language_wire_options(&options)?;
         if browser_search {
             wire.insert(BROWSER_SEARCH_MARKER.to_string(), Value::Bool(true));
+        }
+        if code_execution {
+            wire.insert(CODE_EXECUTION_MARKER.to_string(), Value::Bool(true));
         }
         if let Some(enabled) = options.strict_json_schema {
             wire.insert(STRICT_JSON_SCHEMA_MARKER.to_string(), Value::Bool(enabled));
@@ -295,10 +299,14 @@ impl ChatCodecPolicy for GroqChatCodecPolicy {
                 "Groq Chat encoder did not produce an object",
             )
         })?;
-        let browser_search = take_marker(object, BROWSER_SEARCH_MARKER);
         let strict_json_schema = take_marker(object, STRICT_JSON_SCHEMA_MARKER);
-
-        if browser_search == Some(true) {
+        for (marker, tool_type) in [
+            (BROWSER_SEARCH_MARKER, "browser_search"),
+            (CODE_EXECUTION_MARKER, "code_interpreter"),
+        ] {
+            if take_marker(object, marker) != Some(true) {
+                continue;
+            }
             let tools = object
                 .entry("tools".to_string())
                 .or_insert_with(|| Value::Array(Vec::new()))
@@ -311,9 +319,9 @@ impl ChatCodecPolicy for GroqChatCodecPolicy {
                 })?;
             if !tools
                 .iter()
-                .any(|tool| tool.get("type").and_then(Value::as_str) == Some("browser_search"))
+                .any(|tool| tool.get("type").and_then(Value::as_str) == Some(tool_type))
             {
-                tools.push(serde_json::json!({"type": "browser_search"}));
+                tools.push(serde_json::json!({"type": tool_type}));
             }
         }
         if let Some(strict) = strict_json_schema
@@ -358,7 +366,7 @@ struct GroqResponsesCodecPolicy;
 
 impl ResponsesCodecPolicy for GroqResponsesCodecPolicy {
     fn name(&self) -> &'static str {
-        "groq-responses-2026-08"
+        "groq-responses-2026-12"
     }
 
     fn prepare(
@@ -601,7 +609,12 @@ fn language_wire_options(options: &GroqLanguageOptions) -> Result<BTreeMap<Strin
             "Groq language options did not serialize to an object",
         )
     })?;
-    for control in ["browser_search", "structured_outputs", "strict_json_schema"] {
+    for control in [
+        "browser_search",
+        "code_execution",
+        "structured_outputs",
+        "strict_json_schema",
+    ] {
         object.remove(control);
     }
     Ok(std::mem::take(object).into_iter().collect())
@@ -828,16 +841,20 @@ fn dialect_error(source: DialectError) -> Error {
 #[cfg(test)]
 mod tests {
     use siumai_core::{
-        ApiModeId, ContentPart, LanguageStreamEvent, Message, MessageRole, ProtocolId,
-        ProviderOptions, ReplayDomainId,
+        ApiModeId, CallOptions, ContentPart, LanguageModel, LanguageStreamEvent, Message,
+        MessageRole, ProtocolId, ProviderOptions, ReplayDomainId,
     };
     use siumai_protocol_openai::chat_completions::{
         API_MODE_ID as CHAT_API_MODE_ID, PROTOCOL_ID as CHAT_PROTOCOL_ID,
     };
     use siumai_protocol_openai::responses::API_MODE_ID as RESPONSES_API_MODE_ID;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::groq::GroqLanguageResponseExt;
+    use crate::groq::{
+        GroqCredential, GroqLanguageResponseExt, GroqProvider, GroqReasoningEffort, GroqServiceTier,
+    };
 
     fn request() -> LanguageRequest {
         LanguageRequest::new(vec![Message::text(MessageRole::User, "hello")])
@@ -923,8 +940,64 @@ mod tests {
                 )
                 .unwrap()
                 .lifecycle(),
-            ModelLifecycle::Retired { .. }
+            ModelLifecycle::Deprecated { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn chat_projects_hosted_tools_and_keeps_processing_controls_when_suppressed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id":"chat-groq", "choices":[{"index":0, "finish_reason":"stop",
+                    "message":{"role":"assistant", "content":"answer"}}]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let model = GroqProvider::builder(GroqCredential::unauthenticated())
+            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.uri())).unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("groq-test").unwrap(),
+            ))
+            .with_chat_completions_defaults(
+                GroqLanguageOptions::new()
+                    .with_reasoning_effort(GroqReasoningEffort::Low)
+                    .with_service_tier(GroqServiceTier::OnDemand)
+                    .with_browser_search(true)
+                    .with_code_execution(true),
+            )
+            .build()
+            .unwrap()
+            .language(models::language::GPT_OSS_20B)
+            .unwrap();
+        for disabled in [false, true] {
+            let response = model
+                .generate(
+                    request(),
+                    CallOptions::default().with_tools_disabled(disabled),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.output_text().as_deref(), Some("answer"));
+        }
+        let requests = server.received_requests().await.unwrap();
+        for (index, request) in requests.iter().enumerate() {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["reasoning_effort"], "low");
+            assert_eq!(body["service_tier"], "on_demand");
+            assert!(body.get("code_execution").is_none());
+            assert!(body.get("browser_search").is_none());
+            if index == 0 {
+                assert_eq!(
+                    body["tools"],
+                    serde_json::json!([{"type":"browser_search"}, {"type":"code_interpreter"}])
+                );
+            } else {
+                assert!(body.get("tools").is_none());
+            }
+        }
     }
 
     #[test]

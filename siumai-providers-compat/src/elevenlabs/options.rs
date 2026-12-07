@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
 
@@ -98,7 +100,7 @@ impl ElevenLabsPronunciationDictionaryLocator {
 }
 
 /// Typed ElevenLabs options carried through [`siumai_core::CallOptions`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ElevenLabsSpeechOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,6 +123,42 @@ pub struct ElevenLabsSpeechOptions {
     apply_language_text_normalization: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     enable_logging: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    use_pvc_as_ivc: Option<bool>,
+}
+
+impl fmt::Debug for ElevenLabsSpeechOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ElevenLabsSpeechOptions")
+            .field("voice_settings", &self.voice_settings)
+            .field(
+                "dictionary_count",
+                &self
+                    .pronunciation_dictionary_locators
+                    .as_ref()
+                    .map(Vec::len),
+            )
+            .field("seed", &self.seed)
+            .field("has_previous_text", &self.previous_text.is_some())
+            .field("has_next_text", &self.next_text.is_some())
+            .field(
+                "previous_request_count",
+                &self.previous_request_ids.as_ref().map(Vec::len),
+            )
+            .field(
+                "next_request_count",
+                &self.next_request_ids.as_ref().map(Vec::len),
+            )
+            .field("apply_text_normalization", &self.apply_text_normalization)
+            .field(
+                "apply_language_text_normalization",
+                &self.apply_language_text_normalization,
+            )
+            .field("enable_logging", &self.enable_logging)
+            .field("use_pvc_as_ivc", &self.use_pvc_as_ivc)
+            .finish()
+    }
 }
 
 impl ElevenLabsSpeechOptions {
@@ -171,6 +209,7 @@ impl ElevenLabsSpeechOptions {
         self
     }
 
+    /// Set the legacy Japanese text-normalization flag, deprecated by ElevenLabs.
     pub fn with_language_text_normalization(mut self, enabled: bool) -> Self {
         self.apply_language_text_normalization = Some(enabled);
         self
@@ -178,6 +217,12 @@ impl ElevenLabsSpeechOptions {
 
     pub fn with_logging(mut self, enabled: bool) -> Self {
         self.enable_logging = Some(enabled);
+        self
+    }
+
+    /// Request the instant-clone version of a professional voice.
+    pub const fn with_use_pvc_as_ivc(mut self, enabled: bool) -> Self {
+        self.use_pvc_as_ivc = Some(enabled);
         self
     }
 
@@ -200,6 +245,7 @@ impl ElevenLabsSpeechOptions {
             apply_text_normalization,
             apply_language_text_normalization,
             enable_logging,
+            use_pvc_as_ivc,
         );
     }
 

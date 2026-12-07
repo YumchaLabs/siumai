@@ -28,14 +28,16 @@ use crate::internal::media::{
 pub const IMAGE_PROTOCOL_ID: &str = "xai-images";
 pub const IMAGE_API_MODE_ID: &str = "image-generations";
 pub const IMAGE_SOURCE: &str =
-    "https://docs.x.ai/developers/rest-api-reference/images/generate-image";
+    "https://docs.grok.com/developers/model-capabilities/images/generation";
 pub const SPEECH_PROTOCOL_ID: &str = "xai-tts";
 pub const SPEECH_API_MODE_ID: &str = "tts";
-pub const SPEECH_SOURCE: &str = "https://docs.x.ai/developers/model-capabilities/audio/tts";
+pub const SPEECH_SOURCE: &str =
+    "https://docs.grok.com/developers/model-capabilities/audio/text-to-speech";
 pub const TRANSCRIPTION_PROTOCOL_ID: &str = "xai-stt";
 pub const TRANSCRIPTION_API_MODE_ID: &str = "stt";
-pub const TRANSCRIPTION_SOURCE: &str = "https://docs.x.ai/developers/model-capabilities/audio/stt";
-pub const MEDIA_VERIFIED_ON: &str = "2026-08-09";
+pub const TRANSCRIPTION_SOURCE: &str =
+    "https://docs.grok.com/developers/model-capabilities/audio/speech-to-text";
+pub const MEDIA_VERIFIED_ON: &str = "2026-12-07";
 
 const IMAGE_TARGET: &str = "images/generations";
 const SPEECH_TARGET: &str = "tts";
@@ -246,20 +248,12 @@ pub struct XaiTranscriptionModel {
 }
 
 impl XaiTranscriptionModel {
-    pub(crate) fn new(
-        runtime: Arc<MediaRuntime>,
-        model: ModelId,
-    ) -> Result<Self, ModelLookupError> {
+    pub(crate) fn new(runtime: Arc<MediaRuntime>, model: ModelId) -> Self {
         let descriptor = runtime.descriptor(model, ModelFamily::Transcription);
-        require_fixed_handle(
-            &descriptor,
-            models::transcription::STT,
-            ModelOperation::Transcribe,
-        )?;
-        Ok(Self {
+        Self {
             runtime,
             descriptor,
-        })
+        }
     }
 
     fn plan(&self, request: &TranscriptionRequest) -> Result<RequestPlan, Error> {
@@ -270,6 +264,13 @@ impl XaiTranscriptionModel {
             ));
         }
         let mut parts = Vec::new();
+        if self.model_id().as_str() != models::transcription::STT {
+            parts.push(multipart_text(
+                "model",
+                self.model_id().as_str(),
+                REQUEST_ERROR,
+            )?);
+        }
         if let Some(language) = request.language() {
             validate_text(language, 64, "xAI transcription language is invalid")?;
             parts.push(multipart_text("language", language, REQUEST_ERROR)?);
@@ -527,7 +528,7 @@ fn request_build_error(source: RequestBuildError) -> Error {
 #[cfg(test)]
 mod tests {
     use mockito::Matcher;
-    use siumai_core::UsageValue;
+    use siumai_core::{TranscriptionModelProvider, UsageValue};
     use siumai_transport::EndpointConfig;
 
     use super::*;
@@ -549,7 +550,7 @@ mod tests {
         let image = server
             .mock("POST", "/v1/images/generations")
             .match_body(Matcher::Json(serde_json::json!({
-                "model": models::image::GROK_IMAGINE_IMAGE_QUALITY,
+                "model": models::image::GROK_IMAGINE_IMAGE_2_0,
                 "prompt": "a rust crab",
                 "n": 1,
                 "response_format": "url"
@@ -603,7 +604,7 @@ mod tests {
         let provider = provider(&server);
 
         let image_response = provider
-            .image(models::image::GROK_IMAGINE_IMAGE_QUALITY)
+            .image(models::image::GROK_IMAGINE_IMAGE_2_0)
             .unwrap()
             .generate_image(
                 ImageRequest::new("a rust crab").unwrap(),
@@ -658,5 +659,41 @@ mod tests {
                 .validate(&SpeechRequest::new("x".repeat(15_001)).unwrap())
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_transcription_models_precede_the_audio_file() {
+        let mut server = mockito::Server::new_async().await;
+        let provider = provider(&server);
+        for model in [
+            models::transcription::GROK_VOICE_TRANSCRIBE_2_0,
+            "future-stt",
+        ] {
+            let fixture = server
+                .mock("POST", "/v1/stt")
+                .match_body(Matcher::Regex(format!(
+                    r#"name="model"[\s\S]*\r\n\r\n{model}\r\n[\s\S]*name="language"[\s\S]*name="file"[\s\S]*\r\n\r\nRIFF\r\n--[^\r\n]+--\r\n$"#
+                )))
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(r#"{"text":"hello"}"#)
+                .create_async()
+                .await;
+            let model = ModelId::new(model).unwrap();
+            let response = provider
+                .transcription_model(model.clone())
+                .unwrap()
+                .transcribe(
+                    TranscriptionRequest::new(bytes::Bytes::from_static(b"RIFF"), "audio/wav")
+                        .unwrap()
+                        .with_language("english")
+                        .unwrap(),
+                    CallOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.metadata.model.as_ref(), Some(&model));
+            fixture.assert_async().await;
+        }
     }
 }
