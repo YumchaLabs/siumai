@@ -38,6 +38,41 @@ fn standard(project: &str, location: &str) -> VertexGeminiProviderBuilder {
         .with_bearer_token(TOKEN)
 }
 
+#[test]
+fn vertex_model_lifecycle_uses_the_cloud_catalog() {
+    use siumai_core::ModelLifecycle;
+
+    let provider = standard(PROJECT, REGION).build().unwrap();
+    let catalog = provider.profile().catalog().unwrap();
+    for (model, expected) in [
+        (crate::GEMINI_4_ARGON, ModelLifecycle::Active),
+        (crate::GEMINI_4_HYDROGEN, ModelLifecycle::Active),
+        (
+            crate::GEMINI_3_6_FLASH,
+            ModelLifecycle::Deprecated {
+                replacement: Some(ModelId::new(crate::GEMINI_4_HYDROGEN).unwrap()),
+            },
+        ),
+        (
+            crate::GEMINI_3_7_FLASH,
+            ModelLifecycle::Deprecated {
+                replacement: Some(ModelId::new(crate::GEMINI_4_HYDROGEN).unwrap()),
+            },
+        ),
+    ] {
+        let row = catalog
+            .iter()
+            .find(|row| row.model().as_str() == model)
+            .unwrap();
+        assert_eq!(row.lifecycle(), &expected);
+        assert_eq!(
+            row.evidence().verified_at().value().to_string(),
+            "2026-12-07"
+        );
+    }
+    assert!(provider.language(FUTURE_MODEL).is_ok());
+}
+
 fn custom_replay(id: &str) -> ReplayDomain {
     ReplayDomain::custom(ReplayDomainId::new(id).unwrap())
 }

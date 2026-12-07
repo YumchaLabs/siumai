@@ -36,6 +36,7 @@ pub(super) fn encode(
             ));
         }
         if options.reasoning.is_some()
+            || !options.anthropic_beta.is_empty()
             || options.nova_top_k.is_some()
             || !options.additional_model_request_fields.is_empty()
             || request.generation != GenerationConfig::default()
@@ -126,6 +127,9 @@ pub(super) fn encode(
     }
     let model = base_model(model_id);
     let mut additional = options.additional_model_request_fields;
+    if !options.anthropic_beta.is_empty() {
+        additional.insert("anthropic_beta".into(), json!(options.anthropic_beta));
+    }
     reasoning::encode(
         model,
         &request.generation,

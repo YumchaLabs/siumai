@@ -100,6 +100,9 @@ pub(super) fn encode(
                 json!({"type": "enabled", "budget_tokens": budget}),
             );
         }
+        Native::Adaptive => {
+            additional.insert("thinking".into(), json!({"type": "adaptive"}));
+        }
         Native::Effort(effort) => {
             additional.insert("thinking".into(), json!({"type": "adaptive"}));
             let output = additional

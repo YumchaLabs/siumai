@@ -9,8 +9,8 @@ use siumai_core::{
     Error, ErrorContext, ErrorKind, Model, ModelOperation, ResponseDiagnostics, ResponseMetadata,
 };
 use siumai_transport::{
-    ReplaySafety, RequestBody, RequestHeaders, RequestPlan, ResponseHeaders, RetryClassifier,
-    RetryReason,
+    ReplaySafety, RequestBody, RequestHeaders, RequestPlan, RequestTarget, ResponseHeaders,
+    RetryClassifier, RetryReason,
 };
 
 use crate::endpoint::model_target;
@@ -28,7 +28,8 @@ impl RetryClassifier for BedrockRetryClassifier {
         headers: &HeaderMap,
     ) -> Option<RetryReason> {
         (status == StatusCode::FORBIDDEN
-            && error_type(headers).is_some_and(|code| code.starts_with("ExpiredTokenException")))
+            && error_type(headers)
+                .is_some_and(|code| aws_error_code(code) == "ExpiredTokenException"))
         .then_some(RetryReason::Unauthorized)
     }
 }
@@ -40,8 +41,17 @@ pub(crate) fn plan(
     body: &impl Serialize,
     replay: ReplaySafety,
 ) -> Result<RequestPlan, Error> {
+    json_plan(model_target(model.model_id(), action), accept, body, replay)
+}
+
+pub(crate) fn json_plan(
+    target: Result<RequestTarget, siumai_transport::RequestBuildError>,
+    accept: &'static str,
+    body: &impl Serialize,
+    replay: ReplaySafety,
+) -> Result<RequestPlan, Error> {
     let plan = || {
-        RequestPlan::new(Method::POST, model_target(model.model_id(), action)?)
+        RequestPlan::new(Method::POST, target?)
             .with_headers(
                 RequestHeaders::new().try_insert(ACCEPT, HeaderValue::from_static(accept))?,
             )
@@ -135,7 +145,7 @@ pub(crate) fn response_error(status: StatusCode, headers: &ResponseHeaders, body
         StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY => ErrorKind::Unavailable,
         _ => ErrorKind::Provider,
     });
-    Error::new(kind, "Bedrock Runtime rejected the request")
+    Error::new(kind, "Amazon Bedrock rejected the request")
         .with_diagnostics(ResponseDiagnostics::default().with_status(status.as_u16()))
 }
 
@@ -143,15 +153,17 @@ fn error_type(headers: &HeaderMap) -> Option<&str> {
     headers.get("x-amzn-errortype")?.to_str().ok()
 }
 
-pub(crate) fn aws_error_kind(code: &str) -> Option<ErrorKind> {
-    let code = code
-        .split(':')
+fn aws_error_code(code: &str) -> &str {
+    code.split(':')
         .next()
         .unwrap_or_default()
         .rsplit('#')
         .next()
-        .unwrap_or_default();
-    let kind = match code.to_ascii_lowercase().as_str() {
+        .unwrap_or_default()
+}
+
+pub(crate) fn aws_error_kind(code: &str) -> Option<ErrorKind> {
+    let kind = match aws_error_code(code).to_ascii_lowercase().as_str() {
         "throttlingexception" | "toomanyrequestsexception" => ErrorKind::RateLimited,
         "validationexception" => ErrorKind::InvalidInput,
         "accessdeniedexception" => ErrorKind::Authorization,

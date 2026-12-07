@@ -27,6 +27,7 @@ pub mod models;
 mod options;
 mod profile;
 mod provider;
+mod rerank;
 mod sigv4;
 
 pub use annotations::{BedrockCachePoint, BedrockCacheTtl};
@@ -44,6 +45,10 @@ pub use options::{
     BedrockGuardrailTrace, BedrockPerformanceLatency, BedrockReasoningConfig,
     BedrockReasoningEffort, BedrockServiceTier,
 };
-pub use profile::{BEDROCK_CONVERSE_API_MODE_ID, BEDROCK_INVOKE_API_MODE_ID, BEDROCK_PROVIDER_ID};
+pub use profile::{
+    BEDROCK_CONVERSE_API_MODE_ID, BEDROCK_INVOKE_API_MODE_ID, BEDROCK_PROVIDER_ID,
+    BEDROCK_RERANK_API_MODE_ID,
+};
 pub use provider::{BedrockConfigError, BedrockProvider, BedrockProviderBuilder};
+pub use rerank::{BedrockRerankModel, BedrockRerankOptions, BedrockRerankPage};
 pub use siumai_transport::{AuthRefresh, CredentialRevision};

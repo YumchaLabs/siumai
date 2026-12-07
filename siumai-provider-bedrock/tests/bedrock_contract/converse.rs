@@ -112,13 +112,13 @@ async fn converse_encodes_multimodal_tools_checkpoints_and_structured_output() {
         schema: schema.clone(),
         strict: true,
     });
-    let mut native = BedrockConverseOptions::default();
+    let mut native = BedrockConverseOptions::default()
+        .with_performance_latency(BedrockPerformanceLatency::Optimized)
+        .with_service_tier(BedrockServiceTier::Flex)
+        .with_adaptive_thinking(Some(BedrockReasoningEffort::Low));
     let mut guardrail = BedrockGuardrailConfig::new("fixtureguardrail", "2");
     guardrail.trace = Some(BedrockGuardrailTrace::EnabledFull);
     native.guardrail_config = Some(guardrail);
-    native.performance_config = Some(BedrockPerformanceLatency::Optimized);
-    native.service_tier = Some(BedrockServiceTier::Flex);
-    native.reasoning = Some(BedrockReasoningConfig::Effort(BedrockReasoningEffort::Low));
     native
         .additional_model_request_fields
         .insert("top_k".to_owned(), json!(10));
@@ -179,6 +179,58 @@ async fn converse_encodes_multimodal_tools_checkpoints_and_structured_output() {
         response.provider_metadata()["bedrock"]["additionalModelResponseFields"]["stop_sequence"],
         "END"
     );
+}
+
+#[tokio::test]
+async fn typed_claude_betas_and_default_adaptive_thinking_preserve_tool_suppression() {
+    let server = MockServer::start().await;
+    let model = custom_provider(&server)
+        .language(models::CLAUDE_SONNET_4_6)
+        .unwrap();
+    let mut native = BedrockConverseOptions::default().with_adaptive_thinking(None);
+    let flag = "interleaved-thinking-2025-05-14";
+    native.anthropic_beta.push(flag.into());
+    assert!(!format!("{native:?}").contains(flag));
+    let call = CallOptions::default()
+        .with_tools_disabled(true)
+        .with_provider_options_for(&model, &native)
+        .unwrap();
+    let tool = ToolSpec::new("lookup", None, json!({"type":"object"})).unwrap();
+    let request = prompt()
+        .with_tools([tool])
+        .with_tool_choice(ToolChoice::Required);
+
+    let mut conflict = native.clone();
+    conflict
+        .additional_model_request_fields
+        .insert("anthropic_beta".into(), json!([flag]));
+    assert!(conflict.validate().is_err());
+    let mut invalid = native.clone();
+    invalid.anthropic_beta.push("fixture\r\ncanary".into());
+    assert!(invalid.validate().is_err());
+    let mut conflict = native;
+    conflict
+        .additional_model_request_fields
+        .insert("thinking".into(), json!({"type":"disabled"}));
+    let conflict = CallOptions::default()
+        .with_provider_options_for(&model, &conflict)
+        .unwrap();
+    assert_eq!(
+        model.generate(prompt(), conflict).await.unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    Mock::given(path("/model/anthropic.claude-sonnet-4-6/converse"))
+        .and(body_json(json!({
+            "messages":[{"role":"user","content":[{"text":"fixture prompt"}]}],
+            "additionalModelRequestFields":{"anthropic_beta":[flag],"thinking":{"type":"adaptive"}}
+        })))
+        .respond_with(text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    model.generate(request, call).await.unwrap();
 }
 
 #[tokio::test]

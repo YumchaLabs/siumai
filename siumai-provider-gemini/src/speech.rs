@@ -12,7 +12,8 @@ use siumai_core::{
     SpeechModel, SpeechRequest, SpeechResponse, TypedProviderOptions,
 };
 use siumai_protocol_gemini::interactions::{
-    InteractionSpeechConfig, V1BETA_SPEECH_TARGET, decode_speech_response, encode_speech_request,
+    InteractionSpeechConfig, InteractionSpeechFormat, V1BETA_SPEECH_TARGET, decode_speech_response,
+    encode_speech_request, encode_speech_turn_request,
 };
 use siumai_transport::{
     ReplaySafety, RequestBody, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
@@ -21,12 +22,16 @@ use siumai_transport::{
 use crate::http::{response_error, response_request_id};
 use crate::provider::ProviderRuntime;
 
-/// Gemini Interactions TTS preview hint, deprecated as verified on 2026-10-25.
+/// Deprecated Gemini Flash TTS preview. Earliest shutdown is 2026-12-18.
 pub const GEMINI_3_1_FLASH_TTS_PREVIEW: &str = "gemini-3.1-flash-tts-preview";
-/// Older Gemini Flash TTS compatibility hint.
+/// Deprecated Gemini 2.5 Flash TTS preview. Earliest shutdown is 2026-12-18.
 pub const GEMINI_2_5_FLASH_PREVIEW_TTS: &str = "gemini-2.5-flash-preview-tts";
-/// Older Gemini Pro TTS compatibility hint.
+/// Deprecated Gemini 2.5 Pro TTS preview. Earliest shutdown is 2026-12-18.
 pub const GEMINI_2_5_PRO_PREVIEW_TTS: &str = "gemini-2.5-pro-preview-tts";
+/// Current flagship Gemini Interactions speech model.
+pub const GEMINI_3_8_FLASH_TTS: &str = "gemini-3.8-flash-tts";
+/// Current Gemini Interactions speech model for higher-throughput use.
+pub const GEMINI_3_8_FLASH_LITE_TTS: &str = "gemini-3.8-flash-lite-tts";
 /// Provider API mode used by the current Interactions TTS slice.
 pub const GEMINI_SPEECH_API_MODE_ID: &str = "interactions-speech";
 
@@ -57,6 +62,53 @@ impl TypedProviderOptions for GeminiSpeechOptions {
     const API_MODE: Option<&'static str> = Some(GEMINI_SPEECH_API_MODE_ID);
 }
 
+/// A sustained delivery instruction for one Gemini 3.8 TTS turn.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct GeminiSpeechStyle {
+    style: String,
+}
+
+impl GeminiSpeechStyle {
+    pub fn new(style: impl Into<String>) -> Result<Self, ProviderOptionError> {
+        let value = Self {
+            style: style.into(),
+        };
+        value.validate()?;
+        Ok(value)
+    }
+}
+
+impl fmt::Debug for GeminiSpeechStyle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GeminiSpeechStyle")
+            .finish_non_exhaustive()
+    }
+}
+
+impl TypedProviderOptions for GeminiSpeechStyle {
+    const NAMESPACE: &'static str = "google";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Speech;
+    const API_MODE: Option<&'static str> = Some(GEMINI_SPEECH_API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        if self.style.trim().is_empty() || self.style.len() > 4096 || self.style.contains('\0') {
+            return Err(ProviderOptionError::Rejected {
+                path: "style".into(),
+                reason: "expected a nonempty speech style of at most 4096 bytes".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpeechCallOptions {
+    voice: Option<String>,
+    style: Option<String>,
+}
+
 /// Portable buffered speech adapter over Gemini's current Interactions TTS API.
 #[derive(Clone)]
 pub struct GeminiSpeechModel {
@@ -78,7 +130,7 @@ impl GeminiSpeechModel {
         }
     }
 
-    fn options(&self, call: &CallOptions) -> Result<GeminiSpeechOptions, Error> {
+    fn options(&self, call: &CallOptions) -> Result<SpeechCallOptions, Error> {
         let selection = call.provider_options_for(self).map_err(option_error)?;
         merge_options(&self.runtime.speech_defaults, &selection).map_err(option_error)
     }
@@ -86,18 +138,12 @@ impl GeminiSpeechModel {
     fn plan(
         &self,
         request: &SpeechRequest,
-        options: &GeminiSpeechOptions,
+        options: &SpeechCallOptions,
     ) -> Result<RequestPlan, Error> {
         if request.speed().is_some() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "Gemini Interactions TTS does not expose a numeric speech-speed control",
-            ));
-        }
-        if request.format().is_some() {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "Gemini Interactions TTS portable mode currently supports only its default PCM output",
             ));
         }
         if request.language().is_some() {
@@ -115,8 +161,33 @@ impl GeminiSpeechModel {
                     "Gemini Interactions TTS requires an explicit voice",
                 )
             })?;
-        let config = InteractionSpeechConfig::new(voice)?;
-        let body = encode_speech_request(self.model_id(), request.text(), &config)?;
+        let mut config = InteractionSpeechConfig::new(voice)?;
+        if let Some(style) = &options.style {
+            config = config.with_style(style)?;
+        }
+        let body = match self.model_id().as_str() {
+            GEMINI_3_8_FLASH_TTS | GEMINI_3_8_FLASH_LITE_TTS => {
+                let format = match request.format().map(str::to_ascii_lowercase).as_deref() {
+                    None => None,
+                    Some("wav" | "audio/wav") => Some(InteractionSpeechFormat::Wav),
+                    Some("pcm" | "audio/pcm" | "audio/l16") => Some(InteractionSpeechFormat::Pcm),
+                    _ => {
+                        return Err(Error::unsupported(
+                            "Gemini 3.8 TTS supports WAV and PCM in buffered SpeechModel",
+                        ));
+                    }
+                };
+                encode_speech_turn_request(self.model_id(), request.text(), &config, format)?
+            }
+            _ => {
+                if request.format().is_some() {
+                    return Err(Error::unsupported(
+                        "this Gemini TTS contract only accepts its default audio output",
+                    ));
+                }
+                encode_speech_request(self.model_id(), request.text(), &config)?
+            }
+        };
         let headers = RequestHeaders::new()
             .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
             .map_err(request_build_error)?;
@@ -197,7 +268,7 @@ impl SpeechModel for GeminiSpeechModel {
 fn merge_options(
     defaults: &GeminiSpeechOptions,
     selection: &ProviderOptionSelection<'_>,
-) -> Result<GeminiSpeechOptions, ProviderOptionError> {
+) -> Result<SpeechCallOptions, ProviderOptionError> {
     let mut merged = serde_json::to_value(defaults)
         .map_err(|error| ProviderOptionError::Serialization(error.to_string()))?
         .as_object()
@@ -216,25 +287,20 @@ fn merge_options(
     decode_options_value(merged)
 }
 
-fn decode_options(options: &ProviderOptions) -> Result<GeminiSpeechOptions, ProviderOptionError> {
-    if let Some(field) = options
-        .value()
-        .keys()
-        .find(|field| field.as_str() != "voice")
-    {
-        return Err(ProviderOptionError::Rejected {
-            path: field.clone(),
-            reason: "field is not valid for Gemini Interactions speech".to_string(),
-        });
-    }
+fn decode_options(options: &ProviderOptions) -> Result<SpeechCallOptions, ProviderOptionError> {
     decode_options_value(options.value().clone())
 }
 
 fn decode_options_value(
     options: Map<String, Value>,
-) -> Result<GeminiSpeechOptions, ProviderOptionError> {
-    let output = serde_json::from_value::<GeminiSpeechOptions>(Value::Object(options))
-        .map_err(|error| ProviderOptionError::Serialization(error.to_string()))?;
+) -> Result<SpeechCallOptions, ProviderOptionError> {
+    let output =
+        serde_json::from_value::<SpeechCallOptions>(Value::Object(options)).map_err(|_| {
+            ProviderOptionError::Rejected {
+                path: "google".into(),
+                reason: "options do not match the Gemini Interactions speech schema".into(),
+            }
+        })?;
     if let Some(voice) = &output.voice {
         validate_voice(voice).map_err(|error| ProviderOptionError::Rejected {
             path: "voice".to_string(),
@@ -276,10 +342,75 @@ fn request_build_error(source: RequestBuildError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use siumai_core::{ReplayDomain, ReplayDomainId};
+    use siumai_transport::EndpointConfig;
 
     #[test]
     fn options_require_a_bounded_voice() {
         assert!(GeminiSpeechOptions::new().with_voice("Kore").is_ok());
         assert!(GeminiSpeechOptions::new().with_voice("\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn current_speech_uses_turn_metadata_and_preserves_default_wav() {
+        use crate::{GeminiCredential, GeminiProvider};
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/v1beta/interactions")
+            .match_header("x-goog-api-key", "fixture")
+            .match_body(mockito::Matcher::Json(json!({
+                "model": GEMINI_3_8_FLASH_TTS,
+                "input": [{"type":"user_input", "content":[{
+                    "type":"text", "text":"Hello", "annotations":[
+                        {"type":"speech_metadata", "style":"Cheerful fixture"}
+                    ]
+                }]}],
+                "response_format": {"type":"audio"},
+                "generation_config":{"speech_config":[{"voice":"Kore"}]}
+            })))
+            .with_status(200)
+            .with_body(json!({"id":"fixture-tts", "status":"completed", "steps":[
+                {"type":"model_output", "content":[{"type":"audio", "mime_type":"audio/wav", "data":"UklGRg=="}]}
+            ]}).to_string())
+            .create_async().await;
+        let provider = GeminiProvider::builder(GeminiCredential::api_key("fixture"))
+            .with_endpoint(EndpointConfig::local_explicit(server.url()).unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("tts-fixture").unwrap(),
+            ))
+            .with_speech_defaults(GeminiSpeechOptions::new().with_voice("Kore").unwrap())
+            .build()
+            .unwrap();
+        let model = provider.speech(GEMINI_3_8_FLASH_TTS).unwrap();
+        let style = GeminiSpeechStyle::new("Cheerful fixture").unwrap();
+        assert!(!format!("{style:?}").contains("Cheerful"));
+        let options = CallOptions::default()
+            .with_provider_options_for(&model, &style)
+            .unwrap();
+        let request = SpeechRequest::new("Hello").unwrap();
+        let response = model.synthesize(request.clone(), options).await.unwrap();
+        assert_eq!(response.media_type, "audio/wav");
+        assert_eq!(response.audio.as_ref(), b"RIFF");
+        assert_eq!(response.sample_rate_hz, Some(24_000));
+        mock.assert_async().await;
+
+        let request = request.with_format("pcm").unwrap();
+        let lite = provider.speech(GEMINI_3_8_FLASH_LITE_TTS).unwrap();
+        let options = lite.options(&CallOptions::default()).unwrap();
+        let plan = lite.plan(&request, &options).unwrap();
+        let RequestBody::Bytes { data, .. } = plan.body() else {
+            panic!("expected JSON body")
+        };
+        let wire: Value = serde_json::from_slice(data).unwrap();
+        assert_eq!(
+            wire["response_format"],
+            json!({"type":"audio", "mime_type":"audio/l16"})
+        );
+        let preview = provider.speech(GEMINI_3_1_FLASH_TTS_PREVIEW).unwrap();
+        assert_eq!(
+            preview.plan(&request, &options).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
     }
 }

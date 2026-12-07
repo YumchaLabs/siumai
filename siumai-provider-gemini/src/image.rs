@@ -17,6 +17,7 @@ use siumai_protocol_gemini::interactions::{
 use siumai_transport::{ReplaySafety, RequestBody, RequestHeaders, RequestPlan, RequestTarget};
 
 use crate::http::{response_error, response_request_id};
+use crate::models::{GEMINI_3_1_FLASH_LITE_IMAGE, GEMINI_3_PRO_IMAGE, GEMINI_NANO_BANANA_2_1};
 use crate::options::{GeminiImageAspectRatio, GeminiImageOptions, GeminiImageSize};
 use crate::provider::ProviderRuntime;
 
@@ -59,6 +60,14 @@ impl GeminiImageModel {
                 "Gemini Interactions image models use typed image-size tiers instead of portable pixel dimensions",
             ));
         }
+        if self
+            .descriptor
+            .scope()
+            .replay_domain()
+            .is_some_and(|domain| domain.audience().is_official())
+        {
+            validate_model_options(self.model_id(), &options)?;
+        }
         let mut response_format = ImageResponseFormat::new();
         if let Some(mime_type) = requested_media_type(request.format())? {
             response_format = response_format.with_mime_type(mime_type);
@@ -92,6 +101,35 @@ impl GeminiImageModel {
             model: Some(self.model_id().clone()),
         })
     }
+}
+
+fn validate_model_options(model: &ModelId, options: &GeminiImageOptions) -> Result<(), Error> {
+    let model = model.as_str();
+    if matches!(
+        model,
+        GEMINI_NANO_BANANA_2_1 | GEMINI_3_PRO_IMAGE | GEMINI_3_1_FLASH_LITE_IMAGE
+    ) && options.image_size == Some(GeminiImageSize::Pixels512)
+    {
+        return Err(Error::unsupported(
+            "the selected Gemini image model does not support the 512px image size",
+        ));
+    }
+    if model == GEMINI_3_PRO_IMAGE
+        && matches!(
+            options.aspect_ratio,
+            Some(
+                GeminiImageAspectRatio::PortraitOneFour
+                    | GeminiImageAspectRatio::PortraitOneEight
+                    | GeminiImageAspectRatio::LandscapeFourOne
+                    | GeminiImageAspectRatio::LandscapeEightOne
+            )
+        )
+    {
+        return Err(Error::unsupported(
+            "the selected Gemini image model does not support the requested aspect ratio",
+        ));
+    }
+    Ok(())
 }
 
 impl std::fmt::Debug for GeminiImageModel {
@@ -307,6 +345,50 @@ mod tests {
         .to_string()
     }
 
+    #[test]
+    fn nano_banana_image_controls_follow_the_selected_model() {
+        let provider = GeminiProvider::builder(GeminiCredential::api_key("fixture"))
+            .build()
+            .unwrap();
+        let request = ImageRequest::new("mountains").unwrap();
+        let current = provider.image(GEMINI_NANO_BANANA_2_1).unwrap();
+        let small = GeminiImageOptions::new().with_image_size(GeminiImageSize::Pixels512);
+        assert_eq!(
+            current.plan(&request, small.clone()).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        for id in [MODEL, "gemini-future-image"] {
+            assert!(
+                provider
+                    .image(id)
+                    .unwrap()
+                    .plan(&request, small.clone())
+                    .is_ok()
+            );
+        }
+        let wide = GeminiImageOptions::new()
+            .with_aspect_ratio(GeminiImageAspectRatio::LandscapeEightOne)
+            .with_image_size(GeminiImageSize::FourK);
+        let plan = current.plan(&request, wide.clone()).unwrap();
+        let RequestBody::Bytes { data, .. } = plan.body() else {
+            panic!("expected JSON body")
+        };
+        let wire: Value = serde_json::from_slice(data).unwrap();
+        assert_eq!(
+            wire["response_format"],
+            serde_json::json!({"type":"image", "aspect_ratio":"8:1", "image_size":"4K"})
+        );
+        assert_eq!(
+            provider
+                .image(GEMINI_3_PRO_IMAGE)
+                .unwrap()
+                .plan(&request, wide)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
     #[tokio::test]
     async fn invalid_configuration_and_portable_mismatches_fail_before_transport() {
         assert!(matches!(
@@ -508,16 +590,26 @@ mod tests {
                 .filter(|claim| claim.scope().api_mode().as_str() != "interactions-speech")
                 .all(|claim| claim.stability() == ApiStability::Stable)
         );
+        let image_scope = claims
+            .iter()
+            .find(|claim| claim.scope().family() == ModelFamily::Image)
+            .unwrap()
+            .scope();
+        let nano_banana = ModelId::new(GEMINI_NANO_BANANA_2_1).unwrap();
+        let catalog = current.provider_profile().catalog().unwrap();
+        let row = catalog.get(image_scope, &nano_banana).unwrap();
         assert_eq!(
-            current.provider_profile().catalog().unwrap().iter().count(),
-            14
+            row.evidence().source().as_str(),
+            crate::profile::IMAGE_SOURCE
         );
+        assert!(row.operations().contains(&ModelOperation::GenerateImage));
 
         let custom = crate::GeminiProfile::custom(ReplayDomain::custom(
             ReplayDomainId::new("gemini-test-endpoint").unwrap(),
         ))
         .unwrap();
         assert!(custom.provider_profile().verified_claims().is_none());
+        assert!(custom.provider_profile().catalog().is_none());
         assert_eq!(custom.provider_profile().generic_claims().unwrap().len(), 5);
     }
 

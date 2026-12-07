@@ -2,14 +2,18 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use siumai_core::{
-    ApiModeId, ApiStability, GenericSupportClaim, InvalidId, ModelCatalog, ModelFamily,
-    OfficialSource, PlatformId, ProfileError, ProfileId, ProtocolContractId, ProtocolId,
-    ProviderId, ProviderProfile, ProviderScope, ReplayDomain, SupportScope, UpstreamLifecycle,
-    UpstreamMaturity, UpstreamSupportStatus, VerificationDate, VerificationEvidence,
-    VerifiedFidelity, VerifiedSupportClaim,
+    ApiModeId, ApiStability, GenericSupportClaim, InvalidId, ModelCatalog, ModelFamily, ModelId,
+    ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError,
+    ProfileId, ProtocolContractId, ProtocolId, ProviderId, ProviderProfile, ProviderScope,
+    ReplayDomain, SupportScope, UpstreamLifecycle, UpstreamMaturity, UpstreamSupportStatus,
+    VerificationDate, VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim,
 };
 use thiserror::Error;
 
+use crate::models::{
+    GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
+    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON,
+};
 use crate::profile::{GENERATE_CONTENT_API_MODE_ID, GENERATE_CONTENT_PROTOCOL_ID};
 
 /// Provider and typed option namespace for Gemini on Vertex AI.
@@ -154,7 +158,12 @@ impl VertexGeminiProfile {
                     ))
                 })
                 .collect::<Result<Vec<_>, VertexGeminiProfileError>>()?;
-            ProviderProfile::verified(profile_id, claims, ModelCatalog::default())?
+            let catalog = if mode == EndpointMode::Standard {
+                language_catalog(claims[0].scope(), language_contract)?
+            } else {
+                ModelCatalog::default()
+            };
+            ProviderProfile::verified(profile_id, claims, catalog)?
         };
         Ok(Self {
             support,
@@ -162,6 +171,49 @@ impl VertexGeminiProfile {
             predict,
         })
     }
+}
+
+fn language_catalog(
+    scope: &SupportScope,
+    contract: &str,
+) -> Result<ModelCatalog, VertexGeminiProfileError> {
+    let date = VerificationDate::new(
+        NaiveDate::from_ymd_opt(2026, 12, 7).ok_or(VertexGeminiProfileError::VerificationDate)?,
+    );
+    let evidence = VerificationEvidence::new(
+        OfficialSource::new(IMAGE_LIFECYCLE_SOURCE)?,
+        date,
+        ProtocolContractId::new(contract)?,
+    );
+    let entries = [
+        (GEMINI_4_NEON, None),
+        (GEMINI_4_HYDROGEN, None),
+        (GEMINI_4_CARBON, None),
+        (GEMINI_4_ARGON, None),
+        (GEMINI_3_8_FLASH, None),
+        (GEMINI_3_7_FLASH, Some(GEMINI_4_HYDROGEN)),
+        (GEMINI_3_6_FLASH, Some(GEMINI_4_HYDROGEN)),
+        (GEMINI_3_5_FLASH, None),
+        (GEMINI_3_5_FLASH_LITE, None),
+    ]
+    .into_iter()
+    .map(|(model, replacement)| {
+        let lifecycle = match replacement {
+            Some(replacement) => ModelLifecycle::Deprecated {
+                replacement: Some(ModelId::new(replacement)?),
+            },
+            None => ModelLifecycle::Active,
+        };
+        Ok(ModelProfile::new(
+            ModelId::new(model)?,
+            scope.clone(),
+            [ModelOperation::Generate, ModelOperation::Stream],
+            lifecycle,
+            evidence.clone(),
+        )?)
+    })
+    .collect::<Result<Vec<_>, VertexGeminiProfileError>>()?;
+    Ok(ModelCatalog::new(entries)?)
 }
 
 /// Failure to assemble the Vertex Gemini support profile.
@@ -172,6 +224,8 @@ pub enum VertexGeminiProfileError {
     Identifier(#[from] InvalidId),
     #[error("invalid Vertex Gemini support evidence: {0}")]
     Profile(#[from] ProfileError),
+    #[error("invalid Vertex Gemini model catalog: {0}")]
+    Catalog(#[from] siumai_core::CatalogError),
     #[error("invalid Vertex Gemini verification date")]
     VerificationDate,
 }

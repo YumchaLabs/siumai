@@ -3,8 +3,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{
-    Error, ErrorKind, LanguageRequest, ModelFamily, ModelId, ProviderOptionError, ProviderScope,
-    ReasoningEffort, TypedProviderOptions,
+    Error, LanguageRequest, ModelFamily, ModelId, ProviderOptionError, ProviderScope,
+    TypedProviderOptions,
 };
 use siumai_protocol_gemini::generate_content::{
     GenerateContentLanguageConfig, encode_language_request,
@@ -198,9 +198,9 @@ pub(crate) fn language_target(
 }
 
 /// Project the shared, validated Generate Content request onto the Vertex v1
-/// schema, including its additional thinking level and repeated output format.
+/// schema with its repeated output format.
 pub(crate) fn encode_vertex_language_request(
-    mut request: LanguageRequest,
+    request: LanguageRequest,
     model: &ModelId,
     scope: &ProviderScope,
     config: &GenerateContentLanguageConfig,
@@ -226,19 +226,7 @@ pub(crate) fn encode_vertex_language_request(
             "Vertex function names must start with a letter or underscore and be at most 64 characters",
         ));
     }
-    let xhigh = request.generation.reasoning == Some(ReasoningEffort::XHigh);
-    if xhigh {
-        request.generation.reasoning = Some(ReasoningEffort::High);
-    }
     let mut body = encode_language_request(&request, model, scope, config)?;
-    if xhigh {
-        let level = body
-            .pointer_mut("/generationConfig/thinkingConfig/thinkingLevel")
-            .ok_or_else(|| {
-                Error::new(ErrorKind::Internal, "Gemini encoder omitted thinking level")
-            })?;
-        *level = Value::String("XHIGH".to_owned());
-    }
     if let Some(format) = body.pointer_mut("/generationConfig/responseFormat") {
         *format = Value::Array(vec![format.take()]);
     }

@@ -8,7 +8,7 @@ use siumai_core::{
     EmbeddingModelProvider, ImageModelProvider, InvalidId, LanguageModelProvider, ModelDescriptor,
     ModelFamily, ModelId, ModelLookupError, ProfileError, Provider, ProviderId, ProviderInstanceId,
     ProviderProfile, ProviderRegistration, ProviderRegistrationError, ProviderScope, ReplayDomain,
-    ReplayDomainId,
+    ReplayDomainId, RerankModelProvider,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, ProviderHttpTransportSettings, ProviderTransport,
@@ -17,13 +17,14 @@ use siumai_transport::{
 use thiserror::Error;
 
 use crate::endpoint::{
-    is_aws_bedrock_endpoint, official_endpoint, validate_model, validate_region,
+    is_aws_bedrock_endpoint, is_aws_rerank_endpoint, official_endpoint, official_rerank_endpoint,
+    rerank_model_arn, validate_model, validate_region,
 };
 use crate::http::BedrockRetryClassifier;
 use crate::profile::BedrockProfile;
 use crate::{
     BedrockCredential, BedrockCredentialError, BedrockEmbeddingDialect, BedrockEmbeddingModel,
-    BedrockImageModel, BedrockLanguageModel,
+    BedrockImageModel, BedrockLanguageModel, BedrockRerankModel,
 };
 
 /// Configured Amazon Bedrock client. Clones share the transport and provider identity.
@@ -32,6 +33,8 @@ pub struct BedrockProvider(Arc<Runtime>);
 
 struct Runtime {
     transport: ProviderTransport,
+    rerank_transport: Option<ProviderTransport>,
+    region: Option<String>,
     profile: BedrockProfile,
     instance: ProviderInstanceId,
 }
@@ -98,12 +101,20 @@ impl BedrockProvider {
         self.image_model(ModelId::new(model)?)
     }
 
+    /// Acquire a text reranker by foundation model ID or explicit model ARN.
+    ///
+    /// AWS Agent Runtime uses SigV4. A caller-selected compatible gateway can
+    /// use the credential chosen for that gateway.
+    pub fn rerank(&self, model: impl Into<String>) -> Result<BedrockRerankModel, ModelLookupError> {
+        self.rerank_model(ModelId::new(model)?)
+    }
+
     /// Build a local family registration for this configured provider.
     pub fn registration(&self) -> Result<ProviderRegistration, ProviderRegistrationError> {
         let language = self.clone();
         let embedding = self.clone();
         let image = self.clone();
-        ProviderRegistration::from_language(
+        let registration = ProviderRegistration::from_language(
             self.0.profile.language.clone(),
             Arc::new(move |model| Ok(Arc::new(language.language_model(model)?))),
         )
@@ -114,7 +125,16 @@ impl BedrockProvider {
         .bind_image(
             self.0.profile.invoke.clone(),
             Arc::new(move |model| Ok(Arc::new(image.image_model(model)?))),
-        )
+        )?;
+        if self.0.rerank_transport.is_some() {
+            let rerank = self.clone();
+            registration.bind_rerank(
+                self.0.profile.rerank.clone(),
+                Arc::new(move |model| Ok(Arc::new(rerank.rerank_model(model)?))),
+            )
+        } else {
+            Ok(registration)
+        }
     }
 
     fn descriptor(
@@ -173,6 +193,27 @@ impl ImageModelProvider for BedrockProvider {
     fn image_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         let descriptor = self.descriptor(&self.0.profile.invoke, model, ModelFamily::Image)?;
         Ok(BedrockImageModel::new(self.0.transport.clone(), descriptor))
+    }
+}
+
+impl RerankModelProvider for BedrockProvider {
+    type Model = BedrockRerankModel;
+
+    fn rerank_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        let transport = self.0.rerank_transport.as_ref().ok_or_else(|| {
+            ModelLookupError::Construction {
+                source: siumai_core::Error::configuration(
+                    "Bedrock Rerank requires an AWS Agent Runtime endpoint with SigV4 or a compatible gateway",
+                ),
+            }
+        })?;
+        let model_arn = rerank_model_arn(&model, self.0.region.as_deref())?;
+        let descriptor = self.descriptor(&self.0.profile.rerank, model, ModelFamily::Rerank)?;
+        Ok(BedrockRerankModel::new(
+            transport.clone(),
+            descriptor,
+            model_arn,
+        ))
     }
 }
 
@@ -318,14 +359,38 @@ impl BedrockProviderBuilder {
         if credential.is_unauthenticated() && is_aws_bedrock_endpoint(&endpoint) {
             return Err(BedrockConfigError::OfficialEndpointRequiresAuthentication);
         }
-        let transport = ProviderTransport::builder(endpoint)
-            .with_auth(credential.into_auth(region)?)
-            .with_retry_classifier(Arc::new(BedrockRetryClassifier))
-            .with_http_transport_settings(self.settings)
-            .build()?;
+        let sigv4 = credential.requires_signing_region();
+        let allow_rerank = if replay.audience().is_official() {
+            sigv4
+        } else if is_aws_bedrock_endpoint(&endpoint) {
+            sigv4 && is_aws_rerank_endpoint(&endpoint)
+        } else {
+            true
+        };
+        let auth = credential.into_auth(region.clone())?;
+        let retry_classifier = Arc::new(BedrockRetryClassifier);
+        let build_transport = |endpoint| {
+            ProviderTransport::builder(endpoint)
+                .with_auth(auth.clone())
+                .with_retry_classifier(retry_classifier.clone())
+                .with_http_transport_settings(self.settings.clone())
+                .build()
+        };
+        let transport = build_transport(endpoint)?;
+        let rerank_transport = if !allow_rerank {
+            None
+        } else if replay.audience().is_official() {
+            let region = region.as_deref().ok_or(BedrockConfigError::MissingRegion)?;
+            Some(build_transport(official_rerank_endpoint(region)?)?)
+        } else {
+            Some(transport.clone())
+        };
+        let profile = BedrockProfile::new(replay, rerank_transport.is_some())?;
         Ok(BedrockProvider(Arc::new(Runtime {
             transport,
-            profile: BedrockProfile::new(replay)?,
+            rerank_transport,
+            region,
+            profile,
             instance: ProviderInstanceId::new(),
         })))
     }
@@ -374,6 +439,8 @@ pub enum BedrockConfigError {
     Identifier(#[from] InvalidId),
     #[error("invalid Bedrock support profile: {0}")]
     Profile(#[from] ProfileError),
+    #[error("invalid Bedrock model advisory: {0}")]
+    Catalog(#[from] siumai_core::CatalogError),
     #[error("invalid Bedrock support verification date")]
     InvalidVerificationDate,
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -24,6 +24,9 @@ pub struct BedrockConverseOptions {
     pub service_tier: Option<BedrockServiceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<BedrockReasoningConfig>,
+    /// Claude beta opt-ins sent as `additionalModelRequestFields.anthropic_beta`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub anthropic_beta: Vec<String>,
     /// Top-k sampling for Amazon Nova v1 understanding models (0 through 128).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nova_top_k: Option<u8>,
@@ -33,6 +36,27 @@ pub struct BedrockConverseOptions {
     pub additional_model_response_field_paths: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub request_metadata: BTreeMap<String, String>,
+}
+
+impl BedrockConverseOptions {
+    pub fn with_service_tier(mut self, tier: BedrockServiceTier) -> Self {
+        self.service_tier = Some(tier);
+        self
+    }
+
+    pub fn with_performance_latency(mut self, latency: BedrockPerformanceLatency) -> Self {
+        self.performance_config = Some(latency);
+        self
+    }
+
+    /// Enable Claude adaptive thinking with an optional `output_config.effort` override.
+    pub fn with_adaptive_thinking(mut self, effort: Option<BedrockReasoningEffort>) -> Self {
+        self.reasoning = Some(effort.map_or(
+            BedrockReasoningConfig::Adaptive,
+            BedrockReasoningConfig::Effort,
+        ));
+        self
+    }
 }
 
 impl fmt::Debug for BedrockConverseOptions {
@@ -82,11 +106,40 @@ impl TypedProviderOptions for BedrockConverseOptions {
                 "Nova v1 top-k sampling accepts 0 through 128",
             ));
         }
+        if !self.anthropic_beta.is_empty() {
+            let mut seen = BTreeSet::new();
+            if self.anthropic_beta.len() > 32
+                || self.anthropic_beta.iter().any(|flag| {
+                    flag.is_empty()
+                        || flag.len() > 128
+                        || !flag.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                        })
+                        || !seen.insert(flag)
+                })
+            {
+                return Err(rejected(
+                    "anthropic_beta",
+                    "expected up to 32 distinct beta identifiers of 1 to 128 ASCII characters",
+                ));
+            }
+            if self
+                .additional_model_request_fields
+                .keys()
+                .any(|key| normalized_key(key) == "anthropicbeta")
+            {
+                return Err(rejected(
+                    "anthropic_beta",
+                    "conflicts with an additional anthropic_beta field",
+                ));
+            }
+        }
         validate_additional_fields(&self.additional_model_request_fields)
     }
 
     fn binding_requirement(&self) -> ProviderOptionBindingRequirement {
         if self.additional_model_request_fields.is_empty()
+            && self.anthropic_beta.is_empty()
             && self.request_metadata.is_empty()
             && self.guardrail_config.is_none()
         {
@@ -210,6 +263,8 @@ pub enum BedrockReasoningConfig {
     Disabled,
     /// Enable Claude thinking with a manual budget.
     BudgetTokens(u64),
+    /// Enable Claude adaptive thinking at the model's default effort.
+    Adaptive,
     /// Enable Claude adaptive thinking and set `output_config.effort`.
     Effort(BedrockReasoningEffort),
     /// Disable Amazon Nova extended thinking.
@@ -291,7 +346,9 @@ fn within_field_budget(value: &str) -> bool {
     value.len() <= MAX_UTF8_BYTES && value.chars().count() <= MAX_CHARS
 }
 
-fn validate_additional_fields(fields: &Map<String, Value>) -> Result<(), ProviderOptionError> {
+pub(crate) fn validate_additional_fields(
+    fields: &Map<String, Value>,
+) -> Result<(), ProviderOptionError> {
     const MAX_BYTES: usize = 32 * 1024;
     let mut budget = JsonBudget {
         nodes: 1024,
