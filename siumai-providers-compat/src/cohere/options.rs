@@ -2,7 +2,16 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use siumai_core::{CallOptions, Model, ProviderOptionError, ProviderOptions, TypedProviderOptions};
 
-use crate::cohere::provider_options::{CohereEmbeddingOptions, CohereRerankOptions};
+use crate::cohere::provider_options::{
+    CohereChatOptions, CohereEmbeddingOptions, CohereRerankOptions,
+};
+
+pub(crate) fn chat_options<M: Model + ?Sized>(
+    call: &CallOptions,
+    model: &M,
+) -> Result<CohereChatOptions, ProviderOptionError> {
+    merge_options(call, model, canonical_chat_field, "Cohere Chat")
+}
 
 pub(crate) fn embedding_options<M: Model + ?Sized>(
     call: &CallOptions,
@@ -82,6 +91,20 @@ fn canonical_rerank_field(field: &str) -> Option<&'static str> {
     match field {
         "maxTokensPerDoc" | "max_tokens_per_doc" => Some("maxTokensPerDoc"),
         "priority" => Some("priority"),
+        _ => None,
+    }
+}
+
+fn canonical_chat_field(field: &str) -> Option<&'static str> {
+    match field {
+        "thinking" => Some("thinking"),
+        "k" => Some("k"),
+        "frequencyPenalty" | "frequency_penalty" => Some("frequencyPenalty"),
+        "presencePenalty" | "presence_penalty" => Some("presencePenalty"),
+        "safetyMode" | "safety_mode" => Some("safetyMode"),
+        "documents" => Some("documents"),
+        "responseFormat" | "response_format" => Some("responseFormat"),
+        "strictTools" | "strict_tools" => Some("strictTools"),
         _ => None,
     }
 }

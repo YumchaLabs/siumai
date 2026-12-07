@@ -18,8 +18,9 @@ use crate::internal::media::{
     validate_ascii_id, validate_text,
 };
 
-pub const VIDEO_SOURCE: &str = "https://docs.x.ai/developers/model-capabilities/video/generation";
-pub const VIDEO_VERIFIED_ON: &str = "2026-08-09";
+pub const VIDEO_SOURCE: &str =
+    "https://docs.grok.com/developers/model-capabilities/video/generation";
+pub const VIDEO_VERIFIED_ON: &str = "2026-12-07";
 
 const CREATE_TARGET: &str = "videos/generations";
 const MAX_PROMPT_BYTES: usize = 16 * 1024;

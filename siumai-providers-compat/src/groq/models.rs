@@ -1,13 +1,14 @@
 //! Dated Groq model advisories.
 //!
-//! The original catalog baseline was verified on 2026-08-05. Compound retirement and the
-//! Qwen 3.8 preview hint were separately checked on 2026-10-25 against Groq's official
-//! deprecations and model pages. These are not an allowlist; [`crate::groq::GroqProvider`]
-//! accepts future model IDs. See `docs/providers/model-advisories.md` in the repository.
+//! [`crate::groq::GroqProvider`] accepts open model IDs. The catalog and withdrawal notices were
+//! checked on 2026-12-07 against the [model list](https://console.groq.com/docs/models) and
+//! [deprecations](https://console.groq.com/docs/deprecations).
 
 /// Known language model IDs.
 pub mod language {
+    /// Free and developer access ended on 2026-08-16. See [`GPT_OSS_20B`].
     pub const LLAMA_3_1_8B_INSTANT: &str = "llama-3.1-8b-instant";
+    /// Free and developer access ended on 2026-08-16. See [`GPT_OSS_120B`].
     pub const LLAMA_3_3_70B_VERSATILE: &str = "llama-3.3-70b-versatile";
     pub const GPT_OSS_20B: &str = "openai/gpt-oss-20b";
     pub const GPT_OSS_120B: &str = "openai/gpt-oss-120b";
@@ -16,12 +17,12 @@ pub mod language {
     pub const COMPOUND: &str = "groq/compound";
     /// Retired on 2026-09-21; retained for historical discovery.
     pub const COMPOUND_MINI: &str = "groq/compound-mini";
-    /// Retired on 2026-07-17; use [`GPT_OSS_120B`] instead.
+    /// Free and developer access ended on 2026-07-17. See [`GPT_OSS_120B`].
     pub const QWEN3_32B: &str = "qwen/qwen3-32b";
 
     pub const ACTIVE: &[&str] = &[GPT_OSS_20B, GPT_OSS_120B];
-    pub const DEPRECATED: &[&str] = &[LLAMA_3_1_8B_INSTANT, LLAMA_3_3_70B_VERSATILE];
-    pub const RETIRED: &[&str] = &[QWEN3_32B, COMPOUND, COMPOUND_MINI];
+    pub const DEPRECATED: &[&str] = &[LLAMA_3_1_8B_INSTANT, LLAMA_3_3_70B_VERSATILE, QWEN3_32B];
+    pub const RETIRED: &[&str] = &[COMPOUND, COMPOUND_MINI];
     pub const KNOWN: &[&str] = &[
         LLAMA_3_1_8B_INSTANT,
         LLAMA_3_3_70B_VERSATILE,
@@ -32,21 +33,26 @@ pub mod language {
         QWEN3_32B,
     ];
 
-    /// Models verified for Groq's built-in browser-search tool on 2026-08-05.
+    /// Models documented for [browser search](https://console.groq.com/docs/tool-use/built-in-tools/browser-search) in Chat Completions.
     pub const BROWSER_SEARCH: &[&str] = &[GPT_OSS_20B, GPT_OSS_120B, GPT_OSS_SAFEGUARD_20B];
 
-    /// Models verified for hosted browser search through Responses.
-    pub const RESPONSES_BROWSER_SEARCH: &[&str] = BROWSER_SEARCH;
-    /// Models verified for hosted code execution through Responses.
+    /// Models documented for [code execution](https://console.groq.com/docs/code-execution) in Chat Completions.
+    pub const CODE_EXECUTION: &[&str] = &[GPT_OSS_20B, GPT_OSS_120B];
+    /// Models documented for hosted browser search through [Responses](https://console.groq.com/docs/responses-api).
+    pub const RESPONSES_BROWSER_SEARCH: &[&str] = &[GPT_OSS_20B, GPT_OSS_120B];
+    /// Models documented for hosted code execution through [Responses](https://console.groq.com/docs/responses-api).
     pub const RESPONSES_CODE_EXECUTION: &[&str] = &[GPT_OSS_20B, GPT_OSS_120B];
 }
 
 /// Preview model IDs are completion hints and are intentionally absent from the stable catalog.
 pub mod preview {
-    /// Preview hint verified against Groq's official catalog on 2026-10-25.
     pub const QWEN3_8_27B: &str = "qwen/qwen3.8-27b";
+    /// Free and developer access ended on 2026-09-14. See [`QWEN3_8_27B`].
     pub const QWEN3_6_27B: &str = "qwen/qwen3.6-27b";
     pub const MINIMAX_M2_7: &str = "minimaxai/minimax-m2.7";
+    pub const MUSE_SPARK_OPEN: &str = "meta-models/muse-spark-open";
+
+    pub const CURRENT: &[&str] = &[QWEN3_8_27B, MINIMAX_M2_7, MUSE_SPARK_OPEN];
 }
 
 /// Known transcription model IDs.
@@ -68,7 +74,7 @@ pub mod speech {
 pub const DEFAULT_SPEECH: &str = speech::ORPHEUS_V1_ENGLISH;
 pub const CURRENT_SPEECH_MODELS: &[&str] = speech::KNOWN;
 
-pub const VERIFIED_ON: &str = "2026-08-05";
+pub const VERIFIED_ON: &str = super::language::VERIFIED_ON;
 
 #[cfg(test)]
 mod tests {

@@ -160,13 +160,21 @@ fn build_target(
     }
     append_text(&mut query, "replace", options.replace.as_deref());
     append_text(&mut query, "search", options.search.as_deref());
-    append_text(&mut query, "keyterm", options.keyterm.as_deref());
+    if let Some(keyterms) = &options.keyterm {
+        query.extend_pairs(keyterms.as_slice().iter().map(|term| ("keyterm", term)));
+    }
+    if let Some(codes) = &options.language_hints {
+        query.extend_pairs(codes.iter().map(|code| ("language_hint", code)));
+    }
+    append_bool(&mut query, "redact_usage", options.redact_usage);
+    append_bool(&mut query, "mip_opt_out", options.mip_opt_out);
     if let Some(model) = options.diarize_model {
         query.append_pair(
             "diarize_model",
             match model {
                 DeepgramDiarizeModel::Latest => "latest",
                 DeepgramDiarizeModel::V1 => "v1",
+                DeepgramDiarizeModel::V2 => "v2",
             },
         );
     }
@@ -512,6 +520,37 @@ mod tests {
             direct_response.usage.provider["audio_duration_seconds"],
             serde_json::json!(0.8)
         );
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn nova_3_sends_repeated_keyterms_and_language_hints() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/v1/listen")
+            .match_query(concat!("model=nova-3&language=multi&keyterm=coffee+shop&keyterm=tea+house",
+                "&language_hint=en&language_hint=es&redact_usage=true&mip_opt_out=true&diarize_model=v2"))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(response_fixture(None))
+            .create_async().await;
+        let model = provider_at(&server.url())
+            .default_transcription_model()
+            .unwrap();
+        let options = DeepgramTranscriptionOptions::new()
+            .with_keyterms(["coffee shop", "tea house"])
+            .with_language_hints(["en", "es"])
+            .with_redact_usage(true)
+            .with_mip_opt_out(true)
+            .with_diarize_model(DeepgramDiarizeModel::V2);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &options)
+            .unwrap();
+        let audio = TranscriptionRequest::new(Bytes::from_static(b"audio"), "audio/wav")
+            .unwrap()
+            .with_language("multi")
+            .unwrap();
+        let response = model.transcribe(audio, call).await.unwrap();
+        assert_eq!(response.text, "hello world");
         mock.assert_async().await;
     }
 

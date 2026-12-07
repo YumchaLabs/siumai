@@ -1,10 +1,15 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
+use serde_json::{Value, json};
 use siumai_core::{
-    ApiStability, CallOptions, Cancellation, EmbeddingModel, EmbeddingRequest, ErrorDetail,
-    ErrorKind, Model, ModelFamily, ModelId, RerankCandidate, RerankModel, RerankRequest,
-    ResourceKind, UsageValue, VerifiedFidelity,
+    ApiStability, CallOptions, Cancellation, ContentPart, EmbeddingModel, EmbeddingRequest,
+    ErrorDetail, ErrorKind, LanguageCompletionReason, LanguageModel, LanguageRequest,
+    LanguageStreamEvent, LanguageTermination, Message, Model, ModelFamily, ModelId, ModelOperation,
+    ReasoningEffort, RerankCandidate, RerankModel, RerankRequest, ResourceKind, StreamTerminal,
+    StructuredOutputSpec, ToolChoice, ToolOutcome, ToolResult, ToolSpec, UsageValue,
+    VerifiedFidelity,
 };
 use siumai_transport::{
     EndpointConfig, ProviderHttpTransportSettings, RetryPolicy, TransportEvent, TransportObserver,
@@ -13,7 +18,8 @@ use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::cohere::provider_options::{
-    CohereEmbeddingInputType, CohereEmbeddingOptions, CohereEmbeddingTruncate, CohereRerankOptions,
+    CohereChatOptions, CohereDocument, CohereEmbeddingInputType, CohereEmbeddingOptions,
+    CohereEmbeddingTruncate, CohereRerankOptions, CohereSafetyMode, CohereThinking, CohereToolPlan,
 };
 
 use super::{CohereProvider, CohereTranscriptionRequest};
@@ -68,19 +74,31 @@ fn static_configuration_is_validated_and_debug_is_redacted() {
 }
 
 #[test]
-fn official_profile_covers_current_embedding_and_rerank_models() {
+fn official_profile_covers_current_native_models() {
     let provider = CohereProvider::builder("test-api-key")
         .build()
         .expect("configured Cohere provider");
     let profile = provider.profile().provider_profile();
     let claims = profile.verified_claims().expect("verified claims");
-    assert_eq!(claims.len(), 2);
+    assert_eq!(claims.len(), 3);
     assert!(claims.iter().all(|claim| {
         claim.fidelity() == VerifiedFidelity::Native && claim.stability() == ApiStability::Stable
     }));
+    let language = claims
+        .iter()
+        .find(|claim| claim.scope().family() == ModelFamily::Language)
+        .unwrap();
+    assert_eq!(language.scope().protocol().as_str(), "cohere-native");
+    assert_eq!(language.scope().api_mode().as_str(), "v2-chat");
+    assert_eq!(
+        language.evidence().verified_at().value().to_string(),
+        "2026-12-07"
+    );
     assert_eq!(
         profile.catalog().expect("model catalog").iter().count(),
-        crate::cohere::models::CURRENT_EMBEDDING_MODELS.len()
+        crate::cohere::models::CURRENT_LANGUAGE_MODELS.len()
+            + crate::cohere::models::language::DEPRECATED.len()
+            + crate::cohere::models::CURRENT_EMBEDDING_MODELS.len()
             + crate::cohere::models::CURRENT_RERANK_MODELS.len()
     );
     let native_claims = provider.support_manifest().native_claims();
@@ -257,7 +275,11 @@ fn models_share_one_runtime_and_registration_exposes_only_native_families() {
     let registration = provider.registration();
     assert_eq!(
         registration.families().collect::<Vec<_>>(),
-        vec![ModelFamily::Embedding, ModelFamily::Rerank]
+        vec![
+            ModelFamily::Language,
+            ModelFamily::Embedding,
+            ModelFamily::Rerank
+        ]
     );
     let erased_embedding = registration
         .embedding_model(ModelId::new("embed-v4.0").expect("model ID"))
@@ -573,7 +595,7 @@ async fn provider_limits_and_dimension_conflicts_fail_before_network_io() {
         .embed(
             EmbeddingRequest::single("hello")
                 .expect("embedding request")
-                .with_dimensions(2048)
+                .with_dimensions(4096)
                 .expect("non-zero dimensions"),
             CallOptions::default(),
         )
@@ -809,4 +831,328 @@ async fn provider_errors_keep_remote_material_out_of_default_diagnostics() {
         .expect("explicit sensitive response")
         .expose();
     assert_eq!(sensitive_body, b"canary-body-secret");
+}
+
+fn chat_response(body: Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(body)
+}
+
+fn chat_sse(frames: impl IntoIterator<Item = Value>) -> ResponseTemplate {
+    let body: String = frames
+        .into_iter()
+        .map(|frame| {
+            format!(
+                "event: {}\ndata: {frame}\n\n",
+                frame["type"].as_str().unwrap()
+            )
+        })
+        .collect();
+    ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+}
+
+#[tokio::test]
+async fn native_chat_preserves_open_models_thinking_and_structured_output() {
+    let server = MockServer::start().await;
+    let schema =
+        json!({"type":"object", "properties":{"ok":{"type":"boolean"}}, "required":["ok"]});
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .and(header("authorization", "Bearer test-api-key"))
+        .and(header("accept", "application/json"))
+        .and(body_json(json!({
+            "model":"future-command", "stream":false,
+            "messages":[
+                {"role":"system", "content":[{"type":"text", "text":"Return JSON"}]},
+                {"role":"user", "content":[{"type":"text", "text":"Check this"}]}
+            ],
+            "response_format":{"type":"json_object", "json_schema":schema},
+            "thinking":{"type":"enabled", "token_budget":128}, "safety_mode":"STRICT",
+            "temperature":0.25, "p":0.75, "k":25, "max_tokens":256,
+            "stop_sequences":["END"], "seed":42, "frequency_penalty":0.5, "presence_penalty":0.25
+        })))
+        .respond_with(chat_response(json!({
+            "id":"resp-structured", "finish_reason":"STOP_SEQUENCE",
+            "message":{"role":"assistant", "content":[
+                {"type":"thinking", "thinking":"consider the schema"},
+                {"type":"text", "text":"{\"ok\":true}"}
+            ]},
+            "usage":{"tokens":{"input_tokens":0.0}, "billed_units":{"output_tokens":1}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = test_provider(&server);
+    let direct = provider.language("future-command").unwrap();
+    let model = provider
+        .registration()
+        .language_model(direct.model_id().clone())
+        .unwrap();
+    assert_eq!(model.descriptor(), direct.descriptor());
+    let options = CohereChatOptions::new()
+        .with_thinking(CohereThinking::Enabled {
+            token_budget: Some(128),
+        })
+        .with_safety_mode(CohereSafetyMode::Strict)
+        .with_frequency_penalty(0.5)
+        .with_presence_penalty(0.25)
+        .with_k(25);
+    let call = CallOptions::default()
+        .with_provider_options_for(&direct, &options)
+        .unwrap();
+    let request = LanguageRequest::new(vec![Message::user("Check this")])
+        .with_system("Return JSON")
+        .with_structured_output(StructuredOutputSpec {
+            name: "test".to_owned(),
+            description: None,
+            schema,
+            strict: true,
+        })
+        .with_reasoning(ReasoningEffort::High)
+        .with_temperature(0.25)
+        .with_top_p(0.75)
+        .with_max_output_tokens(256)
+        .with_stop_sequences(["END"])
+        .with_seed(42);
+    let response = model.generate(request, call).await.unwrap();
+
+    assert_eq!(response.id(), Some("resp-structured"));
+    assert_eq!(response.model(), Some(direct.model_id()));
+    assert_eq!(
+        response.termination(),
+        &LanguageTermination::Completed(LanguageCompletionReason::Stop)
+    );
+    assert_eq!(response.output_text().as_deref(), Some(r#"{"ok":true}"#));
+    assert!(
+        matches!(&response.content()[0], ContentPart::Reasoning { text } if text == "consider the schema")
+    );
+    assert_eq!(response.usage().input_tokens, UsageValue::Known(0));
+    assert_eq!(response.usage().output_tokens, UsageValue::Unknown);
+    assert_eq!(response.usage().total_tokens, UsageValue::Unknown);
+}
+
+#[tokio::test]
+async fn native_chat_encodes_tools_and_suppresses_declarations_on_replay() {
+    let server = MockServer::start().await;
+    let schema =
+        json!({"type":"object", "properties":{"city":{"type":"string"}}, "required":["city"]});
+    let call_json = json!({"id":"call-weather", "type":"function", "function":{"name":"weather", "arguments":"{\"city\":\"Paris\"}"}});
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .and(body_json(json!({
+            "model":"future-command", "stream":false,
+            "messages":[{"role":"user", "content":[{"type":"text", "text":"Weather?"}]}],
+            "tool_choice":"REQUIRED", "strict_tools":true,
+            "tools":[{"type":"function", "function":{"name":"weather", "parameters":schema}}]
+        })))
+        .respond_with(chat_response(json!({
+            "id":"resp-tool", "finish_reason":"TOOL_CALL",
+            "message":{"role":"assistant", "tool_plan":"Check the weather", "tool_calls":[call_json]}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .and(body_json(json!({
+            "model":"future-command", "stream":false,
+            "messages":[
+                {"role":"user", "content":[{"type":"text", "text":"Weather?"}]},
+                {"role":"assistant", "tool_plan":"Check the weather", "tool_calls":[call_json]},
+                {"role":"tool", "tool_call_id":"call-weather", "content":"{\"forecast\":\"sunny\"}"}
+            ],
+            "thinking":{"type":"disabled"}, "documents":[{"id":"doc-1", "data":{"title":"Forecast"}}]
+        })))
+        .respond_with(chat_response(json!({
+            "id":"resp-text", "finish_reason":"COMPLETE", "message":{"role":"assistant",
+                "content":[{"type":"text", "text":"Sunny"}], "citations":[{"start":0, "end":5,
+                    "text":"Sunny", "sources":[{"type":"document", "id":"doc-1", "document":{"title":"Forecast"}}]}]}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let model = test_provider(&server).language("future-command").unwrap();
+    assert!(model.supports_tool_suppression());
+    let options = CohereChatOptions::new().with_strict_tools(true);
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    let mut request = LanguageRequest::new(vec![Message::user("Weather?")])
+        .with_tools([ToolSpec::new("weather", None, schema).unwrap()])
+        .with_tool_choice(ToolChoice::Required);
+    let response = model.generate(request.clone(), call).await.unwrap();
+    assert_eq!(
+        response.termination(),
+        &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+    );
+    let [ContentPart::ToolCall(tool)] = response.content() else {
+        panic!("expected one tool call")
+    };
+    assert_eq!(tool.arguments(), &json!({"city":"Paris"}));
+    let plan = CohereToolPlan::from_response(&response).unwrap();
+    assert!(!format!("{plan:?}").contains("Check the weather"));
+    request.messages.push(
+        Message::assistant_parts([ContentPart::ToolCall(tool.clone())])
+            .unwrap()
+            .with_provider_annotation(&plan)
+            .unwrap(),
+    );
+    request.messages.push(Message::tool_result(ToolResult {
+        call_id: tool.id().to_owned(),
+        name: tool.name().to_owned(),
+        outcome: ToolOutcome::Success {
+            value: json!({"forecast":"sunny"}),
+        },
+    }));
+    let documents = vec![CohereDocument::Data {
+        id: Some("doc-1".to_owned()),
+        data: [("title".to_owned(), json!("Forecast"))].into(),
+    }];
+    let options = options.with_documents(documents);
+    assert!(!format!("{options:?}").contains("Forecast"));
+    let call = CallOptions::default()
+        .with_tools_disabled(true)
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    let response = model
+        .generate(request.with_reasoning(ReasoningEffort::None), call)
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("Sunny"));
+    assert!(
+        response
+            .content()
+            .iter()
+            .any(|part| matches!(part, ContentPart::Citation(citation)
+        if citation.source_id == "doc-1" && citation.title.as_deref() == Some("Forecast")
+        && citation.start == Some(0) && citation.end == Some(5)))
+    );
+}
+
+#[tokio::test]
+async fn native_chat_sse_decodes_blocks_and_settles_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .and(header("accept", "text/event-stream"))
+        .and(body_json(json!({"model":"future-command", "stream":true,
+            "messages":[{"role":"user", "content":[{"type":"text", "text":"hello"}]}]})))
+        .respond_with(chat_sse([
+            json!({"type":"message-start","id":"resp-stream","delta":{"message":{"role":"assistant"}}}),
+            json!({"type":"content-start","index":0,"delta":{"message":{"content":{"type":"thinking"}}}}),
+            json!({"type":"content-delta","index":0,"delta":{"message":{"content":{"thinking":"compare"}}}}),
+            json!({"type":"content-end","index":0}),
+            json!({"type":"content-start","index":1,"delta":{"message":{"content":{"type":"text","text":"Hello"}}}}),
+            json!({"type":"content-delta","index":1,"delta":{"message":{"content":{"text":"!"}}}}),
+            json!({"type":"content-end","index":1}),
+            json!({"type":"tool-plan-delta","delta":{"message":{"tool_plan":"look up"}}}),
+            json!({"type":"tool-call-start","index":0,"delta":{"message":{"tool_calls":{
+                "id":"call-1","type":"function","function":{"name":"lookup","arguments":"{"}}}}}),
+            json!({"type":"tool-call-delta","index":0,"delta":{"message":{"tool_calls":{
+                "function":{"arguments":"\"key\":1}"}}}}}),
+            json!({"type":"tool-call-end","index":0}),
+            json!({"type":"citation-start","index":0,"delta":{"message":{"citations":{
+                "start":0,"end":5,"text":"Hello","sources":[{"type":"document","id":"doc-1"}]}}}}),
+            json!({"type":"citation-end","index":0}),
+            json!({"type":"message-end","delta":{"finish_reason":"TOOL_CALL","usage":{"tokens":{
+                "input_tokens":9,"output_tokens":3}}}}),
+            json!({"type":"message-end","delta":{"finish_reason":"ERROR"}}),
+        ]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let model = test_provider(&server).language("future-command").unwrap();
+    let events = model
+        .stream(
+            LanguageRequest::new(vec![Message::user("hello")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.terminal().is_some())
+            .count(),
+        1
+    );
+    assert!(
+        matches!(&events[0], LanguageStreamEvent::Started { id:Some(id), .. } if id == "resp-stream")
+    );
+    assert!(events.iter().any(|event| matches!(event,
+        LanguageStreamEvent::ReasoningDelta { id, delta } if id == "content-0" && delta == "compare")));
+    assert!(events.iter().any(|event| matches!(event,
+        LanguageStreamEvent::ReasoningEnd { id } if id == "tool-plan")));
+    assert!(events.iter().any(|event| matches!(event,
+        LanguageStreamEvent::ToolCall(call) if call.arguments() == &json!({"key":1}))));
+    assert!(events.iter().any(|event| matches!(event,
+        LanguageStreamEvent::Citation(citation) if citation.source_id == "doc-1")));
+    assert!(events.iter().any(|event| matches!(event,
+        LanguageStreamEvent::Usage(update) if update.usage().total_tokens == UsageValue::Known(12))));
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("expected a completed stream")
+    };
+    assert_eq!(response.output_text().as_deref(), Some("Hello!"));
+    assert_eq!(
+        CohereToolPlan::from_response(response).unwrap().tool_plan,
+        "look up"
+    );
+    assert_eq!(response.usage().output_tokens, UsageValue::Known(3));
+}
+
+#[tokio::test]
+async fn native_chat_sse_eof_and_provider_error_retain_partial_output() {
+    let server = MockServer::start().await;
+    let model = test_provider(&server).language("future-command").unwrap();
+    for (end, kind) in [
+        (None, ErrorKind::UnexpectedEof),
+        (Some("ERROR"), ErrorKind::Provider),
+    ] {
+        let mut frames = vec![
+            json!({"type":"message-start","id":"resp-failed"}),
+            json!({"type":"content-start","delta":{"message":{"content":{"type":"text"}}}}),
+            json!({"type":"content-delta","delta":{"message":{"content":{"text":"partial"}}}}),
+        ];
+        if let Some(reason) = end {
+            frames.push(json!({"type":"message-end","delta":{"finish_reason":reason}}));
+        }
+        Mock::given(method("POST"))
+            .and(path("/v2/chat"))
+            .respond_with(chat_sse(frames))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let stream = model
+            .stream(
+                LanguageRequest::new(vec![Message::user("hello")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        let events = stream.collect::<Vec<_>>().await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.terminal().is_some())
+                .count(),
+            1
+        );
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial })) =
+            events.last()
+        else {
+            panic!("expected a failed stream")
+        };
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.context().operation, Some(ModelOperation::Stream));
+        assert_eq!(
+            partial.as_ref().unwrap().output_text().as_deref(),
+            Some("partial")
+        );
+        server.verify().await;
+        server.reset().await;
+    }
 }

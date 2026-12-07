@@ -39,10 +39,11 @@ pub const PROVIDER_ID: &str = "xai";
 pub const PLATFORM_ID: &str = "xai-public-api";
 pub const DEFAULT_BASE_URL: &str = "https://api.x.ai/v1";
 pub const OFFICIAL_ORIGIN: &str = "https://api.x.ai";
-pub const CHAT_SOURCE: &str = "https://docs.x.ai/developers/rest-api-reference/inference/chat";
+pub const CHAT_SOURCE: &str =
+    "https://docs.grok.com/developers/rest-api-reference/inference/chat-completions";
 pub const RESPONSES_SOURCE: &str =
-    "https://docs.x.ai/developers/rest-api-reference/inference/responses";
-pub const VERIFIED_ON: &str = "2026-08-06";
+    "https://docs.grok.com/developers/rest-api-reference/inference/responses";
+pub const VERIFIED_ON: &str = "2026-12-07";
 const XAI_CONVERSATION_ID_HEADER: HeaderName = HeaderName::from_static("x-grok-conv-id");
 
 pub(crate) fn profile(
@@ -85,28 +86,34 @@ fn verified_profile(provider: ProviderId) -> Result<siumai_core::ProviderProfile
     let chat_evidence = protocol_evidence::<XaiProfileError>(
         CHAT_SOURCE,
         verified_at,
-        "xai-chat-completions-2026-08",
+        "xai-chat-completions-2026-12",
     )?;
     let responses_evidence = protocol_evidence::<XaiProfileError>(
         RESPONSES_SOURCE,
         verified_at,
-        "xai-responses-2026-08",
+        "xai-responses-2026-12",
     )?;
-    let chat_model_evidence = protocol_evidence::<XaiProfileError>(
+    let model_evidence = protocol_evidence::<XaiProfileError>(
         models::OFFICIAL_SOURCE,
         models_verified_at,
-        "xai-chat-model-catalog-2026-08",
+        "xai-model-catalog-2026-12",
     )?;
-    let responses_model_evidence = protocol_evidence::<XaiProfileError>(
-        models::OFFICIAL_SOURCE,
+    let retirement_evidence = protocol_evidence::<XaiProfileError>(
+        models::RETIREMENTS_SOURCE,
         models_verified_at,
-        "xai-responses-model-catalog-2026-08",
+        "xai-may-retirements-2026-12",
+    )?;
+    let build_evidence = protocol_evidence::<XaiProfileError>(
+        models::RELEASE_NOTES_SOURCE,
+        models_verified_at,
+        "xai-code-model-retirement-2026-12",
     )?;
     let catalog = model_catalog(
         &chat_scope,
         &responses_scope,
-        &chat_model_evidence,
-        &responses_model_evidence,
+        &model_evidence,
+        &retirement_evidence,
+        &build_evidence,
     )?;
     Ok(build_verified_profile(
         ProfileId::new(PROVIDER_ID)?,
@@ -123,37 +130,66 @@ fn verified_profile(provider: ProviderId) -> Result<siumai_core::ProviderProfile
 fn model_catalog(
     chat_scope: &SupportScope,
     responses_scope: &SupportScope,
-    chat_evidence: &VerificationEvidence,
-    responses_evidence: &VerificationEvidence,
+    model_evidence: &VerificationEvidence,
+    retirement_evidence: &VerificationEvidence,
+    build_evidence: &VerificationEvidence,
 ) -> Result<ModelCatalog, XaiProfileError> {
     let mut entries = Vec::new();
+    for scope in [chat_scope, responses_scope] {
+        add_model_profiles(
+            &mut entries,
+            models::catalog::CHAT_EXACT_IDS,
+            scope,
+            ModelLifecycle::Active,
+            model_evidence,
+        )?;
+        add_model_profiles(
+            &mut entries,
+            models::catalog::CHAT_ROLLING_ALIASES,
+            scope,
+            ModelLifecycle::RollingAlias,
+            model_evidence,
+        )?;
+        add_model_profiles(
+            &mut entries,
+            &[
+                models::language::GROK_4_1_FAST_REASONING,
+                models::language::GROK_4_1_FAST_NON_REASONING,
+            ],
+            scope,
+            ModelLifecycle::Retired {
+                replacement: Some(ModelId::new(models::language::GROK_4_3)?),
+            },
+            retirement_evidence,
+        )?;
+        add_model_profiles(
+            &mut entries,
+            &[models::code::GROK_CODE_FAST_1],
+            scope,
+            ModelLifecycle::Retired { replacement: None },
+            retirement_evidence,
+        )?;
+        add_model_profiles(
+            &mut entries,
+            &[models::code::GROK_BUILD_0_1],
+            scope,
+            ModelLifecycle::Retired { replacement: None },
+            build_evidence,
+        )?;
+    }
     add_model_profiles(
         &mut entries,
-        models::catalog::CHAT_EXACT_IDS,
-        chat_scope,
-        ModelLifecycle::Active,
-        chat_evidence,
-    )?;
-    add_model_profiles(
-        &mut entries,
-        models::catalog::CHAT_ROLLING_ALIASES,
-        chat_scope,
-        ModelLifecycle::RollingAlias,
-        chat_evidence,
-    )?;
-    add_model_profiles(
-        &mut entries,
-        models::catalog::RESPONSES_EXACT_IDS,
+        &[models::language::GROK_4_20_MULTI_AGENT_0309],
         responses_scope,
         ModelLifecycle::Active,
-        responses_evidence,
+        model_evidence,
     )?;
     add_model_profiles(
         &mut entries,
-        models::catalog::RESPONSES_ROLLING_ALIASES,
+        &[models::language::GROK_4_20_MULTI_AGENT],
         responses_scope,
         ModelLifecycle::RollingAlias,
-        responses_evidence,
+        model_evidence,
     )?;
     Ok(ModelCatalog::new(entries)?)
 }
@@ -198,7 +234,7 @@ struct XaiChatCodecPolicy;
 
 impl ChatCodecPolicy for XaiChatCodecPolicy {
     fn name(&self) -> &'static str {
-        "xai-chat-completions-2026-08"
+        "xai-chat-completions-2026-12"
     }
 
     fn prepare(
@@ -245,7 +281,7 @@ struct XaiResponsesCodecPolicy;
 
 impl ResponsesCodecPolicy for XaiResponsesCodecPolicy {
     fn name(&self) -> &'static str {
-        "xai-responses-2026-08"
+        "xai-responses-2026-12"
     }
 
     fn prepare(
@@ -348,11 +384,21 @@ fn normalize_map_alias(object: &mut Map<String, Value>, alias: &str, wire: &str)
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    use siumai_core::{CallOptions, LanguageModel, Message, ReplayDomainId, ToolChoice, ToolSpec};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
     use crate::xai::provider_options::{
-        XaiReasoningSummary, XaiResponsesReasoningEffort, XaiSearchParameters,
+        XaiChatReasoningEffort, XaiReasoningSummary, XaiResponseInclude,
+        XaiResponsesReasoningEffort, XaiSearchParameters, XaiServiceTier,
     };
-    use crate::xai::tools::XaiResponsesTool;
+    use crate::xai::tools::{
+        XaiFileSearchTool, XaiImageGenerationAction, XaiMcpTool, XaiResponsesTool,
+        XaiWebSearchLocation, XaiWebSearchTool, XaiXSearchTool,
+    };
+    use crate::xai::{XaiCredential, XaiProvider};
 
     fn model() -> ModelId {
         ModelId::new("future-grok-model").expect("valid future model id")
@@ -388,7 +434,13 @@ mod tests {
     fn chat_options_normalize_search_fields_without_model_allowlisting() {
         let options = XaiChatOptions::new()
             .with_search(XaiSearchParameters::default())
+            .with_service_tier(XaiServiceTier::Priority)
+            .with_safety_identifier("test-user-hash")
+            .with_reasoning_effort(XaiChatReasoningEffort::XHigh)
             .with_prompt_cache_key("cache-123");
+        let debug = format!("{options:?}");
+        assert!(!debug.contains("test-user-hash"));
+        assert!(!debug.contains("cache-123"));
         let extra = serde_json::to_value(options)
             .expect("serialize options")
             .as_object()
@@ -405,6 +457,9 @@ mod tests {
             )
             .expect("prepare Chat request");
         assert_eq!(prepared.extra["search_parameters"], serde_json::json!({}));
+        assert_eq!(prepared.extra["service_tier"], "priority");
+        assert_eq!(prepared.extra["safety_identifier"], "test-user-hash");
+        assert_eq!(prepared.extra["reasoning_effort"], "xhigh");
         assert!(!prepared.extra.contains_key("prompt_cache_key"));
         assert_eq!(
             prepared
@@ -415,5 +470,122 @@ mod tests {
                 .expect("ASCII prompt-cache key"),
             "cache-123"
         );
+    }
+
+    #[tokio::test]
+    async fn responses_projects_hosted_tools_and_suppresses_default_and_call_tools() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "resp-xai",
+                "model": "future-grok-model",
+                "status": "completed",
+                "output": [{"type": "message", "id": "msg-xai", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "answer", "annotations": []}]}]
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let defaults = XaiResponsesOptions::new()
+            .with_service_tier(XaiServiceTier::Priority)
+            .with_safety_identifier("test-user-hash")
+            .with_include([XaiResponseInclude::FileSearchCallResults])
+            .with_native_tools([
+                XaiResponsesTool::web_search_with(
+                    XaiWebSearchTool::new()
+                        .with_allowed_domains(["example.test"])
+                        .with_user_location(XaiWebSearchLocation {
+                            country: Some("US".to_owned()),
+                            city: Some("Seattle".to_owned()),
+                            ..Default::default()
+                        }),
+                ),
+                XaiResponsesTool::x_search_with(
+                    XaiXSearchTool::new().with_allowed_x_handles(["example"]),
+                ),
+                XaiResponsesTool::code_execution(),
+                XaiResponsesTool::file_search_with(
+                    XaiFileSearchTool::new(["collection-test"]).with_max_num_results(3),
+                ),
+                XaiResponsesTool::mcp_with(
+                    XaiMcpTool::new("https://mcp.example.test/mcp")
+                        .with_authorization("test-mcp-token")
+                        .with_header("X-Test-Key", "test-header-value")
+                        .with_allowed_tools(["lookup"]),
+                ),
+                XaiResponsesTool::image_generation_with(XaiImageGenerationAction::Generate),
+            ]);
+        let debug = format!("{defaults:?}");
+        for private in [
+            "test-user-hash",
+            "Seattle",
+            "test-mcp-token",
+            "test-header-value",
+        ] {
+            assert!(!debug.contains(private));
+        }
+        let model = XaiProvider::builder(XaiCredential::unauthenticated())
+            .with_local_base_url(format!("{}/v1", server.uri()))
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("xai-test").unwrap(),
+            ))
+            .with_responses_defaults(defaults)
+            .build()
+            .unwrap()
+            .responses(model().to_string())
+            .unwrap();
+        assert!(model.supports_tool_suppression());
+
+        let request = LanguageRequest::new(vec![Message::user("lookup")]);
+        let response = model
+            .generate(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("answer"));
+
+        let request_with_tools = request
+            .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()])
+            .with_tool_choice(ToolChoice::Required);
+        let disabled = CallOptions::default().with_tools_disabled(true);
+        model
+            .generate(request_with_tools.clone(), disabled.clone())
+            .await
+            .unwrap();
+        let disabled = disabled
+            .with_provider_options_for(
+                &model,
+                &XaiResponsesOptions::new().with_native_tool(XaiResponsesTool::x_search()),
+            )
+            .unwrap();
+        model.generate(request_with_tools, disabled).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["model"], "future-grok-model");
+        assert_eq!(body["service_tier"], "priority");
+        assert_eq!(body["safety_identifier"], "test-user-hash");
+        assert_eq!(body["include"], json!(["file_search_call.results"]));
+        assert_eq!(
+            body["tools"],
+            json!([
+                {"type": "web_search", "allowed_domains": ["example.test"],
+                    "user_location": {"type": "approximate", "country": "US", "city": "Seattle"}},
+                {"type": "x_search", "allowed_x_handles": ["example"]},
+                {"type": "code_interpreter"},
+                {"type": "file_search", "vector_store_ids": ["collection-test"], "max_num_results": 3},
+                {"type": "mcp", "server_url": "https://mcp.example.test/mcp", "server_label": "mcp",
+                    "authorization": "test-mcp-token", "headers": {"x-test-key": "test-header-value"},
+                    "allowed_tools": ["lookup"]},
+                {"type": "image_generation", "action": "generate"}
+            ])
+        );
+        for request in &requests[1..] {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["service_tier"], "priority");
+            for field in ["tools", "tool_choice", "native_tools"] {
+                assert!(body.get(field).is_none(), "unexpected {field}");
+            }
+        }
     }
 }

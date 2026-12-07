@@ -1,4 +1,4 @@
-//! Configured Deepgram provider for final-result transcription.
+//! Configured Deepgram provider for final-result transcription and buffered Aura speech.
 
 mod credential;
 mod model;
@@ -13,7 +13,8 @@ pub mod providers;
 pub use credential::{DeepgramCredential, DeepgramCredentialError};
 pub use model::DeepgramTranscriptionModel;
 pub use options::{
-    DeepgramDiarizeModel, DeepgramRedaction, DeepgramSummarizeOption, DeepgramTranscriptionOptions,
+    DeepgramDiarizeModel, DeepgramRedaction, DeepgramSpeechOptions, DeepgramSummarizeOption,
+    DeepgramTranscriptionOptions,
 };
 pub use profile::{DeepgramProfile, DeepgramProfileError};
 pub use provider::{DeepgramConfigError, DeepgramProvider, DeepgramProviderBuilder};

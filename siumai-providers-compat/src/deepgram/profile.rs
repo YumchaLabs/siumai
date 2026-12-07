@@ -18,11 +18,12 @@ pub const PROTOCOL_ID: &str = "deepgram-prerecorded";
 pub const API_MODE_ID: &str = "prerecorded";
 pub const SPEECH_PROTOCOL_ID: &str = "deepgram-aura-tts";
 pub const SPEECH_API_MODE_ID: &str = "tts";
-pub const VERIFIED_ON: &str = "2026-08-09";
+pub const VERIFIED_ON: &str = "2026-12-07";
 pub const API_SOURCE: &str =
     "https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded";
 pub const MODEL_SOURCE: &str = "https://developers.deepgram.com/docs/models-languages-overview";
-pub const SPEECH_SOURCE: &str = "https://developers.deepgram.com/reference/text-to-speech/speak";
+pub const SPEECH_SOURCE: &str =
+    "https://developers.deepgram.com/reference/text-to-speech/speak-request";
 pub const SPEECH_MODEL_SOURCE: &str = "https://developers.deepgram.com/docs/tts-models";
 
 /// Evidence-backed Deepgram prerecorded transcription profile.
@@ -44,8 +45,8 @@ impl DeepgramProfile {
             PROTOCOL_ID,
             API_MODE_ID,
         )?;
-        let api_evidence = evidence(API_SOURCE, "deepgram-prerecorded-2026-08")?;
-        let model_evidence = evidence(MODEL_SOURCE, "deepgram-model-catalog-2026-08")?;
+        let api_evidence = evidence(API_SOURCE, "deepgram-prerecorded-2026-12")?;
+        let model_evidence = evidence(MODEL_SOURCE, "deepgram-model-catalog-2026-12")?;
         let speech_scope = support::scope(
             provider.clone(),
             platform.clone(),
@@ -53,9 +54,9 @@ impl DeepgramProfile {
             SPEECH_PROTOCOL_ID,
             SPEECH_API_MODE_ID,
         )?;
-        let speech_evidence = evidence(SPEECH_SOURCE, "deepgram-aura-tts-2026-08")?;
+        let speech_evidence = evidence(SPEECH_SOURCE, "deepgram-aura-tts-2026-12")?;
         let speech_model_evidence =
-            evidence(SPEECH_MODEL_SOURCE, "deepgram-aura-model-catalog-2026-08")?;
+            evidence(SPEECH_MODEL_SOURCE, "deepgram-aura-model-catalog-2026-12")?;
         let catalog = ModelCatalog::new(
             active_models::<DeepgramProfileError>(
                 crate::deepgram::models::CURRENT_TRANSCRIPTION_MODELS,

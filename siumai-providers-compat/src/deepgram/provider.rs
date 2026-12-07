@@ -1,6 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use siumai_core::{
     InvalidId, Model, ModelId, ModelLookupError, Provider, ProviderInstanceId, ProviderOptionError,
@@ -251,7 +252,11 @@ impl ProviderRuntime {
         call: &siumai_core::CallOptions,
     ) -> Result<DeepgramTranscriptionOptions, ProviderOptionError> {
         let selection = call.provider_options_for(model)?;
-        merge_options(&self.default_options, &selection)
+        merge_options(
+            self.default_options.value().clone(),
+            &selection,
+            "prerecorded transcription",
+        )
     }
 }
 
@@ -266,30 +271,29 @@ impl fmt::Debug for ProviderRuntime {
     }
 }
 
-fn merge_options(
-    defaults: &ProviderOptions,
+pub(super) fn merge_options<T: DeserializeOwned + TypedProviderOptions>(
+    mut merged: Map<String, Value>,
     selection: &ProviderOptionSelection<'_>,
-) -> Result<DeepgramTranscriptionOptions, ProviderOptionError> {
-    let mut merged = defaults.value().clone();
+    mode: &str,
+) -> Result<T, ProviderOptionError> {
     for options in selection.typed() {
-        decode_options(options.value().clone())?.validate()?;
+        decode_options::<T>(options.value().clone())?.validate()?;
         merged.extend(options.value().clone());
     }
     if selection.raw_override().is_some() {
         return Err(ProviderOptionError::Rejected {
             path: "$".to_string(),
-            reason: "Deepgram prerecorded transcription only accepts typed provider options"
-                .to_string(),
+            reason: format!("Deepgram {mode} only accepts typed provider options"),
         });
     }
-    let options = decode_options(merged)?;
+    let options = decode_options::<T>(merged)?;
     options.validate()?;
     Ok(options)
 }
 
-fn decode_options(
+fn decode_options<T: DeserializeOwned>(
     options: Map<String, Value>,
-) -> Result<DeepgramTranscriptionOptions, ProviderOptionError> {
+) -> Result<T, ProviderOptionError> {
     serde_json::from_value(Value::Object(options)).map_err(|error| ProviderOptionError::Rejected {
         path: "$".to_string(),
         reason: error.to_string(),

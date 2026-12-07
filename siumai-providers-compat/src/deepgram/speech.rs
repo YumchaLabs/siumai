@@ -20,6 +20,9 @@ use crate::internal::media::{
     status_error_kind,
 };
 
+use super::options::DeepgramSpeechOptions;
+use super::provider::merge_options;
+
 const SPEAK_TARGET: &str = "v1/speak";
 const MAX_TEXT_CHARACTERS: usize = 2_000;
 const SENSITIVE_BODY_LIMIT: usize = 64 * 1024;
@@ -40,7 +43,11 @@ impl DeepgramSpeechModel {
         }
     }
 
-    fn plan(&self, request: &SpeechRequest) -> Result<PreparedSpeechRequest, Error> {
+    fn plan(
+        &self,
+        request: &SpeechRequest,
+        options: DeepgramSpeechOptions,
+    ) -> Result<PreparedSpeechRequest, Error> {
         if request.language().is_some() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -62,8 +69,26 @@ impl DeepgramSpeechModel {
         if let Some(container) = output.container {
             query.append_pair("container", container);
         }
-        if let Some(sample_rate) = output.sample_rate {
+        if let Some(sample_rate) = output.sample_rate.filter(|_| output.encoding != "opus") {
             query.append_pair("sample_rate", &sample_rate.to_string());
+        }
+        if let Some(bit_rate) = options.bit_rate {
+            let accepted = match output.encoding {
+                "mp3" => matches!(bit_rate, 32_000 | 48_000),
+                "opus" => (4_000..=650_000).contains(&bit_rate),
+                "aac" => (4_000..=192_000).contains(&bit_rate),
+                _ => false,
+            };
+            if !accepted {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "Deepgram Aura bitrate is invalid for the selected encoding",
+                ));
+            }
+            query.append_pair("bit_rate", &bit_rate.to_string());
+        }
+        if let Some(mip_opt_out) = options.mip_opt_out {
+            query.append_pair("mip_opt_out", if mip_opt_out { "true" } else { "false" });
         }
         if let Some(speed) = request.speed() {
             if !(0.7..=1.5).contains(&speed) {
@@ -109,7 +134,16 @@ impl SpeechModel for DeepgramSpeechModel {
         let with_context =
             |error| contextualize(error, ModelOperation::SynthesizeSpeech, &self.descriptor);
         self.limits().validate(&request).map_err(with_context)?;
-        let prepared = self.plan(&request).map_err(with_context)?;
+        let options = call
+            .provider_options_for(self)
+            .and_then(|selection| merge_options(serde_json::Map::new(), &selection, "Aura speech"))
+            .map_err(|source| {
+                with_context(
+                    Error::new(ErrorKind::InvalidInput, "invalid Deepgram speech options")
+                        .with_source(source),
+                )
+            })?;
+        let prepared = self.plan(&request, options).map_err(with_context)?;
         let response = execute(&self.runtime.transport, prepared.plan, call, response_error)
             .await
             .map_err(with_context)?;
@@ -257,7 +291,7 @@ mod tests {
         let mock = server
             .mock(
                 "POST",
-                "/v1/speak?model=aura-2-thalia-en&encoding=mp3&speed=1.2",
+                "/v1/speak?model=aura-2-thalia-en&encoding=mp3&bit_rate=48000&mip_opt_out=true&speed=1.2",
             )
             .match_header("accept", "audio/*")
             .match_body(Matcher::Json(serde_json::json!({ "text": "hello" })))
@@ -272,15 +306,20 @@ mod tests {
             .with_endpoint(EndpointConfig::local_explicit(server.url()).unwrap())
             .build()
             .unwrap();
-        let response = provider
-            .default_speech_model()
-            .unwrap()
+        let model = provider.default_speech_model().unwrap();
+        let options = DeepgramSpeechOptions::new()
+            .with_bit_rate(48_000)
+            .with_mip_opt_out(true);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &options)
+            .unwrap();
+        let response = model
             .synthesize(
                 SpeechRequest::new("hello")
                     .unwrap()
                     .with_speed(1.2)
                     .unwrap(),
-                CallOptions::default(),
+                call,
             )
             .await
             .unwrap();

@@ -21,9 +21,11 @@ pub const PROTOCOL_ID: &str = "elevenlabs-native";
 pub const API_MODE_ID: &str = "text-to-speech";
 pub const TRANSCRIPTION_PROTOCOL_ID: &str = "elevenlabs-speech-to-text";
 pub const TRANSCRIPTION_API_MODE_ID: &str = "batch-transcription";
-pub const VERIFIED_ON: &str = "2026-08-09";
+pub const VERIFIED_ON: &str = "2026-12-07";
 pub const OFFICIAL_SOURCE: &str = "https://elevenlabs.io/docs/api-reference/text-to-speech/convert";
 pub const MODEL_SOURCE: &str = "https://elevenlabs.io/docs/overview/models";
+const V4_SOURCE: &str =
+    "https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/migrate-from-openai";
 pub const TRANSCRIPTION_SOURCE: &str =
     "https://elevenlabs.io/docs/api-reference/speech-to-text/convert";
 
@@ -52,49 +54,60 @@ impl ElevenLabsProfile {
             TRANSCRIPTION_PROTOCOL_ID,
             TRANSCRIPTION_API_MODE_ID,
         )?;
-        let endpoint_evidence = evidence(OFFICIAL_SOURCE, "elevenlabs-text-to-speech-2026-08")?;
-        let model_evidence = evidence(MODEL_SOURCE, "elevenlabs-speech-models-2026-08")?;
+        let endpoint_evidence = evidence(OFFICIAL_SOURCE, "elevenlabs-text-to-speech-2026-12")?;
+        let model_evidence = evidence(MODEL_SOURCE, "elevenlabs-speech-models-2026-12")?;
         let transcription_evidence = evidence(
             TRANSCRIPTION_SOURCE,
-            "elevenlabs-batch-transcription-2026-08",
+            "elevenlabs-batch-transcription-2026-12",
         )?;
-        let model = |id: &str, lifecycle| {
-            model_profile(
-                id,
-                &support_scope,
-                [ModelOperation::SynthesizeSpeech],
-                lifecycle,
-                model_evidence.clone(),
-            )
-        };
+        let v4_evidence = evidence(V4_SOURCE, "elevenlabs-v4-single-voice-2026-12")?;
+        let v4 = active_models(
+            &[models::ELEVEN_V4],
+            &support_scope,
+            ModelOperation::SynthesizeSpeech,
+            &v4_evidence,
+        );
         let catalog = ModelCatalog::new(
-            [
-                model(models::ELEVEN_V3, ModelLifecycle::Active),
-                model(models::ELEVEN_MULTILINGUAL_V2, ModelLifecycle::Active),
-                model(models::ELEVEN_FLASH_V2_5, ModelLifecycle::Active),
-                model(models::ELEVEN_FLASH_V2, ModelLifecycle::Active),
-                model(
-                    models::ELEVEN_TURBO_V2_5,
-                    ModelLifecycle::Deprecated {
-                        replacement: Some(ModelId::new(models::ELEVEN_FLASH_V2_5)?),
-                    },
-                ),
-                model(
-                    models::ELEVEN_TURBO_V2,
-                    ModelLifecycle::Deprecated {
-                        replacement: Some(ModelId::new(models::ELEVEN_FLASH_V2)?),
-                    },
-                ),
-                model(models::ELEVEN_MULTILINGUAL_V1, ModelLifecycle::Active),
-            ]
-            .into_iter()
-            .chain(active_models(
-                models::VERIFIED_TRANSCRIPTION,
-                &transcription_support_scope,
-                ModelOperation::Transcribe,
-                &transcription_evidence,
-            ))
-            .collect::<Result<Vec<_>, ElevenLabsConfigError>>()?,
+            models::VERIFIED
+                .iter()
+                .copied()
+                .filter(|id| *id != models::ELEVEN_V4)
+                .map(|id| {
+                    let lifecycle = match id {
+                        models::ELEVEN_TURBO_V2_5 => ModelLifecycle::Deprecated {
+                            replacement: Some(ModelId::new(models::ELEVEN_FLASH_V2_5)?),
+                        },
+                        models::ELEVEN_TURBO_V2 => ModelLifecycle::Deprecated {
+                            replacement: Some(ModelId::new(models::ELEVEN_FLASH_V2)?),
+                        },
+                        _ => ModelLifecycle::Active,
+                    };
+                    model_profile(
+                        id,
+                        &support_scope,
+                        [ModelOperation::SynthesizeSpeech],
+                        lifecycle,
+                        model_evidence.clone(),
+                    )
+                })
+                .chain(v4)
+                .chain(models::VERIFIED_TRANSCRIPTION.iter().map(|&id| {
+                    let lifecycle = if id == models::SCRIBE_V1 {
+                        ModelLifecycle::Deprecated {
+                            replacement: Some(ModelId::new(models::SCRIBE_V2)?),
+                        }
+                    } else {
+                        ModelLifecycle::Active
+                    };
+                    model_profile(
+                        id,
+                        &transcription_support_scope,
+                        [ModelOperation::Transcribe],
+                        lifecycle,
+                        model_evidence.clone(),
+                    )
+                }))
+                .collect::<Result<Vec<_>, ElevenLabsConfigError>>()?,
         )?;
         let profile = build_verified_profile(
             ProfileId::new(PROVIDER_ID)?,

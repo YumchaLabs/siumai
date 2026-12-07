@@ -1,6 +1,6 @@
 //! ElevenLabs provider and model APIs.
 //!
-//! ElevenLabs provider implementation for speech synthesis.
+//! Native buffered speech synthesis and batch transcription.
 
 mod credentials;
 mod model;
@@ -39,7 +39,7 @@ pub mod configured {
         ElevenLabsConfigError, ElevenLabsProvider, ElevenLabsProviderBuilder,
     };
     pub use super::transcription::{
-        ElevenLabsTimestampGranularity, ElevenLabsTranscriptionFileFormat,
+        ElevenLabsNumbersFormat, ElevenLabsTimestampGranularity, ElevenLabsTranscriptionFileFormat,
         ElevenLabsTranscriptionModel, ElevenLabsTranscriptionOptions,
     };
 
@@ -51,7 +51,7 @@ pub mod configured {
 
 pub use configured::{
     ApplyTextNormalization, ElevenLabsApiKey, ElevenLabsConfigError, ElevenLabsCredential,
-    ElevenLabsCredentialError, ElevenLabsProfile, ElevenLabsPronunciationDictionaryLocator,
-    ElevenLabsProvider, ElevenLabsProviderBuilder, ElevenLabsSpeechModel, ElevenLabsSpeechOptions,
-    ElevenLabsVoiceSettings,
+    ElevenLabsCredentialError, ElevenLabsNumbersFormat, ElevenLabsProfile,
+    ElevenLabsPronunciationDictionaryLocator, ElevenLabsProvider, ElevenLabsProviderBuilder,
+    ElevenLabsSpeechModel, ElevenLabsSpeechOptions, ElevenLabsVoiceSettings,
 };

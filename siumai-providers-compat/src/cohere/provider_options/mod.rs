@@ -1,6 +1,12 @@
 //! Provider-owned typed option structs for Cohere.
 
+mod chat;
 pub mod cohere;
+
+pub use chat::{
+    CohereChatOptions, CohereDocument, CohereResponseFormat, CohereSafetyMode, CohereThinking,
+    CohereToolPlan,
+};
 
 pub use cohere::{
     CohereEmbeddingInputType, CohereEmbeddingOptions, CohereEmbeddingTruncate, CohereRerankOptions,

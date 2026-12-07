@@ -22,6 +22,7 @@ pub enum DeepgramSummarizeOption {
 pub enum DeepgramDiarizeModel {
     Latest,
     V1,
+    V2,
 }
 
 impl Serialize for DeepgramSummarizeOption {
@@ -59,6 +60,22 @@ pub enum DeepgramRedaction {
     Multiple(Vec<String>),
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Keyterms {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl Keyterms {
+    pub(crate) fn as_slice(&self) -> &[String] {
+        match self {
+            Self::Single(value) => std::slice::from_ref(value),
+            Self::Multiple(values) => values,
+        }
+    }
+}
+
 /// Typed Deepgram query options owned by the provider crate.
 ///
 /// Language is intentionally part of [`siumai_core::TranscriptionRequest`], so
@@ -91,7 +108,13 @@ pub struct DeepgramTranscriptionOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) search: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) keyterm: Option<String>,
+    pub(crate) keyterm: Option<Keyterms>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) language_hints: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) redact_usage: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mip_opt_out: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) diarize_model: Option<DeepgramDiarizeModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,6 +146,12 @@ impl fmt::Debug for DeepgramTranscriptionOptions {
             .field("replace_present", &self.replace.is_some())
             .field("search_present", &self.search.is_some())
             .field("keyterm_present", &self.keyterm.is_some())
+            .field(
+                "language_hint_count",
+                &self.language_hints.as_ref().map(Vec::len),
+            )
+            .field("redact_usage", &self.redact_usage)
+            .field("mip_opt_out", &self.mip_opt_out)
             .field("diarize_model", &self.diarize_model)
             .field("utterances", &self.utterances)
             .field("utt_split", &self.utt_split)
@@ -208,7 +237,36 @@ impl DeepgramTranscriptionOptions {
     }
 
     pub fn with_keyterm(mut self, value: impl Into<String>) -> Self {
-        self.keyterm = Some(value.into());
+        self.keyterm = Some(Keyterms::Single(value.into()));
+        self
+    }
+
+    /// Set Nova-3 keyterms. Each term is sent as a separate query parameter.
+    pub fn with_keyterms(mut self, terms: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.keyterm = Some(Keyterms::Multiple(
+            terms.into_iter().map(Into::into).collect(),
+        ));
+        self
+    }
+
+    /// Bias Nova-3 language detection when the transcription language is `multi`.
+    pub fn with_language_hints(
+        mut self,
+        codes: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.language_hints = Some(codes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Redact supplied text parameters in Deepgram usage records.
+    pub const fn with_redact_usage(mut self, enabled: bool) -> Self {
+        self.redact_usage = Some(enabled);
+        self
+    }
+
+    /// Opt this request out of Deepgram's Model Improvement Program.
+    pub const fn with_mip_opt_out(mut self, enabled: bool) -> Self {
+        self.mip_opt_out = Some(enabled);
         self
     }
 
@@ -244,10 +302,20 @@ impl DeepgramTranscriptionOptions {
         for (path, value) in [
             ("replace", self.replace.as_deref()),
             ("search", self.search.as_deref()),
-            ("keyterm", self.keyterm.as_deref()),
         ] {
             if value.is_some_and(invalid_text) {
                 return Err(rejected(path, "must not be empty or contain controls"));
+            }
+        }
+        for (path, values) in [
+            ("keyterm", self.keyterm.as_ref().map(Keyterms::as_slice)),
+            ("languageHints", self.language_hints.as_deref()),
+        ] {
+            if values.is_some_and(|values| values.iter().any(|value| invalid_text(value))) {
+                return Err(rejected(
+                    path,
+                    "entries must not be empty or contain controls",
+                ));
             }
         }
         if let Some(redaction) = &self.redact {
@@ -281,6 +349,47 @@ impl TypedProviderOptions for DeepgramTranscriptionOptions {
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
         self.validate_values()
+    }
+}
+
+/// Typed query controls for buffered Deepgram Aura synthesis.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeepgramSpeechOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bit_rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mip_opt_out: Option<bool>,
+}
+
+impl DeepgramSpeechOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Select a bitrate in bits per second for MP3, Opus, or AAC.
+    pub const fn with_bit_rate(mut self, value: u32) -> Self {
+        self.bit_rate = Some(value);
+        self
+    }
+
+    /// Opt this request out of Deepgram's Model Improvement Program.
+    pub const fn with_mip_opt_out(mut self, enabled: bool) -> Self {
+        self.mip_opt_out = Some(enabled);
+        self
+    }
+}
+
+impl TypedProviderOptions for DeepgramSpeechOptions {
+    const NAMESPACE: &'static str = "deepgram";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Speech;
+    const API_MODE: Option<&'static str> = Some(super::profile::SPEECH_API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        if self.bit_rate == Some(0) {
+            return Err(rejected("bitRate", "must be positive"));
+        }
+        Ok(())
     }
 }
 

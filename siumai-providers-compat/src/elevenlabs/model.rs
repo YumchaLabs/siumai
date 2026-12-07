@@ -84,6 +84,12 @@ impl ElevenLabsSpeechModel {
             None => Map::new(),
         };
         if let Some(speed) = request.speed() {
+            if self.model_id().as_str() == super::models::ELEVEN_V4 {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "Eleven v4 does not support speaking speed",
+                ));
+            }
             voice_settings.insert("speed".to_string(), Value::from(speed));
         }
         if !voice_settings.is_empty() {

@@ -80,6 +80,7 @@ xai_string_enum!(XaiChatReasoningEffort {
     Low => "low",
     Medium => "medium",
     High => "high",
+    XHigh => "xhigh",
 });
 
 xai_string_enum!(XaiResponsesReasoningEffort {
@@ -87,7 +88,17 @@ xai_string_enum!(XaiResponsesReasoningEffort {
     Low => "low",
     Medium => "medium",
     High => "high",
+    XHigh => "xhigh",
 });
+
+/// Processing tier requested from xAI text inference endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum XaiServiceTier {
+    Default,
+    Priority,
+}
 
 xai_string_enum!(XaiReasoningSummary {
     Auto => "auto",
@@ -96,12 +107,14 @@ xai_string_enum!(XaiReasoningSummary {
 });
 
 xai_string_enum!(XaiResponseInclude {
+    WebSearchCallSources => "web_search_call.action.sources",
+    CodeInterpreterCallOutputs => "code_interpreter_call.outputs",
     FileSearchCallResults => "file_search_call.results",
     ReasoningEncryptedContent => "reasoning.encrypted_content",
 });
 
 /// xAI chat-completions specific options.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct XaiChatOptions {
     /// Reasoning effort for Grok chat models.
@@ -146,6 +159,28 @@ pub struct XaiChatOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub prompt_cache_key: Option<String>,
+    /// Request a processing tier for this Chat Completions call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<XaiServiceTier>,
+    /// Opaque application-assigned identifier for the end user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety_identifier: Option<String>,
+}
+
+impl std::fmt::Debug for XaiChatOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("XaiChatOptions")
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("logprobs", &self.logprobs)
+            .field("top_logprobs", &self.top_logprobs)
+            .field("parallel_tool_calls", &self.parallel_tool_calls)
+            .field("has_search_parameters", &self.search_parameters.is_some())
+            .field("has_prompt_cache_key", &self.prompt_cache_key.is_some())
+            .field("service_tier", &self.service_tier)
+            .field("has_safety_identifier", &self.safety_identifier.is_some())
+            .finish()
+    }
 }
 
 impl TypedProviderOptions for XaiChatOptions {
@@ -159,6 +194,7 @@ impl TypedProviderOptions for XaiChatOptions {
             search.validate("search_parameters")?;
         }
         validate_non_empty_id("prompt_cache_key", self.prompt_cache_key.as_deref())?;
+        validate_non_empty_id("safety_identifier", self.safety_identifier.as_deref())?;
         Ok(())
     }
 }
@@ -215,10 +251,20 @@ impl XaiChatOptions {
         self.prompt_cache_key = Some(prompt_cache_key.into());
         self
     }
+
+    pub const fn with_service_tier(mut self, tier: XaiServiceTier) -> Self {
+        self.service_tier = Some(tier);
+        self
+    }
+
+    pub fn with_safety_identifier(mut self, identifier: impl Into<String>) -> Self {
+        self.safety_identifier = Some(identifier.into());
+        self
+    }
 }
 
 /// xAI Responses-specific provider options.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct XaiResponsesOptions {
     /// Reasoning effort for Grok Responses models.
@@ -272,9 +318,38 @@ pub struct XaiResponsesOptions {
     /// Additional response payload sections to include.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include: Option<Vec<XaiResponseInclude>>,
+    /// Request a processing tier for this Responses call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<XaiServiceTier>,
+    /// Opaque application-assigned identifier for the end user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety_identifier: Option<String>,
     /// Provider-hosted tools executed by xAI rather than the local runtime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_tools: Vec<XaiResponsesTool>,
+}
+
+impl std::fmt::Debug for XaiResponsesOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("XaiResponsesOptions")
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("logprobs", &self.logprobs)
+            .field("top_logprobs", &self.top_logprobs)
+            .field("parallel_tool_calls", &self.parallel_tool_calls)
+            .field("store", &self.store)
+            .field(
+                "has_previous_response_id",
+                &self.previous_response_id.is_some(),
+            )
+            .field("has_prompt_cache_key", &self.prompt_cache_key.is_some())
+            .field("include", &self.include)
+            .field("service_tier", &self.service_tier)
+            .field("has_safety_identifier", &self.safety_identifier.is_some())
+            .field("native_tools", &self.native_tools)
+            .finish()
+    }
 }
 
 impl XaiResponsesOptions {
@@ -342,6 +417,16 @@ impl XaiResponsesOptions {
         self
     }
 
+    pub const fn with_service_tier(mut self, tier: XaiServiceTier) -> Self {
+        self.service_tier = Some(tier);
+        self
+    }
+
+    pub fn with_safety_identifier(mut self, identifier: impl Into<String>) -> Self {
+        self.safety_identifier = Some(identifier.into());
+        self
+    }
+
     pub fn with_native_tool(mut self, tool: XaiResponsesTool) -> Self {
         self.native_tools.push(tool);
         self
@@ -365,6 +450,7 @@ impl TypedProviderOptions for XaiResponsesOptions {
         validate_logprobs(self.logprobs, self.top_logprobs)?;
         validate_non_empty_id("previous_response_id", self.previous_response_id.as_deref())?;
         validate_non_empty_id("prompt_cache_key", self.prompt_cache_key.as_deref())?;
+        validate_non_empty_id("safety_identifier", self.safety_identifier.as_deref())?;
         for (index, tool) in self.native_tools.iter().enumerate() {
             tool.validate(index)
                 .map_err(|reason| rejected(format!("native_tools[{index}]"), reason))?;

@@ -1,9 +1,10 @@
-//! Dated Deepgram prerecorded model hints. Model identifiers remain open input.
+//! Deepgram model hints verified on 2026-12-07. Model identifiers remain open input.
 
 pub mod transcription {
     pub const NOVA_3: &str = "nova-3";
     pub const NOVA_3_GENERAL: &str = "nova-3-general";
     pub const NOVA_3_MEDICAL: &str = "nova-3-medical";
+    pub const NOVA_3_PHARMA: &str = "nova-3-pharma";
     pub const NOVA_2: &str = "nova-2";
     pub const NOVA_2_GENERAL: &str = "nova-2-general";
     pub const NOVA_2_MEETING: &str = "nova-2-meeting";
@@ -21,6 +22,7 @@ pub mod transcription {
         NOVA_3,
         NOVA_3_GENERAL,
         NOVA_3_MEDICAL,
+        NOVA_3_PHARMA,
         NOVA_2,
         NOVA_2_GENERAL,
         NOVA_2_MEETING,
@@ -36,12 +38,29 @@ pub mod transcription {
     ];
 }
 
-/// Evidence-backed Deepgram Aura text-to-speech model hints.
+/// Representative REST voices from the Deepgram Aura catalog.
 pub mod speech {
-    /// A representative Aura 2 English voice. Model identifiers remain open input.
     pub const AURA_2_THALIA_EN: &str = "aura-2-thalia-en";
+    pub const AURA_2_APOLLO_EN: &str = "aura-2-apollo-en";
+    pub const AURA_2_CELESTE_ES: &str = "aura-2-celeste-es";
+    pub const AURA_2_VIKTORIA_DE: &str = "aura-2-viktoria-de";
+    pub const AURA_2_AGATHE_FR: &str = "aura-2-agathe-fr";
+    pub const AURA_2_RHEA_NL: &str = "aura-2-rhea-nl";
+    pub const AURA_2_LIVIA_IT: &str = "aura-2-livia-it";
+    pub const AURA_2_IZANAMI_JA: &str = "aura-2-izanami-ja";
+    pub const AURA_ASTERIA_EN: &str = "aura-asteria-en";
 
-    pub const CURRENT: &[&str] = &[AURA_2_THALIA_EN];
+    pub const CURRENT: &[&str] = &[
+        AURA_2_THALIA_EN,
+        AURA_2_APOLLO_EN,
+        AURA_2_CELESTE_ES,
+        AURA_2_VIKTORIA_DE,
+        AURA_2_AGATHE_FR,
+        AURA_2_RHEA_NL,
+        AURA_2_LIVIA_IT,
+        AURA_2_IZANAMI_JA,
+        AURA_ASTERIA_EN,
+    ];
 }
 
 pub const DEFAULT_TRANSCRIPTION: &str = transcription::NOVA_3;
