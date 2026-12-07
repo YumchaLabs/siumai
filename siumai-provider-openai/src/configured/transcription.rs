@@ -15,8 +15,14 @@ use siumai_core::{
     TypedProviderOptions,
 };
 use siumai_protocol_openai::transcription::{
-    API_MODE_ID, TARGET, TranscriptionConfig, TranscriptionResponseFormat,
-    TranscriptionTimestampGranularity, decode_transcription_response, encode_transcription_fields,
+    API_MODE_ID, TARGET, TranscriptionConfig, TranscriptionExtras, TranscriptionResponseFormat,
+    TranscriptionTimestampGranularity, decode_transcription_response,
+    encode_transcription_fields_with_extras,
+};
+pub use siumai_protocol_openai::transcription::{
+    TranscriptionChunkingStrategy as OpenAiTranscriptionChunkingStrategy,
+    TranscriptionInclude as OpenAiTranscriptionInclude,
+    TranscriptionSpeakerReference as OpenAiTranscriptionSpeakerReference,
 };
 use siumai_transport::{
     MultipartBody, MultipartPart, ReplaySafety, RequestBody, RequestHeaders, RequestPlan,
@@ -37,6 +43,8 @@ pub const GPT_TRANSCRIBE: &str = "gpt-transcribe";
 const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 const MAX_LANGUAGE_BYTES: usize = 128;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
+const MAX_KNOWN_SPEAKERS: usize = 4;
+const MAX_SPEAKER_REFERENCE_BYTES: usize = 4 * 1024 * 1024;
 
 /// JSON response representation requested from OpenAI transcription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +66,7 @@ pub enum OpenAiTranscriptionTimestampGranularity {
 }
 
 /// Provider-owned controls for final-result OpenAI transcription.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAiTranscriptionOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,6 +75,28 @@ pub struct OpenAiTranscriptionOptions {
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timestamp_granularities: Vec<OpenAiTranscriptionTimestampGranularity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include: Option<OpenAiTranscriptionInclude>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunking_strategy: Option<OpenAiTranscriptionChunkingStrategy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_speakers: Vec<OpenAiTranscriptionSpeakerReference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
+impl std::fmt::Debug for OpenAiTranscriptionOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenAiTranscriptionOptions")
+            .field("response_format", &self.response_format)
+            .field("include", &self.include)
+            .field("chunking_strategy", &self.chunking_strategy)
+            .field("known_speaker_count", &self.known_speakers.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAiTranscriptionOptions {
@@ -75,6 +105,11 @@ impl OpenAiTranscriptionOptions {
             response_format: None,
             temperature: None,
             timestamp_granularities: Vec::new(),
+            include: None,
+            chunking_strategy: None,
+            known_speakers: Vec::new(),
+            keywords: Vec::new(),
+            languages: Vec::new(),
         }
     }
 
@@ -100,6 +135,47 @@ impl OpenAiTranscriptionOptions {
         self.validate()?;
         Ok(self)
     }
+
+    pub const fn with_include(mut self, include: OpenAiTranscriptionInclude) -> Self {
+        self.include = Some(include);
+        self
+    }
+
+    pub fn with_chunking_strategy(
+        mut self,
+        strategy: OpenAiTranscriptionChunkingStrategy,
+    ) -> Result<Self, ProviderOptionError> {
+        self.chunking_strategy = Some(strategy);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Supply up to four speaker labels with base64 data URLs for 2–10 second clips.
+    /// OpenAI checks the duration and media contents when it decodes the clips.
+    /// Set large references via [`super::OpenAiProviderBuilder::with_transcription_defaults`]
+    /// when their encoded size exceeds the per-entry `CallOptions` limit.
+    pub fn with_known_speakers(
+        mut self,
+        speakers: impl IntoIterator<Item = OpenAiTranscriptionSpeakerReference>,
+    ) -> Result<Self, ProviderOptionError> {
+        self.known_speakers = speakers.into_iter().take(MAX_KNOWN_SPEAKERS + 1).collect();
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Supply keyword hints for GPT-Transcribe.
+    pub fn with_keywords(mut self, keywords: Vec<String>) -> Result<Self, ProviderOptionError> {
+        self.keywords = keywords;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Supply the expected languages as two-letter ISO 639-1 codes for GPT-Transcribe.
+    pub fn with_languages(mut self, languages: Vec<String>) -> Result<Self, ProviderOptionError> {
+        self.languages = languages;
+        self.validate()?;
+        Ok(self)
+    }
 }
 
 impl TypedProviderOptions for OpenAiTranscriptionOptions {
@@ -108,6 +184,69 @@ impl TypedProviderOptions for OpenAiTranscriptionOptions {
     const API_MODE: Option<&'static str> = Some(API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
+        if self.include.is_some()
+            && self
+                .response_format
+                .is_some_and(|format| format != OpenAiTranscriptionResponseFormat::Json)
+        {
+            return Err(rejected(
+                "include",
+                "logprobs requires response_format=json",
+            ));
+        }
+        if let Some(OpenAiTranscriptionChunkingStrategy::ServerVad {
+            threshold: Some(threshold),
+            ..
+        }) = self.chunking_strategy
+            && !(0.0..=1.0).contains(&threshold)
+        {
+            return Err(rejected(
+                "chunking_strategy.threshold",
+                "must be finite and between 0 and 1",
+            ));
+        }
+        if self.known_speakers.len() > MAX_KNOWN_SPEAKERS {
+            return Err(rejected(
+                "known_speakers",
+                "at most four known speakers are supported",
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for speaker in &self.known_speakers {
+            if !valid_hint(&speaker.name, 128) || !names.insert(speaker.name.as_str()) {
+                return Err(rejected(
+                    "known_speaker_names",
+                    "speaker names must be short, non-empty, and unique",
+                ));
+            }
+            if !valid_speaker_reference(&speaker.audio_data_url) {
+                return Err(rejected(
+                    "known_speaker_references",
+                    "each reference must be a bounded base64 data URL in a supported input format",
+                ));
+            }
+        }
+        if self
+            .keywords
+            .iter()
+            .any(|keyword| !valid_hint(keyword, MAX_PROMPT_BYTES))
+            || self.keywords.iter().map(String::len).sum::<usize>() > MAX_PROMPT_BYTES
+        {
+            return Err(rejected(
+                "keywords",
+                "keyword hints must be non-empty and total at most 16 KiB",
+            ));
+        }
+        if self.languages.len() > 26 * 26
+            || self.languages.iter().any(|language| {
+                language.len() != 2 || !language.bytes().all(|byte| byte.is_ascii_lowercase())
+            })
+        {
+            return Err(rejected(
+                "languages",
+                "language hints must use two-letter ISO 639-1 codes",
+            ));
+        }
         if self
             .temperature
             .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
@@ -182,6 +321,11 @@ impl OpenAiTranscriptionModel {
         options: &OpenAiTranscriptionOptions,
     ) -> Result<RequestPlan, Error> {
         validate_portable_fields(request)?;
+        if request.language().is_some() && !options.languages.is_empty() {
+            return Err(Error::invalid_input(
+                "portable language conflicts with OpenAI languages",
+            ));
+        }
         validate_known_model_request(self.descriptor.scope(), self.model_id(), request, options)?;
         let content_type = HeaderValue::from_str(request.media_type()).map_err(|source| {
             Error::new(
@@ -212,7 +356,16 @@ impl OpenAiTranscriptionModel {
                 .map(protocol_timestamp_granularity)
                 .collect(),
         };
-        for field in encode_transcription_fields(request, self.model_id(), &config) {
+        let extras = TranscriptionExtras {
+            include: options.include.as_slice(),
+            chunking_strategy: options.chunking_strategy,
+            known_speakers: &options.known_speakers,
+            keywords: &options.keywords,
+            languages: &options.languages,
+        };
+        for field in
+            encode_transcription_fields_with_extras(request, self.model_id(), &config, extras)?
+        {
             parts.push(
                 MultipartPart::field(field.name(), field.value().as_bytes().to_vec())
                     .map_err(request_plan_error)?,
@@ -370,6 +523,41 @@ fn validate_known_model_request(
     if scope.platform().map(|value| value.as_str()) != Some("openai-api") {
         return Ok(());
     }
+    let id = model.as_str();
+    let gpt_4o = matches!(
+        id,
+        GPT_4O_TRANSCRIBE
+            | GPT_4O_MINI_TRANSCRIBE
+            | GPT_4O_MINI_TRANSCRIBE_2025_03_20
+            | GPT_4O_MINI_TRANSCRIBE_2025_12_15
+    );
+    if (gpt_4o || matches!(id, GPT_TRANSCRIBE | GPT_4O_TRANSCRIBE_DIARIZE | WHISPER_1))
+        && id != GPT_4O_TRANSCRIBE_DIARIZE
+        && !options.known_speakers.is_empty()
+    {
+        return Err(invalid_known_model_request(
+            "known speaker references require diarized transcription",
+        ));
+    }
+    if (gpt_4o || matches!(id, GPT_4O_TRANSCRIBE_DIARIZE | WHISPER_1))
+        && (!options.keywords.is_empty() || !options.languages.is_empty())
+    {
+        return Err(invalid_known_model_request(
+            "keyword and language lists require gpt-transcribe",
+        ));
+    }
+    if options.include.is_some()
+        && matches!(id, GPT_TRANSCRIBE | GPT_4O_TRANSCRIBE_DIARIZE | WHISPER_1)
+    {
+        return Err(invalid_known_model_request(
+            "the selected OpenAI model does not return transcription logprobs",
+        ));
+    }
+    if id == GPT_TRANSCRIBE && request.language().is_some() {
+        return Err(invalid_known_model_request(
+            "OpenAI gpt-transcribe uses the languages list instead of language",
+        ));
+    }
     match model.as_str() {
         GPT_4O_MINI_TRANSCRIBE
         | GPT_4O_MINI_TRANSCRIBE_2025_03_20
@@ -411,6 +599,30 @@ fn validate_known_model_request(
         _ => {}
     }
     Ok(())
+}
+
+fn valid_hint(value: &str, maximum_bytes: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= maximum_bytes && !value.chars().any(char::is_control)
+}
+
+fn valid_speaker_reference(value: &str) -> bool {
+    if value.len() > MAX_SPEAKER_REFERENCE_BYTES {
+        return false;
+    }
+    let Some((media_type, data)) = value
+        .strip_prefix("data:")
+        .and_then(|value| value.split_once(";base64,"))
+    else {
+        return false;
+    };
+    let encoded = data.trim_end_matches('=');
+    audio_file_name(media_type).is_ok()
+        && !encoded.is_empty()
+        && data.len().is_multiple_of(4)
+        && data.len() - encoded.len() <= 2
+        && encoded
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
 }
 
 fn invalid_known_model_request(message: &'static str) -> Error {
@@ -582,6 +794,158 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn native_transcription_hints_reach_the_multipart_request_and_response() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text": "Siumai", "languages": [{"code": "en"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let defaults = OpenAiTranscriptionOptions::new()
+            .with_keywords(vec!["Siumai".into()])
+            .unwrap();
+        let provider = OpenAiProvider::builder(OpenAiCredential::unauthenticated())
+            .with_endpoint(
+                siumai_transport::EndpointConfig::local_explicit(format!("{}/v1", server.uri()))
+                    .unwrap(),
+            )
+            .with_replay_domain(siumai_core::ReplayDomain::custom(
+                siumai_core::ReplayDomainId::new("transcription-wire-test").unwrap(),
+            ))
+            .with_transcription_defaults(defaults)
+            .build()
+            .unwrap();
+        let model = provider.transcription(GPT_TRANSCRIBE).unwrap();
+        let typed = OpenAiTranscriptionOptions::new()
+            .with_languages(vec!["en".into(), "ja".into()])
+            .unwrap();
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &typed)
+            .unwrap();
+        let request = TranscriptionRequest::new(vec![1_u8], "audio/wav").unwrap();
+        let conflict = model
+            .transcribe(request.clone().with_language("en").unwrap(), call.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.kind(), ErrorKind::InvalidInput);
+        assert!(conflict.message().contains("conflicts"));
+        let response = model.transcribe(request, call).await.unwrap();
+        assert_eq!(response.language.as_deref(), Some("en"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = std::str::from_utf8(&requests[0].body).unwrap();
+        for (field, value) in [
+            ("keywords[]", "Siumai"),
+            ("languages[]", "en"),
+            ("languages[]", "ja"),
+        ] {
+            assert!(
+                body.contains(&format!("name=\"{field}\"\r\n\r\n{value}\r\n")),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn transcription_options_validate_combinations_after_defaults_merge() {
+        let defaults = OpenAiTranscriptionOptions::new()
+            .with_response_format(OpenAiTranscriptionResponseFormat::VerboseJson);
+        let provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .with_transcription_defaults(defaults)
+            .build()
+            .unwrap();
+        let model = provider.transcription(WHISPER_1).unwrap();
+        let include =
+            OpenAiTranscriptionOptions::new().with_include(OpenAiTranscriptionInclude::Logprobs);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &include)
+            .unwrap();
+        assert_eq!(
+            model.options(&call).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        let request = TranscriptionRequest::new(vec![1_u8], "audio/wav").unwrap();
+        let gpt_transcribe = provider.transcription(GPT_TRANSCRIBE).unwrap();
+        assert_eq!(
+            gpt_transcribe.plan(&request, &include).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let vad = OpenAiTranscriptionChunkingStrategy::ServerVad {
+            prefix_padding_ms: None,
+            silence_duration_ms: None,
+            threshold: Some(f64::NAN),
+        };
+        assert!(
+            OpenAiTranscriptionOptions::new()
+                .with_chunking_strategy(vad)
+                .is_err()
+        );
+        assert!(
+            OpenAiTranscriptionOptions::new()
+                .with_languages(vec!["english".into()])
+                .is_err()
+        );
+        assert!(
+            OpenAiTranscriptionOptions::new()
+                .with_keywords(vec!["".into()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn known_speaker_references_are_paired_bounded_and_redacted() {
+        let speaker = OpenAiTranscriptionSpeakerReference {
+            name: "fixture-speaker".into(),
+            audio_data_url: "data:audio/wav;base64,QUJDRA==".into(),
+        };
+        let typed = OpenAiTranscriptionOptions::new()
+            .with_response_format(OpenAiTranscriptionResponseFormat::DiarizedJson)
+            .with_chunking_strategy(OpenAiTranscriptionChunkingStrategy::Auto)
+            .unwrap()
+            .with_known_speakers([speaker.clone()])
+            .unwrap();
+        let diagnostic = format!("{typed:?}");
+        assert!(!diagnostic.contains("fixture-speaker"));
+        assert!(!diagnostic.contains("QUJDRA=="));
+        assert!(
+            OpenAiTranscriptionOptions::new()
+                .with_known_speakers([speaker.clone(), speaker.clone()])
+                .is_err()
+        );
+        let invalid = OpenAiTranscriptionSpeakerReference {
+            audio_data_url: "https://example.com/clip.wav".into(),
+            ..speaker
+        };
+        assert!(
+            OpenAiTranscriptionOptions::new()
+                .with_known_speakers([invalid])
+                .is_err()
+        );
+
+        let request = TranscriptionRequest::new(vec![1_u8], "audio/wav").unwrap();
+        let provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .with_transcription_defaults(typed)
+            .build()
+            .unwrap();
+        let diarize = provider.transcription(GPT_4O_TRANSCRIBE_DIARIZE).unwrap();
+        let plan = diarize
+            .plan(&request, &diarize.options(&CallOptions::default()).unwrap())
+            .unwrap();
+        let RequestBody::Multipart(body) = plan.body() else {
+            panic!("expected multipart diarization request");
+        };
+        assert_eq!(body.parts().len(), 6);
     }
 
     #[test]

@@ -1373,6 +1373,7 @@ const CHAT_COMPLETIONS_OPTION_FIELDS: &[&str] = &[
     "prompt_cache_options",
     "prompt_cache_retention",
     "safety_identifier",
+    "web_search_options",
 ];
 
 fn merge_typed_layer(base: &mut Map<String, Value>, higher: &Map<String, Value>) {
@@ -1447,6 +1448,7 @@ fn validate_raw_chat_wire_shape(wire: &Map<String, Value>) -> Result<(), Provide
     validate_string_field(wire, "safety_identifier")?;
     validate_string_field(wire, "verbosity")?;
     validate_object_field(wire, "metadata")?;
+    validate_object_field(wire, "web_search_options")?;
     validate_bool_field(wire, "logprobs")?;
     validate_bool_field(wire, "parallel_tool_calls")?;
     validate_bool_field(wire, "store")?;
@@ -1918,7 +1920,8 @@ mod tests {
 
     use super::*;
     use crate::configured::{
-        DALL_E_2, GPT_4O_MINI_TRANSCRIBE, GPT_4O_MINI_TTS, GPT_IMAGE_1, TEXT_EMBEDDING_3_SMALL,
+        DALL_E_2, GPT_4O_MINI_TRANSCRIBE, GPT_4O_MINI_TTS, GPT_IMAGE_1, GPT_IMAGE_1_5,
+        TEXT_EMBEDDING_3_SMALL,
         catalog::{GPT_5_6, GPT_5_6_SOL},
     };
 
@@ -2156,7 +2159,7 @@ mod tests {
             .find(|claim| claim.scope().family() == ModelFamily::Image)
             .unwrap()
             .scope();
-        let retired = ModelId::new(DALL_E_2).unwrap();
+        let retired = ModelId::new(GPT_IMAGE_1_5).unwrap();
         assert!(matches!(
             profile
                 .catalog()

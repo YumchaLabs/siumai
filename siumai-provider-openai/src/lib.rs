@@ -21,6 +21,33 @@
 //! provider-executed wire data and never become caller-owned portable tool
 //! calls.
 //!
+//! ## OpenAI API controls
+//!
+//! The model constants and [`model_shutdown_advisory`] expose dated OpenAI catalog
+//! information. Retired and newly introduced IDs remain constructible with
+//! caller-supplied model strings. [Official shutdown schedule][shutdown]
+//!
+//! [`OpenAiResponsesOptions`] supports reasoning summaries, response includes,
+//! a 12-hour minimum prompt-cache lifetime, and the access-controlled Ultrafast
+//! tier. [`OpenAiChatCompletionsOptions::with_web_search`] sets hosted web search
+//! for Chat Completions. Set `CallOptions::with_tools_disabled(true)` to omit
+//! hosted and caller-defined tools from either language request.
+//! [Responses API][responses-api] · [Chat Completions API][chat-api]
+//!
+//! [`OpenAiImageOptions`] supports GIF frame settings and SVG author selection
+//! for supported models and projects. [`OpenAiSpeechOptions::with_custom_voice`]
+//! selects an existing voice resource. [`OpenAiTranscriptionOptions`] supports
+//! chunking, known speakers, token logprobs, and keyword and language hints
+//! according to the model. [Images API][images-api] · [Speech API][speech-api]
+//! · [Transcriptions API][transcription-api]
+//!
+//! [shutdown]: https://developers.openai.com/api/docs/deprecations
+//! [responses-api]: https://developers.openai.com/api/reference/resources/responses/methods/create
+//! [chat-api]: https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
+//! [images-api]: https://developers.openai.com/api/reference/resources/images/methods/generate
+//! [speech-api]: https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create
+//! [transcription-api]: https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create
+//!
 //! The optional `openai-realtime` and `openai-responses-websocket` features are
 //! independent provider-native session surfaces. Realtime is not a Responses
 //! transport alias, and Responses WebSocket is not a provider-neutral session

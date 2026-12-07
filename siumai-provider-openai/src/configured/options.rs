@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    fmt,
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -10,7 +11,10 @@ use siumai_protocol_openai::chat_completions::API_MODE_ID as CHAT_API_MODE_ID;
 use siumai_protocol_openai::responses::API_MODE_ID as RESPONSES_API_MODE_ID;
 use siumai_protocol_openai::responses::{FunctionToolCaller, FunctionToolEncodingOptions};
 
-use super::tools::{OpenAiResponsesTool, OpenAiToolCaller, OpenAiToolNamespace};
+use super::tools::{
+    OpenAiApproximateLocation, OpenAiResponsesTool, OpenAiToolCaller, OpenAiToolNamespace,
+    OpenAiWebSearchContextSize,
+};
 
 const MAX_TOP_LOGPROBS: u8 = 20;
 const MAX_METADATA_ENTRIES: usize = 16;
@@ -19,9 +23,10 @@ const MAX_METADATA_VALUE_CHARS: usize = 512;
 const MAX_PROMPT_CACHE_KEY_CHARS: usize = 64;
 const MAX_REASONING_MODE_BYTES: usize = 512;
 const MAX_RESOURCE_ID_BYTES: usize = 512;
-const MAX_SAFETY_IDENTIFIER_CHARS: usize = 64;
+const MAX_SAFETY_IDENTIFIER_CHARS: usize = 128;
 
-/// GPT-5.6 reasoning effort.
+/// Reasoning efforts accepted by the Responses and Chat Completions APIs.
+/// Individual models support different subsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OpenAiReasoningEffort {
@@ -33,6 +38,20 @@ pub enum OpenAiReasoningEffort {
     High,
     Xhigh,
     Max,
+}
+
+impl OpenAiReasoningEffort {
+    pub(crate) const fn as_wire(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 /// OpenAI reasoning execution mode.
@@ -172,11 +191,14 @@ pub enum OpenAiPromptCacheMode {
     Explicit,
 }
 
-/// Currently supported explicit prompt-cache lifetime.
+/// Minimum prompt-cache lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpenAiPromptCacheTtl {
     #[serde(rename = "30m")]
     ThirtyMinutes,
+    /// Available in Responses.
+    #[serde(rename = "12h")]
+    TwelveHours,
 }
 
 /// Maximum prompt-cache retention policy.
@@ -385,6 +407,8 @@ pub enum OpenAiServiceTier {
     Scale,
     Fast,
     Priority,
+    /// Access-controlled Responses service tier.
+    Ultrafast,
 }
 
 /// GPT-5 family output verbosity.
@@ -416,7 +440,7 @@ pub enum OpenAiTruncation {
 /// options are validated and encoded, raw fields replace conflicting top-level
 /// provider fields as a whole. Canonical request and transport-authority names
 /// remain protected; nested raw values are not recursively merged.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAiResponsesOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -461,6 +485,17 @@ pub struct OpenAiResponsesOptions {
     pub tools: Vec<OpenAiResponsesTool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub function_tool_options: BTreeMap<String, OpenAiFunctionToolOptions>,
+}
+
+impl fmt::Debug for OpenAiResponsesOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiResponsesOptions")
+            .field("include", &self.include)
+            .field("tool_count", &self.tools.len())
+            .field("service_tier", &self.service_tier)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAiResponsesOptions {
@@ -563,12 +598,22 @@ impl TypedProviderOptions for OpenAiResponsesOptions {
     }
 }
 
+/// Chat Completions hosted web-search controls.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiChatWebSearchOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_context_size: Option<OpenAiWebSearchContextSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_location: Option<OpenAiApproximateLocation>,
+}
+
 /// Typed OpenAI Chat Completions options.
 ///
 /// Checked raw options are applied after typed encoding with whole-field,
 /// raw-last replacement. They cannot override canonical request or transport
 /// authority, but may carry bounded future provider fields and enum strings.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAiChatCompletionsOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -599,6 +644,19 @@ pub struct OpenAiChatCompletionsOptions {
     pub prompt_cache_retention: Option<OpenAiPromptCacheRetention>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_identifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_search_options: Option<OpenAiChatWebSearchOptions>,
+}
+
+impl fmt::Debug for OpenAiChatCompletionsOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiChatCompletionsOptions")
+            .field("service_tier", &self.service_tier)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("web_search_enabled", &self.web_search_options.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAiChatCompletionsOptions {
@@ -607,7 +665,36 @@ impl OpenAiChatCompletionsOptions {
         self
     }
 
+    pub fn with_web_search(mut self, options: OpenAiChatWebSearchOptions) -> Self {
+        self.web_search_options = Some(options);
+        self
+    }
+
     pub(crate) fn validate_values(&self) -> Result<(), ProviderOptionError> {
+        if self
+            .prompt_cache_options
+            .as_ref()
+            .and_then(|cache| cache.ttl)
+            == Some(OpenAiPromptCacheTtl::TwelveHours)
+        {
+            return Err(rejected(
+                "prompt_cache_options.ttl",
+                "12h requires the Responses API",
+            ));
+        }
+        if self.service_tier == Some(OpenAiServiceTier::Ultrafast) {
+            return Err(rejected(
+                "service_tier",
+                "ultrafast requires the Responses API",
+            ));
+        }
+        if let Some(location) = self
+            .web_search_options
+            .as_ref()
+            .and_then(|search| search.user_location.as_ref())
+        {
+            location.validate_at("web_search_options.user_location")?;
+        }
         validate_prompt_cache_key(self.prompt_cache_key.as_deref())?;
         validate_safety_identifier(self.safety_identifier.as_deref())?;
         validate_metadata(self.metadata.as_ref())?;
@@ -642,6 +729,15 @@ impl OpenAiChatCompletionsOptions {
         let mut value = object_from(self)?;
         if let Some(verbosity) = value.remove("text_verbosity") {
             value.insert("verbosity".to_string(), verbosity);
+        }
+        if let Some(Value::Object(location)) = value
+            .get_mut("web_search_options")
+            .and_then(|search| search.get_mut("user_location"))
+        {
+            location.remove("type");
+            let approximate = std::mem::take(location);
+            location.insert("type".to_string(), Value::from("approximate"));
+            location.insert("approximate".to_string(), Value::Object(approximate));
         }
         Ok(OpenAiChatCompletionsRequestOptions {
             wire: value.into_iter().collect(),
@@ -689,7 +785,7 @@ fn validate_metadata(
     Ok(())
 }
 
-fn validate_safety_identifier(value: Option<&str>) -> Result<(), ProviderOptionError> {
+pub(crate) fn validate_safety_identifier(value: Option<&str>) -> Result<(), ProviderOptionError> {
     if value.is_some_and(|value| {
         value.trim().is_empty()
             || value != value.trim()
@@ -698,7 +794,7 @@ fn validate_safety_identifier(value: Option<&str>) -> Result<(), ProviderOptionE
     }) {
         return Err(rejected(
             "safety_identifier",
-            "safety_identifier must not contain control characters or exceed 64 characters",
+            "safety_identifier must be non-empty, trimmed, free of control characters, and at most 128 characters",
         ));
     }
     Ok(())
@@ -902,11 +998,13 @@ mod tests {
         };
         assert!(invalid_safety.validate_values().is_err());
 
-        let oversized_safety = OpenAiResponsesOptions {
-            safety_identifier: Some("x".repeat(65)),
+        let mut safety = OpenAiResponsesOptions {
+            safety_identifier: Some("x".repeat(128)),
             ..OpenAiResponsesOptions::default()
         };
-        assert!(oversized_safety.validate_values().is_err());
+        assert!(safety.validate_values().is_ok());
+        safety.safety_identifier = Some("x".repeat(129));
+        assert!(safety.validate_values().is_err());
 
         let oversized_cache_key = OpenAiChatCompletionsOptions {
             prompt_cache_key: Some("x".repeat(65)),

@@ -13,7 +13,8 @@ use siumai_core::{
     SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, TypedProviderOptions,
 };
 use siumai_protocol_openai::speech::{
-    API_MODE_ID, SpeechConfig, SpeechFormat, TARGET, decode_speech_response, encode_speech_request,
+    API_MODE_ID, SpeechFormat, SpeechVoice, TARGET, decode_speech_response,
+    encode_speech_request_with_voice,
 };
 use siumai_transport::{ReplaySafety, RequestBody, RequestHeaders, RequestPlan, RequestTarget};
 
@@ -33,17 +34,33 @@ const MAX_VOICE_BYTES: usize = 2_048;
 const MAX_INSTRUCTIONS_CHARS: usize = 4_096;
 
 /// Provider-owned controls for buffered OpenAI speech synthesis.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAiSpeechOptions {
     /// Voice-direction instructions supported by GPT-4o speech models.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// ID of a custom voice resource. Omit the portable voice when using it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_voice_id: Option<String>,
+}
+
+impl std::fmt::Debug for OpenAiSpeechOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenAiSpeechOptions")
+            .field("has_instructions", &self.instructions.is_some())
+            .field("has_custom_voice", &self.custom_voice_id.is_some())
+            .finish()
+    }
 }
 
 impl OpenAiSpeechOptions {
     pub const fn new() -> Self {
-        Self { instructions: None }
+        Self {
+            instructions: None,
+            custom_voice_id: None,
+        }
     }
 
     pub fn with_instructions(
@@ -51,6 +68,12 @@ impl OpenAiSpeechOptions {
         instructions: impl Into<String>,
     ) -> Result<Self, ProviderOptionError> {
         self.instructions = Some(instructions.into());
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn with_custom_voice(mut self, id: impl Into<String>) -> Result<Self, ProviderOptionError> {
+        self.custom_voice_id = Some(id.into());
         self.validate()?;
         Ok(self)
     }
@@ -62,6 +85,16 @@ impl TypedProviderOptions for OpenAiSpeechOptions {
     const API_MODE: Option<&'static str> = Some(API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
+        if let Some(id) = &self.custom_voice_id
+            && (id != id.trim() || validate_voice(id).is_err())
+        {
+            return Err(ProviderOptionError::Rejected {
+                path: "custom_voice_id".to_string(),
+                reason:
+                    "voice ID must be non-empty, trimmed, bounded, and free of control characters"
+                        .to_string(),
+            });
+        }
         if let Some(instructions) = self.instructions.as_deref()
             && (instructions.trim().is_empty()
                 || instructions.chars().count() > MAX_INSTRUCTIONS_CHARS)
@@ -122,13 +155,23 @@ impl OpenAiSpeechModel {
                 "OpenAI tts-1 models do not support speech instructions",
             ));
         }
-        let voice = request.voice().ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "OpenAI speech synthesis requires an explicit voice",
-            )
-        })?;
-        validate_voice(voice)?;
+        let voice = match (request.voice(), options.custom_voice_id.as_deref()) {
+            (Some(voice), None) => {
+                validate_voice(voice)?;
+                SpeechVoice::Named(voice)
+            }
+            (None, Some(id)) => SpeechVoice::Custom { id },
+            (Some(_), Some(_)) => {
+                return Err(Error::invalid_input(
+                    "portable voice conflicts with the OpenAI custom voice",
+                ));
+            }
+            (None, None) => {
+                return Err(Error::invalid_input(
+                    "OpenAI speech synthesis requires an explicit voice",
+                ));
+            }
+        };
         let format = parse_format(request.format())?;
         if let Some(speed) = request.speed()
             && !(0.25..=4.0).contains(&speed)
@@ -138,15 +181,13 @@ impl OpenAiSpeechModel {
                 "OpenAI speech speed must be between 0.25 and 4.0",
             ));
         }
-        let body = encode_speech_request(
+        let body = encode_speech_request_with_voice(
             self.model_id(),
             request.text(),
-            &SpeechConfig {
-                voice: voice.to_string(),
-                format,
-                speed: request.speed(),
-                instructions: options.instructions.clone(),
-            },
+            voice,
+            format,
+            request.speed(),
+            options.instructions.as_deref(),
         )?;
         let headers = RequestHeaders::new()
             .try_insert(ACCEPT, HeaderValue::from_static("audio/*"))
@@ -245,6 +286,9 @@ fn merge_options(
         options.validate()?;
         if options.instructions.is_some() {
             merged.instructions = options.instructions;
+        }
+        if options.custom_voice_id.is_some() {
+            merged.custom_voice_id = options.custom_voice_id;
         }
     }
     if selection.raw_override().is_some() {
@@ -373,6 +417,51 @@ mod tests {
                 .with_instructions("语".repeat(MAX_INSTRUCTIONS_CHARS))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn custom_voice_and_instructions_reach_the_buffered_speech_request() {
+        use crate::configured::{OpenAiCredential, OpenAiProvider};
+        use serde_json::{Value, json};
+
+        let provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .build()
+            .unwrap();
+        let model = provider.speech(GPT_4O_MINI_TTS).unwrap();
+        let typed = OpenAiSpeechOptions::new()
+            .with_custom_voice("voice_fixture")
+            .unwrap()
+            .with_instructions("Speak softly")
+            .unwrap();
+        let diagnostic = format!("{typed:?}");
+        assert!(!diagnostic.contains("voice_fixture"));
+        assert!(!diagnostic.contains("Speak softly"));
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &typed)
+            .unwrap();
+        let options = model.options(&call).unwrap();
+        let input = SpeechRequest::new("Hello")
+            .unwrap()
+            .with_format("wav")
+            .unwrap();
+        let (plan, _) = model.plan(&input, &options).unwrap();
+        let RequestBody::Bytes { data, .. } = plan.body() else {
+            panic!("expected JSON speech request");
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(data).unwrap(),
+            json!({
+                "model": "gpt-4o-mini-tts", "input": "Hello", "voice": {"id": "voice_fixture"},
+                "response_format": "wav", "instructions": "Speak softly"
+            })
+        );
+        let conflicting = input.with_voice("alloy").unwrap();
+        let error = model.plan(&conflicting, &options).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.message().contains("conflicts"));
+        for id in ["", "voice_fixture\n", "voice_\tfixture"] {
+            assert!(OpenAiSpeechOptions::new().with_custom_voice(id).is_err());
+        }
     }
 
     #[test]
