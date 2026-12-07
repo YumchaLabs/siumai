@@ -11,7 +11,7 @@ use url::Url;
 use super::MessagesCodecError;
 use super::annotations::{CacheControl, ToolNodeOptions};
 use super::compaction::{OnDemandCompaction, validate_compaction_option};
-use super::request::is_protected_option_field;
+use super::request::{is_protected_option_field, validate_reasoning_combination};
 
 const MAX_EXTRA_DEPTH: usize = 16;
 const MAX_EXTRA_FIELDS: usize = 1_024;
@@ -1252,6 +1252,13 @@ impl ServerFallback {
         if let Some(output_config) = &self.output_config {
             output_config.validate()?;
         }
+        validate_reasoning_combination(
+            self.thinking,
+            self.output_config
+                .as_ref()
+                .and_then(FallbackOutputConfig::effort),
+            "fallbacks[].thinking",
+        )?;
         let effective_max_tokens = self.max_tokens.or(request_max_tokens);
         validate_thinking(self.thinking, effective_max_tokens, "fallbacks[].thinking")?;
         Ok(())

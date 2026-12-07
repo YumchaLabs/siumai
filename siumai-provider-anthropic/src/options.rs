@@ -381,6 +381,53 @@ impl AnthropicMessagesOptions {
         options
     }
 
+    pub(crate) fn suppress_tools(&mut self) {
+        self.mcp_servers = None;
+        if let Some(MessagesContainer::Configured { id, skills }) = &mut self.container
+            && !skills.is_empty()
+        {
+            skills.clear();
+            if id.is_none() {
+                self.container = None;
+            }
+        }
+        self.extra.retain(|name, _| {
+            let name: String = name
+                .bytes()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(|byte| char::from(byte.to_ascii_lowercase()))
+                .collect();
+            !matches!(
+                name.as_str(),
+                "tools"
+                    | "toolchoice"
+                    | "paralleltoolcalls"
+                    | "toolconfig"
+                    | "nativetools"
+                    | "servertools"
+                    | "anthropictool"
+                    | "anthropictools"
+                    | "mcpservers"
+                    | "websearch"
+                    | "websearchoptions"
+                    | "webfetch"
+                    | "bash"
+                    | "texteditor"
+                    | "computeruse"
+                    | "codeexecution"
+            )
+        });
+        if let Some(container) = self
+            .extra
+            .get_mut("container")
+            .and_then(Value::as_object_mut)
+            && container.remove("skills").is_some()
+            && container.is_empty()
+        {
+            self.extra.remove("container");
+        }
+    }
+
     pub(crate) fn to_protocol(&self, stream: bool) -> MessagesRequestOptions {
         let mut options = MessagesRequestOptions::new(stream).with_extra(self.extra.clone());
         if let Some(compaction) = &self.compaction {
@@ -545,6 +592,10 @@ impl AnthropicTokenCountOptions {
             options = options.with_mcp_servers(mcp_servers.clone());
         }
         options
+    }
+
+    pub(crate) fn suppress_tools(&mut self) {
+        self.mcp_servers = None;
     }
 
     pub(crate) fn to_engine(&self) -> MessagesCallOptions {

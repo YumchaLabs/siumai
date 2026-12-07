@@ -812,6 +812,79 @@ async fn vertex_fable_projects_fast_mode_and_independent_reasoning_without_beta(
 }
 
 #[tokio::test]
+async fn vertex_revalidates_raw_reasoning_and_checks_exact_model_controls() {
+    use crate::{InferenceSpeed, request_policy::THINKING_UPDATES_BETA};
+    use siumai_protocol_anthropic::messages::ThinkingConfig;
+
+    let server = MockServer::start().await;
+    let provider = local_provider(&server, Arc::new(NoAuth));
+    let model_id = "claude-future-2030";
+    Mock::given(method("POST"))
+        .and(header("anthropic-beta", THINKING_UPDATES_BETA))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            model_id,
+            "msg_updates",
+            "ok",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let model = provider.language(model_id).unwrap();
+    let raw = json!({"thinking": {"type": "adaptive", "display": "updates", "future_field": true}});
+    let call = CallOptions::default()
+        .with_raw_provider_options_for(&model, raw.clone())
+        .unwrap();
+    model.generate(request("think", 4_096), call).await.unwrap();
+
+    let between_tools =
+        GoogleVertexAnthropicMessagesOptions::new().with_thinking(ThinkingConfig::BetweenTools);
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &between_tools)
+        .unwrap()
+        .with_raw_provider_options_for(&model, json!({"output_config": {"effort": "max"}}))
+        .unwrap();
+    assert_eq!(
+        model
+            .generate(request("think", 4_096), call)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let haiku = provider.language("claude-haiku-4-5@20251001").unwrap();
+    let call = CallOptions::default()
+        .with_provider_options_for(&haiku, &between_tools)
+        .unwrap();
+    assert_eq!(
+        haiku
+            .generate(request("think", 4_096), call)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let opus = provider.language(CLAUDE_OPUS_5).unwrap();
+    let fast = GoogleVertexAnthropicMessagesOptions::new().with_speed(InferenceSpeed::Fast);
+    let call = CallOptions::default()
+        .with_provider_options_for(&opus, &fast)
+        .unwrap();
+    assert_eq!(
+        opus.generate(request("think", 4_096), call)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["thinking"], raw["thinking"]);
+}
+
+#[tokio::test]
 async fn vertex_forwards_verified_beta_headers_and_suppresses_tool_betas() {
     use crate::{
         CompactionEdit, ComputerToolOptions, ContextManagement, OnDemandCompaction,

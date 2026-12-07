@@ -34,7 +34,8 @@ impl OnDemandCompaction {
     }
 
     pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
-        self.instructions = Some(instructions.into());
+        let instructions = instructions.into();
+        self.instructions = (!instructions.trim().is_empty()).then_some(instructions);
         self
     }
 
@@ -44,10 +45,10 @@ impl OnDemandCompaction {
 
     pub(crate) fn validate(&self) -> Result<(), MessagesCodecError> {
         if self.instructions.as_ref().is_some_and(|instructions| {
-            instructions.trim().is_empty() || instructions.chars().count() > 16_384
+            !instructions.trim().is_empty() && instructions.chars().count() > 16_384
         }) {
             return Err(invalid(
-                "instructions must contain 1 to 16384 non-blank characters",
+                "instructions must contain at most 16384 characters",
             ));
         }
         Ok(())
@@ -79,6 +80,11 @@ pub fn validate_compaction_request(body: &Value) -> Result<(), MessagesCodecErro
     let blocks = messages.into_iter().flatten().flat_map(content_blocks);
     let mut compactions = blocks.filter(|block| block["type"] == "compaction");
     let has_signed_block = compactions.clone().any(is_signed_compaction);
+    if !body["thread"].is_null() && (has_signed_block || !body["compaction"].is_null()) {
+        return Err(invalid(
+            "on-demand compaction cannot be combined with thread",
+        ));
+    }
     let budget_has_remaining = !body["output_config"]["task_budget"]["remaining"].is_null();
     if has_signed_block {
         if compactions.nth(1).is_some()
@@ -157,7 +163,7 @@ pub(crate) fn validate_compaction_block(block: &Value) -> Result<(), MessagesCod
     Ok(())
 }
 
-fn is_signed_compaction(block: &Value) -> bool {
+pub(crate) fn is_signed_compaction(block: &Value) -> bool {
     block["type"] == "compaction"
         && block["signature"]
             .as_str()
