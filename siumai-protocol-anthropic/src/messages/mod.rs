@@ -6,6 +6,7 @@
 //! execution, retries, model catalog, or provider construction.
 
 mod annotations;
+mod compaction;
 mod error;
 mod inbound;
 mod native_content;
@@ -22,6 +23,7 @@ pub use annotations::{
     MessageNodeOptions, MessagesAnnotationResolver, MessagesFileBlock, MessagesFileReference,
     MidConversationToolChange, NoMessagesAnnotations, ToolNodeOptions,
 };
+pub use compaction::{OnDemandCompaction, validate_compaction_request};
 pub use error::MessagesCodecError;
 pub use inbound::{DecodedMessagesRequest, MAX_INBOUND_REQUEST_BYTES, decode_messages_request};
 pub use native_content::{

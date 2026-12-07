@@ -5,7 +5,7 @@ use serde_json::json;
 use siumai_core::{
     ApiStability, CallOptions, ErrorKind, LanguageModel, LanguageRequest, LanguageStreamEvent,
     Message, MessagePart, MessageRole, Model, ModelId, ModelLifecycle, ModelOperation, Provider,
-    ReplayDomain, ReplayDomainId, StreamTerminal, ToolSpec,
+    ReasoningEffort, ReplayDomain, ReplayDomainId, StreamTerminal, ToolSpec,
 };
 use siumai_protocol_anthropic::messages::{
     MessagesCodecError, MessagesRequestOptions, encode_request_with_resolver,
@@ -24,10 +24,11 @@ use crate::{
     AdvisorToolOptions, AnthropicAnnotationResolver, AnthropicCacheTtl, AnthropicContentOptions,
     AnthropicCredential, AnthropicMessageCache, AnthropicMessageFile, AnthropicMessagesOptions,
     AnthropicProvider, AnthropicThinking, AnthropicTokenCountOptions, AnthropicTool,
-    AnthropicToolOptions, CLAUDE_FABLE_5, CLAUDE_FABLE_5_1, CLAUDE_HAIKU_4_5, CLAUDE_HAIKU_5_5,
-    CLAUDE_OPUS_4_1_20250805, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5,
-    CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5, MessagesMetadata,
-    OutputEffort, ServerFallbacks, ThinkingDisplay, TokenTaskBudget, current_models,
+    AnthropicToolOptions, CLAUDE_FABLE_5, CLAUDE_FABLE_5_1, CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5,
+    CLAUDE_HAIKU_5_5, CLAUDE_OPUS_4_1_20250805, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8,
+    CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5,
+    MessagesMetadata, OutputEffort, ServerFallbacks, ThinkingDisplay, TokenTaskBudget,
+    current_models,
 };
 
 const API_VERSION: &str = "2023-06-01";
@@ -92,6 +93,135 @@ async fn explicit_options_are_encoded_without_model_name_gating() {
         .await
         .expect("explicit caller options must reach the wire");
     assert_eq!(response.id(), Some("msg_caller_intent"));
+}
+
+#[tokio::test]
+async fn portable_effort_and_native_thinking_are_independent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            CLAUDE_OPUS_5,
+            "msg_reasoning",
+            "ok",
+        )))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let provider = local_provider(&server, AnthropicCredential::unauthenticated());
+    let opus = provider.language(CLAUDE_OPUS_5).unwrap();
+    let options = AnthropicMessagesOptions::new()
+        .with_thinking(AnthropicThinking::adaptive().with_display(ThinkingDisplay::Updates))
+        .with_speed(crate::InferenceSpeed::Fast);
+    let call = CallOptions::default()
+        .with_provider_options_for(&opus, &options)
+        .unwrap();
+    let tool = ToolSpec::new("lookup", None, json!({"type": "object"}))
+        .unwrap()
+        .with_provider_annotation(&AnthropicToolOptions::new().with_eager_input_streaming(true))
+        .unwrap();
+    opus.generate(
+        request("think", 4_096)
+            .with_reasoning(ReasoningEffort::High)
+            .with_tools([tool]),
+        call,
+    )
+    .await
+    .unwrap();
+
+    let sonnet = provider.language(CLAUDE_SONNET_5_5).unwrap();
+    let input = request("think between tool calls", 4_096).with_reasoning(ReasoningEffort::Max);
+    let options = AnthropicMessagesOptions::new().with_thinking(AnthropicThinking::BetweenTools);
+    let call = CallOptions::default()
+        .with_provider_options_for(&sonnet, &options)
+        .unwrap();
+    let error = sonnet.generate(input.clone(), call).await.unwrap_err();
+    assert_eq!(error.error().kind(), ErrorKind::InvalidInput);
+    let call = CallOptions::default()
+        .with_provider_options_for(&sonnet, &options.with_output_effort(OutputEffort::Low))
+        .unwrap();
+    sonnet.generate(input, call).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        first["thinking"],
+        json!({"type": "adaptive", "display": "updates"})
+    );
+    assert_eq!(first["output_config"], json!({"effort": "high"}));
+    assert_eq!(first["speed"], "fast");
+    assert_eq!(first["tools"][0]["eager_input_streaming"], true);
+    assert_eq!(
+        requests[0].headers["anthropic-beta"],
+        "fast-mode-2026-02-01,thinking-display-updates-2026-08-18"
+    );
+    let second: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(second["thinking"], json!({"type": "between_tools"}));
+    assert_eq!(second["output_config"], json!({"effort": "low"}));
+    assert!(!requests[1].headers.contains_key("anthropic-beta"));
+}
+
+#[tokio::test]
+async fn on_demand_compaction_is_typed_redacted_and_checked_after_projection() {
+    use crate::{OnDemandCompaction, TokenTaskBudget};
+
+    const INSTRUCTIONS: &str = "private compaction instructions";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("anthropic-beta", "compact-2026-09-04"))
+        .and(body_json(json!({
+            "model": CLAUDE_FABLE_5_2,
+            "max_tokens": 4_096,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "summarize"}]}],
+            "compaction": {"type": "summarize", "instructions": INSTRUCTIONS},
+            "stream": false
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            CLAUDE_FABLE_5_2,
+            "msg_compaction",
+            "ok",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let model = local_provider(&server, AnthropicCredential::unauthenticated())
+        .language(CLAUDE_FABLE_5_2)
+        .unwrap();
+    let compaction = OnDemandCompaction::summarize().with_instructions(INSTRUCTIONS);
+    assert!(!format!("{compaction:?}").contains(INSTRUCTIONS));
+    let options = AnthropicMessagesOptions::new().with_compaction(compaction);
+    assert!(!format!("{options:?}").contains(INSTRUCTIONS));
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    let input = request("summarize", 4_096);
+    model.generate(input.clone(), call.clone()).await.unwrap();
+
+    let continued_budget = TokenTaskBudget::new(20_000)
+        .unwrap()
+        .with_remaining(10_000)
+        .unwrap();
+    let invalid_budget = CallOptions::default()
+        .with_provider_options_for(&model, &options.with_task_budget(continued_budget))
+        .unwrap();
+    let raw_conflict = call
+        .clone()
+        .with_raw_provider_options_for(
+            &model,
+            json!({"output_config": {"task_budget": {"type": "tokens", "total": 20_000, "remaining": 10_000}}}),
+        )
+        .unwrap();
+    let raw_replacement = call
+        .with_raw_provider_options_for(&model, json!({"compaction": {"type": "summarize"}}))
+        .unwrap();
+    for invalid in [invalid_budget, raw_conflict, raw_replacement] {
+        let error = model.generate(input.clone(), invalid).await.unwrap_err();
+        assert_eq!(error.error().kind(), ErrorKind::InvalidInput);
+        assert!(!format!("{error:?}").contains(INSTRUCTIONS));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -458,6 +588,139 @@ async fn anthropic_tool_annotations_project_wire_and_beta_contracts() {
 }
 
 #[tokio::test]
+async fn added_tool_versions_encode_with_their_headers_and_can_be_suppressed() {
+    use crate::{ComputerToolOptions, WebFetchToolOptions, WebSearchToolOptions};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            "future-model",
+            "msg_versioned_tool",
+            "ok",
+        )))
+        .mount(&server)
+        .await;
+    let provider = local_provider(&server, AnthropicCredential::unauthenticated());
+    let model = provider.language("future-model").unwrap();
+    let cases = [
+        (
+            AnthropicTool::web_search_20250305(WebSearchToolOptions::default().with_max_uses(3)),
+            json!({"type": "web_search_20250305", "name": "web_search", "max_uses": 3}),
+            None,
+        ),
+        (
+            AnthropicTool::web_search_20260209(WebSearchToolOptions::default()),
+            json!({"type": "web_search_20260209", "name": "web_search"}),
+            None,
+        ),
+        (
+            AnthropicTool::web_fetch_20250910(WebFetchToolOptions::default()),
+            json!({"type": "web_fetch_20250910", "name": "web_fetch"}),
+            None,
+        ),
+        (
+            AnthropicTool::web_fetch_20260209(WebFetchToolOptions::default()),
+            json!({"type": "web_fetch_20260209", "name": "web_fetch"}),
+            None,
+        ),
+        (
+            AnthropicTool::web_fetch_20260309(WebFetchToolOptions::default().with_use_cache(false)),
+            json!({"type": "web_fetch_20260309", "name": "web_fetch", "use_cache": false}),
+            None,
+        ),
+        (
+            AnthropicTool::CodeExecution20250825,
+            json!({"type": "code_execution_20250825", "name": "code_execution"}),
+            None,
+        ),
+        (
+            AnthropicTool::CodeExecution20260120,
+            json!({"type": "code_execution_20260120", "name": "code_execution"}),
+            None,
+        ),
+        (
+            AnthropicTool::TextEditor20250124,
+            json!({"type": "text_editor_20250124", "name": "str_replace_editor"}),
+            None,
+        ),
+        (
+            AnthropicTool::computer_20250124(ComputerToolOptions::new(800, 600)),
+            json!({"type": "computer_20250124", "name": "computer", "display_width_px": 800, "display_height_px": 600}),
+            Some("computer-use-2025-01-24"),
+        ),
+        (
+            AnthropicTool::computer_toolset_20260801(),
+            json!({"type": "computer_toolset_20260801"}),
+            None,
+        ),
+        (
+            AnthropicTool::browser_toolset_20260801(),
+            json!({"type": "browser_toolset_20260801"}),
+            None,
+        ),
+    ];
+    for (tool, _, _) in &cases {
+        let spec = AnthropicToolOptions::for_tool(tool.clone())
+            .into_tool_spec()
+            .unwrap();
+        let input = request("use a tool", 64).with_tools([spec]);
+        model
+            .generate(input.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        model
+            .generate(input, CallOptions::default().with_tools_disabled(true))
+            .await
+            .unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), cases.len() * 2);
+    let (pairs, _) = requests.as_chunks::<2>();
+    for ([enabled_request, suppressed_request], (_, wire, beta)) in pairs.iter().zip(cases) {
+        let enabled: serde_json::Value = serde_json::from_slice(&enabled_request.body).unwrap();
+        assert_eq!(enabled["tools"], json!([wire]));
+        assert_eq!(
+            enabled_request
+                .headers
+                .get("anthropic-beta")
+                .map(|value| value.to_str().unwrap()),
+            beta
+        );
+        let suppressed: serde_json::Value =
+            serde_json::from_slice(&suppressed_request.body).unwrap();
+        assert!(suppressed.get("tools").is_none());
+        assert!(!suppressed_request.headers.contains_key("anthropic-beta"));
+    }
+}
+
+#[tokio::test]
+async fn client_toolsets_reject_the_legacy_fine_grained_streaming_beta() {
+    let server = MockServer::start().await;
+    let provider = AnthropicProvider::builder(AnthropicCredential::unauthenticated())
+        .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1/", server.uri())).unwrap())
+        .with_replay_domain(ReplayDomain::custom(
+            ReplayDomainId::new("toolset-beta-test").unwrap(),
+        ))
+        .with_beta_feature("fine-grained-tool-streaming-2025-05-14")
+        .build()
+        .unwrap();
+    let model = provider.language("future-model").unwrap();
+    let tool = AnthropicToolOptions::for_tool(AnthropicTool::browser_toolset_20260801())
+        .into_tool_spec()
+        .unwrap();
+    let error = model
+        .generate(
+            request("use browser", 64).with_tools([tool]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.error().kind(), ErrorKind::InvalidInput);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn tool_suppression_removes_hosted_tools_mcp_defaults_and_raw_options() {
     use siumai_protocol_anthropic::messages::{
         AnthropicToolReference, ContainerSkill, MessagesContainer, MidConversationToolChange,
@@ -599,7 +862,7 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
         [
             "claude-opus-5-5",
             "claude-sonnet-5-5",
-            "claude-fable-5-1",
+            "claude-fable-5-2",
             "claude-haiku-5-5",
         ]
     );
@@ -611,7 +874,7 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
     for model in [
         CLAUDE_OPUS_5_5,
         CLAUDE_SONNET_5_5,
-        CLAUDE_FABLE_5_1,
+        CLAUDE_FABLE_5_2,
         CLAUDE_HAIKU_5_5,
     ] {
         let id = ModelId::new(model).expect("model id");
@@ -628,7 +891,7 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
         );
         assert_eq!(
             profile.evidence().verified_at().value().to_string(),
-            "2026-10-25"
+            "2026-12-07"
         );
         assert_eq!(
             provider.language(model).expect("known model").model_id(),
@@ -643,6 +906,9 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
         CLAUDE_OPUS_5,
         CLAUDE_SONNET_5,
         CLAUDE_FABLE_5,
+        CLAUDE_FABLE_5_1,
+        crate::CLAUDE_MYTHOS_5_1,
+        crate::CLAUDE_MYTHOS_5_2,
     ] {
         let id = ModelId::new(model).expect("model id");
         let profile = catalog
@@ -652,7 +918,7 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
         assert_eq!(profile.lifecycle(), &ModelLifecycle::Active);
         assert_eq!(
             profile.evidence().verified_at().value().to_string(),
-            "2026-08-06"
+            "2026-12-07"
         );
     }
 
@@ -685,6 +951,30 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
         ModelLifecycle::Retired { .. }
     ));
     assert!(provider.language(crate::CLAUDE_OPUS_4_1_20250805).is_ok());
+
+    for (model, lifecycle) in [
+        (
+            crate::CLAUDE_OPUS_4_5_20251101,
+            ModelLifecycle::Deprecated {
+                replacement: Some(ModelId::new(CLAUDE_OPUS_5_5).unwrap()),
+            },
+        ),
+        (
+            crate::CLAUDE_SONNET_4_5_20250929,
+            ModelLifecycle::Retired {
+                replacement: Some(ModelId::new(CLAUDE_SONNET_5_5).unwrap()),
+            },
+        ),
+    ] {
+        let id = ModelId::new(model).unwrap();
+        let profile = catalog.get(profile_claims[0].scope(), &id).unwrap();
+        assert_eq!(profile.lifecycle(), &lifecycle);
+        assert_eq!(
+            profile.evidence().verified_at().value().to_string(),
+            "2026-12-07"
+        );
+        assert!(provider.language(model).is_ok());
+    }
 
     let unknown = provider
         .language("claude-future-2030")

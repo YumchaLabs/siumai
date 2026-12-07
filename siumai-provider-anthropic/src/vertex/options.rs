@@ -4,7 +4,8 @@ use siumai_core::{
     TypedProviderOptions,
 };
 use siumai_protocol_anthropic::messages::{
-    API_MODE_ID, MessagesMetadata, MessagesRequestOptions, OutputEffort, ThinkingConfig,
+    API_MODE_ID, ContextManagement, InferenceSpeed, MessagesMetadata, MessagesRequestOptions,
+    OnDemandCompaction, OutputEffort, ThinkingConfig, TokenTaskBudget,
 };
 use siumai_providers_compat::anthropic_compatible::MessagesCallOptions;
 
@@ -20,6 +21,14 @@ pub struct GoogleVertexAnthropicMessagesOptions {
     output_effort: Option<OutputEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<InferenceSpeed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_budget: Option<TokenTaskBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_management: Option<ContextManagement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<OnDemandCompaction>,
 }
 
 impl GoogleVertexAnthropicMessagesOptions {
@@ -78,6 +87,43 @@ impl GoogleVertexAnthropicMessagesOptions {
         self
     }
 
+    pub const fn speed(&self) -> Option<InferenceSpeed> {
+        self.speed
+    }
+
+    pub const fn with_speed(mut self, speed: InferenceSpeed) -> Self {
+        self.speed = Some(speed);
+        self
+    }
+
+    pub const fn task_budget(&self) -> Option<TokenTaskBudget> {
+        self.task_budget
+    }
+
+    pub const fn with_task_budget(mut self, budget: TokenTaskBudget) -> Self {
+        self.task_budget = Some(budget);
+        self
+    }
+
+    pub fn context_management(&self) -> Option<&ContextManagement> {
+        self.context_management.as_ref()
+    }
+
+    pub fn with_context_management(mut self, context_management: ContextManagement) -> Self {
+        self.context_management = Some(context_management);
+        self
+    }
+
+    pub fn compaction(&self) -> Option<&OnDemandCompaction> {
+        self.compaction.as_ref()
+    }
+
+    /// Summarize the conversation on a Claude model that supports on-demand compaction.
+    pub fn with_compaction(mut self, compaction: OnDemandCompaction) -> Self {
+        self.compaction = Some(compaction);
+        self
+    }
+
     /// Erase these options into one call-scoped `google` layer.
     pub fn provider_options(&self) -> Result<ProviderOptions, ProviderOptionError> {
         ProviderOptions::typed(self)
@@ -97,6 +143,21 @@ impl GoogleVertexAnthropicMessagesOptions {
         if let Some(top_k) = self.top_k {
             options = options.with_top_k(top_k);
         }
+        if let Some(speed) = self.speed {
+            options = options.with_speed(speed);
+        }
+        if let Some(budget) = self.task_budget {
+            options = options.with_task_budget(budget);
+        }
+        if let Some(context_management) = &self.context_management {
+            options = options.with_context_management(context_management.clone());
+        }
+        if let Some(compaction) = &self.compaction {
+            options = options.with_extra(std::collections::BTreeMap::from([(
+                "compaction".to_string(),
+                serde_json::json!(compaction),
+            )]));
+        }
         options
     }
 
@@ -113,6 +174,18 @@ impl GoogleVertexAnthropicMessagesOptions {
         }
         if let Some(top_k) = self.top_k {
             options = options.with_top_k(top_k);
+        }
+        if let Some(speed) = self.speed {
+            options = options.with_speed(speed);
+        }
+        if let Some(budget) = self.task_budget {
+            options = options.with_task_budget(budget);
+        }
+        if let Some(context_management) = &self.context_management {
+            options = options.with_context_management(context_management.clone());
+        }
+        if let Some(compaction) = &self.compaction {
+            options = options.with_compaction(compaction.clone());
         }
         options
     }

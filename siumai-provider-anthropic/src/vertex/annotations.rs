@@ -75,6 +75,9 @@ cache_annotation!(GoogleVertexAnthropicContentCache, ContentAnnotationTarget);
 #[serde(tag = "type", content = "options")]
 #[non_exhaustive]
 pub enum GoogleVertexAnthropicTool {
+    #[serde(rename = "web_search_20250305")]
+    WebSearch20250305(WebSearchToolOptions),
+    /// Retained for source compatibility. Vertex supports basic web search only.
     #[serde(rename = "web_search_20260318")]
     WebSearch20260318(WebSearchToolOptions),
     #[serde(rename = "tool_search_regex_20251119")]
@@ -89,9 +92,19 @@ pub enum GoogleVertexAnthropicTool {
     TextEditor20250728(TextEditorToolOptions),
     #[serde(rename = "computer_20251124")]
     Computer20251124(ComputerToolOptions),
+    #[serde(rename = "computer_20250124")]
+    Computer20250124(ComputerToolOptions),
+    #[serde(rename = "computer_toolset_20260801")]
+    ComputerToolset20260801,
+    #[serde(rename = "browser_toolset_20260801")]
+    BrowserToolset20260801,
 }
 
 impl GoogleVertexAnthropicTool {
+    pub const fn web_search_20250305(options: WebSearchToolOptions) -> Self {
+        Self::WebSearch20250305(options)
+    }
+
     pub const fn web_search_20260318(options: WebSearchToolOptions) -> Self {
         Self::WebSearch20260318(options)
     }
@@ -120,20 +133,36 @@ impl GoogleVertexAnthropicTool {
         Self::Computer20251124(options)
     }
 
+    pub const fn computer_20250124(options: ComputerToolOptions) -> Self {
+        Self::Computer20250124(options)
+    }
+
+    pub const fn computer_toolset_20260801() -> Self {
+        Self::ComputerToolset20260801
+    }
+
+    pub const fn browser_toolset_20260801() -> Self {
+        Self::BrowserToolset20260801
+    }
+
     fn canonical_name(&self) -> &'static str {
         match self {
-            Self::WebSearch20260318(_) => "web_search",
+            Self::WebSearch20250305(_) | Self::WebSearch20260318(_) => "web_search",
             Self::ToolSearchRegex20251119 => "tool_search_tool_regex",
             Self::ToolSearchBm25V20251119 => "tool_search_tool_bm25",
             Self::Memory20250818 => "memory",
             Self::Bash20250124 => "bash",
             Self::TextEditor20250728(_) => "str_replace_based_edit_tool",
-            Self::Computer20251124(_) => "computer",
+            Self::Computer20250124(_)
+            | Self::Computer20251124(_)
+            | Self::ComputerToolset20260801 => "computer",
+            Self::BrowserToolset20260801 => "browser",
         }
     }
 
     fn protocol(&self) -> AnthropicTool {
         match self {
+            Self::WebSearch20250305(options) => AnthropicTool::web_search_20250305(options.clone()),
             Self::WebSearch20260318(options) => AnthropicTool::web_search_20260318(options.clone()),
             Self::ToolSearchRegex20251119 => AnthropicTool::ToolSearchRegex20251119,
             Self::ToolSearchBm25V20251119 => AnthropicTool::ToolSearchBm25V20251119,
@@ -141,6 +170,9 @@ impl GoogleVertexAnthropicTool {
             Self::Bash20250124 => AnthropicTool::Bash20250124,
             Self::TextEditor20250728(options) => AnthropicTool::text_editor_20250728(*options),
             Self::Computer20251124(options) => AnthropicTool::computer_20251124(*options),
+            Self::Computer20250124(options) => AnthropicTool::computer_20250124(*options),
+            Self::ComputerToolset20260801 => AnthropicTool::computer_toolset_20260801(),
+            Self::BrowserToolset20260801 => AnthropicTool::browser_toolset_20260801(),
         }
     }
 }
@@ -152,6 +184,7 @@ pub struct GoogleVertexAnthropicToolOptions {
     cache_ttl: Option<GoogleVertexAnthropicCacheTtl>,
     anthropic_tool: Option<GoogleVertexAnthropicTool>,
     strict: Option<bool>,
+    eager_input_streaming: Option<bool>,
 }
 
 impl GoogleVertexAnthropicToolOptions {
@@ -160,6 +193,7 @@ impl GoogleVertexAnthropicToolOptions {
             cache_ttl: None,
             anthropic_tool: None,
             strict: None,
+            eager_input_streaming: None,
         }
     }
 
@@ -175,6 +209,16 @@ impl GoogleVertexAnthropicToolOptions {
     pub fn with_anthropic_tool(mut self, anthropic_tool: GoogleVertexAnthropicTool) -> Self {
         self.anthropic_tool = Some(anthropic_tool);
         self
+    }
+
+    /// Control unbuffered input deltas for this custom tool when streaming.
+    pub const fn with_eager_input_streaming(mut self, eager: bool) -> Self {
+        self.eager_input_streaming = Some(eager);
+        self
+    }
+
+    pub const fn eager_input_streaming(&self) -> Option<bool> {
+        self.eager_input_streaming
     }
 
     pub const fn with_strict(mut self, strict: bool) -> Self {
@@ -284,6 +328,9 @@ fn tool_options(annotation: GoogleVertexAnthropicToolOptions) -> ToolNodeOptions
     let mut options = ToolNodeOptions::default();
     if let Some(anthropic_tool) = annotation.anthropic_tool() {
         options = options.with_anthropic_tool(anthropic_tool.protocol());
+    }
+    if let Some(eager) = annotation.eager_input_streaming() {
+        options = options.with_eager_input_streaming(eager);
     }
     if let Some(strict) = annotation.strict() {
         options = options.with_strict(strict);

@@ -405,6 +405,7 @@ impl LanguageModel for AnthropicLanguageModel {
         options: CallOptions,
     ) -> Result<LanguageResponse, LanguageCallError> {
         let options = options.resolve_deadline().map_err(Error::from)?;
+        crate::projection::validate_compaction_call_options(self, &options)?;
         self.inner.generate(request, options).await
     }
 
@@ -414,6 +415,7 @@ impl LanguageModel for AnthropicLanguageModel {
         options: CallOptions,
     ) -> Result<LanguageStream, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
+        crate::projection::validate_compaction_call_options(self, &options)?;
         self.inner.stream(request, options).await
     }
 }

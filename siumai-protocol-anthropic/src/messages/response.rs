@@ -154,33 +154,7 @@ pub(crate) fn decode_content_block(
             )?)])
         }
         "compaction" => {
-            match object.get("content") {
-                Some(Value::String(content)) if !content.is_empty() => {}
-                Some(Value::Null) => {}
-                Some(Value::String(_)) => {
-                    return Err(MessagesCodecError::ProtocolViolation {
-                        reason: "compaction block contained empty content",
-                    });
-                }
-                Some(_) => {
-                    return Err(MessagesCodecError::ProtocolViolation {
-                        reason: "compaction block content was neither a string nor null",
-                    });
-                }
-                None => {
-                    return Err(MessagesCodecError::ProtocolViolation {
-                        reason: "compaction block omitted its content",
-                    });
-                }
-            }
-            if object
-                .get("encrypted_content")
-                .is_some_and(|value| !value.is_null() && !value.is_string())
-            {
-                return Err(MessagesCodecError::ProtocolViolation {
-                    reason: "compaction block encrypted_content was neither a string nor null",
-                });
-            }
+            super::compaction::validate_compaction_block(block)?;
             Ok(vec![ContentPart::ProviderOpaque(retain_native_block(
                 block, scope, model,
             )?)])
@@ -196,6 +170,7 @@ pub(crate) fn decode_content_block(
                         reason: "tool_use block omitted its input",
                     })?;
             let caller = validate_caller(object)?;
+            let toolset = super::native_content::toolset_name(object)?;
             let mut parts = Vec::new();
             if caller_is_replayable(caller) {
                 parts.push(ContentPart::ToolCall(
@@ -203,7 +178,7 @@ pub(crate) fn decode_content_block(
                         .map_err(MessagesCodecError::InvalidToolCall)?,
                 ));
             }
-            if caller.is_some() {
+            if caller.is_some() || toolset.is_some() {
                 parts.push(ContentPart::ProviderOpaque(retain_native_block(
                     block, scope, model,
                 )?));

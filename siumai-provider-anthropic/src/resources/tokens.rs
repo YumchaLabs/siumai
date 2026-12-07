@@ -11,6 +11,7 @@ use siumai_providers_compat::anthropic_compatible::MessagesRequestPolicy;
 use siumai_transport::{ReplaySafety, RequestBody};
 
 use crate::AnthropicTokenCountOptions;
+use crate::projection::validate_toolset_betas;
 use crate::request_policy::AnthropicRequestPolicy;
 
 use super::NativeRuntime;
@@ -59,7 +60,13 @@ impl AnthropicTokens {
         })?;
         let mut engine_options = options.to_engine();
         let requirements = AnthropicRequestPolicy.prepare(&model, &request, &mut engine_options)?;
-        let protocol_options = options.to_protocol();
+        let mut protocol_options = options.to_protocol();
+        if let Some(thinking) = engine_options.thinking() {
+            protocol_options = protocol_options.with_thinking(thinking);
+        }
+        if let Some(effort) = engine_options.output_effort() {
+            protocol_options = protocol_options.with_output_effort(effort);
+        }
         let body = encode_count_tokens_request_for_scope_with_resolver_and_rules(
             &self.runtime.scope,
             &model,
@@ -69,6 +76,7 @@ impl AnthropicTokens {
             &MessagesEncodingRules::native(),
         )
         .map_err(Error::from)?;
+        validate_toolset_betas(&body, self.runtime.beta_features.iter().map(String::as_str))?;
         let beta_features = requirements.beta_features().collect::<Vec<_>>();
         execute_json(
             &self.runtime,
