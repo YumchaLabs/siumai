@@ -55,7 +55,7 @@ pub use media::{AzureOpenAiImageModel, AzureOpenAiSpeechModel, AzureOpenAiTransc
 pub struct AzureOpenAiProvider {
     inner: OpenAiCompatibleProvider,
     fixed_deployment: Option<String>,
-    legacy_ga: bool,
+    supports_speech: bool,
     embedding_scope: Arc<ProviderScope>,
     image_scope: Arc<ProviderScope>,
     speech_scope: Arc<ProviderScope>,
@@ -167,7 +167,7 @@ impl AzureOpenAiProvider {
             }),
         )
         .expect("Azure OpenAI family scopes share one provider identity");
-        if self.legacy_ga {
+        if !self.supports_speech {
             return registration;
         }
         let speech = self.clone();
@@ -261,7 +261,7 @@ impl SpeechModelProvider for AzureOpenAiProvider {
 
     fn speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         self.validate_deployment(&model)?;
-        if self.legacy_ga {
+        if !self.supports_speech {
             return Err(ModelLookupError::UnsupportedFamily {
                 provider: self.provider_id().clone(),
                 family: ModelFamily::Speech,
@@ -332,10 +332,7 @@ impl AzureOpenAiProviderBuilder {
         let patch = CredentialPatch::new().try_insert(HeaderName::from_static("api-key"), key)?;
         let (url, fixed_deployment) = azure_base_url(endpoint.expose_secret())?;
         let endpoint = EndpointConfig::public_or_loopback(url.as_str())?;
-        let legacy_ga = fixed_deployment.is_some()
-            && url
-                .query_pairs()
-                .any(|(name, value)| name == "api-version" && value == LEGACY_API_VERSION);
+        let supports_speech = fixed_deployment.is_none() || deployment_supports_speech(&url);
         let profile = if fixed_deployment.is_some() {
             instance_profile(
                 "azure-openai",
@@ -368,13 +365,22 @@ impl AzureOpenAiProviderBuilder {
         Ok(AzureOpenAiProvider {
             inner,
             fixed_deployment,
-            legacy_ga,
+            supports_speech,
             embedding_scope,
             image_scope,
             speech_scope,
             transcription_scope,
         })
     }
+}
+
+fn deployment_supports_speech(url: &Url) -> bool {
+    let mut versions = url.query_pairs().filter(|(name, _)| name == "api-version");
+    // See the deployment-scoped speech quickstart linked in this module's docs.
+    versions
+        .next()
+        .is_some_and(|(_, version)| version == "2025-04-01-preview")
+        && versions.next().is_none()
 }
 
 fn azure_base_url(endpoint: &str) -> Result<(Url, Option<String>), PresetConfigError> {

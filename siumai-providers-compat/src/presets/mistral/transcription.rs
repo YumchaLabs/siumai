@@ -22,7 +22,7 @@ const TARGET: &str = "audio/transcriptions";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MistralTranscriptionOptions {
-    /// Request timing for transcript segments.
+    /// Request timing for transcript segments. Omit the explicit language when enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_timestamps: Option<bool>,
 }
@@ -73,6 +73,11 @@ impl TranscriptionModel for MistralTranscriptionModel {
             let call = call.resolve_deadline().map_err(Error::from)?;
             let options: MistralTranscriptionOptions = self.0.typed_options(&call)?;
             self.limits().validate(&request)?;
+            if request.language().is_some() && options.segment_timestamps == Some(true) {
+                return Err(Error::invalid_input(
+                    "Mistral transcription cannot combine an explicit language with segment timestamps",
+                ));
+            }
             let mut parts = vec![audio_file(&request)?];
             let fields = [
                 ("model", Some(self.model_id().as_str())),

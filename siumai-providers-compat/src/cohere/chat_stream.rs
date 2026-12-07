@@ -1,6 +1,6 @@
 //! Incremental Cohere v2 Chat SSE decoding.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -11,6 +11,7 @@ use siumai_core::{
 };
 use siumai_transport::framing::SseEvent;
 
+use super::chat_limits::{CitationBudget, validate_tool_plan};
 use super::chat_wire::{
     WireCitation, WireToolCall, build_response, decode_usage, protocol, termination,
 };
@@ -94,6 +95,10 @@ pub(super) struct ChatStreamDecoder {
     calls: BTreeMap<usize, ToolCall>,
     tool_ids: BTreeSet<String>,
     citations: BTreeMap<usize, Block<Vec<Citation>>>,
+    active_content: ActiveBlocks,
+    active_tools: ActiveBlocks,
+    active_citations: ActiveBlocks,
+    citation_budget: CitationBudget,
     tool_plan: Option<String>,
 }
 
@@ -110,6 +115,10 @@ impl ChatStreamDecoder {
             calls: BTreeMap::new(),
             tool_ids: BTreeSet::new(),
             citations: BTreeMap::new(),
+            active_content: ActiveBlocks::default(),
+            active_tools: ActiveBlocks::default(),
+            active_citations: ActiveBlocks::default(),
+            citation_budget: CitationBudget::default(),
             tool_plan: None,
         }
     }
@@ -186,6 +195,7 @@ impl ChatStreamDecoder {
             .unwrap_or_default()
             .to_owned();
         let index = start_index(&self.content, index)?;
+        self.active_content.insert(index);
         let id = format!("content-{index}");
         let mut events = vec![kind.start(id.clone())];
         if !text.is_empty() {
@@ -197,7 +207,7 @@ impl ChatStreamDecoder {
     }
 
     fn delta_content(&mut self, index: Option<usize>, wire: &Value) -> Result<Vec<Event>, Error> {
-        let index = active_index(&self.content, index)?;
+        let index = self.active_content.resolve(index)?;
         let block = &mut active_block(&mut self.content, index)?.value;
         let content = required_value(wire, "/delta/message/content")?;
         let delta = content
@@ -215,14 +225,22 @@ impl ChatStreamDecoder {
     }
 
     fn end_content(&mut self, index: Option<usize>) -> Result<Vec<Event>, Error> {
-        let index = active_index(&self.content, index)?;
+        let index = self.active_content.resolve(index)?;
         let block = active_block(&mut self.content, index)?;
         block.ended = true;
+        self.active_content.remove(index);
         Ok(vec![block.value.kind.end(format!("content-{index}"))])
     }
 
     fn delta_plan(&mut self, wire: &Value) -> Result<Vec<Event>, Error> {
         let delta = required_string(wire, "/delta/message/tool_plan")?;
+        let total_bytes = self
+            .tool_plan
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(delta.len());
+        validate_tool_plan(total_bytes)
+            .map_err(|reason| Error::new(ErrorKind::ResponseLimit, reason))?;
         let mut events = Vec::new();
         if self.tool_plan.is_none() {
             events.push(Event::ReasoningStart {
@@ -250,6 +268,7 @@ impl ChatStreamDecoder {
         let arguments = call.function.arguments.as_deref().unwrap_or_default();
         check_arguments_len(arguments.len())?;
         let index = start_index(&self.tools, index)?;
+        self.active_tools.insert(index);
         let mut events = vec![Event::ToolInputStart {
             id: call.id.clone(),
             name: call.function.name.clone(),
@@ -266,7 +285,7 @@ impl ChatStreamDecoder {
     }
 
     fn delta_tool(&mut self, index: Option<usize>, wire: &Value) -> Result<Vec<Event>, Error> {
-        let index = active_index(&self.tools, index)?;
+        let index = self.active_tools.resolve(index)?;
         let call = &mut active_block(&mut self.tools, index)?.value;
         let delta = required_string(wire, "/delta/message/tool_calls/function/arguments")?;
         let arguments = call.function.arguments.get_or_insert_with(String::new);
@@ -279,7 +298,7 @@ impl ChatStreamDecoder {
     }
 
     fn end_tool(&mut self, index: Option<usize>) -> Result<Vec<Event>, Error> {
-        let index = active_index(&self.tools, index)?;
+        let index = self.active_tools.resolve(index)?;
         let block = active_block(&mut self.tools, index)?;
         let pending = WireToolCall {
             id: block.value.id.clone(),
@@ -291,6 +310,7 @@ impl ChatStreamDecoder {
         };
         let call = pending.into_call()?;
         block.ended = true;
+        self.active_tools.remove(index);
         self.calls.insert(index, call.clone());
         Ok(vec![Event::ToolCall(call)])
     }
@@ -302,19 +322,26 @@ impl ChatStreamDecoder {
             None | Some(Value::Null) => {}
             Some(Value::Array(values)) => {
                 for value in values {
-                    citations.extend(decode_value::<WireCitation>(value)?.into_citations());
+                    citations.extend(
+                        decode_value::<WireCitation>(value)?
+                            .into_citations(&mut self.citation_budget)?,
+                    );
                 }
             }
-            Some(value) => citations.extend(decode_value::<WireCitation>(value)?.into_citations()),
+            Some(value) => citations.extend(
+                decode_value::<WireCitation>(value)?.into_citations(&mut self.citation_budget)?,
+            ),
         }
+        self.active_citations.insert(index);
         self.citations.insert(index, Block::new(citations));
         Ok(Vec::new())
     }
 
     fn end_citation(&mut self, index: Option<usize>) -> Result<Vec<Event>, Error> {
-        let index = active_index(&self.citations, index)?;
+        let index = self.active_citations.resolve(index)?;
         let block = active_block(&mut self.citations, index)?;
         block.ended = true;
+        self.active_citations.remove(index);
         Ok(block.value.iter().cloned().map(Event::Citation).collect())
     }
 
@@ -353,9 +380,9 @@ impl ChatStreamDecoder {
             LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens)
         );
         if !truncated
-            && (self.content.values().any(|block| !block.ended)
-                || self.tools.values().any(|block| !block.ended)
-                || self.citations.values().any(|block| !block.ended))
+            && (!self.active_content.indices.is_empty()
+                || !self.active_tools.indices.is_empty()
+                || !self.active_citations.indices.is_empty())
         {
             return Err(protocol("Cohere Chat SSE completed with unfinished blocks"));
         }
@@ -432,24 +459,38 @@ fn start_index<T>(
     Ok(index)
 }
 
-fn active_index<T>(
-    blocks: &BTreeMap<usize, Block<T>>,
-    index: Option<usize>,
-) -> Result<usize, Error> {
-    if let Some(index) = index {
-        return Ok(index);
+// A dense set gives indexless events constant-time access even after many blocks have closed.
+#[derive(Default)]
+struct ActiveBlocks {
+    indices: Vec<usize>,
+    positions: HashMap<usize, usize>,
+}
+
+impl ActiveBlocks {
+    fn insert(&mut self, index: usize) {
+        self.positions.insert(index, self.indices.len());
+        self.indices.push(index);
     }
-    // Some documented single-block streams omit indices. Resolve that case only
-    // when there is exactly one open block of the relevant event family.
-    let mut active = blocks
-        .iter()
-        .filter(|(_, block)| !block.ended)
-        .map(|(index, _)| *index);
-    match (active.next(), active.next()) {
-        (Some(index), None) => Ok(index),
-        _ => Err(protocol(
-            "Cohere Chat SSE omitted an unambiguous active block index",
-        )),
+
+    fn remove(&mut self, index: usize) {
+        if let Some(position) = self.positions.remove(&index) {
+            self.indices.swap_remove(position);
+            if let Some(swapped) = self.indices.get(position)
+                && let Some(previous) = self.positions.get_mut(swapped)
+            {
+                *previous = position;
+            }
+        }
+    }
+
+    fn resolve(&self, index: Option<usize>) -> Result<usize, Error> {
+        match (index, self.indices.as_slice()) {
+            (Some(index), _) => Ok(index),
+            (None, [index]) => Ok(*index),
+            _ => Err(protocol(
+                "Cohere Chat SSE omitted an unambiguous active block index",
+            )),
+        }
     }
 }
 
@@ -489,5 +530,41 @@ fn check_arguments_len(bytes: usize) -> Result<(), Error> {
         ))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use siumai_transport::{TransportLimits, framing::SseDecoder};
+
+    #[test]
+    fn sequential_indexless_events_resolve_only_open_blocks() {
+        let mut framing = SseDecoder::new(&TransportLimits::default());
+        let mut decoder =
+            ChatStreamDecoder::new(ModelId::new("future-command").unwrap(), Default::default());
+        let mut decode = |event: Value| {
+            let frames = framing
+                .push(format!("data: {event}\n\n").as_bytes())
+                .unwrap();
+            decoder.decode(&frames[0]).unwrap()
+        };
+        decode(json!({"type":"message-start"}));
+        for index in 0..32 {
+            decode(json!({"type":"content-start","delta":{"message":{"content":{"type":"text"}}}}));
+            let events = decode(
+                json!({"type":"content-delta","delta":{"message":{"content":{"text":"a"}}}}),
+            );
+            assert!(
+                matches!(events.as_slice(), [Event::TextDelta { id, delta }] if id == &format!("content-{index}") && delta == "a")
+            );
+            decode(json!({"type":"content-end"}));
+        }
+        let events = decode(json!({"type":"message-end","delta":{"finish_reason":"COMPLETE"}}));
+        assert!(
+            matches!(events.as_slice(), [Event::Terminal(StreamTerminal::Completed { response })]
+            if response.output_text().as_deref() == Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        );
     }
 }

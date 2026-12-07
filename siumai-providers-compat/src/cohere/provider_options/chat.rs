@@ -5,9 +5,11 @@ use std::{collections::BTreeMap, fmt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{
-    LanguageResponse, MessageAnnotationTarget, ModelFamily, ProviderOptionError,
-    TypedProviderAnnotation, TypedProviderOptions,
+    LanguageResponse, MessageAnnotationTarget, ModelFamily, ProviderAnnotationError,
+    ProviderOptionError, TypedProviderAnnotation, TypedProviderOptions,
 };
+
+use super::super::chat_limits::{validate_output_schema, validate_tool_plan};
 
 /// Native thinking configuration. An omitted budget leaves the limit to Cohere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,12 +189,9 @@ impl TypedProviderOptions for CohereChatOptions {
         if let Some(CohereResponseFormat::JsonObject {
             json_schema: Some(schema),
         }) = &self.response_format
-            && schema.get("type").and_then(Value::as_str) != Some("object")
         {
-            return Err(rejected(
-                "responseFormat.json_schema",
-                "must have an object root",
-            ));
+            validate_output_schema(schema)
+                .map_err(|reason| rejected("responseFormat.json_schema", reason))?;
         }
         Ok(())
     }
@@ -208,7 +207,7 @@ fn rejected(path: &str, reason: &str) -> ProviderOptionError {
 /// Cohere's native assistant `tool_plan`, distinct from `thinking` content.
 ///
 /// Use this annotation on an assistant message to retain an explicit tool plan
-/// in conversation history. Generated plans are also available through
+/// in conversation history with the tool calls it describes. Generated plans are also available through
 /// [`Self::from_response`] and are streamed as reasoning deltas.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -248,4 +247,13 @@ impl TypedProviderAnnotation for CohereToolPlan {
 
     const NAMESPACE: &'static str = "cohere";
     const API_MODE: Option<&'static str> = Some(super::super::profile::CHAT_API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderAnnotationError> {
+        validate_tool_plan(self.tool_plan.len()).map_err(|reason| {
+            ProviderAnnotationError::Rejected {
+                path: "tool_plan".to_owned(),
+                reason: reason.to_owned(),
+            }
+        })
+    }
 }
