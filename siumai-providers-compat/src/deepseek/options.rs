@@ -1,11 +1,17 @@
 //! DeepSeek-owned language-model options.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
+use siumai_protocol_anthropic::messages::API_MODE_ID as MESSAGES_API_MODE_ID;
+pub use siumai_protocol_anthropic::messages::OutputEffort as DeepSeekMessagesEffort;
 use siumai_protocol_openai::chat_completions::API_MODE_ID as CHAT_API_MODE_ID;
 use siumai_protocol_openai::responses::API_MODE_ID as RESPONSES_API_MODE_ID;
 
-use crate::internal::language_codec::{rejected, validate_top_logprobs, validate_user};
+use crate::internal::language_codec::{
+    blank_or_control, rejected, validate_top_logprobs, validate_user,
+};
 
 /// DeepSeek thinking mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,13 +45,27 @@ impl DeepSeekThinkingConfig {
 /// DeepSeek reasoning effort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum DeepSeekReasoningEffort {
+    None,
+    Low,
     High,
     Max,
 }
 
+impl DeepSeekReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// Provider-owned options for DeepSeek Chat Completions.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct DeepSeekChatOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,6 +78,26 @@ pub struct DeepSeekChatOptions {
     /// own endpoint selection and recursive schema validation before this option can be emitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict_tools: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_logprobs: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+}
+
+impl fmt::Debug for DeepSeekChatOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeepSeekChatOptions")
+            .field("thinking", &self.thinking)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("strict_tools", &self.strict_tools)
+            .field("logprobs", &self.logprobs)
+            .field("top_logprobs", &self.top_logprobs)
+            .field("user_id", &self.user_id.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl DeepSeekChatOptions {
@@ -66,6 +106,9 @@ impl DeepSeekChatOptions {
             thinking: None,
             reasoning_effort: None,
             strict_tools: None,
+            logprobs: None,
+            top_logprobs: None,
+            user_id: None,
         }
     }
 
@@ -91,6 +134,21 @@ impl DeepSeekChatOptions {
         self.strict_tools = Some(enabled);
         self
     }
+
+    pub const fn with_logprobs(mut self, enabled: bool) -> Self {
+        self.logprobs = Some(enabled);
+        self
+    }
+
+    pub const fn with_top_logprobs(mut self, count: u8) -> Self {
+        self.top_logprobs = Some(count);
+        self
+    }
+
+    pub fn with_user_id(mut self, id: impl Into<String>) -> Self {
+        self.user_id = Some(id.into());
+        self
+    }
 }
 
 impl TypedProviderOptions for DeepSeekChatOptions {
@@ -99,14 +157,84 @@ impl TypedProviderOptions for DeepSeekChatOptions {
     const API_MODE: Option<&'static str> = Some(CHAT_API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
-        if self
-            .thinking
-            .is_some_and(|thinking| thinking.kind == DeepSeekThinkingType::Disabled)
-            && self.reasoning_effort.is_some()
+        if let (Some(thinking), Some(effort)) = (self.thinking, self.reasoning_effort)
+            && (thinking.kind == DeepSeekThinkingType::Disabled)
+                != (effort == DeepSeekReasoningEffort::None)
         {
             return Err(rejected(
                 "reasoning_effort",
-                "reasoning effort cannot be set when thinking is disabled",
+                "conflicts with the selected thinking mode",
+            ));
+        }
+        validate_top_logprobs(
+            self.top_logprobs.map(u32::from),
+            20,
+            "must be between zero and 20",
+        )?;
+        if self.top_logprobs.is_some() && self.logprobs != Some(true) {
+            return Err(rejected("top_logprobs", "requires logprobs=true"));
+        }
+        if self
+            .user_id
+            .as_deref()
+            .is_some_and(|id| id.len() > 512 || blank_or_control(id))
+        {
+            return Err(rejected(
+                "user_id",
+                "must be non-empty, at most 512 UTF-8 bytes, and contain no control characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Thinking controls for DeepSeek's Anthropic-compatible Messages API.
+/// DeepSeek treats `adaptive` as enabled and does not use a thinking-token budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum DeepSeekMessagesThinking {
+    Adaptive,
+    Disabled,
+}
+
+/// Provider-owned controls for DeepSeek Messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepSeekMessagesOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<DeepSeekMessagesThinking>,
+    /// Encoded as `output_config.effort` on a Messages request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_effort: Option<DeepSeekMessagesEffort>,
+}
+
+impl DeepSeekMessagesOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub const fn with_thinking(mut self, thinking: DeepSeekMessagesThinking) -> Self {
+        self.thinking = Some(thinking);
+        self
+    }
+
+    pub const fn with_output_effort(mut self, effort: DeepSeekMessagesEffort) -> Self {
+        self.output_effort = Some(effort);
+        self
+    }
+}
+
+impl TypedProviderOptions for DeepSeekMessagesOptions {
+    const NAMESPACE: &'static str = "deepseek";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+    const API_MODE: Option<&'static str> = Some(MESSAGES_API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        if self.thinking == Some(DeepSeekMessagesThinking::Disabled) && self.output_effort.is_some()
+        {
+            return Err(rejected(
+                "output_effort",
+                "cannot be set when thinking is disabled",
             ));
         }
         Ok(())
@@ -114,10 +242,10 @@ impl TypedProviderOptions for DeepSeekChatOptions {
 }
 
 /// Provider-owned options for DeepSeek's Responses API.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "snake_case")]
 pub struct DeepSeekResponsesOptions {
-    /// DeepSeek currently documents `high` and `max` for Responses reasoning effort.
+    /// Controls thinking through `reasoning.effort`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<DeepSeekReasoningEffort>,
     /// Number of most likely tokens returned at each output token position.
@@ -129,6 +257,18 @@ pub struct DeepSeekResponsesOptions {
     /// Provider-executed tools supported by DeepSeek Responses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_tools: Vec<DeepSeekResponsesTool>,
+}
+
+impl fmt::Debug for DeepSeekResponsesOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeepSeekResponsesOptions")
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("top_logprobs", &self.top_logprobs)
+            .field("user", &self.user.as_ref().map(|_| "[REDACTED]"))
+            .field("native_tools", &self.native_tools)
+            .finish()
+    }
 }
 
 /// Provider-executed tools documented by DeepSeek Responses.
@@ -203,6 +343,9 @@ impl TypedProviderOptions for DeepSeekResponsesOptions {
             "must be between zero and 20",
         )?;
         validate_user(self.user.as_deref())?;
+        if self.user.as_ref().is_some_and(|user| user.len() > 512) {
+            return Err(rejected("user", "must not exceed 512 UTF-8 bytes"));
+        }
         let unique = self
             .native_tools
             .iter()

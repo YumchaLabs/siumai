@@ -22,11 +22,11 @@ pub use files::{
     MinimaxFileIdError, MinimaxFileList, MinimaxFileListPurpose, MinimaxFileUpload,
     MinimaxFileUploadPurpose, MinimaxFiles,
 };
-pub(super) use image::MAX_IMAGE_COUNT;
+pub(super) use image::{MAX_H3_IMAGE_COUNT, MAX_IMAGE_COUNT};
 pub use image::{
-    MinimaxImageAspectRatio, MinimaxImageDimensions, MinimaxImageGeneration, MinimaxImageMetadata,
-    MinimaxImageRequest, MinimaxImageResponseFormat, MinimaxImageSize,
-    MinimaxImageSubjectReference, MinimaxImages,
+    MinimaxImageArea, MinimaxImageAspectRatio, MinimaxImageDimensions, MinimaxImageGeneration,
+    MinimaxImageMetadata, MinimaxImageOutputFormat, MinimaxImageRequest,
+    MinimaxImageResponseFormat, MinimaxImageSize, MinimaxImageSubjectReference, MinimaxImages,
 };
 pub use music::{
     MinimaxMusic, MinimaxMusicAudioFormat, MinimaxMusicAudioSetting, MinimaxMusicBitrate,

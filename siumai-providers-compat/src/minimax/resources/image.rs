@@ -10,7 +10,7 @@ use siumai_core::{CallOptions, Error};
 
 #[cfg(test)]
 use crate::minimax::models::image::IMAGE_01;
-use crate::minimax::models::image::IMAGE_01_LIVE;
+use crate::minimax::models::image::{IMAGE_01_LIVE, is_h3_image};
 
 use super::common::{
     BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
@@ -20,6 +20,9 @@ use super::validation::{
 };
 
 const IMAGE_GENERATION_TARGET: &str = "v1/image_generation";
+const H3_IMAGE_GENERATION_TARGET: &str = "v1/images/generations";
+pub(in crate::minimax) const MAX_H3_IMAGE_COUNT: u8 = 10;
+const MAX_H3_PROMPT_CHARACTERS: usize = 32_000;
 const MAX_PROMPT_CHARACTERS: usize = 1_500;
 pub(in crate::minimax) const MAX_IMAGE_COUNT: u8 = 9;
 
@@ -69,6 +72,21 @@ impl MinimaxImageDimensions {
         Ok(Self { width, height })
     }
 
+    /// Create exact H3 Image dimensions with the documented area and aspect-ratio bounds.
+    pub fn new_h3(width: u16, height: u16) -> Result<Self, Error> {
+        let width_px = u64::from(width);
+        let height_px = u64::from(height);
+        if !(655_360..=20_000_000).contains(&(width_px * height_px))
+            || width_px > height_px * 3
+            || height_px > width_px * 3
+        {
+            return Err(invalid_input(
+                "MiniMax H3 Image requires 655360 to 20000000 pixels and an aspect ratio between 1:3 and 3:1",
+            ));
+        }
+        Ok(Self { width, height })
+    }
+
     pub const fn width(self) -> u16 {
         self.width
     }
@@ -103,6 +121,36 @@ impl MinimaxImageResponseFormat {
             Self::Base64 => "base64",
         }
     }
+}
+
+/// Target pixel area for MiniMax H3 Image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum MinimaxImageArea {
+    #[serde(rename = "1K")]
+    K1,
+    #[serde(rename = "2K")]
+    K2,
+    #[serde(rename = "4K")]
+    K4,
+}
+
+impl MinimaxImageArea {
+    const fn pixels(self) -> u64 {
+        match self {
+            Self::K1 => 1024 * 1024,
+            Self::K2 => 2048 * 2048,
+            Self::K4 => 4096 * 4096,
+        }
+    }
+}
+
+/// Encoded image format for the H3 Image endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MinimaxImageOutputFormat {
+    Png,
+    Jpeg,
+    Webp,
 }
 
 /// A character reference for MiniMax image-to-image generation.
@@ -158,7 +206,12 @@ enum MinimaxImageSubjectType {
 pub struct MinimaxImageRequest {
     model: String,
     prompt: String,
+    h3: bool,
     size: Option<MinimaxImageSize>,
+    area: Option<MinimaxImageArea>,
+    disable_prompt_enhanced: Option<bool>,
+    output_format: Option<MinimaxImageOutputFormat>,
+    output_compression: Option<u8>,
     response_format: MinimaxImageResponseFormat,
     seed: Option<i64>,
     count: u8,
@@ -168,10 +221,26 @@ pub struct MinimaxImageRequest {
 
 impl MinimaxImageRequest {
     pub fn new(model: impl Into<String>, prompt: impl Into<String>) -> Result<Self, Error> {
+        let model = model.into();
+        let h3 = is_h3_image(&model);
+        Self::for_api(model, prompt.into(), h3)
+    }
+
+    /// Select the H3 Image endpoint explicitly for a caller-supplied model identifier.
+    pub fn new_h3(model: impl Into<String>, prompt: impl Into<String>) -> Result<Self, Error> {
+        Self::for_api(model.into(), prompt.into(), true)
+    }
+
+    fn for_api(model: String, prompt: String, h3: bool) -> Result<Self, Error> {
         let request = Self {
-            model: model.into(),
-            prompt: prompt.into(),
+            model,
+            prompt,
+            h3,
             size: None,
+            area: None,
+            disable_prompt_enhanced: None,
+            output_format: None,
+            output_compression: None,
             response_format: MinimaxImageResponseFormat::default(),
             seed: None,
             count: 1,
@@ -196,6 +265,32 @@ impl MinimaxImageRequest {
         self.with_size(MinimaxImageSize::Dimensions(dimensions))
     }
 
+    pub const fn with_area(mut self, area: MinimaxImageArea) -> Self {
+        self.area = Some(area);
+        self
+    }
+
+    pub const fn with_disable_prompt_enhanced(mut self, disabled: bool) -> Self {
+        self.disable_prompt_enhanced = Some(disabled);
+        self
+    }
+
+    pub const fn with_output_format(mut self, format: MinimaxImageOutputFormat) -> Self {
+        self.output_format = Some(format);
+        self
+    }
+
+    /// Set the H3 Image compression value from 0 through 100. MiniMax ignores it for PNG.
+    pub fn with_output_compression(mut self, compression: u8) -> Result<Self, Error> {
+        if compression > 100 {
+            return Err(invalid_input(
+                "MiniMax image output compression must be between zero and 100",
+            ));
+        }
+        self.output_compression = Some(compression);
+        Ok(self)
+    }
+
     pub fn with_response_format(mut self, response_format: MinimaxImageResponseFormat) -> Self {
         self.response_format = response_format;
         self
@@ -207,7 +302,7 @@ impl MinimaxImageRequest {
     }
 
     pub fn with_count(mut self, count: u8) -> Result<Self, Error> {
-        validate_count(count)?;
+        validate_count(count, self.h3)?;
         self.count = count;
         Ok(self)
     }
@@ -256,6 +351,21 @@ impl MinimaxImageRequest {
 
     fn validate(&self) -> Result<(), Error> {
         self.validate_basics()?;
+        if self.h3 {
+            return self.validate_h3();
+        }
+        if self.area.is_some()
+            || self.disable_prompt_enhanced.is_some()
+            || self.output_format.is_some()
+            || self.output_compression.is_some()
+        {
+            return Err(invalid_input(
+                "MiniMax H3 Image options require the H3 Image API",
+            ));
+        }
+        if let Some(MinimaxImageSize::Dimensions(dimensions)) = self.size {
+            MinimaxImageDimensions::new(dimensions.width(), dimensions.height())?;
+        }
         if self.model == IMAGE_01_LIVE && self.subject_references.is_empty() {
             return Err(invalid_input(
                 "MiniMax image-01-live requires a subject reference",
@@ -266,12 +376,84 @@ impl MinimaxImageRequest {
 
     fn validate_basics(&self) -> Result<(), Error> {
         validate_non_empty(&self.model, "MiniMax image model must not be empty")?;
-        validate_character_count(
-            &self.prompt,
-            1..=MAX_PROMPT_CHARACTERS,
-            "MiniMax image prompt must contain between 1 and 1500 characters",
-        )?;
-        validate_count(self.count)
+        if self.h3 {
+            validate_character_count(
+                self.prompt.trim(),
+                1..=MAX_H3_PROMPT_CHARACTERS,
+                "MiniMax H3 Image prompt must contain between 1 and 32000 characters",
+            )?;
+        } else {
+            validate_character_count(
+                &self.prompt,
+                1..=MAX_PROMPT_CHARACTERS,
+                "MiniMax image prompt must contain between 1 and 1500 characters",
+            )?;
+        }
+        validate_count(self.count, self.h3)
+    }
+
+    fn validate_h3(&self) -> Result<(), Error> {
+        if self.seed.is_some() || self.prompt_optimizer || !self.subject_references.is_empty() {
+            return Err(invalid_input(
+                "MiniMax H3 text-to-image does not accept legacy seed, prompt_optimizer, or subject_reference",
+            ));
+        }
+        if self.disable_prompt_enhanced == Some(true) && self.size.is_none() {
+            return Err(invalid_input(
+                "MiniMax H3 Image requires explicit dimensions or aspect ratio when prompt enhancement is disabled",
+            ));
+        }
+        let pixels = match self.size {
+            Some(MinimaxImageSize::Dimensions(dimensions)) => {
+                if self.area.is_some() {
+                    return Err(invalid_input(
+                        "MiniMax H3 Image size and area are mutually exclusive",
+                    ));
+                }
+                MinimaxImageDimensions::new_h3(dimensions.width(), dimensions.height())?;
+                u64::from(dimensions.width()) * u64::from(dimensions.height())
+            }
+            _ => self.area.unwrap_or(MinimaxImageArea::K4).pixels(),
+        };
+        if self.response_format == MinimaxImageResponseFormat::Base64 {
+            let limit = if self.output_format == Some(MinimaxImageOutputFormat::Png) {
+                20_000_000
+            } else {
+                80_000_000
+            };
+            if pixels * u64::from(self.count) > limit {
+                return Err(invalid_input(
+                    "MiniMax H3 Image total base64 output area exceeds the format limit",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn h3_wire(&self) -> H3ImageRequestWire<'_> {
+        let (aspect_ratio, size) = match self.size {
+            Some(MinimaxImageSize::AspectRatio(ratio)) => (Some(ratio.as_str()), None),
+            Some(MinimaxImageSize::Dimensions(dimensions)) => (
+                None,
+                Some(format!("{}x{}", dimensions.width(), dimensions.height())),
+            ),
+            None => (None, None),
+        };
+        H3ImageRequestWire {
+            model: &self.model,
+            prompt: &self.prompt,
+            aspect_ratio,
+            size,
+            area: self.area,
+            disable_prompt_enhanced: self.disable_prompt_enhanced,
+            output_format: self.output_format,
+            output_compression: self.output_compression,
+            response_format: match self.response_format {
+                MinimaxImageResponseFormat::Url => "url",
+                MinimaxImageResponseFormat::Base64 => "b64_json",
+            },
+            count: self.count,
+        }
     }
 
     fn wire(&self) -> ImageRequestWire<'_> {
@@ -304,6 +486,10 @@ impl fmt::Debug for MinimaxImageRequest {
             .field("model", &self.model)
             .field("prompt_characters", &self.prompt.chars().count())
             .field("size", &self.size)
+            .field("area", &self.area)
+            .field("disable_prompt_enhanced", &self.disable_prompt_enhanced)
+            .field("output_format", &self.output_format)
+            .field("output_compression", &self.output_compression)
             .field("response_format", &self.response_format)
             .field("seed", &self.seed)
             .field("count", &self.count)
@@ -331,6 +517,27 @@ struct ImageRequestWire<'a> {
     #[serde(rename = "n")]
     count: u8,
     prompt_optimizer: bool,
+}
+
+#[derive(Serialize)]
+struct H3ImageRequestWire<'a> {
+    model: &'a str,
+    prompt: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aspect_ratio: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    area: Option<MinimaxImageArea>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disable_prompt_enhanced: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_format: Option<MinimaxImageOutputFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_compression: Option<u8>,
+    response_format: &'static str,
+    #[serde(rename = "n")]
+    count: u8,
 }
 
 /// Counts reported for a MiniMax image-generation response.
@@ -385,6 +592,8 @@ impl MinimaxImageGeneration {
         &self.extra
     }
 
+    /// Additional response data. H3 Image stores per-item metadata (including errors)
+    /// under `items` in original response order, without duplicating image payloads.
     pub fn data_extra(&self) -> &BTreeMap<String, Value> {
         &self.data_extra
     }
@@ -438,6 +647,14 @@ impl MinimaxImages {
     ) -> Result<MinimaxImageGeneration, Error> {
         request.validate()?;
         let expected_format = request.response_format;
+        if request.h3 {
+            let body = json_body(&request.h3_wire(), "MiniMax H3 Image request is invalid")?;
+            let response: H3ImageResponseEnvelope = self
+                .runtime
+                .post_json(target(H3_IMAGE_GENERATION_TARGET)?, body, options)
+                .await?;
+            return response.into_generation(expected_format, request.count);
+        }
         let body = json_body(&request.wire(), "MiniMax image request is invalid")?;
         let response: ImageResponseEnvelope = self
             .runtime
@@ -453,6 +670,90 @@ impl fmt::Debug for MinimaxImages {
             .debug_struct("MinimaxImages")
             .field("runtime", &"shared")
             .finish()
+    }
+}
+
+#[derive(Deserialize)]
+struct H3ImageResponseEnvelope {
+    data: Vec<H3ImageDataWire>,
+    request_id: Option<String>,
+    base_resp: Option<BaseResponse>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+native_responses!(false; H3ImageResponseEnvelope);
+
+#[derive(Deserialize)]
+struct H3ImageDataWire {
+    url: Option<String>,
+    b64_json: Option<String>,
+    error: Option<serde_json::Map<String, Value>>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+impl H3ImageResponseEnvelope {
+    fn into_generation(
+        self,
+        format: MinimaxImageResponseFormat,
+        requested_count: u8,
+    ) -> Result<MinimaxImageGeneration, Error> {
+        if self.data.len() != usize::from(requested_count) {
+            return Err(protocol_violation(
+                "MiniMax H3 Image response count did not match the request",
+            ));
+        }
+        let mut urls = Vec::new();
+        let mut base64_images = Vec::new();
+        let mut items = Vec::with_capacity(self.data.len());
+        let mut failed_count = 0;
+        for item in self.data {
+            let H3ImageDataWire {
+                url,
+                b64_json,
+                error,
+                mut extra,
+            } = item;
+            match (error, url, b64_json) {
+                (Some(error), None, None) => {
+                    failed_count += 1;
+                    extra.insert("error".to_string(), Value::Object(error));
+                }
+                (None, Some(url), None)
+                    if format == MinimaxImageResponseFormat::Url && !url.trim().is_empty() =>
+                {
+                    urls.push(url)
+                }
+                (None, None, Some(image))
+                    if format == MinimaxImageResponseFormat::Base64 && !image.is_empty() =>
+                {
+                    base64_images.push(image)
+                }
+                _ => {
+                    return Err(protocol_violation(
+                        "MiniMax H3 Image returned an invalid image or unexpected representation",
+                    ));
+                }
+            }
+            items.push(Value::Object(extra));
+        }
+        if failed_count == u32::from(requested_count) {
+            return Err(protocol_violation(
+                "MiniMax H3 Image returned HTTP success without any successful images",
+            ));
+        }
+        Ok(MinimaxImageGeneration {
+            id: self.request_id,
+            urls,
+            base64_images,
+            metadata: MinimaxImageMetadata {
+                success_count: Some(u32::from(requested_count) - failed_count),
+                failed_count: Some(failed_count),
+            },
+            extra: self.extra,
+            data_extra: BTreeMap::from([("items".to_string(), Value::Array(items))]),
+        })
     }
 }
 
@@ -563,9 +864,18 @@ fn validate_dimension(value: u16) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_count(count: u8) -> Result<(), Error> {
-    if !(1..=MAX_IMAGE_COUNT).contains(&count) {
-        return Err(invalid_input("MiniMax image count must be between 1 and 9"));
+fn validate_count(count: u8, h3: bool) -> Result<(), Error> {
+    let maximum = if h3 {
+        MAX_H3_IMAGE_COUNT
+    } else {
+        MAX_IMAGE_COUNT
+    };
+    if !(1..=maximum).contains(&count) {
+        return Err(invalid_input(if h3 {
+            "MiniMax H3 Image count must be between 1 and 10"
+        } else {
+            "MiniMax image count must be between 1 and 9"
+        }));
     }
     Ok(())
 }

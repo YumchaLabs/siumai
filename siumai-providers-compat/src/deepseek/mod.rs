@@ -14,7 +14,8 @@ pub use crate::openai_compatible::{CredentialSourceError, DynamicCredentialSourc
 pub use annotations::DeepSeekAssistantPrefix;
 pub use language::DeepSeekProfileError;
 pub use options::{
-    DeepSeekChatOptions, DeepSeekReasoningEffort, DeepSeekResponsesOptions, DeepSeekResponsesTool,
+    DeepSeekChatOptions, DeepSeekMessagesEffort, DeepSeekMessagesOptions, DeepSeekMessagesThinking,
+    DeepSeekReasoningEffort, DeepSeekResponsesOptions, DeepSeekResponsesTool,
     DeepSeekThinkingConfig, DeepSeekThinkingType,
 };
 pub use provider::{

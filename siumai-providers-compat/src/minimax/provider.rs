@@ -6,17 +6,18 @@ use crate::internal::compat_delegate::{
     DualLanguageModel, delegate_language_model, with_chat_and_responses_defaults,
 };
 use crate::internal::configured::SharedTransports;
-use crate::internal::support::verification_date;
+use crate::internal::support::{model_profile, protocol_evidence, verification_date};
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProvider};
 use siumai_core::{
-    ApiModeId, ApiStability, GenericSupportClaim, ImageModelProvider, InvalidId,
-    LanguageModelProvider, Model, ModelCatalog, ModelFamily, ModelId, ModelLookupError,
-    NativeSupportScope, NativeSurfaceId, NativeSurfaceKind, NativeVerificationEvidence,
-    OfficialSource, PlatformId, ProfileError, ProfileId, ProtocolId, Provider, ProviderId,
-    ProviderInstanceId, ProviderOptionError, ProviderProfile, ProviderRegistration,
-    ProviderRegistrationError, ProviderScope, ProviderSupportManifest, ReplayDomain,
-    ReplayDomainId, SpeechModelProvider, SupportManifestError, SupportScope, TypedProviderOptions,
-    VerificationEvidence, VerifiedFidelity, VerifiedNativeSupportClaim, VerifiedSupportClaim,
+    ApiModeId, ApiStability, CatalogError, GenericSupportClaim, ImageModelProvider, InvalidId,
+    LanguageModelProvider, Model, ModelCatalog, ModelFamily, ModelId, ModelLifecycle,
+    ModelLookupError, ModelOperation, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
+    NativeVerificationEvidence, OfficialSource, PlatformId, ProfileError, ProfileId, ProtocolId,
+    Provider, ProviderId, ProviderInstanceId, ProviderOptionError, ProviderProfile,
+    ProviderRegistration, ProviderRegistrationError, ProviderScope, ProviderSupportManifest,
+    ReplayDomain, ReplayDomainId, SpeechModelProvider, SupportManifestError, SupportScope,
+    TypedProviderOptions, VerificationEvidence, VerifiedFidelity, VerifiedNativeSupportClaim,
+    VerifiedSupportClaim,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin, ProviderHttpTransportSettings,
@@ -29,6 +30,7 @@ use crate::minimax::language::{
     MESSAGES_BASE_URL, MinimaxLanguageProfileError, OFFICIAL_ORIGIN, OPENAI_BASE_URL, PROVIDER_ID,
     messages_profile, openai_profile,
 };
+use crate::minimax::models::{image, video};
 use crate::minimax::options::{
     MinimaxChatCompletionsOptions, MinimaxMessagesOptions, MinimaxResponsesOptions,
 };
@@ -45,8 +47,6 @@ const IMAGE_VERIFIED_ON: &str = "2026-08-15";
 const SPEECH_VERIFIED_ON: &str = "2026-08-15";
 const FILES_SOURCE: &str = "https://platform.minimax.io/docs/api-reference/file-management-upload";
 const IMAGES_SOURCE: &str = "https://platform.minimax.io/docs/api-reference/image-generation-t2i";
-const VIDEO_SOURCE: &str =
-    "https://platform.minimax.io/docs/api-reference/video-generation-v2-create";
 const MUSIC_SOURCE: &str = "https://platform.minimax.io/docs/api-reference/music-generation";
 const SPEECH_SOURCE: &str = "https://platform.minimax.io/docs/api-reference/speech-t2a-http";
 const ASYNC_SPEECH_SOURCE: &str =
@@ -673,6 +673,26 @@ fn media_support_profile(
             GenericSupportClaim::new(scope, ApiStability::Experimental),
         ));
     }
+    let catalog = if family == ModelFamily::Image {
+        let evidence = protocol_evidence::<MinimaxConfigError>(
+            image::H3_SOURCE,
+            verification_date(image::H3_VERIFIED_ON)?,
+            "minimax-h3-image-2026-12",
+        )?;
+        let models = [image::MINIMAX_H3_IMAGE, image::MINIMAX_H3_IMAGE_HIGHSPEED].map(|model| {
+            model_profile::<MinimaxConfigError>(
+                model,
+                &scope,
+                [ModelOperation::GenerateImage],
+                ModelLifecycle::Active,
+                evidence.clone(),
+            )
+        });
+        let [h3, highspeed] = models;
+        ModelCatalog::new([h3?, highspeed?])?
+    } else {
+        ModelCatalog::default()
+    };
     Ok(ProviderProfile::verified(
         profile_id,
         vec![VerifiedSupportClaim::new(
@@ -685,7 +705,7 @@ fn media_support_profile(
                 siumai_core::ProtocolContractId::new(contract)?,
             ),
         )],
-        ModelCatalog::default(),
+        catalog,
     )?)
 }
 
@@ -740,11 +760,18 @@ fn native_support_claims(
                 image_verified_at,
             ),
             (
+                "h3-images",
+                NativeSurfaceKind::Resource,
+                ApiStability::Stable,
+                image::H3_SOURCE,
+                verification_date(image::H3_VERIFIED_ON)?,
+            ),
+            (
                 "video-tasks",
                 NativeSurfaceKind::Job,
                 ApiStability::Experimental,
-                VIDEO_SOURCE,
-                resource_verified_at,
+                video::SOURCE,
+                verification_date(video::VERIFIED_ON)?,
             ),
             (
                 "music",
@@ -841,6 +868,8 @@ pub enum MinimaxConfigError {
     Profile(#[from] MinimaxLanguageProfileError),
     #[error("invalid MiniMax support identity: {0}")]
     SupportIdentity(#[from] InvalidId),
+    #[error("invalid MiniMax model catalog: {0}")]
+    Catalog(#[from] CatalogError),
     #[error("invalid MiniMax support evidence: {0}")]
     SupportEvidence(#[from] ProfileError),
     #[error("invalid MiniMax support verification date: {0}")]

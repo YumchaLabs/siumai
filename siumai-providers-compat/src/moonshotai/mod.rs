@@ -16,11 +16,13 @@ pub use crate::openai_compatible::{
 };
 pub use language::{
     API_OVERVIEW_SOURCE, CHAT, DEFAULT_BASE_URL, KIMI_K2_5, KIMI_K2_6, KIMI_K2_7_CODE,
-    KIMI_K2_7_CODE_HIGHSPEED, KIMI_K3, MODEL_SOURCE, OFFICIAL_SOURCE, PLATFORM_ID, PROVIDER_ID,
-    VERIFIED_ON,
+    KIMI_K2_7_CODE_HIGHSPEED, KIMI_K3, KIMI_K3_1_PRO, KIMI_K3_1_PRO_HIGHSPEED, MODEL_SOURCE,
+    OFFICIAL_SOURCE, PLATFORM_ID, PROVIDER_ID, VERIFIED_ON,
 };
 pub use options::{
-    KimiLanguageOptions, KimiReasoningEffort, KimiThinking, KimiThinkingMode, KimiThinkingRetention,
+    KimiLanguageOptions, KimiPrediction, KimiPredictionContent, KimiPredictionPart,
+    KimiPromptCacheOptions, KimiPromptCacheTtl, KimiReasoningEffort, KimiThinking,
+    KimiThinkingMode, KimiThinkingRetention,
 };
 pub use provider::{
     MoonshotConfigError, MoonshotCredential, MoonshotLanguageModel, MoonshotProvider,
