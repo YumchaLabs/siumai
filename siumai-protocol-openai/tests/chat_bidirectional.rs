@@ -46,6 +46,103 @@ fn gemini_part() -> OpaqueProviderItem {
 }
 
 #[test]
+fn chat_search_response_decodes_nested_url_citations() {
+    let bytes = include_bytes!("fixtures/chat_completions/web-search-response.json");
+    let dialect = ChatCompletionsDialect::generic();
+    let response = decode_response(&scope(), &model(), bytes, &dialect).unwrap();
+    let [ContentPart::Text { .. }, ContentPart::Citation(citation)] = response.content() else {
+        panic!("expected a text part and a citation");
+    };
+    assert_eq!(response.output_text().as_deref(), Some("Café guide"));
+    assert_eq!(citation.url(), Some("https://example.com/cafes"));
+    assert_eq!(citation.title.as_deref(), Some("Cafe guide"));
+    assert_eq!((citation.start, citation.end), (Some(5), Some(10)));
+
+    for (field, value) in [
+        ("url", json!("javascript:private-url")),
+        ("start_index", json!(-1)),
+        ("end_index", json!(11)),
+    ] {
+        let mut response: Value = serde_json::from_slice(bytes).unwrap();
+        response["choices"][0]["message"]["annotations"][0]["url_citation"][field] = value;
+        let error = decode_response(
+            &scope(),
+            &model(),
+            &serde_json::to_vec(&response).unwrap(),
+            &dialect,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert!(!error.to_string().contains("private-url"));
+    }
+}
+
+fn chat_search_frames() -> impl Iterator<Item = &'static str> {
+    include_str!("fixtures/chat_completions/web-search-stream.sse")
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+}
+
+#[test]
+fn chat_search_stream_decodes_nested_url_citations_and_preserves_them_in_the_terminal() {
+    let expected = decode_response(
+        &scope(),
+        &model(),
+        include_bytes!("fixtures/chat_completions/web-search-response.json"),
+        &ChatCompletionsDialect::generic(),
+    )
+    .unwrap();
+    let mut stream =
+        ChatCompletionsStreamDecoder::new(scope(), model(), ChatCompletionsDialect::generic());
+    let events: Vec<_> = chat_search_frames()
+        .flat_map(|frame| stream.decode(frame).unwrap())
+        .collect();
+    let citations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            LanguageStreamEvent::Citation(citation) => {
+                Some(ContentPart::Citation(citation.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(citations, expected.content()[1..]);
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("expected completed terminal")
+    };
+    assert_eq!(response.content(), expected.content());
+}
+
+#[test]
+fn chat_search_stream_rejects_citations_outside_the_final_text_and_bounds_buffers() {
+    let mut stream =
+        ChatCompletionsStreamDecoder::new(scope(), model(), ChatCompletionsDialect::generic());
+    let mut invalid: Value = serde_json::from_str(chat_search_frames().next().unwrap()).unwrap();
+    invalid["choices"][0]["delta"]["annotations"][0]["url_citation"]["end_index"] = json!(11);
+    stream.decode(&invalid.to_string()).unwrap();
+    stream.decode(chat_search_frames().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        stream.decode("[DONE]").unwrap_err().kind(),
+        ErrorKind::Protocol
+    );
+
+    let mut stream =
+        ChatCompletionsStreamDecoder::new(scope(), model(), ChatCompletionsDialect::generic());
+    let mut frame: Value = serde_json::from_str(chat_search_frames().next().unwrap()).unwrap();
+    let citation = frame["choices"][0]["delta"]["annotations"][0].clone();
+    frame["choices"][0]["delta"]["annotations"] = json!(vec![citation; 128]);
+    stream.decode(&frame.to_string()).unwrap();
+    assert_eq!(
+        stream
+            .decode(chat_search_frames().next().unwrap())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResponseLimit
+    );
+}
+
+#[test]
 fn decodes_all_message_roles_and_multimodal_content_with_tool_history() {
     let body = br#"{
         "model":"future:chat", "stream":true,"stream_options":{"include_usage":true},

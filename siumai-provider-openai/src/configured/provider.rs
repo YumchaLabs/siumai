@@ -63,7 +63,9 @@ use super::responses_websocket::{
 };
 use super::speech::{OpenAiSpeechModel, OpenAiSpeechOptions};
 use super::tools::OpenAiResponsesTool;
-use super::transcription::{OpenAiTranscriptionModel, OpenAiTranscriptionOptions};
+use super::transcription::{
+    OpenAiTranscriptionModel, OpenAiTranscriptionOptions, TranscriptionDefaults,
+};
 
 const OFFICIAL_ORIGIN: &str = "https://api.openai.com";
 const OFFICIAL_BASE_URL: &str = "https://api.openai.com/v1";
@@ -1006,7 +1008,16 @@ impl OpenAiProviderBuilder {
                 embedding_options: self.embedding_defaults,
                 image_options: self.image_defaults,
                 speech_options: self.speech_defaults,
-                transcription_options: self.transcription_defaults,
+                transcription_options: Arc::new(
+                    TranscriptionDefaults::new(self.transcription_defaults).map_err(|_| {
+                        OpenAiConfigError::InvalidTranscriptionDefaults(
+                            ProviderOptionError::Rejected {
+                                path: "known_speakers".to_string(),
+                                reason: "could not encode speaker reference fields".to_string(),
+                            },
+                        )
+                    })?,
+                ),
                 replay_safety: ReplaySafety::Never,
                 #[cfg(feature = "openai-realtime")]
                 realtime_credential,
@@ -1091,7 +1102,7 @@ pub(crate) struct OpenAiRuntime {
     embedding_options: OpenAiEmbeddingOptions,
     image_options: OpenAiImageOptions,
     speech_options: OpenAiSpeechOptions,
-    transcription_options: OpenAiTranscriptionOptions,
+    transcription_options: Arc<TranscriptionDefaults>,
     pub(crate) replay_safety: ReplaySafety,
     #[cfg(feature = "openai-realtime")]
     realtime_credential: OpenAiCredential,

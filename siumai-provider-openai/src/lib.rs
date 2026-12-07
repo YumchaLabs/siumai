@@ -31,8 +31,11 @@
 //! a 12-hour minimum prompt-cache lifetime, and the access-controlled Ultrafast
 //! tier. [`OpenAiChatCompletionsOptions::with_web_search`] sets hosted web search
 //! for Chat Completions. Set `CallOptions::with_tools_disabled(true)` to omit
-//! hosted and caller-defined tools from either language request.
+//! hosted and caller-defined tools from either language request. Tool suppression
+//! returns an unsupported error for dedicated Chat search models and Responses
+//! requests that restore server-side history via `conversation` or `previous_response_id`.
 //! [Responses API][responses-api] · [Chat Completions API][chat-api]
+//! [OpenAI web search guide][web-search]
 //!
 //! [`OpenAiImageOptions`] supports GIF frame settings and SVG author selection
 //! for supported models and projects. [`OpenAiSpeechOptions::with_custom_voice`]
@@ -44,6 +47,7 @@
 //! [shutdown]: https://developers.openai.com/api/docs/deprecations
 //! [responses-api]: https://developers.openai.com/api/reference/resources/responses/methods/create
 //! [chat-api]: https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
+//! [web-search]: https://developers.openai.com/api/docs/guides/tools-web-search#chat-completions
 //! [images-api]: https://developers.openai.com/api/reference/resources/images/methods/generate
 //! [speech-api]: https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create
 //! [transcription-api]: https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create

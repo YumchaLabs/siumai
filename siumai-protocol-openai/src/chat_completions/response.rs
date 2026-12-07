@@ -2,14 +2,15 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 use siumai_core::{
-    ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind, LanguageCompletionReason,
-    LanguageIncompleteReason, LanguageResponse, LanguageTermination, ModelId, OpaqueProviderItem,
-    ProviderProvenance, ProviderScope, ToolCall, Usage, UsageValue,
+    Citation, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind,
+    LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageTermination,
+    ModelId, OpaqueProviderItem, ProviderProvenance, ProviderScope, ToolCall, Usage, UsageValue,
 };
 
 use super::ChatCompletionsDialect;
 use super::reasoning::preserve_reasoning_details;
 use super::wire::{AssistantMessageWire, ChatResponseWire, ToolCallWire, UsageWire};
+use crate::bounds::is_http_url;
 
 const MAX_PROVIDER_METADATA_ENTRIES: usize = 32;
 const MAX_PROVIDER_METADATA_KEY_BYTES: usize = 128;
@@ -94,6 +95,12 @@ pub(crate) fn decode_message(
     if let Some(value) = message.content {
         decode_content(scope, model, value, &mut content)?;
     }
+    if let Some(annotations) = message.extra.get("annotations") {
+        let mut citations = Vec::new();
+        decode_citations(annotations, &mut citations)?;
+        validate_citation_bounds(&citations, || text_length(&content))?;
+        content.extend(citations.into_iter().map(ContentPart::Citation));
+    }
     if let Some(field) = dialect.reasoning_output_field()
         && let Some(value) = message.extra.get(field)
         && !value.is_null()
@@ -173,6 +180,97 @@ fn decode_content(
             "Chat Completions message content had an unsupported JSON shape",
         )),
     }
+}
+
+fn text_length(content: &[ContentPart]) -> usize {
+    content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text.chars().count()),
+            _ => None,
+        })
+        .sum()
+}
+
+pub(crate) fn decode_citations(value: &Value, output: &mut Vec<Citation>) -> Result<(), Error> {
+    const MAX_CITATIONS: usize = 128;
+    const MAX_URL_BYTES: usize = 8 * 1024;
+    const MAX_TITLE_BYTES: usize = 4 * 1024;
+
+    if value.is_null() {
+        return Ok(());
+    }
+    let annotations = value
+        .as_array()
+        .ok_or_else(|| protocol_error("Chat Completions annotations must be an array"))?;
+    for annotation in annotations {
+        if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
+            continue;
+        }
+        if output.len() == MAX_CITATIONS {
+            return Err(Error::new(
+                ErrorKind::ResponseLimit,
+                "Chat Completions exceeded the URL citation count limit",
+            ));
+        }
+        let citation = annotation
+            .get("url_citation")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                protocol_error("Chat Completions url_citation annotation was invalid")
+            })?;
+        let url = citation
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| protocol_error("Chat Completions url_citation omitted its URL"))?;
+        if url.len() > MAX_URL_BYTES || !is_http_url(url) {
+            return Err(protocol_error(
+                "Chat Completions url_citation URL was invalid",
+            ));
+        }
+        let start = citation.get("start_index").and_then(Value::as_u64);
+        let end = citation.get("end_index").and_then(Value::as_u64);
+        if !matches!((start, end), (Some(start), Some(end)) if start <= end) {
+            return Err(protocol_error(
+                "Chat Completions url_citation bounds were invalid",
+            ));
+        }
+        let title = citation.get("title").and_then(Value::as_str);
+        if title.is_some_and(|title| {
+            title.len() > MAX_TITLE_BYTES || title.chars().any(char::is_control)
+        }) {
+            return Err(protocol_error(
+                "Chat Completions url_citation title was invalid",
+            ));
+        }
+        output.push(Citation {
+            source_id: format!("chat-citation-{}", output.len()),
+            title: title.map(str::to_owned),
+            url: Some(url.to_owned()),
+            start,
+            end,
+            provider: BTreeMap::new(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_citation_bounds(
+    citations: &[Citation],
+    text_length: impl FnOnce() -> usize,
+) -> Result<(), Error> {
+    if !citations.is_empty() {
+        let text_length = text_length() as u64;
+        if citations
+            .iter()
+            .any(|citation| citation.end.is_some_and(|end| end > text_length))
+        {
+            return Err(protocol_error(
+                "Chat Completions url_citation bounds exceeded the response text",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn opaque_content(

@@ -1,7 +1,7 @@
 //! Responses request encoding with strict native-history replay.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
 };
 
@@ -314,6 +314,20 @@ pub fn encode_request_with_options_and_resolver(
             "OpenAI Responses does not encode neutral seed or stop-sequence controls",
         ));
     }
+    if options.tools_disabled
+        && ["conversation", "previous_response_id"]
+            .iter()
+            .any(|field| {
+                options
+                    .extra
+                    .get(*field)
+                    .is_some_and(|value| !value.is_null())
+            })
+    {
+        return Err(Error::unsupported(
+            "OpenAI Responses cannot restore server-side history when tools are disabled",
+        ));
+    }
     let request_extras = options.extra.iter().filter(|(field, _)| {
         !options.tools_disabled
             || !matches!(
@@ -429,14 +443,17 @@ fn encode_tools(
     request: &LanguageRequest,
     options: &RequestEncodingOptions,
 ) -> Result<Vec<Value>, Error> {
-    for (name, tool_options) in &options.function_tools {
-        if !request.tools.iter().any(|tool| tool.name() == name) {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "OpenAI function-tool options referenced a tool absent from the language request",
-            ));
+    if !options.function_tools.is_empty() {
+        let declared: HashSet<&str> = request.tools.iter().map(|tool| tool.name()).collect();
+        for (name, tool_options) in &options.function_tools {
+            if !declared.contains(name.as_str()) {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "OpenAI function-tool options referenced a tool absent from the language request",
+                ));
+            }
+            tool_options.validate()?;
         }
-        tool_options.validate()?;
     }
     let mut tools = Vec::new();
     let mut namespace_indexes = BTreeMap::<String, (String, usize)>::new();
