@@ -1,9 +1,9 @@
 # OpenAI-compatible endpoints
 
-Use a preset when the endpoint follows that preset's Chat Completions dialect. Use the
-`openai-compatible` feature to configure a caller-owned endpoint such as a LiteLLM or llama.cpp
-server. The engine and all 13 presets live in `siumai-providers-compat` behind additive features.
-See the [provider support policy](support-policy.md).
+Use a named preset for its endpoint defaults, authentication, and provider-specific behavior. Use
+the `openai-compatible` feature to configure a caller-owned endpoint such as a LiteLLM or
+llama.cpp server. The engine and all 13 presets live in `siumai-providers-compat` behind additive
+features. [Provider support policy](support-policy.md)
 
 ## Presets and environment settings
 
@@ -20,7 +20,7 @@ For example, `ollama("llama3.3")` reads the optional Ollama environment settings
 | `openrouter` | `openrouter` | `OPENROUTER_API_KEY` |
 | `azure-openai` | `azure_openai` | `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` |
 | `mistral` | `mistral` | `MISTRAL_API_KEY` |
-| `together` | `together` | `TOGETHER_API_KEY` |
+| `together` | `together` | `TOGETHER_API_KEY`. Default base `https://api.together.ai/v1`. |
 | `fireworks` | `fireworks` | `FIREWORKS_API_KEY` |
 | `perplexity` | `perplexity` | `PERPLEXITY_API_KEY` |
 | `cerebras` | `cerebras` | `CEREBRAS_API_KEY` |
@@ -29,14 +29,60 @@ For example, `ollama("llama3.3")` reads the optional Ollama environment settings
 | `nvidia` | `nvidia` | `NVIDIA_API_KEY` |
 
 The local presets default to their OpenAI-compatible `/v1` base. Use the model ID configured on
-your server. Azure also exposes `azure_openai_embedding`. Its endpoint accepts a resource origin,
-`/openai/v1`, or a legacy `/openai/deployments/{deployment}` base. Use the deployment name as the
-model ID. Legacy deployment routes bind to the path's deployment and default to
-`api-version=2024-10-21` if the query omits it.
+your server. [Ollama example](../../siumai/examples/ollama_local.rs)
 
-These presets provide endpoint and authentication configuration over the compatible engine. The
-verified provider support matrix describes the scope of separate provider claims. For a local
-start, see the [Ollama example](../../siumai/examples/ollama_local.rs).
+## Azure OpenAI deployments
+
+Pass the Azure deployment name as the model ID. A resource origin or `/openai` normalizes to
+`/openai/v1`, which exposes five model families.
+
+| Family | Facade selector | Resource v1 operation |
+|---|---|---|
+| Language | `azure_openai` | Chat Completions at `/openai/v1/chat/completions` by default. Select Responses at `/openai/v1/responses` with `AzureOpenAiProvider::language_model_with_mode(OpenAiCompatibleApiMode::Responses, deployment)`. |
+| Embedding | `azure_openai_embedding` | Text embeddings at `/openai/v1/embeddings`. |
+| Image | `azure_openai_image` | Buffered generation at `/openai/v1/images/generations`. |
+| Speech | `azure_openai_speech` | Buffered synthesis at `/openai/v1/audio/speech` with an explicit voice. |
+| Transcription | `azure_openai_transcription` | Final-result multipart transcription at `/openai/v1/audio/transcriptions`. |
+
+A legacy `/openai/deployments/{deployment}` base binds every handle to the path's deployment and
+uses Chat Completions for Language. When the URL omits `api-version`, Siumai supplies `2024-10-21`.
+That version supports Chat Completions, Embedding, Image, and Transcription in this preset. For
+legacy Speech, specify a version that serves the operation, such as `2025-04-01-preview`.
+[Azure v1 lifecycle](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/api-version-lifecycle) ·
+[Responses](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses) ·
+[v1 media](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/reference-preview-latest) ·
+[Legacy media](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/reference) ·
+[Legacy speech](https://learn.microsoft.com/azure/ai-services/openai/text-to-speech-quickstart?tabs=command-line%2Capi-key)
+
+## Mistral Chat, embeddings, and transcription
+
+| Family | Facade selector | Wire operation and typed options |
+|---|---|---|
+| Language | `mistral` | `/v1/chat/completions`. `MistralOptions` exposes `safe_prompt`, parallel tool calls, structured output strictness, reasoning effort, and `prompt_mode`. [Chat API](https://docs.mistral.ai/api/endpoint/chat) |
+| Embedding | `mistral_embedding` | `/v1/embeddings`. Set dimensions through `EmbeddingRequest::with_dimensions` and precision through `MistralEmbeddingOptions::output_dtype`. Binary and unsigned binary vectors require explicit dimensions and decode to one component per dimension. [Embeddings API](https://docs.mistral.ai/api/endpoint/embeddings) |
+| Transcription | `mistral_transcription` | `/v1/audio/transcriptions`. The final-result adapter uses multipart audio and accepts `MistralTranscriptionOptions::segment_timestamps`. [Transcription API](https://docs.mistral.ai/api/endpoint/audio/transcriptions) |
+
+## OpenRouter and Perplexity call options
+
+Bind `OpenRouterOptions` to the OpenRouter Chat Completions handle with
+`CallOptions::with_provider_options_for`. It carries typed provider preferences for order,
+fallback, filters, and price ceilings, plus transforms, alternative models, route, reasoning, and
+usage reporting. The provider builder supports attribution through `with_site_url` and
+`with_app_name`. [Chat API](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion) ·
+[Provider routing](https://openrouter.ai/docs/features/provider-routing) ·
+[Transforms](https://openrouter.ai/docs/guides/features/message-transforms) ·
+[Usage accounting](https://openrouter.ai/blog/announcements/smarter-charts-inline-svgs-and-live-usage-accounting/)
+
+The Perplexity preset calls `POST /v1/sonar` for buffered and streaming generation.
+`PerplexityOptions` exposes search mode, domain, recency and date filters, search context,
+location, and `disable_search`. The codec keeps `citations` and `search_results` in Perplexity
+provider metadata and projects citation URLs into canonical citation parts in buffered and
+completed streaming responses. [Sonar migration](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) ·
+[Search filters](https://docs.perplexity.ai/docs/legacy/sonar/filters)
+
+The preset implementations record this endpoint and option evidence on 2026-12-07.
+[Together compatibility guide](https://docs.together.ai/docs/inference/openai-compatibility) ·
+[Compatible preset profiles](support-policy.md#compatible-preset-profiles)
 
 ## Configure a compatible Chat Completions endpoint
 

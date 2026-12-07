@@ -1,66 +1,83 @@
 # Model advisory refresh
 
-- Model evidence checked: 2026-10-25
-- Scope: dated completion hints and lifecycle advice, not a provider capability refresh
-- Introduced in: `0.11.0-beta.12`
+This snapshot records the model hints and lifecycle evidence shipped in the 2026-12-07 provider
+refresh. The [support policy](support-policy.md) records the separate dates for protocol and
+resource claims.
 
-The constants below are available in `0.11.0-beta.12`. The
-[self-hosted HTTP guide](openai-compatible.md) documents the trusted-origin API introduced in the
-same release and retains compatibility examples for `0.11.0-beta.11`.
+Model identifiers remain open. Catalog entries are advisory and describe basic operations in the
+listed scope. Retired, private, and unknown future IDs remain constructible locally when they
+satisfy the protocol's structural requirements. The configured endpoint decides whether to accept
+them. Model hints carry no guarantee of account access, regional availability, or option support.
 
-Model identifiers remain open. Catalog entries describe basic family operations, not every
-provider option or hosted tool. A new constant does not enable a feature, change the selected API
-mode, or promise account availability. Retired and deprecated IDs remain constructible locally;
-the configured endpoint decides whether to accept them.
+## Current and refreshed hints
 
-## New hints
+| Provider and scope | Model IDs and advisory coverage | Official evidence |
+|---|---|---|
+| OpenAI language | Responses and Chat Completions catalog rows cover basic generation and streaming for `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.5`, `gpt-5.6-sol`, `gpt-5.6-terra`, and `gpt-5.6-luna`. `gpt-5.5-pro` has a Responses generation row. `gpt-5.6` retains its 2026-08-04 rolling-alias evidence. | [Models](https://developers.openai.com/api/docs/models), [GPT guide](https://developers.openai.com/api/docs/guides/latest-model) |
+| OpenAI image generation | `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst-2026-09-08`, and `gpt-image-2.5-flare-2026-09-08` have active generation rows. | [Images API](https://developers.openai.com/api/reference/resources/images/methods/generate) |
+| OpenAI embeddings and audio | `text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, and the final-result transcription ID `gpt-transcribe` have refreshed active rows. `gpt-audio-1.5`, `gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, `gpt-live-1.1`, and `gpt-live-transcribe` are audio and session migration hints. | [Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create), [Transcriptions API](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create), [Models](https://developers.openai.com/api/docs/models), [Deprecations](https://developers.openai.com/api/docs/deprecations) |
+| Anthropic Messages | `current_models()` returns `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2`, and `claude-haiku-5-5`. The refresh also covers `claude-fable-5-1`, `claude-fable-5`, `claude-mythos-5-2`, `claude-mythos-5-1`, `claude-mythos-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-4-6`, and `claude-haiku-4-5-20251001`. `claude-haiku-4-5` retains its 2026-08-06 rolling-alias evidence. | [Models overview](https://platform.claude.com/docs/en/models/overview), [Haiku 4.5](https://platform.claude.com/docs/en/models/haiku-4-5) |
+| Claude on Vertex AI | `current_models()` returns `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2`, `claude-haiku-5-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-fable-5-1`, `claude-opus-4-8`, `claude-opus-4-7`, and `claude-sonnet-4-6`. The Messages catalog also has active rows for `claude-fable-5`, `claude-mythos-5-2`, `claude-mythos-5-1`, `claude-mythos-5`, `claude-opus-4-6`, and `claude-haiku-4-5@20251001`. | [Google-managed Claude models](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed) |
+| Gemini API Interactions | `current_interactions_models()` returns `gemini-4-neon`, `gemini-4-hydrogen`, and `gemini-4-carbon`. Language also has active rows for `gemini-3.8-flash`, `gemini-3.6-flash`, and `gemini-3.5-flash-lite`. `current_image_models()` returns `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, and `gemini-3-pro-image`. The v1beta buffered speech catalog includes `gemini-3.8-flash-tts` and `gemini-3.8-flash-lite-tts`. | [Models](https://ai.google.dev/gemini-api/docs/models), [Image generation](https://ai.google.dev/gemini-api/docs/image-generation), [Speech generation](https://ai.google.dev/gemini-api/docs/speech-generation) |
+| Gemini on Vertex AI Standard | The Generate Content catalog has active rows for `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.5-flash`, and `gemini-3.5-flash-lite`. Express Mode carries language protocol evidence and an empty model catalog. | [Vertex model versions](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions) |
+| Amazon Bedrock | Claude model hints on Bedrock include `anthropic.claude-opus-5-5`, `anthropic.claude-sonnet-5-5`, `anthropic.claude-haiku-5-5`, `anthropic.claude-fable-5-2`, `anthropic.claude-mythos-5-2`, `anthropic.claude-opus-5`, `anthropic.claude-sonnet-5`, and `anthropic.claude-opus-4-7`. The Agent Runtime Rerank catalog has active rows for `amazon.rerank-v1:0` and `cohere.rerank-v3-5:0`. | [Bedrock model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html), [Rerank models](https://docs.aws.amazon.com/bedrock/latest/userguide/rerank-supported.html) |
+| DeepSeek | `deepseek-flash` remains the current Flash name with 2026-10-25 model evidence. `deepseek-v4-pro` remains active in the ordinary Chat Completions, Responses, and Messages catalogs. The December update adds `deepseek-v4-flash-vision-exp` as a compatibility ID and records lifecycle advice below. | [Model catalog](https://api-docs.deepseek.com/quick_start/pricing), [Responses model notes](https://api-docs.deepseek.com/guides/responses_api/) |
+| Moonshot AI Kimi | `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, and `kimi-k3` are active Chat Completions hints. `CHAT` points to `kimi-k3`. | [Kimi models](https://platform.kimi.ai/docs/models) |
+| MiniMax | `MiniMax-M4`, `MiniMax-M3.1-Flash`, and `MiniMax-M3` have refreshed rows in Messages, Chat Completions, and Responses. H3 image hints are `MiniMax-H3-Image` and `MiniMax-H3-Image-Highspeed`. H3 video hints are `MiniMax-H3`, `MiniMax-H3-Highspeed`, `MiniMax-H3-Lite`, `MiniMax-H3-Max`, `MiniMax-H3-Max-Turbo`, `MiniMax-H3-MG`, and `MiniMax-H3-NC`. | [Messages](https://platform.minimax.io/docs/api-reference/text-chat-anthropic), [Chat](https://platform.minimax.io/docs/api-reference/text-chat-openai), [Responses](https://platform.minimax.io/docs/api-reference/responses-create), [H3 Image](https://platform.minimax.io/docs/api-reference/image-generation-h3-generations), [H3 Video](https://platform.minimax.io/docs/api-reference/video-generation-v2-create) |
+| Alibaba Model Studio | Active Qwen hints in Chat Completions, Responses, and Messages include `qwen4-max`, `qwen4-35b-a3b`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-max`, `qwen3.7-plus`, `qwen3.7-flash`, `qwen3.6-plus`, and `qwen3.6-flash`. | [Language models](https://www.alibabacloud.com/help/en/model-studio/text-generation-model), [Chat](https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions), [Responses](https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-responses), [Messages](https://www.alibabacloud.com/help/en/model-studio/anthropic-api-messages) |
+| Volcengine ARK | The Chat Completions and Responses catalogs add `doubao-seed-2-1-pro-260915` and `doubao-seed-2-1-lite-260915`. The Pro snapshot becomes `DEFAULT_MODEL`. The catalogs retain the active June 2.1 Pro and Turbo snapshots, the 2.0 Lite and Mini snapshots, and `doubao-seed-evolving` as a rolling alias. | [ARK model list](https://docs.volcengine.com/docs/ark/model-list?lang=zh) |
+| Cohere | Native Chat hints are `command-a-plus-05-2026`, `command-a-03-2025`, `command-a-reasoning-08-2025`, `command-a-translate-08-2025`, `command-a-vision-07-2025`, `command-r7b-12-2024`, `command-r-08-2024`, and `command-r-plus-08-2024`. The refresh adds `embed-v5.0-pro`, `embed-v5.0-fast`, `rerank-v5.0-pro`, and `rerank-v5.0-fast` to the existing v2 families. | [Cohere models](https://docs.cohere.com/docs/models) |
+| xAI language | `grok-4.7`, `grok-4.6`, `grok-4.5`, `grok-4.3`, `grok-4.20-0309-reasoning`, and `grok-4.20-0309-non-reasoning` have active Chat Completions and Responses rows. Those modes also include the rolling `grok-4.7-latest`, `grok-4.20-reasoning`, and `grok-4.20-non-reasoning` aliases. `grok-4.20-multi-agent-0309` and the rolling `grok-4.20-multi-agent` are Responses advisories. `grok-latest` remains a historical constant. | [Grok models](https://docs.grok.com/developers/models) |
+| xAI media | `grok-imagine-image-2.0` is the recommended image ID alongside the active `grok-imagine-image` hint. Video hints add `grok-imagine-video-1.5-lite` alongside `grok-imagine-video-1.5` and `grok-imagine-video`. `grok-voice-transcribe-2.0` becomes the recommended final-result transcription ID. `xai-stt` lets the endpoint choose its default. `xai-tts` addresses buffered speech, and `grok-voice-3.0` names a separate realtime Voice model. | [Image generation](https://docs.grok.com/developers/model-capabilities/images/generation), [Video generation](https://docs.grok.com/developers/model-capabilities/video/generation), [Speech-to-text](https://docs.grok.com/developers/model-capabilities/audio/speech-to-text), [Text-to-speech](https://docs.grok.com/developers/model-capabilities/audio/text-to-speech), [Grok models](https://docs.grok.com/developers/models) |
+| Groq | `openai/gpt-oss-20b` and `openai/gpt-oss-120b` are the active language rows. The current preview list contains `qwen/qwen3.8-27b`, `minimaxai/minimax-m2.7`, and `meta-models/muse-spark-open` outside that catalog. The two GPT-OSS IDs have browser search and code-execution hints for both modes. The Chat Completions browser-search list also includes `openai/gpt-oss-safeguard-20b`. | [Model list](https://console.groq.com/docs/models), [Browser search](https://console.groq.com/docs/tool-use/built-in-tools/browser-search), [Code execution](https://console.groq.com/docs/code-execution), [Responses](https://console.groq.com/docs/responses-api) |
+| Deepgram | Prerecorded Nova hints add `nova-3-pharma`. The Aura catalog adds `aura-2-apollo-en`, `aura-2-celeste-es`, `aura-2-viktoria-de`, `aura-2-agathe-fr`, `aura-2-rhea-nl`, `aura-2-livia-it`, `aura-2-izanami-ja`, and `aura-asteria-en` alongside `aura-2-thalia-en`. | [Transcription models](https://developers.deepgram.com/docs/models-languages-overview), [Aura models](https://developers.deepgram.com/docs/tts-models) |
+| ElevenLabs | `eleven_v4` has a single-voice REST speech advisory. `scribe_v2_medical` and `scribe_v3` join `scribe_v2` in the batch transcription catalog. The batch adapter rejects requests for the realtime IDs `scribe_v2_realtime` and `scribe_v3_live` before submission. | [Models](https://elevenlabs.io/docs/overview/models), [Single-voice TTS migration](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/migrate-from-openai) |
 
-| Provider | Added IDs | Official evidence | Scope |
-|---|---|---|---|
-| OpenAI | `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-luna` | [Model catalog](https://developers.openai.com/api/docs/models), [GPT-6 guide](https://developers.openai.com/api/docs/guides/latest-model) | Exact-ID classification and basic Responses/Chat generation/streaming advisories; no new tool or reasoning-option claim |
-| Anthropic | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-1`, `claude-haiku-5-5` | [Models overview](https://platform.claude.com/docs/en/models/overview) | Messages hints and basic generation/streaming advisories; `current_models()` selects these four while preserving older constants and rows |
-| Google Gemini | `gemini-3.8-flash`, `gemini-4-argon`, `gemini-nano-banana-2.1` | [Release notes](https://ai.google.dev/gemini-api/docs/changelog) | Hints only; no new stable-v1 catalog rows |
-| DeepSeek | `deepseek-flash` | [Models](https://api-docs.deepseek.com/quick_start/pricing/), [Responses](https://api-docs.deepseek.com/guides/responses_api/), [Messages](https://api-docs.deepseek.com/guides/anthropic_api/) | Current call name added to the existing language-mode advisories; old V4 IDs remain unchanged |
-| MiniMax | `MiniMax-M3.1-Flash` | [Release notes](https://platform.minimax.io/docs/release-notes/models), [Messages](https://platform.minimax.io/docs/api-reference/text-chat-anthropic), [Chat](https://platform.minimax.io/docs/api-reference/text-chat-openai), [Responses](https://platform.minimax.io/docs/api-reference/responses-create) | Basic advisories for the three existing language modes; no claim for new effort controls or service-tier combinations |
-| Groq | `qwen/qwen3.8-27b` | [Model page](https://console.groq.com/docs/model/qwen/qwen3.8-27b) | Preview namespace only; excluded from the stable language catalog |
+## OpenAI shutdown advice
 
-Existing protocol, transport, resource, and older-model verification dates are not advanced merely
-because a new model hint was added. See provider-owned evidence for each individual catalog row.
+`model_shutdown_advisory` records the exact IDs, shutdown dates, and migration candidates below.
+In the model catalog, the image IDs with shutdown dates through 2026-12-07 are `retired`. The
+catalog marks the listed IDs with later shutdown dates `deprecated` where it has a row for the
+ID. The helper also covers audio and Realtime IDs outside those rows. Legacy speech moves to
+Realtime, and GPT-5 Pro and o3-pro move to Responses with `reasoning.mode` set to `pro`.
+[OpenAI deprecations](https://developers.openai.com/api/docs/deprecations)
 
-## Lifecycle corrections
+| Exact IDs | Shutdown | Replacement hints |
+|---|---|---|
+| `dall-e-2`, `dall-e-3` | 2026-05-12 | None recorded |
+| `gpt-image-1` | 2026-10-23 | `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare` |
+| `gpt-image-1-mini`, `gpt-image-1.5`, `gpt-image-1.5-2025-12-16`, `chatgpt-image-latest` | 2026-12-01 | `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare` |
+| `gpt-5`, `gpt-5-2025-08-07`, `gpt-5-pro`, `gpt-5-pro-2025-10-06`, `o3`, `o3-2025-04-16`, `o3-pro`, `o3-pro-2025-06-10` | 2026-12-11 | `gpt-6.2-sol` |
+| `gpt-5-mini`, `gpt-5-mini-2025-08-07` | 2026-12-11 | `gpt-6.1-terra` |
+| `gpt-5-nano`, `gpt-5-nano-2025-08-07` | 2026-12-11 | `gpt-6-luna` |
+| `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`, `gpt-4o-mini-tts-2025-03-20`, `gpt-4o-mini-tts-2025-12-15` | 2027-01-06 | `gpt-realtime-2.1-mini` through Realtime |
+| `gpt-realtime`, `gpt-realtime-2025-08-28`, `gpt-4o-realtime` | 2027-01-20 | `gpt-realtime-2.1` |
+| `gpt-realtime-mini`, `gpt-realtime-mini-2025-12-15`, `gpt-4o-mini-realtime` | 2027-01-20 | `gpt-realtime-2.1-mini` |
+| `gpt-audio`, `gpt-audio-2025-08-28`, `gpt-audio-mini`, `gpt-audio-mini-2025-12-15`, `gpt-4o-audio`, `gpt-4o-mini-audio` | 2027-01-20 | `gpt-audio-1.5` |
+| `gpt-4o-mini-transcribe-2025-03-20` | 2027-01-20 | `gpt-4o-mini-transcribe-2025-12-15` |
+| `gpt-image-2`, `gpt-image-2-2026-04-21` | 2027-02-10 | `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare` |
+| `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `gpt-4o-mini-transcribe-2025-12-15`, `gpt-4o-transcribe-diarize` | 2027-02-26 | `gpt-transcribe`, `gpt-live-transcribe` |
+| `gpt-realtime-2` | 2027-06-01 | `gpt-realtime-2.1` |
+| `gpt-live-1` | 2027-06-01 | `gpt-live-1.1` |
 
-| Provider | IDs | Corrected advice | Official evidence |
-|---|---|---|---|
-| OpenAI | `gpt-image-1` | Retired on 2026-10-23; replacement hint `gpt-image-2.5-sunburst` | [Deprecations](https://developers.openai.com/api/docs/deprecations), [model page](https://developers.openai.com/api/docs/models/gpt-image-1) |
-| Google Gemini | `gemini-3.5-flash` | Deprecated; replacement `gemini-3.6-flash` | [2026-10-08 release notes](https://ai.google.dev/gemini-api/docs/changelog) |
-| Google Gemini | `gemini-3.1-flash-image` | Deprecated; replacement hint `gemini-nano-banana-2.1`; not marked retired | [2026-10-06 release notes](https://ai.google.dev/gemini-api/docs/changelog) |
-| Google Gemini | `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`, `gemini-2.5-pro-preview-tts` | Deprecated, not retired; shutdown table lists 2026-11-17 | [Deprecations](https://ai.google.dev/gemini-api/docs/deprecations) |
-| Groq | `groq/compound`, `groq/compound-mini` | Retired on 2026-09-21; no replacement asserted | [Deprecations](https://console.groq.com/docs/deprecations) |
+The `tts-1-1106` and `tts-1-hd-1106` snapshots retain their 2026-08-15 active rows. The current
+shutdown notice does not independently name them.
+[OpenAI speech guide](https://developers.openai.com/api/docs/guides/text-to-speech)
 
-The GPT Image 2.5 replacement constant is an ID hint, not a new verified image-options profile.
-Catalog replacement links require an existing row in the same exact scope. Where the replacement
-is only an ID hint (GPT Image 2.5 or Nano Banana 2.1), the lifecycle row deliberately leaves its
-replacement unset; the official migration hint is recorded here instead of inventing a verified
-row or weakening the catalog invariant.
-Other dated catalog entries retain their existing evidence; this document is not an exhaustive
-review of audio, media, or provider-native resource lifecycle changes.
+## Other lifecycle corrections
 
-## Deliberate limits
-
-- Gemini's current implementation uses stable-v1 Interactions and explicit stable-v1 Generate
-  Content. The [stable-v1 reference](https://ai.google.dev/api/interactions-api-v1) does not yet
-  establish the new IDs for these exact modes. Existing `current_*` lists therefore remain dated
-  hints, not a new recommendation to switch API versions. Their older IDs can carry deprecation
-  advice without becoming local execution bans.
-- New Gemini TTS models have a changed audio contract. They need a separate codec/format review;
-  adding their names to the existing raw-PCM slice would overstate compatibility.
-- New Anthropic and MiniMax models change thinking/tool/effort behavior. This refresh does not
-  implement those new options or infer defaults from model names.
-- DeepSeek's September announcement and current catalog differ about V4 Pro routing/lifecycle.
-  Its existing advisory is not changed without resolving that evidence conflict. An old ID being
-  forwarded by the provider is not the same as that ID being rejected.
-- Groq's Qwen 3.6 withdrawal notice is account-scope-specific. This refresh does not turn it into
-  a universal retirement claim or an account/availability catalog.
-
-Official provider documentation is the primary evidence. Local `repo-ref/` checkouts remain
-read-only secondary comparisons, not sources for automatic catalog generation or capability rules.
+| Provider | Advisory status and replacement | Official evidence |
+|---|---|---|
+| Anthropic Messages | `claude-mythos-preview` is deprecated in favor of `claude-mythos-5`. `claude-opus-4-5` and `claude-opus-4-5-20251101` are deprecated, with retirement scheduled for 2027-01-22 and `claude-opus-5-5` as the replacement. `claude-sonnet-4-5` and `claude-sonnet-4-5-20250929` retired on 2026-11-30 in favor of `claude-sonnet-5-5`. `claude-opus-4-1-20250805` retired on 2026-08-05 in favor of `claude-opus-4-8`. | [Model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations) |
+| Claude on Vertex AI | `claude-opus-4-5@20251101` is deprecated, with shutdown scheduled for 2027-01-22. `claude-sonnet-4-5@20250929` retired on 2026-11-30. The profile also marks `claude-opus-4-1@20250805`, `claude-opus-4@20250514`, and `claude-sonnet-4@20250514` deprecated. These rows have no catalog replacement. | [Partner model deprecations](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/deprecations/partner-models), [Google-managed Claude models](https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed) |
+| Gemini API language | Interactions marks `gemini-4-argon` deprecated with `gemini-4-carbon` as the replacement and provider routing scheduled for 2026-12-15. `gemini-3.7-flash` is deprecated in favor of `gemini-3.8-flash`. Both Interactions and Legacy Generate Content mark `gemini-3.5-flash` deprecated in favor of `gemini-3.6-flash`. | [Gemini deprecations](https://ai.google.dev/gemini-api/docs/deprecations) |
+| Gemini API image and speech | `gemini-3.1-flash-image` is deprecated in favor of `gemini-nano-banana-2.1`, with no shutdown date in the advisory. `gemini-3.1-flash-tts-preview` and `gemini-2.5-flash-preview-tts` are deprecated in favor of `gemini-3.8-flash-lite-tts`. `gemini-2.5-pro-preview-tts` is deprecated in favor of `gemini-3.8-flash-tts`. | [Image release notes](https://ai.google.dev/gemini-api/docs/changelog#10-06-2026), [Gemini deprecations](https://ai.google.dev/gemini-api/docs/deprecations) |
+| Gemini on Vertex AI Standard | `gemini-3.7-flash` and `gemini-3.6-flash` are deprecated in favor of `gemini-4-hydrogen` in this platform's Generate Content catalog. | [Vertex model versions](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions) |
+| DeepSeek | The ordinary Chat Completions, Responses, and Messages catalogs mark `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` deprecated in favor of `deepseek-flash`. `deepseek-chat` and `deepseek-reasoner` retired on 2026-07-24 with the same replacement. The separate beta Chat catalog retains its earlier rows. | [Model catalog](https://api-docs.deepseek.com/quick_start/pricing), [Retirement notice](https://api-docs.deepseek.com/news/news260424/) |
+| Moonshot AI Kimi | `kimi-k2.6`, `kimi-k2.7-code`, and `kimi-k2.7-code-highspeed` are deprecated with retirement scheduled for late December 2026. `kimi-k2.5`, `moonshot-v1-8k`, `moonshot-v1-32k`, `moonshot-v1-128k`, `moonshot-v1-auto`, `moonshot-v1-8k-vision-preview`, `moonshot-v1-32k-vision-preview`, `moonshot-v1-128k-vision-preview`, `kimi-k2-0905-preview`, `kimi-k2-0711-preview`, `kimi-k2-turbo-preview`, `kimi-k2-thinking`, `kimi-k2-thinking-turbo`, `kimi-latest`, and `kimi-thinking-preview` are retired with `kimi-k3` as the catalog replacement. | [Kimi models](https://platform.kimi.ai/docs/models), [Kimi retirement catalog](https://platform.kimi.com/docs/models) |
+| Alibaba Model Studio | `qwen3-max` retired on 2026-10-10. `qwen-plus`, `qwen-flash`, and `qwen-max` are deprecated with retirement scheduled for 2027-03-01. The catalog leaves the replacements unset. | [Model deprecation notices](https://www.alibabacloud.com/help/en/model-studio/model-depreciation) |
+| Volcengine ARK | `doubao-seed-2-0-pro-260215` is deprecated with retirement scheduled for 2027-01-22 and `doubao-seed-2-1-lite-260915` as the replacement. `doubao-seed-2-0-code-preview-260215` retired on 2026-11-24 in favor of `doubao-seed-evolving`. | [ARK deprecation notices](https://docs.volcengine.com/docs/ark/model-deprecation-notice?lang=zh) |
+| Cohere | `command-r-03-2024` and `command-r` are deprecated in favor of `command-r-08-2024`. `command-r-plus-04-2024` and `command-r-plus` are deprecated in favor of `command-r-plus-08-2024`. `command` and `command-light` are deprecated in favor of `command-a-03-2025`. `embed-v4.0-fast`, `embed-v4.0-2b`, and `embed-v4.0-fast-2b` remain historical constants outside the current embedding catalog. | [Deprecations](https://docs.cohere.com/docs/deprecations), [Cohere models](https://docs.cohere.com/docs/models) |
+| xAI | `grok-4-1-fast-reasoning` and `grok-4-1-fast-non-reasoning` retired on 2026-05-15, with provider routing to `grok-4.3` at low effort or with reasoning disabled, respectively. `grok-code-fast-1` retired in that migration and `grok-build-0.1` retired on 2026-11-19. The current coding hint is `grok-4.7`. `grok-imagine-image-quality` retired on 2026-11-02 and routes to `grok-imagine-image-2.0` at low quality. `grok-voice-transcribe-1.0` retired on 2026-10-02 and routes to `grok-voice-transcribe-2.0`. | [May retirement notice](https://docs.grok.com/developers/migration/may-15-retirement), [Release notes](https://docs.grok.com/developers/release-notes), [Image generation](https://docs.grok.com/developers/model-capabilities/images/generation), [Speech-to-text](https://docs.grok.com/developers/model-capabilities/audio/speech-to-text) |
+| Groq | `groq/compound` and `groq/compound-mini` retired on 2026-09-21. Free and developer access to `llama-3.1-8b-instant` and `llama-3.3-70b-versatile` ended on 2026-08-16. The catalog marks them deprecated with GPT-OSS 20B and 120B as replacements, respectively. Free and developer access to `qwen/qwen3-32b` ended on 2026-07-17, and its deprecated row points to GPT-OSS 120B. The preview hint `qwen/qwen3.6-27b` was withdrawn from those tiers on 2026-09-14 and points to `qwen/qwen3.8-27b`. | [Groq deprecations](https://console.groq.com/docs/deprecations) |
+| ElevenLabs | `eleven_turbo_v2` and `eleven_turbo_v2_5` are deprecated in favor of `eleven_flash_v2` and `eleven_flash_v2_5`, respectively. `scribe_v1` is deprecated in favor of `scribe_v2` for batch transcription. | [ElevenLabs models](https://elevenlabs.io/docs/overview/models) |

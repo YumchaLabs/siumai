@@ -10,7 +10,7 @@ APIs, see the [Gemini API guide](google.md).
 
 Supply the Google Cloud project and location. Siumai addresses the publisher base path
 `/v1/projects/{project}/locations/{location}/publishers/google`. Pass a publisher model ID such
-as `gemini-3.6-flash` as a single path segment.
+as `gemini-4-hydrogen` as a single path segment.
 
 | Location | HTTPS host |
 |---|---|
@@ -20,8 +20,7 @@ as `gemini-3.6-flash` as a single path segment.
 
 The following example constructs handles offline with a placeholder project and token. For live
 calls, supply your project's credentials and check availability for each model at the selected
-location. Google Cloud lists `global` for `gemini-3.6-flash`.
-[Gemini 3.6 Flash model card](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-6-flash) ·
+location.
 [Google Cloud endpoint documentation](https://docs.cloud.google.com/gemini-enterprise-agent-platform/resources/locations)
 
 ```rust,no_run
@@ -35,7 +34,7 @@ let hub = Siumai::builder()
             .with_bearer_token("offline-token")
     })
     .build()?;
-let language = hub.language("gemini-3.6-flash")?;
+let language = hub.language("gemini-4-hydrogen")?;
 let embeddings = hub.embedding("gemini-embedding-001")?;
 # let _ = (language, embeddings);
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -74,14 +73,14 @@ current `GOOGLE_VERTEX_ACCESS_TOKEN` at each request's authentication step, incl
 through the shared selectors. A long-lived host can rotate short-lived credentials through an
 explicit token source with the same behavior. An Express key is read during initialization.
 
-For the live Standard-mode call below, configure the project and OAuth token and set
-`GOOGLE_VERTEX_LOCATION=global`. The call requires `runtime`.
+For the live Standard-mode call below, configure the project, OAuth token, and the location that
+serves your chosen model. The call requires `runtime`.
 
 ```rust,no_run
 use siumai::{generate_text, vertex_gemini};
 
 # async fn ask() -> Result<(), siumai::Error> {
-let reply = generate_text(vertex_gemini("gemini-3.6-flash"))
+let reply = generate_text(vertex_gemini("gemini-4-hydrogen"))
     .prompt("Explain how a redwood grows.")
     .await?;
 println!("{}", reply.text());
@@ -92,17 +91,27 @@ println!("{}", reply.text());
 Use `embed_text(vertex_gemini_embedding(model), text)`
 for a single text embedding and `generate_image(vertex_gemini_image(model)).prompt(text)` for a
 compatible Imagen `predict` deployment. `VertexGeminiGenerateContentOptions` supplies typed
-`top_k` and thinking controls for language. Standard mode registers all three families through
-`provider.registration()`. Express registers language.
+`top_k`, thinking, hosted tools, safety settings, media resolution, and cached-content references
+for Generate Content. Standard mode registers all three families through `provider.registration()`.
+Express registers language.
+
+## Model advisories
+
+The Standard Generate Content catalog was refreshed on 2026-12-07. It includes `gemini-4-neon`,
+`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon`, and `gemini-3.8-flash` as active IDs.
+On Vertex AI, `gemini-3.7-flash` and `gemini-3.6-flash` are deprecated in favor of
+`gemini-4-hydrogen`. Express Mode has an empty advisory catalog. Both modes accept open model IDs.
+[Vertex model versions](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions) ·
+[Model advisories](model-advisories.md)
 
 ## Families and support evidence
 
-| Mode and family | Wire operations | Siumai fidelity and stability | Upstream scope | Official evidence verified 2026-12-06 |
-|---|---|---|---|---|
-| Standard language | `:generateContent`, `:streamGenerateContent?alt=sse` | Native, stable | v1, active | [Generate Content](https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/generateContent), [streaming](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/projects.locations.publishers.models/streamGenerateContent) |
-| Standard text embedding | `:predict` | Native, stable | v1, active | [Text embeddings API](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/text-embeddings-api), [limits](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/embeddings/get-text-embeddings) |
-| Standard Imagen image | `:predict` | Native, stable | v1 codec for compatible deployments, published Imagen IDs retired | [Imagen request shape](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/image/generate-images), [model lifecycle](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions) |
-| Express language | `:generateContent`, `:streamGenerateContent?alt=sse` | Native, stable | v1, preview upstream | [Express Mode REST](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/express-mode/api-reference) |
+| Mode and family | Protocol / API mode | Wire operations | Siumai fidelity and stability | Upstream scope | Official evidence verified 2026-12-06 |
+|---|---|---|---|---|---|
+| Standard language | `gemini-generate-content` / `generate-content` | `:generateContent`, `:streamGenerateContent?alt=sse` | Native, stable | v1, active | [Generate Content](https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/generateContent), [streaming](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/projects.locations.publishers.models/streamGenerateContent) |
+| Standard text embedding | `vertex-predict` / `text-embedding-predict` | `:predict` | Native, stable | v1, active | [Text embeddings API](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/text-embeddings-api), [limits](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/embeddings/get-text-embeddings) |
+| Standard Imagen image | `vertex-predict` / `imagen-predict` | `:predict` | Native, stable | v1 codec with upstream `retired` status | [Imagen request shape](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/image/generate-images), [model lifecycle](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions) |
+| Express language | `gemini-generate-content` / `generate-content` | `:generateContent`, `:streamGenerateContent?alt=sse` | Native, stable | v1, preview upstream | [Express Mode REST](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/express-mode/api-reference) |
 
 - The text embedding codec sets `autoTruncate: false`. `gemini-embedding-001` takes one input
   with up to 3,072 output dimensions. The local batch limit for other `predict` IDs is 250.

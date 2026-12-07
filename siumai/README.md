@@ -16,12 +16,12 @@ initialization can be retried.
 use futures::StreamExt;
 use siumai::prelude::*;
 
-let reply = generate_text(openai("gpt-5"))
+let reply = generate_text(openai("gpt-6.2-sol"))
     .prompt("Explain ownership in one sentence.")
     .await?;
 println!("{}", reply.text());
 
-let mut stream = stream_text(openai("gpt-5"))
+let mut stream = stream_text(openai("gpt-6.2-sol"))
     .prompt("Give me a short example of borrowing.")
     .await?;
 {
@@ -43,12 +43,12 @@ character, with optional pacing.
 
 | Family | Calls | Lazy selectors |
 |---|---|---|
-| Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax` |
-| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai_embedding`, `google_embedding` / `gemini_embedding`, `vertex_gemini_embedding`, `bedrock_embedding`, `azure_openai_embedding`, `alibaba_embedding`, `cohere_embedding` |
-| Image | `generate_image` | `openai_image`, `google_image` / `gemini_image`, `vertex_gemini_image`, `bedrock_image`, `volcengine_image`, `xai_image`, `minimax_image` |
-| Speech | `generate_speech` | `openai_speech`, `google_speech` / `gemini_speech`, `groq_speech`, `deepgram_speech`, `elevenlabs_speech`, `xai_speech`, `minimax_speech` |
-| Transcription | `transcribe` | `openai_transcription`, `groq_transcription`, `deepgram_transcription`, `elevenlabs_transcription`, `xai_transcription` |
-| Rerank | `rerank` | `cohere_rerank` |
+| Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
+| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai_embedding`, `google_embedding` / `gemini_embedding`, `vertex_gemini_embedding`, `bedrock_embedding`, `azure_openai_embedding`, `mistral_embedding`, `alibaba_embedding`, `cohere_embedding` |
+| Image | `generate_image` | `openai_image`, `google_image` / `gemini_image`, `vertex_gemini_image`, `bedrock_image`, `azure_openai_image`, `volcengine_image`, `xai_image`, `minimax_image` |
+| Speech | `generate_speech` | `openai_speech`, `google_speech` / `gemini_speech`, `azure_openai_speech`, `groq_speech`, `deepgram_speech`, `elevenlabs_speech`, `xai_speech`, `minimax_speech` |
+| Transcription | `transcribe` | `openai_transcription`, `azure_openai_transcription`, `mistral_transcription`, `groq_transcription`, `deepgram_transcription`, `elevenlabs_transcription`, `xai_transcription` |
+| Rerank | `rerank` | `bedrock_rerank`, `cohere_rerank` |
 
 Language, image, speech, transcription, and rerank use owned builders that implement `IntoFuture`
 and expose `.send()`. `embed_text` and `embed_many` are async helpers. Use `embedding::call` with a
