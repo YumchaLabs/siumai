@@ -249,7 +249,7 @@ impl DeepgramTranscriptionOptions {
         self
     }
 
-    /// Bias Nova-3 language detection when the transcription language is `multi`.
+    /// Bias Nova-3 language detection. Non-empty hints require the request language `multi`.
     pub fn with_language_hints(
         mut self,
         codes: impl IntoIterator<Item = impl Into<String>>,

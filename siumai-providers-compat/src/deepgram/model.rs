@@ -68,6 +68,18 @@ impl DeepgramTranscriptionModel {
             ));
         }
 
+        if request.language() != Some("multi")
+            && options
+                .language_hints
+                .as_ref()
+                .is_some_and(|hints| !hints.is_empty())
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Deepgram language hints require language=multi",
+            ));
+        }
+
         let target = RequestTarget::new(build_target(self.model_id(), request, options))
             .map_err(request_build_error)?;
         let content_type = HeaderValue::from_str(request.media_type()).map_err(|source| {
@@ -552,6 +564,25 @@ mod tests {
         let response = model.transcribe(audio, call).await.unwrap();
         assert_eq!(response.text, "hello world");
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn language_hints_reject_fixed_or_unspecified_language_before_transport() {
+        let server = wiremock::MockServer::start().await;
+        let model = provider_at(&server.uri())
+            .default_transcription_model()
+            .unwrap();
+        let options = DeepgramTranscriptionOptions::new().with_language_hints(["en", "es"]);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &options)
+            .unwrap();
+        let audio = TranscriptionRequest::new(Bytes::from_static(b"audio"), "audio/wav").unwrap();
+        for request in [audio.clone().with_language("en").unwrap(), audio] {
+            let error = model.transcribe(request, call.clone()).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("require language=multi"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

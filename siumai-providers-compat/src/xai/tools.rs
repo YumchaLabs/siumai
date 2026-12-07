@@ -186,11 +186,46 @@ impl XaiFileSearchTool {
     }
 }
 
+/// Sensitive xAI MCP text that is redacted in diagnostics.
+///
+/// Serde preserves the original value for typed provider options and wire encoding.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct XaiMcpSecret(String);
+
+impl XaiMcpSecret {
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for XaiMcpSecret {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for XaiMcpSecret {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl fmt::Debug for XaiMcpSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
 /// xAI remote-MCP configuration.
+///
+/// `Debug` redacts MCP configuration. As with OpenAI MCP tools, Serde produces
+/// an options payload containing the server URL, authorization, and headers for
+/// typed provider options, so treat the serialized JSON as sensitive.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct XaiMcpTool {
-    pub server_url: String,
+    pub server_url: XaiMcpSecret,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,9 +233,9 @@ pub struct XaiMcpTool {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    authorization: Option<String>,
+    authorization: Option<XaiMcpSecret>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, XaiMcpSecret>,
 }
 
 impl XaiMcpTool {
@@ -209,7 +244,7 @@ impl XaiMcpTool {
     /// Use distinct labels when configuring multiple servers in one call.
     pub fn new(server_url: impl Into<String>) -> Self {
         Self {
-            server_url: server_url.into(),
+            server_url: XaiMcpSecret(server_url.into()),
             server_label: None,
             server_description: None,
             allowed_tools: Vec::new(),
@@ -230,14 +265,14 @@ impl XaiMcpTool {
 
     /// Set the authorization token xAI forwards to this MCP server.
     pub fn with_authorization(mut self, token: impl Into<String>) -> Self {
-        self.authorization = Some(token.into());
+        self.authorization = Some(XaiMcpSecret(token.into()));
         self
     }
 
     /// Add a header xAI forwards to this MCP server. Header names are case-insensitive.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers
-            .insert(name.into().to_ascii_lowercase(), value.into());
+            .insert(name.into().to_ascii_lowercase(), XaiMcpSecret(value.into()));
         self
     }
 
@@ -249,6 +284,10 @@ impl XaiMcpTool {
         self.allowed_tools = tools.into_iter().map(Into::into).collect();
         self
     }
+
+    pub(crate) fn effective_server_label(&self) -> &str {
+        self.server_label.as_deref().unwrap_or("mcp")
+    }
 }
 
 impl fmt::Debug for XaiMcpTool {
@@ -256,9 +295,9 @@ impl fmt::Debug for XaiMcpTool {
         formatter
             .debug_struct("XaiMcpTool")
             .field("server_url", &"[REDACTED]")
-            .field("server_label", &self.server_label)
-            .field("server_description", &self.server_description)
-            .field("allowed_tools", &self.allowed_tools)
+            .field("server_label_bytes", &self.effective_server_label().len())
+            .field("has_server_description", &self.server_description.is_some())
+            .field("allowed_tool_count", &self.allowed_tools.len())
             .field("has_authorization", &self.authorization.is_some())
             .field("header_count", &self.headers.len())
             .finish()
@@ -426,9 +465,10 @@ impl XaiResponsesTool {
                 }
             }
             Self::Mcp { options } => {
-                let server_url = url::Url::parse(&options.server_url).map_err(|_| {
-                    format!("native_tools[{index}].server_url must be an absolute HTTPS URL")
-                })?;
+                let server_url =
+                    url::Url::parse(options.server_url.expose_secret()).map_err(|_| {
+                        format!("native_tools[{index}].server_url must be an absolute HTTPS URL")
+                    })?;
                 if server_url.scheme() != "https"
                     || server_url.host_str().is_none()
                     || !server_url.username().is_empty()
@@ -445,7 +485,8 @@ impl XaiResponsesTool {
                         "native_tools[{index}].server_label must be non-empty and control-free"
                     ));
                 }
-                if options.authorization.as_deref().is_some_and(|value| {
+                if options.authorization.as_ref().is_some_and(|secret| {
+                    let value = secret.expose_secret();
                     value.trim().is_empty() || HeaderValue::from_str(value).is_err()
                 }) {
                     return Err(format!(
@@ -454,7 +495,7 @@ impl XaiResponsesTool {
                 }
                 for (name, value) in &options.headers {
                     if HeaderName::from_bytes(name.as_bytes()).is_err()
-                        || HeaderValue::from_str(value).is_err()
+                        || HeaderValue::from_str(value.expose_secret()).is_err()
                     {
                         return Err(format!(
                             "native_tools[{index}].headers contains an invalid header"
@@ -507,10 +548,10 @@ impl XaiResponsesTool {
                 ));
             }
         };
-        if matches!(self, Self::Mcp { .. }) {
-            object
-                .entry("server_label".to_owned())
-                .or_insert_with(|| serde_json::Value::String("mcp".to_owned()));
+        if let Self::Mcp { options } = self {
+            object.entry("server_label".to_owned()).or_insert_with(|| {
+                serde_json::Value::String(options.effective_server_label().to_owned())
+            });
         }
         if let Some(location) = object
             .get_mut("user_location")

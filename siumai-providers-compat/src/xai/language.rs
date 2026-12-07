@@ -21,17 +21,18 @@ use http::header::{HeaderName, HeaderValue};
 use serde_json::{Map, Value};
 use siumai_core::{
     ApiStability, CatalogError, Error, InvalidId, LanguageRequest, ModelCatalog, ModelId,
-    ModelLifecycle, ModelProfile, PlatformId, ProfileError, ProfileId, ProviderId, ReplayDomain,
-    SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity,
+    ModelLifecycle, ModelProfile, PlatformId, ProfileError, ProfileId, ProviderId, ProviderScope,
+    ReplayDomain, SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity, Warning,
 };
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsDialect, DialectError, WireFieldName,
 };
 use siumai_protocol_openai::responses::ResponsesWireDialect;
-use siumai_transport::EndpointConfig;
+use siumai_transport::{EndpointConfig, RequestHeaders};
 use thiserror::Error as ThisError;
 
 use crate::xai::provider_options::{XaiChatOptions, XaiResponsesOptions};
+use crate::xai::tools::XaiResponsesTool;
 
 use super::models;
 
@@ -279,17 +280,11 @@ impl ChatCodecPolicy for XaiChatCodecPolicy {
 #[derive(Debug, Default)]
 struct XaiResponsesCodecPolicy;
 
-impl ResponsesCodecPolicy for XaiResponsesCodecPolicy {
-    fn name(&self) -> &'static str {
-        "xai-responses-2026-12"
-    }
-
-    fn prepare(
-        &self,
-        _model: &ModelId,
+impl XaiResponsesCodecPolicy {
+    fn prepare_typed(
         request: LanguageRequest,
         mut extra: BTreeMap<String, Value>,
-    ) -> Result<PreparedResponsesCall, Error> {
+    ) -> Result<PreparedResponsesCall<XaiResponsesTool>, Error> {
         normalize_language_aliases(&mut extra);
         normalize_alias(&mut extra, "reasoningSummary", "reasoning_summary");
         normalize_alias(&mut extra, "previousResponseId", "previous_response_id");
@@ -317,13 +312,58 @@ impl ResponsesCodecPolicy for XaiResponsesCodecPolicy {
         for field in ["reasoning_effort", "reasoning_summary", "native_tools"] {
             extra.remove(field);
         }
-        let native_tools = encode_native_tools(
-            &options.native_tools,
-            crate::xai::tools::XaiResponsesTool::as_value,
-            "xAI hosted tool could not be serialized",
-        )?;
-        Ok(responses_call(request, extra, native_tools))
+        Ok(PreparedResponsesCall {
+            request,
+            extra,
+            headers: RequestHeaders::new(),
+            native_tools: options.native_tools,
+            function_tools: BTreeMap::new(),
+            warnings: Vec::new(),
+        })
     }
+}
+
+impl ResponsesCodecPolicy for XaiResponsesCodecPolicy {
+    fn name(&self) -> &'static str {
+        "xai-responses-2026-12"
+    }
+
+    fn prepare(
+        &self,
+        _model: &ModelId,
+        request: LanguageRequest,
+        extra: BTreeMap<String, Value>,
+    ) -> Result<PreparedResponsesCall, Error> {
+        let prepared = Self::prepare_typed(request, extra)?;
+        let tools = encode_xai_native_tools(&prepared.native_tools)?;
+        Ok(responses_call(prepared.request, prepared.extra, tools))
+    }
+
+    fn prepare_and_encode(
+        &self,
+        scope: &ProviderScope,
+        model: &ModelId,
+        request: LanguageRequest,
+        extra: BTreeMap<String, Value>,
+        stream: bool,
+        tools_disabled: bool,
+    ) -> Result<(Value, RequestHeaders, Vec<Warning>), Error> {
+        let mut prepared = Self::prepare_typed(request, extra)?;
+        if tools_disabled {
+            prepared.suppress_tools();
+        }
+        let tools = encode_xai_native_tools(&prepared.native_tools)?;
+        let body = prepared.encode_with_native_tools(scope, model, stream, tools)?;
+        Ok((body, prepared.headers, prepared.warnings))
+    }
+}
+
+fn encode_xai_native_tools(tools: &[XaiResponsesTool]) -> Result<Vec<Value>, Error> {
+    encode_native_tools(
+        tools,
+        XaiResponsesTool::as_value,
+        "xAI hosted tool could not be serialized",
+    )
 }
 
 fn normalize_language_aliases(extra: &mut BTreeMap<String, Value>) {
@@ -385,7 +425,10 @@ fn normalize_map_alias(object: &mut Map<String, Value>, alias: &str, wire: &str)
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use siumai_core::{CallOptions, LanguageModel, Message, ReplayDomainId, ToolChoice, ToolSpec};
+    use siumai_core::{
+        CallOptions, ErrorKind, LanguageModel, Message, ReplayDomainId, ToolChoice, ToolSpec,
+        WarningKind,
+    };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -417,17 +460,14 @@ mod tests {
             .clone()
             .into_iter()
             .collect();
-        let prepared = XaiResponsesCodecPolicy
-            .prepare(&model(), LanguageRequest::new(Vec::new()), extra)
-            .expect("prepare Responses request");
+        let prepared =
+            XaiResponsesCodecPolicy::prepare_typed(LanguageRequest::new(Vec::new()), extra)
+                .expect("prepare Responses request");
         assert_eq!(
             prepared.extra["reasoning"],
             serde_json::json!({"effort": "high", "summary": "detailed"})
         );
-        assert_eq!(
-            prepared.native_tools,
-            vec![serde_json::json!({"type": "web_search"})]
-        );
+        assert_eq!(prepared.native_tools, vec![XaiResponsesTool::web_search()]);
     }
 
     #[test]
@@ -470,6 +510,131 @@ mod tests {
                 .expect("ASCII prompt-cache key"),
             "cache-123"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_credentials_are_redacted_in_debug_and_preserved_on_the_wire() {
+        const SECRET: &str = "xai-mcp-credential-canary";
+        let url = format!("https://mcp.example.test/mcp?token={SECRET}");
+        let authorization = format!("token-{SECRET}");
+        let header = format!("header-{SECRET}");
+        let tool = XaiMcpTool::new(&url)
+            .with_authorization(&authorization)
+            .with_header("X-Private-Key", &header);
+        let options =
+            XaiResponsesOptions::new().with_native_tool(XaiResponsesTool::mcp_with(tool.clone()));
+
+        for debug in [
+            format!("{tool:?}"),
+            format!("{:?}", tool.server_url),
+            format!("{options:?}"),
+        ] {
+            assert!(!debug.contains(SECRET));
+        }
+
+        // As with OpenAI MCP tools, Serde is the typed-options codec, so the options JSON is sensitive.
+        let serialized_tool = serde_json::to_string(&tool).unwrap();
+        let serialized_options = serde_json::to_string(&options).unwrap();
+        let tool_json = json!({"server_url": url, "authorization": authorization,
+            "headers": {"x-private-key": header}});
+        let options_json: Value = serde_json::from_str(&serialized_options).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&serialized_tool).unwrap(),
+            tool_json
+        );
+        assert_eq!(options_json["native_tools"][0]["options"], tool_json);
+        assert_eq!(
+            serde_json::from_str::<XaiMcpTool>(&serialized_tool).unwrap(),
+            tool
+        );
+        assert_eq!(
+            serde_json::from_str::<XaiResponsesOptions>(&serialized_options).unwrap(),
+            options
+        );
+        let extra = serde_json::from_str(&serialized_options).unwrap();
+        let mut prepared = XaiResponsesCodecPolicy::prepare_typed(
+            LanguageRequest::new(vec![Message::user(SECRET)]),
+            extra,
+        )
+        .unwrap();
+        prepared.extra.insert("private".to_owned(), json!(SECRET));
+        prepared.headers = RequestHeaders::new()
+            .try_insert(
+                HeaderName::from_static("x-private-key"),
+                HeaderValue::from_static(SECRET),
+            )
+            .unwrap();
+        prepared
+            .warnings
+            .push(Warning::new(WarningKind::IgnoredOption, SECRET));
+        assert!(!format!("{prepared:?}").contains(SECRET));
+        assert!(!format!("{:?}", prepared.native_tools).contains(SECRET));
+        assert!(!prepared.extra.contains_key("native_tools"));
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "resp-mcp", "model": "future-grok-model", "status": "completed", "output": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let model = XaiProvider::builder(XaiCredential::unauthenticated())
+            .with_local_base_url(format!("{}/v1", server.uri()))
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("xai-test").unwrap(),
+            ))
+            .build()
+            .unwrap()
+            .responses(model().to_string())
+            .unwrap();
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &options)
+            .unwrap();
+        assert!(!format!("{call:?}").contains(SECRET));
+        model
+            .generate(LanguageRequest::new(vec![Message::user("lookup")]), call)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let wire: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            wire["tools"],
+            json!([{
+                "type": "mcp", "server_label": "mcp", "server_url": url,
+                "authorization": authorization, "headers": {"x-private-key": header}
+            }])
+        );
+    }
+
+    #[test]
+    fn mcp_labels_must_be_distinct_after_applying_the_default() {
+        let prepare = |labels: [Option<&str>; 2]| {
+            let tools = labels.into_iter().enumerate().map(|(index, label)| {
+                let mut tool = XaiMcpTool::new(format!("https://mcp.example.test/server-{index}"));
+                if let Some(label) = label {
+                    tool = tool.with_server_label(label);
+                }
+                XaiResponsesTool::mcp_with(tool)
+            });
+            let options = XaiResponsesOptions::new().with_native_tools(tools);
+            let extra = serde_json::from_value(serde_json::to_value(options).unwrap()).unwrap();
+            XaiResponsesCodecPolicy::prepare_typed(LanguageRequest::new(Vec::new()), extra)
+        };
+        for labels in [
+            [None, None],
+            [None, Some("mcp")],
+            [Some("docs"), Some("docs")],
+        ] {
+            let error = prepare(labels).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+        let prepared = prepare([None, Some("docs")]).unwrap();
+        let tools = encode_xai_native_tools(&prepared.native_tools).unwrap();
+        assert_eq!(tools[0]["server_label"], "mcp");
+        assert_eq!(tools[1]["server_label"], "docs");
     }
 
     #[tokio::test]

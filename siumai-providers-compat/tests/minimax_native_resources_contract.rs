@@ -7,7 +7,12 @@ use siumai_core::{
 };
 use siumai_providers_compat::minimax::{
     MinimaxCredential, MinimaxProvider,
-    models::{image::IMAGE_01, music::MUSIC_3_0, speech::SPEECH_2_8_HD, video::MINIMAX_H3},
+    models::{
+        image::{IMAGE_01, MINIMAX_H3_IMAGE},
+        music::MUSIC_3_0,
+        speech::SPEECH_2_8_HD,
+        video::MINIMAX_H3,
+    },
     resources::{
         MinimaxCustomVoiceId, MinimaxCustomVoiceKind, MinimaxFileDeletePurpose, MinimaxFileId,
         MinimaxImageAspectRatio, MinimaxImageRequest, MinimaxMusicAudioFormat,
@@ -450,6 +455,51 @@ async fn image_generation_encodes_typed_options_and_decodes_urls() {
     assert_eq!(body["seed"], json!(7));
     assert_eq!(body["n"], json!(1));
     assert_eq!(body["prompt_optimizer"], json!(true));
+}
+
+#[tokio::test]
+async fn h3_image_classifies_http_ok_provider_failure_without_data() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/images/generations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "base_resp": {"status_code": 1004, "status_msg": "private H3 error"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = provider(&server)
+        .images()
+        .generate(MinimaxImageRequest::new(MINIMAX_H3_IMAGE, "A geometric red fox").unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Authentication);
+    let diagnostics = error.diagnostics().unwrap();
+    assert_eq!(diagnostics.status(), Some(200));
+    assert_eq!(diagnostics.provider_code(), Some("1004"));
+    assert!(!format!("{error:?}").contains("private H3 error"));
+}
+
+#[tokio::test]
+async fn h3_image_requires_data_and_matching_count_on_success() {
+    for body in [
+        json!({"base_resp": {"status_code": 0}}),
+        json!({"data": []}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/images/generations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = provider(&server)
+            .images()
+            .generate(MinimaxImageRequest::new(MINIMAX_H3_IMAGE, "A geometric red fox").unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+    }
 }
 
 #[tokio::test]

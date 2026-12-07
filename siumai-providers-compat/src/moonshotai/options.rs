@@ -20,6 +20,16 @@ pub enum KimiReasoningEffort {
     Max,
 }
 
+impl KimiReasoningEffort {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// Thinking mode supported by current Kimi K2.x models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
