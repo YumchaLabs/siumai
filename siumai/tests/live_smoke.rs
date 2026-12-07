@@ -8,7 +8,7 @@
 //!
 //! Run explicitly with:
 //! ```bash
-//! cargo test -p siumai --test live_smoke --all-features -- --ignored --nocapture
+//! cargo nextest run -p siumai --test live_smoke --all-features --run-ignored only --no-capture
 //! ```
 
 #[cfg(any(
@@ -130,7 +130,7 @@ async fn live_deepseek_chat() {
         std::env::var("SIUMAI_LIVE_DEEPSEEK_MODEL").unwrap_or_else(|_| DEEPSEEK_FLASH.to_string());
     let result = generate_text(deepseek(model_id))
         .prompt("Reply with exactly: DEEPSEEK-OK")
-        .max_tokens(16)
+        .max_tokens(256)
         .await
         .expect("DeepSeek generate_text failed");
     assert!(!result.text().trim().is_empty());
@@ -287,7 +287,7 @@ async fn live_cross_protocol_deepseek_to_openai_responses_sse() {
         .resolve()
         .expect("resolve DeepSeek");
     let mut request = LanguageRequest::new(vec![Message::user("Reply with 2 words: deepseek ok")]);
-    request.generation.max_output_tokens = Some(24);
+    request.generation.max_output_tokens = Some(256);
 
     let stream = model
         .stream(request, CallOptions::default())

@@ -125,5 +125,5 @@ cross-protocol streaming against your configured environment variables (`OPENAI_
 `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`):
 
 ```sh
-cargo test -p siumai --test live_smoke --all-features -- --ignored --nocapture
+cargo nextest run -p siumai --test live_smoke --all-features --run-ignored only --no-capture
 ```
