@@ -3,6 +3,9 @@
     feature = "openrouter",
     feature = "azure-openai",
     feature = "perplexity",
+    feature = "together",
+    feature = "fireworks",
+    feature = "cerebras",
     feature = "deepinfra",
     feature = "siliconflow",
     feature = "nvidia",
@@ -507,6 +510,9 @@ async fn perplexity_uses_the_documented_sonar_target() {
 }
 
 #[cfg(any(
+    feature = "together",
+    feature = "fireworks",
+    feature = "cerebras",
     feature = "deepinfra",
     feature = "siliconflow",
     feature = "nvidia",
@@ -562,7 +568,14 @@ mod popular_presets {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    #[cfg(any(feature = "deepinfra", feature = "siliconflow", feature = "nvidia"))]
+    #[cfg(any(
+        feature = "together",
+        feature = "fireworks",
+        feature = "cerebras",
+        feature = "deepinfra",
+        feature = "siliconflow",
+        feature = "nvidia"
+    ))]
     macro_rules! cloud_preset_contract {
         ($test:ident, $provider:ident, $id:literal, $url:literal, $key_env:literal) => {
             #[tokio::test]
@@ -610,6 +623,30 @@ mod popular_presets {
         };
     }
 
+    #[cfg(feature = "together")]
+    cloud_preset_contract!(
+        together_auth_and_base_path,
+        TogetherProvider,
+        "together",
+        "https://api.together.ai/v1",
+        "TOGETHER_API_KEY"
+    );
+    #[cfg(feature = "fireworks")]
+    cloud_preset_contract!(
+        fireworks_auth_and_base_path,
+        FireworksProvider,
+        "fireworks",
+        "https://api.fireworks.ai/inference/v1",
+        "FIREWORKS_API_KEY"
+    );
+    #[cfg(feature = "cerebras")]
+    cloud_preset_contract!(
+        cerebras_auth_and_base_path,
+        CerebrasProvider,
+        "cerebras",
+        "https://api.cerebras.ai/v1",
+        "CEREBRAS_API_KEY"
+    );
     #[cfg(feature = "deepinfra")]
     cloud_preset_contract!(
         deepinfra_auth_and_base_path,

@@ -1,0 +1,390 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use siumai_core::{
+    Error, LanguageRequest, ModelFamily, ModelId, ProviderOptionError, ReasoningEffort,
+    TypedProviderOptions,
+};
+use siumai_protocol_openai::chat_completions::{API_MODE_ID, ChatCompletionsDialect};
+use siumai_transport::RequestHeaders;
+
+use crate::extension::v1::{ChatCodecPolicy, PreparedChatCall};
+
+use super::super::chat::{
+    apply_raw_chat_options, decode_options, encode_options, invalid_option, valid_option_text,
+};
+use super::tool_suppression_error;
+
+/// Per-call OpenRouter options. Bind these to a model with `CallOptions::with_provider_options_for`.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenRouterOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<OpenRouterProviderPreferences>,
+    /// Use `middle-out` to request the context compression plugin.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub transforms: Vec<String>,
+    /// Ordered model IDs for server-side fallback from the selected model.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Legacy `fallback` or `sort` alias for the provider sort partition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<OpenRouterReasoningConfig>,
+    /// Request usage accounting through OpenRouter's `usage.include` field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_usage: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+impl fmt::Debug for OpenRouterOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenRouterOptions")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Caller-selected endpoint filters and sorting for OpenRouter routing.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenRouterProviderPreferences {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_fallbacks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_parameters: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_collection: Option<OpenRouterDataCollection>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quantizations: Vec<OpenRouterQuantization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort: Option<OpenRouterProviderSort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_price: Option<OpenRouterMaxPrice>,
+}
+
+impl fmt::Debug for OpenRouterProviderPreferences {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenRouterProviderPreferences")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Policy for routing to providers that collect data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenRouterDataCollection {
+    Allow,
+    Deny,
+}
+
+/// Quantization filters from the OpenRouter provider routing schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenRouterQuantization {
+    Int4,
+    Int8,
+    Fp4,
+    Mxfp4,
+    Nvfp4,
+    Fp6,
+    Fp8,
+    Mxfp8,
+    Fp16,
+    Bf16,
+    Fp32,
+    Unknown,
+}
+
+/// OpenRouter endpoint sort metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenRouterSortBy {
+    Price,
+    Throughput,
+    Latency,
+    Exacto,
+}
+
+/// How OpenRouter groups endpoints before sorting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenRouterSortPartition {
+    Model,
+    None,
+}
+
+/// Sort within each model or choose how to sort across fallbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum OpenRouterProviderSort {
+    By(OpenRouterSortBy),
+    Partitioned {
+        by: OpenRouterSortBy,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        partition: Option<OpenRouterSortPartition>,
+    },
+}
+
+/// Maximum acceptable USD prices, encoded as decimal strings for the Chat API.
+/// Token prices are per million tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenRouterMaxPrice {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<f64>,
+}
+
+/// Native reasoning controls for OpenRouter's chat endpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenRouterReasoningConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl TypedProviderOptions for OpenRouterOptions {
+    const NAMESPACE: &'static str = "openrouter";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+    const API_MODE: Option<&'static str> = Some(API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        if self
+            .transforms
+            .iter()
+            .any(|transform| transform != "middle-out")
+            || self.transforms.len() > 1
+        {
+            return Err(invalid_option(
+                "transforms",
+                "expected a single middle-out transform",
+            ));
+        }
+        if self.models.iter().any(|model| ModelId::new(model).is_err()) {
+            return Err(invalid_option(
+                "models",
+                "each fallback must be a valid model ID",
+            ));
+        }
+        let partition = match self.route.as_deref() {
+            None => None,
+            Some("fallback") => Some(OpenRouterSortPartition::Model),
+            Some("sort") => Some(OpenRouterSortPartition::None),
+            Some(_) => return Err(invalid_option("route", "expected fallback or sort")),
+        };
+        if self
+            .user
+            .as_deref()
+            .is_some_and(|user| !valid_option_text(user))
+        {
+            return Err(invalid_option(
+                "user",
+                "expected a nonempty identifier without control characters",
+            ));
+        }
+        if let Some(provider) = &self.provider {
+            provider.validate(partition)?;
+        }
+        if let Some(reasoning) = &self.reasoning
+            && (reasoning.max_tokens == Some(0)
+                || (reasoning.effort.is_some() && reasoning.max_tokens.is_some()))
+        {
+            return Err(invalid_option(
+                "reasoning",
+                "choose effort or a positive token budget",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl OpenRouterProviderPreferences {
+    fn validate(&self, route: Option<OpenRouterSortPartition>) -> Result<(), ProviderOptionError> {
+        for (path, slugs) in [
+            ("provider.order", &self.order),
+            ("provider.only", &self.only),
+            ("provider.ignore", &self.ignore),
+        ] {
+            if slugs.iter().any(|slug| !valid_option_text(slug)) {
+                return Err(invalid_option(
+                    path,
+                    "each provider slug must be nonempty and trimmed",
+                ));
+            }
+        }
+        if let Some(OpenRouterProviderSort::Partitioned {
+            partition: Some(partition),
+            ..
+        }) = self.sort
+            && route.is_some_and(|route| route != partition)
+        {
+            return Err(invalid_option(
+                "route",
+                "route conflicts with provider.sort.partition",
+            ));
+        }
+        if let Some(price) = self.max_price
+            && [
+                price.prompt,
+                price.completion,
+                price.request,
+                price.image,
+                price.audio,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|value| !value.is_finite() || value < 0.0)
+        {
+            return Err(invalid_option(
+                "provider.max_price",
+                "prices must be finite and nonnegative",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct OpenRouterChatCodec(pub(super) RequestHeaders);
+
+// The compatibility engine removes this field before encoding when tools are disabled.
+// The overlay consumes the marker locally before it adds any caller-supplied raw fields.
+const TOOL_MARKER: &str = "web_search_options";
+
+impl ChatCodecPolicy for OpenRouterChatCodec {
+    fn name(&self) -> &'static str {
+        "openrouter"
+    }
+
+    fn prepare(
+        &self,
+        model: &ModelId,
+        mut request: LanguageRequest,
+        dialect: ChatCompletionsDialect,
+        extra: BTreeMap<String, Value>,
+    ) -> Result<PreparedChatCall, Error> {
+        let options = decode_options::<OpenRouterOptions>(extra)?;
+        let mut extra = encode_options(&options)?;
+        if let Some(prices) = extra
+            .get_mut("provider")
+            .and_then(|provider| provider.get_mut("max_price"))
+            .and_then(Value::as_object_mut)
+        {
+            for price in prices.values_mut() {
+                *price = Value::String(price.to_string());
+            }
+        }
+        if extra.remove("transforms").is_some() {
+            extra.insert("plugins".to_owned(), json!([{"id": "context-compression"}]));
+        }
+        if let Some(include) = extra.remove("include_usage") {
+            extra.insert("usage".to_owned(), json!({"include": include}));
+        }
+        if !options.models.is_empty() && options.models[0] != model.as_str() {
+            let fallbacks = std::iter::once(model.as_str())
+                .chain(
+                    options
+                        .models
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|id| *id != model.as_str()),
+                )
+                .collect::<Vec<_>>();
+            extra.insert("models".to_owned(), json!(fallbacks));
+        }
+        if let Some(reasoning) = &options.reasoning
+            && (reasoning.effort.is_some()
+                || reasoning.max_tokens.is_some()
+                || reasoning.enabled == Some(false))
+        {
+            request.generation.reasoning = None;
+        }
+        let dialect = if let Some(include_usage) = options.include_usage {
+            dialect.with_stream_usage(include_usage)
+        } else {
+            dialect
+        };
+        extra.insert(TOOL_MARKER.to_owned(), Value::Null);
+        Ok(PreparedChatCall {
+            request,
+            dialect,
+            extra,
+            headers: self.0.clone(),
+            prompt_cache_resolver: None,
+            warnings: Vec::new(),
+        })
+    }
+
+    fn apply_raw_body_overlay(
+        &self,
+        body: &mut Value,
+        raw: Option<&Map<String, Value>>,
+    ) -> Result<(), ProviderOptionError> {
+        let tools_disabled = body
+            .as_object_mut()
+            .and_then(|body| body.shift_remove(TOOL_MARKER))
+            .is_none();
+        if let Some(models) = raw.and_then(|raw| raw.get("models"))
+            && !models.is_null()
+            && models.get(0) != body.get("model")
+        {
+            return Err(invalid_option(
+                "models",
+                "raw fallbacks must begin with the selected model ID",
+            ));
+        }
+        apply_raw_chat_options(body, raw)?;
+        if tools_disabled {
+            if body
+                .get("models")
+                .and_then(Value::as_array)
+                .is_some_and(|models| {
+                    models
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|model| tool_suppression_error(model).is_some())
+                })
+            {
+                return Err(invalid_option(
+                    "models",
+                    "a fallback model can enable server-side tools",
+                ));
+            }
+            if body.get("preset").is_some_and(|preset| !preset.is_null())
+                || body
+                    .pointer("/provider/options")
+                    .is_some_and(|options| !options.is_null())
+            {
+                return Err(invalid_option(
+                    "$",
+                    "the routing configuration can enable server-side tools",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
