@@ -111,14 +111,14 @@ impl OpenAiCompatibleLanguageModel {
                 wire_dialect,
                 codec_policy,
             } => {
-                let mut prepared = codec_policy.prepare(model, request, typed)?;
-                if tools_disabled {
-                    suppress_tools(&mut prepared.request);
-                    prepared.extra.retain(|field, _| !is_tool_option(field));
-                    prepared.native_tools.clear();
-                    prepared.function_tools.clear();
-                }
-                let mut body = codec_policy.encode_request(scope, model, &prepared, stream)?;
+                let (mut body, headers, warnings) = codec_policy.prepare_and_encode(
+                    scope,
+                    model,
+                    request,
+                    typed,
+                    stream,
+                    tools_disabled,
+                )?;
                 codec_policy
                     .apply_raw_body_overlay(&mut body, raw.as_ref())
                     .map_err(|source| option_error(mode, source))?;
@@ -133,8 +133,8 @@ impl OpenAiCompatibleLanguageModel {
                 (
                     target,
                     body,
-                    prepared.headers,
-                    prepared.warnings,
+                    headers,
+                    warnings,
                     CompatibleDecoder::Responses {
                         scope: scope.clone(),
                         model: model.clone(),
@@ -239,7 +239,7 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
     }
 }
 
-fn suppress_tools(request: &mut LanguageRequest) {
+pub(super) fn suppress_tools(request: &mut LanguageRequest) {
     request.tools.clear();
     request.tool_choice = None;
 }

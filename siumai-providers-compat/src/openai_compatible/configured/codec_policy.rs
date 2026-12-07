@@ -158,6 +158,25 @@ pub trait ResponsesCodecPolicy: Send + Sync {
         prepared.encode(scope, model, stream)
     }
 
+    /// Prepare and encode a call, allowing a provider to defer hosted-tool projection.
+    #[doc(hidden)]
+    fn prepare_and_encode(
+        &self,
+        scope: &ProviderScope,
+        model: &ModelId,
+        request: LanguageRequest,
+        extra: BTreeMap<String, Value>,
+        stream: bool,
+        tools_disabled: bool,
+    ) -> Result<(Value, RequestHeaders, Vec<Warning>), Error> {
+        let mut prepared = self.prepare(model, request, extra)?;
+        if tools_disabled {
+            prepared.suppress_tools();
+        }
+        let body = self.encode_request(scope, model, &prepared, stream)?;
+        Ok((body, prepared.headers, prepared.warnings))
+    }
+
     /// Apply a reviewed raw provider-body overlay after all typed codec behavior.
     fn apply_raw_body_overlay(
         &self,
@@ -189,14 +208,28 @@ pub trait ResponsesCodecPolicy: Send + Sync {
     }
 }
 
-#[derive(Debug)]
-pub struct PreparedResponsesCall {
+pub struct PreparedResponsesCall<T = Value> {
     pub request: LanguageRequest,
     pub extra: BTreeMap<String, Value>,
     pub headers: RequestHeaders,
-    pub native_tools: Vec<Value>,
+    pub native_tools: Vec<T>,
     pub function_tools: BTreeMap<String, FunctionToolEncodingOptions>,
     pub warnings: Vec<Warning>,
+}
+
+impl<T> fmt::Debug for PreparedResponsesCall<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedResponsesCall")
+            .field("message_count", &self.request.messages.len())
+            .field("request_tool_count", &self.request.tools.len())
+            .field("extra_field_count", &self.extra.len())
+            .field("header_count", &self.headers.iter().count())
+            .field("native_tool_count", &self.native_tools.len())
+            .field("function_tool_count", &self.function_tools.len())
+            .field("warning_count", &self.warnings.len())
+            .finish()
+    }
 }
 
 impl PreparedResponsesCall {
@@ -206,9 +239,29 @@ impl PreparedResponsesCall {
         model: &ModelId,
         stream: bool,
     ) -> Result<Value, Error> {
+        self.encode_with_native_tools(scope, model, stream, self.native_tools.iter().cloned())
+    }
+}
+
+impl<T> PreparedResponsesCall<T> {
+    pub(crate) fn suppress_tools(&mut self) {
+        super::model::suppress_tools(&mut self.request);
+        self.extra
+            .retain(|field, _| !super::provider::is_tool_option(field));
+        self.native_tools.clear();
+        self.function_tools.clear();
+    }
+
+    pub(crate) fn encode_with_native_tools(
+        &self,
+        scope: &ProviderScope,
+        model: &ModelId,
+        stream: bool,
+        native_tools: impl IntoIterator<Item = Value>,
+    ) -> Result<Value, Error> {
         let mut encoding = RequestEncodingOptions::new(stream).with_extra(self.extra.clone());
-        for tool in &self.native_tools {
-            encoding = encoding.with_native_tool(tool.clone());
+        for tool in native_tools {
+            encoding = encoding.with_native_tool(tool);
         }
         for (name, options) in &self.function_tools {
             encoding = encoding.with_function_tool_options(name, options.clone());

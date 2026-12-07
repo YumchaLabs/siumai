@@ -4,7 +4,7 @@
 //! endpoints share an OpenAI-shaped transport, but their provider tools, cache semantics, and
 //! source/citation behavior are not interchangeable.
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use crate::anthropic_compatible::MessagesCallOptions;
 use crate::internal::language_codec::{option_value, rejected, validate_previous_response_id};
@@ -98,6 +98,8 @@ pub struct AlibabaPromptCacheBreakpoint {
     pub message_index: usize,
     pub content_index: usize,
 }
+
+pub(super) const MAX_CHAT_CACHE_BREAKPOINTS: usize = 4;
 
 impl AlibabaPromptCacheBreakpoint {
     pub const fn new(message_index: usize, content_index: usize) -> Self {
@@ -234,7 +236,8 @@ pub struct AlibabaChatOptions {
     pub enable_search: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_options: Option<AlibabaSearchOptions>,
-    /// Explicit Alibaba prompt-cache breakpoints, limited to four per request.
+    /// Indexed breakpoints. At most four distinct content nodes may be marked across
+    /// these breakpoints and direct content cache annotations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_cache_breakpoints: Vec<AlibabaPromptCacheBreakpoint>,
 }
@@ -340,7 +343,10 @@ impl TypedProviderOptions for AlibabaChatOptions {
                 "search_options requires enable_search=true",
             ));
         }
-        if self.prompt_cache_breakpoints.len() > 4 {
+        let mut distinct = BTreeSet::new();
+        if self.prompt_cache_breakpoints.iter().any(|breakpoint| {
+            distinct.insert(breakpoint) && distinct.len() > MAX_CHAT_CACHE_BREAKPOINTS
+        }) {
             return Err(rejected(
                 "prompt_cache_breakpoints",
                 "Alibaba accepts at most four explicit prompt-cache breakpoints",

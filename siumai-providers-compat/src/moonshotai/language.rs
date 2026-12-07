@@ -217,9 +217,12 @@ fn validate_model_options(
     options: &KimiLanguageOptions,
 ) -> Result<(), Error> {
     let portable_effort = request.generation.reasoning;
-    if portable_effort.is_some()
-        && (options.reasoning_effort.is_some() || options.thinking.is_some())
-    {
+    if portable_effort.is_some_and(|portable| {
+        options.thinking.is_some()
+            || options
+                .reasoning_effort
+                .is_some_and(|native| native.as_str() != portable.as_str())
+    }) {
         return Err(invalid(
             "Kimi portable reasoning conflicts with provider reasoning controls",
         ));

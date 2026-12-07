@@ -523,6 +523,16 @@ mod minimax {
         );
     }
 
+    #[test]
+    fn h3_image_counts_trailing_whitespace_toward_prompt_limit() {
+        let max_prompt = "界".repeat(32_000);
+        assert!(MinimaxImageRequest::new(MINIMAX_H3_IMAGE, &max_prompt).is_ok());
+        for prompt in [format!("{max_prompt} "), "  \t".to_owned()] {
+            let error = MinimaxImageRequest::new(MINIMAX_H3_IMAGE, prompt).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+    }
+
     #[tokio::test]
     async fn portable_image_uses_h3_dimensions_and_base64_representation() {
         let server = MockServer::start().await;

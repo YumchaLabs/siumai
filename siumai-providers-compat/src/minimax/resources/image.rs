@@ -377,11 +377,9 @@ impl MinimaxImageRequest {
     fn validate_basics(&self) -> Result<(), Error> {
         validate_non_empty(&self.model, "MiniMax image model must not be empty")?;
         if self.h3 {
-            validate_character_count(
-                self.prompt.trim(),
-                1..=MAX_H3_PROMPT_CHARACTERS,
-                "MiniMax H3 Image prompt must contain between 1 and 32000 characters",
-            )?;
+            let message = "MiniMax H3 Image prompt must contain between 1 and 32000 characters";
+            validate_non_empty(&self.prompt, message)?;
+            validate_character_count(&self.prompt, 1..=MAX_H3_PROMPT_CHARACTERS, message)?;
         } else {
             validate_character_count(
                 &self.prompt,
@@ -675,7 +673,7 @@ impl fmt::Debug for MinimaxImages {
 
 #[derive(Deserialize)]
 struct H3ImageResponseEnvelope {
-    data: Vec<H3ImageDataWire>,
+    data: Option<Vec<H3ImageDataWire>>,
     request_id: Option<String>,
     base_resp: Option<BaseResponse>,
     #[serde(flatten)]
@@ -699,16 +697,19 @@ impl H3ImageResponseEnvelope {
         format: MinimaxImageResponseFormat,
         requested_count: u8,
     ) -> Result<MinimaxImageGeneration, Error> {
-        if self.data.len() != usize::from(requested_count) {
+        let data = self
+            .data
+            .ok_or_else(|| protocol_violation("MiniMax H3 Image response omitted data"))?;
+        if data.len() != usize::from(requested_count) {
             return Err(protocol_violation(
                 "MiniMax H3 Image response count did not match the request",
             ));
         }
         let mut urls = Vec::new();
         let mut base64_images = Vec::new();
-        let mut items = Vec::with_capacity(self.data.len());
+        let mut items = Vec::with_capacity(data.len());
         let mut failed_count = 0;
-        for item in self.data {
+        for item in data {
             let H3ImageDataWire {
                 url,
                 b64_json,

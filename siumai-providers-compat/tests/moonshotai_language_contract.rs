@@ -3,7 +3,7 @@
 use futures_util::StreamExt;
 use siumai_core::{
     CallOptions, ErrorKind, LanguageModel, LanguageRequest, LanguageStreamEvent, Message,
-    MessageRole, ReplayDomain, ReplayDomainId, StreamTerminal, UsageValue,
+    MessageRole, ReasoningEffort, ReplayDomain, ReplayDomainId, StreamTerminal, UsageValue,
 };
 use siumai_providers_compat::moonshotai::{
     KIMI_K3, KimiAssistantPartial, KimiFileUpload, KimiFileUploadPurpose, KimiLanguageOptions,
@@ -51,7 +51,18 @@ async fn typed_kimi_options_and_cache_usage_survive_direct_generation() {
         .with_provider_options_for(&model, &kimi_options)
         .expect("call options");
 
-    let response = model.generate(request(), options).await.expect("response");
+    let mut matching = request();
+    matching.generation.reasoning = Some(ReasoningEffort::High);
+    let response = model
+        .generate(matching, options.clone())
+        .await
+        .expect("response");
+
+    let mut conflicting = request();
+    conflicting.generation.reasoning = Some(ReasoningEffort::Low);
+    let error = model.generate(conflicting, options).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("reasoning conflicts"));
 
     assert_eq!(response.usage().cache_read_tokens, UsageValue::Known(7));
     mock.assert_async().await;

@@ -24,15 +24,16 @@ use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use siumai_core::{
-    ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, ModelCatalog,
-    ModelFamily, ModelId, ModelLifecycle, ModelOperation, PlatformId, ProfileError, ProfileId,
-    ProviderId, ProviderScope, ReasoningEffort, ReplayDomain, SupportScope, VerificationDate,
-    VerifiedFidelity,
+    ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, Message,
+    ModelCatalog, ModelFamily, ModelId, ModelLifecycle, ModelOperation, PlatformId, ProfileError,
+    ProfileId, ProviderId, ProviderScope, ReasoningEffort, ReplayDomain, SupportScope,
+    VerificationDate, VerifiedFidelity,
 };
 use siumai_protocol_anthropic::messages::{
     API_MODE_ID as MESSAGES_API_MODE_ID, CacheControlWireStyle, MessagesEncodingRules,
     PROTOCOL_ID as MESSAGES_PROTOCOL_ID,
 };
+use siumai_protocol_openai::PromptCacheAnnotationResolver;
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsDialect, DialectError, MaxOutputTokensField, WireFieldName,
 };
@@ -48,7 +49,7 @@ use crate::alibaba::annotations::{
 use crate::alibaba::models;
 use crate::alibaba::options::{
     ALIBABA_SESSION_CACHE_HEADER, AlibabaChatOptions, AlibabaPromptCacheBreakpoint,
-    AlibabaResponsesOptions, AlibabaResponsesTool,
+    AlibabaResponsesOptions, AlibabaResponsesTool, MAX_CHAT_CACHE_BREAKPOINTS,
 };
 
 pub const PROVIDER_ID: &str = "alibaba";
@@ -480,6 +481,7 @@ fn attach_chat_cache_annotations(
     mut request: LanguageRequest,
     breakpoints: &[AlibabaPromptCacheBreakpoint],
 ) -> Result<LanguageRequest, Error> {
+    let resolver = AlibabaPromptCacheResolver;
     for breakpoint in breakpoints {
         let part = request
             .messages
@@ -491,6 +493,12 @@ fn attach_chat_cache_annotations(
                     "Alibaba prompt-cache breakpoint did not identify a request content node",
                 )
             })?;
+        if resolver
+            .resolve_content(part.annotations())?
+            .explicit_breakpoint()
+        {
+            continue;
+        }
         *part = part
             .clone()
             .with_provider_annotation(&AlibabaContentCache::new())
@@ -501,6 +509,20 @@ fn attach_chat_cache_annotations(
                 )
                 .with_source(source)
             })?;
+    }
+    let mut marked = 0;
+    for part in request.messages.iter().flat_map(Message::content) {
+        if resolver
+            .resolve_content(part.annotations())?
+            .explicit_breakpoint()
+        {
+            marked += 1;
+            if marked > MAX_CHAT_CACHE_BREAKPOINTS {
+                return Err(invalid(
+                    "Alibaba accepts at most four explicit prompt-cache breakpoints",
+                ));
+            }
+        }
     }
     Ok(request)
 }

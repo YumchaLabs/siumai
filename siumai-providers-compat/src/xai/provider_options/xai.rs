@@ -4,6 +4,8 @@
 //! `xai` provider-options namespace. The provider codec normalizes their ergonomic Rust-facing
 //! names to the current xAI wire contract.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
 use siumai_protocol_openai::chat_completions::API_MODE_ID as CHAT_API_MODE_ID;
@@ -264,6 +266,9 @@ impl XaiChatOptions {
 }
 
 /// xAI Responses-specific provider options.
+///
+/// Serialized options containing MCP tools also contain their server URLs and credentials.
+/// `Debug` redacts MCP configuration.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct XaiResponsesOptions {
@@ -347,7 +352,7 @@ impl std::fmt::Debug for XaiResponsesOptions {
             .field("include", &self.include)
             .field("service_tier", &self.service_tier)
             .field("has_safety_identifier", &self.safety_identifier.is_some())
-            .field("native_tools", &self.native_tools)
+            .field("native_tool_count", &self.native_tools.len())
             .finish()
     }
 }
@@ -451,9 +456,18 @@ impl TypedProviderOptions for XaiResponsesOptions {
         validate_non_empty_id("previous_response_id", self.previous_response_id.as_deref())?;
         validate_non_empty_id("prompt_cache_key", self.prompt_cache_key.as_deref())?;
         validate_non_empty_id("safety_identifier", self.safety_identifier.as_deref())?;
+        let mut labels = BTreeSet::new();
         for (index, tool) in self.native_tools.iter().enumerate() {
             tool.validate(index)
                 .map_err(|reason| rejected(format!("native_tools[{index}]"), reason))?;
+            if let XaiResponsesTool::Mcp { options } = tool
+                && !labels.insert(options.effective_server_label())
+            {
+                return Err(rejected(
+                    format!("native_tools[{index}].server_label"),
+                    "MCP server labels must be unique within one call",
+                ));
+            }
         }
         Ok(())
     }

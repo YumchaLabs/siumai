@@ -194,6 +194,68 @@ async fn chat_options_use_alibaba_namespace_and_decode_reasoning_content() {
 }
 
 #[tokio::test]
+async fn chat_cache_breakpoints_count_distinct_nodes_across_both_sources() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chat-cache", "model": "qwen4-max", "choices": [{
+                "index": 0, "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let model = provider(&server).chat_completions("qwen4-max").unwrap();
+    let build_request = |direct: &[usize]| {
+        let parts = (0..5).map(|index| {
+            let part = MessagePart::text(format!("part {index}"));
+            if direct.contains(&index) {
+                part.with_provider_annotation(&AlibabaContentCache::new())
+                    .unwrap()
+            } else {
+                part
+            }
+        });
+        siumai_core::LanguageRequest::new(vec![Message::new(MessageRole::User, parts)])
+    };
+    let indexed = (0..4).fold(AlibabaChatOptions::new(), |options, index| {
+        options.with_prompt_cache_breakpoint(AlibabaPromptCacheBreakpoint::new(0, index))
+    });
+    let indexed_call = CallOptions::default()
+        .with_provider_options_for(&model, &indexed)
+        .unwrap();
+
+    for (request, options) in [
+        (build_request(&[0, 1, 2, 3, 4]), CallOptions::default()),
+        (build_request(&[4]), indexed_call.clone()),
+    ] {
+        let error = model.generate(request, options).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("at most four explicit prompt-cache breakpoints")
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    model
+        .generate(build_request(&[0]), indexed_call)
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let content = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 5);
+    for part in &content[..4] {
+        assert_eq!(part["cache_control"], json!({"type": "ephemeral"}));
+    }
+    assert!(content[4].get("cache_control").is_none());
+}
+
+#[tokio::test]
 async fn messages_direct_contract_preserves_thinking_cache_and_usage() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
