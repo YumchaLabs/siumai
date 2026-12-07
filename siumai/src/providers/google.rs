@@ -20,20 +20,22 @@ pub use siumai_provider_gemini::{
     GeminiGeneratedVideoUri, GeminiImageModel, GeminiLanguageModel, GeminiMultimodalEmbeddingModel,
     GeminiMultimodalEmbeddingRequest, GeminiMultimodalEmbeddingResponse, GeminiProfile,
     GeminiProfileError, GeminiProvider, GeminiProviderBuilder, GeminiSpeechModel,
-    GeminiSpeechOptions, GeminiVeo, GeminiVeoAspectRatio, GeminiVeoConfig, GeminiVeoFailure,
-    GeminiVeoImage, GeminiVeoOperation, GeminiVeoOperationMetadata, GeminiVeoOperationRef,
-    GeminiVeoOperationState, GeminiVeoPersonGeneration, GeminiVeoRequest, GeminiVeoResolution,
-    GeminiVeoResult, GeminiVeoSource,
+    GeminiSpeechOptions, GeminiSpeechStyle, GeminiVeo, GeminiVeoAspectRatio, GeminiVeoConfig,
+    GeminiVeoFailure, GeminiVeoImage, GeminiVeoOperation, GeminiVeoOperationMetadata,
+    GeminiVeoOperationRef, GeminiVeoOperationState, GeminiVeoPersonGeneration, GeminiVeoRequest,
+    GeminiVeoResolution, GeminiVeoResult, GeminiVeoSource,
 };
 
 pub mod models {
     pub use siumai_provider_gemini::{
         GEMINI_2_5_FLASH_PREVIEW_TTS, GEMINI_2_5_PRO_PREVIEW_TTS, GEMINI_3_1_FLASH_IMAGE,
         GEMINI_3_1_FLASH_LITE_IMAGE, GEMINI_3_1_FLASH_TTS_PREVIEW, GEMINI_3_5_FLASH,
-        GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_8_FLASH, GEMINI_3_PRO_IMAGE,
-        GEMINI_4_ARGON, GEMINI_EMBEDDING_001, GEMINI_EMBEDDING_2, GEMINI_NANO_BANANA_2_1,
-        VEO_3_1_FAST_GENERATE_PREVIEW, VEO_3_1_GENERATE_PREVIEW, VEO_3_1_LITE_GENERATE_PREVIEW,
-        current_image_models, current_interactions_models,
+        GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
+        GEMINI_3_8_FLASH_LITE_TTS, GEMINI_3_8_FLASH_TTS, GEMINI_3_PRO_IMAGE, GEMINI_4_ARGON,
+        GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON, GEMINI_EMBEDDING_001,
+        GEMINI_EMBEDDING_2, GEMINI_NANO_BANANA_2_1, VEO_3_1_FAST_GENERATE_PREVIEW,
+        VEO_3_1_GENERATE_PREVIEW, VEO_3_1_LITE_GENERATE_PREVIEW, current_image_models,
+        current_interactions_models,
     };
 }
 
@@ -46,7 +48,9 @@ pub mod options {
         GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
         GeminiGenerateContentSearchTypes, GeminiGenerateContentServiceTier,
         GeminiGenerateContentThinking, GeminiGenerateContentThinkingLevel, GeminiImageAspectRatio,
-        GeminiImageOptions, GeminiImageSize, GeminiInteractionStorage, GeminiInteractionsOptions,
-        GeminiSpeechOptions, GeminiThinkingLevel, GeminiThinkingSummaries,
+        GeminiImageOptions, GeminiImageSize, GeminiInteractionStorage, GeminiInteractionsControls,
+        GeminiInteractionsHostedTool, GeminiInteractionsOptions, GeminiInteractionsSearchType,
+        GeminiInteractionsServiceTier, GeminiSpeechOptions, GeminiSpeechStyle, GeminiThinkingLevel,
+        GeminiThinkingSummaries,
     };
 }

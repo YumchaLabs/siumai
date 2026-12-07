@@ -70,8 +70,6 @@ pub use self::selectors::deepseek;
 pub use self::selectors::fireworks;
 #[cfg(feature = "lmstudio")]
 pub use self::selectors::lmstudio;
-#[cfg(feature = "mistral")]
-pub use self::selectors::mistral;
 #[cfg(feature = "moonshotai")]
 pub use self::selectors::moonshotai;
 #[cfg(feature = "nvidia")]
@@ -91,11 +89,14 @@ pub use self::selectors::vllm;
 #[cfg(feature = "alibaba")]
 pub use self::selectors::{alibaba, alibaba_embedding};
 #[cfg(feature = "azure-openai")]
-pub use self::selectors::{azure_openai, azure_openai_embedding};
+pub use self::selectors::{
+    azure_openai, azure_openai_embedding, azure_openai_image, azure_openai_speech,
+    azure_openai_transcription,
+};
 #[cfg(feature = "aws-bedrock")]
-pub use self::selectors::{bedrock, bedrock_embedding, bedrock_image};
+pub use self::selectors::{bedrock, bedrock_embedding, bedrock_image, bedrock_rerank};
 #[cfg(feature = "cohere")]
-pub use self::selectors::{cohere_embedding, cohere_rerank};
+pub use self::selectors::{cohere, cohere_embedding, cohere_rerank};
 #[cfg(feature = "deepgram")]
 pub use self::selectors::{deepgram_speech, deepgram_transcription};
 #[cfg(feature = "elevenlabs")]
@@ -109,6 +110,8 @@ pub use self::selectors::{
 pub use self::selectors::{groq, groq_speech, groq_transcription};
 #[cfg(feature = "minimax")]
 pub use self::selectors::{minimax, minimax_image, minimax_speech};
+#[cfg(feature = "mistral")]
+pub use self::selectors::{mistral, mistral_embedding, mistral_transcription};
 #[cfg(feature = "openai")]
 pub use self::selectors::{
     openai, openai_embedding, openai_image, openai_speech, openai_transcription,

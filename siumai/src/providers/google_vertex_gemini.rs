@@ -13,6 +13,14 @@ pub use siumai_provider_gemini::vertex::{
     VertexGeminiProvider, VertexGeminiProviderBuilder, VertexGeminiTokenSource,
 };
 
+/// Model identifiers from the Vertex Gemini language catalog.
+pub mod models {
+    pub use siumai_provider_gemini::{
+        GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH,
+        GEMINI_3_8_FLASH, GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON,
+    };
+}
+
 pub mod options {
     pub use siumai_provider_gemini::vertex::{
         GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockMethod,

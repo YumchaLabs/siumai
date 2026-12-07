@@ -703,6 +703,25 @@ impl_vendor_from_env!(
     siumai_providers_compat::CohereProvider,
     siumai_providers_compat::CohereConfigError
 );
+
+#[cfg(feature = "cohere")]
+impl SiumaiBuilder {
+    /// Start configuring a Cohere hub with an explicit API key.
+    pub fn cohere(
+        self,
+        api_key: impl Into<String>,
+    ) -> SiumaiProviderBuilder<
+        siumai_providers_compat::CohereProviderBuilder,
+        siumai_providers_compat::CohereProvider,
+        siumai_providers_compat::CohereConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_providers_compat::CohereProvider::builder(api_key),
+            siumai_providers_compat::CohereProviderBuilder::build,
+        )
+    }
+}
+
 impl_vendor_from_env!(
     "deepgram",
     deepgram_from_env,

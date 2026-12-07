@@ -13,8 +13,8 @@ pub mod models {
     pub use siumai_providers_compat::minimax::models::{
         ALL_LANGUAGE, MINIMAX_M2, MINIMAX_M2_1, MINIMAX_M2_1_HIGHSPEED, MINIMAX_M2_5,
         MINIMAX_M2_5_HIGHSPEED, MINIMAX_M2_7, MINIMAX_M2_7_HIGHSPEED, MINIMAX_M3,
-        MINIMAX_M3_1_FLASH, MODEL_CATALOG_SOURCE, MODEL_CATALOG_VERIFIED_ON, image, music, speech,
-        video,
+        MINIMAX_M3_1_FLASH, MINIMAX_M4, MODEL_CATALOG_SOURCE, MODEL_CATALOG_VERIFIED_ON, image,
+        music, speech, video,
     };
 }
 

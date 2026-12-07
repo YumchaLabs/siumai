@@ -1511,33 +1511,114 @@ fn facade_aws_bedrock_accepts_a_credential_source_with_facade_types() {
     assert!(hub.language("offline-model").is_ok());
 }
 
+#[cfg(any(
+    feature = "aws-bedrock",
+    feature = "cohere",
+    feature = "mistral",
+    feature = "azure-openai"
+))]
+fn in_selector_test_child(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
+    use std::{env, process::Command};
+
+    // Isolate both process-wide environment variables and lazy provider slots.
+    const CHILD: &str = "SIUMAI_FACADE_SELECTOR_TEST_CHILD";
+    if env::var(CHILD).as_deref() == Ok(test) {
+        return true;
+    }
+
+    let mut command = Command::new(env::current_exe().unwrap());
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test);
+    configure(&mut command);
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == "running 1 test"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
+#[cfg(any(
+    feature = "aws-bedrock",
+    feature = "cohere",
+    feature = "mistral",
+    feature = "azure-openai"
+))]
+macro_rules! assert_lazy_selector {
+    ($selector:ident, $model:expr, $shared:expr, $hub_model:expr) => {{
+        let shared = $shared.descriptor();
+        let expected = $hub_model.descriptor();
+        for selector in [
+            siumai::$selector($model),
+            siumai::selectors::$selector($model),
+            siumai::prelude::$selector($model),
+        ] {
+            let model = selector.resolve().unwrap();
+            let descriptor = model.descriptor();
+            assert_eq!(
+                descriptor.instance_id(),
+                shared.instance_id(),
+                stringify!($selector)
+            );
+            assert_eq!(descriptor.provider(), expected.provider());
+            assert_eq!(descriptor.model(), expected.model());
+            assert_eq!(descriptor.family(), expected.family());
+            assert_eq!(descriptor.api_mode(), expected.api_mode());
+        }
+    }};
+}
+
+#[cfg(all(
+    feature = "registry",
+    any(
+        feature = "aws-bedrock",
+        feature = "cohere",
+        feature = "mistral",
+        feature = "azure-openai"
+    )
+))]
+macro_rules! assert_registry_models {
+    ($hub:ident, $route:literal, $($lookup:ident => $expected:ident),+ $(,)?) => {{
+        let mut builder = RegistryBuilder::new();
+        builder.register_provider($route, $hub.provider()).unwrap();
+        let registry = builder.build().unwrap();
+        $(
+            let model = registry.$lookup(format!("{}:{}", $route, $expected.model_id())).unwrap();
+            assert_eq!(model.descriptor(), $expected.descriptor());
+            assert_eq!(model.descriptor().instance_id(), $expected.descriptor().instance_id());
+            assert_eq!(model.route_id().unwrap().as_str(), $route);
+        )+
+    }};
+}
+
 #[cfg(feature = "aws-bedrock")]
 #[test]
 fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
     use siumai::prelude::*;
-    use siumai::providers::aws_bedrock::{BedrockCredential, models};
-    use std::{env, process::Command};
+    use siumai::providers::aws_bedrock::{
+        BEDROCK_RERANK_API_MODE_ID, BedrockCredential, BedrockRerankModel, models,
+        options::{
+            BedrockConverseOptions, BedrockReasoningEffort, BedrockRerankOptions,
+            BedrockServiceTier,
+        },
+    };
 
-    const CHILD: &str = "SIUMAI_FACADE_AWS_BEDROCK_TEST";
-    if env::var_os(CHILD).is_none() {
-        let output = Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot",
-            ])
-            .env(CHILD, "1")
-            .env("AWS_REGION", "us-east-1")
-            .env("AWS_BEARER_TOKEN_BEDROCK", "offline-bedrock-token")
-            .env_remove("AWS_ACCESS_KEY_ID")
-            .env_remove("AWS_SECRET_ACCESS_KEY")
-            .env_remove("AWS_SESSION_TOKEN")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+    const ACCESS_KEY: &str = "OFFLINEKEY";
+    const SECRET_KEY: &str = "offline-bedrock-secret";
+    if !in_selector_test_child(
+        "facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot",
+        |command| {
+            command
+                .env("AWS_REGION", "us-east-1")
+                .env("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+                .env("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+                .env_remove("AWS_BEARER_TOKEN_BEDROCK")
+                .env_remove("AWS_SESSION_TOKEN");
+        },
+    ) {
         return;
     }
 
@@ -1545,7 +1626,7 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
         .aws_bedrock()
         .configure(|b| {
             b.with_region("us-east-1")
-                .with_credential(BedrockCredential::api_key("offline-bedrock-token"))
+                .with_credential(BedrockCredential::sigv4(ACCESS_KEY, SECRET_KEY))
         })
         .build()
         .unwrap();
@@ -1553,9 +1634,29 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
     let emb = hub.embedding(models::AMAZON_TITAN_EMBED_TEXT_V2).unwrap();
     // Retain the retired Nova Canvas ID to test image handle construction offline.
     let img = hub.image(models::AMAZON_NOVA_CANVAS).unwrap();
+    let rerank = hub.rerank(models::AMAZON_RERANK_1_0).unwrap();
+    let _: &BedrockRerankModel = rerank.model();
     assert_eq!(lang.provider_id(), emb.provider_id());
     assert_eq!(lang.provider_id(), img.provider_id());
+    assert_eq!(lang.provider_id(), rerank.provider_id());
+    assert_eq!(
+        rerank.descriptor().api_mode(),
+        Some(BEDROCK_RERANK_API_MODE_ID)
+    );
     assert!(lang.supports_tool_suppression());
+
+    let mut rerank_options = BedrockRerankOptions::default();
+    rerank_options.next_token = Some("offline-next-page".into());
+    CallOptions::default()
+        .with_provider_options_for(&rerank, &rerank_options)
+        .unwrap();
+    let claude = hub.language(models::CLAUDE_FABLE_5_2).unwrap();
+    let converse = BedrockConverseOptions::default()
+        .with_adaptive_thinking(Some(BedrockReasoningEffort::High))
+        .with_service_tier(BedrockServiceTier::Flex);
+    CallOptions::default()
+        .with_provider_options_for(&claude, &converse)
+        .unwrap();
 
     let env_lang = bedrock(models::AMAZON_NOVA_LITE).resolve().unwrap();
     let env_emb = bedrock_embedding(models::AMAZON_TITAN_EMBED_TEXT_V2)
@@ -1570,30 +1671,706 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
         env_lang.descriptor().instance_id(),
         env_img.descriptor().instance_id()
     );
+    assert_lazy_selector!(bedrock_rerank, models::AMAZON_RERANK_1_0, env_lang, rerank);
 
     #[cfg(feature = "registry")]
-    {
-        let mut registry = RegistryBuilder::new();
-        registry
-            .register_provider("bedrock", hub.provider())
-            .unwrap();
-        let built = registry.build().unwrap();
-        assert!(
-            built
-                .language_model(format!("bedrock:{}", models::AMAZON_NOVA_LITE))
-                .is_ok()
-        );
-        assert!(
-            built
-                .embedding_model(format!("bedrock:{}", models::AMAZON_TITAN_EMBED_TEXT_V2))
-                .is_ok()
-        );
-        assert!(
-            built
-                .image_model(format!("bedrock:{}", models::AMAZON_NOVA_CANVAS))
-                .is_ok()
-        );
+    assert_registry_models!(hub, "bedrock",
+        language_model => lang,
+        embedding_model => emb,
+        image_model => img,
+        rerank_model => rerank,
+    );
+}
+
+#[cfg(feature = "cohere")]
+#[test]
+fn facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot() {
+    use siumai::prelude::*;
+    use siumai::providers::cohere::{
+        CohereLanguageModel, models,
+        options::{
+            CohereChatOptions, CohereDocument, CohereResponseFormat, CohereSafetyMode,
+            CohereThinking, CohereToolPlan,
+        },
+    };
+
+    const KEY: &str = "offline-cohere-key";
+    if !in_selector_test_child(
+        "facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot",
+        |command| {
+            command.env("COHERE_API_KEY", KEY);
+        },
+    ) {
+        return;
     }
+
+    let hub = Siumai::builder().cohere(KEY).build().unwrap();
+    let language = hub.language(models::language::COMMAND_A_PLUS).unwrap();
+    let _: &CohereLanguageModel = language.model();
+    assert_eq!(language.descriptor().api_mode(), Some("v2-chat"));
+
+    let options = CohereChatOptions::new()
+        .with_thinking(CohereThinking::Disabled)
+        .with_safety_mode(CohereSafetyMode::Contextual)
+        .with_documents(vec![CohereDocument::Text("fixture document".into())])
+        .with_response_format(CohereResponseFormat::Text);
+    CallOptions::default()
+        .with_provider_options_for(&language, &options)
+        .unwrap();
+    let plan = CohereToolPlan::new("Look up the source document");
+    Message::assistant("Reading the source")
+        .with_provider_annotation(&plan)
+        .unwrap();
+
+    let embedding = cohere_embedding(models::embedding::EMBED_V5_PRO)
+        .resolve()
+        .unwrap();
+    let rerank = cohere_rerank(models::rerank::RERANK_V5_PRO)
+        .resolve()
+        .unwrap();
+    assert_eq!(
+        embedding.descriptor().instance_id(),
+        rerank.descriptor().instance_id()
+    );
+    assert_lazy_selector!(
+        cohere,
+        models::language::COMMAND_A_PLUS,
+        embedding,
+        language
+    );
+
+    #[cfg(feature = "registry")]
+    assert_registry_models!(hub, "cohere", language_model => language);
+}
+
+#[cfg(feature = "mistral")]
+#[test]
+fn facade_mistral_hub_and_selectors_expose_three_families() {
+    use siumai::prelude::*;
+    use siumai::providers::mistral::{
+        MistralEmbeddingDtype, MistralEmbeddingModel, MistralEmbeddingOptions, MistralOptions,
+        MistralPromptMode, MistralTranscriptionModel, MistralTranscriptionOptions,
+    };
+
+    const KEY: &str = "offline-mistral-key";
+    const LANGUAGE: &str = "mistral-medium-latest";
+    const EMBEDDING: &str = "mistral-embed";
+    const TRANSCRIPTION: &str = "voxtral-mini-latest";
+    if !in_selector_test_child(
+        "facade_mistral_hub_and_selectors_expose_three_families",
+        |command| {
+            command.env("MISTRAL_API_KEY", KEY);
+        },
+    ) {
+        return;
+    }
+
+    let hub = Siumai::builder()
+        .mistral()
+        .configure(|b| b.with_api_key(KEY))
+        .build()
+        .unwrap();
+    let language = hub.language(LANGUAGE).unwrap();
+    let embedding = hub.embedding(EMBEDDING).unwrap();
+    let transcription = hub.transcription(TRANSCRIPTION).unwrap();
+    let _: &MistralEmbeddingModel = embedding.model();
+    let _: &MistralTranscriptionModel = transcription.model();
+
+    CallOptions::default()
+        .with_provider_options_for(
+            &language,
+            &MistralOptions {
+                safe_prompt: Some(true),
+                prompt_mode: Some(MistralPromptMode::Reasoning),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    CallOptions::default()
+        .with_provider_options_for(
+            &embedding,
+            &MistralEmbeddingOptions {
+                output_dtype: Some(MistralEmbeddingDtype::Float),
+            },
+        )
+        .unwrap();
+    CallOptions::default()
+        .with_provider_options_for(
+            &transcription,
+            &MistralTranscriptionOptions {
+                segment_timestamps: Some(true),
+            },
+        )
+        .unwrap();
+
+    let env_language = mistral(LANGUAGE).resolve().unwrap();
+    assert_lazy_selector!(mistral_embedding, EMBEDDING, env_language, embedding);
+    assert_lazy_selector!(
+        mistral_transcription,
+        TRANSCRIPTION,
+        env_language,
+        transcription
+    );
+
+    #[cfg(feature = "registry")]
+    assert_registry_models!(hub, "mistral",
+        language_model => language,
+        embedding_model => embedding,
+        transcription_model => transcription,
+    );
+}
+
+#[cfg(feature = "azure-openai")]
+#[test]
+fn facade_azure_openai_hub_and_selectors_expose_five_families() {
+    use siumai::prelude::*;
+    use siumai::providers::azure_openai::{
+        AzureOpenAiImageModel, AzureOpenAiSpeechModel, AzureOpenAiTranscriptionModel,
+    };
+
+    const KEY: &str = "offline-azure-key";
+    const ENDPOINT: &str = "https://demo.openai.azure.com";
+    const LANGUAGE: &str = "chat-deployment";
+    const EMBEDDING: &str = "embedding-deployment";
+    const IMAGE: &str = "image-deployment";
+    const SPEECH: &str = "speech-deployment";
+    const TRANSCRIPTION: &str = "transcription-deployment";
+    if !in_selector_test_child(
+        "facade_azure_openai_hub_and_selectors_expose_five_families",
+        |command| {
+            command
+                .env("AZURE_OPENAI_ENDPOINT", ENDPOINT)
+                .env("AZURE_OPENAI_API_KEY", KEY);
+        },
+    ) {
+        return;
+    }
+
+    let hub = Siumai::builder()
+        .azure_openai()
+        .configure(|b| b.with_endpoint(ENDPOINT).with_api_key(KEY))
+        .build()
+        .unwrap();
+    let language = hub.language(LANGUAGE).unwrap();
+    let embedding = hub.embedding(EMBEDDING).unwrap();
+    let image = hub.image(IMAGE).unwrap();
+    let speech = hub.speech(SPEECH).unwrap();
+    let transcription = hub.transcription(TRANSCRIPTION).unwrap();
+    let _: &AzureOpenAiImageModel = image.model();
+    let _: &AzureOpenAiSpeechModel = speech.model();
+    let _: &AzureOpenAiTranscriptionModel = transcription.model();
+
+    let env_language = azure_openai(LANGUAGE).resolve().unwrap();
+    let env_embedding = azure_openai_embedding(EMBEDDING).resolve().unwrap();
+    assert_eq!(
+        env_language.descriptor().api_mode(),
+        language.descriptor().api_mode()
+    );
+    assert_eq!(
+        env_embedding.descriptor().api_mode(),
+        embedding.descriptor().api_mode()
+    );
+    assert_eq!(
+        env_language.descriptor().instance_id(),
+        env_embedding.descriptor().instance_id()
+    );
+    assert_lazy_selector!(azure_openai_image, IMAGE, env_language, image);
+    assert_lazy_selector!(azure_openai_speech, SPEECH, env_language, speech);
+    assert_lazy_selector!(
+        azure_openai_transcription,
+        TRANSCRIPTION,
+        env_language,
+        transcription
+    );
+
+    #[cfg(feature = "registry")]
+    assert_registry_models!(hub, "azure",
+        language_model => language,
+        embedding_model => embedding,
+        image_model => image,
+        speech_model => speech,
+        transcription_model => transcription,
+    );
+}
+
+#[cfg(feature = "anthropic")]
+#[test]
+fn facade_anthropic_exposes_compaction_and_tool_annotations() {
+    use siumai::ProviderOptions;
+    use siumai::providers::anthropic::{
+        annotations::AnthropicToolOptions,
+        messages::{AnthropicTool, OnDemandCompaction, WebFetchToolOptions},
+        models::CLAUDE_FABLE_5_2,
+        options::{AnthropicMessagesOptions, AnthropicThinking},
+    };
+
+    let options = AnthropicMessagesOptions::new().with_compaction(
+        OnDemandCompaction::summarize().with_instructions("Preserve the decisions"),
+    );
+    let patch = ProviderOptions::typed(&options).unwrap();
+    assert_eq!(patch.value()["compaction"]["type"], "summarize");
+    assert_eq!(CLAUDE_FABLE_5_2, "claude-fable-5-2");
+
+    let thinking = AnthropicMessagesOptions::new().with_thinking(AnthropicThinking::BetweenTools);
+    assert_eq!(
+        ProviderOptions::typed(&thinking).unwrap().value()["thinking"]["type"],
+        "between_tools"
+    );
+    let annotation = AnthropicToolOptions::new().with_eager_input_streaming(true);
+    assert_eq!(annotation.eager_input_streaming(), Some(true));
+    assert!(matches!(
+        AnthropicTool::web_fetch_20260209(WebFetchToolOptions::default()),
+        AnthropicTool::WebFetch20260209(_)
+    ));
+}
+
+#[cfg(feature = "google-vertex-anthropic")]
+#[test]
+fn facade_vertex_anthropic_exposes_messages_controls() {
+    use siumai::providers::google_vertex_anthropic::{
+        annotations::{GoogleVertexAnthropicTool, GoogleVertexAnthropicToolOptions},
+        models::CLAUDE_MYTHOS_5_2,
+        options::{
+            CompactionEdit, ContextManagement, GoogleVertexAnthropicMessagesOptions,
+            InferenceSpeed, OnDemandCompaction, TokenTaskBudget,
+        },
+        tools::WebSearchToolOptions,
+    };
+
+    let compact = GoogleVertexAnthropicMessagesOptions::new()
+        .with_compaction(OnDemandCompaction::summarize());
+    assert_eq!(
+        compact.provider_options().unwrap().value()["compaction"]["type"],
+        "summarize"
+    );
+    let options = GoogleVertexAnthropicMessagesOptions::new()
+        .with_speed(InferenceSpeed::Standard)
+        .with_task_budget(TokenTaskBudget::new(32_768).unwrap())
+        .with_context_management(ContextManagement::new().with_edit(CompactionEdit::default()));
+    assert_eq!(
+        options.provider_options().unwrap().namespace().as_str(),
+        "google"
+    );
+    assert_eq!(options.context_management().unwrap().edits().len(), 1);
+    assert_eq!(CLAUDE_MYTHOS_5_2, "claude-mythos-5-2");
+
+    let annotation = GoogleVertexAnthropicToolOptions::new().with_eager_input_streaming(true);
+    assert_eq!(annotation.eager_input_streaming(), Some(true));
+    assert!(matches!(
+        GoogleVertexAnthropicTool::web_search_20250305(WebSearchToolOptions::default()),
+        GoogleVertexAnthropicTool::WebSearch20250305(_)
+    ));
+}
+
+#[cfg(feature = "openai")]
+#[test]
+fn facade_openai_exposes_typed_language_image_and_audio_controls() {
+    use siumai::ProviderOptions;
+    use siumai::providers::openai::{
+        audio::{
+            speech::OpenAiSpeechOptions,
+            transcription::{
+                OpenAiTranscriptionChunkingStrategy, OpenAiTranscriptionInclude,
+                OpenAiTranscriptionOptions, OpenAiTranscriptionResponseFormat,
+                OpenAiTranscriptionSpeakerReference,
+            },
+        },
+        chat_completions::{
+            OpenAiChatCompletionsOptions, OpenAiChatWebSearchOptions, OpenAiWebSearchContextSize,
+        },
+        images::{
+            GPT_IMAGE_2_6_SUNBURST, OpenAiImageComplexity, OpenAiImageOptions,
+            OpenAiImageSvgOptions, OpenAiImageSvgReasoning,
+        },
+        models::{GPT_6_2_SOL, OpenAiModelShutdown, model_shutdown_advisory},
+        responses::{
+            OpenAiImageGenerationTool, OpenAiImageOutputFormat, OpenAiReasoningEffort,
+            OpenAiResponsesOptions, OpenAiResponsesTool, OpenAiServiceTier,
+        },
+    };
+
+    let chat =
+        OpenAiChatCompletionsOptions::default().with_web_search(OpenAiChatWebSearchOptions {
+            search_context_size: Some(OpenAiWebSearchContextSize::Medium),
+            ..Default::default()
+        });
+    assert_eq!(
+        ProviderOptions::typed(&chat).unwrap().value()["web_search_options"]["search_context_size"],
+        "medium"
+    );
+
+    let svg = OpenAiImageSvgOptions {
+        model: Some(GPT_6_2_SOL.into()),
+        reasoning: Some(OpenAiImageSvgReasoning {
+            effort: OpenAiReasoningEffort::Low,
+        }),
+    };
+    let responses = OpenAiResponsesOptions {
+        service_tier: Some(OpenAiServiceTier::Ultrafast),
+        ..Default::default()
+    }
+    .with_tool(OpenAiResponsesTool::web_search_2025_08_26())
+    .with_tool(OpenAiResponsesTool::ImageGeneration(
+        OpenAiImageGenerationTool {
+            model: Some(GPT_IMAGE_2_6_SUNBURST.into()),
+            output_format: Some(OpenAiImageOutputFormat::Svg),
+            svg: Some(svg.clone()),
+            ..Default::default()
+        },
+    ));
+    let patch = ProviderOptions::typed(&responses).unwrap();
+    assert_eq!(patch.value()["service_tier"], "ultrafast");
+    assert_eq!(patch.value()["tools"][1]["svg"]["model"], GPT_6_2_SOL);
+
+    let image = OpenAiImageOptions::new()
+        .with_complexity(OpenAiImageComplexity::High)
+        .with_svg_author(svg)
+        .unwrap();
+    assert_eq!(
+        ProviderOptions::typed(&image).unwrap().value()["output_format"],
+        "svg"
+    );
+    let speech = OpenAiSpeechOptions::new()
+        .with_custom_voice("voice_fixture")
+        .unwrap();
+    assert_eq!(
+        ProviderOptions::typed(&speech).unwrap().value()["custom_voice_id"],
+        "voice_fixture"
+    );
+    let transcription =
+        OpenAiTranscriptionOptions::new().with_include(OpenAiTranscriptionInclude::Logprobs);
+    assert_eq!(
+        ProviderOptions::typed(&transcription).unwrap().value()["include"],
+        "logprobs"
+    );
+    let diarization = OpenAiTranscriptionOptions::new()
+        .with_response_format(OpenAiTranscriptionResponseFormat::DiarizedJson)
+        .with_chunking_strategy(OpenAiTranscriptionChunkingStrategy::Auto)
+        .unwrap()
+        .with_known_speakers([OpenAiTranscriptionSpeakerReference {
+            name: "speaker".into(),
+            audio_data_url: "data:audio/wav;base64,AA==".into(),
+        }])
+        .unwrap();
+    assert_eq!(
+        ProviderOptions::typed(&diarization).unwrap().value()["known_speakers"][0]["name"],
+        "speaker"
+    );
+    let shutdown: OpenAiModelShutdown = model_shutdown_advisory("gpt-5").unwrap();
+    assert!(shutdown.replacements.contains(&GPT_6_2_SOL));
+}
+
+#[cfg(feature = "google")]
+#[test]
+fn facade_google_exposes_interactions_controls_and_speech_style() {
+    use siumai::providers::google::{
+        models::{GEMINI_3_8_FLASH_TTS, GEMINI_4_NEON},
+        options::{
+            GeminiInteractionsControls, GeminiInteractionsHostedTool, GeminiInteractionsSearchType,
+            GeminiInteractionsServiceTier, GeminiSpeechStyle,
+        },
+    };
+    use siumai::{ModelFamily, ProviderOptions};
+
+    let controls = GeminiInteractionsControls::new()
+        .with_service_tier(GeminiInteractionsServiceTier::Flex)
+        .with_hosted_tools(vec![GeminiInteractionsHostedTool::GoogleSearch {
+            search_types: vec![GeminiInteractionsSearchType::WebSearch],
+        }]);
+    let patch = ProviderOptions::typed(&controls).unwrap();
+    assert_eq!(patch.value()["serviceTier"], "flex");
+    assert_eq!(patch.value()["hostedTools"][0]["type"], "google_search");
+    let style = GeminiSpeechStyle::new("Speak with a steady pace").unwrap();
+    assert_eq!(
+        ProviderOptions::typed(&style).unwrap().model_family(),
+        Some(ModelFamily::Speech)
+    );
+    assert_eq!(GEMINI_4_NEON, "gemini-4-neon");
+    assert_eq!(GEMINI_3_8_FLASH_TTS, "gemini-3.8-flash-tts");
+}
+
+#[cfg(feature = "google-vertex-gemini")]
+#[test]
+fn facade_vertex_gemini_exposes_generate_content_controls_and_models() {
+    use siumai::ProviderOptions;
+    use siumai::providers::google_vertex_gemini::{
+        models::GEMINI_4_HYDROGEN,
+        options::{
+            GeminiGenerateContentThinking, GeminiGenerateContentThinkingLevel,
+            VertexGeminiGenerateContentOptions,
+        },
+    };
+
+    let options = VertexGeminiGenerateContentOptions::new().with_thinking(
+        GeminiGenerateContentThinking::new().with_level(GeminiGenerateContentThinkingLevel::XHigh),
+    );
+    assert_eq!(
+        ProviderOptions::typed(&options)
+            .unwrap()
+            .api_mode()
+            .unwrap()
+            .as_str(),
+        "generate-content"
+    );
+    assert_eq!(GEMINI_4_HYDROGEN, "gemini-4-hydrogen");
+}
+
+#[cfg(feature = "openrouter")]
+#[test]
+fn facade_openrouter_exposes_typed_routing_options() {
+    use siumai::ProviderOptions;
+    use siumai::providers::openrouter::{
+        OpenRouterDataCollection, OpenRouterMaxPrice, OpenRouterOptions,
+        OpenRouterProviderPreferences, OpenRouterProviderSort, OpenRouterQuantization,
+        OpenRouterReasoningConfig, OpenRouterSortBy, OpenRouterSortPartition,
+    };
+
+    let options = OpenRouterOptions {
+        provider: Some(OpenRouterProviderPreferences {
+            data_collection: Some(OpenRouterDataCollection::Deny),
+            quantizations: vec![OpenRouterQuantization::Fp8],
+            sort: Some(OpenRouterProviderSort::Partitioned {
+                by: OpenRouterSortBy::Price,
+                partition: Some(OpenRouterSortPartition::Model),
+            }),
+            max_price: Some(OpenRouterMaxPrice {
+                prompt: Some(2.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        reasoning: Some(OpenRouterReasoningConfig {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let patch = ProviderOptions::typed(&options).unwrap();
+    assert_eq!(patch.namespace().as_str(), "openrouter");
+    assert_eq!(patch.value()["provider"]["sort"]["by"], "price");
+}
+
+#[cfg(feature = "perplexity")]
+#[test]
+fn facade_perplexity_exposes_typed_search_options() {
+    use siumai::ProviderOptions;
+    use siumai::providers::perplexity::{
+        PerplexityOptions, PerplexitySearchContextSize, PerplexitySearchMode,
+        PerplexitySearchRecency, PerplexityUserLocation, PerplexityWebSearchOptions,
+    };
+
+    let options = PerplexityOptions {
+        search_mode: Some(PerplexitySearchMode::Academic),
+        search_recency_filter: Some(PerplexitySearchRecency::Month),
+        web_search_options: Some(PerplexityWebSearchOptions {
+            search_context_size: Some(PerplexitySearchContextSize::Medium),
+            user_location: Some(PerplexityUserLocation {
+                country: Some("US".into()),
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    };
+    let patch = ProviderOptions::typed(&options).unwrap();
+    assert_eq!(patch.namespace().as_str(), "perplexity");
+    assert_eq!(patch.value()["search_mode"], "academic");
+}
+
+#[cfg(feature = "alibaba")]
+#[test]
+fn facade_alibaba_exposes_model_hints_and_prompt_cache_controls() {
+    use siumai::ProviderOptions;
+    use siumai::providers::alibaba::{
+        models::{CURRENT_LANGUAGE, QWEN4_MAX},
+        options::{
+            AlibabaChatOptions, AlibabaPromptCacheMode, AlibabaPromptCacheOptions,
+            AlibabaPromptCacheTtl,
+        },
+    };
+
+    let cache = AlibabaPromptCacheOptions::new(AlibabaPromptCacheMode::Implicit)
+        .with_ttl(AlibabaPromptCacheTtl::FiveMinutes);
+    let options = AlibabaChatOptions::new().with_prompt_cache_options(cache);
+    assert_eq!(
+        ProviderOptions::typed(&options).unwrap().value()["prompt_cache_options"]["ttl"],
+        "5m"
+    );
+    assert!(CURRENT_LANGUAGE.contains(&QWEN4_MAX));
+}
+
+#[cfg(feature = "deepseek")]
+#[test]
+fn facade_deepseek_exposes_messages_options() {
+    use siumai::ProviderOptions;
+    use siumai::providers::deepseek::{
+        models::{ALL_CHAT, DEEPSEEK_V4_FLASH_VISION_EXP},
+        options::{DeepSeekMessagesEffort, DeepSeekMessagesOptions, DeepSeekMessagesThinking},
+    };
+
+    let options = DeepSeekMessagesOptions::new()
+        .with_thinking(DeepSeekMessagesThinking::Adaptive)
+        .with_output_effort(DeepSeekMessagesEffort::High);
+    assert_eq!(
+        ProviderOptions::typed(&options).unwrap().value()["thinking"]["type"],
+        "adaptive"
+    );
+    assert!(ALL_CHAT.contains(&DEEPSEEK_V4_FLASH_VISION_EXP));
+}
+
+#[cfg(feature = "moonshotai")]
+#[test]
+fn facade_moonshotai_exposes_cache_and_prediction_options() {
+    use siumai::ProviderOptions;
+    use siumai::providers::moonshotai::{
+        models::KIMI_K3_1_PRO,
+        options::{
+            KimiLanguageOptions, KimiPrediction, KimiPredictionContent, KimiPredictionPart,
+            KimiPromptCacheOptions, KimiPromptCacheTtl,
+        },
+    };
+
+    let options = KimiLanguageOptions::default()
+        .with_prompt_cache_options(KimiPromptCacheOptions::implicit(Some(
+            KimiPromptCacheTtl::FiveMinutes,
+        )))
+        .with_prediction(KimiPrediction::Content {
+            content: KimiPredictionContent::Parts(vec![KimiPredictionPart::Text {
+                text: "hello".into(),
+            }]),
+        });
+    assert_eq!(
+        ProviderOptions::typed(&options).unwrap().value()["prediction"]["content"][0]["text"],
+        "hello"
+    );
+    assert_eq!(KIMI_K3_1_PRO, "kimi-k3.1-pro");
+}
+
+#[cfg(feature = "minimax")]
+#[test]
+fn facade_minimax_exposes_m4_and_h3_image_controls() {
+    use siumai::providers::minimax::{
+        models::{ALL_LANGUAGE, MINIMAX_M4, image::MINIMAX_H3_IMAGE},
+        options::{MinimaxMessagesOptions, MinimaxReasoningEffort},
+        resources::{MinimaxImageArea, MinimaxImageOutputFormat, MinimaxImageRequest},
+    };
+
+    let options = MinimaxMessagesOptions::new().with_reasoning_effort(MinimaxReasoningEffort::High);
+    assert_eq!(
+        options.provider_options().unwrap().value()["output_effort"],
+        "high"
+    );
+    let image = MinimaxImageRequest::new_h3(MINIMAX_H3_IMAGE, "A mountain lake")
+        .unwrap()
+        .with_area(MinimaxImageArea::K1)
+        .with_output_format(MinimaxImageOutputFormat::Png);
+    assert_eq!(image.model(), MINIMAX_H3_IMAGE);
+    assert!(ALL_LANGUAGE.contains(&MINIMAX_M4));
+}
+
+#[cfg(feature = "volcengine")]
+#[test]
+fn facade_volcengine_exposes_reasoning_effort() {
+    use siumai::ProviderOptions;
+    use siumai::providers::volcengine::{
+        models::{DEFAULT_MODEL, DOUBAO_SEED_2_1_PRO_260915},
+        options::{ArkChatOptions, ArkReasoningEffort},
+    };
+
+    let options = ArkChatOptions::new().with_reasoning_effort(ArkReasoningEffort::High);
+    assert_eq!(
+        ProviderOptions::typed(&options).unwrap().value()["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(DEFAULT_MODEL, DOUBAO_SEED_2_1_PRO_260915);
+}
+
+#[cfg(feature = "xai")]
+#[test]
+fn facade_xai_exposes_service_tiers_and_hosted_tool_controls() {
+    use siumai::ProviderOptions;
+    use siumai::providers::xai::{
+        models::{language::GROK_4_7, recommended},
+        options::{XaiResponsesOptions, XaiServiceTier},
+        tools::{
+            XaiImageGenerationAction, XaiResponsesTool, XaiWebSearchLocation, XaiWebSearchTool,
+            image_generation, web_search_with,
+        },
+    };
+
+    let options = XaiResponsesOptions::default().with_service_tier(XaiServiceTier::Priority);
+    assert_eq!(
+        ProviderOptions::typed(&options).unwrap().value()["service_tier"],
+        "priority"
+    );
+    let search = web_search_with(XaiWebSearchTool::new().with_user_location(
+        XaiWebSearchLocation {
+            country: Some("US".into()),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        serde_json::to_value(search).unwrap()["options"]["user_location"]["country"],
+        "US"
+    );
+    let image = XaiResponsesTool::image_generation_with(XaiImageGenerationAction::Generate);
+    assert_eq!(serde_json::to_value(image).unwrap()["action"], "generate");
+    assert_eq!(
+        serde_json::to_value(image_generation()).unwrap()["type"],
+        "image_generation"
+    );
+    assert_eq!(recommended::LANGUAGE, GROK_4_7);
+}
+
+#[cfg(feature = "groq")]
+#[test]
+fn facade_groq_exposes_chat_code_execution_options() {
+    use siumai::ProviderOptions;
+    use siumai::providers::groq::{
+        models::language, options::GroqLanguageOptions, tools::code_execution,
+    };
+
+    let options: GroqLanguageOptions = code_execution();
+    assert_eq!(
+        ProviderOptions::typed(&options).unwrap().value()["code_execution"],
+        true
+    );
+    assert!(language::CODE_EXECUTION.contains(&language::GPT_OSS_120B));
+}
+
+#[cfg(feature = "deepgram")]
+#[test]
+fn facade_deepgram_exposes_aura_speech_options() {
+    use siumai::ProviderOptions;
+    use siumai::providers::deepgram::{
+        models::speech::AURA_2_APOLLO_EN, options::DeepgramSpeechOptions,
+    };
+
+    let options = DeepgramSpeechOptions::new()
+        .with_bit_rate(48_000)
+        .with_mip_opt_out(true);
+    assert_eq!(
+        ProviderOptions::typed(&options).unwrap().value()["bitRate"],
+        48_000
+    );
+    assert_eq!(AURA_2_APOLLO_EN, "aura-2-apollo-en");
+}
+
+#[cfg(feature = "elevenlabs")]
+#[test]
+fn facade_elevenlabs_exposes_batch_transcription_options() {
+    use siumai::ProviderOptions;
+    use siumai::providers::elevenlabs::{
+        models::{SCRIBE_V3, VERIFIED_TRANSCRIPTION},
+        options::{ElevenLabsNumbersFormat, ElevenLabsTranscriptionOptions},
+    };
+
+    let options =
+        ElevenLabsTranscriptionOptions::new().with_numbers_format(ElevenLabsNumbersFormat::Digits);
+    assert_eq!(
+        ProviderOptions::typed(&options).unwrap().value()["numbers_format"],
+        "digits"
+    );
+    assert!(VERIFIED_TRANSCRIPTION.contains(&SCRIBE_V3));
 }
 
 #[tokio::test]
