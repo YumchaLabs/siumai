@@ -3,4 +3,3 @@ data: {"id":"chat-citation","choices":[{"index":0,"delta":{"content":"Café ","a
 data: {"id":"chat-citation","choices":[{"index":0,"delta":{"content":"guide"},"finish_reason":"stop"}]}
 
 data: [DONE]
-
