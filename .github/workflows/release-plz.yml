@@ -128,7 +128,7 @@ jobs:
         if: ${{ inputs.dry_run != 'true' }}
         env:
           GITHUB_TOKEN: ${{ steps.app_token.outputs.token || secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          # Crates.io authentication uses GitHub OIDC Trusted Publishing (`id-token: write`) natively in release-plz.
           RELEASE_PLZ_MAX_ATTEMPTS: "10"
           RELEASE_PLZ_MIN_SLEEP_SECONDS: "60"
         run: python3 -B scripts/release_plz_release_with_retry.py
@@ -137,5 +137,4 @@ jobs:
         if: ${{ inputs.dry_run == 'true' }}
         env:
           GITHUB_TOKEN: ${{ steps.app_token.outputs.token || secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: python3 -B scripts/release_plz_release_with_retry.py --dry-run

@@ -90,7 +90,8 @@ canonical rename or ownership move that lacks any item above.
 
 ### Publishing to crates.io
 
-- `CARGO_REGISTRY_TOKEN`: a crates.io API token with publish permissions for all crates in this workspace.
+- **GitHub OIDC Trusted Publishing** (default): all 16 workspace crates are configured on crates.io to trust `YumchaLabs/siumai` workflow `release-plz.yml`. The `release-plz-release` job requests `id-token: write` and lets `release-plz` exchange the GitHub OIDC token for short-lived publish tokens automatically—no long-lived `CARGO_REGISTRY_TOKEN` secret is required.
+- **Bootstrap note for future net-new crates**: crates.io requires a crate to exist before Trusted Publishing can be attached. If a future workspace change introduces a brand-new crate, publish its initial version with a crates.io API token first and register Trusted Publishing (`YumchaLabs/siumai`, `release-plz.yml`) for that crate before the next OIDC release.
 
 ### Creating PRs / tags / GitHub Releases
 
