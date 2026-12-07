@@ -11,6 +11,8 @@ use siumai_core::{
     Warning, WarningKind,
 };
 
+use super::controls::{InteractionHostedTool, InteractionServiceTier, validate_hosted_tools};
+
 /// Stable Gemini Interactions create target relative to the official API origin.
 pub const STABLE_V1_LANGUAGE_TARGET: &str = "v1/interactions";
 
@@ -53,6 +55,8 @@ pub enum InteractionThinkingLevel {
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
 }
 
 impl InteractionThinkingLevel {
@@ -62,6 +66,7 @@ impl InteractionThinkingLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 }
@@ -90,15 +95,12 @@ pub struct InteractionLanguageConfig {
     storage: InteractionStorage,
     thinking_level: Option<InteractionThinkingLevel>,
     thinking_summaries: Option<InteractionThinkingSummaries>,
+    service_tier: Option<InteractionServiceTier>,
 }
 
 impl Default for InteractionLanguageConfig {
     fn default() -> Self {
-        Self {
-            storage: InteractionStorage::Disabled,
-            thinking_level: None,
-            thinking_summaries: None,
-        }
+        Self::new()
     }
 }
 
@@ -108,6 +110,7 @@ impl InteractionLanguageConfig {
             storage: InteractionStorage::Disabled,
             thinking_level: None,
             thinking_summaries: None,
+            service_tier: None,
         }
     }
 
@@ -131,6 +134,11 @@ impl InteractionLanguageConfig {
 
     pub const fn storage(&self) -> InteractionStorage {
         self.storage
+    }
+
+    pub const fn with_service_tier(mut self, tier: InteractionServiceTier) -> Self {
+        self.service_tier = Some(tier);
+        self
     }
 
     pub const fn thinking_level(&self) -> Option<InteractionThinkingLevel> {
@@ -189,6 +197,18 @@ pub fn encode_language_request(
     config: &InteractionLanguageConfig,
     stream: bool,
 ) -> Result<Value, Error> {
+    encode_language_request_with_tools(request, model, scope, config, &[], stream)
+}
+
+/// Encode a stable v1 Interactions language request with provider-executed tools.
+pub fn encode_language_request_with_tools(
+    request: &LanguageRequest,
+    model: &ModelId,
+    scope: &ProviderScope,
+    config: &InteractionLanguageConfig,
+    hosted_tools: &[InteractionHostedTool],
+    stream: bool,
+) -> Result<Value, Error> {
     request.validate().map_err(|source| {
         Error::new(
             ErrorKind::InvalidInput,
@@ -222,6 +242,9 @@ pub fn encode_language_request(
     if stream {
         body.insert("stream".to_string(), Value::Bool(true));
     }
+    if let Some(tier) = config.service_tier {
+        body.insert("service_tier".into(), json!(tier));
+    }
     if let Some(system_instruction) = system_instruction {
         body.insert(
             "system_instruction".to_string(),
@@ -236,24 +259,27 @@ pub fn encode_language_request(
             Value::Object(generation_config),
         );
     }
-    if !request.tools.is_empty() {
-        body.insert(
-            "tools".to_string(),
-            Value::Array(
-                request
-                    .tools
-                    .iter()
-                    .map(|tool| {
-                        json!({
-                            "type": "function",
-                            "name": tool.name(),
-                            "description": tool.description(),
-                            "parameters": tool.input_schema(),
-                        })
-                    })
-                    .collect(),
-            ),
-        );
+    validate_hosted_tools(hosted_tools)?;
+    let mut tools: Vec<_> = request
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "name": tool.name(),
+                "description": tool.description(),
+                "parameters": tool.input_schema(),
+            })
+        })
+        .collect();
+    for tool in hosted_tools {
+        tools.push(serde_json::to_value(tool).map_err(|source| {
+            Error::invalid_input("Gemini Interactions hosted tool could not be encoded")
+                .with_source(source)
+        })?);
+    }
+    if !tools.is_empty() {
+        body.insert("tools".to_string(), Value::Array(tools));
     }
     if let Some(structured) = &request.structured_output {
         if !structured.strict {

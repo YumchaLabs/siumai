@@ -25,6 +25,8 @@ mod converse;
 mod eventstream;
 #[path = "bedrock_contract/invoke.rs"]
 mod invoke;
+#[path = "bedrock_contract/rerank.rs"]
+mod rerank;
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==";
 

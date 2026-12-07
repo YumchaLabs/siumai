@@ -2,33 +2,46 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use siumai_core::{
-    ApiModeId, ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, OfficialSource,
-    PlatformId, ProfileId, ProtocolContractId, ProtocolId, ProviderId, ProviderProfile,
-    ProviderScope, ReplayDomain, SupportScope, VerificationDate, VerificationEvidence,
-    VerifiedFidelity, VerifiedSupportClaim,
+    ApiModeId, ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, ModelId,
+    ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileId,
+    ProtocolContractId, ProtocolId, ProviderId, ProviderProfile, ProviderScope, ReplayDomain,
+    SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim,
 };
 
 use crate::BedrockConfigError;
+use crate::models::{AMAZON_RERANK_1_0, COHERE_RERANK_3_5};
 
 /// Canonical Siumai identity for Amazon Bedrock.
 pub const BEDROCK_PROVIDER_ID: &str = "amazon-bedrock";
 pub const BEDROCK_CONVERSE_API_MODE_ID: &str = "converse";
 pub const BEDROCK_INVOKE_API_MODE_ID: &str = "invoke";
+pub const BEDROCK_RERANK_API_MODE_ID: &str = "rerank";
+
+const RERANK_SOURCE: &str =
+    "https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html";
+const RERANK_MODELS_SOURCE: &str =
+    "https://docs.aws.amazon.com/bedrock/latest/userguide/rerank-supported.html";
 
 pub(crate) struct BedrockProfile {
     pub(crate) support: ProviderProfile,
     pub(crate) language: Arc<ProviderScope>,
     pub(crate) invoke: Arc<ProviderScope>,
+    pub(crate) rerank: Arc<ProviderScope>,
 }
 
 impl BedrockProfile {
-    pub(crate) fn new(replay: ReplayDomain) -> Result<Self, BedrockConfigError> {
+    pub(crate) fn new(
+        replay: ReplayDomain,
+        supports_rerank: bool,
+    ) -> Result<Self, BedrockConfigError> {
         let provider = ProviderId::new(BEDROCK_PROVIDER_ID)?;
         let platform = PlatformId::new("aws")?;
         let converse = ProtocolId::new("bedrock-converse")?;
         let invoke = ProtocolId::new("bedrock-invoke")?;
         let converse_mode = ApiModeId::new(BEDROCK_CONVERSE_API_MODE_ID)?;
         let invoke_mode = ApiModeId::new(BEDROCK_INVOKE_API_MODE_ID)?;
+        let rerank_protocol = ProtocolId::new("bedrock-agent-runtime-rerank")?;
+        let rerank_mode = ApiModeId::new(BEDROCK_RERANK_API_MODE_ID)?;
         let execution_scope = |protocol: &ProtocolId, mode: &ApiModeId| {
             Arc::new(
                 ProviderScope::new(provider.clone())
@@ -40,6 +53,14 @@ impl BedrockProfile {
         };
         let language = execution_scope(&converse, &converse_mode);
         let invoke_scope = execution_scope(&invoke, &invoke_mode);
+        let rerank = execution_scope(&rerank_protocol, &rerank_mode);
+        let rerank_scope = SupportScope::new(
+            provider.clone(),
+            platform.clone(),
+            ModelFamily::Rerank,
+            rerank_protocol,
+            rerank_mode,
+        );
         let scopes = [
             SupportScope::new(
                 provider.clone(),
@@ -62,7 +83,7 @@ impl BedrockProfile {
                 NaiveDate::from_ymd_opt(2026, 12, 6)
                     .ok_or(BedrockConfigError::InvalidVerificationDate)?,
             );
-            let claims = scopes.into_iter().zip([
+            let mut claims = scopes.into_iter().zip([
                 ("bedrock-converse-v1", "https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html"),
                 ("bedrock-invoke-text-embedding-v1", "https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html"),
                 ("bedrock-invoke-text-image-v1", "https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html"),
@@ -70,16 +91,49 @@ impl BedrockProfile {
                 let evidence = VerificationEvidence::new(OfficialSource::new(source)?, date, ProtocolContractId::new(contract)?);
                 Ok(VerifiedSupportClaim::new(scope, VerifiedFidelity::Native, ApiStability::Stable, evidence))
             }).collect::<Result<Vec<_>, BedrockConfigError>>()?;
+            let mut models = Vec::new();
+            if supports_rerank {
+                let verified = VerificationDate::new(
+                    NaiveDate::from_ymd_opt(2026, 12, 7)
+                        .ok_or(BedrockConfigError::InvalidVerificationDate)?,
+                );
+                let contract = ProtocolContractId::new("bedrock-agent-runtime-rerank-v1")?;
+                claims.push(VerifiedSupportClaim::new(
+                    rerank_scope.clone(),
+                    VerifiedFidelity::Native,
+                    ApiStability::Stable,
+                    VerificationEvidence::new(
+                        OfficialSource::new(RERANK_SOURCE)?,
+                        verified,
+                        contract.clone(),
+                    ),
+                ));
+                let evidence = VerificationEvidence::new(
+                    OfficialSource::new(RERANK_MODELS_SOURCE)?,
+                    verified,
+                    contract,
+                );
+                for model in [AMAZON_RERANK_1_0, COHERE_RERANK_3_5] {
+                    models.push(ModelProfile::new(
+                        ModelId::new(model)?,
+                        rerank_scope.clone(),
+                        [ModelOperation::Rerank],
+                        ModelLifecycle::Active,
+                        evidence.clone(),
+                    )?);
+                }
+            }
             ProviderProfile::verified(
                 ProfileId::new(BEDROCK_PROVIDER_ID)?,
                 claims,
-                ModelCatalog::default(),
+                ModelCatalog::new(models)?,
             )?
         } else {
             ProviderProfile::generic_many(
                 ProfileId::new("amazon-bedrock-custom")?,
                 scopes
                     .into_iter()
+                    .chain(supports_rerank.then_some(rerank_scope))
                     .map(|scope| GenericSupportClaim::new(scope, ApiStability::Stable))
                     .collect(),
             )?
@@ -88,6 +142,7 @@ impl BedrockProfile {
             support,
             language,
             invoke: invoke_scope,
+            rerank,
         })
     }
 }

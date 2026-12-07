@@ -308,4 +308,36 @@ mod tests {
             "[::1]"
         );
     }
+
+    #[test]
+    fn agent_runtime_rerank_sigv4_vector() {
+        let url =
+            Url::parse("https://bedrock-agent-runtime.us-east-1.amazonaws.com/rerank").unwrap();
+        let credentials = BedrockSigV4Credentials::new("FIXTUREACCESS", "fixture-secret").unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-07T01:02:03Z")
+            .unwrap()
+            .to_utc();
+        let signed = SigningRequest {
+            method: "POST",
+            url: &url,
+            content_type: Some("application/json"),
+            body: concat!(
+                r#"{"queries":[{"type":"TEXT","textQuery":{"text":"fixture query"}}],"#,
+                r#""rerankingConfiguration":{"type":"BEDROCK_RERANKING_MODEL","bedrockRerankingConfiguration":{"modelConfiguration":{"modelArn":"arn:aws:bedrock:us-east-1::foundation-model/amazon.rerank-v1:0"},"numberOfResults":1}},"#,
+                r#""sources":[{"type":"INLINE","inlineDocumentSource":{"type":"TEXT","textDocument":{"text":"fixture source"}}}]}"#,
+            ).as_bytes(),
+        }.sign("us-east-1", &credentials, now).unwrap();
+        assert_eq!(
+            signed.payload_hash,
+            "5a538bb149f6039a60e48b5b53c75fc4056c95498032b27f2c47f9169ba8896e"
+        );
+        assert_eq!(
+            signed.authorization,
+            concat!(
+                "AWS4-HMAC-SHA256 Credential=FIXTUREACCESS/20261207/us-east-1/bedrock/aws4_request, ",
+                "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, ",
+                "Signature=e6104cbfb8d3af416670755a51ecd4fb63f989d64e86473d1665486301f3de4b",
+            )
+        );
+    }
 }

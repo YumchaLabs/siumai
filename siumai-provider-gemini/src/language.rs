@@ -4,18 +4,19 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use http::Method;
 use http::header::{ACCEPT, HeaderName, HeaderValue};
+use serde::Deserialize;
 use serde_json::Value;
 use siumai_core::stream::established_stream;
 use siumai_core::{
     CallOptions, Error, ErrorContext, ErrorKind, LanguageCallError, LanguageModel, LanguageRequest,
     LanguageResponse, LanguageStream, LanguageStreamDecoder, LanguageStreamEvent, Model,
     ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
-    ProviderOptionSelection, ProviderOptions, StreamTerminal, TypedProviderOptions,
+    ProviderOptionSelection, ProviderOptions, StreamTerminal,
 };
 use siumai_protocol_gemini::interactions::{
     DecodedInteraction, InteractionLanguageConfig, InteractionStorage, InteractionThinkingLevel,
     InteractionThinkingSummaries, InteractionsStreamDecoder, STABLE_V1_LANGUAGE_TARGET,
-    decode_language_response, encode_language_request,
+    decode_language_response, encode_language_request_with_tools,
 };
 use siumai_transport::framing::SseDecoder;
 use siumai_transport::{
@@ -25,9 +26,14 @@ use siumai_transport::{
 use crate::http::{
     response_diagnostics, response_error, response_request_id, sse_error, stream_response_error,
 };
+use crate::models::{
+    GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_8_FLASH, GEMINI_4_ARGON, GEMINI_4_CARBON,
+    GEMINI_4_HYDROGEN, GEMINI_4_NEON,
+};
 use crate::options::{
-    GeminiInteractionStorage, GeminiInteractionsOptions, GeminiThinkingLevel,
-    GeminiThinkingSummaries,
+    GeminiInteractionStorage, GeminiInteractionsHostedTool, GeminiInteractionsOptions,
+    GeminiInteractionsServiceTier, GeminiThinkingLevel, GeminiThinkingSummaries,
+    validate_interactions_tools,
 };
 use crate::provider::ProviderRuntime;
 
@@ -52,7 +58,7 @@ impl GeminiLanguageModel {
         }
     }
 
-    fn options(&self, call: &CallOptions) -> Result<GeminiInteractionsOptions, Error> {
+    fn options(&self, call: &CallOptions) -> Result<InteractionCallOptions, Error> {
         let selection = call.provider_options_for(self).map_err(option_error)?;
         merge_options(
             &self.runtime.interactions_defaults,
@@ -65,7 +71,7 @@ impl GeminiLanguageModel {
     fn plan(
         &self,
         mut request: LanguageRequest,
-        options: &GeminiInteractionsOptions,
+        options: &InteractionCallOptions,
         stream: bool,
         tools_disabled: bool,
     ) -> Result<RequestPlan, Error> {
@@ -74,11 +80,41 @@ impl GeminiLanguageModel {
             request.tool_choice = None;
         }
         let config = protocol_config(options);
-        let body = encode_language_request(
+        if self
+            .descriptor
+            .scope()
+            .replay_domain()
+            .is_some_and(|domain| domain.audience().is_official())
+        {
+            let level = options
+                .thinking_level
+                .map(GeminiThinkingLevel::as_str)
+                .or(request.generation.reasoning.map(|level| level.as_str()));
+            let supported = match self.model_id().as_str() {
+                GEMINI_4_ARGON | GEMINI_4_CARBON | GEMINI_3_8_FLASH => {
+                    !matches!(level, Some("minimal" | "xhigh"))
+                }
+                GEMINI_4_HYDROGEN | GEMINI_4_NEON => level != Some("minimal"),
+                GEMINI_3_6_FLASH | GEMINI_3_5_FLASH_LITE => level != Some("xhigh"),
+                _ => true,
+            };
+            if !supported {
+                return Err(Error::unsupported(
+                    "the selected Gemini Interactions model does not support this thinking level",
+                ));
+            }
+        }
+        let hosted_tools = if tools_disabled {
+            &[]
+        } else {
+            options.hosted_tools.as_deref().unwrap_or_default()
+        };
+        let body = encode_language_request_with_tools(
             &request,
             self.model_id(),
             self.descriptor.scope(),
             &config,
+            hosted_tools,
             stream,
         )?;
         let accept = if stream {
@@ -400,7 +436,7 @@ fn response_header(
         .map(ToOwned::to_owned)
 }
 
-fn protocol_config(options: &GeminiInteractionsOptions) -> InteractionLanguageConfig {
+fn protocol_config(options: &InteractionCallOptions) -> InteractionLanguageConfig {
     let mut config =
         InteractionLanguageConfig::new().with_storage(match options.storage.unwrap_or_default() {
             GeminiInteractionStorage::Disabled => InteractionStorage::Disabled,
@@ -412,6 +448,7 @@ fn protocol_config(options: &GeminiInteractionsOptions) -> InteractionLanguageCo
             GeminiThinkingLevel::Low => InteractionThinkingLevel::Low,
             GeminiThinkingLevel::Medium => InteractionThinkingLevel::Medium,
             GeminiThinkingLevel::High => InteractionThinkingLevel::High,
+            GeminiThinkingLevel::XHigh => InteractionThinkingLevel::XHigh,
         });
     }
     if let Some(summaries) = options.thinking_summaries {
@@ -420,27 +457,41 @@ fn protocol_config(options: &GeminiInteractionsOptions) -> InteractionLanguageCo
             GeminiThinkingSummaries::None => InteractionThinkingSummaries::None,
         });
     }
+    if let Some(tier) = options.service_tier {
+        config = config.with_service_tier(tier);
+    }
     config
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InteractionCallOptions {
+    storage: Option<GeminiInteractionStorage>,
+    thinking_level: Option<GeminiThinkingLevel>,
+    thinking_summaries: Option<GeminiThinkingSummaries>,
+    service_tier: Option<GeminiInteractionsServiceTier>,
+    hosted_tools: Option<Vec<GeminiInteractionsHostedTool>>,
 }
 
 fn merge_options(
     defaults: &GeminiInteractionsOptions,
     selection: &ProviderOptionSelection<'_>,
     tools_disabled: bool,
-) -> Result<GeminiInteractionsOptions, ProviderOptionError> {
-    let mut merged = defaults.clone();
+) -> Result<InteractionCallOptions, ProviderOptionError> {
+    let mut merged = InteractionCallOptions {
+        storage: defaults.storage,
+        thinking_level: defaults.thinking_level,
+        thinking_summaries: defaults.thinking_summaries,
+        ..Default::default()
+    };
     for options in selection.typed() {
         let value = decode_options(options)?;
-        value.validate()?;
-        if value.storage.is_some() {
-            merged.storage = value.storage;
-        }
-        if value.thinking_level.is_some() {
-            merged.thinking_level = value.thinking_level;
-        }
-        if value.thinking_summaries.is_some() {
-            merged.thinking_summaries = value.thinking_summaries;
-        }
+        validate_interactions_tools(value.hosted_tools.as_deref().unwrap_or_default())?;
+        merged.storage = value.storage.or(merged.storage);
+        merged.thinking_level = value.thinking_level.or(merged.thinking_level);
+        merged.thinking_summaries = value.thinking_summaries.or(merged.thinking_summaries);
+        merged.service_tier = value.service_tier.or(merged.service_tier);
+        merged.hosted_tools = value.hosted_tools.or(merged.hosted_tools);
     }
     if crate::options::has_raw_language_options(selection, tools_disabled) {
         return Err(ProviderOptionError::Rejected {
@@ -449,13 +500,12 @@ fn merge_options(
                 .to_string(),
         });
     }
-    merged.validate()?;
     Ok(merged)
 }
 
 fn decode_options(
     options: &ProviderOptions,
-) -> Result<GeminiInteractionsOptions, ProviderOptionError> {
+) -> Result<InteractionCallOptions, ProviderOptionError> {
     serde_json::from_value(Value::Object(options.value().clone())).map_err(|_| {
         ProviderOptionError::Rejected {
             path: "google".to_string(),
@@ -500,6 +550,125 @@ mod tests {
             ))
             .build()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn typed_service_tier_thinking_and_hosted_tools_share_one_interaction() {
+        use crate::{
+            GeminiInteractionsControls, GeminiInteractionsHostedTool, GeminiInteractionsSearchType,
+        };
+        use serde_json::json;
+
+        let mut server = mockito::Server::new_async().await;
+        let provider = provider(server.url());
+        let model = provider.language(GEMINI_4_HYDROGEN).unwrap();
+        let tools = vec![
+            GeminiInteractionsHostedTool::GoogleSearch {
+                search_types: vec![GeminiInteractionsSearchType::WebSearch],
+            },
+            GeminiInteractionsHostedTool::GoogleMaps {
+                latitude: Some(37.5),
+                longitude: Some(-122.5),
+                enable_widget: Some(true),
+            },
+            GeminiInteractionsHostedTool::FileSearch {
+                file_search_store_names: vec!["fileSearchStores/fixture-store".into()],
+                top_k: Some(3),
+                metadata_filter: None,
+            },
+            GeminiInteractionsHostedTool::CodeExecution {},
+            GeminiInteractionsHostedTool::UrlContext {},
+        ];
+        let controls = GeminiInteractionsControls::new()
+            .with_service_tier(GeminiInteractionsServiceTier::Priority)
+            .with_hosted_tools(tools);
+        let thinking = GeminiInteractionsOptions::new()
+            .with_thinking_level(GeminiThinkingLevel::XHigh)
+            .with_thinking_summaries(GeminiThinkingSummaries::None);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &thinking)
+            .unwrap()
+            .with_provider_options_for(&model, &controls)
+            .unwrap();
+        let body = json!({
+            "model": GEMINI_4_HYDROGEN,
+            "input": [{"type":"user_input", "content":[{"type":"text", "text":"hello"}]}],
+            "store": false,
+            "service_tier": "priority",
+            "generation_config": {"thinking_level":"xhigh", "thinking_summaries":"none"},
+        });
+        let mut enabled = body.clone();
+        enabled["tools"] = json!([
+            {"type":"google_search", "search_types":["web_search"]},
+            {"type":"google_maps", "latitude":37.5, "longitude":-122.5, "enable_widget":true},
+            {"type":"file_search", "file_search_store_names":["fileSearchStores/fixture-store"], "top_k":3},
+            {"type":"code_execution"},
+            {"type":"url_context"},
+        ]);
+        let request = LanguageRequest::new(vec![Message::user("hello")]);
+        for (options, expected) in [
+            (call.clone(), enabled),
+            (call.with_tools_disabled(true), body),
+        ] {
+            let mock = server
+                .mock("POST", "/v1/interactions")
+                .match_body(mockito::Matcher::Json(expected))
+                .with_status(200)
+                .with_body(
+                    json!({"id":"fixture", "status":"completed", "steps":[
+                        {"type":"model_output", "content":[{"type":"text", "text":"hello"}]}
+                    ]})
+                    .to_string(),
+                )
+                .create_async()
+                .await;
+            model.generate(request.clone(), options).await.unwrap();
+            mock.assert_async().await;
+        }
+        for tools in [
+            vec![GeminiInteractionsHostedTool::GoogleMaps {
+                latitude: Some(f64::NAN),
+                longitude: None,
+                enable_widget: None,
+            }],
+            vec![
+                GeminiInteractionsHostedTool::UrlContext {},
+                GeminiInteractionsHostedTool::UrlContext {},
+            ],
+        ] {
+            let controls = GeminiInteractionsControls::new().with_hosted_tools(tools);
+            assert!(
+                CallOptions::default()
+                    .with_provider_options_for(&model, &controls)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn official_thinking_levels_are_checked_for_exact_model_ids() {
+        let provider = GeminiProvider::builder(GeminiCredential::api_key("fixture"))
+            .build()
+            .unwrap();
+        let request = LanguageRequest::new(vec![Message::user("fixture")]);
+        let options = InteractionCallOptions {
+            thinking_level: Some(GeminiThinkingLevel::XHigh),
+            ..Default::default()
+        };
+        for (model, valid) in [
+            (GEMINI_4_CARBON, false),
+            (GEMINI_4_NEON, true),
+            ("gemini-future-next", true),
+        ] {
+            assert_eq!(
+                provider
+                    .language(model)
+                    .unwrap()
+                    .plan(request.clone(), &options, false, false)
+                    .is_ok(),
+                valid
+            );
+        }
     }
 
     #[tokio::test]

@@ -45,7 +45,8 @@ pub use image::GeminiImageModel;
 pub use language::GeminiLanguageModel;
 pub use models::{
     GEMINI_3_1_FLASH_IMAGE, GEMINI_3_1_FLASH_LITE_IMAGE, GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE,
-    GEMINI_3_6_FLASH, GEMINI_3_8_FLASH, GEMINI_3_PRO_IMAGE, GEMINI_4_ARGON, GEMINI_NANO_BANANA_2_1,
+    GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH, GEMINI_3_PRO_IMAGE, GEMINI_4_ARGON,
+    GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON, GEMINI_NANO_BANANA_2_1,
     current_image_models, current_interactions_models,
 };
 pub use multimodal_embedding::{
@@ -53,7 +54,9 @@ pub use multimodal_embedding::{
 };
 pub use options::{
     GeminiImageAspectRatio, GeminiImageOptions, GeminiImageSize, GeminiInteractionStorage,
-    GeminiInteractionsOptions, GeminiThinkingLevel, GeminiThinkingSummaries,
+    GeminiInteractionsControls, GeminiInteractionsHostedTool, GeminiInteractionsOptions,
+    GeminiInteractionsSearchType, GeminiInteractionsServiceTier, GeminiThinkingLevel,
+    GeminiThinkingSummaries,
 };
 pub use profile::{GeminiProfile, GeminiProfileError};
 pub use provider::{GeminiConfigError, GeminiCredential, GeminiProvider, GeminiProviderBuilder};
@@ -65,7 +68,8 @@ pub use siumai_protocol_gemini::multimodal_embedding::{
 };
 pub use speech::{
     GEMINI_2_5_FLASH_PREVIEW_TTS, GEMINI_2_5_PRO_PREVIEW_TTS, GEMINI_3_1_FLASH_TTS_PREVIEW,
-    GEMINI_SPEECH_API_MODE_ID, GeminiSpeechModel, GeminiSpeechOptions,
+    GEMINI_3_8_FLASH_LITE_TTS, GEMINI_3_8_FLASH_TTS, GEMINI_SPEECH_API_MODE_ID, GeminiSpeechModel,
+    GeminiSpeechOptions, GeminiSpeechStyle,
 };
 pub use veo::{
     GeminiGeneratedVideo, GeminiGeneratedVideoUri, GeminiVeo, GeminiVeoAspectRatio,
