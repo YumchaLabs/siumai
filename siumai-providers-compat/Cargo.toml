@@ -29,12 +29,12 @@ anthropic-compatible = [
     "dep:thiserror",
 ]
 ollama = ["openai-compatible"]
-openrouter = ["openai-compatible"]
-azure-openai = ["openai-compatible"]
-mistral = ["openai-compatible"]
+openrouter = ["openai-compatible", "dep:chrono"]
+azure-openai = ["openai-compatible", "dep:base64", "dep:bytes", "dep:chrono"]
+mistral = ["openai-compatible", "dep:bytes", "dep:chrono"]
 together = ["openai-compatible"]
 fireworks = ["openai-compatible"]
-perplexity = ["openai-compatible"]
+perplexity = ["openai-compatible", "dep:chrono"]
 cerebras = ["openai-compatible"]
 deepinfra = ["openai-compatible"]
 siliconflow = ["openai-compatible"]
@@ -49,8 +49,9 @@ moonshotai = ["openai-compatible", "dep:chrono"]
 volcengine = ["openai-compatible", "dep:base64", "dep:bytes", "dep:chrono"]
 minimax = ["openai-compatible", "anthropic-compatible", "dep:base64", "dep:chrono"]
 cohere = [
-    "dep:siumai-core", "dep:siumai-transport", "dep:async-trait", "dep:bytes", "dep:chrono",
-    "dep:http", "dep:secrecy", "dep:serde", "dep:serde_json", "dep:thiserror",
+    "dep:siumai-core", "dep:siumai-transport", "dep:async-stream", "dep:async-trait", "dep:bytes",
+    "dep:chrono", "dep:futures-util", "dep:http", "dep:secrecy", "dep:serde", "dep:serde_json",
+    "dep:thiserror", "dep:tokio", "dep:tokio-util",
 ]
 deepgram = [
     "dep:siumai-core", "dep:siumai-transport", "dep:async-trait", "dep:chrono", "dep:http",
