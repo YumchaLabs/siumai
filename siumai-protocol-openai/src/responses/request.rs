@@ -220,7 +220,7 @@ impl RequestEncodingOptions {
         self.stream
     }
 
-    /// Prevent native history from loading tool definitions into a tools-disabled request.
+    /// Omit configured tools and reject replay that can load or activate tools.
     pub const fn with_tools_disabled(mut self, disabled: bool) -> Self {
         self.tools_disabled = disabled;
         self
@@ -314,7 +314,14 @@ pub fn encode_request_with_options_and_resolver(
             "OpenAI Responses does not encode neutral seed or stop-sequence controls",
         ));
     }
-    for key in options.extra.keys() {
+    let request_extras = options.extra.iter().filter(|(field, _)| {
+        !options.tools_disabled
+            || !matches!(
+                field.as_str(),
+                "tools" | "tool_choice" | "parallel_tool_calls" | "max_tool_calls"
+            )
+    });
+    for (key, _) in request_extras.clone() {
         if key != TEXT_VERBOSITY_OPTION && is_protected_option_field(key) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -328,21 +335,6 @@ pub fn encode_request_with_options_and_resolver(
             ));
         }
     }
-    let request_tool_names = request
-        .tools
-        .iter()
-        .map(|tool| tool.name().to_string())
-        .collect::<BTreeSet<_>>();
-    for (name, tool_options) in &options.function_tools {
-        if !request_tool_names.contains(name) {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "OpenAI function-tool options referenced a tool absent from the language request",
-            ));
-        }
-        tool_options.validate()?;
-    }
-
     validate_target_scope(scope)?;
     let call_contexts = collect_native_call_contexts(&request.messages, scope)?;
     let mut input = Vec::new();
@@ -373,6 +365,79 @@ pub fn encode_request_with_options_and_resolver(
     );
     insert_optional_f64(&mut body, "temperature", request.generation.temperature)?;
     insert_optional_f64(&mut body, "top_p", request.generation.top_p)?;
+    if !options.tools_disabled {
+        let tools = encode_tools(request, options)?;
+        if !tools.is_empty() {
+            body.insert("tools".to_string(), Value::Array(tools));
+        }
+        if let Some(choice) = &request.tool_choice {
+            body.insert("tool_choice".to_string(), encode_tool_choice(choice)?);
+        }
+    }
+    let text_verbosity = options.extra.get(TEXT_VERBOSITY_OPTION);
+    if let Some(verbosity) = text_verbosity
+        && verbosity.as_str().is_none()
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "OpenAI Responses text verbosity must be a string",
+        ));
+    }
+    if request.structured_output.is_some() || text_verbosity.is_some() {
+        let mut text = request
+            .structured_output
+            .as_ref()
+            .map(encode_structured_output)
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        if let Some(verbosity) = text_verbosity {
+            text.as_object_mut()
+                .expect("text request encoding always creates an object")
+                .insert("verbosity".to_string(), verbosity.clone());
+        }
+        body.insert("text".to_string(), text);
+    }
+    for (key, value) in request_extras {
+        if key == TEXT_VERBOSITY_OPTION {
+            continue;
+        }
+        body.insert(key.clone(), value.clone());
+    }
+    if let Some(effort) = request.generation.reasoning {
+        let reasoning = body
+            .entry("reasoning")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if reasoning.is_null() {
+            *reasoning = Value::Object(Map::new());
+        }
+        let reasoning = reasoning.as_object_mut().ok_or_else(|| {
+            Error::invalid_input("OpenAI Responses reasoning options must be a JSON object")
+        })?;
+        if reasoning
+            .get("effort")
+            .is_some_and(|native| native.as_str() != Some(effort.as_str()))
+        {
+            return Err(Error::invalid_input(
+                "OpenAI Responses reasoning.effort conflicts with the unified reasoning effort",
+            ));
+        }
+        reasoning.insert("effort".to_string(), Value::from(effort.as_str()));
+    }
+    Ok(Value::Object(body))
+}
+
+fn encode_tools(
+    request: &LanguageRequest,
+    options: &RequestEncodingOptions,
+) -> Result<Vec<Value>, Error> {
+    for (name, tool_options) in &options.function_tools {
+        if !request.tools.iter().any(|tool| tool.name() == name) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "OpenAI function-tool options referenced a tool absent from the language request",
+            ));
+        }
+        tool_options.validate()?;
+    }
     let mut tools = Vec::new();
     let mut namespace_indexes = BTreeMap::<String, (String, usize)>::new();
     for tool in &request.tools {
@@ -470,61 +535,7 @@ pub fn encode_request_with_options_and_resolver(
         }
         tools.push(tool.clone());
     }
-    if !tools.is_empty() {
-        body.insert("tools".to_string(), Value::Array(tools));
-    }
-    if let Some(choice) = &request.tool_choice {
-        body.insert("tool_choice".to_string(), encode_tool_choice(choice)?);
-    }
-    let text_verbosity = options.extra.get(TEXT_VERBOSITY_OPTION);
-    if let Some(verbosity) = text_verbosity
-        && verbosity.as_str().is_none()
-    {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "OpenAI Responses text verbosity must be a string",
-        ));
-    }
-    if request.structured_output.is_some() || text_verbosity.is_some() {
-        let mut text = request
-            .structured_output
-            .as_ref()
-            .map(encode_structured_output)
-            .unwrap_or_else(|| Value::Object(Map::new()));
-        if let Some(verbosity) = text_verbosity {
-            text.as_object_mut()
-                .expect("text request encoding always creates an object")
-                .insert("verbosity".to_string(), verbosity.clone());
-        }
-        body.insert("text".to_string(), text);
-    }
-    for (key, value) in &options.extra {
-        if key == TEXT_VERBOSITY_OPTION {
-            continue;
-        }
-        body.insert(key.clone(), value.clone());
-    }
-    if let Some(effort) = request.generation.reasoning {
-        let reasoning = body
-            .entry("reasoning")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if reasoning.is_null() {
-            *reasoning = Value::Object(Map::new());
-        }
-        let reasoning = reasoning.as_object_mut().ok_or_else(|| {
-            Error::invalid_input("OpenAI Responses reasoning options must be a JSON object")
-        })?;
-        if reasoning
-            .get("effort")
-            .is_some_and(|native| native.as_str() != Some(effort.as_str()))
-        {
-            return Err(Error::invalid_input(
-                "OpenAI Responses reasoning.effort conflicts with the unified reasoning effort",
-            ));
-        }
-        reasoning.insert("effort".to_string(), Value::from(effort.as_str()));
-    }
-    Ok(Value::Object(body))
+    Ok(tools)
 }
 
 /// Fields owned by the neutral request encoder and unavailable to raw or typed

@@ -137,6 +137,37 @@ fn responses_merges_summary_and_unified_effort_and_rejects_conflicts() {
     assert!(conflict.message().contains("conflicts"));
 }
 
+#[test]
+fn tools_disabled_omits_request_tools_native_tools_and_raw_controls() {
+    let request = LanguageRequest::new(vec![Message::user("hello")])
+        .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()])
+        .with_tool_choice(siumai_core::ToolChoice::Required);
+    let options = RequestEncodingOptions::new(false)
+        .with_tools_disabled(true)
+        .with_native_tool(json!({"type": "web_search"}))
+        .with_function_tool_options("lookup", FunctionToolEncodingOptions::default())
+        .with_extra(BTreeMap::from([
+            (
+                "tools".into(),
+                json!([{"type": "tool_search", "execution": "server"}]),
+            ),
+            ("tool_choice".into(), json!("auto")),
+            ("parallel_tool_calls".into(), json!(true)),
+            ("max_tool_calls".into(), json!(3)),
+            ("truncation".into(), json!("auto")),
+        ]));
+    let body = encode_request_with_options(&scope(), &model(), &request, &options).unwrap();
+    for field in [
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "max_tool_calls",
+    ] {
+        assert!(body.get(field).is_none(), "{field}");
+    }
+    assert_eq!(body["truncation"], "auto");
+}
+
 fn fidelity_response() -> Value {
     json!({
         "id": "resp_fidelity",

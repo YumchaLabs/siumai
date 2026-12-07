@@ -592,12 +592,14 @@ mod tests {
 
     use super::*;
     use crate::configured::{
-        GPT_5_5, GPT_5_6_SOL, OpenAiChatCompletionsOptions, OpenAiContentOptions,
-        OpenAiContextManagement, OpenAiCredential, OpenAiFunctionToolOptions,
-        OpenAiPromptCacheMode, OpenAiPromptCacheOptions, OpenAiPromptCacheRetention,
-        OpenAiPromptCacheTtl, OpenAiProvider, OpenAiReasoning, OpenAiReasoningEffort,
-        OpenAiReasoningMode, OpenAiResponsesOptions, OpenAiResponsesTool, OpenAiServiceTier,
-        OpenAiTextVerbosity, OpenAiToolNamespace,
+        GPT_5_5, GPT_5_6_SOL, OpenAiApproximateLocation, OpenAiChatCompletionsOptions,
+        OpenAiChatWebSearchOptions, OpenAiContentOptions, OpenAiContextManagement,
+        OpenAiCredential, OpenAiFunctionToolOptions, OpenAiMcpTool, OpenAiPromptCacheMode,
+        OpenAiPromptCacheOptions, OpenAiPromptCacheRetention, OpenAiPromptCacheTtl, OpenAiProvider,
+        OpenAiReasoning, OpenAiReasoningEffort, OpenAiReasoningMode, OpenAiReasoningSummary,
+        OpenAiResponseInclude, OpenAiResponsesOptions, OpenAiResponsesTool, OpenAiServiceTier,
+        OpenAiShellTool, OpenAiTextVerbosity, OpenAiToolNamespace, OpenAiToolSearchTool,
+        OpenAiTruncation, OpenAiWebSearchContextSize,
     };
 
     #[derive(Default)]
@@ -771,6 +773,174 @@ mod tests {
         assert_eq!(body["tools"][1]["type"], "programmatic_tool_calling");
         assert!(body.get("native_tools").is_none());
         assert!(body.get("prompt_cache_breakpoints").is_none());
+    }
+
+    #[test]
+    fn responses_native_controls_reach_the_request_body() {
+        let model = provider().responses(GPT_5_6_SOL).unwrap();
+        let typed = OpenAiResponsesOptions {
+            reasoning: Some(
+                OpenAiReasoning::default()
+                    .with_effort(OpenAiReasoningEffort::Xhigh)
+                    .with_summary(OpenAiReasoningSummary::Detailed),
+            ),
+            text_verbosity: Some(OpenAiTextVerbosity::Low),
+            service_tier: Some(OpenAiServiceTier::Ultrafast),
+            prompt_cache_key: Some("private-cache-key".into()),
+            prompt_cache_options: Some(OpenAiPromptCacheOptions {
+                mode: Some(OpenAiPromptCacheMode::Implicit),
+                ttl: Some(OpenAiPromptCacheTtl::TwelveHours),
+            }),
+            prompt_cache_retention: Some(OpenAiPromptCacheRetention::TwentyFourHours),
+            safety_identifier: Some("private-safety-id".into()),
+            truncation: Some(OpenAiTruncation::Auto),
+            max_tool_calls: Some(2),
+            include: vec![
+                OpenAiResponseInclude::ReasoningEncryptedContent,
+                OpenAiResponseInclude::WebSearchResults,
+                OpenAiResponseInclude::WebSearchActionSources,
+                OpenAiResponseInclude::FileSearchResults,
+                OpenAiResponseInclude::CodeInterpreterOutputs,
+                OpenAiResponseInclude::ComputerOutputImageUrl,
+                OpenAiResponseInclude::InputImageUrl,
+                OpenAiResponseInclude::OutputTextLogprobs,
+            ],
+            ..OpenAiResponsesOptions::default()
+        };
+        let diagnostic = format!("{typed:?}");
+        assert!(!diagnostic.contains("private-cache-key"));
+        assert!(!diagnostic.contains("private-safety-id"));
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &typed)
+            .unwrap();
+        let (request, options) =
+            prepare_request(&model.runtime, &model, model.api_mode(), request(), &call).unwrap();
+        let body = model.http_body(&request, false, options).unwrap();
+        for (field, expected) in [
+            (
+                "reasoning",
+                json!({"effort": "xhigh", "summary": "detailed"}),
+            ),
+            ("text", json!({"verbosity": "low"})),
+            ("service_tier", json!("ultrafast")),
+            ("prompt_cache_key", json!("private-cache-key")),
+            (
+                "prompt_cache_options",
+                json!({"mode": "implicit", "ttl": "12h"}),
+            ),
+            ("prompt_cache_retention", json!("24h")),
+            ("safety_identifier", json!("private-safety-id")),
+            ("truncation", json!("auto")),
+            ("max_tool_calls", json!(2)),
+            (
+                "include",
+                json!([
+                    "reasoning.encrypted_content",
+                    "web_search_call.results",
+                    "web_search_call.action.sources",
+                    "file_search_call.results",
+                    "code_interpreter_call.outputs",
+                    "computer_call_output.output.image_url",
+                    "message.input_image.image_url",
+                    "message.output_text.logprobs"
+                ]),
+            ),
+        ] {
+            assert_eq!(body[field], expected, "{field}");
+        }
+    }
+
+    #[test]
+    fn chat_web_search_uses_the_chat_location_shape() {
+        let model = provider().chat_completions("future-chat-model").unwrap();
+        let mut location = OpenAiApproximateLocation::new();
+        location.city = Some("Fixture City".into());
+        location.country = Some("US".into());
+        let typed =
+            OpenAiChatCompletionsOptions::default().with_web_search(OpenAiChatWebSearchOptions {
+                search_context_size: Some(OpenAiWebSearchContextSize::Low),
+                user_location: Some(location.clone()),
+            });
+        let diagnostic = format!("{typed:?} {location:?}");
+        assert!(!diagnostic.contains("Fixture City"));
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &typed)
+            .unwrap();
+        let (request, options) =
+            prepare_request(&model.runtime, &model, model.api_mode(), request(), &call).unwrap();
+        let body = model.body(&request, false, options).unwrap();
+        assert_eq!(
+            body["web_search_options"],
+            json!({
+                "search_context_size": "low",
+                "user_location": {"type": "approximate", "approximate": {"city": "Fixture City", "country": "US"}}
+            })
+        );
+
+        location.city = Some("invalid\ncity".into());
+        let invalid_location =
+            OpenAiChatCompletionsOptions::default().with_web_search(OpenAiChatWebSearchOptions {
+                user_location: Some(location),
+                ..OpenAiChatWebSearchOptions::default()
+            });
+        for (options, field) in [
+            (invalid_location, "web_search_options.user_location.city"),
+            (
+                OpenAiChatCompletionsOptions {
+                    service_tier: Some(OpenAiServiceTier::Ultrafast),
+                    ..OpenAiChatCompletionsOptions::default()
+                },
+                "service_tier",
+            ),
+            (
+                OpenAiChatCompletionsOptions::default().with_prompt_cache(
+                    OpenAiPromptCacheOptions {
+                        mode: None,
+                        ttl: Some(OpenAiPromptCacheTtl::TwelveHours),
+                    },
+                ),
+                "prompt_cache_options.ttl",
+            ),
+        ] {
+            let error = CallOptions::default()
+                .with_provider_options_for(&model, &options)
+                .unwrap_err();
+            assert!(matches!(error, ProviderOptionError::Rejected { path, .. } if path == field));
+        }
+    }
+
+    #[test]
+    fn unknown_official_language_models_use_baseline_requests() {
+        let provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .build()
+            .unwrap();
+        let id = "gpt-6.2-sol-future";
+        let responses = provider.responses(id).unwrap();
+        let chat = provider.chat_completions(id).unwrap();
+        let call = CallOptions::default();
+        let (input, options) = prepare_request(
+            &responses.runtime,
+            &responses,
+            responses.api_mode(),
+            request(),
+            &call,
+        )
+        .unwrap();
+        let body = responses.http_body(&input, false, options).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": id, "stream": false,
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
+            })
+        );
+        let (input, options) =
+            prepare_request(&chat.runtime, &chat, chat.api_mode(), request(), &call).unwrap();
+        let body = chat.body(&input, false, options).unwrap();
+        assert_eq!(
+            body,
+            json!({"model": id, "stream": false, "messages": [{"role":"user", "content":"hello"}]})
+        );
     }
 
     #[test]
@@ -1357,7 +1527,26 @@ mod tests {
             ))
             .with_responses_defaults(OpenAiResponsesOptions {
                 parallel_tool_calls: Some(true),
-                ..OpenAiResponsesOptions::default().with_tool(OpenAiResponsesTool::web_search())
+                max_tool_calls: Some(3),
+                tools: vec![
+                    OpenAiResponsesTool::web_search(),
+                    OpenAiResponsesTool::web_search_2025_08_26(),
+                    OpenAiResponsesTool::web_search_preview(),
+                    OpenAiResponsesTool::file_search(vec!["vs_fixture".into()]),
+                    OpenAiResponsesTool::code_interpreter(),
+                    OpenAiResponsesTool::Computer,
+                    OpenAiResponsesTool::image_generation(),
+                    OpenAiResponsesTool::mcp(OpenAiMcpTool::server(
+                        "fixture",
+                        "https://example.com/mcp",
+                    )),
+                    OpenAiResponsesTool::local_shell(),
+                    OpenAiResponsesTool::Shell(OpenAiShellTool::default()),
+                    OpenAiResponsesTool::apply_patch(),
+                    OpenAiResponsesTool::ToolSearch(OpenAiToolSearchTool::server()),
+                    OpenAiResponsesTool::programmatic_tool_calling(),
+                ],
+                ..OpenAiResponsesOptions::default()
             })
             .with_chat_completions_defaults(OpenAiChatCompletionsOptions {
                 parallel_tool_calls: Some(true),
@@ -1376,10 +1565,12 @@ mod tests {
             .with_tools_disabled(true)
             .with_provider_options_for(
                 &responses,
-                &OpenAiResponsesOptions::default().with_function_tool_options(
-                    "lookup",
-                    OpenAiFunctionToolOptions::default().with_strict(true),
-                ),
+                &OpenAiResponsesOptions::default()
+                    .with_tool(OpenAiResponsesTool::raw(json!({"type": "future_tool"})).unwrap())
+                    .with_function_tool_options(
+                        "lookup",
+                        OpenAiFunctionToolOptions::default().with_strict(true),
+                    ),
             )
             .unwrap();
         let provenance = ProviderProvenance::from_scope(
@@ -1455,6 +1646,16 @@ mod tests {
         assert!(chat.supports_tool_suppression());
         let options = CallOptions::default()
             .with_tools_disabled(true)
+            .with_provider_options_for(
+                &chat,
+                &OpenAiChatCompletionsOptions::default().with_web_search(
+                    OpenAiChatWebSearchOptions {
+                        search_context_size: Some(OpenAiWebSearchContextSize::High),
+                        user_location: None,
+                    },
+                ),
+            )
+            .unwrap()
             .with_raw_provider_options_for(
                 &chat,
                 json!({"web_search_options": {}, "tool_choice": "auto"}),
@@ -1475,6 +1676,7 @@ mod tests {
                 "tools",
                 "tool_choice",
                 "parallel_tool_calls",
+                "max_tool_calls",
                 "web_search_options",
             ] {
                 assert!(body.get(field).is_none(), "{field}");

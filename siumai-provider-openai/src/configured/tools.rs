@@ -13,6 +13,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
 use siumai_core::ProviderOptionError;
 
+pub use siumai_protocol_openai::image::ImageComplexity as OpenAiImageComplexity;
+
+use super::options::OpenAiReasoningEffort;
+
 pub(crate) const MAX_RAW_TOOL_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_CHARS: usize = 16 * 1024;
 const MAX_ID_CHARS: usize = 512;
@@ -38,6 +42,7 @@ pub enum OpenAiToolCaller {
 #[derive(Clone, PartialEq)]
 pub enum OpenAiResponsesTool {
     WebSearch(OpenAiWebSearchTool),
+    WebSearch20250826(OpenAiWebSearchTool),
     WebSearchPreview(OpenAiWebSearchPreviewTool),
     FileSearch(OpenAiFileSearchTool),
     CodeInterpreter(OpenAiCodeInterpreterTool),
@@ -59,6 +64,10 @@ impl fmt::Debug for OpenAiResponsesTool {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WebSearch(value) => formatter.debug_tuple("WebSearch").field(value).finish(),
+            Self::WebSearch20250826(value) => formatter
+                .debug_tuple("WebSearch20250826")
+                .field(value)
+                .finish(),
             Self::WebSearchPreview(value) => formatter
                 .debug_tuple("WebSearchPreview")
                 .field(value)
@@ -93,6 +102,11 @@ impl OpenAiResponsesTool {
     /// Construct the default web-search tool.
     pub fn web_search() -> Self {
         Self::WebSearch(OpenAiWebSearchTool::default())
+    }
+
+    /// Construct the `web_search_2025_08_26` hosted tool.
+    pub fn web_search_2025_08_26() -> Self {
+        Self::WebSearch20250826(OpenAiWebSearchTool::default())
     }
 
     /// Construct the unversioned preview web-search tool.
@@ -173,7 +187,7 @@ impl OpenAiResponsesTool {
 
     pub(crate) fn validate(&self) -> Result<(), ProviderOptionError> {
         match self {
-            Self::WebSearch(value) => value.validate(),
+            Self::WebSearch(value) | Self::WebSearch20250826(value) => value.validate(),
             Self::WebSearchPreview(value) => value.validate(),
             Self::FileSearch(value) => value.validate(),
             Self::CodeInterpreter(value) => value.validate(),
@@ -279,6 +293,7 @@ impl Serialize for OpenAiResponsesTool {
     {
         let value = match self {
             Self::WebSearch(tool) => tagged("web_search", tool),
+            Self::WebSearch20250826(tool) => tagged("web_search_2025_08_26", tool),
             Self::WebSearchPreview(tool) => tagged(tool.version.as_str(), tool),
             Self::FileSearch(tool) => tagged("file_search", tool),
             Self::CodeInterpreter(tool) => tagged("code_interpreter", tool),
@@ -313,6 +328,9 @@ impl<'de> Deserialize<'de> for OpenAiResponsesTool {
             "web_search" => {
                 decode_known_or_raw(value, |value| Ok(Self::WebSearch(decode_tagged(value)?)))?
             }
+            "web_search_2025_08_26" => decode_known_or_raw(value, |value| {
+                Ok(Self::WebSearch20250826(decode_tagged(value)?))
+            })?,
             "web_search_preview" => decode_known_or_raw(value, |value| {
                 Ok(Self::WebSearchPreview(
                     decode_tagged::<OpenAiWebSearchPreviewToolWire, D::Error>(value)?
@@ -658,7 +676,7 @@ impl OpenAiWebSearchFilters {
 }
 
 /// Approximate user location used for geographically relevant web search.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenAiApproximateLocation {
     #[serde(default = "approximate_location_type")]
     r#type: String,
@@ -670,6 +688,14 @@ pub struct OpenAiApproximateLocation {
     pub region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+}
+
+impl fmt::Debug for OpenAiApproximateLocation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiApproximateLocation")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for OpenAiApproximateLocation {
@@ -693,20 +719,24 @@ impl OpenAiApproximateLocation {
     }
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
+        self.validate_at("tools.user_location")
+    }
+
+    pub(crate) fn validate_at(&self, path: &str) -> Result<(), ProviderOptionError> {
         if self.r#type != "approximate" {
             return Err(rejected(
-                "tools.user_location.type",
+                format!("{path}.type"),
                 "OpenAI web-search location type must be approximate",
             ));
         }
-        for (path, value) in [
+        for (key, value) in [
             ("country", self.country.as_deref()),
             ("city", self.city.as_deref()),
             ("region", self.region.as_deref()),
             ("timezone", self.timezone.as_deref()),
         ] {
             if let Some(value) = value {
-                validate_text(format!("tools.user_location.{path}"), value, 256)?;
+                validate_text(format!("{path}.{key}"), value, 256)?;
             }
         }
         Ok(())
@@ -1050,6 +1080,12 @@ pub struct OpenAiImageGenerationTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<OpenAiImageBackground>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<OpenAiImageComplexity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_duration_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input_fidelity: Option<OpenAiImageInputFidelity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_image_mask: Option<OpenAiImageInputMask>,
@@ -1067,6 +1103,8 @@ pub struct OpenAiImageGenerationTool {
     pub quality: Option<OpenAiImageQuality>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<OpenAiImageSize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svg: Option<OpenAiImageSvgOptions>,
 }
 
 impl OpenAiImageGenerationTool {
@@ -1081,6 +1119,37 @@ impl OpenAiImageGenerationTool {
             return Err(rejected(
                 "tools.partial_images",
                 "image partial_images must be between 0 and 3",
+            ));
+        }
+        let format = self.output_format.unwrap_or(OpenAiImageOutputFormat::Png);
+        validate_image_background(format, self.background)?;
+        validate_image_gif_controls(format, self.frame_count, self.frame_duration_ms)?;
+        if self.frame_duration_ms.is_some_and(|value| value > 2_000) {
+            return Err(rejected(
+                "tools.frame_duration_ms",
+                "GIF frames must be at most 2000 milliseconds in Responses",
+            ));
+        }
+        if format == OpenAiImageOutputFormat::Gif
+            && (self.input_image_mask.is_some() || self.partial_images.unwrap_or(0) > 0)
+        {
+            return Err(rejected(
+                "tools.output_format",
+                "GIF output does not support masks or partial images",
+            ));
+        }
+        if let Some(svg) = &self.svg {
+            svg.validate(format)?;
+        }
+        if self.output_compression.is_some()
+            && matches!(
+                format,
+                OpenAiImageOutputFormat::Gif | OpenAiImageOutputFormat::Svg
+            )
+        {
+            return Err(rejected(
+                "tools.output_compression",
+                "GIF and SVG output do not support custom compression",
             ));
         }
         if let Some(model) = &self.model {
@@ -1173,6 +1242,8 @@ pub enum OpenAiImageOutputFormat {
     Png,
     Jpeg,
     Webp,
+    Gif,
+    Svg,
 }
 
 /// Image generation quality.
@@ -1183,6 +1254,98 @@ pub enum OpenAiImageQuality {
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
+}
+
+/// Optional SVG author selection, independent of the reference image model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiImageSvgOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<OpenAiImageSvgReasoning>,
+}
+
+/// Reasoning effort override for SVG authoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiImageSvgReasoning {
+    pub effort: OpenAiReasoningEffort,
+}
+
+impl OpenAiImageSvgOptions {
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: Some(model.into()),
+            reasoning: None,
+        }
+    }
+
+    pub const fn with_effort(mut self, effort: OpenAiReasoningEffort) -> Self {
+        self.reasoning = Some(OpenAiImageSvgReasoning { effort });
+        self
+    }
+
+    pub(crate) fn validate(
+        &self,
+        format: OpenAiImageOutputFormat,
+    ) -> Result<(), ProviderOptionError> {
+        if format != OpenAiImageOutputFormat::Svg {
+            return Err(rejected(
+                "svg",
+                "SVG author controls require output_format=svg",
+            ));
+        }
+        if let Some(model) = &self.model {
+            validate_text("svg.model", model, MAX_ID_CHARS)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_image_background(
+    format: OpenAiImageOutputFormat,
+    background: Option<OpenAiImageBackground>,
+) -> Result<(), ProviderOptionError> {
+    if background == Some(OpenAiImageBackground::Transparent)
+        && !matches!(
+            format,
+            OpenAiImageOutputFormat::Png | OpenAiImageOutputFormat::Webp
+        )
+    {
+        return Err(rejected(
+            "background",
+            "transparent output requires png or webp",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_image_gif_controls(
+    format: OpenAiImageOutputFormat,
+    frame_count: Option<u8>,
+    frame_duration_ms: Option<u32>,
+) -> Result<(), ProviderOptionError> {
+    if (frame_count.is_some() || frame_duration_ms.is_some())
+        && format != OpenAiImageOutputFormat::Gif
+    {
+        return Err(rejected(
+            "output_format",
+            "GIF frame controls require output_format=gif",
+        ));
+    }
+    if frame_count.is_some_and(|value| !(2..=16).contains(&value)) {
+        return Err(rejected("frame_count", "must be between 2 and 16"));
+    }
+    if frame_duration_ms.is_some_and(|value| value < 20) {
+        return Err(rejected(
+            "frame_duration_ms",
+            "must be at least 20 milliseconds",
+        ));
+    }
+    Ok(())
 }
 
 /// Image output size.
@@ -2372,6 +2535,88 @@ mod tests {
                 .into_value()
                 .unwrap(),
             json!({"type": "web_search_preview"})
+        );
+    }
+
+    #[test]
+    fn versioned_web_search_uses_the_same_validated_controls() {
+        assert_eq!(
+            OpenAiResponsesTool::web_search_2025_08_26()
+                .into_value()
+                .unwrap(),
+            json!({
+                "type": "web_search_2025_08_26"
+            })
+        );
+        let wire = json!({
+            "type": "web_search_2025_08_26", "search_context_size": "low",
+            "user_location": {"type": "approximate", "city": "Fixture City"}
+        });
+        let tool = serde_json::from_value::<OpenAiResponsesTool>(wire.clone()).unwrap();
+        assert!(matches!(&tool, OpenAiResponsesTool::WebSearch20250826(_)));
+        assert!(!format!("{tool:?}").contains("Fixture City"));
+        assert_eq!(tool.into_value().unwrap(), wire);
+
+        let invalid =
+            json!({"type": "web_search_2025_08_26", "user_location": {"type": "invalid"}});
+        assert!(serde_json::from_value::<OpenAiResponsesTool>(invalid).is_err());
+    }
+
+    #[test]
+    fn response_image_tools_encode_native_gif_and_svg_controls() {
+        let gif = OpenAiImageGenerationTool {
+            complexity: Some(OpenAiImageComplexity::Medium),
+            output_format: Some(OpenAiImageOutputFormat::Gif),
+            frame_count: Some(16),
+            frame_duration_ms: Some(2_000),
+            quality: Some(OpenAiImageQuality::Xhigh),
+            ..OpenAiImageGenerationTool::default()
+        };
+        assert_eq!(
+            OpenAiResponsesTool::from(gif.clone()).into_value().unwrap(),
+            json!({
+                "type": "image_generation", "output_format": "gif", "complexity": "medium",
+                "frame_count": 16, "frame_duration_ms": 2000, "quality": "xhigh"
+            })
+        );
+        for invalid in [
+            OpenAiImageGenerationTool {
+                frame_duration_ms: Some(2_001),
+                ..gif.clone()
+            },
+            OpenAiImageGenerationTool {
+                partial_images: Some(1),
+                ..gif.clone()
+            },
+            OpenAiImageGenerationTool {
+                output_compression: Some(75),
+                ..gif
+            },
+        ] {
+            assert!(OpenAiResponsesTool::from(invalid).into_value().is_err());
+        }
+
+        let svg = OpenAiImageGenerationTool {
+            output_format: Some(OpenAiImageOutputFormat::Svg),
+            svg: Some(
+                OpenAiImageSvgOptions::new("gpt-6.2-sol").with_effort(OpenAiReasoningEffort::Low),
+            ),
+            ..OpenAiImageGenerationTool::default()
+        };
+        assert_eq!(
+            OpenAiResponsesTool::from(svg.clone()).into_value().unwrap(),
+            json!({
+                "type": "image_generation", "output_format": "svg",
+                "svg": {"model": "gpt-6.2-sol", "reasoning": {"effort": "low"}}
+            })
+        );
+        assert!(
+            OpenAiResponsesTool::from(OpenAiImageGenerationTool {
+                output_format: Some(OpenAiImageOutputFormat::Png),
+                ..svg
+            })
+            .into_value()
+            .is_err()
         );
     }
 
