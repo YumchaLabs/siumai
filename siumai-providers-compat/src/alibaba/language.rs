@@ -20,8 +20,8 @@ use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProfile};
-use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
+use jiff::civil::Date;
 use serde_json::Value;
 use siumai_core::{
     ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, Message,
@@ -86,7 +86,7 @@ pub(crate) fn messages_profile(
     )?;
     let profile = if verified_endpoint {
         let verified_at = VerificationDate::new(
-            NaiveDate::parse_from_str(MESSAGES_VERIFIED_ON, "%Y-%m-%d")
+            Date::strptime("%Y-%m-%d", MESSAGES_VERIFIED_ON)
                 .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
         );
         let evidence = protocol_evidence::<AlibabaProfileError>(
@@ -182,7 +182,7 @@ fn verified_profile(
     let platform = PlatformId::new(PLATFORM_ID)?;
     let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
     let verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", VERIFIED_ON)
             .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
     );
     let chat_evidence = protocol_evidence::<AlibabaProfileError>(
@@ -193,7 +193,7 @@ fn verified_profile(
     let responses_evidence = protocol_evidence::<AlibabaProfileError>(
         RESPONSES_SOURCE,
         VerificationDate::new(
-            NaiveDate::parse_from_str(RESPONSES_VERIFIED_ON, "%Y-%m-%d")
+            Date::strptime("%Y-%m-%d", RESPONSES_VERIFIED_ON)
                 .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
         ),
         "alibaba-openai-responses-2026-12",
@@ -219,7 +219,7 @@ fn language_catalog(
     let lifecycle_evidence = protocol_evidence::<AlibabaProfileError>(
         models::MODEL_LIFECYCLE_SOURCE,
         VerificationDate::new(
-            NaiveDate::parse_from_str(models::MODEL_VERIFIED_ON, "%Y-%m-%d")
+            Date::strptime("%Y-%m-%d", models::MODEL_VERIFIED_ON)
                 .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
         ),
         "alibaba-model-lifecycle-2026-12",

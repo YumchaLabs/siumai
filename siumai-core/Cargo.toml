@@ -28,7 +28,7 @@ bytes.workspace = true
 futures.workspace = true
 async-stream.workspace = true
 tokio-util.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

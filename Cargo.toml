@@ -52,7 +52,7 @@ async-stream = "0.3"
 tokio-util = { version = "0.7", features = ["codec"] }
 
 # Time handling
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 
 # WebSocket (for OpenAI WebSocket transport)
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

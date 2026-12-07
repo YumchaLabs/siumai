@@ -5,7 +5,7 @@
 //! were checked on 2026-12-07 against the official [model catalog](https://developers.openai.com/api/docs/models)
 //! and [deprecation schedule](https://developers.openai.com/api/docs/deprecations).
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 
 use super::image::{
     CHATGPT_IMAGE_LATEST, DALL_E_2, DALL_E_3, GPT_IMAGE_1, GPT_IMAGE_1_5, GPT_IMAGE_1_5_2025_12_16,
@@ -66,7 +66,7 @@ pub const GPT_LIVE_TRANSCRIBE: &str = "gpt-live-transcribe";
 /// o3-pro migrate to Responses with `reasoning.mode` set to `pro`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenAiModelShutdown {
-    pub shutdown_date: NaiveDate,
+    pub shutdown_date: Date,
     pub replacements: &'static [&'static str],
 }
 
@@ -120,7 +120,7 @@ pub fn model_shutdown_advisory(model: &str) -> Option<OpenAiModelShutdown> {
         _ => return None,
     };
     Some(OpenAiModelShutdown {
-        shutdown_date: NaiveDate::from_ymd_opt(year, month, day)?,
+        shutdown_date: Date::new(year, month, day).ok()?,
         replacements,
     })
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -132,14 +132,14 @@ impl<'de> Deserialize<'de> for OfficialSource {
 /// A source-verification date without an implied runtime freshness policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct VerificationDate(NaiveDate);
+pub struct VerificationDate(Date);
 
 impl VerificationDate {
-    pub const fn new(value: NaiveDate) -> Self {
+    pub const fn new(value: Date) -> Self {
         Self(value)
     }
 
-    pub const fn value(self) -> NaiveDate {
+    pub const fn value(self) -> Date {
         self.0
     }
 }
@@ -932,7 +932,7 @@ mod tests {
     fn evidence() -> VerificationEvidence {
         VerificationEvidence::new(
             OfficialSource::new("https://api-docs.deepseek.com/").unwrap(),
-            VerificationDate::new(NaiveDate::from_ymd_opt(2026, 8, 4).unwrap()),
+            VerificationDate::new(Date::constant(2026, 8, 4)),
             ProtocolContractId::new("openai-chat-v1").unwrap(),
         )
     }
@@ -999,7 +999,7 @@ mod tests {
             ApiStability::Stable,
             VerificationEvidence::new(
                 OfficialSource::new("https://platform.openai.com/docs").unwrap(),
-                VerificationDate::new(NaiveDate::from_ymd_opt(2026, 8, 6).unwrap()),
+                VerificationDate::new(Date::constant(2026, 8, 6)),
                 ProtocolContractId::new(format!("{api_mode}-v1")).unwrap(),
             ),
         );
@@ -1014,7 +1014,7 @@ mod tests {
     fn native_evidence() -> NativeVerificationEvidence {
         NativeVerificationEvidence::new(
             OfficialSource::new("https://platform.openai.com/docs").unwrap(),
-            VerificationDate::new(NaiveDate::from_ymd_opt(2026, 8, 6).unwrap()),
+            VerificationDate::new(Date::constant(2026, 8, 6)),
         )
     }
 

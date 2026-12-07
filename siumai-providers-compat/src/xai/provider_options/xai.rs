@@ -959,10 +959,10 @@ fn parse_optional_date(
     value: Option<&str>,
     path: &str,
     field: &str,
-) -> Result<Option<chrono::NaiveDate>, ProviderOptionError> {
+) -> Result<Option<jiff::civil::Date>, ProviderOptionError> {
     value
         .map(|value| {
-            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            jiff::civil::Date::strptime("%Y-%m-%d", value)
                 .map_err(|_| rejected(format!("{path}.{field}"), "date must use YYYY-MM-DD format"))
         })
         .transpose()

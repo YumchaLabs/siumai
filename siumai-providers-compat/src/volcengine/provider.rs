@@ -484,7 +484,7 @@ pub enum VolcengineConfigError {
     #[error("invalid Volcengine support profile: {0}")]
     SupportProfile(#[from] ProfileError),
     #[error("invalid Volcengine support verification date: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("invalid Volcengine support manifest: {0}")]
     SupportManifest(#[from] SupportManifestError),
     #[error("invalid Volcengine registration: {0}")]

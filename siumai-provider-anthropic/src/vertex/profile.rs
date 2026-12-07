@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use siumai_core::{
     ApiModeId, ApiStability, CatalogError, InvalidId, ModelCatalog, ModelFamily, ModelId,
     ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError,
@@ -71,11 +71,11 @@ fn verified_profile(
         ApiModeId::new(API_MODE_ID)?,
     );
     let messages_verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(MESSAGES_VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", MESSAGES_VERIFIED_ON)
             .map_err(GoogleVertexAnthropicProfileError::VerificationDate)?,
     );
     let model_verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(MODEL_VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", MODEL_VERIFIED_ON)
             .map_err(GoogleVertexAnthropicProfileError::VerificationDate)?,
     );
     let messages_evidence = VerificationEvidence::new(
@@ -178,5 +178,5 @@ pub enum GoogleVertexAnthropicProfileError {
     #[error("invalid Anthropic-compatible profile: {0}")]
     Compatible(#[from] AnthropicCompatibleConfigError),
     #[error("invalid Google Vertex Anthropic verification date: {0}")]
-    VerificationDate(#[source] chrono::ParseError),
+    VerificationDate(#[source] jiff::Error),
 }

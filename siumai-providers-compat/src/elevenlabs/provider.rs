@@ -366,7 +366,7 @@ pub enum ElevenLabsConfigError {
     #[error("invalid ElevenLabs model catalog: {0}")]
     Catalog(#[from] siumai_core::CatalogError),
     #[error("invalid ElevenLabs support verification date: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("invalid ElevenLabs endpoint: {0}")]
     Endpoint(#[from] EndpointError),
     #[error("invalid ElevenLabs transport settings: {0}")]

@@ -29,36 +29,36 @@ anthropic-compatible = [
     "dep:thiserror",
 ]
 ollama = ["openai-compatible"]
-openrouter = ["openai-compatible", "dep:chrono"]
-azure-openai = ["openai-compatible", "dep:base64", "dep:bytes", "dep:chrono"]
-mistral = ["openai-compatible", "dep:bytes", "dep:chrono"]
+openrouter = ["openai-compatible", "dep:jiff"]
+azure-openai = ["openai-compatible", "dep:base64", "dep:bytes", "dep:jiff"]
+mistral = ["openai-compatible", "dep:bytes", "dep:jiff"]
 together = ["openai-compatible"]
 fireworks = ["openai-compatible"]
-perplexity = ["openai-compatible", "dep:chrono"]
+perplexity = ["openai-compatible", "dep:jiff"]
 cerebras = ["openai-compatible"]
 deepinfra = ["openai-compatible"]
 siliconflow = ["openai-compatible"]
 nvidia = ["openai-compatible"]
 lmstudio = ["openai-compatible"]
 vllm = ["openai-compatible"]
-deepseek = ["openai-compatible", "anthropic-compatible", "dep:chrono"]
-groq = ["openai-compatible", "dep:chrono"]
-xai = ["openai-compatible", "dep:base64", "dep:bytes", "dep:chrono"]
-alibaba = ["openai-compatible", "anthropic-compatible", "dep:chrono"]
-moonshotai = ["openai-compatible", "dep:chrono"]
-volcengine = ["openai-compatible", "dep:base64", "dep:bytes", "dep:chrono"]
-minimax = ["openai-compatible", "anthropic-compatible", "dep:base64", "dep:chrono"]
+deepseek = ["openai-compatible", "anthropic-compatible", "dep:jiff"]
+groq = ["openai-compatible", "dep:jiff"]
+xai = ["openai-compatible", "dep:base64", "dep:bytes", "dep:jiff"]
+alibaba = ["openai-compatible", "anthropic-compatible", "dep:jiff"]
+moonshotai = ["openai-compatible", "dep:jiff"]
+volcengine = ["openai-compatible", "dep:base64", "dep:bytes", "dep:jiff"]
+minimax = ["openai-compatible", "anthropic-compatible", "dep:base64", "dep:jiff"]
 cohere = [
     "dep:siumai-core", "dep:siumai-transport", "dep:async-stream", "dep:async-trait", "dep:bytes",
-    "dep:chrono", "dep:futures-util", "dep:http", "dep:secrecy", "dep:serde", "dep:serde_json",
+    "dep:jiff", "dep:futures-util", "dep:http", "dep:secrecy", "dep:serde", "dep:serde_json",
     "dep:thiserror", "dep:tokio", "dep:tokio-util",
 ]
 deepgram = [
-    "dep:siumai-core", "dep:siumai-transport", "dep:async-trait", "dep:chrono", "dep:http",
+    "dep:siumai-core", "dep:siumai-transport", "dep:async-trait", "dep:jiff", "dep:http",
     "dep:secrecy", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:url",
 ]
 elevenlabs = [
-    "dep:siumai-core", "dep:siumai-transport", "dep:async-trait", "dep:chrono", "dep:http",
+    "dep:siumai-core", "dep:siumai-transport", "dep:async-trait", "dep:jiff", "dep:http",
     "dep:secrecy", "dep:serde", "dep:serde_json", "dep:thiserror",
 ]
 all-compat = [
@@ -77,7 +77,7 @@ async-stream = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
-chrono = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
@@ -91,7 +91,7 @@ url = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 mockito.workspace = true
 tokio.workspace = true
 wiremock.workspace = true

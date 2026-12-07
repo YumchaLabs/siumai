@@ -648,9 +648,9 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    use chrono::NaiveDate;
     use futures_util::StreamExt;
     use http::header::{HeaderName, HeaderValue};
+    use jiff::civil::Date;
     use serde_json::json;
     use siumai_core::{
         ApiModeId, ApiStability, CallOptions, ContentPart, Error, ErrorKind, LanguageModel,
@@ -916,7 +916,7 @@ mod tests {
         );
         let evidence = VerificationEvidence::new(
             OfficialSource::new("https://api.dual.example/docs").unwrap(),
-            VerificationDate::new(NaiveDate::from_ymd_opt(2026, 8, 5).unwrap()),
+            VerificationDate::new(Date::new(2026, 8, 5).ok().unwrap()),
             ProtocolContractId::new("dual-openai-family-2026-08").unwrap(),
         );
         let model = ModelId::new("dual-model").unwrap();

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use siumai_core::{
     ApiModeId, ApiStability, CatalogError, InvalidId, ModelCatalog, ModelFamily, ModelId,
     ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError,
@@ -79,8 +79,7 @@ fn verified_profile(
         ApiModeId::new(API_MODE_ID)?,
     );
     let verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")
-            .map_err(AnthropicProfileError::VerificationDate)?,
+        Date::strptime("%Y-%m-%d", VERIFIED_ON).map_err(AnthropicProfileError::VerificationDate)?,
     );
     let messages_evidence = VerificationEvidence::new(
         OfficialSource::new(MESSAGES_SOURCE)?,
@@ -93,7 +92,7 @@ fn verified_profile(
         ProtocolContractId::new("anthropic-model-catalog-2026-08")?,
     );
     let refreshed_at = VerificationDate::new(
-        NaiveDate::parse_from_str("2026-12-07", "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", "2026-12-07")
             .map_err(AnthropicProfileError::VerificationDate)?,
     );
     let current_model_evidence = VerificationEvidence::new(
@@ -220,5 +219,5 @@ pub enum AnthropicProfileError {
     #[error("invalid Anthropic compatible profile: {0}")]
     Compatible(#[from] AnthropicCompatibleConfigError),
     #[error("invalid Anthropic verification date: {0}")]
-    VerificationDate(#[source] chrono::ParseError),
+    VerificationDate(#[source] jiff::Error),
 }

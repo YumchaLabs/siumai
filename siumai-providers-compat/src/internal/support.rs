@@ -231,7 +231,7 @@ impl MediaProfile<'_> {
         incomplete_scope: E,
     ) -> Result<ProviderProfile, E>
     where
-        E: From<InvalidId> + From<chrono::ParseError> + From<CatalogError> + From<ProfileError>,
+        E: From<InvalidId> + From<jiff::Error> + From<CatalogError> + From<ProfileError>,
     {
         let (Some(platform), Some(protocol), Some(api_mode)) =
             (scope.platform(), scope.protocol(), scope.api_mode())
@@ -278,8 +278,8 @@ impl MediaProfile<'_> {
     feature = "volcengine",
     feature = "xai",
 ))]
-pub(crate) fn verification_date(date: &str) -> Result<VerificationDate, chrono::ParseError> {
-    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map(VerificationDate::new)
+pub(crate) fn verification_date(date: &str) -> Result<VerificationDate, jiff::Error> {
+    jiff::civil::Date::strptime("%Y-%m-%d", date).map(VerificationDate::new)
 }
 
 #[cfg(any(
@@ -297,7 +297,7 @@ pub(crate) fn native_claim<E>(
     verified_on: &str,
 ) -> Result<VerifiedNativeSupportClaim, E>
 where
-    E: From<InvalidId> + From<chrono::ParseError> + From<ProfileError>,
+    E: From<InvalidId> + From<jiff::Error> + From<ProfileError>,
 {
     let (provider, platform) = identity;
     let scope = NativeSupportScope::surface(

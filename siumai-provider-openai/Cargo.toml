@@ -31,7 +31,7 @@ http.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
 async-stream.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, optional = true }
 url = { workspace = true, optional = true }

@@ -229,7 +229,7 @@ async fn static_sigv4_applies_payload_hash_timestamp_and_session_token() {
         "2d75929c39dd3248557b4a80fed439feaf8973b36d2f5cef342bdc5dc51cc0c3"
     );
     let date = headers["x-amz-date"].to_str().unwrap();
-    chrono::NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").unwrap();
+    jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", date).unwrap();
     assert_eq!(headers["x-amz-security-token"], "fixture-session-canary");
     assert_eq!(
         headers["host"].to_str().unwrap(),

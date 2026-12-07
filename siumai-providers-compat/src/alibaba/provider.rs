@@ -950,7 +950,7 @@ pub enum AlibabaConfigError {
     #[error("invalid Alibaba support evidence: {0}")]
     SupportEvidence(#[from] ProfileError),
     #[error("invalid Alibaba support verification date: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("invalid Alibaba support manifest: {0}")]
     SupportManifest(#[from] SupportManifestError),
     #[error("invalid Alibaba default registration: {0}")]

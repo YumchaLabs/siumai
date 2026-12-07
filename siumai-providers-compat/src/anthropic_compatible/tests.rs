@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::NaiveDate;
 use futures_util::StreamExt;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use siumai_core::{
@@ -1467,7 +1467,7 @@ fn verified_profile_carries_exact_evidence_and_open_model_construction() {
     );
     let evidence = VerificationEvidence::new(
         OfficialSource::new("https://docs.example.com/anthropic-compatible").unwrap(),
-        VerificationDate::new(NaiveDate::from_ymd_opt(2026, 8, 6).unwrap()),
+        VerificationDate::new(Date::new(2026, 8, 6).ok().unwrap()),
         ProtocolContractId::new("anthropic-messages-2023-06-01").unwrap(),
     );
     let catalog = ModelCatalog::new([ModelProfile::new(
@@ -1541,7 +1541,7 @@ fn verified_profile_carries_exact_evidence_and_open_model_construction() {
             .evidence()
             .verified_at()
             .value(),
-        NaiveDate::from_ymd_opt(2026, 8, 6).unwrap()
+        Date::new(2026, 8, 6).ok().unwrap()
     );
 }
 

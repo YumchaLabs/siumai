@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use siumai_core::{
     ApiModeId, ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, ModelId,
     ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileId,
@@ -517,11 +517,12 @@ fn family_scope_pair(
 fn evidence(
     source: &str,
     contract: &str,
-    year: i32,
-    month: u32,
-    day: u32,
+    year: i16,
+    month: i8,
+    day: i8,
 ) -> Result<VerificationEvidence, OpenAiConfigError> {
-    let verified_at = NaiveDate::from_ymd_opt(year, month, day)
+    let verified_at = Date::new(year, month, day)
+        .ok()
         .map(VerificationDate::new)
         .ok_or(OpenAiConfigError::InvalidVerificationDate)?;
     Ok(VerificationEvidence::new(
@@ -646,7 +647,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     row.evidence().verified_at().value(),
-                    NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()
+                    Date::new(2026, 12, 7).ok().unwrap()
                 );
                 assert!(row.operations().contains(&ModelOperation::Stream));
             }
@@ -700,7 +701,7 @@ mod tests {
             );
             assert_eq!(
                 model_shutdown_advisory(model).unwrap().shutdown_date,
-                NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+                Date::new(2026, 12, 1).ok().unwrap()
             );
         }
         for model in [GPT_IMAGE_2, GPT_IMAGE_2_2026_04_21] {
@@ -715,7 +716,7 @@ mod tests {
             );
             assert_eq!(
                 model_shutdown_advisory(model).unwrap().shutdown_date,
-                NaiveDate::from_ymd_opt(2027, 2, 10).unwrap()
+                Date::new(2027, 2, 10).ok().unwrap()
             );
         }
         assert_eq!(
@@ -732,10 +733,7 @@ mod tests {
     #[test]
     fn speech_migration_advice_preserves_the_endpoint_boundary() {
         let advice = model_shutdown_advisory(GPT_4O_MINI_TTS).unwrap();
-        assert_eq!(
-            advice.shutdown_date,
-            NaiveDate::from_ymd_opt(2027, 1, 6).unwrap()
-        );
+        assert_eq!(advice.shutdown_date, Date::new(2027, 1, 6).ok().unwrap());
         assert_eq!(
             advice.replacements,
             &[super::super::catalog::GPT_REALTIME_2_1_MINI]

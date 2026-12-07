@@ -9,7 +9,7 @@ use std::sync::Arc;
 ))]
 use std::time::Duration;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use rand::{TryRng, rngs::SysRng};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1144,7 +1144,7 @@ fn native_support_claim(
         stability,
         NativeVerificationEvidence::new(
             OfficialSource::new(source)?,
-            VerificationDate::new(NaiveDate::parse_from_str(verified_on, "%Y-%m-%d")?),
+            VerificationDate::new(Date::strptime("%Y-%m-%d", verified_on)?),
         ),
     ))
 }
@@ -1792,7 +1792,7 @@ pub enum OpenAiConfigError {
     #[error(transparent)]
     SupportManifest(#[from] SupportManifestError),
     #[error("OpenAI support verification date is invalid: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("OpenAI verification date is invalid")]
     InvalidVerificationDate,
     #[error("the official OpenAI endpoint requires authenticated credentials")]

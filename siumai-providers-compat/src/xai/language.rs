@@ -16,8 +16,8 @@ use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProfile};
-use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
+use jiff::civil::Date;
 use serde_json::{Map, Value};
 use siumai_core::{
     ApiStability, CatalogError, Error, InvalidId, LanguageRequest, ModelCatalog, ModelId,
@@ -77,11 +77,11 @@ fn verified_profile(provider: ProviderId) -> Result<siumai_core::ProviderProfile
     let platform = PlatformId::new(PLATFORM_ID)?;
     let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
     let verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", VERIFIED_ON)
             .map_err(|_| XaiProfileError::InvalidVerificationDate)?,
     );
     let models_verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(models::VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", models::VERIFIED_ON)
             .map_err(|_| XaiProfileError::InvalidVerificationDate)?,
     );
     let chat_evidence = protocol_evidence::<XaiProfileError>(

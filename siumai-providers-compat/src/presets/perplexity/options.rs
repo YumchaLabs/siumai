@@ -1,6 +1,6 @@
 use std::fmt;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use siumai_core::{ModelFamily, ProviderOptionError, ReasoningEffort, TypedProviderOptions};
 use siumai_protocol_openai::chat_completions::API_MODE_ID;
@@ -227,7 +227,7 @@ pub(super) fn validate_effort(effort: Option<ReasoningEffort>) -> Result<(), Pro
 fn search_date(
     value: Option<&str>,
     field: &'static str,
-) -> Result<Option<NaiveDate>, ProviderOptionError> {
+) -> Result<Option<Date>, ProviderOptionError> {
     value
         .map(|value| {
             let parts = value.split('/').collect::<Vec<_>>();
@@ -239,7 +239,7 @@ fn search_date(
                     .bytes()
                     .all(|byte| byte == b'/' || byte.is_ascii_digit())
                 && *year != "0000"
-                && let Ok(date) = NaiveDate::parse_from_str(value, "%m/%d/%Y")
+                && let Ok(date) = Date::strptime("%m/%d/%Y", value)
             {
                 return Ok(date);
             }

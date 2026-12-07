@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use rand::{TryRng, rngs::SysRng};
 use siumai_core::{
     ApiStability, CallOptions, Error, InvalidId, LanguageCallError, LanguageModel,
@@ -500,8 +500,7 @@ fn official_endpoint() -> Result<EndpointConfig, EndpointError> {
 fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, AnthropicConfigError> {
     let provider = siumai_core::ProviderId::new(PROVIDER_ID)?;
     let platform = siumai_core::PlatformId::new("anthropic-api")?;
-    let verified_at =
-        VerificationDate::new(NaiveDate::parse_from_str(SUPPORT_VERIFIED_ON, "%Y-%m-%d")?);
+    let verified_at = VerificationDate::new(Date::strptime("%Y-%m-%d", SUPPORT_VERIFIED_ON)?);
     [
         (
             "files",
@@ -571,7 +570,7 @@ pub enum AnthropicConfigError {
     #[error("invalid Anthropic support evidence: {0}")]
     SupportEvidence(#[from] ProfileError),
     #[error("invalid Anthropic support verification date: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("invalid Anthropic support manifest: {0}")]
     SupportManifest(#[from] SupportManifestError),
     #[error("invalid Anthropic Messages defaults: {0}")]

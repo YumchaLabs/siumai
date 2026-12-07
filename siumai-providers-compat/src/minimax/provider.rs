@@ -873,7 +873,7 @@ pub enum MinimaxConfigError {
     #[error("invalid MiniMax support evidence: {0}")]
     SupportEvidence(#[from] ProfileError),
     #[error("invalid MiniMax support verification date: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("invalid MiniMax support manifest: {0}")]
     SupportManifest(#[from] SupportManifestError),
     #[error("invalid MiniMax provider registration: {0}")]

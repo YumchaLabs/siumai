@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use siumai_core::{
@@ -62,7 +62,7 @@ pub(crate) fn support_profile(
     }
 
     let verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(EMBEDDING_VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", EMBEDDING_VERIFIED_ON)
             .map_err(|_| AlibabaEmbeddingProfileError::InvalidVerificationDate)?,
     );
     let evidence = protocol_evidence::<AlibabaEmbeddingProfileError>(

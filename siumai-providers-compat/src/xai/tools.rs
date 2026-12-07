@@ -574,10 +574,10 @@ fn parse_tool_date(
     value: Option<&str>,
     index: usize,
     field: &str,
-) -> Result<Option<chrono::NaiveDate>, String> {
+) -> Result<Option<jiff::civil::Date>, String> {
     value
         .map(|value| {
-            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            jiff::civil::Date::strptime("%Y-%m-%d", value)
                 .map_err(|_| format!("native_tools[{index}].{field} must use YYYY-MM-DD format"))
         })
         .transpose()

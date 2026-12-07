@@ -286,7 +286,7 @@ pub enum MoonshotConfigError {
     #[error("invalid Kimi wire dialect: {0}")]
     Dialect(#[from] siumai_protocol_openai::chat_completions::DialectError),
     #[error("invalid Moonshot AI support verification date: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("invalid Moonshot AI support manifest: {0}")]
     SupportManifest(#[from] SupportManifestError),
     #[error("invalid Kimi default options: {0}")]

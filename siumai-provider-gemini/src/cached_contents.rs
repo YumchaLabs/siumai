@@ -8,9 +8,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use http::Method;
 use http::header::{ACCEPT, HeaderValue};
+use jiff::Timestamp;
+use jiff::tz::Offset;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -69,7 +70,7 @@ pub struct GeminiCachedContentNameError;
 pub enum GeminiCachedContentExpiration {
     /// A positive interval within the protobuf duration range, with nanosecond precision.
     Ttl(Duration),
-    ExpireTime(DateTime<Utc>),
+    ExpireTime(Timestamp),
 }
 
 impl GeminiCachedContentExpiration {
@@ -92,14 +93,30 @@ impl GeminiCachedContentExpiration {
                 Ok(("ttl", duration))
             }
             Self::ExpireTime(time) => {
-                if !(1..=9999).contains(&time.year()) {
+                let utc = Offset::UTC.to_datetime(time);
+                if !(1..=9999).contains(&utc.year()) {
                     return Err(Error::invalid_input(
                         "Gemini cache expiration must have a year between 1 and 9999",
                     ));
                 }
+                let nanos = utc.subsec_nanosecond();
+                let fraction = match nanos {
+                    0 => String::new(),
+                    n if n % 1_000_000 == 0 => format!(".{:03}", n / 1_000_000),
+                    n if n % 1_000 == 0 => format!(".{:06}", n / 1_000),
+                    n => format!(".{n:09}"),
+                };
                 Ok((
                     "expireTime",
-                    time.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                    format!(
+                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{fraction}Z",
+                        utc.year(),
+                        utc.month(),
+                        utc.day(),
+                        utc.hour(),
+                        utc.minute(),
+                        utc.second()
+                    ),
                 ))
             }
         }
@@ -238,9 +255,9 @@ pub struct GeminiCachedContent {
     pub name: GeminiCachedContentName,
     pub model: String,
     pub display_name: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
+    pub expires_at: Option<Timestamp>,
     pub usage_metadata: Option<GeminiCachedContentUsageMetadata>,
 }
 
@@ -607,9 +624,9 @@ struct CachedContentWire {
     name: String,
     model: String,
     display_name: Option<String>,
-    create_time: Option<DateTime<Utc>>,
-    update_time: Option<DateTime<Utc>>,
-    expire_time: DateTime<Utc>,
+    create_time: Option<Timestamp>,
+    update_time: Option<Timestamp>,
+    expire_time: Timestamp,
     usage_metadata: Option<GeminiCachedContentUsageMetadata>,
 }
 
@@ -660,7 +677,7 @@ struct EmptyWire {}
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use jiff::civil::Date;
     use mockito::{Matcher, Server};
     use siumai_core::{ReplayDomain, ReplayDomainId};
     use siumai_transport::{
@@ -861,8 +878,10 @@ mod tests {
                 ("ttl", wire.to_owned())
             );
         }
-        for year in [0, 10000] {
-            let time = Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0).unwrap();
+        for year in [-1, 0] {
+            let time = Offset::UTC
+                .to_timestamp(Date::new(year, 1, 1).unwrap().at(0, 0, 0, 0))
+                .unwrap();
             assert!(
                 GeminiCachedContentExpiration::ExpireTime(time)
                     .encode()
@@ -1176,7 +1195,7 @@ mod tests {
         for expiration in [
             GeminiCachedContentExpiration::Ttl(Duration::from_secs(1)),
             GeminiCachedContentExpiration::ExpireTime(
-                Utc.with_ymd_and_hms(2099, 1, 1, 0, 0, 0).unwrap(),
+                "2099-01-01T00:00:00Z".parse::<Timestamp>().unwrap(),
             ),
         ] {
             assert_eq!(

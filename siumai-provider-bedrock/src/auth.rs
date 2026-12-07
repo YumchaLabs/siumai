@@ -2,8 +2,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use http::header::{AUTHORIZATION, HeaderValue};
+use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{Error, ErrorKind};
 use siumai_transport::{
@@ -181,7 +181,7 @@ impl BedrockAuth {
             .region
             .as_deref()
             .ok_or(BedrockCredentialError::InvalidSigningRequest)?;
-        sigv4::sign(context, region, credentials, Utc::now())
+        sigv4::sign(context, region, credentials, Timestamp::now())
     }
 }
 

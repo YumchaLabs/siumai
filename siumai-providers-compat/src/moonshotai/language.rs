@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde_json::Value;
 use siumai_core::{
     ApiStability, ContentPart, Error, LanguageRequest, MediaData, Message, ModelCatalog,
@@ -106,7 +106,7 @@ fn verified_profile() -> Result<ProviderProfile, MoonshotConfigError> {
         PROTOCOL_ID,
         API_MODE_ID,
     )?;
-    let verified_at = VerificationDate::new(NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")?);
+    let verified_at = VerificationDate::new(Date::strptime("%Y-%m-%d", VERIFIED_ON)?);
     let claim_evidence = protocol_evidence::<MoonshotConfigError>(
         OFFICIAL_SOURCE,
         verified_at,

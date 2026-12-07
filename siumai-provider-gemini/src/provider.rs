@@ -5,8 +5,8 @@ use std::sync::Arc;
 use rand::{TryRng, rngs::SysRng};
 
 use async_trait::async_trait;
-use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
+use jiff::civil::Date;
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{
     ApiModeId, ApiStability, EmbeddingModel, EmbeddingModelProvider, Error as CoreError, ErrorKind,
@@ -658,7 +658,9 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
     let provider = siumai_core::ProviderId::new(PROVIDER_ID)?;
     let platform = PlatformId::new(PLATFORM_ID)?;
     let verified_at = VerificationDate::new(
-        NaiveDate::from_ymd_opt(2026, 8, 8).ok_or(GeminiConfigError::SupportVerificationDate)?,
+        Date::new(2026, 8, 8)
+            .ok()
+            .ok_or(GeminiConfigError::SupportVerificationDate)?,
     );
     let mut claims = [
         (
@@ -712,7 +714,8 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
         NativeVerificationEvidence::new(
             OfficialSource::new("https://ai.google.dev/api/caching")?,
             VerificationDate::new(
-                NaiveDate::from_ymd_opt(2026, 12, 6)
+                Date::new(2026, 12, 6)
+                    .ok()
                     .ok_or(GeminiConfigError::SupportVerificationDate)?,
             ),
         )
@@ -735,7 +738,8 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
         NativeVerificationEvidence::new(
             OfficialSource::new(crate::profile::EMBEDDING_SOURCE)?,
             VerificationDate::new(
-                NaiveDate::from_ymd_opt(2026, 8, 15)
+                Date::new(2026, 8, 15)
+                    .ok()
                     .ok_or(GeminiConfigError::SupportVerificationDate)?,
             ),
         )

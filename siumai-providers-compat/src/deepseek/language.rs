@@ -22,7 +22,7 @@ use crate::openai_compatible::extension::v1::{
     ResponsesCodecPolicy,
 };
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProfile};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde_json::{Map, Value};
 use siumai_core::{
     ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, LanguageResponse,
@@ -85,7 +85,7 @@ pub(crate) fn messages_profile(
     )?;
     let profile = if verified_endpoint {
         let verified_at = VerificationDate::new(
-            NaiveDate::parse_from_str(MESSAGES_VERIFIED_ON, "%Y-%m-%d")
+            Date::strptime("%Y-%m-%d", MESSAGES_VERIFIED_ON)
                 .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
         );
         let evidence = protocol_evidence::<DeepSeekProfileError>(
@@ -254,11 +254,11 @@ fn verified_profile(
     let platform = PlatformId::new(PLATFORM_ID)?;
     let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
     let chat_verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(CHAT_VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", CHAT_VERIFIED_ON)
             .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
     );
     let responses_verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(RESPONSES_VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", RESPONSES_VERIFIED_ON)
             .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
     );
     let chat_evidence = protocol_evidence::<DeepSeekProfileError>(
@@ -299,7 +299,7 @@ fn verified_beta_profile(
         CHAT_API_MODE_ID,
     )?;
     let verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(MESSAGES_VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", MESSAGES_VERIFIED_ON)
             .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
     );
     let evidence = protocol_evidence::<DeepSeekProfileError>(
@@ -332,7 +332,7 @@ fn current_models(
         model_profile(DEEPSEEK_V4_PRO, scope, evidence)?,
     ];
     let verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(MODEL_LIFECYCLE_VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", MODEL_LIFECYCLE_VERIFIED_ON)
             .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
     );
     let aliases = protocol_evidence::<DeepSeekProfileError>(
@@ -377,7 +377,7 @@ fn model_profile(
         VerificationEvidence::new(
             OfficialSource::new(MODEL_CATALOG_SOURCE)?,
             VerificationDate::new(
-                NaiveDate::parse_from_str(MODEL_CATALOG_VERIFIED_ON, "%Y-%m-%d")
+                Date::strptime("%Y-%m-%d", MODEL_CATALOG_VERIFIED_ON)
                     .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
             ),
             ProtocolContractId::new("deepseek-flash-model-advisory-2026-10")?,

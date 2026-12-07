@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use siumai_core::{
     ApiModeId, ApiStability, GenericSupportClaim, InvalidId, ModelCatalog, ModelFamily, ModelId,
     ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError,
@@ -124,7 +124,8 @@ impl VertexGeminiProfile {
             )?
         } else {
             let verified_at = VerificationDate::new(
-                NaiveDate::from_ymd_opt(2026, 12, 6)
+                Date::new(2026, 12, 6)
+                    .ok()
                     .ok_or(VertexGeminiProfileError::VerificationDate)?,
             );
             let maturity = if mode == EndpointMode::Express {
@@ -178,7 +179,9 @@ fn language_catalog(
     contract: &str,
 ) -> Result<ModelCatalog, VertexGeminiProfileError> {
     let date = VerificationDate::new(
-        NaiveDate::from_ymd_opt(2026, 12, 7).ok_or(VertexGeminiProfileError::VerificationDate)?,
+        Date::new(2026, 12, 7)
+            .ok()
+            .ok_or(VertexGeminiProfileError::VerificationDate)?,
     );
     let evidence = VerificationEvidence::new(
         OfficialSource::new(IMAGE_LIFECYCLE_SOURCE)?,

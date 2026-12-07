@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- [**breaking**] Remove production `tokio` dependency from `siumai-core` and allow `ContentPart::ProviderOpaque` on user messages for signed compaction replay.
+- [**breaking**] Remove production `tokio` dependency from `siumai-core`, migrate `VerificationDate` from unmaintained `chrono::NaiveDate` (`RUSTSEC-2026-0543`) to `jiff::civil::Date`, and allow `ContentPart::ProviderOpaque` on user messages for signed compaction replay.
 
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 

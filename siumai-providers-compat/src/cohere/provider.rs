@@ -347,7 +347,8 @@ pub enum CohereConfigError {
 }
 
 fn transcription_support_claim() -> Result<VerifiedNativeSupportClaim, CohereConfigError> {
-    let verified_at = chrono::NaiveDate::from_ymd_opt(2026, 8, 15)
+    let verified_at = jiff::civil::Date::new(2026, 8, 15)
+        .ok()
         .ok_or(CohereConfigError::SupportVerificationDate)?;
     Ok(VerifiedNativeSupportClaim::new(
         NativeSupportScope::surface(

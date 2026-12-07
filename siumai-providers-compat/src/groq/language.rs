@@ -17,8 +17,9 @@ use crate::openai_compatible::extension::v1::{
     ResponsesCodecPolicy,
 };
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProfile};
-use chrono::{DateTime, NaiveDate, Utc};
 use http::header::{HeaderName, HeaderValue};
+use jiff::Timestamp;
+use jiff::civil::Date;
 use serde_json::{Map, Value};
 use siumai_core::{
     ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageCallError, LanguageRequest,
@@ -81,7 +82,7 @@ fn verified_profile(
     let platform = PlatformId::new(PLATFORM_ID)?;
     let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
     let verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", VERIFIED_ON)
             .map_err(|_| GroqProfileError::InvalidVerificationDate)?,
     );
     let chat_evidence = protocol_evidence::<GroqProfileError>(
@@ -761,11 +762,11 @@ fn copy_string(
 
 fn copy_timestamp(source: &Value, field: &str, target: &mut Map<String, Value>) {
     if let Some(created) = source.get(field).and_then(Value::as_i64)
-        && let Some(timestamp) = DateTime::<Utc>::from_timestamp(created, 0)
+        && let Ok(timestamp) = Timestamp::from_second(created)
     {
         target.insert(
             "createdAt".to_string(),
-            Value::String(timestamp.to_rfc3339()),
+            Value::String(timestamp.to_string()),
         );
     }
 }

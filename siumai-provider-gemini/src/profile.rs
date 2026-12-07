@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use siumai_core::{
     ApiModeId, ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, ModelId,
     ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError,
@@ -105,11 +105,12 @@ impl GeminiProfile {
             generate_content_api_mode.clone(),
         );
         let verified_at = VerificationDate::new(
-            NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")
+            Date::strptime("%Y-%m-%d", VERIFIED_ON)
                 .map_err(|_| GeminiProfileError::InvalidVerificationDate)?,
         );
         let refreshed_at = VerificationDate::new(
-            NaiveDate::from_ymd_opt(2026, 12, 7)
+            Date::new(2026, 12, 7)
+                .ok()
                 .ok_or(GeminiProfileError::InvalidVerificationDate)?,
         );
         let language_evidence = VerificationEvidence::new(
@@ -542,7 +543,7 @@ mod tests {
         ))
         .unwrap();
         let catalog = profile.provider_profile().catalog().unwrap();
-        let verified = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let verified = Date::new(2026, 12, 7).ok().unwrap();
         for model in current_interactions_models().into_iter().chain([
             GEMINI_3_8_FLASH,
             GEMINI_NANO_BANANA_2_1,

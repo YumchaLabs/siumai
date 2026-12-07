@@ -1,9 +1,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use http::Method;
 use http::header::{ACCEPT, HeaderValue};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use siumai_core::{CallOptions, Error, ErrorContext, ErrorKind};
@@ -147,9 +147,9 @@ pub struct GeminiFile {
     pub source: GeminiFileSource,
     pub uri: Option<String>,
     pub download_uri: Option<GeminiDownloadUri>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
+    pub expires_at: Option<Timestamp>,
     pub sha256_base64: Option<String>,
     pub video_duration: Option<String>,
     pub processing_error: Option<GeminiFileProcessingError>,
@@ -499,15 +499,13 @@ fn decode_processing_error(
     })
 }
 
-fn decode_time(value: Option<String>) -> Result<Option<DateTime<Utc>>, Error> {
+fn decode_time(value: Option<String>) -> Result<Option<Timestamp>, Error> {
     value
         .map(|value| {
-            DateTime::parse_from_rfc3339(&value)
-                .map(|value| value.with_timezone(&Utc))
-                .map_err(|source| {
-                    Error::protocol_violation("Gemini returned an invalid File timestamp")
-                        .with_source(source)
-                })
+            value.parse::<Timestamp>().map_err(|source| {
+                Error::protocol_violation("Gemini returned an invalid File timestamp")
+                    .with_source(source)
+            })
         })
         .transpose()
 }

@@ -564,7 +564,7 @@ pub enum XaiConfigError {
     #[error("invalid xAI provider registration: {0}")]
     Registration(#[from] ProviderRegistrationError),
     #[error("invalid xAI support verification date: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("xAI default options could not be serialized: {0}")]
     DefaultOptions(#[from] serde_json::Error),
     #[error("xAI default options must serialize to an object")]

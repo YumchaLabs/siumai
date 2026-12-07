@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use siumai_core::{
     ApiModeId, ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, ModelId,
     ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileId,
@@ -80,7 +80,8 @@ impl BedrockProfile {
         ];
         let support = if replay.audience().is_official() {
             let date = VerificationDate::new(
-                NaiveDate::from_ymd_opt(2026, 12, 6)
+                Date::new(2026, 12, 6)
+                    .ok()
                     .ok_or(BedrockConfigError::InvalidVerificationDate)?,
             );
             let mut claims = scopes.into_iter().zip([
@@ -94,7 +95,8 @@ impl BedrockProfile {
             let mut models = Vec::new();
             if supports_rerank {
                 let verified = VerificationDate::new(
-                    NaiveDate::from_ymd_opt(2026, 12, 7)
+                    Date::new(2026, 12, 7)
+                        .ok()
                         .ok_or(BedrockConfigError::InvalidVerificationDate)?,
                 );
                 let contract = ProtocolContractId::new("bedrock-agent-runtime-rerank-v1")?;

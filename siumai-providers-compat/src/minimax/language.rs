@@ -18,7 +18,7 @@ use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProfile};
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde_json::Value;
 use siumai_core::{
     ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, MessageRole,
@@ -194,7 +194,7 @@ fn evidence_on(
     contract: &str,
 ) -> Result<VerificationEvidence, MinimaxLanguageProfileError> {
     let verified_at = VerificationDate::new(
-        NaiveDate::parse_from_str(verified_on, "%Y-%m-%d")
+        Date::strptime("%Y-%m-%d", verified_on)
             .map_err(MinimaxLanguageProfileError::VerificationDate)?,
     );
     protocol_evidence::<MinimaxLanguageProfileError>(source, verified_at, contract)
@@ -699,7 +699,7 @@ pub enum MinimaxLanguageProfileError {
     #[error("MiniMax OpenAI-compatible profile omitted Chat Completions mode")]
     MissingChatMode,
     #[error("invalid MiniMax verification date: {0}")]
-    VerificationDate(#[source] chrono::ParseError),
+    VerificationDate(#[source] jiff::Error),
     #[error("invalid MiniMax Messages encoding rule: {0}")]
     MessagesRule(#[from] siumai_protocol_anthropic::messages::MessagesEncodingRuleError),
 }

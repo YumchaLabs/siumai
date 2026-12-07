@@ -1,7 +1,8 @@
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Utc};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
+use jiff::Timestamp;
+use jiff::tz::Offset;
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use siumai_transport::{AuthContext, CredentialPatch};
@@ -20,7 +21,7 @@ pub(crate) fn sign(
     context: &AuthContext<'_>,
     region: &str,
     credentials: &BedrockSigV4Credentials,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<CredentialPatch, BedrockCredentialError> {
     let content_type = context
         .headers()
@@ -57,10 +58,11 @@ impl SigningRequest<'_> {
         &self,
         region: &str,
         credentials: &'a BedrockSigV4Credentials,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Signature<'a>, BedrockCredentialError> {
-        let date = now.format("%Y%m%d").to_string();
-        let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let utc = Offset::UTC.to_datetime(now);
+        let date = utc.strftime("%Y%m%d").to_string();
+        let timestamp = utc.strftime("%Y%m%dT%H%M%SZ").to_string();
         let scope = format!("{date}/{region}/{SERVICE}/aws4_request");
         let hash = sha256_hex(self.body);
         let host = canonical_host(self.url)?;
@@ -267,9 +269,7 @@ mod tests {
             .unwrap()
             .with_session_token("fixture-session-token")
             .unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-11-07T01:02:03Z")
-            .unwrap()
-            .to_utc();
+        let now = "2026-11-07T01:02:03Z".parse::<Timestamp>().unwrap();
         let signed = SigningRequest {
             method: "POST",
             url: &url,
@@ -314,9 +314,7 @@ mod tests {
         let url =
             Url::parse("https://bedrock-agent-runtime.us-east-1.amazonaws.com/rerank").unwrap();
         let credentials = BedrockSigV4Credentials::new("FIXTUREACCESS", "fixture-secret").unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-07T01:02:03Z")
-            .unwrap()
-            .to_utc();
+        let now = "2026-12-07T01:02:03Z".parse::<Timestamp>().unwrap();
         let signed = SigningRequest {
             method: "POST",
             url: &url,

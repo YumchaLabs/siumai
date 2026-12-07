@@ -19,8 +19,8 @@ use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProfile};
-use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
+use jiff::civil::Date;
 use serde_json::Value;
 use siumai_core::{
     ApiStability, CatalogError, Error, LanguageRequest, ModelCatalog, ModelId, ModelLifecycle,
@@ -85,7 +85,7 @@ pub(crate) fn profile(
 fn verified_profile(provider: ProviderId) -> Result<ProviderProfile, VolcengineProfileError> {
     let platform = PlatformId::new(PLATFORM_ID)?;
     let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
-    let verified_at = VerificationDate::new(NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")?);
+    let verified_at = VerificationDate::new(Date::strptime("%Y-%m-%d", VERIFIED_ON)?);
     let chat_evidence = protocol_evidence::<VolcengineProfileError>(
         REASONING_SOURCE,
         verified_at,
@@ -371,7 +371,7 @@ pub enum VolcengineProfileError {
     #[error("invalid Volcengine identifier: {0}")]
     Identifier(#[from] siumai_core::InvalidId),
     #[error("invalid Volcengine verification date: {0}")]
-    VerificationDate(#[from] chrono::ParseError),
+    VerificationDate(#[from] jiff::Error),
 }
 
 #[cfg(test)]

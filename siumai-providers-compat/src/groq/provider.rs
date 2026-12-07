@@ -13,7 +13,7 @@ use crate::openai_compatible::{
     OpenAiCompatibleConfigError, OpenAiCompatibleCredential, OpenAiCompatibleLanguageModel,
     OpenAiCompatibleProvider,
 };
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use siumai_core::{
     ApiStability, CatalogError, InvalidId, LanguageModelProvider, Model, ModelFamily, ModelId,
     ModelLookupError, ModelOperation, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
@@ -543,10 +543,7 @@ fn official_endpoint() -> Result<EndpointConfig, EndpointError> {
 fn audio_native_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GroqConfigError> {
     let provider = ProviderId::new(PROVIDER_ID)?;
     let platform = PlatformId::new(PLATFORM_ID)?;
-    let verified_at = VerificationDate::new(NaiveDate::parse_from_str(
-        AUDIO_NATIVE_VERIFIED_ON,
-        "%Y-%m-%d",
-    )?);
+    let verified_at = VerificationDate::new(Date::strptime("%Y-%m-%d", AUDIO_NATIVE_VERIFIED_ON)?);
     let source = OfficialSource::new(TRANSCRIPTION_SOURCE)?;
     Ok(vec![
         VerifiedNativeSupportClaim::new(
@@ -590,7 +587,7 @@ pub enum GroqConfigError {
     #[error("invalid Groq support catalog: {0}")]
     SupportCatalog(#[from] CatalogError),
     #[error("invalid Groq support verification date: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("invalid Groq support manifest: {0}")]
     SupportManifest(#[from] SupportManifestError),
     #[error("invalid Groq default registration: {0}")]
