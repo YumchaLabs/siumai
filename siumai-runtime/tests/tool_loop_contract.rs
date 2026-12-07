@@ -16,7 +16,6 @@ use siumai_core::{
     ProviderProvenance, ReplayDomain, ReplayDomainId, StreamTerminal, ToolAnnotationTarget,
     ToolCall, ToolOutcome, ToolSpec, TypedProviderAnnotation, Usage, UsageUpdate, UsageValue,
 };
-use siumai_runtime::snapshot::ToolExecutionStatus;
 use siumai_runtime::tool::{
     ApprovalDecider, ApprovalDecision, ApprovalDecisionError, ApprovalDecisionFuture,
     ApprovalPolicy, ApprovalPolicyFingerprint, ApprovalRequest, EffectCertainty, ToolArgumentError,
@@ -105,6 +104,10 @@ impl Model for ScriptedModel {
 
 #[async_trait]
 impl LanguageModel for ScriptedModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         _request: LanguageRequest,
@@ -450,20 +453,7 @@ async fn run_and_stream_share_one_stream_only_execution_trace() {
     assert_eq!(stream_report.steps(), run_report.steps());
     assert_eq!(stream_report.usage(), run_report.usage());
     assert_eq!(stream_report.budget(), run_report.budget());
-    assert_eq!(
-        stream_report
-            .execution_log()
-            .events()
-            .iter()
-            .map(|event| event.status())
-            .collect::<Vec<_>>(),
-        run_report
-            .execution_log()
-            .events()
-            .iter()
-            .map(|event| event.status())
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(stream_report.steps().len(), run_report.steps().len());
     assert_eq!(stream_model.stream_calls.load(Ordering::SeqCst), 2);
     assert_eq!(run_model.stream_calls.load(Ordering::SeqCst), 2);
     assert_eq!(stream_model.generate_calls.load(Ordering::SeqCst), 0);
@@ -517,7 +507,6 @@ async fn caller_visible_annotated_tool_survives_later_steps_without_gaining_exec
         report.steps()[0].tool_results()[0].outcome,
         ToolOutcome::ExecutionFailed { .. }
     ));
-    assert!(report.execution_log().events().is_empty());
 
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
@@ -675,7 +664,6 @@ async fn completed_step_planning_is_semantically_atomic_on_tool_budget_failure()
         .expect("budget terminal retains consumed-call accounting");
     assert_eq!(report.messages().len(), 1);
     assert!(report.steps().is_empty());
-    assert!(report.execution_log().events().is_empty());
     assert!(report.provider_deferred().is_empty());
     assert_eq!(report.budget().model_steps(), 1);
     assert_eq!(report.budget().tool_calls(), 0);
@@ -747,7 +735,6 @@ async fn completed_step_planning_is_semantically_atomic_on_late_argument_failure
         .expect("planning failure retains consumed-call accounting");
     assert_eq!(report.messages().len(), 1);
     assert!(report.steps().is_empty());
-    assert!(report.execution_log().events().is_empty());
     assert!(report.provider_deferred().is_empty());
     assert_eq!(report.budget().model_steps(), 1);
     assert_eq!(report.budget().tool_calls(), 0);
@@ -783,7 +770,10 @@ async fn failed_and_cancelled_partials_never_create_steps_or_continuation_histor
 
     let cancelled_model = ScriptedModel::new([ScriptStep::immediate(vec![
         LanguageStreamEvent::Usage(UsageUpdate::delta(
-            Usage::default().with_total_tokens(5_u64),
+            Usage::default()
+                .with_total_tokens(5_u64)
+                .with_no_cache_input_tokens(0)
+                .with_text_output_tokens(3),
         )),
         LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
             reason: "provider cancelled".to_string(),
@@ -804,6 +794,14 @@ async fn failed_and_cancelled_partials_never_create_steps_or_continuation_histor
         .expect("cancelled terminal retains report");
     assert!(cancelled_report.steps().is_empty());
     assert_eq!(cancelled_report.usage().total_tokens, UsageValue::Known(5));
+    assert_eq!(
+        cancelled_report.usage().no_cache_input_tokens,
+        UsageValue::Known(0)
+    );
+    assert_eq!(
+        cancelled_report.usage().text_output_tokens,
+        UsageValue::Known(3)
+    );
     assert_eq!(cancelled_report.budget().known_tokens(), 5);
     assert_eq!(cancelled_report.messages().len(), 1);
 }
@@ -1214,7 +1212,7 @@ async fn required_approval_prepares_and_suspends_without_execution() {
     let loop_ = ToolLoop::new(model, tools);
 
     let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    let report = terminal.report().expect("suspension has report");
+    let _report = terminal.report().expect("suspension has report");
     assert!(matches!(
         &terminal,
         RunTerminal::Suspended {
@@ -1223,10 +1221,6 @@ async fn required_approval_prepares_and_suspends_without_execution() {
         }
     ));
     assert_eq!(executions.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        report.execution_log().status("charge_1"),
-        Some(ToolExecutionStatus::Prepared)
-    );
 }
 
 #[tokio::test]
@@ -1609,11 +1603,6 @@ async fn mixed_immediate_and_executed_results_emit_one_completion_each() {
             .collect::<Vec<_>>(),
         vec!["call_unknown", "call_bound"]
     );
-    assert_eq!(report.execution_log().status("call_unknown"), None);
-    assert_eq!(
-        report.execution_log().status("call_bound"),
-        Some(ToolExecutionStatus::Completed)
-    );
 }
 
 #[tokio::test]
@@ -1721,10 +1710,7 @@ async fn indeterminate_side_effect_becomes_an_indeterminate_run_terminal() {
         .report()
         .expect("indeterminate terminal has report");
     assert!(matches!(&terminal, RunTerminal::Indeterminate { .. }));
-    assert_eq!(
-        report.execution_log().status("charge_1"),
-        Some(ToolExecutionStatus::Indeterminate)
-    );
+    let _ = report;
 }
 
 #[tokio::test]

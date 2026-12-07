@@ -1414,3 +1414,46 @@ fn token_count_encoder_rejects_generation_only_fields() {
         })
     ));
 }
+
+#[test]
+fn on_demand_compaction_normalizes_blank_instructions_and_rejects_thread() {
+    use super::{OnDemandCompaction, decode_messages_request};
+    use std::collections::BTreeMap;
+
+    let model = ModelId::new("future-model").unwrap();
+    let request = request();
+    for blank in ["", " \t\n\u{2003}"] {
+        let compaction = OnDemandCompaction::summarize()
+            .with_instructions("old")
+            .with_instructions(blank);
+        assert_eq!(compaction.instructions(), None);
+        let options = MessagesRequestOptions::default().with_compaction(compaction);
+        let encoded = encode_request(&model, &request, &options).unwrap();
+        assert_eq!(encoded["compaction"], json!({"type": "summarize"}));
+        let error = decode_messages_request(&serde_json::to_vec(&encoded).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), siumai_core::ErrorKind::Unsupported);
+
+        let thread = BTreeMap::from([("thread".into(), json!({"type": "create"}))]);
+        assert!(
+            encode_request(
+                &model,
+                &request,
+                &MessagesRequestOptions::default().with_extra(thread.clone())
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            encode_request(&model, &request, &options.with_extra(thread)),
+            Err(MessagesCodecError::InvalidOption {
+                field: "compaction",
+                ..
+            })
+        ));
+    }
+    for (length, accepted) in [(16_384, true), (16_385, false)] {
+        let options = MessagesRequestOptions::default().with_compaction(
+            OnDemandCompaction::summarize().with_instructions("字".repeat(length)),
+        );
+        assert_eq!(encode_request(&model, &request, &options).is_ok(), accepted);
+    }
+}

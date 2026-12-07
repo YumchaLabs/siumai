@@ -1,15 +1,80 @@
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use siumai_core::{
     ApiModeId, CallOptions, Error, LanguageCallError, LanguageModel, LanguageRequest,
     LanguageResponse, LanguageStream, Model, ModelId, PlatformId, ProtocolId, ProviderId,
-    ProviderOptionError, ProviderOptionPatch, ProviderScope, ReplayDomain, RouteId,
-    TypedProviderOptions,
+    ProviderOptionBindingRequirement, ProviderOptionError, ProviderOptionPatch, ProviderOptions,
+    ProviderScope, ReplayDomain, RouteId, TypedProviderOptions,
 };
 use thiserror::Error;
 
 use crate::RunBudget;
+
+type BindProviderOption = fn(
+    &dyn LanguageModel,
+    CallOptions,
+    ProviderOptions,
+) -> Result<CallOptions, ProviderOptionError>;
+
+/// A validated value and its typed binder, retained without borrowing the original option.
+pub(crate) struct PendingProviderOption {
+    options: ProviderOptions,
+    bind: BindProviderOption,
+}
+
+impl PendingProviderOption {
+    pub(crate) fn new<T: TypedProviderOptions>(option: &T) -> Result<Self, Error> {
+        Ok(Self {
+            options: ProviderOptions::typed(option).map_err(invalid_provider_option)?,
+            bind: bind_provider_option::<T>,
+        })
+    }
+
+    pub(crate) fn bind(
+        self,
+        model: &dyn LanguageModel,
+        options: CallOptions,
+    ) -> Result<CallOptions, Error> {
+        (self.bind)(model, options, self.options).map_err(invalid_provider_option)
+    }
+}
+
+pub(crate) fn invalid_provider_option(error: ProviderOptionError) -> Error {
+    Error::invalid_input("invalid provider option").with_source(error)
+}
+
+struct SerializedProviderOption<T>(ProviderOptions, PhantomData<fn() -> T>);
+
+impl<T> Serialize for SerializedProviderOption<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.value().serialize(serializer)
+    }
+}
+
+impl<T: TypedProviderOptions> TypedProviderOptions for SerializedProviderOption<T> {
+    const NAMESPACE: &'static str = T::NAMESPACE;
+    const MODEL_FAMILY: siumai_core::ModelFamily = T::MODEL_FAMILY;
+    const API_MODE: Option<&'static str> = T::API_MODE;
+
+    fn binding_requirement(&self) -> ProviderOptionBindingRequirement {
+        if self.0.is_instance_sensitive() {
+            ProviderOptionBindingRequirement::ConfiguredInstance
+        } else {
+            ProviderOptionBindingRequirement::Reusable
+        }
+    }
+}
+
+fn bind_provider_option<T: TypedProviderOptions>(
+    model: &dyn LanguageModel,
+    call_options: CallOptions,
+    options: ProviderOptions,
+) -> Result<CallOptions, ProviderOptionError> {
+    call_options
+        .with_provider_options_for(model, &SerializedProviderOption::<T>(options, PhantomData))
+}
 
 /// Complete model target used for model-default selection.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

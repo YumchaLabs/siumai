@@ -24,6 +24,8 @@ pub enum ImageQuality {
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
     Standard,
     Hd,
 }
@@ -35,6 +37,8 @@ impl ImageQuality {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
             Self::Standard => "standard",
             Self::Hd => "hd",
         }
@@ -78,6 +82,8 @@ pub enum ImageOutputFormat {
     Png,
     Jpeg,
     Webp,
+    Gif,
+    Svg,
 }
 
 impl ImageOutputFormat {
@@ -86,6 +92,8 @@ impl ImageOutputFormat {
             Self::Png => "png",
             Self::Jpeg => "jpeg",
             Self::Webp => "webp",
+            Self::Gif => "gif",
+            Self::Svg => "svg",
         }
     }
 
@@ -94,6 +102,8 @@ impl ImageOutputFormat {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
             Self::Webp => "image/webp",
+            Self::Gif => "image/gif",
+            Self::Svg => "image/svg+xml",
         }
     }
 }
@@ -141,11 +151,69 @@ pub struct ImageGenerationConfig {
     pub user: Option<String>,
 }
 
+/// Image planning effort, independent of rendering quality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageComplexity {
+    Low,
+    Medium,
+    High,
+}
+
+/// Additional native controls for non-streaming Images API requests.
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct ImageGenerationExtras<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety_identifier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<ImageComplexity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_duration_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svg: Option<ImageSvgConfig<'a>>,
+}
+
+impl std::fmt::Debug for ImageGenerationExtras<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImageGenerationExtras")
+            .field("complexity", &self.complexity)
+            .field("frame_count", &self.frame_count)
+            .field("frame_duration_ms", &self.frame_duration_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Select an SVG author model and its independent reasoning effort.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ImageSvgConfig<'a> {
+    pub model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ImageSvgReasoning<'a>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ImageSvgReasoning<'a> {
+    pub effort: &'a str,
+}
+
 /// Encode one portable text-to-image operation.
 pub fn encode_image_request(
     request: &ImageRequest,
     model: &ModelId,
     config: &ImageGenerationConfig,
+) -> Result<Value, Error> {
+    encode_image_request_with_extras(request, model, config, ImageGenerationExtras::default())
+}
+
+/// Encode image generation with additional native Images API controls.
+pub fn encode_image_request_with_extras(
+    request: &ImageRequest,
+    model: &ModelId,
+    config: &ImageGenerationConfig,
+    extras: ImageGenerationExtras<'_>,
 ) -> Result<Value, Error> {
     let size = request
         .size()
@@ -163,6 +231,7 @@ pub fn encode_image_request(
         response_format: config.response_format.map(ImageResponseFormat::as_wire),
         style: config.style.map(ImageStyle::as_wire),
         user: config.user.as_deref(),
+        extras,
     })
     .map_err(|source| {
         Error::new(
@@ -260,7 +329,7 @@ pub fn decode_image_response(
     Ok(decoded)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct ImageRequestWire<'a> {
     model: &'a str,
     prompt: &'a str,
@@ -283,6 +352,8 @@ struct ImageRequestWire<'a> {
     style: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<&'a str>,
+    #[serde(flatten)]
+    extras: ImageGenerationExtras<'a>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +408,8 @@ fn parse_output_format(value: &str) -> Result<ImageOutputFormat, Error> {
         "png" => Ok(ImageOutputFormat::Png),
         "jpeg" | "jpg" => Ok(ImageOutputFormat::Jpeg),
         "webp" => Ok(ImageOutputFormat::Webp),
+        "gif" => Ok(ImageOutputFormat::Gif),
+        "svg" => Ok(ImageOutputFormat::Svg),
         _ => Err(Error::protocol_violation(
             "OpenAI image response contains an unknown output format",
         )),
@@ -392,6 +465,26 @@ mod tests {
         assert_eq!(decoded.images[0].media_type, "image/webp");
         assert!(matches!(decoded.images[0].data, MediaData::Bytes(_)));
         assert!(matches!(decoded.images[1].data, MediaData::Url(_)));
+    }
+
+    #[test]
+    fn decoder_preserves_gif_and_svg_media_types_with_or_without_a_format_echo() {
+        let request = ImageRequest::new("Draw a lighthouse").unwrap();
+        let model = ModelId::new("gpt-image-2.6-sunburst").unwrap();
+        for (format, media_type) in [
+            (ImageOutputFormat::Gif, "image/gif"),
+            (ImageOutputFormat::Svg, "image/svg+xml"),
+        ] {
+            let echo = serde_json::json!({"data": [{"b64_json": "YQ=="}], "output_format": format.as_wire()});
+            for (response, requested_format) in [
+                (serde_json::to_vec(&echo).unwrap(), None),
+                (br#"{"data":[{"b64_json":"YQ=="}]}"#.to_vec(), Some(format)),
+            ] {
+                let decoded =
+                    decode_image_response(&response, &request, &model, requested_format).unwrap();
+                assert_eq!(decoded.images[0].media_type, media_type);
+            }
+        }
     }
 
     #[test]

@@ -2,17 +2,18 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use siumai_core::{
-    ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error, ErrorKind, ExecutionOwner,
-    LanguageStreamDecoder, LanguageStreamEvent, LanguageTermination, ModelId, ProviderScope,
-    ResponseDiagnostics, StreamTerminal, ToolCall, Usage, UsageUpdate,
+    Citation, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error, ErrorKind,
+    ExecutionOwner, LanguageStreamDecoder, LanguageStreamEvent, LanguageTermination, ModelId,
+    ProviderScope, ResponseDiagnostics, StreamTerminal, ToolCall, Usage, UsageUpdate,
 };
 
 use crate::openai_error::classify_stream_error;
 
 use super::reasoning::ReasoningDetailsSnapshot;
 use super::response::{
-    build_response, decode_finish_reason, decode_usage, merge_response_metadata, merge_usage,
-    parse_model, protocol_error, selected_response_metadata,
+    build_response, decode_citations, decode_finish_reason, decode_usage, merge_response_metadata,
+    merge_usage, parse_model, protocol_error, selected_response_metadata, validate_citation_bounds,
+    with_refusal_termination,
 };
 use super::wire::{ChatStreamChunkWire, ToolCallDeltaWire};
 use super::{ChatCompletionsDialect, ChatCompletionsStreamEndPolicy};
@@ -35,6 +36,7 @@ pub struct ChatCompletionsStreamDecoder {
     reasoning_started: bool,
     reasoning_details: Option<ReasoningDetailsSnapshot>,
     refusals: Vec<Option<String>>,
+    citations: Vec<Citation>,
     tools: BTreeMap<u32, ToolAssembly>,
     order: Vec<ContentOrder>,
     usage: Usage,
@@ -98,6 +100,7 @@ impl ChatCompletionsStreamDecoder {
             reasoning_started: false,
             reasoning_details: None,
             refusals: Vec::new(),
+            citations: Vec::new(),
             tools: BTreeMap::new(),
             order: Vec::new(),
             usage: Usage::default(),
@@ -214,6 +217,9 @@ impl ChatCompletionsStreamDecoder {
                 id: "text-0".to_string(),
                 delta,
             });
+        }
+        if let Some(annotations) = choice.delta.extra.get("annotations") {
+            decode_citations(annotations, &mut self.citations)?;
         }
         if let Some(field) = self.dialect.reasoning_output_field()
             && let Some(value) = choice.delta.extra.get(field)
@@ -460,6 +466,13 @@ impl ChatCompletionsStreamDecoder {
                 }
             }
         }
+        // Annotations can arrive before the text they cite.
+        validate_citation_bounds(&self.citations, || self.text.chars().count())?;
+        for citation in self.citations.drain(..) {
+            events.push(LanguageStreamEvent::Citation(citation.clone()));
+            content.push(ContentPart::Citation(citation));
+        }
+        let termination = with_refusal_termination(termination, &content);
         let response = build_response(
             self.response_id.clone(),
             response_model,

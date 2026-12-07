@@ -1,0 +1,34 @@
+# Ensure `cargo-nextest` is available, reusing the cached binary in `~/.cargo/bin/`
+# when restored from `update-caches.yml` and falling back to `taiki-e/install-action`
+# on cold caches.
+
+name: Ensure cargo-nextest
+description: Reuse cached cargo-nextest or install it if missing.
+
+runs:
+  using: composite
+  steps:
+    - name: Check cached cargo-nextest
+      id: check
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+        export PATH="$cargo_bin:$PATH"
+        if command -v cargo-nextest >/dev/null 2>&1; then
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -w "$cargo_bin" >> "$GITHUB_PATH"
+          else
+            echo "$cargo_bin" >> "$GITHUB_PATH"
+          fi
+          cargo-nextest --version
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "installed=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install cargo-nextest
+      if: steps.check.outputs.installed != 'true'
+      uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      with:
+        tool: nextest

@@ -30,7 +30,7 @@ Useful options:
 Provider work should use the owning package directly, for example:
 
 ```text
-cargo nextest run -p siumai-provider-minimax --all-features -j 1
+cargo nextest run -p siumai-providers-compat --features minimax -j 1
 ```
 
 Credentialed or live-provider tests remain explicit provider-owned targets and are never part of
@@ -40,10 +40,11 @@ The `flagship` suite is the deterministic PR gate for these exact packages:
 
 - `siumai-protocol-openai`
 - `siumai-provider-openai`
-- `siumai-openai-compatible`
 - `siumai-protocol-anthropic`
-- `siumai-anthropic-compatible`
 - `siumai-provider-anthropic`
+- `siumai-protocol-gemini`
+- `siumai-provider-gemini`
+- `siumai-providers-compat`
 
 It does not run live tests or read provider credentials.
 
@@ -56,32 +57,32 @@ repository script:
 cargo check -p siumai --no-default-features --lib -j 1
 cargo check -p siumai --no-default-features --features registry --lib -j 1
 cargo check -p siumai --no-default-features --features runtime --lib -j 1
-cargo nextest run -p siumai --all-features --test siumai_builder_contract --test-threads 1
-cargo nextest run -p siumai-runtime --all-features --test runtime_contract --test-threads 1
-cargo nextest run -p siumai --no-default-features --test facade_contract --test facade_migration_contract --test siumai_builder_contract --test-threads 1
-cargo check -p siumai --no-default-features --features <provider> --test siumai_builder_contract -j 1
-cargo check -p siumai --no-default-features --features all-providers,openai-compatible --lib -j 1
+cargo nextest run -p siumai --all-features --test facade_v2_contract --test-threads 1
+cargo nextest run -p siumai-runtime --all-features --test-threads 1
+cargo check -p siumai --no-default-features --features <provider> --lib -j 1
+cargo check -p siumai --no-default-features --features all-providers --lib -j 1
 cargo check -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib -j 1
-cargo check -p siumai --no-default-features --features openai --example openai_flagship -j 1
-cargo check -p siumai --no-default-features --features anthropic --example anthropic_flagship -j 1
-cargo check -p siumai --no-default-features --features openai,anthropic,google --example provider_switching -j 1
-cargo check -p siumai --no-default-features --features openai,registry --example registry_switching -j 1
-cargo nextest run -p siumai --no-default-features --features openai,registry --test facade_contract --test siumai_builder_contract --test-threads 1
+cargo check -p siumai --no-default-features --features openai,runtime --example quickstart -j 1
+cargo check -p siumai --no-default-features --features openai,runtime,json-schema,macros --example structured_and_tools -j 1
+cargo check -p siumai --no-default-features --features ollama,runtime --example ollama_local -j 1
+cargo check -p siumai --no-default-features --features openai,anthropic,google,runtime --example provider_switching -j 1
+cargo check -p siumai --no-default-features --features openai,ollama,registry --example registry_and_builder -j 1
+cargo check -p siumai --no-default-features --features openai,server --example axum_ui_stream -j 1
+cargo check -p siumai --no-default-features --features openai,runtime --example multimodal_and_embeddings -j 1
 cargo test -p siumai --doc --all-features -j 1
 cargo metadata --format-version 1 --locked > /dev/null
 cargo doc -p siumai-provider-openai --all-features --no-deps -j 1
 python3 -B scripts/check_package_file_list.py
 ```
 
-The typed builder contract is part of the fast PR lane. CI compiles it once for every provider
-feature declared by `siumai/Cargo.toml`; `<provider>` above denotes one entry in that Cargo-owned
-matrix rather than a second feature inventory. Cargo manifests and metadata remain authoritative
-for feature dependency ownership; CI does not maintain a second dependency-closure checker.
-`provider_switching` checks direct typed provider selection, while `registry_switching` teaches
-explicit Registry erasure; the focused `openai,registry` nextest lane executes the corresponding
-identity and route assertions. The flagship examples keep typed provider options, annotations,
-complete responses, and concrete native resources nameable. Keep these as fixed Cargo targets; do
-not mirror their public symbols or feature graph in a repository policy script.
+The facade contract and compile-checked examples are part of the fast PR lane. CI validates
+minimal feature combinations declared by `siumai/Cargo.toml`; `<provider>` above denotes one
+entry in that Cargo-owned matrix rather than a second feature inventory. Cargo manifests and
+metadata remain authoritative for feature dependency ownership; CI does not maintain a second
+dependency-closure checker. `provider_switching` teaches zero-ceremony selector switching across
+flagships, while `registry_and_builder` teaches explicit `Siumai::builder()` construction and
+immutable `Registry` routing. Keep these as fixed Cargo targets; do not mirror their public
+symbols or feature graph in a repository policy script.
 
 The package checker invokes `cargo package --workspace --list --locked` and rejects a small set of
 credential, private configuration, repository-local, editor-state, and live-canary artifact paths.

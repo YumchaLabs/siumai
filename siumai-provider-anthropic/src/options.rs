@@ -3,7 +3,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use siumai_anthropic_compatible::MessagesCallOptions;
 use siumai_core::{
     LanguageRequest, Message, MessageRole, ModelFamily, ProviderOptionError, ProviderOptions,
     TypedProviderOptions,
@@ -11,9 +10,10 @@ use siumai_core::{
 use siumai_protocol_anthropic::messages::{
     API_MODE_ID, CacheControl, CacheTtl, ContextManagement, InferenceGeo, InferenceSpeed,
     McpServer, MessagesContainer, MessagesMetadata, MessagesRequestOptions,
-    MessagesServiceTierPreference, MessagesTokenCountOptions, OutputEffort, ServerFallbacks,
-    ThinkingConfig, ThinkingDisplay, TokenTaskBudget, is_protected_option_field,
+    MessagesServiceTierPreference, MessagesTokenCountOptions, OnDemandCompaction, OutputEffort,
+    ServerFallbacks, ThinkingConfig, ThinkingDisplay, TokenTaskBudget, is_protected_option_field,
 };
+use siumai_providers_compat::anthropic_compatible::MessagesCallOptions;
 
 use crate::annotations::AnthropicCacheTtl;
 
@@ -32,6 +32,9 @@ pub enum AnthropicThinking {
         #[serde(skip_serializing_if = "Option::is_none")]
         display: Option<ThinkingDisplay>,
     },
+    /// Disable up-front thinking while preserving thinking between tool calls.
+    #[serde(rename = "between_tools")]
+    BetweenTools,
 }
 
 impl AnthropicThinking {
@@ -48,7 +51,7 @@ impl AnthropicThinking {
 
     pub const fn with_display(self, display: ThinkingDisplay) -> Self {
         match self {
-            Self::Disabled => Self::Disabled,
+            Self::Disabled | Self::BetweenTools => self,
             Self::Enabled { budget_tokens, .. } => Self::Enabled {
                 budget_tokens,
                 display: Some(display),
@@ -62,6 +65,7 @@ impl AnthropicThinking {
     const fn protocol(self) -> ThinkingConfig {
         match self {
             Self::Disabled => ThinkingConfig::Disabled,
+            Self::BetweenTools => ThinkingConfig::BetweenTools,
             Self::Enabled {
                 budget_tokens,
                 display,
@@ -107,6 +111,8 @@ pub struct AnthropicMessagesOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     context_management: Option<ContextManagement>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<OnDemandCompaction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     mcp_servers: Option<Vec<McpServer>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     extra: BTreeMap<String, Value>,
@@ -128,6 +134,7 @@ impl fmt::Debug for AnthropicMessagesOptions {
             .field("has_inference_geo", &self.inference_geo.is_some())
             .field("has_container", &self.container.is_some())
             .field("has_context_management", &self.context_management.is_some())
+            .field("has_compaction", &self.compaction.is_some())
             .field("mcp_server_count", &self.mcp_servers.as_ref().map(Vec::len))
             .field("extra_field_count", &self.extra.len())
             .finish()
@@ -191,6 +198,10 @@ impl AnthropicMessagesOptions {
 
     pub fn context_management(&self) -> Option<&ContextManagement> {
         self.context_management.as_ref()
+    }
+
+    pub fn compaction(&self) -> Option<&OnDemandCompaction> {
+        self.compaction.as_ref()
     }
 
     pub fn mcp_servers(&self) -> Option<&[McpServer]> {
@@ -285,6 +296,12 @@ impl AnthropicMessagesOptions {
         self
     }
 
+    /// Summarize this conversation instead of generating a reply.
+    pub fn with_compaction(mut self, compaction: OnDemandCompaction) -> Self {
+        self.compaction = Some(compaction);
+        self
+    }
+
     pub fn with_mcp_servers(mut self, servers: impl IntoIterator<Item = McpServer>) -> Self {
         self.mcp_servers = Some(servers.into_iter().collect());
         self
@@ -299,6 +316,7 @@ impl AnthropicMessagesOptions {
         if name.trim().is_empty()
             || name.chars().any(char::is_control)
             || is_protected_option_field(&name)
+            || name == "compaction"
         {
             return Err(ProviderOptionError::Rejected {
                 path: name,
@@ -315,7 +333,12 @@ impl AnthropicMessagesOptions {
     }
 
     pub(crate) fn to_engine(&self) -> MessagesCallOptions {
-        let mut options = MessagesCallOptions::new().with_extra(self.extra.clone());
+        let mut extra = self.extra.clone();
+        if let Some(compaction) = &self.compaction {
+            // The shared engine carries additional body fields through its bounded extension map.
+            extra.insert("compaction".to_string(), serde_json::json!(compaction));
+        }
+        let mut options = MessagesCallOptions::new().with_extra(extra);
         if let Some(metadata) = &self.metadata {
             options = options.with_metadata(metadata.clone());
         }
@@ -358,8 +381,58 @@ impl AnthropicMessagesOptions {
         options
     }
 
+    pub(crate) fn suppress_tools(&mut self) {
+        self.mcp_servers = None;
+        if let Some(MessagesContainer::Configured { id, skills }) = &mut self.container
+            && !skills.is_empty()
+        {
+            skills.clear();
+            if id.is_none() {
+                self.container = None;
+            }
+        }
+        self.extra.retain(|name, _| {
+            let name: String = name
+                .bytes()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(|byte| char::from(byte.to_ascii_lowercase()))
+                .collect();
+            !matches!(
+                name.as_str(),
+                "tools"
+                    | "toolchoice"
+                    | "paralleltoolcalls"
+                    | "toolconfig"
+                    | "nativetools"
+                    | "servertools"
+                    | "anthropictool"
+                    | "anthropictools"
+                    | "mcpservers"
+                    | "websearch"
+                    | "websearchoptions"
+                    | "webfetch"
+                    | "bash"
+                    | "texteditor"
+                    | "computeruse"
+                    | "codeexecution"
+            )
+        });
+        if let Some(container) = self
+            .extra
+            .get_mut("container")
+            .and_then(Value::as_object_mut)
+            && container.remove("skills").is_some()
+            && container.is_empty()
+        {
+            self.extra.remove("container");
+        }
+    }
+
     pub(crate) fn to_protocol(&self, stream: bool) -> MessagesRequestOptions {
         let mut options = MessagesRequestOptions::new(stream).with_extra(self.extra.clone());
+        if let Some(compaction) = &self.compaction {
+            options = options.with_compaction(compaction.clone());
+        }
         if let Some(metadata) = &self.metadata {
             options = options.with_metadata(metadata.clone());
         }
@@ -519,6 +592,10 @@ impl AnthropicTokenCountOptions {
             options = options.with_mcp_servers(mcp_servers.clone());
         }
         options
+    }
+
+    pub(crate) fn suppress_tools(&mut self) {
+        self.mcp_servers = None;
     }
 
     pub(crate) fn to_engine(&self) -> MessagesCallOptions {

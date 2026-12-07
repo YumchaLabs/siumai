@@ -3,23 +3,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    ContentPart, ExecutionOwner, LanguageRequest, MediaData, MediaPart, Message, MessageRole,
-    ModelId, OpaqueProviderItem, ProviderScope, ToolChoice, ToolOutcome, ToolResult, ToolSpec,
+    ContentPart, Error, ExecutionOwner, LanguageRequest, MediaData, MediaPart, Message,
+    MessageRole, ModelId, OpaqueProviderItem, ProviderScope, ReasoningEffort, ToolChoice,
+    ToolOutcome, ToolResult, ToolSpec,
 };
 
 use super::annotations::{
-    AnthropicToolReferenceKind, CacheControl, CacheTtl, MessagesAnnotationResolver,
-    MessagesFileBlock, MidConversationToolChange, MidConversationToolChangeKind,
-    NoMessagesAnnotations, file_scope_is_complete,
+    AnthropicToolReferenceKind, CacheControl, CacheTtl, CustomToolConstraints,
+    MessagesAnnotationResolver, MessagesFileBlock, MidConversationToolChange,
+    MidConversationToolChangeKind, NoMessagesAnnotations, file_scope_is_complete,
+};
+use super::compaction::{
+    is_signed_compaction, validate_compaction_block, validate_compaction_request,
 };
 use super::native_content::{
     AnthropicHostedToolBlockRef, caller_is_replayable, inspect_hosted_tool_value,
-    is_maintained_hosted_kind, validate_caller,
+    is_maintained_hosted_kind, toolset_name, validate_caller,
 };
 use super::options::{
     AnthropicTool, McpServer, McpToolConfig, MessagesContainer, MessagesRequestOptions,
-    MessagesTokenCountOptions, ServerFallback, ServerFallbacks, ThinkingConfig, TokenTaskBudget,
-    UserLocation, compact_field, validate_tool_node_options,
+    MessagesTokenCountOptions, OutputEffort, ServerFallback, ServerFallbacks, ThinkingConfig,
+    TokenTaskBudget, ToolCaller, UserLocation, compact_field, validate_tool_node_options,
 };
 use super::rules::{CacheControlWireStyle, MessagesEncodingRules, MidConversationSystemEncoding};
 use super::{MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND};
@@ -246,6 +250,11 @@ fn encode_count_tokens_request_with_optional_scope(
         .map_err(MessagesCodecError::InvalidLanguageRequest)?;
     validate_count_tokens_generation_fields(request)?;
     options.validate(request)?;
+    let (thinking, effort) = resolve_reasoning(
+        request.generation.reasoning,
+        options.thinking,
+        options.output_effort,
+    )?;
 
     let cache_style = rules.cache_control();
     let (system, messages) = encode_prompt(
@@ -265,6 +274,7 @@ fn encode_count_tokens_request_with_optional_scope(
     let tools = encode_tools(&request.tools, resolver, cache_style)?;
     validate_tool_change_references(&messages, &tools)?;
     validate_mcp_and_skills_bindings(&tools, &messages, None, options.mcp_servers.as_deref())?;
+    validate_toolset_choice(&tools, request.tool_choice.as_ref())?;
     if tools.is_empty()
         && request
             .tool_choice
@@ -297,7 +307,7 @@ fn encode_count_tokens_request_with_optional_scope(
         body.insert("tool_choice".to_string(), encode_tool_choice(tool_choice)?);
     }
     if let Some(output_config) = encode_output_config(
-        options.output_effort,
+        effort,
         request.structured_output.as_ref(),
         options.task_budget,
     )? {
@@ -309,7 +319,7 @@ fn encode_count_tokens_request_with_optional_scope(
             encode_cache_control(cache_control, cache_style)?,
         );
     }
-    if let Some(thinking) = options.thinking {
+    if let Some(thinking) = thinking {
         body.insert("thinking".to_string(), encode_thinking(thinking));
     }
     if let Some(speed) = options.speed {
@@ -330,7 +340,9 @@ fn encode_count_tokens_request_with_optional_scope(
             serde_json::to_value(mcp_servers).map_err(MessagesCodecError::JsonEncode)?,
         );
     }
-    Ok(Value::Object(body))
+    let body = Value::Object(body);
+    validate_compaction_request(&body)?;
+    Ok(body)
 }
 
 fn validate_count_tokens_generation_fields(
@@ -359,6 +371,61 @@ fn validate_count_tokens_generation_fields(
     if request.generation.seed.is_some() {
         return Err(MessagesCodecError::Unsupported {
             feature: "seed in token-count requests",
+        });
+    }
+    Ok(())
+}
+
+/// Resolve portable reasoning into Messages controls for encoding and provider policy checks.
+///
+/// Each explicit native control takes precedence over its portable counterpart.
+pub fn resolve_effective_reasoning(
+    generation_reasoning: Option<ReasoningEffort>,
+    native_thinking: Option<ThinkingConfig>,
+    native_effort: Option<OutputEffort>,
+) -> Result<(Option<ThinkingConfig>, Option<OutputEffort>), Error> {
+    resolve_reasoning(generation_reasoning, native_thinking, native_effort).map_err(Error::from)
+}
+
+fn resolve_reasoning(
+    generation_reasoning: Option<ReasoningEffort>,
+    native_thinking: Option<ThinkingConfig>,
+    native_effort: Option<OutputEffort>,
+) -> Result<(Option<ThinkingConfig>, Option<OutputEffort>), MessagesCodecError> {
+    let portable_thinking =
+        (generation_reasoning == Some(ReasoningEffort::None)).then_some(ThinkingConfig::Disabled);
+    let effort = match (native_effort, generation_reasoning) {
+        (Some(effort), _) => Some(effort),
+        (None, None | Some(ReasoningEffort::None)) => None,
+        (None, Some(ReasoningEffort::Low)) => Some(OutputEffort::Low),
+        (None, Some(ReasoningEffort::Medium)) => Some(OutputEffort::Medium),
+        (None, Some(ReasoningEffort::High)) => Some(OutputEffort::High),
+        (None, Some(ReasoningEffort::XHigh)) => Some(OutputEffort::XHigh),
+        (None, Some(ReasoningEffort::Max)) => Some(OutputEffort::Max),
+        (None, Some(_)) => {
+            return Err(MessagesCodecError::UnsupportedReasoning(Box::new(
+                Error::unsupported(
+                    "Anthropic Messages cannot encode the requested reasoning effort",
+                ),
+            )));
+        }
+    };
+    let thinking = native_thinking.or(portable_thinking);
+    validate_reasoning_combination(thinking, effort, "thinking")?;
+    Ok((thinking, effort))
+}
+
+pub(crate) fn validate_reasoning_combination(
+    thinking: Option<ThinkingConfig>,
+    effort: Option<OutputEffort>,
+    field: &'static str,
+) -> Result<(), MessagesCodecError> {
+    if thinking == Some(ThinkingConfig::BetweenTools)
+        && matches!(effort, Some(OutputEffort::XHigh | OutputEffort::Max))
+    {
+        return Err(MessagesCodecError::InvalidOption {
+            field,
+            reason: "between_tools requires low, medium, or high effort",
         });
     }
     Ok(())
@@ -425,6 +492,7 @@ fn encode_request_with_optional_scope(
         });
     }
     let tools = encode_tools(&request.tools, resolver, cache_style)?;
+    validate_toolset_choice(&tools, request.tool_choice.as_ref())?;
     validate_tool_change_references(&messages, &tools)?;
     validate_mcp_and_skills_bindings(
         &tools,
@@ -482,8 +550,13 @@ fn encode_request_with_optional_scope(
     if let Some(tool_choice) = &request.tool_choice {
         body.insert("tool_choice".to_string(), encode_tool_choice(tool_choice)?);
     }
-    if let Some(output_config) = encode_output_config(
+    let (effective_thinking, effective_output_effort) = resolve_reasoning(
+        request.generation.reasoning,
+        options.thinking,
         options.output_effort,
+    )?;
+    if let Some(output_config) = encode_output_config(
+        effective_output_effort,
         request.structured_output.as_ref(),
         options.task_budget,
     )? {
@@ -495,7 +568,7 @@ fn encode_request_with_optional_scope(
             json!({ "user_id": metadata.user_id() }),
         );
     }
-    if let Some(thinking) = options.thinking {
+    if let Some(thinking) = effective_thinking {
         body.insert("thinking".to_string(), encode_thinking(thinking));
     }
     if let Some(fallbacks) = &options.fallbacks {
@@ -534,6 +607,12 @@ fn encode_request_with_optional_scope(
             serde_json::to_value(context_management).map_err(MessagesCodecError::JsonEncode)?,
         );
     }
+    if let Some(compaction) = &options.compaction {
+        body.insert(
+            "compaction".to_string(),
+            serde_json::to_value(compaction).map_err(MessagesCodecError::JsonEncode)?,
+        );
+    }
     if let Some(mcp_servers) = &options.mcp_servers {
         body.insert(
             "mcp_servers".to_string(),
@@ -541,7 +620,9 @@ fn encode_request_with_optional_scope(
         );
     }
     body.extend(options.extra.clone());
-    Ok(Value::Object(body))
+    let body = Value::Object(body);
+    validate_compaction_request(&body)?;
+    Ok(body)
 }
 
 fn encode_prompt(
@@ -602,7 +683,36 @@ fn encode_prompt(
         }
     }
 
+    apply_toolset_result_names(&mut encoded_messages);
     Ok((system, encoded_messages))
+}
+
+fn apply_toolset_result_names(messages: &mut [Value]) {
+    let mut toolsets = BTreeMap::new();
+    for block in messages
+        .iter_mut()
+        .filter_map(|message| message.get_mut("content").and_then(Value::as_array_mut))
+        .flatten()
+    {
+        match block["type"].as_str() {
+            Some("tool_use") => {
+                if let (Some(id), Some(toolset)) =
+                    (block["id"].as_str(), block["toolset_name"].as_str())
+                {
+                    toolsets.insert(id.to_string(), toolset.to_string());
+                }
+            }
+            Some("tool_result") => {
+                if let Some(toolset) = block["tool_use_id"]
+                    .as_str()
+                    .and_then(|id| toolsets.remove(id))
+                {
+                    block["toolset_name"] = Value::String(toolset);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -904,7 +1014,10 @@ fn encode_content_part(
         ContentPart::Reasoning { .. } => Err(MessagesCodecError::Unsupported {
             feature: "reasoning history without its native signed Anthropic block",
         }),
-        ContentPart::ProviderOpaque(item) if role == MessageRole::Assistant => {
+        ContentPart::ProviderOpaque(item)
+            if role == MessageRole::Assistant
+                || (role == MessageRole::User && is_signed_compaction(item.data())) =>
+        {
             Ok(Some(encode_opaque_item(item, scope)?))
         }
         ContentPart::ProviderOpaque(_) => Err(MessagesCodecError::Unsupported {
@@ -1162,22 +1275,9 @@ fn encode_opaque_item(
             }
         }
         "compaction" => {
-            match block.get("content") {
-                Some(Value::Null) => {}
-                Some(Value::String(content)) if !content.is_empty() => {}
-                _ => {
-                    return Err(MessagesCodecError::ProtocolViolation {
-                        reason: "native compaction block omitted valid replay content",
-                    });
-                }
-            }
-            if block
-                .get("encrypted_content")
-                .is_some_and(|value| !value.is_null() && !value.is_string())
-            {
-                return Err(MessagesCodecError::ProtocolViolation {
-                    reason: "native compaction block contained invalid encrypted replay state",
-                });
+            validate_compaction_block(block)?;
+            if is_signed_compaction(block) {
+                validate_complete_native_replay_scope(item, scope)?;
             }
         }
         "tool_use" => {
@@ -1185,9 +1285,10 @@ fn encode_opaque_item(
                 .as_object()
                 .expect("native content block was validated as an object");
             let caller = validate_caller(object)?;
-            if caller.is_none() {
+            let toolset = toolset_name(object)?;
+            if caller.is_none() && toolset.is_none() {
                 return Err(MessagesCodecError::Unsupported {
-                    feature: "replay of a native tool_use block without caller metadata",
+                    feature: "replay of a native tool_use block without caller or toolset metadata",
                 });
             }
             if !caller_is_replayable(caller) {
@@ -1257,7 +1358,8 @@ fn validate_native_tool_call_projection(
                 reason: "native tool_use replay block was not an object",
             })?;
         let caller = validate_caller(object)?;
-        if caller.is_none() {
+        let toolset = toolset_name(object)?;
+        if caller.is_none() && toolset.is_none() {
             continue;
         }
         if !caller_is_replayable(caller) {
@@ -1280,6 +1382,10 @@ fn validate_native_tool_call_projection(
             .iter()
             .filter(|(_, call)| call.id() == id)
             .collect::<Vec<_>>();
+        // Older histories may still carry a paired local projection of a toolset member.
+        if matching.is_empty() && toolset.is_some() {
+            continue;
+        }
         if matching.len() != 1 {
             return Err(MessagesCodecError::InvalidOption {
                 field: "messages.tool_use",
@@ -1417,7 +1523,7 @@ fn validate_complete_native_replay_scope(
     selected_scope: Option<&ProviderScope>,
 ) -> Result<(), MessagesCodecError> {
     let selected_scope = selected_scope.ok_or(MessagesCodecError::Unsupported {
-        feature: "native Anthropic hosted-tool replay without an exact provider scope",
+        feature: "native Anthropic replay without an exact provider scope",
     })?;
     let item_scope = item.provenance().scope();
     let complete = |scope: &ProviderScope| {
@@ -1434,7 +1540,7 @@ fn validate_complete_native_replay_scope(
         || !item.provenance().matches_replay_target(selected_scope)
     {
         return Err(MessagesCodecError::Unsupported {
-            feature: "native Anthropic hosted-tool content outside the complete replay scope",
+            feature: "native Anthropic content outside the complete replay scope",
         });
     }
     Ok(())
@@ -1498,14 +1604,32 @@ fn encode_tools(
     tools
         .iter()
         .map(|tool| {
-            let tool_options = resolver.resolve_tool(tool.annotations())?;
+            let mut tool_options = resolver.resolve_tool(tool.annotations())?;
             let anthropic_tool = tool_options.anthropic_tool();
-            validate_tool_node_options(&tool_options, anthropic_tool)?;
             if let Some(anthropic_tool) = anthropic_tool {
+                validate_tool_node_options(&tool_options, Some(anthropic_tool))?;
                 validate_anthropic_tool_anchor(tool, anthropic_tool)?;
                 return encode_anthropic_tool(anthropic_tool, &tool_options, cache_style);
             }
 
+            if let Some(constraints) = tool
+                .annotations()
+                .decode::<CustomToolConstraints>()
+                .map_err(|source| MessagesCodecError::InvalidAnnotation {
+                    node: "custom tool",
+                    source,
+                })?
+            {
+                if tool_options.strict().is_none()
+                    && let Some(strict) = constraints.strict
+                {
+                    tool_options = tool_options.with_strict(strict);
+                }
+                if constraints.direct_only && tool_options.allowed_callers().is_empty() {
+                    tool_options = tool_options.with_allowed_callers([ToolCaller::Direct]);
+                }
+            }
+            validate_tool_node_options(&tool_options, None)?;
             encode_function_tool(tool, &tool_options, cache_style)
         })
         .collect()
@@ -1600,6 +1724,9 @@ fn encode_function_tool(
         );
     }
     encoded.insert("input_schema".to_string(), tool.input_schema().clone());
+    if let Some(eager) = options.eager_input_streaming() {
+        encoded.insert("eager_input_streaming".to_string(), Value::Bool(eager));
+    }
     apply_common_tool_options(&mut encoded, options, cache_style)?;
     Ok(Value::Object(encoded))
 }
@@ -1663,7 +1790,9 @@ fn encode_anthropic_tool(
                 );
             }
         }
-        AnthropicTool::WebSearch20260318(web_search) => {
+        AnthropicTool::WebSearch20250305(web_search)
+        | AnthropicTool::WebSearch20260209(web_search)
+        | AnthropicTool::WebSearch20260318(web_search) => {
             insert_anthropic_tool_name(&mut encoded, anthropic_tool);
             insert_string_list(
                 &mut encoded,
@@ -1689,7 +1818,10 @@ fn encode_anthropic_tool(
                 );
             }
         }
-        AnthropicTool::WebFetch20260318(web_fetch) => {
+        AnthropicTool::WebFetch20250910(web_fetch)
+        | AnthropicTool::WebFetch20260209(web_fetch)
+        | AnthropicTool::WebFetch20260309(web_fetch)
+        | AnthropicTool::WebFetch20260318(web_fetch) => {
             insert_anthropic_tool_name(&mut encoded, anthropic_tool);
             insert_string_list(&mut encoded, "allowed_domains", web_fetch.allowed_domains());
             insert_string_list(&mut encoded, "blocked_domains", web_fetch.blocked_domains());
@@ -1733,7 +1865,7 @@ fn encode_anthropic_tool(
             insert_anthropic_tool_name(&mut encoded, anthropic_tool);
             insert_u32(&mut encoded, "max_characters", text_editor.max_characters());
         }
-        AnthropicTool::Computer20251124(computer) => {
+        AnthropicTool::Computer20250124(computer) | AnthropicTool::Computer20251124(computer) => {
             insert_anthropic_tool_name(&mut encoded, anthropic_tool);
             encoded.insert(
                 "display_width_px".to_string(),
@@ -1744,12 +1876,18 @@ fn encode_anthropic_tool(
                 Value::from(computer.display_height_px()),
             );
             insert_u32(&mut encoded, "display_number", computer.display_number());
-            encoded.insert(
-                "enable_zoom".to_string(),
-                Value::Bool(computer.enable_zoom()),
-            );
+            if matches!(anthropic_tool, AnthropicTool::Computer20251124(_)) {
+                encoded.insert(
+                    "enable_zoom".to_string(),
+                    Value::Bool(computer.enable_zoom()),
+                );
+            }
         }
-        AnthropicTool::CodeExecution20260521
+        AnthropicTool::ComputerToolset20260801 | AnthropicTool::BrowserToolset20260801 => {}
+        AnthropicTool::CodeExecution20250825
+        | AnthropicTool::CodeExecution20260120
+        | AnthropicTool::CodeExecution20260521
+        | AnthropicTool::TextEditor20250124
         | AnthropicTool::ToolSearchRegex20251119
         | AnthropicTool::ToolSearchBm25V20251119
         | AnthropicTool::Memory20250818
@@ -1856,9 +1994,81 @@ fn encode_tool_choice(choice: &ToolChoice) -> Result<Value, MessagesCodecError> 
     }
 }
 
+fn validate_toolset_choice(
+    tools: &[Value],
+    choice: Option<&ToolChoice>,
+) -> Result<(), MessagesCodecError> {
+    if let Some(ToolChoice::Named { name }) = choice
+        && tools.iter().any(|tool| match tool["type"].as_str() {
+            Some("computer_toolset_20260801") => matches!(
+                name.as_str(),
+                "computer"
+                    | "cursor_position"
+                    | "zoom"
+                    | "screenshot"
+                    | "left_click"
+                    | "right_click"
+                    | "middle_click"
+                    | "double_click"
+                    | "triple_click"
+                    | "left_click_drag"
+                    | "left_mouse_down"
+                    | "left_mouse_up"
+                    | "mouse_move"
+                    | "scroll"
+                    | "type"
+                    | "key"
+                    | "hold_key"
+                    | "wait"
+            ),
+            Some("browser_toolset_20260801") => matches!(
+                name.as_str(),
+                "browser"
+                    | "navigate"
+                    | "screenshot"
+                    | "zoom"
+                    | "scroll"
+                    | "left_click"
+                    | "right_click"
+                    | "middle_click"
+                    | "double_click"
+                    | "triple_click"
+                    | "hover"
+                    | "left_click_drag"
+                    | "left_mouse_down"
+                    | "left_mouse_up"
+                    | "mouse_move"
+                    | "type"
+                    | "key"
+                    | "hold_key"
+                    | "wait"
+                    | "read_page"
+                    | "find"
+                    | "get_page_text"
+                    | "form_input"
+                    | "file_upload"
+                    | "read_console"
+                    | "read_network"
+                    | "javascript_exec"
+                    | "new_tab"
+                    | "list_tabs"
+                    | "switch_tab"
+                    | "close_tab"
+            ),
+            _ => false,
+        })
+    {
+        return Err(MessagesCodecError::Unsupported {
+            feature: "forcing a client toolset or its members by name",
+        });
+    }
+    Ok(())
+}
+
 fn encode_thinking(thinking: ThinkingConfig) -> Value {
     let mut encoded = match thinking {
         ThinkingConfig::Disabled => return json!({ "type": "disabled" }),
+        ThinkingConfig::BetweenTools => return json!({ "type": "between_tools" }),
         ThinkingConfig::Enabled { budget_tokens, .. } => {
             let mut encoded = Map::new();
             encoded.insert("type".to_string(), Value::String("enabled".to_string()));

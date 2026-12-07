@@ -9,6 +9,8 @@ use futures_util::StreamExt;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 use siumai_core::{CallOptions, Cancellation, Error, ErrorKind};
+#[cfg(feature = "websocket")]
+use siumai_transport::WebSocketEndpoint;
 use siumai_transport::{
     AttemptLoopOutcome, AuthApplier, AuthContext, AuthRefresh, CredentialPatch, CredentialRevision,
     EndpointConfig, EndpointError, EndpointPolicy, HttpTransportRoute, IdempotencyHeader,
@@ -16,7 +18,7 @@ use siumai_transport::{
     ProxyBasicCredential, ProxyEndpoint, ReplaySafety, RequestBody, RequestBuildError,
     RequestHeaders, RequestPlan, RequestTarget, Resolver, ResourceDownloadOptions,
     ResourceDownloader, ResourceUrl, RetryClassifier, RetryLimit, RetryPolicy, RetryReason,
-    TransportConfigError, TransportEvent, TransportLimits, TransportObserver, WebSocketEndpoint,
+    TransportConfigError, TransportEvent, TransportLimits, TransportObserver,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -35,6 +37,7 @@ enum ServerAction {
         prefix: Vec<u8>,
         content_length: usize,
     },
+    RespondChunked(Vec<Vec<u8>>),
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +150,23 @@ async fn handle_connection(
             stream.write_all(&prefix).await.unwrap();
             let mut byte = [0_u8; 1];
             while stream.read(&mut byte).await.unwrap_or(0) != 0 {}
+        }
+        ServerAction::RespondChunked(chunks) => {
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for chunk in chunks {
+                stream
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&chunk).await.unwrap();
+                stream.write_all(b"\r\n").await.unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
         }
     }
 }
@@ -261,7 +281,7 @@ fn json_post(replay: ReplaySafety) -> RequestPlan {
 }
 
 #[test]
-fn provider_http_settings_preserve_direct_defaults_and_validate_before_build() {
+fn provider_http_settings_preserve_defaults_and_validate_before_build() {
     let defaults = ProviderHttpTransportSettings::default();
     assert_eq!(defaults.limits(), &TransportLimits::default());
     assert_eq!(defaults.retry_policy(), RetryPolicy::default());
@@ -269,8 +289,26 @@ fn provider_http_settings_preserve_direct_defaults_and_validate_before_build() {
     assert_eq!(defaults.call_timeout(), Duration::from_secs(15 * 60));
     assert_eq!(defaults.read_timeout(), Duration::from_secs(5 * 60));
     let debug = format!("{defaults:?}");
-    assert!(debug.contains("Direct"));
+    assert!(debug.contains("SystemProxy"));
     assert!(debug.contains("observer_configured: false"));
+    assert!(debug.contains("custom_client_configured: false"));
+
+    let strict = ProviderHttpTransportSettings::strict_direct();
+    assert!(format!("{strict:?}").contains("Direct"));
+
+    let custom_client = reqwest::Client::new();
+    let custom_settings = defaults
+        .clone()
+        .with_custom_client(custom_client)
+        .expect("custom client should be accepted on default route");
+    assert!(custom_settings.has_custom_client());
+    let proxy = ProxyEndpoint::https("https://proxy.example.com").unwrap();
+    assert_eq!(
+        custom_settings
+            .with_route(HttpTransportRoute::trusted_connect(proxy))
+            .unwrap_err(),
+        TransportConfigError::CustomClientConflictsWithProxyRoute
+    );
 
     let zero_limit = defaults
         .clone()
@@ -619,6 +657,7 @@ fn direct_mode_proxy_environment_helper() {
             .unwrap();
             let transport = ProviderTransport::builder(endpoint)
                 .with_resolver(Arc::new(resolver))
+                .with_http_transport_settings(ProviderHttpTransportSettings::strict_direct())
                 .build()
                 .unwrap();
             let response = transport
@@ -1939,6 +1978,7 @@ async fn connector_dns_guard_resolves_the_actual_host_and_rechecks_the_peer() {
         let transport = ProviderTransport::builder(endpoint)
             .with_resolver(Arc::new(resolver))
             .with_auth(Arc::new(SecretAuth))
+            .with_http_transport_settings(ProviderHttpTransportSettings::strict_direct())
             .build()
             .unwrap();
         assert!(calls.lock().unwrap().is_empty());
@@ -1989,6 +2029,7 @@ async fn public_provider_and_download_policies_reject_private_dns_before_connect
                 address,
                 calls: calls.clone(),
             }))
+            .with_http_transport_settings(ProviderHttpTransportSettings::strict_direct())
             .build()
             .unwrap();
         assert!(calls.lock().unwrap().is_empty());
@@ -2037,6 +2078,7 @@ fn shared_address_grant_is_exact_across_http_resource_and_websocket_surfaces() {
     for address in ["100.64.0.1", "100.127.255.254"] {
         EndpointConfig::shared_address_space_explicit(format!("http://{address}:8080/v1")).unwrap();
         ResourceUrl::shared_address_space_explicit(format!("http://{address}:8080/file")).unwrap();
+        #[cfg(feature = "websocket")]
         WebSocketEndpoint::shared_address_space_explicit(format!("ws://{address}:8080/live"))
             .unwrap();
     }
@@ -2050,6 +2092,7 @@ fn shared_address_grant_is_exact_across_http_resource_and_websocket_surfaces() {
             ResourceUrl::shared_address_space_explicit(format!("http://{address}:8080/file"))
                 .is_err()
         );
+        #[cfg(feature = "websocket")]
         assert!(
             WebSocketEndpoint::shared_address_space_explicit(format!("ws://{address}:8080/live"))
                 .is_err()
@@ -2058,6 +2101,7 @@ fn shared_address_grant_is_exact_across_http_resource_and_websocket_surfaces() {
 
     assert!(EndpointConfig::public_custom("https://100.64.0.1/v1").is_err());
     assert!(ResourceUrl::public("https://100.64.0.1/file").is_err());
+    #[cfg(feature = "websocket")]
     assert!(WebSocketEndpoint::public_custom("wss://100.64.0.1/live").is_err());
 }
 
@@ -2442,6 +2486,35 @@ async fn resource_body_limit_and_deadline_apply_after_headers() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Timeout);
+}
+
+#[tokio::test]
+async fn resource_per_call_byte_ceiling_applies_to_content_length_and_chunked_reads() {
+    let server = TestServer::spawn(vec![
+        ServerAction::RespondThenHold {
+            status: 200,
+            prefix: b"ab".to_vec(),
+            content_length: 100,
+        },
+        ServerAction::RespondChunked(vec![b"ab".to_vec(), b"cde".to_vec()]),
+    ])
+    .await;
+    let downloader = ResourceDownloader::builder()
+        .with_download_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let url = ResourceUrl::local_explicit(format!("http://{}/resource", server.address)).unwrap();
+    for _ in 0..2 {
+        let error = downloader
+            .download(
+                url.clone(),
+                ResourceDownloadOptions::default().with_max_bytes(4),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+    }
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[tokio::test]

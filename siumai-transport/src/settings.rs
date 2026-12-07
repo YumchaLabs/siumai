@@ -19,14 +19,114 @@ impl TransportObserver for NoopObserver {
     fn observe(&self, _event: &crate::TransportEvent) {}
 }
 
+/// Closed, security-preserving TLS and connection-pool customization for Siumai-built
+/// HTTP clients.
+///
+/// Unlike supplying an arbitrary [`reqwest::ClientBuilder`] hook (which could install
+/// static DNS overrides or weaken redirect/TLS verification), this configuration exposes
+/// only additive root certificates, optional client mTLS identity, and connection-pool /
+/// HTTP/2 keepalive tuning while keeping Siumai's `GuardedDnsResolver`,
+/// `redirect::Policy::none()`, `referer(false)`, and `retry::never()` structurally
+/// authoritative.
+#[derive(Clone, Default)]
+pub struct HttpClientTlsConfig {
+    extra_root_certs: Vec<reqwest::Certificate>,
+    tls_certs_only: bool,
+    identity: Option<reqwest::Identity>,
+    pool_idle_timeout: Option<Duration>,
+    http2_keep_alive_interval: Option<Duration>,
+}
+
+impl HttpClientTlsConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add one trusted root CA certificate (for private enterprise gateways or test CAs).
+    pub fn with_root_certificate(mut self, cert: reqwest::Certificate) -> Self {
+        self.extra_root_certs.push(cert);
+        self
+    }
+
+    /// Add multiple trusted root CA certificates.
+    pub fn with_root_certificates(
+        mut self,
+        certs: impl IntoIterator<Item = reqwest::Certificate>,
+    ) -> Self {
+        self.extra_root_certs.extend(certs);
+        self
+    }
+
+    /// When `true`, trust ONLY the certificates added via [`Self::with_root_certificate`]
+    /// instead of combining them with the default root store.
+    pub const fn use_only_configured_root_certificates(mut self, only: bool) -> Self {
+        self.tls_certs_only = only;
+        self
+    }
+
+    /// Configure a client mTLS identity for mutual-TLS provider gateways.
+    pub fn with_identity(mut self, identity: reqwest::Identity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Configure how long idle pooled connections remain open.
+    pub const fn with_pool_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.pool_idle_timeout = Some(timeout);
+        self
+    }
+
+    /// Configure the HTTP/2 PING keepalive interval.
+    pub const fn with_http2_keep_alive_interval(mut self, interval: Duration) -> Self {
+        self.http2_keep_alive_interval = Some(interval);
+        self
+    }
+
+    pub(crate) fn apply_to(&self, mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        if self.tls_certs_only {
+            builder = builder.tls_certs_only(self.extra_root_certs.clone());
+        } else {
+            for cert in &self.extra_root_certs {
+                builder = builder.add_root_certificate(cert.clone());
+            }
+        }
+        if let Some(identity) = &self.identity {
+            builder = builder.identity(identity.clone());
+        }
+        if let Some(idle) = self.pool_idle_timeout {
+            builder = builder.pool_idle_timeout(idle);
+        }
+        if let Some(interval) = self.http2_keep_alive_interval {
+            builder = builder.http2_keep_alive_interval(interval);
+        }
+        builder
+    }
+}
+
+impl fmt::Debug for HttpClientTlsConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpClientTlsConfig")
+            .field("extra_root_certs", &self.extra_root_certs.len())
+            .field("tls_certs_only", &self.tls_certs_only)
+            .field("identity_configured", &self.identity.is_some())
+            .field("pool_idle_timeout", &self.pool_idle_timeout)
+            .field("http2_keep_alive_interval", &self.http2_keep_alive_interval)
+            .finish()
+    }
+}
+
 /// Immutable settings for one provider-owned stateless HTTP transport.
 ///
 /// This value configures only [`crate::ProviderTransport`]. Provider WebSocket,
 /// Realtime, media-session, external-download, and MCP transports retain their
 /// own lifecycle-specific settings and never inherit this value implicitly.
-/// [`HttpTransportRoute::Direct`](crate::HttpTransportRoute::Direct) remains the
-/// default; callers may instead select one explicitly validated trusted CONNECT
-/// route for HTTPS provider origins.
+/// [`HttpTransportRoute::SystemProxy`](crate::HttpTransportRoute::SystemProxy) is the
+/// developer-friendly default (honoring `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`
+/// when configured, and enforcing full local DNS and peer validation whenever connecting
+/// directly). Hardened multi-tenant deployments may select
+/// [`Self::strict_direct`] ([`HttpTransportRoute::Direct`](crate::HttpTransportRoute::Direct))
+/// or one explicitly validated trusted CONNECT route for HTTPS provider origins.
 /// Endpoint policy, authentication, DNS resolution, retry classification, and
 /// per-request replay proof also remain explicit transport-builder inputs.
 #[derive(Clone)]
@@ -39,9 +139,84 @@ pub struct ProviderHttpTransportSettings {
     observer: Arc<dyn TransportObserver>,
     observer_configured: bool,
     route: HttpTransportRoute,
+    custom_client: Option<reqwest::Client>,
+    tls_config: Option<HttpClientTlsConfig>,
 }
 
 impl ProviderHttpTransportSettings {
+    /// Construct hardened multi-tenant settings using direct no-proxy routing
+    /// with strict local DNS and peer validation.
+    pub fn strict_direct() -> Self {
+        Self {
+            route: HttpTransportRoute::Direct,
+            ..Self::default()
+        }
+    }
+
+    /// Configure custom CA certificates, client mTLS identity, or connection-pool /
+    /// HTTP/2 keepalive tuning while keeping Siumai's DNS, redirect, proxy, and retry
+    /// invariants structurally unbypassable.
+    ///
+    /// Compatible with [`Self::strict_direct`], [`HttpTransportRoute::SystemProxy`],
+    /// and [`HttpTransportRoute::TrustedConnect`]. Cannot be combined with
+    /// [`Self::with_custom_client`].
+    pub fn with_tls_config(
+        mut self,
+        tls_config: HttpClientTlsConfig,
+    ) -> Result<Self, TransportConfigError> {
+        if self.custom_client.is_some() {
+            return Err(TransportConfigError::CustomClientConflictsWithTlsConfig);
+        }
+        self.tls_config = Some(tls_config);
+        Ok(self)
+    }
+
+    /// Supply an unmanaged, caller-built [`reqwest::Client`] instead of letting Siumai build one.
+    ///
+    /// Because a prebuilt client already finalized its redirect, DNS, TLS, retry, and proxy
+    /// configuration, Siumai **cannot** enforce `redirect::Policy::none()` (meaning custom
+    /// credential headers such as `x-api-key` could be forwarded if the client follows
+    /// cross-origin redirects), local DNS rebinding guards, or peer validation on it.
+    /// Siumai still enforces admission limits, call deadlines, cancellation, replay-safe
+    /// retries, and bounded response reading.
+    ///
+    /// Prefer [`Self::with_tls_config`] whenever you only need custom CA certificates,
+    /// mTLS identity, or pool tuning while keeping Siumai's security guarantees intact.
+    ///
+    /// Cannot be combined with [`HttpTransportRoute::Direct`] (including [`Self::strict_direct`]),
+    /// [`HttpTransportRoute::TrustedConnect`], or [`Self::with_tls_config`].
+    pub fn with_custom_client(
+        mut self,
+        client: reqwest::Client,
+    ) -> Result<Self, TransportConfigError> {
+        if self.tls_config.is_some() {
+            return Err(TransportConfigError::CustomClientConflictsWithTlsConfig);
+        }
+        match &self.route {
+            HttpTransportRoute::Direct => {
+                return Err(TransportConfigError::CustomClientConflictsWithDirectRoute);
+            }
+            HttpTransportRoute::TrustedConnect(_) => {
+                return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+            }
+            HttpTransportRoute::SystemProxy => {}
+        }
+        self.custom_client = Some(client);
+        Ok(self)
+    }
+
+    /// Return whether a caller-managed custom [`reqwest::Client`] is configured.
+    pub fn has_custom_client(&self) -> bool {
+        self.custom_client.is_some()
+    }
+
+    pub(crate) fn custom_client(&self) -> Option<&reqwest::Client> {
+        self.custom_client.as_ref()
+    }
+
+    pub(crate) fn tls_config(&self) -> Option<&HttpClientTlsConfig> {
+        self.tls_config.as_ref()
+    }
     /// Replace the bounded transport limits after validating their hard caps.
     ///
     /// Only fields applicable to provider stateless HTTP are consumed by
@@ -90,10 +265,21 @@ impl ProviderHttpTransportSettings {
         self
     }
 
-    /// Select the direct or explicit trusted CONNECT route for provider HTTP.
+    /// Select the system-proxy, direct, or explicit trusted CONNECT route for provider HTTP.
     pub fn with_route(mut self, route: HttpTransportRoute) -> Result<Self, TransportConfigError> {
         if route.has_basic_auth() && route.proxy().is_some_and(|proxy| !proxy.uses_tls()) {
             return Err(TransportConfigError::ProxyCredentialsRequireTls);
+        }
+        if self.custom_client.is_some() {
+            match &route {
+                HttpTransportRoute::Direct => {
+                    return Err(TransportConfigError::CustomClientConflictsWithDirectRoute);
+                }
+                HttpTransportRoute::TrustedConnect(_) => {
+                    return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+                }
+                HttpTransportRoute::SystemProxy => {}
+            }
         }
         self.route = route;
         Ok(self)
@@ -140,6 +326,20 @@ impl ProviderHttpTransportSettings {
         {
             return Err(TransportConfigError::ProxyCredentialsRequireTls);
         }
+        if self.custom_client.is_some() {
+            if self.tls_config.is_some() {
+                return Err(TransportConfigError::CustomClientConflictsWithTlsConfig);
+            }
+            match &self.route {
+                HttpTransportRoute::Direct => {
+                    return Err(TransportConfigError::CustomClientConflictsWithDirectRoute);
+                }
+                HttpTransportRoute::TrustedConnect(_) => {
+                    return Err(TransportConfigError::CustomClientConflictsWithProxyRoute);
+                }
+                HttpTransportRoute::SystemProxy => {}
+            }
+        }
         Ok(())
     }
 }
@@ -154,7 +354,9 @@ impl Default for ProviderHttpTransportSettings {
             read_timeout: DEFAULT_READ_TIMEOUT,
             observer: Arc::new(NoopObserver),
             observer_configured: false,
-            route: HttpTransportRoute::Direct,
+            route: HttpTransportRoute::SystemProxy,
+            custom_client: None,
+            tls_config: None,
         }
     }
 }
@@ -169,6 +371,8 @@ impl fmt::Debug for ProviderHttpTransportSettings {
             .field("call_timeout", &self.call_timeout)
             .field("read_timeout", &self.read_timeout)
             .field("route", &self.route)
+            .field("custom_client_configured", &self.custom_client.is_some())
+            .field("tls_config", &self.tls_config)
             .field("observer_configured", &self.observer_configured)
             .finish()
     }

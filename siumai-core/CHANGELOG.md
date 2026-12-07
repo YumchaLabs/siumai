@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Add `FallbackLanguageModel` ordered cross-provider failover with pre-emission transient retry, deadline/cancellation checks, intersection tool suppression, and strict provider-option binding.
+- Add composable `LanguageModelMiddleware` (`wrap_language_model`, `DefaultSettingsMiddleware`, `ExtractReasoningMiddleware`, `ExtractJsonMiddleware`, `SimulateStreamingMiddleware`, `TracingMiddleware`, `TelemetryMiddleware`, `GuardrailMiddleware`, `CacheMiddleware` / `InMemoryResponseCache`).
+- Add portable `ReasoningEffort`, `Usage::no_cache_input_tokens` / `Usage::text_output_tokens`, `CallOptions::with_tools_disabled`, `MediaPart` helpers, and deterministic offline mocks for all six model families in `siumai_core::testing`.
+
+### Changed
+
+- [**breaking**] Remove production `tokio` dependency from `siumai-core`, migrate `VerificationDate` from unmaintained `chrono::NaiveDate` (`RUSTSEC-2026-0543`) to `jiff::civil::Date`, and allow `ContentPart::ProviderOpaque` on user messages for signed compaction replay.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Changed

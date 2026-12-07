@@ -887,13 +887,17 @@ impl fmt::Debug for ResponseErrorWire {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponseUsageWire {
-    pub input_tokens: u64,
+    /// Missing counts in a projected response remain unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
     #[serde(default)]
     pub input_tokens_details: Option<InputTokenDetailsWire>,
-    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
     #[serde(default)]
     pub output_tokens_details: Option<OutputTokenDetailsWire>,
-    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }

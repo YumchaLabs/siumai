@@ -76,6 +76,98 @@ fn annotated_part(content: ContentPart) -> MessagePart {
     )
 }
 
+#[test]
+fn responses_usage_subtracts_known_cache_and_reasoning_from_inclusive_totals() {
+    for (details, no_cache, text) in [
+        (
+            json!([{"cached_tokens": 30}, {"reasoning_tokens": 20}]),
+            UsageValue::Known(70),
+            UsageValue::Known(30),
+        ),
+        (json!([{}, {}]), UsageValue::Unknown, UsageValue::Unknown),
+        (
+            json!([{"cached_tokens": 101}, {"reasoning_tokens": 51}]),
+            UsageValue::Unknown,
+            UsageValue::Unknown,
+        ),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "id": "resp_usage",
+            "model": "gpt-5.6",
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": 100,
+                "input_tokens_details": details[0],
+                "output_tokens": 50,
+                "output_tokens_details": details[1],
+                "total_tokens": 150
+            }
+        }))
+        .unwrap();
+        let response = decode_response(&body, &scope(), &model())
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert_eq!(response.usage().no_cache_input_tokens(), no_cache);
+        assert_eq!(response.usage().text_output_tokens(), text);
+    }
+}
+
+#[test]
+fn responses_merges_summary_and_unified_effort_and_rejects_conflicts() {
+    let mut request = LanguageRequest::new(vec![Message::user("hello")]);
+    request.generation.reasoning = Some(siumai_core::ReasoningEffort::Max);
+    let encode = |reasoning| {
+        let options = RequestEncodingOptions::new(false)
+            .with_extra(BTreeMap::from([("reasoning".into(), reasoning)]));
+        encode_request_with_options(&scope(), &model(), &request, &options)
+    };
+    let body = encode(json!({"summary": "auto"})).unwrap();
+    assert_eq!(
+        body["reasoning"],
+        json!({"effort": "max", "summary": "auto"})
+    );
+    assert_eq!(
+        encode(json!({"effort": "max"})).unwrap()["reasoning"]["effort"],
+        "max"
+    );
+    let conflict = encode(json!({"effort": "low", "summary": "auto"})).unwrap_err();
+    assert_eq!(conflict.kind(), ErrorKind::InvalidInput);
+    assert!(conflict.message().contains("conflicts"));
+}
+
+#[test]
+fn tools_disabled_omits_request_tools_native_tools_and_raw_controls() {
+    let request = LanguageRequest::new(vec![Message::user("hello")])
+        .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()])
+        .with_tool_choice(siumai_core::ToolChoice::Required);
+    let options = RequestEncodingOptions::new(false)
+        .with_tools_disabled(true)
+        .with_native_tool(json!({"type": "web_search"}))
+        .with_function_tool_options("lookup", FunctionToolEncodingOptions::default())
+        .with_extra(BTreeMap::from([
+            (
+                "tools".into(),
+                json!([{"type": "tool_search", "execution": "server"}]),
+            ),
+            ("tool_choice".into(), json!("auto")),
+            ("parallel_tool_calls".into(), json!(true)),
+            ("max_tool_calls".into(), json!(3)),
+            ("truncation".into(), json!("auto")),
+        ]));
+    let body = encode_request_with_options(&scope(), &model(), &request, &options).unwrap();
+    for field in [
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "max_tool_calls",
+    ] {
+        assert!(body.get(field).is_none(), "{field}");
+    }
+    assert_eq!(body["truncation"], "auto");
+}
+
 fn fidelity_response() -> Value {
     json!({
         "id": "resp_fidelity",
@@ -3454,4 +3546,39 @@ fn terminal_frame(
         }
     })
     .to_string()
+}
+
+#[test]
+fn function_tool_options_match_declarations_and_are_skipped_with_tools_disabled() {
+    use super::request::{
+        FunctionToolEncodingOptions, RequestEncodingOptions, encode_request_with_options,
+    };
+    use super::{API_MODE_ID, OPENAI_RESPONSES_PROTOCOL};
+    use siumai_core::{
+        ApiModeId, ErrorKind, LanguageRequest, Message, MessageRole, ModelId, ProtocolId,
+        ProviderId, ProviderScope, ToolSpec,
+    };
+
+    let scope = ProviderScope::new(ProviderId::new("openai").unwrap())
+        .with_protocol(ProtocolId::new(OPENAI_RESPONSES_PROTOCOL).unwrap())
+        .with_api_mode(ApiModeId::new(API_MODE_ID).unwrap());
+    let model = ModelId::new("fixture-model").unwrap();
+    let request =
+        LanguageRequest::new(vec![Message::text(MessageRole::User, "hello")]).with_tools([
+            ToolSpec::new("declared_tool", None, serde_json::json!({"type": "object"})).unwrap(),
+        ]);
+    let options = RequestEncodingOptions::new(false).with_function_tool_options(
+        "declared_tool",
+        FunctionToolEncodingOptions::default().with_strict(true),
+    );
+    let body = encode_request_with_options(&scope, &model, &request, &options).unwrap();
+    assert_eq!(body["tools"][0]["strict"], true);
+    let unmatched =
+        options.with_function_tool_options("absent_tool", FunctionToolEncodingOptions::default());
+    let error = encode_request_with_options(&scope, &model, &request, &unmatched).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(error.message().contains("absent"));
+    let suppressed = unmatched.with_tools_disabled(true);
+    let body = encode_request_with_options(&scope, &model, &request, &suppressed).unwrap();
+    assert!(body.get("tools").is_none());
 }

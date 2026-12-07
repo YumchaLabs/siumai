@@ -1,5 +1,45 @@
 use serde::{Deserialize, Serialize};
-use siumai_core::{ModelFamily, TypedProviderOptions};
+use siumai_core::{
+    ModelFamily, ProviderOptionError, ProviderOptionSelection, TypedProviderOptions,
+};
+use siumai_protocol_gemini::interactions::validate_hosted_tools;
+
+pub use siumai_protocol_gemini::interactions::{
+    InteractionHostedTool as GeminiInteractionsHostedTool,
+    InteractionSearchType as GeminiInteractionsSearchType,
+    InteractionServiceTier as GeminiInteractionsServiceTier,
+};
+
+pub(crate) fn has_raw_language_options(
+    selection: &ProviderOptionSelection<'_>,
+    tools_disabled: bool,
+) -> bool {
+    selection.raw_override().is_some_and(|options| {
+        !tools_disabled || options.value().keys().any(|field| !is_tool_option(field))
+    })
+}
+
+fn is_tool_option(field: &str) -> bool {
+    let name: String = field
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    matches!(
+        name.as_str(),
+        "tools"
+            | "toolchoice"
+            | "toolconfig"
+            | "functiondeclarations"
+            | "functioncallingconfig"
+            | "googlesearch"
+            | "googlesearchretrieval"
+            | "googlemaps"
+            | "codeexecution"
+            | "urlcontext"
+            | "filesearch"
+    )
+}
 
 /// Whether one Gemini Interactions call may be stored by the provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +62,20 @@ pub enum GeminiThinkingLevel {
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
+}
+
+impl GeminiThinkingLevel {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
 }
 
 /// Whether Gemini should include provider thought summaries.
@@ -74,6 +128,56 @@ impl TypedProviderOptions for GeminiInteractionsOptions {
     const NAMESPACE: &'static str = "google";
     const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
     const API_MODE: Option<&'static str> = Some("interactions");
+}
+
+/// Service tier and hosted tools for stable Gemini Interactions language calls.
+/// Bind these controls through [`siumai_core::CallOptions::with_provider_options_for`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct GeminiInteractionsControls {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<GeminiInteractionsServiceTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosted_tools: Option<Vec<GeminiInteractionsHostedTool>>,
+}
+
+impl GeminiInteractionsControls {
+    pub const fn new() -> Self {
+        Self {
+            service_tier: None,
+            hosted_tools: None,
+        }
+    }
+
+    pub const fn with_service_tier(mut self, tier: GeminiInteractionsServiceTier) -> Self {
+        self.service_tier = Some(tier);
+        self
+    }
+
+    pub fn with_hosted_tools(mut self, tools: Vec<GeminiInteractionsHostedTool>) -> Self {
+        self.hosted_tools = Some(tools);
+        self
+    }
+}
+
+impl TypedProviderOptions for GeminiInteractionsControls {
+    const NAMESPACE: &'static str = "google";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+    const API_MODE: Option<&'static str> = Some("interactions");
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        validate_interactions_tools(self.hosted_tools.as_deref().unwrap_or_default())
+    }
+}
+
+pub(crate) fn validate_interactions_tools(
+    tools: &[GeminiInteractionsHostedTool],
+) -> Result<(), ProviderOptionError> {
+    validate_hosted_tools(tools).map_err(|error| ProviderOptionError::Rejected {
+        path: "hostedTools".into(),
+        reason: error.to_string(),
+    })
 }
 
 /// Exact aspect-ratio values accepted by the Gemini Interactions image wire schema.

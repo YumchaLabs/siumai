@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::language::{LanguageCallError, PartialLanguageOutput};
 use crate::provider::{ModelId, ModelOperation, ProviderId, RouteId};
 
 const MAX_PUBLIC_DIAGNOSTIC_TEXT_BYTES: usize = 4096;
@@ -432,6 +433,7 @@ pub struct Error {
     detail: Option<Box<ErrorDetail>>,
     diagnostics: Option<Box<ResponseDiagnostics>>,
     sensitive_response: Option<Box<SensitiveResponse>>,
+    partial: Option<Box<PartialLanguageOutput>>,
     source: Option<Box<SensitiveErrorSource>>,
 }
 
@@ -448,8 +450,29 @@ impl Error {
             detail: None,
             diagnostics: None,
             sensitive_response: None,
+            partial: None,
             source: None,
         }
+    }
+
+    pub fn invalid_input(message: impl Into<PublicDiagnosticText>) -> Self {
+        Self::new(ErrorKind::InvalidInput, message)
+    }
+
+    pub fn configuration(message: impl Into<PublicDiagnosticText>) -> Self {
+        Self::new(ErrorKind::Configuration, message)
+    }
+
+    pub fn unsupported(message: impl Into<PublicDiagnosticText>) -> Self {
+        Self::new(ErrorKind::Unsupported, message)
+    }
+
+    pub fn tool(message: impl Into<PublicDiagnosticText>) -> Self {
+        Self::new(ErrorKind::Tool, message)
+    }
+
+    pub fn structured_output(message: impl Into<PublicDiagnosticText>) -> Self {
+        Self::new(ErrorKind::StructuredOutput, message)
     }
 
     pub fn unexpected_eof() -> Self {
@@ -519,6 +542,21 @@ impl Error {
         self.source.as_deref()
     }
 
+    /// Return bounded observational partial output captured before failure, if any.
+    pub fn partial(&self) -> Option<&PartialLanguageOutput> {
+        self.partial.as_deref()
+    }
+
+    /// Take and remove any bounded observational partial output stored on this error.
+    pub fn take_partial(&mut self) -> Option<PartialLanguageOutput> {
+        self.partial.take().map(|partial| *partial)
+    }
+
+    pub fn with_partial(mut self, partial: PartialLanguageOutput) -> Self {
+        self.partial = Some(Box::new(partial));
+        self
+    }
+
     pub fn with_context(mut self, context: ErrorContext) -> Self {
         self.context = Box::new(context);
         self
@@ -577,8 +615,19 @@ impl fmt::Debug for Error {
                 "sensitive_response",
                 &self.sensitive_response.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("has_partial", &self.partial.is_some())
             .field("has_source", &self.source.is_some())
             .finish()
+    }
+}
+
+impl From<LanguageCallError> for Error {
+    fn from(error: LanguageCallError) -> Self {
+        let (mut inner, partial) = error.into_parts();
+        if let Some(partial) = partial {
+            inner = inner.with_partial(partial);
+        }
+        inner
     }
 }
 
@@ -660,6 +709,42 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn error_and_language_call_error_keep_single_partial_owner() {
+        use crate::{LanguageCallError, PartialLanguageOutput, PartialLanguageOutputPart, Usage};
+
+        let partial = PartialLanguageOutput::new(
+            vec![PartialLanguageOutputPart::Text {
+                text: "partial answer".to_string(),
+            }],
+            Usage::default().with_output_tokens(3),
+        )
+        .unwrap();
+
+        let err = Error::new(ErrorKind::Unavailable, "interrupted").with_partial(partial.clone());
+        assert_eq!(err.partial(), Some(&partial));
+
+        let call_err = LanguageCallError::from(err);
+        assert_eq!(call_err.partial(), Some(&partial));
+        assert!(call_err.error().partial().is_none());
+
+        let (inner, taken_partial) = call_err.into_parts();
+        assert!(inner.partial().is_none());
+        assert_eq!(taken_partial, Some(partial.clone()));
+
+        let discarded = LanguageCallError::from(
+            Error::new(ErrorKind::Unavailable, "interrupted").with_partial(partial.clone()),
+        )
+        .into_error();
+        assert!(discarded.partial().is_none());
+
+        let restored = Error::from(LanguageCallError::new(
+            Error::new(ErrorKind::Unavailable, "interrupted"),
+            Some(partial.clone()),
+        ));
+        assert_eq!(restored.partial(), Some(&partial));
     }
 
     #[test]

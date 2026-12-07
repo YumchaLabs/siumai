@@ -13,6 +13,9 @@ use super::wire::{MessageResponseWire, UsageWire};
 use super::{MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND, PROTOCOL_ID};
 
 /// Decode one terminal Anthropic Messages response into the canonical response.
+///
+/// Thinking blocks require a signature and retain their native replay state.
+/// Client toolset members are retained as opaque blocks with their toolset identity.
 pub fn decode_response(
     body: &[u8],
     scope: &ProviderScope,
@@ -152,33 +155,7 @@ pub(crate) fn decode_content_block(
             )?)])
         }
         "compaction" => {
-            match object.get("content") {
-                Some(Value::String(content)) if !content.is_empty() => {}
-                Some(Value::Null) => {}
-                Some(Value::String(_)) => {
-                    return Err(MessagesCodecError::ProtocolViolation {
-                        reason: "compaction block contained empty content",
-                    });
-                }
-                Some(_) => {
-                    return Err(MessagesCodecError::ProtocolViolation {
-                        reason: "compaction block content was neither a string nor null",
-                    });
-                }
-                None => {
-                    return Err(MessagesCodecError::ProtocolViolation {
-                        reason: "compaction block omitted its content",
-                    });
-                }
-            }
-            if object
-                .get("encrypted_content")
-                .is_some_and(|value| !value.is_null() && !value.is_string())
-            {
-                return Err(MessagesCodecError::ProtocolViolation {
-                    reason: "compaction block encrypted_content was neither a string nor null",
-                });
-            }
+            super::compaction::validate_compaction_block(block)?;
             Ok(vec![ContentPart::ProviderOpaque(retain_native_block(
                 block, scope, model,
             )?)])
@@ -194,14 +171,15 @@ pub(crate) fn decode_content_block(
                         reason: "tool_use block omitted its input",
                     })?;
             let caller = validate_caller(object)?;
+            let toolset = super::native_content::toolset_name(object)?;
             let mut parts = Vec::new();
-            if caller_is_replayable(caller) {
+            if toolset.is_none() && caller_is_replayable(caller) {
                 parts.push(ContentPart::ToolCall(
                     ToolCall::local(id, name, input)
                         .map_err(MessagesCodecError::InvalidToolCall)?,
                 ));
             }
-            if caller.is_some() {
+            if caller.is_some() || toolset.is_some() {
                 parts.push(ContentPart::ProviderOpaque(retain_native_block(
                     block, scope, model,
                 )?));
@@ -443,7 +421,15 @@ pub(crate) fn decode_usage(wire: &UsageWire) -> Usage {
     let details = wire.provider_details();
     let mut usage = Usage::default()
         .with_input_tokens(input_tokens)
+        .with_no_cache_input_tokens(input_tokens)
         .with_output_tokens(output_tokens)
+        .with_text_output_tokens(
+            wire.output_tokens
+                .zip(reasoning_tokens.value())
+                .and_then(|(output, thinking)| output.checked_sub(thinking))
+                // Compaction iterations do not report a thinking breakdown.
+                .filter(|_| compaction.is_none()),
+        )
         .with_total_tokens(total)
         .with_reasoning_tokens(reasoning_tokens)
         .with_cache_read_tokens(cache_read_tokens)
@@ -535,7 +521,6 @@ pub(crate) fn decode_refusal_reason(
     Ok(object
         .get("explanation")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
         .map(ToString::to_string))
 }
 

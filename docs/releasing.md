@@ -9,20 +9,18 @@ Run the maintained release gates serially from a clean release candidate:
 ```text
 cargo fmt --all -- --check
 python3 -B -m unittest discover -s scripts/tests -p "test_*.py"
+python3 -B scripts/test-workspace.py fast --runner nextest
 python3 -B scripts/test-workspace.py flagship --runner nextest
 python3 -B scripts/test-workspace.py full --runner nextest
-cargo clippy --workspace --all-targets --all-features -j 1 -- -D warnings
-cargo check -p siumai --no-default-features --lib -j 1
-cargo check -p siumai --no-default-features --features registry --lib -j 1
-cargo check -p siumai --no-default-features --features all-providers --lib -j 1
-cargo check -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib -j 1
-cargo check -p siumai --no-default-features --features openai --example openai_flagship -j 1
-cargo check -p siumai --no-default-features --features anthropic --example anthropic_flagship -j 1
-cargo run -p siumai --no-default-features --features openai,anthropic,registry --example provider_switching -j 1
-cargo nextest run -p siumai --no-default-features --features openai,anthropic,registry --test facade_contract --test-threads 1
-cargo doc -p siumai-provider-openai --all-features --no-deps -j 1
-cargo doc --workspace --all-features --no-deps -j 1
-cargo test --doc --workspace --all-features -j 1
+cargo clippy --locked --workspace --all-targets --all-features -j 1 -- -D warnings
+cargo check --locked -p siumai --no-default-features --lib -j 1
+cargo check --locked -p siumai --no-default-features --features registry --lib -j 1
+cargo check --locked -p siumai --no-default-features --features all-providers --lib -j 1
+cargo check --locked -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib -j 1
+python3 -B scripts/test-workspace.py examples
+cargo nextest run --locked -p siumai --no-default-features --features openai,anthropic,registry --test facade_v2_contract --test-threads 1
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps -j 1
+cargo test --locked --doc --workspace --all-features -j 1
 python3 -B scripts/check_package_file_list.py
 ```
 
@@ -32,18 +30,17 @@ are the authorities for package versions; repository scripts must not maintain a
 version. These checks are deterministic and offline; credentialed provider tests are not a release
 prerequisite unless a maintainer explicitly authorizes the external calls.
 
-Pull requests run the fast suite followed by the exact OpenAI/Anthropic flagship package suite.
-They also compile the facade without default features for bare, Registry-only, OpenAI, Anthropic, all-provider,
-and combined Responses WebSocket/Realtime feature ownership paths. The OpenAI and Anthropic
-flagship examples are each compiled with only their exact provider feature. The
-`provider_switching` example is executed offline with exactly OpenAI, Anthropic, and Registry, and
-the same exact feature set runs the facade contract test. Together they protect the canonical
-concrete-to-erased construction path and provider-backed dispatch behavior. This remains a small
-fixed Cargo-native gate rather than a provider-by-feature matrix or a custom public-symbol policy
-script. Pull requests also run
-the documentation lane, which builds the OpenAI provider with all optional modules enabled before
-workspace docs and doctests pass. Deterministic nextest failures are not retried, and the workspace
-has a finite global test timeout.
+Pull requests run the fast suite followed by the full workspace suite across Ubuntu, macOS, and
+Windows. They also compile the facade without default features for bare, Registry-only, OpenAI,
+Anthropic, Google, Bedrock, all-provider, and combined Responses WebSocket/Realtime feature
+ownership paths, compile all 12 facade examples with their exact minimal Cargo features via
+`scripts/test-workspace.py examples`, and run `facade_v2_contract` under `--no-default-features
+--features openai,anthropic,registry`. Together they protect the canonical concrete-to-erased
+construction path and provider-backed dispatch behavior. This remains a small fixed Cargo-native
+gate rather than a provider-by-feature matrix or a custom public-symbol policy script. Pull
+requests also run the documentation lane with `RUSTDOCFLAGS="-D warnings"` before workspace
+doctests pass. Deterministic nextest failures are not retried, and the workspace has a finite
+global test timeout.
 
 The `flagship` lane validates a bounded OpenAI and Anthropic package slice. Passing it means
 `claimed slice complete` for those deterministic gates; it is not a `provider platform complete`
@@ -117,7 +114,7 @@ In this repository, release tags are an output of `release-plz release`, not the
 The workflow keeps publication order, tag creation, and GitHub Release creation inside that one
 pinned native command rather than maintaining a second publication or tag engine.
 
-The pinned `release-plz` 0.3.157 release command is not a general repair tool for partially created
+The pinned `release-plz` 0.5.0 release command is not a general repair tool for partially created
 repository releases. It treats any local tag with the expected name as already handled before it
 checks the tag target or GitHub Release state. If a run leaves an exact tag without a GitHub Release,
 or a same-name tag points at the wrong commit, stop and inspect the repository state instead of

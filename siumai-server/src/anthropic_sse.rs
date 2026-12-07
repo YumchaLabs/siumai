@@ -1,0 +1,205 @@
+//! Bounded gateway codecs for Anthropic Messages.
+
+use std::{io, pin::Pin};
+
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
+use serde_json::Value;
+use siumai_core::{
+    Error, LanguageResponse, LanguageStream, LanguageStreamEvent, ModelId, StreamTerminal,
+};
+pub use siumai_protocol_anthropic::messages::{DecodedMessagesRequest, MessagesProjectionMode};
+use siumai_protocol_anthropic::messages::{
+    MessagesSseEncoder, decode_messages_request, encode_messages_response_with_mode,
+};
+
+use crate::protocol::{bounded_frame, bounded_json, check_request_body};
+
+const FRAME_LIMIT_MESSAGE: &str = "Anthropic Messages SSE frame exceeded the server byte limit";
+
+/// Decode a Messages request under the server's default body byte limit.
+pub fn decode_anthropic_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Error> {
+    check_request_body(body)?;
+    decode_messages_request(body)
+}
+
+/// Project a canonical response into Anthropic Messages JSON using a public model ID.
+///
+/// Requires known input and output token counts and enforces the default server
+/// limit on the encoded JSON size, including escaping.
+///
+/// ```
+/// use siumai_core::{ContentPart, LanguageResponse, LanguageCompletionReason, Usage};
+/// use siumai_server::encode_language_response_as_anthropic_json;
+///
+/// let response = LanguageResponse::completed(
+///     vec![ContentPart::text("Hello")],
+///     LanguageCompletionReason::Stop,
+///     Usage::default().with_input_tokens(2).with_output_tokens(1),
+/// )?;
+/// let json = encode_language_response_as_anthropic_json(&response, "public-model")?;
+/// assert_eq!(json["content"][0]["text"], "Hello");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn encode_language_response_as_anthropic_json(
+    response: &LanguageResponse,
+    model: impl Into<String>,
+) -> Result<Value, Error> {
+    encode_messages_json(response, model, MessagesProjectionMode::Strict)
+}
+
+/// Project bounded Anthropic Messages JSON with an explicit content omission policy.
+pub fn encode_language_response_as_anthropic_json_with_mode(
+    response: &LanguageResponse,
+    model: &str,
+    mode: MessagesProjectionMode,
+) -> Result<Value, Error> {
+    encode_messages_json(response, model, mode)
+}
+
+/// Encode a canonical stream as named Anthropic Messages SSE frames.
+///
+/// Upstream failures and cancellations become sanitized Anthropic `error`
+/// frames. Projection failures are returned as errors on this stream.
+pub fn encode_language_stream_as_anthropic_sse(
+    stream: LanguageStream,
+    model: impl Into<String>,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
+    encode_language_stream_as_anthropic_sse_with_mode(stream, model, MessagesProjectionMode::Strict)
+}
+
+/// Encode bounded named Anthropic Messages SSE frames with an explicit content omission policy.
+pub fn encode_language_stream_as_anthropic_sse_with_mode(
+    mut stream: LanguageStream,
+    model: impl Into<String>,
+    mode: MessagesProjectionMode,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
+    let model = model.into();
+    Box::pin(async_stream::try_stream! {
+        let model = public_model(model)?;
+        let mut encoder = MessagesSseEncoder::with_mode(mode);
+        let mut first = true;
+        while let Some(event) = stream.next().await {
+            if first && !matches!(event, LanguageStreamEvent::Started { .. } | LanguageStreamEvent::Terminal(_)) {
+                for frame in encoder.encode(&LanguageStreamEvent::Started {
+                    id: None,
+                    model: Some(model.clone()),
+                })? {
+                    yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+                }
+            }
+            first = false;
+            let event = match event {
+                LanguageStreamEvent::Started { id, .. } => LanguageStreamEvent::Started {
+                    id,
+                    model: Some(model.clone()),
+                },
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                    LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                        response: Box::new(response.with_model(model.clone())),
+                    })
+                }
+                event => event,
+            };
+            for frame in encoder.encode(&event)? {
+                yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+            }
+            if encoder.terminal_seen() {
+                break;
+            }
+        }
+        encoder.finish()?;
+    })
+}
+
+/// Turn a canonical stream into an Axum Anthropic Messages SSE response.
+#[cfg(feature = "axum")]
+pub fn into_anthropic_messages_sse_response(
+    stream: LanguageStream,
+    model: impl Into<String>,
+) -> axum::response::Response {
+    into_anthropic_messages_sse_response_with_mode(stream, model, MessagesProjectionMode::Strict)
+}
+
+/// Turn a canonical stream into an Axum Messages SSE response with the selected projection mode.
+#[cfg(feature = "axum")]
+pub fn into_anthropic_messages_sse_response_with_mode(
+    stream: LanguageStream,
+    model: impl Into<String>,
+    mode: MessagesProjectionMode,
+) -> axum::response::Response {
+    use axum::body::Body;
+
+    let mut response = crate::axum::data_sse_response(Body::from_stream(
+        encode_language_stream_as_anthropic_sse_with_mode(stream, model, mode),
+    ));
+    crate::axum::apply_gateway_headers(&mut response, None, &crate::GatewayPolicy::default());
+    response
+}
+
+/// Turn a canonical response into bounded Anthropic Messages JSON for Axum.
+#[cfg(feature = "axum")]
+pub fn into_anthropic_messages_json_response(
+    response: &LanguageResponse,
+    model: impl Into<String>,
+) -> axum::response::Response {
+    messages_json_response(response, model, MessagesProjectionMode::Strict)
+}
+
+/// Turn a canonical response into bounded Messages JSON for Axum with the selected projection mode.
+#[cfg(feature = "axum")]
+pub fn into_anthropic_messages_json_response_with_mode(
+    response: &LanguageResponse,
+    model: &str,
+    mode: MessagesProjectionMode,
+) -> axum::response::Response {
+    messages_json_response(response, model, mode)
+}
+
+#[cfg(feature = "axum")]
+fn messages_json_response(
+    response: &LanguageResponse,
+    model: impl Into<String>,
+    mode: MessagesProjectionMode,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+
+    crate::axum::protocol_json_response(
+        model,
+        |model| encode_messages_response_with_mode(response, model, mode),
+        |status, message| {
+            let kind = if status == StatusCode::BAD_REQUEST {
+                "invalid_request_error"
+            } else {
+                "api_error"
+            };
+            serde_json::json!({"type": "error", "error": {"type": kind, "message": message}})
+        },
+    )
+}
+
+fn encode_messages_json(
+    response: &LanguageResponse,
+    model: impl Into<String>,
+    mode: MessagesProjectionMode,
+) -> Result<Value, Error> {
+    bounded_json(
+        project_messages(response, model, mode)?,
+        io::sink(),
+        "Anthropic Messages response exceeded the JSON byte limit",
+    )
+}
+
+fn project_messages(
+    response: &LanguageResponse,
+    model: impl Into<String>,
+    mode: MessagesProjectionMode,
+) -> Result<Value, Error> {
+    encode_messages_response_with_mode(response, &public_model(model)?, mode)
+}
+
+fn public_model(model: impl Into<String>) -> Result<ModelId, Error> {
+    ModelId::new(model).map_err(|source| {
+        Error::invalid_input("invalid public Anthropic Messages model ID").with_source(source)
+    })
+}

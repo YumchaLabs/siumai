@@ -594,6 +594,7 @@ pub struct CallOptions {
     cancellation: Cancellation,
     retry: RetryIntent,
     selected_route_context: Option<RouteId>,
+    tools_disabled: bool,
     exact_provider_options: Vec<ExactProviderOptionEntry>,
 }
 
@@ -606,6 +607,7 @@ impl fmt::Debug for CallOptions {
             .field("cancellation", &self.cancellation)
             .field("retry", &self.retry)
             .field("selected_route_context", &self.selected_route_context)
+            .field("tools_disabled", &self.tools_disabled)
             .field(
                 "exact_provider_option_targets",
                 &self
@@ -644,8 +646,29 @@ impl CallOptions {
         self.retry
     }
 
+    /// Whether the caller requires the provider to suppress all local and
+    /// provider-hosted tools (including default hosted tools and tool-specific
+    /// wire options) after merging provider defaults and call options.
+    pub const fn tools_disabled(&self) -> bool {
+        self.tools_disabled
+    }
+
+    /// Require the provider to strip all local and provider-hosted tools,
+    /// tool-specific options, and tool-choice directives for this call.
+    pub const fn with_tools_disabled(mut self, disabled: bool) -> Self {
+        self.tools_disabled = disabled;
+        self
+    }
+
     pub fn has_provider_options(&self) -> bool {
         !self.exact_provider_options.is_empty()
+    }
+
+    pub(crate) fn selected_route<'a>(
+        &'a self,
+        model: &'a (impl Model + ?Sized),
+    ) -> Option<&'a RouteId> {
+        model.route_id().or(self.selected_route_context.as_ref())
     }
 
     /// Select the exact-target entries that belong to one configured model.
@@ -653,7 +676,7 @@ impl CallOptions {
         &self,
         model: &M,
     ) -> Result<ProviderOptionSelection<'_>, ProviderOptionError> {
-        let selected_route = model.route_id().or(self.selected_route_context.as_ref());
+        let selected_route = self.selected_route(model);
         let mut typed = Vec::new();
         let mut raw_override = None;
 
@@ -677,6 +700,18 @@ impl CallOptions {
             typed,
             raw_override,
         })
+    }
+
+    pub(crate) fn without_mismatched_required_provider_options(
+        mut self,
+        model: &(impl Model + ?Sized),
+    ) -> Self {
+        let selected_route = self.selected_route(model).cloned();
+        self.exact_provider_options.retain(|entry| {
+            entry.applicability != ProviderOptionApplicability::Required
+                || entry.target.matches_model(model, selected_route.as_ref())
+        });
+        self
     }
 
     /// Add reusable typed options for the model selected by this call.

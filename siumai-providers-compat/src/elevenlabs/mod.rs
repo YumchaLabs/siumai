@@ -1,0 +1,57 @@
+//! ElevenLabs provider and model APIs.
+//!
+//! Native buffered speech synthesis and batch transcription.
+
+mod credentials;
+mod model;
+mod models;
+mod options;
+mod profile;
+mod provider;
+mod transcription;
+
+use http::StatusCode;
+use siumai_core::ErrorKind;
+
+const REQUEST_ID_HEADERS: [&str; 2] = ["request-id", "x-request-id"];
+const SENSITIVE_BODY_LIMIT: usize = 64 * 1024;
+
+fn native_status_error_kind(status: StatusCode) -> ErrorKind {
+    match status {
+        StatusCode::PAYMENT_REQUIRED => ErrorKind::QuotaExceeded,
+        StatusCode::NOT_FOUND => ErrorKind::InvalidInput,
+        _ => crate::internal::media::status_error_kind(status),
+    }
+}
+
+/// Configured ElevenLabs native Text-to-Speech provider.
+pub mod configured {
+    pub use super::credentials::{
+        ElevenLabsApiKey, ElevenLabsCredential, ElevenLabsCredentialError,
+    };
+    pub use super::model::ElevenLabsSpeechModel;
+    pub use super::options::{
+        ApplyTextNormalization, ElevenLabsPronunciationDictionaryLocator, ElevenLabsSpeechOptions,
+        ElevenLabsVoiceSettings,
+    };
+    pub use super::profile::ElevenLabsProfile;
+    pub use super::provider::{
+        ElevenLabsConfigError, ElevenLabsProvider, ElevenLabsProviderBuilder,
+    };
+    pub use super::transcription::{
+        ElevenLabsNumbersFormat, ElevenLabsTimestampGranularity, ElevenLabsTranscriptionFileFormat,
+        ElevenLabsTranscriptionModel, ElevenLabsTranscriptionOptions,
+    };
+
+    /// Evidence-backed ElevenLabs Text-to-Speech model identifiers.
+    pub mod models {
+        pub use super::super::models::*;
+    }
+}
+
+pub use configured::{
+    ApplyTextNormalization, ElevenLabsApiKey, ElevenLabsConfigError, ElevenLabsCredential,
+    ElevenLabsCredentialError, ElevenLabsNumbersFormat, ElevenLabsProfile,
+    ElevenLabsPronunciationDictionaryLocator, ElevenLabsProvider, ElevenLabsProviderBuilder,
+    ElevenLabsSpeechModel, ElevenLabsSpeechOptions, ElevenLabsVoiceSettings,
+};

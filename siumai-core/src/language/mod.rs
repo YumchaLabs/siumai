@@ -32,7 +32,7 @@ pub use output::{
 };
 pub use request::{
     GenerationConfig, GenerationConfigError, LanguageInput, LanguageRequest, LanguageRequestBudget,
-    LanguageRequestError, StructuredOutputSpec, ToolChoice,
+    LanguageRequestError, ReasoningEffort, StructuredOutputSpec, ToolChoice,
 };
 pub use response::{
     LanguageCallError, LanguageResponse, LanguageResponseError, Warning, WarningKind,

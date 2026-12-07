@@ -83,7 +83,8 @@ impl GatewayEvent {
         &self.losses
     }
 
-    pub(crate) const fn is_terminal(&self) -> bool {
+    /// Returns whether this event terminates a projected gateway stream.
+    pub const fn is_terminal(&self) -> bool {
         self.terminal
     }
 
@@ -256,6 +257,7 @@ impl GatewayEvent {
         }
     }
 
+    #[cfg(feature = "axum")]
     pub(crate) fn projection_failed(error: &GatewayProjectionError) -> Self {
         Self::terminal(
             "server.projection.failed",
@@ -269,6 +271,7 @@ impl GatewayEvent {
         )
     }
 
+    #[cfg(feature = "axum")]
     pub(crate) fn stream_failed(code: &'static str, message: &'static str) -> Self {
         Self::terminal(
             "server.stream.failed",

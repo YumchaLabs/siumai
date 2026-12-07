@@ -4,12 +4,14 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
+    Citation, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageTermination, MediaData,
     MediaPart, Message, MessageRole, ModelId, OpaqueProviderItem, ProviderItemRelation,
     ProviderProvenance, ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, Usage,
     Warning, WarningKind,
 };
+
+use super::controls::{InteractionHostedTool, InteractionServiceTier, validate_hosted_tools};
 
 /// Stable Gemini Interactions create target relative to the official API origin.
 pub const STABLE_V1_LANGUAGE_TARGET: &str = "v1/interactions";
@@ -28,6 +30,8 @@ const MAX_RESPONSE_ID_BYTES: usize = 4 * 1024;
 const MAX_METADATA_TEXT_BYTES: usize = 4 * 1024;
 const MAX_MODALITY_ENTRIES: usize = 32;
 const MAX_MODALITY_BYTES: usize = 64;
+const MAX_CITATION_TEXT_BYTES: usize = 4 * 1024;
+const MAX_CITATION_URL_BYTES: usize = 8 * 1024;
 
 /// Whether the Interactions service may retain the request and response.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +57,8 @@ pub enum InteractionThinkingLevel {
     Low,
     Medium,
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
 }
 
 impl InteractionThinkingLevel {
@@ -62,6 +68,7 @@ impl InteractionThinkingLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 }
@@ -90,15 +97,12 @@ pub struct InteractionLanguageConfig {
     storage: InteractionStorage,
     thinking_level: Option<InteractionThinkingLevel>,
     thinking_summaries: Option<InteractionThinkingSummaries>,
+    service_tier: Option<InteractionServiceTier>,
 }
 
 impl Default for InteractionLanguageConfig {
     fn default() -> Self {
-        Self {
-            storage: InteractionStorage::Disabled,
-            thinking_level: None,
-            thinking_summaries: None,
-        }
+        Self::new()
     }
 }
 
@@ -108,6 +112,7 @@ impl InteractionLanguageConfig {
             storage: InteractionStorage::Disabled,
             thinking_level: None,
             thinking_summaries: None,
+            service_tier: None,
         }
     }
 
@@ -131,6 +136,11 @@ impl InteractionLanguageConfig {
 
     pub const fn storage(&self) -> InteractionStorage {
         self.storage
+    }
+
+    pub const fn with_service_tier(mut self, tier: InteractionServiceTier) -> Self {
+        self.service_tier = Some(tier);
+        self
     }
 
     pub const fn thinking_level(&self) -> Option<InteractionThinkingLevel> {
@@ -189,6 +199,18 @@ pub fn encode_language_request(
     config: &InteractionLanguageConfig,
     stream: bool,
 ) -> Result<Value, Error> {
+    encode_language_request_with_tools(request, model, scope, config, &[], stream)
+}
+
+/// Encode a stable v1 Interactions language request with provider-executed tools.
+pub fn encode_language_request_with_tools(
+    request: &LanguageRequest,
+    model: &ModelId,
+    scope: &ProviderScope,
+    config: &InteractionLanguageConfig,
+    hosted_tools: &[InteractionHostedTool],
+    stream: bool,
+) -> Result<Value, Error> {
     request.validate().map_err(|source| {
         Error::new(
             ErrorKind::InvalidInput,
@@ -222,6 +244,9 @@ pub fn encode_language_request(
     if stream {
         body.insert("stream".to_string(), Value::Bool(true));
     }
+    if let Some(tier) = config.service_tier {
+        body.insert("service_tier".into(), json!(tier));
+    }
     if let Some(system_instruction) = system_instruction {
         body.insert(
             "system_instruction".to_string(),
@@ -236,24 +261,27 @@ pub fn encode_language_request(
             Value::Object(generation_config),
         );
     }
-    if !request.tools.is_empty() {
-        body.insert(
-            "tools".to_string(),
-            Value::Array(
-                request
-                    .tools
-                    .iter()
-                    .map(|tool| {
-                        json!({
-                            "type": "function",
-                            "name": tool.name(),
-                            "description": tool.description(),
-                            "parameters": tool.input_schema(),
-                        })
-                    })
-                    .collect(),
-            ),
-        );
+    validate_hosted_tools(hosted_tools)?;
+    let mut tools: Vec<_> = request
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "name": tool.name(),
+                "description": tool.description(),
+                "parameters": tool.input_schema(),
+            })
+        })
+        .collect();
+    for tool in hosted_tools {
+        tools.push(serde_json::to_value(tool).map_err(|source| {
+            Error::invalid_input("Gemini Interactions hosted tool could not be encoded")
+                .with_source(source)
+        })?);
+    }
+    if !tools.is_empty() {
+        body.insert("tools".to_string(), Value::Array(tools));
     }
     if let Some(structured) = &request.structured_output {
         if !structured.strict {
@@ -443,6 +471,23 @@ fn encode_generation_config(
         generation.insert(
             "thinking_level".to_string(),
             Value::String(level.as_wire().to_string()),
+        );
+    } else if let Some(reasoning) = request.generation.reasoning {
+        let level = match reasoning {
+            siumai_core::ReasoningEffort::Minimal
+            | siumai_core::ReasoningEffort::Low
+            | siumai_core::ReasoningEffort::Medium
+            | siumai_core::ReasoningEffort::High
+            | siumai_core::ReasoningEffort::XHigh => reasoning.as_str(),
+            _ => {
+                return Err(Error::unsupported(
+                    "Gemini Interactions supports minimal/low/medium/high/xhigh thinking levels only",
+                ));
+            }
+        };
+        generation.insert(
+            "thinking_level".to_string(),
+            Value::String(level.to_string()),
         );
     }
     if let Some(summaries) = config.thinking_summaries {
@@ -833,6 +878,7 @@ fn project_model_output(
             "Gemini model output exceeded the content-part limit",
         ));
     }
+    let mut annotation_count = 0;
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
@@ -842,6 +888,23 @@ fn project_model_output(
                 content.push(ContentPart::Text {
                     text: text.to_string(),
                 });
+                if let Some(annotations) = block.get("annotations") {
+                    let annotations = annotations.as_array().ok_or_else(|| {
+                        Error::protocol_violation("Gemini text annotations were not an array")
+                    })?;
+                    annotation_count += annotations.len();
+                    if annotation_count > MAX_CONTENT_PARTS_PER_STEP {
+                        return Err(Error::new(
+                            ErrorKind::ResponseLimit,
+                            "Gemini text annotations exceeded the content-part limit",
+                        ));
+                    }
+                    for annotation in annotations {
+                        if let Some(citation) = project_inline_citation(annotation, text)? {
+                            content.push(ContentPart::Citation(citation));
+                        }
+                    }
+                }
             }
             Some("image" | "audio" | "document") => {
                 content.push(ContentPart::Media(decode_media(block)?));
@@ -858,6 +921,115 @@ fn project_model_output(
         }
     }
     Ok(())
+}
+
+fn project_inline_citation(annotation: &Value, text: &str) -> Result<Option<Citation>, Error> {
+    let kind = match annotation.get("type").and_then(Value::as_str) {
+        Some(kind @ ("url_citation" | "place_citation")) => kind,
+        _ => return Ok(None),
+    };
+    let url = annotation.get("url").or_else(|| annotation.get("maps_uri"));
+    let url = match url {
+        Some(Value::String(url)) if valid_http_url(url) => Some(url.clone()),
+        None | Some(Value::Null) if kind == "place_citation" => None,
+        _ => {
+            return Err(Error::protocol_violation(
+                "Gemini text citation has an invalid URL",
+            ));
+        }
+    };
+    let title = annotation
+        .get("title")
+        .or_else(|| annotation.get("place_name"))
+        .or_else(|| annotation.get("name"))
+        .and_then(Value::as_str)
+        .filter(|title| valid_bounded_text(title, MAX_CITATION_TEXT_BYTES))
+        .map(str::to_owned);
+    let offset = |field, alias| match annotation.get(field).or_else(|| annotation.get(alias)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(offset) => offset
+            .as_u64()
+            .filter(|&offset| offset <= text.len() as u64)
+            .map(Some)
+            .ok_or_else(|| Error::protocol_violation("Gemini citation text offset is invalid")),
+    };
+    let start = offset("start_index", "start")?;
+    let end = offset("end_index", "end")?;
+    if start.zip(end).is_some_and(|(start, end)| start > end) {
+        return Err(Error::protocol_violation(
+            "Gemini citation text offsets are reversed",
+        ));
+    }
+    let mut metadata = Map::new();
+    metadata.insert("type".into(), Value::String(kind.to_owned()));
+    let place_id = annotation
+        .get("place_id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_bounded_text(id, MAX_CITATION_TEXT_BYTES));
+    if let Some(id) = place_id {
+        metadata.insert("place_id".into(), Value::String(id.to_owned()));
+    }
+    Ok(Some(Citation {
+        source_id: place_id.or(url.as_deref()).unwrap_or(kind).to_owned(),
+        title,
+        url,
+        start,
+        end,
+        provider: BTreeMap::from([(
+            "google.interactions.annotation".into(),
+            Value::Object(metadata),
+        )]),
+    }))
+}
+
+fn valid_http_url(value: &str) -> bool {
+    if !valid_bounded_text(value, MAX_CITATION_URL_BYTES)
+        || value.chars().any(char::is_whitespace)
+        || value.contains('\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
+        let Some((ip, tail)) = ip.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match tail {
+            "" => (ip, None),
+            tail => match tail.strip_prefix(':') {
+                Some(port) => (ip, Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        if !host.trim_end_matches('.').split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|character| character.is_alphanumeric() || character == '-')
+        }) {
+            return false;
+        }
+        (host, port)
+    };
+    !host.is_empty()
+        && port.is_none_or(|port| {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        })
 }
 
 fn decode_media(block: &Value) -> Result<MediaPart, Error> {
@@ -1072,13 +1244,7 @@ pub(crate) fn decode_usage(wire: Option<InteractionUsageWire>) -> Result<Usage, 
     let Some(wire) = wire else {
         return Ok(Usage::default());
     };
-    let mut usage = Usage::default()
-        .with_input_tokens(wire.total_input_tokens)
-        .with_output_tokens(wire.total_output_tokens)
-        .with_total_tokens(wire.total_tokens)
-        .with_reasoning_tokens(wire.total_thought_tokens)
-        .with_cache_read_tokens(wire.total_cached_tokens)
-        .with_orchestration_tokens(wire.total_tool_use_tokens);
+    let mut usage = wire.aggregate_usage();
     for (name, values) in [
         (
             "google.input_tokens_by_modality",
@@ -1201,6 +1367,25 @@ pub(crate) struct InteractionUsageWire {
     pub(crate) tool_use_tokens_by_modality: Option<Vec<ModalityTokensWire>>,
 }
 
+impl InteractionUsageWire {
+    pub(super) fn aggregate_usage(&self) -> Usage {
+        Usage::default()
+            .with_input_tokens(self.total_input_tokens)
+            .with_no_cache_input_tokens(
+                self.total_input_tokens
+                    .zip(self.total_cached_tokens)
+                    .and_then(|(input, cached)| input.checked_sub(cached)),
+            )
+            .with_output_tokens(self.total_output_tokens)
+            // Interactions reports output and thought tokens as separate counts.
+            .with_text_output_tokens(self.total_output_tokens)
+            .with_total_tokens(self.total_tokens)
+            .with_reasoning_tokens(self.total_thought_tokens)
+            .with_cache_read_tokens(self.total_cached_tokens)
+            .with_orchestration_tokens(self.total_tool_use_tokens)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ModalityTokensWire {
     pub(crate) modality: String,
@@ -1212,6 +1397,7 @@ mod tests {
     use super::*;
     use siumai_core::{
         ApiModeId, PlatformId, ProtocolId, ProviderId, ReplayDomain, ReplayDomainId, ToolSpec,
+        UsageValue,
     };
 
     fn scope() -> ProviderScope {
@@ -1302,6 +1488,45 @@ mod tests {
     }
 
     #[test]
+    fn derived_usage_preserves_zero_and_unknown_counts() {
+        for (wire, no_cache, output) in [
+            (
+                json!({"total_input_tokens": 4, "total_cached_tokens": 4, "total_output_tokens": 0}),
+                UsageValue::Known(0),
+                UsageValue::Known(0),
+            ),
+            (
+                json!({"total_input_tokens": 4, "total_output_tokens": 2}),
+                UsageValue::Unknown,
+                UsageValue::Known(2),
+            ),
+            (
+                json!({"total_input_tokens": 4, "total_cached_tokens": 5, "total_thought_tokens": 1}),
+                UsageValue::Unknown,
+                UsageValue::Unknown,
+            ),
+        ] {
+            let usage = decode_usage(Some(serde_json::from_value(wire).unwrap())).unwrap();
+            assert_eq!(usage.no_cache_input_tokens(), no_cache);
+            assert_eq!(usage.text_output_tokens(), output);
+        }
+    }
+
+    #[test]
+    fn direct_store_false_response_can_omit_interaction_id_and_model() {
+        let model = ModelId::new("gemini-3.5-flash-lite").unwrap();
+        let decoded = decode_language_response(
+            br#"{"object":"interaction", "status":"completed", "steps":[{"type":"model_output", "content":[{"type":"text", "text":"1 2 3"}]}]}"#,
+            &scope(),
+            &model,
+        ).unwrap();
+        let response = decoded.portable().unwrap();
+        assert_eq!(response.id(), None);
+        assert_eq!(response.model(), Some(&model));
+        assert_eq!(response.output_text().as_deref(), Some("1 2 3"));
+    }
+
+    #[test]
     fn direct_response_preserves_thought_and_function_replay() {
         let model = ModelId::new("gemini-3.6-flash").unwrap();
         let body = serde_json::to_vec(&json!({
@@ -1310,6 +1535,7 @@ mod tests {
             "model": model.as_str(),
             "usage": {
                 "total_input_tokens": 5,
+                "total_cached_tokens": 3,
                 "total_output_tokens": 2,
                 "total_thought_tokens": 1,
                 "total_tokens": 8
@@ -1346,10 +1572,13 @@ mod tests {
             &response.content()[2],
             ContentPart::ToolCall(call) if call.arguments() == &json!({"key": "x"})
         ));
+        assert_eq!(response.usage().input_tokens, UsageValue::Known(5));
         assert_eq!(
-            response.usage().input_tokens,
-            siumai_core::UsageValue::Known(5)
+            response.usage().no_cache_input_tokens(),
+            UsageValue::Known(2)
         );
+        assert_eq!(response.usage().text_output_tokens(), UsageValue::Known(2));
+        assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(1));
 
         let history = response.project_assistant_history().into_message().unwrap();
         let replay = encode_language_request(
@@ -1406,5 +1635,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(encoded["input"][0]["content"][1]["type"], "future_content");
+    }
+}
+
+#[cfg(test)]
+mod citation_tests {
+    use super::*;
+
+    #[test]
+    fn inline_citations_bound_metadata_and_check_urls_and_offsets() {
+        let mut annotation = json!({
+            "type":"place_citation", "url":"https://maps.example.com/museum",
+            "title":"é".repeat(MAX_CITATION_TEXT_BYTES), "place_id":"x".repeat(MAX_CITATION_TEXT_BYTES + 1),
+            "start_index":0, "end_index":2, "extra": {"unbounded":"x".repeat(MAX_CITATION_TEXT_BYTES)}
+        });
+        let citation = project_inline_citation(&annotation, "é").unwrap().unwrap();
+        assert_eq!((citation.start, citation.end), (Some(0), Some(2)));
+        assert!(citation.title.is_none());
+        assert_eq!(
+            citation.provider["google.interactions.annotation"],
+            json!({"type":"place_citation"})
+        );
+        for url in [
+            "javascript:alert(1)",
+            "https:///missing-host",
+            "https://example.com:abc",
+            "https://user@example.com",
+            "https://white space.example",
+            "https://",
+        ] {
+            annotation["url"] = json!(url);
+            assert_eq!(
+                project_inline_citation(&annotation, "é")
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::ProtocolViolation
+            );
+        }
+        annotation["url"] = json!("http://[::1]:8080/museum");
+        assert!(project_inline_citation(&annotation, "é").is_ok());
+        annotation["start_index"] = json!(2);
+        annotation["end_index"] = json!(0);
+        assert_eq!(
+            project_inline_citation(&annotation, "é")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ProtocolViolation
+        );
     }
 }

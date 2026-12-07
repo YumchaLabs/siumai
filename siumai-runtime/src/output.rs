@@ -184,7 +184,10 @@ enum StructuredOutputErrorSource {
 }
 
 /// A strict structured-output failure with the completed or incomplete response retained.
-#[derive(Debug)]
+///
+/// Ordinary `Debug` output is redacted by default and never prints raw model text
+/// or parsed JSON payloads. Call [`Self::raw_output`] or [`Self::parsed_value`]
+/// explicitly when inspecting untrusted model output.
 pub struct StructuredOutputError {
     kind: StructuredOutputFailureKind,
     attempt: StructuredOutputAttemptKind,
@@ -192,7 +195,24 @@ pub struct StructuredOutputError {
     details: Box<StructuredOutputErrorDetails>,
 }
 
-#[derive(Debug, Default)]
+impl fmt::Debug for StructuredOutputError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StructuredOutputError")
+            .field("kind", &self.kind)
+            .field("attempt", &self.attempt)
+            .field("message", &self.message)
+            .field("has_response", &self.details.response.is_some())
+            .field(
+                "raw_output_bytes",
+                &self.details.raw_output.as_ref().map(String::len),
+            )
+            .field("has_parsed_value", &self.details.parsed_value.is_some())
+            .finish()
+    }
+}
+
+#[derive(Default)]
 struct StructuredOutputErrorDetails {
     response: Option<Box<LanguageResponse>>,
     raw_output: Option<String>,
@@ -562,6 +582,7 @@ impl<T> OutputDescriptor<T> {
 
     /// Build the only permitted repair step, consuming the initial failure.
     ///
+    /// Repair call options require model-enforced tool suppression.
     /// Disabled policies, non-parse/schema failures, and failures from an
     /// existing repair attempt are returned unchanged.
     pub fn plan_repair(
@@ -581,14 +602,14 @@ impl<T> OutputDescriptor<T> {
         }
         request
             .messages
-            .push(Message::text(MessageRole::Developer, REPAIR_INSTRUCTION));
+            .push(Message::text(MessageRole::User, REPAIR_INSTRUCTION));
         request.tools.clear();
         request.tool_choice = None;
         request.structured_output = Some(self.spec.clone());
 
         Ok(StructuredOutputRepair {
             request,
-            call_options: call_options.clone(),
+            call_options: call_options.clone().with_tools_disabled(true),
             initial_failure: failure,
         })
     }
@@ -659,15 +680,26 @@ impl<T> OutputDescriptor<T> {
     }
 }
 
-fn classify_response(response: &LanguageResponse) -> Option<(StructuredOutputFailureKind, String)> {
-    if response
+fn has_refusal_part(response: &LanguageResponse) -> bool {
+    response
         .content()
         .iter()
         .any(|part| matches!(part, ContentPart::Refusal { .. }))
-    {
+}
+
+pub(crate) fn permits_local_tools(response: &LanguageResponse) -> bool {
+    matches!(response.termination(), LanguageTermination::Completed(reason)
+        if *reason != LanguageCompletionReason::Refusal)
+        && !has_refusal_part(response)
+}
+
+pub(crate) fn classify_response(
+    response: &LanguageResponse,
+) -> Option<(StructuredOutputFailureKind, &'static str)> {
+    if has_refusal_part(response) {
         return Some((
             StructuredOutputFailureKind::Refusal,
-            "the model refused to produce structured output".to_string(),
+            "the model refused to produce structured output",
         ));
     }
 
@@ -675,33 +707,32 @@ fn classify_response(response: &LanguageResponse) -> Option<(StructuredOutputFai
         LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter) => {
             return Some((
                 StructuredOutputFailureKind::ContentFilter,
-                "the response was blocked by content filtering".to_string(),
+                "the response was blocked by content filtering",
             ));
         }
         LanguageTermination::Incomplete(_) => {
             return Some((
                 StructuredOutputFailureKind::IncompleteOutput,
-                "the provider ended the response before normal completion".to_string(),
+                "the provider ended the response before normal completion",
             ));
         }
         LanguageTermination::Completed(LanguageCompletionReason::Refusal) => {
             return Some((
                 StructuredOutputFailureKind::Refusal,
-                "the model refused to produce structured output".to_string(),
+                "the model refused to produce structured output",
             ));
         }
         LanguageTermination::Completed(LanguageCompletionReason::ToolCalls) => {
             return Some((
                 StructuredOutputFailureKind::UnexpectedToolCall,
-                "the model requested a tool instead of producing final structured output"
-                    .to_string(),
+                "the model requested a tool instead of producing final structured output",
             ));
         }
         LanguageTermination::Completed(_) => {}
         _ => {
             return Some((
                 StructuredOutputFailureKind::ProviderFailure,
-                "the provider returned an unsupported response termination".to_string(),
+                "the provider returned an unsupported response termination",
             ));
         }
     }
@@ -713,9 +744,48 @@ fn classify_response(response: &LanguageResponse) -> Option<(StructuredOutputFai
     {
         Some((
             StructuredOutputFailureKind::UnexpectedToolCall,
-            "the final response contains an unresolved tool call".to_string(),
+            "the final response contains an unresolved tool call",
         ))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use siumai_core::{LanguageCompletionReason, LanguageTermination, Usage};
+
+    #[test]
+    fn debug_and_display_redact_raw_output_and_parsed_json() {
+        let secret = "CANARY_SECRET_MODEL_PAYLOAD_99812";
+        let response = LanguageResponse::new(
+            LanguageTermination::Completed(LanguageCompletionReason::Stop),
+            vec![ContentPart::Text {
+                text: format!("{{\"secret\":\"{secret}\"}}"),
+            }],
+            Usage::default(),
+        )
+        .expect("valid test response");
+        let err = StructuredOutputError::schema_mismatch(
+            StructuredOutputAttemptKind::Initial,
+            response,
+            format!("{{\"secret\":\"{secret}\"}}"),
+            serde_json::json!({ "secret": secret }),
+            SchemaValidationError::new("schema violation at /secret"),
+        );
+
+        let dbg = format!("{err:?}");
+        let disp = format!("{err}");
+        assert!(
+            !dbg.contains(secret),
+            "Debug leaked raw model payload: {dbg}"
+        );
+        assert!(
+            !disp.contains(secret),
+            "Display leaked raw model payload: {disp}"
+        );
+        assert!(err.raw_output().unwrap().contains(secret));
+        assert!(err.parsed_value().is_some());
     }
 }

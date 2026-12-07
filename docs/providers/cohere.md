@@ -2,16 +2,31 @@
 
 - Provider identity: `cohere`
 - Technical platform: `public-api`
-- Portable families: Embedding and Rerank
+- Portable families: Language, Embedding, and Rerank
 - Provider-native surface: model-less v2 audio transcription
-- Primary API mode: native v2
-- Embedding evidence verified: 2026-08-14
-- Audio transcription evidence verified: 2026-08-15
-- Provider crate: `siumai-provider-cohere`
+- Protocol: `cohere-native`
+- API modes: `v2-chat` for Language and `v2` for Embedding and Rerank
+- Chat, embedding, and rerank evidence verified: 2026-12-07
+- Owning crate: `siumai-providers-compat` (feature `cohere`, facade feature `cohere`)
 
 Known model constants and the provider profile catalog are dated ergonomic hints, not execution
 allowlists. Private, proxied, and future model identifiers remain valid when their requests can be
 encoded by the v2 wire contract.
+
+## v2 Chat
+
+Use `CohereProvider::language(model)` for buffered generation and SSE streaming through
+`POST /v2/chat`. The configured provider's registration includes Language, Embedding, and Rerank.
+Current Chat model hints include `command-a-plus-05-2026` and `command-a-03-2025`.
+[Model advisories](model-advisories.md)
+
+Bind `CohereChatOptions` from `siumai_providers_compat::cohere::provider_options` with
+`CallOptions::with_provider_options_for`. The codec supports function tools and tool results,
+thinking with an optional token budget, document grounding, and JSON object output with an
+optional object schema. Calls that supply tools or documents must omit `response_format` and
+`safety_mode`. Schema-constrained tool calls use the experimental `strict_tools` option.
+Use the `CohereToolPlan` message annotation to replay a returned native `tool_plan`.
+[Cohere Chat v2 reference](https://docs.cohere.com/v2/reference/chat)
 
 ## Embedding output dimensions
 
@@ -31,12 +46,11 @@ This boundary deliberately does not infer eligibility from a model-name prefix o
 current catalog into runtime validation. Cohere remains authoritative and may reject a valid wire
 value for a model or account that does not offer the product capability.
 
-## Evidence
+## Rerank
 
-| Exact slice | Official source | Verified |
-|---|---|---|
-| v2 Embed request, `output_dimension` values, and current product guidance | [Cohere Embed v2 reference](https://docs.cohere.com/v2/reference/embed) | 2026-08-14 |
-| v2 audio transcription multipart request and text response | [Cohere Create Transcription](https://docs.cohere.com/reference/create-audio-transcription) | 2026-08-15 |
+Use `CohereProvider::reranker(model)` for `POST /v2/rerank`. `CohereRerankOptions` exposes
+`max_tokens_per_doc` and `priority`. The refreshed catalog includes `rerank-v5.0-pro` and
+`rerank-v5.0-fast`. [Cohere Rerank v2 reference](https://docs.cohere.com/v2/reference/rerank)
 
 ## Audio transcription
 
@@ -52,6 +66,12 @@ The response is returned through Siumai's standard `TranscriptionResponse`; Cohe
 provides only the final text, so language, duration, confidence, segments, and usage remain absent
 or unknown instead of being synthesized from the request.
 
-Deterministic offline fixtures cover future-model dimension encoding, invalid values, canonical
-versus typed conflicts, response vector-length mismatches, and the exact model-less transcription
-multipart contract. They do not perform live, credentialed, or billable calls.
+## Evidence
+
+| Exact slice | Verified | Official source |
+|---|---|---|
+| v2 Chat generation and streaming | 2026-12-07 | [Cohere Chat v2 reference](https://docs.cohere.com/v2/reference/chat) |
+| v2 Embed request and `output_dimension` values | 2026-12-07 | [Cohere Embed v2 reference](https://docs.cohere.com/v2/reference/embed) |
+| v2 Rerank request and ranked results | 2026-12-07 | [Cohere Rerank v2 reference](https://docs.cohere.com/v2/reference/rerank) |
+| Model IDs and lifecycle advisories | 2026-12-07 | [Cohere models](https://docs.cohere.com/docs/models), [Deprecations](https://docs.cohere.com/docs/deprecations) |
+| Model-less v2 audio transcription multipart request and text response | 2026-08-15 | [Cohere Create Transcription](https://docs.cohere.com/reference/create-audio-transcription) |

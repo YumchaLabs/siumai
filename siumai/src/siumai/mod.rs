@@ -1,34 +1,10 @@
-#[cfg(feature = "alibaba")]
-mod alibaba;
-#[cfg(feature = "anthropic")]
-mod anthropic;
+//! Typed provider hub (`Siumai<P>`) and unified `Siumai::builder()` entry point.
+//!
+//! `Siumai::builder()` preserves the ergonomic provider construction journey without
+//! duplicating per-provider typestate stages: every provider exposes direct `*_from_env()`
+//! construction plus a generic [`SiumaiProviderBuilder`] wrapping the native provider builder.
+
 mod clients;
-#[cfg(feature = "cohere")]
-mod cohere;
-#[cfg(feature = "deepgram")]
-mod deepgram;
-#[cfg(feature = "deepseek")]
-mod deepseek;
-#[cfg(feature = "elevenlabs")]
-mod elevenlabs;
-#[cfg(feature = "google")]
-mod gemini;
-#[cfg(feature = "groq")]
-mod groq;
-#[cfg(feature = "minimax")]
-mod minimax;
-#[cfg(feature = "moonshotai")]
-mod moonshot;
-#[cfg(feature = "openai")]
-mod openai;
-#[cfg(feature = "openai-compatible")]
-mod openai_compatible;
-#[cfg(feature = "google-vertex-anthropic")]
-mod vertex_anthropic;
-#[cfg(feature = "volcengine")]
-mod volcengine;
-#[cfg(feature = "xai")]
-mod xai;
 
 use std::fmt;
 use std::sync::Arc;
@@ -38,68 +14,13 @@ use siumai_core::{
     Provider, RerankModelProvider, SpeechModelProvider, TranscriptionModelProvider,
 };
 
-#[cfg(feature = "alibaba")]
-pub use alibaba::{AlibabaConfigurationStage, AlibabaCredentialStage, AlibabaProviderStage};
-#[cfg(feature = "anthropic")]
-pub use anthropic::{AnthropicCredentialStage, AnthropicProviderStage};
 pub use clients::{
     EmbeddingClient, ImageClient, LanguageClient, RerankClient, SpeechClient, TranscriptionClient,
 };
-#[cfg(feature = "cohere")]
-pub use cohere::{CohereApiKeyStage, CohereProviderStage};
-#[cfg(feature = "deepgram")]
-pub use deepgram::{DeepgramCredentialStage, DeepgramProviderStage};
-#[cfg(feature = "deepseek")]
-pub use deepseek::{DeepSeekCredentialStage, DeepSeekProviderStage};
-#[cfg(feature = "elevenlabs")]
-pub use elevenlabs::{ElevenLabsCredentialStage, ElevenLabsProfileStage, ElevenLabsProviderStage};
-#[cfg(feature = "google")]
-pub use gemini::{GeminiCredentialStage, GeminiProviderStage};
-#[cfg(feature = "groq")]
-pub use groq::{GroqCredentialStage, GroqProviderStage};
-#[cfg(feature = "minimax")]
-pub use minimax::{MinimaxCredentialStage, MinimaxProviderStage};
-#[cfg(feature = "moonshotai")]
-pub use moonshot::{MoonshotCredentialStage, MoonshotProviderStage};
-#[cfg(feature = "openai")]
-pub use openai::{OpenAiCredentialStage, OpenAiProviderStage};
-#[cfg(feature = "openai-compatible")]
-pub use openai_compatible::{
-    OpenAiCompatibleCredentialStage, OpenAiCompatibleProfileStage, OpenAiCompatibleProviderStage,
-};
-#[cfg(feature = "google-vertex-anthropic")]
-pub use vertex_anthropic::{
-    VertexAnthropicCredentialStage, VertexAnthropicLocationStage, VertexAnthropicProjectStage,
-    VertexAnthropicProviderStage,
-};
-#[cfg(feature = "volcengine")]
-pub use volcengine::{VolcengineCredentialStage, VolcengineProviderStage};
-#[cfg(feature = "xai")]
-pub use xai::{XaiCredentialStage, XaiProviderStage};
 
 /// A typed hub around one concrete configured provider.
 ///
-/// The hub retains no default models, capability matrix, Registry, or runtime
-/// routing state. Family selectors exist only when `P` implements the
-/// corresponding provider trait.
-///
-/// ```compile_fail
-/// use siumai::{Provider, ProviderId, Siumai};
-///
-/// struct ProviderWithoutEmbedding(ProviderId);
-///
-/// impl Provider for ProviderWithoutEmbedding {
-///     fn provider_id(&self) -> &ProviderId {
-///         &self.0
-///     }
-/// }
-///
-/// let provider = ProviderWithoutEmbedding(
-///     ProviderId::new("language-only").expect("the static provider ID is valid"),
-/// );
-/// let hub = Siumai::from_provider(provider);
-/// let _ = hub.embedding("unsupported-model");
-/// ```
+/// Family selectors exist only when `P` implements the corresponding provider trait.
 pub struct Siumai<P = ()> {
     provider: Arc<P>,
 }
@@ -159,8 +80,8 @@ where
     ) -> Result<LanguageClient<P, P::Model>, ModelLookupError> {
         let model = self
             .provider
-            .language_model(parse_model_id(model.into())?)?;
-        Ok(LanguageClient::new(self.provider.clone(), model))
+            .language_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
+        Ok(LanguageClient::new(Arc::clone(&self.provider), model))
     }
 }
 
@@ -175,8 +96,8 @@ where
     ) -> Result<EmbeddingClient<P, P::Model>, ModelLookupError> {
         let model = self
             .provider
-            .embedding_model(parse_model_id(model.into())?)?;
-        Ok(EmbeddingClient::new(self.provider.clone(), model))
+            .embedding_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
+        Ok(EmbeddingClient::new(Arc::clone(&self.provider), model))
     }
 }
 
@@ -189,8 +110,10 @@ where
         &self,
         model: impl Into<String>,
     ) -> Result<RerankClient<P, P::Model>, ModelLookupError> {
-        let model = self.provider.rerank_model(parse_model_id(model.into())?)?;
-        Ok(RerankClient::new(self.provider.clone(), model))
+        let model = self
+            .provider
+            .rerank_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
+        Ok(RerankClient::new(Arc::clone(&self.provider), model))
     }
 }
 
@@ -203,8 +126,10 @@ where
         &self,
         model: impl Into<String>,
     ) -> Result<ImageClient<P, P::Model>, ModelLookupError> {
-        let model = self.provider.image_model(parse_model_id(model.into())?)?;
-        Ok(ImageClient::new(self.provider.clone(), model))
+        let model = self
+            .provider
+            .image_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
+        Ok(ImageClient::new(Arc::clone(&self.provider), model))
     }
 }
 
@@ -217,8 +142,10 @@ where
         &self,
         model: impl Into<String>,
     ) -> Result<SpeechClient<P, P::Model>, ModelLookupError> {
-        let model = self.provider.speech_model(parse_model_id(model.into())?)?;
-        Ok(SpeechClient::new(self.provider.clone(), model))
+        let model = self
+            .provider
+            .speech_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
+        Ok(SpeechClient::new(Arc::clone(&self.provider), model))
     }
 }
 
@@ -233,38 +160,577 @@ where
     ) -> Result<TranscriptionClient<P, P::Model>, ModelLookupError> {
         let model = self
             .provider
-            .transcription_model(parse_model_id(model.into())?)?;
-        Ok(TranscriptionClient::new(self.provider.clone(), model))
+            .transcription_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
+        Ok(TranscriptionClient::new(Arc::clone(&self.provider), model))
     }
 }
 
-fn parse_model_id(model: String) -> Result<ModelId, ModelLookupError> {
-    ModelId::new(model).map_err(ModelLookupError::from)
+/// Generic builder adapter wrapping any concrete provider builder `B` so callers can
+/// customize native provider settings via `.configure(...)` and finalize into [`Siumai<P>`].
+pub struct SiumaiProviderBuilder<B, P, E> {
+    inner: B,
+    build_fn: fn(B) -> Result<P, E>,
 }
 
-/// The zero-state type returned by [`Siumai::builder`].
-///
-/// Construct this value through [`Siumai::builder`]; it intentionally does not
-/// provide an independent [`Default`] entry point.
-///
-/// ```compile_fail
-/// use siumai::SiumaiBuilder;
-///
-/// let _ = SiumaiBuilder::default();
-/// ```
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct SiumaiBuilder {
-    _private: (),
+impl<B, P, E> fmt::Debug for SiumaiProviderBuilder<B, P, E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SiumaiProviderBuilder")
+            .finish_non_exhaustive()
+    }
 }
+
+impl<B, P, E> SiumaiProviderBuilder<B, P, E>
+where
+    P: Provider,
+{
+    pub fn new(inner: B, build_fn: fn(B) -> Result<P, E>) -> Self {
+        Self { inner, build_fn }
+    }
+
+    /// Customize the underlying native provider builder in place.
+    pub fn configure(mut self, f: impl FnOnce(B) -> B) -> Self {
+        self.inner = f(self.inner);
+        self
+    }
+
+    /// Fallibly customize the underlying native provider builder.
+    pub fn try_configure<CE>(mut self, f: impl FnOnce(B) -> Result<B, CE>) -> Result<Self, CE> {
+        self.inner = f(self.inner)?;
+        Ok(self)
+    }
+
+    /// Unwrap the underlying provider builder.
+    pub fn into_inner(self) -> B {
+        self.inner
+    }
+
+    /// Build the concrete provider and wrap it into a [`Siumai<P>`] hub.
+    pub fn build(self) -> Result<Siumai<P>, E> {
+        (self.build_fn)(self.inner).map(Siumai::from_provider)
+    }
+}
+
+/// Zero-state entry point for typed provider hub construction (`Siumai::builder()`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SiumaiBuilder;
 
 impl SiumaiBuilder {
-    const fn new() -> Self {
-        Self { _private: () }
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Wrap any custom provider builder into a [`SiumaiProviderBuilder`].
+    pub fn custom_provider<B, P, E>(
+        self,
+        builder: B,
+        build_fn: fn(B) -> Result<P, E>,
+    ) -> SiumaiProviderBuilder<B, P, E>
+    where
+        P: Provider,
+    {
+        SiumaiProviderBuilder::new(builder, build_fn)
     }
 }
 
-impl fmt::Debug for SiumaiBuilder {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("SiumaiBuilder")
+// ---------------------------------------------------------------------------
+// Flagship native providers
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "openai")]
+impl SiumaiBuilder {
+    /// Build an OpenAI hub directly from environment variables (`OPENAI_API_KEY`, etc.).
+    pub fn openai_from_env(
+        self,
+    ) -> Result<
+        Siumai<siumai_provider_openai::OpenAiProvider>,
+        siumai_provider_openai::OpenAiConfigError,
+    > {
+        siumai_provider_openai::OpenAiProvider::from_env().map(Siumai::from_provider)
+    }
+
+    /// Start configuring an OpenAI hub from environment variables.
+    pub fn openai_env_builder(
+        self,
+    ) -> Result<
+        SiumaiProviderBuilder<
+            siumai_provider_openai::OpenAiProviderBuilder,
+            siumai_provider_openai::OpenAiProvider,
+            siumai_provider_openai::OpenAiConfigError,
+        >,
+        siumai_provider_openai::OpenAiConfigError,
+    > {
+        Ok(SiumaiProviderBuilder::new(
+            siumai_provider_openai::OpenAiProviderBuilder::from_env()?,
+            siumai_provider_openai::OpenAiProviderBuilder::build,
+        ))
+    }
+
+    /// Start configuring an OpenAI hub with an explicit API key.
+    pub fn openai(
+        self,
+        api_key: impl Into<String>,
+    ) -> SiumaiProviderBuilder<
+        siumai_provider_openai::OpenAiProviderBuilder,
+        siumai_provider_openai::OpenAiProvider,
+        siumai_provider_openai::OpenAiConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_provider_openai::OpenAiProvider::builder(
+                siumai_provider_openai::OpenAiCredential::api_key(api_key),
+            ),
+            siumai_provider_openai::OpenAiProviderBuilder::build,
+        )
     }
 }
+
+#[cfg(feature = "anthropic")]
+impl SiumaiBuilder {
+    /// Build an Anthropic hub directly from environment variables (`ANTHROPIC_API_KEY`, etc.).
+    pub fn anthropic_from_env(
+        self,
+    ) -> Result<
+        Siumai<siumai_provider_anthropic::AnthropicProvider>,
+        siumai_provider_anthropic::AnthropicConfigError,
+    > {
+        siumai_provider_anthropic::AnthropicProvider::from_env().map(Siumai::from_provider)
+    }
+
+    /// Start configuring an Anthropic hub from environment variables.
+    pub fn anthropic_env_builder(
+        self,
+    ) -> Result<
+        SiumaiProviderBuilder<
+            siumai_provider_anthropic::AnthropicProviderBuilder,
+            siumai_provider_anthropic::AnthropicProvider,
+            siumai_provider_anthropic::AnthropicConfigError,
+        >,
+        siumai_provider_anthropic::AnthropicConfigError,
+    > {
+        Ok(SiumaiProviderBuilder::new(
+            siumai_provider_anthropic::AnthropicProviderBuilder::from_env()?,
+            siumai_provider_anthropic::AnthropicProviderBuilder::build,
+        ))
+    }
+
+    /// Start configuring an Anthropic hub with an explicit API key.
+    pub fn anthropic(
+        self,
+        api_key: impl Into<String>,
+    ) -> SiumaiProviderBuilder<
+        siumai_provider_anthropic::AnthropicProviderBuilder,
+        siumai_provider_anthropic::AnthropicProvider,
+        siumai_provider_anthropic::AnthropicConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_provider_anthropic::AnthropicProvider::builder(
+                siumai_provider_anthropic::AnthropicCredential::api_key(api_key),
+            ),
+            siumai_provider_anthropic::AnthropicProviderBuilder::build,
+        )
+    }
+}
+
+#[cfg(feature = "google")]
+impl SiumaiBuilder {
+    /// Build a Google Gemini hub directly from environment variables (`GEMINI_API_KEY` / `GOOGLE_GENERATIVE_AI_API_KEY`).
+    pub fn google_from_env(
+        self,
+    ) -> Result<
+        Siumai<siumai_provider_gemini::GeminiProvider>,
+        siumai_provider_gemini::GeminiConfigError,
+    > {
+        siumai_provider_gemini::GeminiProvider::from_env().map(Siumai::from_provider)
+    }
+
+    /// Start configuring a Google Gemini hub with an explicit API key.
+    pub fn google(
+        self,
+        api_key: impl Into<String>,
+    ) -> SiumaiProviderBuilder<
+        siumai_provider_gemini::GeminiProviderBuilder,
+        siumai_provider_gemini::GeminiProvider,
+        siumai_provider_gemini::GeminiConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_provider_gemini::GeminiProvider::builder(
+                siumai_provider_gemini::GeminiCredential::api_key(api_key),
+            ),
+            siumai_provider_gemini::GeminiProviderBuilder::build,
+        )
+    }
+}
+
+#[cfg(feature = "google-vertex-gemini")]
+impl SiumaiBuilder {
+    /// Build a Google Vertex AI Gemini hub directly from environment variables
+    /// (`GOOGLE_VERTEX_API_KEY` for Express Mode, or `GOOGLE_VERTEX_ACCESS_TOKEN` +
+    /// `GOOGLE_VERTEX_PROJECT`/`GOOGLE_CLOUD_PROJECT` + optional `GOOGLE_VERTEX_LOCATION`).
+    pub fn google_vertex_gemini_from_env(
+        self,
+    ) -> Result<
+        Siumai<siumai_provider_gemini::vertex::VertexGeminiProvider>,
+        siumai_provider_gemini::vertex::VertexGeminiConfigError,
+    > {
+        siumai_provider_gemini::vertex::VertexGeminiProvider::from_env().map(Siumai::from_provider)
+    }
+
+    /// Start configuring a Google Vertex AI Gemini hub from environment variables.
+    pub fn google_vertex_gemini_env_builder(
+        self,
+    ) -> Result<
+        SiumaiProviderBuilder<
+            siumai_provider_gemini::vertex::VertexGeminiProviderBuilder,
+            siumai_provider_gemini::vertex::VertexGeminiProvider,
+            siumai_provider_gemini::vertex::VertexGeminiConfigError,
+        >,
+        siumai_provider_gemini::vertex::VertexGeminiConfigError,
+    > {
+        Ok(SiumaiProviderBuilder::new(
+            siumai_provider_gemini::vertex::VertexGeminiProviderBuilder::from_env()?,
+            siumai_provider_gemini::vertex::VertexGeminiProviderBuilder::build,
+        ))
+    }
+
+    /// Start configuring a Google Vertex AI Gemini hub explicitly.
+    pub fn google_vertex_gemini(
+        self,
+    ) -> SiumaiProviderBuilder<
+        siumai_provider_gemini::vertex::VertexGeminiProviderBuilder,
+        siumai_provider_gemini::vertex::VertexGeminiProvider,
+        siumai_provider_gemini::vertex::VertexGeminiConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_provider_gemini::vertex::VertexGeminiProvider::builder(),
+            siumai_provider_gemini::vertex::VertexGeminiProviderBuilder::build,
+        )
+    }
+}
+
+#[cfg(feature = "aws-bedrock")]
+impl SiumaiBuilder {
+    /// Build an Amazon Bedrock hub directly from AWS environment variables
+    /// (`AWS_REGION`/`AWS_DEFAULT_REGION` plus `AWS_BEARER_TOKEN_BEDROCK` or
+    /// `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` + optional `AWS_SESSION_TOKEN`).
+    pub fn aws_bedrock_from_env(
+        self,
+    ) -> Result<
+        Siumai<siumai_provider_bedrock::BedrockProvider>,
+        siumai_provider_bedrock::BedrockConfigError,
+    > {
+        siumai_provider_bedrock::BedrockProvider::from_env().map(Siumai::from_provider)
+    }
+
+    /// Start configuring an Amazon Bedrock hub from AWS environment variables.
+    pub fn aws_bedrock_env_builder(
+        self,
+    ) -> Result<
+        SiumaiProviderBuilder<
+            siumai_provider_bedrock::BedrockProviderBuilder,
+            siumai_provider_bedrock::BedrockProvider,
+            siumai_provider_bedrock::BedrockConfigError,
+        >,
+        siumai_provider_bedrock::BedrockConfigError,
+    > {
+        Ok(SiumaiProviderBuilder::new(
+            siumai_provider_bedrock::BedrockProviderBuilder::from_env()?,
+            siumai_provider_bedrock::BedrockProviderBuilder::build,
+        ))
+    }
+
+    /// Start configuring an Amazon Bedrock hub explicitly.
+    pub fn aws_bedrock(
+        self,
+    ) -> SiumaiProviderBuilder<
+        siumai_provider_bedrock::BedrockProviderBuilder,
+        siumai_provider_bedrock::BedrockProvider,
+        siumai_provider_bedrock::BedrockConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_provider_bedrock::BedrockProvider::builder(),
+            siumai_provider_bedrock::BedrockProviderBuilder::build,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible custom endpoints and presets
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "openai-compatible")]
+impl SiumaiBuilder {
+    /// Start configuring a custom OpenAI-compatible hub (vLLM, LM Studio, LiteLLM, etc.)
+    /// with automatic instance-scoped replay domain and loopback detection.
+    pub fn openai_compatible(
+        self,
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Result<
+        SiumaiProviderBuilder<
+            siumai_providers_compat::OpenAiCompatibleProviderBuilder,
+            siumai_providers_compat::OpenAiCompatibleProvider,
+            siumai_providers_compat::OpenAiCompatibleConfigError,
+        >,
+        siumai_providers_compat::OpenAiCompatibleConfigError,
+    > {
+        Ok(SiumaiProviderBuilder::new(
+            siumai_providers_compat::OpenAiCompatibleProvider::custom(name, base_url)?,
+            siumai_providers_compat::OpenAiCompatibleProviderBuilder::build,
+        ))
+    }
+}
+
+#[cfg(feature = "ollama")]
+impl SiumaiBuilder {
+    /// Build a local Ollama hub (`http://127.0.0.1:11434/v1`, no API key required).
+    pub fn ollama_local(
+        self,
+    ) -> Result<
+        Siumai<siumai_providers_compat::OllamaProvider>,
+        siumai_providers_compat::presets::PresetConfigError,
+    > {
+        siumai_providers_compat::OllamaProvider::local().map(Siumai::from_provider)
+    }
+
+    /// Build an Ollama hub reading optional `OLLAMA_BASE_URL` / `OLLAMA_HOST` / `OLLAMA_API_KEY`.
+    pub fn ollama_from_env(
+        self,
+    ) -> Result<
+        Siumai<siumai_providers_compat::OllamaProvider>,
+        siumai_providers_compat::presets::PresetConfigError,
+    > {
+        siumai_providers_compat::OllamaProvider::from_env().map(Siumai::from_provider)
+    }
+
+    /// Start configuring an Ollama hub (call `.build()` directly for localhost defaults).
+    pub fn ollama(
+        self,
+    ) -> SiumaiProviderBuilder<
+        siumai_providers_compat::OllamaProviderBuilder,
+        siumai_providers_compat::OllamaProvider,
+        siumai_providers_compat::presets::PresetConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_providers_compat::OllamaProvider::builder(),
+            siumai_providers_compat::OllamaProviderBuilder::build,
+        )
+    }
+}
+
+macro_rules! impl_preset_builder_methods {
+    ($feature:literal, $method:ident, $env_method:ident, $provider:path, $builder:path $(, $local_method:ident)?) => {
+        #[cfg(feature = $feature)]
+        impl SiumaiBuilder {
+            /// Start configuring the provider hub with the preset's builder.
+            pub fn $method(
+                self,
+            ) -> SiumaiProviderBuilder<
+                $builder,
+                $provider,
+                siumai_providers_compat::presets::PresetConfigError,
+            > {
+                SiumaiProviderBuilder::new(<$provider>::builder(), <$builder>::build)
+            }
+
+            /// Build a provider hub from the preset's environment variables.
+            pub fn $env_method(
+                self,
+            ) -> Result<Siumai<$provider>, siumai_providers_compat::presets::PresetConfigError>
+            {
+                <$provider>::from_env().map(Siumai::from_provider)
+            }
+
+            $(
+                /// Build a hub for the default loopback endpoint without authentication.
+                pub fn $local_method(
+                    self,
+                ) -> Result<Siumai<$provider>, siumai_providers_compat::presets::PresetConfigError>
+                {
+                    <$provider>::local().map(Siumai::from_provider)
+                }
+            )?
+        }
+    };
+}
+
+impl_preset_builder_methods!(
+    "openrouter",
+    openrouter,
+    openrouter_from_env,
+    siumai_providers_compat::OpenRouterProvider,
+    siumai_providers_compat::OpenRouterProviderBuilder
+);
+impl_preset_builder_methods!(
+    "azure-openai",
+    azure_openai,
+    azure_openai_from_env,
+    siumai_providers_compat::AzureOpenAiProvider,
+    siumai_providers_compat::AzureOpenAiProviderBuilder
+);
+impl_preset_builder_methods!(
+    "mistral",
+    mistral,
+    mistral_from_env,
+    siumai_providers_compat::MistralProvider,
+    siumai_providers_compat::MistralProviderBuilder
+);
+impl_preset_builder_methods!(
+    "together",
+    together,
+    together_from_env,
+    siumai_providers_compat::TogetherProvider,
+    siumai_providers_compat::TogetherProviderBuilder
+);
+impl_preset_builder_methods!(
+    "fireworks",
+    fireworks,
+    fireworks_from_env,
+    siumai_providers_compat::FireworksProvider,
+    siumai_providers_compat::FireworksProviderBuilder
+);
+impl_preset_builder_methods!(
+    "perplexity",
+    perplexity,
+    perplexity_from_env,
+    siumai_providers_compat::PerplexityProvider,
+    siumai_providers_compat::PerplexityProviderBuilder
+);
+impl_preset_builder_methods!(
+    "cerebras",
+    cerebras,
+    cerebras_from_env,
+    siumai_providers_compat::CerebrasProvider,
+    siumai_providers_compat::CerebrasProviderBuilder
+);
+impl_preset_builder_methods!(
+    "deepinfra",
+    deepinfra,
+    deepinfra_from_env,
+    siumai_providers_compat::DeepInfraProvider,
+    siumai_providers_compat::DeepInfraProviderBuilder
+);
+impl_preset_builder_methods!(
+    "siliconflow",
+    siliconflow,
+    siliconflow_from_env,
+    siumai_providers_compat::SiliconFlowProvider,
+    siumai_providers_compat::SiliconFlowProviderBuilder
+);
+impl_preset_builder_methods!(
+    "nvidia",
+    nvidia,
+    nvidia_from_env,
+    siumai_providers_compat::NvidiaProvider,
+    siumai_providers_compat::NvidiaProviderBuilder
+);
+impl_preset_builder_methods!(
+    "lmstudio",
+    lmstudio,
+    lmstudio_from_env,
+    siumai_providers_compat::LmStudioProvider,
+    siumai_providers_compat::LmStudioProviderBuilder,
+    lmstudio_local
+);
+impl_preset_builder_methods!(
+    "vllm",
+    vllm,
+    vllm_from_env,
+    siumai_providers_compat::VllmProvider,
+    siumai_providers_compat::VllmProviderBuilder,
+    vllm_local
+);
+
+// ---------------------------------------------------------------------------
+// Focused compatible vendors (`*_from_env` + `Siumai::from_provider(...)`)
+// ---------------------------------------------------------------------------
+
+macro_rules! impl_vendor_from_env {
+    ($feature:literal, $env_method:ident, $provider:path, $err:path) => {
+        #[cfg(feature = $feature)]
+        impl SiumaiBuilder {
+            pub fn $env_method(self) -> Result<Siumai<$provider>, $err> {
+                <$provider>::from_env().map(Siumai::from_provider)
+            }
+        }
+    };
+}
+
+impl_vendor_from_env!(
+    "deepseek",
+    deepseek_from_env,
+    siumai_providers_compat::DeepSeekProvider,
+    siumai_providers_compat::DeepSeekConfigError
+);
+impl_vendor_from_env!(
+    "groq",
+    groq_from_env,
+    siumai_providers_compat::GroqProvider,
+    siumai_providers_compat::GroqConfigError
+);
+impl_vendor_from_env!(
+    "xai",
+    xai_from_env,
+    siumai_providers_compat::XaiProvider,
+    siumai_providers_compat::XaiConfigError
+);
+impl_vendor_from_env!(
+    "alibaba",
+    alibaba_from_env,
+    siumai_providers_compat::AlibabaProvider,
+    siumai_providers_compat::AlibabaConfigError
+);
+impl_vendor_from_env!(
+    "moonshotai",
+    moonshotai_from_env,
+    siumai_providers_compat::MoonshotProvider,
+    siumai_providers_compat::MoonshotConfigError
+);
+impl_vendor_from_env!(
+    "volcengine",
+    volcengine_from_env,
+    siumai_providers_compat::VolcengineProvider,
+    siumai_providers_compat::VolcengineConfigError
+);
+impl_vendor_from_env!(
+    "minimax",
+    minimax_from_env,
+    siumai_providers_compat::MinimaxProvider,
+    siumai_providers_compat::MinimaxConfigError
+);
+impl_vendor_from_env!(
+    "cohere",
+    cohere_from_env,
+    siumai_providers_compat::CohereProvider,
+    siumai_providers_compat::CohereConfigError
+);
+
+#[cfg(feature = "cohere")]
+impl SiumaiBuilder {
+    /// Start configuring a Cohere hub with an explicit API key.
+    pub fn cohere(
+        self,
+        api_key: impl Into<String>,
+    ) -> SiumaiProviderBuilder<
+        siumai_providers_compat::CohereProviderBuilder,
+        siumai_providers_compat::CohereProvider,
+        siumai_providers_compat::CohereConfigError,
+    > {
+        SiumaiProviderBuilder::new(
+            siumai_providers_compat::CohereProvider::builder(api_key),
+            siumai_providers_compat::CohereProviderBuilder::build,
+        )
+    }
+}
+
+impl_vendor_from_env!(
+    "deepgram",
+    deepgram_from_env,
+    siumai_providers_compat::DeepgramProvider,
+    siumai_providers_compat::DeepgramConfigError
+);
+impl_vendor_from_env!(
+    "elevenlabs",
+    elevenlabs_from_env,
+    siumai_providers_compat::ElevenLabsProvider,
+    siumai_providers_compat::ElevenLabsConfigError
+);

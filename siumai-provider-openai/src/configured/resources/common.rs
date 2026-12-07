@@ -12,7 +12,8 @@ use siumai_protocol_openai::resources::{
     OpenAiChunkingStrategy, OpenAiFileExpiresAfter, OpenAiMetadata, OpenAiVectorStoreExpiration,
 };
 use siumai_transport::{
-    ReplaySafety, RequestBody, RequestHeaders, RequestPlan, RequestTarget, TransportResponse,
+    ReplaySafety, RequestBody, RequestHeaders, RequestPlan, RequestTarget, TransportByteStream,
+    TransportResponse,
 };
 
 use super::super::http_error;
@@ -21,8 +22,10 @@ use super::super::provider::OpenAiRuntime;
 
 pub(crate) const MAX_RESOURCE_ID_BYTES: usize = 512;
 pub(crate) const MAX_METADATA_ENTRIES: usize = 16;
-pub(crate) const MAX_METADATA_KEY_BYTES: usize = 64;
-pub(crate) const MAX_METADATA_VALUE_BYTES: usize = 512;
+const MAX_METADATA_KEY_CHARS: usize = 64;
+const MAX_METADATA_VALUE_CHARS: usize = 512;
+const MAX_ATTRIBUTE_KEY_BYTES: usize = 64;
+const MAX_ATTRIBUTE_VALUE_BYTES: usize = 512;
 pub(crate) const MAX_FILE_EXPIRATION_SECONDS: u32 = 2_592_000;
 pub(crate) const MIN_FILE_EXPIRATION_SECONDS: u32 = 3_600;
 const MAX_VECTOR_STORE_EXPIRATION_DAYS: u32 = 365;
@@ -169,6 +172,36 @@ impl OpenAiNativeRuntime {
         Ok(OpenAiBinaryContent::new(response.body().to_vec()))
     }
 
+    pub(crate) async fn execute_byte_stream(
+        &self,
+        target: RequestTarget,
+        accept: &'static str,
+        options: CallOptions,
+    ) -> Result<TransportByteStream, Error> {
+        let plan = Self::request_plan(
+            Method::GET,
+            target,
+            RequestBody::Empty,
+            ReplaySafety::SemanticallyIdempotent,
+            accept,
+            OpenAiResourceApiHeaders::Default,
+        )?;
+        let response = self
+            .inner
+            .transport
+            .execute_stream(plan, options)
+            .await
+            .map_err(|error| self.contextualize(error))?;
+        if response.status().is_success() {
+            Ok(response.into_body())
+        } else {
+            Err(self.contextualize(
+                http_error::stream_response_error("OpenAI rejected the resource request", response)
+                    .await,
+            ))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
@@ -180,6 +213,31 @@ impl OpenAiNativeRuntime {
         api_headers: OpenAiResourceApiHeaders,
         options: CallOptions,
     ) -> Result<TransportResponse, Error> {
+        let plan = Self::request_plan(method, target, body, replay_safety, accept, api_headers)?;
+        let response = self
+            .inner
+            .transport
+            .execute(plan, options)
+            .await
+            .map_err(|error| self.contextualize(error))?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(self.contextualize(http_error::response_error(
+                "OpenAI rejected the resource request",
+                response,
+            )))
+        }
+    }
+
+    fn request_plan(
+        method: Method,
+        target: RequestTarget,
+        body: RequestBody,
+        replay_safety: ReplaySafety,
+        accept: &'static str,
+        api_headers: OpenAiResourceApiHeaders,
+    ) -> Result<RequestPlan, Error> {
         let headers = RequestHeaders::new()
             .try_insert(ACCEPT, HeaderValue::from_static(accept))
             .and_then(|headers| match api_headers {
@@ -195,7 +253,7 @@ impl OpenAiNativeRuntime {
                     source,
                 )
             })?;
-        let plan = RequestPlan::new(method, target)
+        RequestPlan::new(method, target)
             .with_headers(headers)
             .with_body(body)
             .with_replay_safety(replay_safety)
@@ -204,21 +262,7 @@ impl OpenAiNativeRuntime {
                     "OpenAI resource request violates the transport contract",
                     source,
                 )
-            })?;
-        let response = self
-            .inner
-            .transport
-            .execute(plan, options)
-            .await
-            .map_err(|error| self.contextualize(error))?;
-        if response.status().is_success() {
-            Ok(response)
-        } else {
-            Err(self.contextualize(http_error::response_error(
-                "OpenAI rejected the resource request",
-                response,
-            )))
-        }
+            })
     }
 
     fn contextualize(&self, error: Error) -> Error {
@@ -337,8 +381,8 @@ pub(crate) fn validate_metadata(metadata: &OpenAiMetadata) -> Result<(), Error> 
     if metadata.len() > MAX_METADATA_ENTRIES
         || metadata.iter().any(|(key, value)| {
             key.is_empty()
-                || key.len() > MAX_METADATA_KEY_BYTES
-                || value.len() > MAX_METADATA_VALUE_BYTES
+                || key.chars().count() > MAX_METADATA_KEY_CHARS
+                || value.chars().count() > MAX_METADATA_VALUE_CHARS
         })
     {
         return Err(invalid_input("OpenAI resource metadata is invalid"));
@@ -350,9 +394,9 @@ pub(crate) fn validate_attributes(attributes: &BTreeMap<String, Value>) -> Resul
     if attributes.len() > MAX_METADATA_ENTRIES
         || attributes.iter().any(|(key, value)| {
             key.is_empty()
-                || key.len() > MAX_METADATA_KEY_BYTES
+                || key.len() > MAX_ATTRIBUTE_KEY_BYTES
                 || match value {
-                    Value::String(value) => value.len() > MAX_METADATA_VALUE_BYTES,
+                    Value::String(value) => value.len() > MAX_ATTRIBUTE_VALUE_BYTES,
                     Value::Bool(_) | Value::Number(_) => false,
                     _ => true,
                 }

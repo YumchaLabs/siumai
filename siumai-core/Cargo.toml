@@ -7,7 +7,6 @@ authors.workspace = true
 description = "Provider-neutral model-family contracts for siumai"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/siumai-core"
 readme = "../README.md"
 keywords = ["llm", "ai"]
@@ -25,13 +24,16 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
-tokio.workspace = true
 bytes.workspace = true
 futures.workspace = true
 async-stream.workspace = true
 tokio-util.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
 
 [features]
 default = []

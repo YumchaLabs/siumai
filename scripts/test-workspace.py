@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run the maintained local Siumai test suites serially."""
+"""Run local Siumai test suites and check facade examples serially."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FAST_PACKAGES = (
     "siumai-core",
     "siumai-runtime",
+    "siumai-macros",
     "siumai-transport",
     "siumai-registry",
     "siumai",
@@ -20,28 +22,34 @@ FAST_PACKAGES = (
 FLAGSHIP_PACKAGES = (
     "siumai-protocol-openai",
     "siumai-provider-openai",
-    "siumai-openai-compatible",
     "siumai-protocol-anthropic",
-    "siumai-anthropic-compatible",
     "siumai-provider-anthropic",
+    "siumai-provider-bedrock",
+    "siumai-protocol-gemini",
+    "siumai-provider-gemini",
+    "siumai-providers-compat",
 )
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run current, no-network Siumai test suites without parallel Cargo jobs."
+        description="Run offline Siumai tests or check facade examples one at a time."
     )
-    parser.add_argument("suite", choices=("fast", "flagship", "full"))
+    parser.add_argument(
+        "suite",
+        choices=("fast", "flagship", "full", "examples"),
+        help="examples checks each facade example with only its Cargo required features",
+    )
     parser.add_argument(
         "--runner",
         choices=("auto", "nextest", "cargo-test"),
         default="auto",
-        help="Rust test runner (default: auto-detect nextest)",
+        help="Rust test runner for fast, flagship, and full (default: auto-detect nextest)",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="print commands without executing them",
+        help="print test or check commands without executing them",
     )
     return parser.parse_args()
 
@@ -136,6 +144,36 @@ def commands_for(args: argparse.Namespace, runner: str) -> list[list[str]]:
     return [workspace_test_command(runner)]
 
 
+def facade_example_commands() -> list[list[str]]:
+    metadata = json.loads(
+        subprocess.check_output(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+            cwd=REPO_ROOT,
+        )
+    )
+    facade = next(package for package in metadata["packages"] if package["name"] == "siumai")
+    commands = []
+    for target in facade["targets"]:
+        if "example" not in target["kind"]:
+            continue
+        command = [
+            "cargo",
+            "check",
+            "-j",
+            "1",
+            "-p",
+            "siumai",
+            "--example",
+            target["name"],
+            "--no-default-features",
+        ]
+        features = target.get("required-features", [])
+        if features:
+            command.extend(("--features", ",".join(features)))
+        commands.append(command)
+    return commands
+
+
 def run_commands(commands: list[list[str]], dry_run: bool) -> int:
     for command in commands:
         print(f"[test-workspace] {subprocess.list2cmdline(command)}", flush=True)
@@ -150,6 +188,9 @@ def run_commands(commands: list[list[str]], dry_run: bool) -> int:
 
 def main() -> int:
     args = parse_args()
+    if args.suite == "examples":
+        print("[test-workspace] suite=examples", flush=True)
+        return run_commands(facade_example_commands(), args.dry_run)
     runner = resolve_runner(args.runner)
     print(f"[test-workspace] suite={args.suite} runner={runner}", flush=True)
     return run_commands(commands_for(args, runner), args.dry_run)
@@ -161,3 +202,5 @@ if __name__ == "__main__":
     except FileNotFoundError as error:
         print(f"[test-workspace] missing executable: {error.filename}", file=sys.stderr)
         raise SystemExit(127) from error
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(error.returncode) from error

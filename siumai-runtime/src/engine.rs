@@ -1,9 +1,8 @@
-pub(crate) mod checkpoint;
 mod completed_step;
 mod model_step;
 mod tool_dispatch;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,21 +10,17 @@ use std::time::Instant;
 use futures::{Stream, stream};
 use siumai_core::{
     CallOptions, Cancellation, ContentPart, Error, ErrorKind, LanguageModel, LanguageRequest,
-    LanguageResponse, Message, MessagePart, MessageRole, ToolResult, Usage,
+    LanguageResponse, Message, MessagePart, MessageRole, ToolChoice, ToolResult, Usage,
 };
 
-use crate::approval::VerifiedApproval;
 use crate::provider_deferred::ProviderDeferredStep;
 use crate::selection::{
     PreparedStepModel, SelectedStepModel, prepare_selected_step_model, select_step_model,
 };
-use crate::snapshot::{
-    PendingProviderStepSnapshot, PendingStepSnapshot, PreparedToolSnapshot, ResumePoint,
-    ResumePointState, SnapshotReason, SnapshotTerminal, ToolExecutionStatus,
-};
+use crate::tool::Delegation;
 use crate::tool::{
-    ApprovalDecider, ApprovalPolicy, PreparedVisibleToolCatalog, ToolSet, VisibleToolCatalogError,
-    VisibleToolCatalogSource, prepare_visible_tool_catalog,
+    ApprovalDecider, PreparedVisibleToolCatalog, ToolSet, VisibleToolCatalogError,
+    prepare_visible_tool_catalog,
 };
 use crate::tool_loop::ToolOutcomePolicy;
 use crate::{
@@ -33,19 +28,14 @@ use crate::{
     RunTimeoutKind, Runtime, StepModelSelector, StepOptions, StepRecord, SuspensionReason,
 };
 
-use self::checkpoint::{
-    CheckpointBoundary, CheckpointControl, EngineCheckpoint, EngineCheckpointPort,
-    EngineCheckpointState, EphemeralCheckpointPort,
-};
 use self::completed_step::{
     CompletedStepContext, CompletedStepPlan, CompletedStepPlanningError, plan_completed_step,
 };
 use self::model_step::{ModelStepContext, ModelStepPoll, ModelStepState};
+pub(crate) use self::tool_dispatch::execution_error_outcome;
 use self::tool_dispatch::{
     IndexedAuthorizedCall, IndexedResult, PendingApprovalCall, ToolDispatchContext,
-    ToolDispatchOutcome, ToolDispatchStop as ExecutionStop,
-    checkpoint_pending_tools as dispatch_checkpoint_pending_tools, dispatch_tools,
-    execution_error_outcome, tool_journal_error,
+    ToolDispatchOutcome, ToolDispatchStop as ExecutionStop, dispatch_tools,
 };
 
 pub(crate) struct StepEngine {
@@ -62,6 +52,7 @@ pub(crate) struct StepEngine {
     projection_policy: ProjectionPolicy,
     tool_handling: ToolHandling,
     budget: RunBudget,
+    delegation: Delegation,
     cancellation: Cancellation,
     target: ModelTarget,
     total_deadline: Instant,
@@ -82,32 +73,7 @@ enum EnginePhase {
     Streaming(Box<ModelStepState>),
     Tools(Box<PendingToolPhase>),
     ReadyForModel,
-    ReadyForSelectedModel(Box<SelectedStepModel>),
-    Paused,
     Terminal,
-}
-
-pub(crate) struct EngineResumeSeed {
-    pub(crate) continuation: LanguageRequest,
-    pub(crate) visible_tools: PreparedVisibleToolCatalog,
-    pub(crate) report: RunReport,
-    pub(crate) resume_point: ResumePoint,
-    pub(crate) verified_approvals: BTreeMap<String, VerifiedApproval>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum EngineResumeError {
-    #[error("selected model changed while resuming a frozen durable step")]
-    SelectedModelTargetChanged {
-        expected: Box<ModelTarget>,
-        actual: Box<ModelTarget>,
-    },
-    #[error("recovery is not permitted for tool call `{call_id}`")]
-    RecoveryNotPermitted { call_id: String },
-    #[error("restored frozen request does not match tool call `{call_id}`")]
-    FrozenRequestMismatch { call_id: String },
-    #[error(transparent)]
-    Runtime(#[from] Error),
 }
 
 impl StepEngine {
@@ -199,14 +165,24 @@ impl StepEngine {
         establishment_failure_as_terminal: bool,
     ) -> Result<Self, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
-        let visible_tools = prepare_visible_tool_catalog(
-            VisibleToolCatalogSource::Caller(std::mem::take(&mut request.tools)),
-            &tools,
-        )
-        .map_err(visible_catalog_error)?;
+        let suppress_tools =
+            options.tools_disabled() || request.tool_choice == Some(ToolChoice::None);
+        let (tools, tool_handling) = if suppress_tools {
+            request.tools.clear();
+            if options.tools_disabled() {
+                request.tool_choice = None;
+            }
+            (ToolSet::default(), ToolHandling::ObserveOnly)
+        } else {
+            (tools, tool_handling)
+        };
+        let visible_tools =
+            prepare_visible_tool_catalog(std::mem::take(&mut request.tools), &tools)
+                .map_err(visible_catalog_error)?;
         request.tools = visible_tools.specs().to_vec();
 
         let budget = runtime.run_budget().clone();
+        let delegation = Delegation::root(budget.max_model_steps(), report.budget().model_steps());
         let cancellation = options.cancellation().child();
         let total_deadline = budget.deadline_from(Instant::now(), options.deadline());
         let call_options = options
@@ -244,6 +220,7 @@ impl StepEngine {
             projection_policy,
             tool_handling,
             budget,
+            delegation,
             cancellation,
             target: target.clone(),
             total_deadline,
@@ -253,7 +230,7 @@ impl StepEngine {
             pending,
         };
 
-        if let Err(error) = engine.report.budget_mut().charge_model_step(&engine.budget) {
+        if let Err(error) = engine.charge_model_step() {
             if establishment_failure_as_terminal {
                 engine.queue_terminal(RunTerminal::BudgetExceeded {
                     error,
@@ -276,103 +253,6 @@ impl StepEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resume(
-        runtime: Runtime,
-        model: Arc<dyn LanguageModel>,
-        tools: ToolSet,
-        step_options: StepOptions,
-        options: CallOptions,
-        outcome_policy: ToolOutcomePolicy,
-        approval_decider: Arc<dyn ApprovalDecider>,
-        model_selector: Option<Arc<dyn StepModelSelector>>,
-        projection_policy: ProjectionPolicy,
-        seed: EngineResumeSeed,
-    ) -> Result<Self, EngineResumeError> {
-        let options = options
-            .resolve_deadline()
-            .map_err(Error::from)
-            .map_err(EngineResumeError::from)?;
-        let EngineResumeSeed {
-            mut continuation,
-            visible_tools,
-            report,
-            resume_point,
-            verified_approvals,
-        } = seed;
-        continuation.messages = report.messages().to_vec();
-        continuation.tools = visible_tools.specs().to_vec();
-
-        let budget = runtime.run_budget().clone();
-        let cancellation = options.cancellation().child();
-        let total_deadline = budget.deadline_from(Instant::now(), options.deadline());
-        let call_options = options
-            .with_cancellation(cancellation.clone())
-            .with_deadline(total_deadline);
-        let target = report.current_target().clone();
-        let mut engine = Self {
-            runtime,
-            model,
-            tools,
-            visible_tools,
-            request: continuation,
-            step_options,
-            call_options,
-            outcome_policy,
-            approval_decider,
-            model_selector,
-            projection_policy,
-            tool_handling: ToolHandling::Execute,
-            budget,
-            cancellation,
-            target,
-            total_deadline,
-            report,
-            step: 0,
-            phase: EnginePhase::Transitioning,
-            pending: VecDeque::new(),
-        };
-
-        match resume_point.into_state() {
-            ResumePointState::AwaitingApprovals(step) | ResumePointState::ReadyToDispatch(step) => {
-                engine.step = step.index();
-                if step.target() != &engine.target {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        "pending durable step targets a different active model",
-                    )
-                    .into());
-                }
-                engine.phase = EnginePhase::Tools(Box::new(
-                    engine.restore_pending_phase(step, verified_approvals)?,
-                ));
-            }
-            ResumePointState::ReadyForModel { next_step, target } => {
-                engine.step = next_step;
-                let selected = engine.select_next_model()?;
-                if selected.target != target {
-                    return Err(EngineResumeError::SelectedModelTargetChanged {
-                        expected: Box::new(target),
-                        actual: Box::new(selected.target),
-                    });
-                }
-                engine.phase = EnginePhase::ReadyForSelectedModel(Box::new(selected));
-            }
-            ResumePointState::AwaitingProvider(_) | ResumePointState::Terminal(_) => {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "durable resume point does not contain locally runnable work",
-                )
-                .into());
-            }
-        }
-        Ok(engine)
-    }
-
-    pub(crate) fn visible_tool_catalog(&self) -> &PreparedVisibleToolCatalog {
-        &self.visible_tools
-    }
-
     pub(crate) fn cancellation(&self) -> &Cancellation {
         &self.cancellation
     }
@@ -384,47 +264,19 @@ impl StepEngine {
     pub(crate) fn into_stream(
         self,
     ) -> impl Stream<Item = Result<RunEvent, Error>> + Send + 'static {
-        stream::unfold(
-            (self, EphemeralCheckpointPort),
-            |(mut engine, mut checkpoint)| async move {
-                let event = match engine.next_event(&mut checkpoint).await {
-                    Ok(event) => event,
-                    Err(error) => match error {},
-                }?;
-                Some((Ok(event), (engine, checkpoint)))
-            },
-        )
+        stream::unfold(self, |mut engine| async move {
+            let event = engine.next_event().await?;
+            Some((Ok(event), engine))
+        })
     }
 
-    pub(crate) async fn drive<P>(&mut self, checkpoint: &mut P) -> Result<(), P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
-        while self.next_event(checkpoint).await?.is_some() {}
-        Ok(())
-    }
-
-    async fn next_event<P>(&mut self, checkpoint: &mut P) -> Result<Option<RunEvent>, P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
+    async fn next_event(&mut self) -> Option<RunEvent> {
         loop {
             if let Some(event) = self.pending.pop_front() {
-                if let RunEvent::Terminal(terminal) = &event
-                    && P::ENABLED
-                {
-                    let control = self
-                        .commit_terminal(checkpoint, terminal_checkpoint(terminal))
-                        .await?;
-                    if control == CheckpointControl::Pause {
-                        self.phase = EnginePhase::Paused;
-                        return Ok(None);
-                    }
-                }
-                return Ok(Some(event));
+                return Some(event);
             }
-            if matches!(self.phase, EnginePhase::Paused | EnginePhase::Terminal) {
-                return Ok(None);
+            if matches!(self.phase, EnginePhase::Terminal) {
+                return None;
             }
             let model_stream_active = matches!(self.phase, EnginePhase::Streaming(_));
             if self.cancellation.is_cancelled() && !model_stream_active {
@@ -444,20 +296,13 @@ impl StepEngine {
                 continue;
             }
             match std::mem::replace(&mut self.phase, EnginePhase::Transitioning) {
-                EnginePhase::Streaming(stream) => {
-                    self.poll_model_stream(*stream, checkpoint).await?
-                }
-                EnginePhase::Tools(prepared) => {
-                    self.execute_prepared_step(*prepared, checkpoint).await?
-                }
+                EnginePhase::Streaming(stream) => self.poll_model_stream(*stream).await,
+                EnginePhase::Tools(prepared) => self.execute_prepared_step(*prepared).await,
                 EnginePhase::ReadyForModel => {
                     self.step = self.step.saturating_add(1);
-                    self.establish_later_step(checkpoint).await?;
+                    self.establish_later_step().await;
                 }
-                EnginePhase::ReadyForSelectedModel(selected) => {
-                    self.establish_selected_step(*selected, checkpoint).await?;
-                }
-                EnginePhase::Paused | EnginePhase::Terminal => return Ok(None),
+                EnginePhase::Terminal => return None,
                 EnginePhase::Transitioning => self.queue_terminal(RunTerminal::Failed {
                     error: Error::new(
                         ErrorKind::Internal,
@@ -468,51 +313,6 @@ impl StepEngine {
                 }),
             }
         }
-    }
-
-    async fn checkpoint_state<P>(
-        &mut self,
-        checkpoint: &mut P,
-        boundary: CheckpointBoundary,
-        state: EngineCheckpointState,
-    ) -> Result<CheckpointControl, P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
-        if !P::ENABLED {
-            return Ok(CheckpointControl::Continue);
-        }
-        checkpoint
-            .commit(EngineCheckpoint::new(
-                boundary,
-                self.continuation(),
-                self.report.clone(),
-                state,
-            ))
-            .await
-    }
-
-    async fn commit_terminal<P>(
-        &mut self,
-        checkpoint: &mut P,
-        terminal: SnapshotTerminal,
-    ) -> Result<CheckpointControl, P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
-        self.checkpoint_state(
-            checkpoint,
-            CheckpointBoundary::Quiescent,
-            EngineCheckpointState::Terminal(terminal),
-        )
-        .await
-    }
-
-    fn continuation(&self) -> LanguageRequest {
-        let mut continuation = self.request.clone();
-        continuation.messages = self.report.messages().to_vec();
-        continuation.tools = self.visible_tools.specs().to_vec();
-        continuation
     }
 
     async fn establish_model_stream(&mut self, first: bool) -> Result<ModelStepState, Error> {
@@ -539,10 +339,7 @@ impl StepEngine {
         .await
     }
 
-    async fn establish_later_step<P>(&mut self, checkpoint: &mut P) -> Result<(), P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
+    async fn establish_later_step(&mut self) {
         let selected = match self.select_next_model() {
             Ok(selected) => selected,
             Err(error) => {
@@ -551,72 +348,28 @@ impl StepEngine {
                     partial: None,
                     report: Box::new(self.report.clone()),
                 });
-                return Ok(());
+                return;
             }
         };
-        self.establish_selected_step(selected, checkpoint).await
-    }
-
-    async fn establish_selected_step<P>(
-        &mut self,
-        selected: SelectedStepModel,
-        checkpoint: &mut P,
-    ) -> Result<(), P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
-        let frozen_target = selected.target.clone();
-        let control = self
-            .checkpoint_state(
-                checkpoint,
-                CheckpointBoundary::Quiescent,
-                EngineCheckpointState::ReadyForModel {
-                    next_step: self.step,
-                    target: frozen_target.clone(),
-                },
-            )
-            .await?;
-        if control == CheckpointControl::Pause {
-            self.phase = EnginePhase::Paused;
-            return Ok(());
-        }
-
         match self.prepare_next_model(selected) {
             Ok(true) => {}
-            Ok(false) => return Ok(()),
+            Ok(false) => return,
             Err(error) => {
                 self.queue_terminal(RunTerminal::Failed {
                     error,
                     partial: None,
                     report: Box::new(self.report.clone()),
                 });
-                return Ok(());
+                return;
             }
         }
-
-        let control = self
-            .checkpoint_state(
-                checkpoint,
-                CheckpointBoundary::Quiescent,
-                EngineCheckpointState::ReadyForModel {
-                    next_step: self.step,
-                    target: frozen_target,
-                },
-            )
-            .await?;
-        if control == CheckpointControl::Pause {
-            self.phase = EnginePhase::Paused;
-            return Ok(());
-        }
-
-        if let Err(error) = self.report.budget_mut().charge_model_step(&self.budget) {
+        if let Err(error) = self.charge_model_step() {
             self.queue_terminal(RunTerminal::BudgetExceeded {
                 error,
                 report: Box::new(self.report.clone()),
             });
-            return Ok(());
+            return;
         }
-
         match self.establish_model_stream(false).await {
             Ok(stream) => {
                 self.pending.push_back(RunEvent::StepStarted {
@@ -627,7 +380,6 @@ impl StepEngine {
             }
             Err(error) => self.queue_handshake_failure(error),
         }
-        Ok(())
     }
 
     fn select_next_model(&self) -> Result<SelectedStepModel, Error> {
@@ -692,123 +444,6 @@ impl StepEngine {
         }
     }
 
-    fn restore_pending_phase(
-        &self,
-        step: PendingStepSnapshot,
-        mut verified_approvals: BTreeMap<String, VerifiedApproval>,
-    ) -> Result<PendingToolPhase, EngineResumeError> {
-        let mut requests = Vec::new();
-        let mut results = step
-            .completed()
-            .iter()
-            .map(|completed| {
-                Ok(IndexedResult {
-                    ordinal: usize::try_from(completed.ordinal()).map_err(|error| {
-                        Error::new(
-                            ErrorKind::LimitExceeded,
-                            "completed tool ordinal cannot be restored on this platform",
-                        )
-                        .with_source(error)
-                    })?,
-                    result: completed.result().clone(),
-                })
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        results.sort_unstable_by_key(|result| result.ordinal);
-        let completed = results
-            .iter()
-            .map(|result| result.ordinal)
-            .collect::<BTreeSet<_>>();
-        let approval_calls = step
-            .pending_approvals()
-            .iter()
-            .map(|approval| approval.call.id())
-            .collect::<BTreeSet<_>>();
-        let mut pending_approvals = Vec::new();
-
-        for prepared in step.prepared() {
-            let ordinal = usize::try_from(prepared.ordinal()).map_err(|error| {
-                Error::new(
-                    ErrorKind::LimitExceeded,
-                    "prepared tool ordinal cannot be restored on this platform",
-                )
-                .with_source(error)
-            })?;
-            if completed.contains(&ordinal) {
-                continue;
-            }
-            if self.report.execution_log().status(prepared.call().id())
-                != Some(ToolExecutionStatus::Prepared)
-            {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "durable pending tool is not in a dispatchable Prepared state",
-                )
-                .into());
-            }
-            let request = self
-                .report
-                .tool_journal()
-                .restore(&self.tools, prepared)
-                .map_err(|error| map_journal_resume_error(prepared.call().id(), error))?;
-            match request.approval_policy() {
-                ApprovalPolicy::NotRequired => {
-                    let call = request
-                        .authorize_not_required()
-                        .map_err(execution_authorization_error)?;
-                    requests.push(IndexedAuthorizedCall { ordinal, call });
-                }
-                ApprovalPolicy::Required => {
-                    if !approval_calls.contains(request.call_id()) {
-                        return Err(EngineResumeError::FrozenRequestMismatch {
-                            call_id: request.call_id().to_string(),
-                        });
-                    }
-                    if let Some(approval) = verified_approvals.remove(request.call_id()) {
-                        pending_approvals.push(PendingApprovalCall {
-                            request: request.clone(),
-                        });
-                        let call = request
-                            .authorize_verified(approval)
-                            .map_err(execution_authorization_error)?;
-                        requests.push(IndexedAuthorizedCall { ordinal, call });
-                    } else {
-                        pending_approvals.push(PendingApprovalCall { request });
-                    }
-                }
-            }
-        }
-        if let Some((call_id, _)) = verified_approvals.into_iter().next() {
-            let _ = call_id;
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "approval was supplied for a non-pending tool call",
-            )
-            .into());
-        }
-
-        Ok(PendingToolPhase {
-            response: step.response().clone(),
-            prepared: step.prepared().to_vec(),
-            requests,
-            results,
-            pending_approvals,
-            provider_pending: self
-                .report
-                .provider_deferred_ledger()
-                .pending_projection(self.target.scope())
-                .map_err(|error| {
-                    EngineResumeError::Runtime(
-                        Error::new(
-                            ErrorKind::InvalidInput,
-                            "provider-deferred ledger could not restore pending state",
-                        )
-                        .with_source(error),
-                    )
-                })?,
-        })
-    }
-
     fn queue_handshake_failure(&mut self, error: Error) {
         match error.kind() {
             ErrorKind::Cancelled => self.queue_terminal(RunTerminal::Cancelled {
@@ -836,14 +471,7 @@ impl StepEngine {
         }
     }
 
-    async fn poll_model_stream<P>(
-        &mut self,
-        state: ModelStepState,
-        checkpoint: &mut P,
-    ) -> Result<(), P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
+    async fn poll_model_stream(&mut self, state: ModelStepState) {
         match state.poll().await {
             ModelStepPoll::Event { event, state } => {
                 self.phase = EnginePhase::Streaming(Box::new(state));
@@ -863,8 +491,8 @@ impl StepEngine {
                         report: Box::new(self.report.clone()),
                     });
                 } else {
-                    self.prepare_completed_response(response, provider_deferred, checkpoint)
-                        .await?;
+                    self.prepare_completed_response(response, provider_deferred)
+                        .await;
                 }
             }
             ModelStepPoll::Failed {
@@ -919,18 +547,13 @@ impl StepEngine {
                 }
             }
         }
-        Ok(())
     }
 
-    async fn prepare_completed_response<P>(
+    async fn prepare_completed_response(
         &mut self,
         response: LanguageResponse,
         provider_deferred: ProviderDeferredStep,
-        checkpoint: &mut P,
-    ) -> Result<(), P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
+    ) {
         let provider_commit =
             match provider_deferred.finish_completed(self.report.provider_deferred_ledger()) {
                 Ok(commit) => commit,
@@ -944,7 +567,7 @@ impl StepEngine {
                         partial: None,
                         report: Box::new(self.report.clone()),
                     });
-                    return Ok(());
+                    return;
                 }
             };
         let plan = match plan_completed_step(
@@ -958,7 +581,6 @@ impl StepEngine {
                 deadline: self.total_deadline,
                 budget_limits: &self.budget,
                 current_budget: self.report.budget(),
-                current_journal: self.report.tool_journal(),
                 outcome_policy: self.outcome_policy,
             },
             response,
@@ -972,7 +594,7 @@ impl StepEngine {
                     error,
                     report: Box::new(self.report.clone()),
                 });
-                return Ok(());
+                return;
             }
             Err(CompletedStepPlanningError::Failed(error)) => {
                 self.queue_terminal(RunTerminal::Failed {
@@ -980,7 +602,7 @@ impl StepEngine {
                     partial: None,
                     report: Box::new(self.report.clone()),
                 });
-                return Ok(());
+                return;
             }
             Err(CompletedStepPlanningError::TimedOut(kind)) => {
                 self.queue_terminal(RunTerminal::TimedOut {
@@ -988,7 +610,7 @@ impl StepEngine {
                     partial: None,
                     report: Box::new(self.report.clone()),
                 });
-                return Ok(());
+                return;
             }
             Err(CompletedStepPlanningError::Cancelled) => {
                 self.queue_terminal(RunTerminal::Cancelled {
@@ -996,17 +618,15 @@ impl StepEngine {
                     partial: None,
                     report: Box::new(self.report.clone()),
                 });
-                return Ok(());
+                return;
             }
         };
         let CompletedStepPlan {
             response,
             assistant_message,
             budget,
-            journal,
             provider_ledger,
-            provider_pending,
-            prepared: prepared_tools,
+            provider_pending_count,
             requests,
             immediate_results,
             pending_approvals,
@@ -1015,9 +635,6 @@ impl StepEngine {
         } = plan;
 
         *self.report.budget_mut() = budget;
-        if let Some(journal) = journal {
-            self.report.replace_tool_journal(journal);
-        }
         self.report
             .replace_provider_deferred_ledger(provider_ledger);
         if let Some(message) = assistant_message {
@@ -1037,7 +654,7 @@ impl StepEngine {
                 reason: RunStopReason::ToolOutcome { call_id, outcome },
                 report: Box::new(self.report.clone()),
             });
-            return Ok(());
+            return;
         }
 
         if requests.is_empty() && pending_approvals.is_empty() {
@@ -1046,11 +663,15 @@ impl StepEngine {
                 .into_iter()
                 .map(|result| result.result)
                 .collect::<Vec<_>>();
-            if !provider_pending.is_empty() {
+            if provider_pending_count > 0 {
                 self.append_tool_results_history(&tool_results);
-                self.suspend_for_provider(response, provider_pending, checkpoint)
-                    .await?;
-                return Ok(());
+                self.queue_terminal(RunTerminal::Suspended {
+                    reason: SuspensionReason::AwaitingProvider {
+                        pending: provider_pending_count,
+                    },
+                    report: Box::new(self.report.clone()),
+                });
+                return;
             }
             self.finish_step(response, tool_results);
             if continued {
@@ -1060,75 +681,41 @@ impl StepEngine {
                     report: Box::new(self.report.clone()),
                 });
             }
+        } else if requests.is_empty() {
+            let call_ids = pending_approvals
+                .iter()
+                .map(|approval| approval.request.call_id().to_string())
+                .collect();
+            self.finish_step(
+                response,
+                immediate_results
+                    .into_iter()
+                    .map(|result| result.result)
+                    .collect(),
+            );
+            self.queue_terminal(RunTerminal::Suspended {
+                reason: SuspensionReason::AwaitingApproval { call_ids },
+                report: Box::new(self.report.clone()),
+            });
         } else {
-            let continuation = self.continuation();
-            let control = dispatch_checkpoint_pending_tools(
-                checkpoint,
-                CheckpointBoundary::Quiescent,
-                self::tool_dispatch::PendingToolsCheckpointContext {
-                    step: self.step,
-                    target: &self.target,
-                    continuation: &continuation,
-                    report: &self.report,
-                    response: &response,
-                    prepared: &prepared_tools,
-                    results: &immediate_results,
-                    pending_approvals: &pending_approvals,
-                    can_progress: !requests.is_empty(),
-                },
-            )
-            .await?;
-            if control == CheckpointControl::Pause {
-                self.phase = EnginePhase::Paused;
-                return Ok(());
-            }
-            if requests.is_empty() {
-                let call_ids = pending_approvals
-                    .iter()
-                    .map(|approval| approval.request.call_id().to_string())
-                    .collect();
-                self.finish_step(
-                    response,
-                    immediate_results
-                        .into_iter()
-                        .map(|result| result.result)
-                        .collect(),
-                );
-                self.queue_terminal(RunTerminal::Suspended {
-                    reason: SuspensionReason::AwaitingApproval { call_ids },
-                    report: Box::new(self.report.clone()),
-                });
-                return Ok(());
-            }
             self.phase = EnginePhase::Tools(Box::new(PendingToolPhase {
                 response,
-                prepared: prepared_tools,
                 requests,
                 results: immediate_results,
                 pending_approvals,
-                provider_pending,
+                provider_pending_count,
             }));
         }
-        Ok(())
     }
 
-    async fn execute_prepared_step<P>(
-        &mut self,
-        prepared: PendingToolPhase,
-        checkpoint: &mut P,
-    ) -> Result<(), P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
+    async fn execute_prepared_step(&mut self, prepared: PendingToolPhase) {
         let PendingToolPhase {
             response,
-            prepared,
             requests,
             results,
             pending_approvals,
-            provider_pending,
+            provider_pending_count,
         } = prepared;
-        let continuation = self.continuation();
         let ToolDispatchOutcome {
             results,
             completed,
@@ -1136,23 +723,18 @@ impl StepEngine {
             stop,
         } = dispatch_tools(
             ToolDispatchContext {
-                step: self.step,
-                target: &self.target,
-                continuation: &continuation,
-                response: &response,
-                prepared: &prepared,
                 report: &mut self.report,
                 budget_limits: &self.budget,
                 cancellation: &self.cancellation,
                 total_deadline: self.total_deadline,
                 outcome_policy: self.outcome_policy,
-                checkpoint,
+                delegation: &self.delegation,
             },
             requests,
             results,
             pending_approvals,
         )
-        .await?;
+        .await;
         for result in completed {
             self.pending.push_back(RunEvent::ToolCompleted {
                 step: self.step,
@@ -1161,26 +743,6 @@ impl StepEngine {
             });
         }
         if stop.is_none() && !pending_approvals.is_empty() {
-            let control = dispatch_checkpoint_pending_tools(
-                checkpoint,
-                CheckpointBoundary::Quiescent,
-                self::tool_dispatch::PendingToolsCheckpointContext {
-                    step: self.step,
-                    target: &self.target,
-                    continuation: &continuation,
-                    report: &self.report,
-                    response: &response,
-                    prepared: &prepared,
-                    results: &results,
-                    pending_approvals: &pending_approvals,
-                    can_progress: false,
-                },
-            )
-            .await?;
-            if control == CheckpointControl::Pause {
-                self.phase = EnginePhase::Paused;
-                return Ok(());
-            }
             let call_ids = pending_approvals
                 .iter()
                 .map(|approval| approval.request.call_id().to_string())
@@ -1193,18 +755,22 @@ impl StepEngine {
                 reason: SuspensionReason::AwaitingApproval { call_ids },
                 report: Box::new(self.report.clone()),
             });
-            return Ok(());
+            return;
         }
 
         let tool_results = results
             .iter()
             .map(|result| result.result.clone())
             .collect::<Vec<_>>();
-        if stop.is_none() && !provider_pending.is_empty() {
+        if stop.is_none() && provider_pending_count > 0 {
             self.append_tool_results_history(&tool_results);
-            self.suspend_for_provider(response, provider_pending, checkpoint)
-                .await?;
-            return Ok(());
+            self.queue_terminal(RunTerminal::Suspended {
+                reason: SuspensionReason::AwaitingProvider {
+                    pending: provider_pending_count,
+                },
+                report: Box::new(self.report.clone()),
+            });
+            return;
         }
         self.finish_step(response, tool_results);
 
@@ -1250,12 +816,16 @@ impl StepEngine {
                 });
             }
         }
-        Ok(())
     }
 
     fn settle_model_usage(&mut self, usage: Usage) -> Result<(), crate::BudgetError> {
         self.report.accumulate_usage(&usage);
         self.report.budget_mut().charge_usage(&usage, &self.budget)
+    }
+
+    fn charge_model_step(&mut self) -> Result<(), crate::BudgetError> {
+        self.delegation.budget.charge_step()?;
+        self.report.budget_mut().charge_model_step(&self.budget)
     }
 
     fn finish_step(&mut self, response: LanguageResponse, results: Vec<ToolResult>) {
@@ -1278,42 +848,6 @@ impl StepEngine {
                     .map(MessagePart::from),
             ));
         }
-    }
-
-    async fn suspend_for_provider<P>(
-        &mut self,
-        response: LanguageResponse,
-        provider_state: Vec<crate::snapshot::ProviderStateSnapshot>,
-        checkpoint: &mut P,
-    ) -> Result<(), P::Error>
-    where
-        P: EngineCheckpointPort,
-    {
-        let pending_count = provider_state.len();
-        let pending = PendingProviderStepSnapshot::new(
-            self.step,
-            self.target.clone(),
-            response,
-            provider_state,
-        );
-        let control = self
-            .checkpoint_state(
-                checkpoint,
-                CheckpointBoundary::Quiescent,
-                EngineCheckpointState::AwaitingProvider(pending),
-            )
-            .await?;
-        if control == CheckpointControl::Pause {
-            self.phase = EnginePhase::Paused;
-            return Ok(());
-        }
-        self.queue_terminal(RunTerminal::Suspended {
-            reason: SuspensionReason::AwaitingProvider {
-                pending: pending_count,
-            },
-            report: Box::new(self.report.clone()),
-        });
-        Ok(())
     }
 
     fn queue_terminal(&mut self, mut terminal: RunTerminal) {
@@ -1343,11 +877,10 @@ impl StepEngine {
 
 struct PendingToolPhase {
     response: LanguageResponse,
-    prepared: Vec<PreparedToolSnapshot>,
     requests: Vec<IndexedAuthorizedCall>,
     results: Vec<IndexedResult>,
     pending_approvals: Vec<PendingApprovalCall>,
-    provider_pending: Vec<crate::snapshot::ProviderStateSnapshot>,
+    provider_pending_count: usize,
 }
 
 enum WaitResult<T> {
@@ -1375,70 +908,10 @@ where
     }
 }
 
-fn terminal_checkpoint(terminal: &RunTerminal) -> SnapshotTerminal {
-    let reason = |code| SnapshotReason::runtime_code(code);
-    match terminal {
-        RunTerminal::Completed { .. } => SnapshotTerminal::completed(None),
-        RunTerminal::Stopped { .. } => SnapshotTerminal::completed(Some(reason("runtime_stopped"))),
-        RunTerminal::Suspended { .. } => {
-            SnapshotTerminal::failed(reason("unexpected_runtime_suspension"), None)
-        }
-        RunTerminal::BudgetExceeded { .. } => {
-            SnapshotTerminal::exhausted(reason("runtime_budget_exhausted"), None)
-        }
-        RunTerminal::TimedOut { partial, .. } => {
-            SnapshotTerminal::exhausted(reason("runtime_timed_out"), partial.clone())
-        }
-        RunTerminal::Indeterminate { .. } => {
-            SnapshotTerminal::indeterminate(reason("runtime_indeterminate"))
-        }
-        RunTerminal::HistoryProjectionRejected { .. } => {
-            SnapshotTerminal::failed(reason("history_projection_rejected"), None)
-        }
-        RunTerminal::ResumeConflict { .. } => {
-            SnapshotTerminal::failed(reason("runtime_resume_conflict"), None)
-        }
-        RunTerminal::Failed { partial, .. } => {
-            SnapshotTerminal::failed(reason("runtime_failed"), partial.clone())
-        }
-        RunTerminal::Cancelled { partial, .. } => {
-            SnapshotTerminal::cancelled(reason("runtime_cancelled"), partial.clone())
-        }
-    }
-}
-
 fn visible_catalog_error(error: VisibleToolCatalogError) -> Error {
     Error::new(
         ErrorKind::InvalidInput,
         "model-visible tool catalog is incompatible with trusted local bindings",
-    )
-    .with_source(error)
-}
-
-fn map_journal_resume_error(
-    call_id: &str,
-    error: crate::tool::ToolJournalError,
-) -> EngineResumeError {
-    match error {
-        crate::tool::ToolJournalError::RecoveryNotPermitted => {
-            EngineResumeError::RecoveryNotPermitted {
-                call_id: call_id.to_string(),
-            }
-        }
-        crate::tool::ToolJournalError::FrozenWorkMismatch
-        | crate::tool::ToolJournalError::InvalidRestoredRequest => {
-            EngineResumeError::FrozenRequestMismatch {
-                call_id: call_id.to_string(),
-            }
-        }
-        error => EngineResumeError::Runtime(tool_journal_error(error)),
-    }
-}
-
-fn execution_authorization_error(error: impl std::error::Error + Send + Sync + 'static) -> Error {
-    Error::new(
-        ErrorKind::Internal,
-        "tool execution authorization invariant failed",
     )
     .with_source(error)
 }

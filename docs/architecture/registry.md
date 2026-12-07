@@ -1,7 +1,7 @@
 # Registry Contract
 
 - Status: Current repository contract
-- Updated: 2026-08-19
+- Updated: 2026-12-06
 - Owner: `siumai-registry`
 - Related decisions: `docs/adr/0013-provider-identity-and-family-registration.md`,
   `docs/adr/0020-typed-siumai-provider-hub.md`
@@ -20,7 +20,10 @@ protocol to the whole provider or making mutable model advice part of execution.
 A registration contains at most one binding per family. Providers with multiple API modes for the
 same family expose mode-specific registrations; the facade's `ProviderRegistrationSource` selects
 only the provider's documented ergonomic default, and the host may register alternate modes under
-separate route IDs.
+separate route IDs. A Vertex Gemini Standard registration supplies language, embedding, and
+image bindings. An Express registration supplies language. Both can be registered with
+`RegistryBuilderExt::register_provider`. See the
+[Vertex Gemini guide](../providers/google-vertex-gemini.md#families-and-support-evidence).
 
 The facade adapter is fallible because a provider may be validly configured only for native
 resources or jobs. In that case it returns `NoPortableFamilyRegistration`; Registry never stores an
@@ -48,10 +51,19 @@ it does not become a hidden provider store behind the facade.
 Callers resolve a route once and pass the returned family trait object to the same root facade module
 used by a concrete model:
 
-```rust,ignore
-let model = registry.language_model("primary:gpt-5.6")?;
-let response = siumai::language::generate(model.as_ref(), "Summarize the request").await?;
+```rust,no_run
+use siumai::prelude::*;
+
+async fn summarize(registry: &Registry) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let model = registry.language_model("primary:gpt-5")?;
+    let response = language::generate(model.as_ref(), "Summarize the request").await?;
+    Ok(response.output_text())
+}
 ```
+
+With `runtime`, the same shared model can be passed directly to `generate_text(model)` or
+`stream_text(model)`. Typed clients and routed trait objects also work with the other families'
+fluent facades, including the `embed_text` and `embed_many` async helpers.
 
 The facade call borrows that exact live handle. Typed provider options therefore validate against
 the canonical route and configured-instance identity before dispatch, and route-aware facade errors
@@ -86,12 +98,13 @@ This separation keeps support evidence useful without allowing stale catalogs to
 future model or mutate explicit provider options. Rebuilding an immutable Registry snapshot remains
 the host's mechanism for changing routes after its own policy changes.
 
-Applications that need model-call decoration can implement the relevant family trait on an
-ordinary host-owned wrapper. Such a wrapper must delegate the complete `ModelDescriptor` unchanged
-and forward `route_id()` so exact-target provider options, runtime route defaults, and error
-attribution continue to select the configured route. Registry does not install or order those
-wrappers. The removed execution-decoration surface was not replaced with a middleware framework,
-fallback/cache engine, transport hook, raw client/custom-fetch seam, or OpenTelemetry integration.
+Applications can wrap a resolved language model with `wrap_shared_language_model(model)` and attach
+layers such as `CacheMiddleware`, `TelemetryMiddleware`, or `TracingMiddleware`. This wrapper
+retains the descriptor and canonical route. A host-owned wrapper for any family must delegate
+both the complete `ModelDescriptor` and `route_id()` to preserve exact-target provider options,
+runtime route defaults, and error attribution. The application chooses and orders the layers once
+it has resolved the model. See the
+[Registry and middleware example](../../siumai/examples/registry_and_builder.rs).
 
 ## Non-goals
 

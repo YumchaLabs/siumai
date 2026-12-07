@@ -1,0 +1,48 @@
+# Install a minimal Rust toolchain for Siumai CI.
+# Supports `stable`, `nightly`, or an explicit toolchain version (such as the workspace MSRV).
+
+name: Install Rust
+description: Install a minimal Rust toolchain with optional components and target.
+
+inputs:
+  channel:
+    description: "`stable`, `nightly`, or an explicit version such as `1.95`."
+    required: false
+    default: stable
+  components:
+    description: Comma-separated rustup components to install (for example `rustfmt,clippy`).
+    required: false
+    default: ""
+  target:
+    description: Optional additional rustup target triple to install.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        COMPONENTS: ${{ inputs.components }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        args=(toolchain install "$CHANNEL" --no-self-update --profile=minimal)
+        if [ -n "$COMPONENTS" ]; then
+          IFS=',' read -ra component_list <<< "$COMPONENTS"
+          for component in "${component_list[@]}"; do
+            component="${component// /}"
+            if [ -n "$component" ]; then
+              args+=(--component "$component")
+            fi
+          done
+        fi
+        rustup "${args[@]}"
+        if [ -n "$TARGET" ]; then
+          rustup target add "$TARGET" --toolchain "$CHANNEL"
+        fi
+        rustup override set "$CHANNEL"
+        rustc -Vv
+        cargo -V

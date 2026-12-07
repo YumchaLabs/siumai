@@ -51,7 +51,7 @@ impl fmt::Debug for ToolBinding {
         formatter
             .debug_struct("ToolBinding")
             .field("identity", &self.inner.identity)
-            .field("revision", &self.inner.revision)
+            .field("revision_bytes", &self.inner.revision.len())
             .field("effect", &self.inner.effect)
             .field("concurrency", &self.inner.concurrency)
             .field("approval_policy", &self.inner.approval_policy)
@@ -123,6 +123,21 @@ impl ToolBinding {
             self.inner.recovery_policy,
             self.inner.idempotency_key_provider.clone(),
         )
+    }
+
+    pub(crate) fn with_revision(self, revision: String) -> Result<Self, ToolBindingConfigError> {
+        let revision = validate_revision(revision)?;
+        Ok(Self::from_parts(
+            self.inner.spec.clone(),
+            revision,
+            Arc::clone(&self.inner.validator),
+            Arc::clone(&self.inner.executor),
+            self.inner.effect,
+            self.inner.concurrency,
+            self.inner.approval_policy,
+            self.inner.recovery_policy,
+            self.inner.idempotency_key_provider.clone(),
+        ))
     }
 
     pub fn with_concurrency(self, concurrency: ToolConcurrency) -> Self {
@@ -362,22 +377,12 @@ impl fmt::Display for CatalogFingerprint {
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedVisibleToolCatalog {
     specs: Arc<[ToolSpec]>,
-    fingerprint: CatalogFingerprint,
 }
 
 impl PreparedVisibleToolCatalog {
     pub(crate) fn specs(&self) -> &[ToolSpec] {
         &self.specs
     }
-
-    pub(crate) fn fingerprint(&self) -> &CatalogFingerprint {
-        &self.fingerprint
-    }
-}
-
-pub(crate) enum VisibleToolCatalogSource {
-    Caller(Vec<ToolSpec>),
-    Canonical(Vec<ToolSpec>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -386,8 +391,6 @@ pub(crate) enum VisibleToolCatalogError {
     DuplicateName { name: String },
     #[error("model-visible tool `{name}` conflicts with a trusted local binding")]
     TrustedBindingCollision { name: String },
-    #[error("restored model-visible tool catalog does not contain the exact local binding suffix")]
-    LocalCatalogMismatch,
 }
 
 #[derive(Debug)]
@@ -449,10 +452,6 @@ impl ToolSet {
         &self.inner.fingerprint
     }
 
-    fn fingerprint_visible_catalog(&self, specs: &[ToolSpec]) -> CatalogFingerprint {
-        catalog_fingerprint(specs, self.inner.bindings.values())
-    }
-
     /// Resolve a validated local call and freeze the exact selected binding.
     pub fn resolve(&self, call: ToolCall) -> Result<ToolExecutionRequest, ToolExecutionError> {
         self.resolve_binding(call, None)
@@ -505,6 +504,10 @@ pub struct ToolSetBuilder {
 }
 
 impl ToolSetBuilder {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.bindings.keys().map(String::as_str)
+    }
+
     pub fn insert(&mut self, binding: ToolBinding) -> Result<&mut Self, ToolSetBuildError> {
         let name = binding.name().to_string();
         match self.bindings.entry(name) {
@@ -542,16 +545,22 @@ impl ToolSetBuilder {
 }
 
 pub(crate) fn prepare_visible_tool_catalog(
-    source: VisibleToolCatalogSource,
+    mut specs: Vec<ToolSpec>,
     tools: &ToolSet,
 ) -> Result<PreparedVisibleToolCatalog, VisibleToolCatalogError> {
-    let (mut specs, restored) = match source {
-        VisibleToolCatalogSource::Caller(specs) => (specs, false),
-        VisibleToolCatalogSource::Canonical(specs) => (specs, true),
-    };
+    validate_visible_tool_catalog(&specs, tools)?;
+    specs.extend_from_slice(tools.specs());
+    Ok(PreparedVisibleToolCatalog {
+        specs: specs.into(),
+    })
+}
 
+pub(crate) fn validate_visible_tool_catalog(
+    specs: &[ToolSpec],
+    tools: &ToolSet,
+) -> Result<(), VisibleToolCatalogError> {
     let mut names = BTreeSet::new();
-    for spec in &specs {
+    for spec in specs {
         if !names.insert(spec.name()) {
             return Err(VisibleToolCatalogError::DuplicateName {
                 name: spec.name().to_owned(),
@@ -559,27 +568,14 @@ pub(crate) fn prepare_visible_tool_catalog(
         }
     }
 
-    if restored {
-        if !specs.ends_with(tools.specs()) {
-            return Err(VisibleToolCatalogError::LocalCatalogMismatch);
+    for spec in specs {
+        if tools.get(spec.name()).is_some() {
+            return Err(VisibleToolCatalogError::TrustedBindingCollision {
+                name: spec.name().to_owned(),
+            });
         }
-    } else {
-        for spec in tools.specs() {
-            if names.contains(spec.name()) {
-                return Err(VisibleToolCatalogError::TrustedBindingCollision {
-                    name: spec.name().to_owned(),
-                });
-            }
-        }
-        drop(names);
-        specs.extend_from_slice(tools.specs());
     }
-
-    let fingerprint = tools.fingerprint_visible_catalog(&specs);
-    Ok(PreparedVisibleToolCatalog {
-        specs: specs.into(),
-        fingerprint,
-    })
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

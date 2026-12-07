@@ -8,7 +8,7 @@ use siumai_core::{
     LanguageStream,
 };
 
-use crate::call::validate_request;
+use crate::call::{validate_request, validate_tool_suppression};
 use crate::{Runtime, StepOptions};
 
 /// One validated call against one already-selected language model.
@@ -45,6 +45,7 @@ where
             .runtime
             .prepare_options(self.model, self.step_options, options)
             .map_err(LanguageCallError::from)?;
+        validate_tool_suppression(self.model, &options)?;
         self.model.generate(request, options).await
     }
 
@@ -56,12 +57,10 @@ where
     ) -> Result<LanguageStream, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
         validate_request(&request)?;
-        self.model
-            .stream(
-                request,
-                self.runtime
-                    .prepare_options(self.model, self.step_options, options)?,
-            )
-            .await
+        let options = self
+            .runtime
+            .prepare_options(self.model, self.step_options, options)?;
+        validate_tool_suppression(self.model, &options)?;
+        self.model.stream(request, options).await
     }
 }

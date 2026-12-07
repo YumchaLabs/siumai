@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{
     Error, ModelId, ResponseMetadata, TranscriptSegment, TranscriptionRequest,
@@ -69,11 +69,69 @@ impl Default for TranscriptionConfig {
     }
 }
 
+/// Additional data to include with a JSON transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscriptionInclude {
+    Logprobs,
+}
+
+/// Controls how the Transcriptions API chunks audio.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TranscriptionChunkingStrategy {
+    Auto,
+    ServerVad {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prefix_padding_ms: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        silence_duration_ms: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        threshold: Option<f64>,
+    },
+}
+
+/// Pair a speaker label with its audio data URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptionSpeakerReference {
+    pub name: String,
+    pub audio_data_url: String,
+}
+
+impl std::fmt::Debug for TranscriptionSpeakerReference {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TranscriptionSpeakerReference")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Additional native fields for the final-result transcription endpoint.
+#[derive(Clone, Copy, Default)]
+pub struct TranscriptionExtras<'a> {
+    pub include: &'a [TranscriptionInclude],
+    pub chunking_strategy: Option<TranscriptionChunkingStrategy>,
+    pub known_speakers: &'a [TranscriptionSpeakerReference],
+    pub keywords: &'a [String],
+    pub languages: &'a [String],
+}
+
 /// One textual multipart field produced by the protocol codec.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TranscriptionFormField {
     name: &'static str,
     value: String,
+}
+
+impl std::fmt::Debug for TranscriptionFormField {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TranscriptionFormField")
+            .field("name", &self.name)
+            .field("value_bytes", &self.value.len())
+            .finish()
+    }
 }
 
 impl TranscriptionFormField {
@@ -83,6 +141,11 @@ impl TranscriptionFormField {
 
     pub fn value(&self) -> &str {
         &self.value
+    }
+
+    /// Consume the field for multipart assembly without copying its value.
+    pub fn into_parts(self) -> (&'static str, String) {
+        (self.name, self.value)
     }
 }
 
@@ -97,7 +160,12 @@ pub fn encode_transcription_fields(
         field("response_format", config.response_format.as_wire()),
     ];
     if let Some(language) = request.language() {
-        fields.push(field("language", language));
+        let name = if model.as_str() == "gpt-transcribe" {
+            "languages[]"
+        } else {
+            "language"
+        };
+        fields.push(field(name, language));
     }
     if let Some(prompt) = request.prompt() {
         fields.push(field("prompt", prompt));
@@ -112,6 +180,87 @@ pub fn encode_transcription_fields(
         )
     }));
     fields
+}
+
+/// Encode multipart fields for a final-result transcription with native options.
+pub fn encode_transcription_fields_with_extras(
+    request: &TranscriptionRequest,
+    model: &ModelId,
+    config: &TranscriptionConfig,
+    extras: TranscriptionExtras<'_>,
+) -> Result<Vec<TranscriptionFormField>, Error> {
+    if model.as_str() == "gpt-transcribe"
+        && request.language().is_some()
+        && !extras.languages.is_empty()
+    {
+        return Err(Error::invalid_input(
+            "portable language conflicts with OpenAI languages",
+        ));
+    }
+    let mut fields = encode_transcription_fields(request, model, config);
+    for include in extras.include {
+        match include {
+            TranscriptionInclude::Logprobs => fields.push(field("include[]", "logprobs")),
+        }
+    }
+    if let Some(strategy) = extras.chunking_strategy {
+        match strategy {
+            TranscriptionChunkingStrategy::Auto => fields.push(field("chunking_strategy", "auto")),
+            TranscriptionChunkingStrategy::ServerVad {
+                prefix_padding_ms,
+                silence_duration_ms,
+                threshold,
+            } => {
+                if threshold.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
+                    return Err(Error::invalid_input(
+                        "OpenAI transcription VAD threshold must be between 0 and 1",
+                    ));
+                }
+                fields.push(field("chunking_strategy[type]", "server_vad"));
+                for (name, value) in [
+                    (
+                        "chunking_strategy[prefix_padding_ms]",
+                        prefix_padding_ms.map(|value| value.to_string()),
+                    ),
+                    (
+                        "chunking_strategy[silence_duration_ms]",
+                        silence_duration_ms.map(|value| value.to_string()),
+                    ),
+                    (
+                        "chunking_strategy[threshold]",
+                        threshold.map(|value| value.to_string()),
+                    ),
+                ] {
+                    if let Some(value) = value {
+                        fields.push(field(name, value));
+                    }
+                }
+            }
+        }
+    }
+    fields.extend(encode_known_speaker_fields(extras.known_speakers));
+    for keyword in extras.keywords {
+        fields.push(field("keywords[]", keyword.as_str()));
+    }
+    for language in extras.languages {
+        fields.push(field("languages[]", language.as_str()));
+    }
+    Ok(fields)
+}
+
+/// Encode paired names and audio data URLs for validated known speakers.
+pub fn encode_known_speaker_fields(
+    speakers: &[TranscriptionSpeakerReference],
+) -> impl Iterator<Item = TranscriptionFormField> + '_ {
+    speakers.iter().flat_map(|speaker| {
+        [
+            field("known_speaker_names[]", speaker.name.as_str()),
+            field(
+                "known_speaker_references[]",
+                speaker.audio_data_url.as_str(),
+            ),
+        ]
+    })
 }
 
 /// Decode JSON, verbose JSON, or diarized JSON into the portable contract.
@@ -167,6 +316,34 @@ pub fn decode_transcription_response(
     if !speakers.is_empty() {
         provider.insert("speakers".to_string(), Value::Array(speakers));
     }
+    if let Some(logprobs) = response.logprobs {
+        provider.insert("logprobs".to_string(), Value::Array(logprobs));
+    }
+    let mut language = response.language;
+    if let Some(languages) = response.languages {
+        for detected in &languages {
+            if detected.code.trim().is_empty()
+                || detected.code.len() > 128
+                || detected.code.chars().any(char::is_control)
+            {
+                return Err(Error::protocol_violation(
+                    "OpenAI transcription response contains an invalid language code",
+                ));
+            }
+        }
+        if languages.len() == 1 && language.is_none() {
+            language = languages.first().map(|detected| detected.code.clone());
+        }
+        provider.insert(
+            "languages".to_string(),
+            Value::Array(
+                languages
+                    .into_iter()
+                    .map(|detected| serde_json::json!({"code": detected.code}))
+                    .collect(),
+            ),
+        );
+    }
     let usage = response.usage.unwrap_or_default();
     if let Some(seconds) = usage.seconds {
         if !seconds.is_finite() || seconds < 0.0 {
@@ -178,7 +355,7 @@ pub fn decode_transcription_response(
     }
     let decoded = TranscriptionResponse {
         text: response.text,
-        language: response.language,
+        language,
         confidence: None,
         duration_seconds: response.duration,
         segments,
@@ -205,11 +382,15 @@ fn field(name: &'static str, value: impl Into<String>) -> TranscriptionFormField
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TranscriptionResponseWire {
     text: String,
     #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
+    languages: Option<Vec<TranscriptionLanguageWire>>,
+    #[serde(default)]
+    logprobs: Option<Vec<Value>>,
     #[serde(default)]
     duration: Option<f64>,
     #[serde(default)]
@@ -218,6 +399,11 @@ struct TranscriptionResponseWire {
     words: Vec<TranscriptionWordWire>,
     #[serde(default)]
     usage: Option<TranscriptionUsageWire>,
+}
+
+#[derive(Deserialize)]
+struct TranscriptionLanguageWire {
+    code: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -280,6 +466,96 @@ mod tests {
                 .iter()
                 .any(|field| { field.name() == "prompt" && field.value() == "Siumai" })
         );
+    }
+
+    #[test]
+    fn transcription_extras_encode_nested_and_array_multipart_fields() {
+        let request = TranscriptionRequest::new(vec![1_u8], "audio/wav").unwrap();
+        let model = ModelId::new("fixture-transcribe").unwrap();
+        let speaker = TranscriptionSpeakerReference {
+            name: "fixture-speaker".into(),
+            audio_data_url: "data:audio/wav;base64,QUJDRA==".into(),
+        };
+        let extras = TranscriptionExtras {
+            include: &[TranscriptionInclude::Logprobs],
+            chunking_strategy: Some(TranscriptionChunkingStrategy::ServerVad {
+                prefix_padding_ms: Some(300),
+                silence_duration_ms: Some(200),
+                threshold: Some(0.5),
+            }),
+            known_speakers: std::slice::from_ref(&speaker),
+            keywords: &["Siumai".into(), "Rust".into()],
+            languages: &["en".into(), "ja".into()],
+        };
+        let config = TranscriptionConfig::default();
+        let fields =
+            encode_transcription_fields_with_extras(&request, &model, &config, extras).unwrap();
+        let values: Vec<_> = fields
+            .iter()
+            .map(|field| (field.name(), field.value()))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("model", "fixture-transcribe"),
+                ("response_format", "json"),
+                ("include[]", "logprobs"),
+                ("chunking_strategy[type]", "server_vad"),
+                ("chunking_strategy[prefix_padding_ms]", "300"),
+                ("chunking_strategy[silence_duration_ms]", "200"),
+                ("chunking_strategy[threshold]", "0.5"),
+                ("known_speaker_names[]", "fixture-speaker"),
+                (
+                    "known_speaker_references[]",
+                    "data:audio/wav;base64,QUJDRA=="
+                ),
+                ("keywords[]", "Siumai"),
+                ("keywords[]", "Rust"),
+                ("languages[]", "en"),
+                ("languages[]", "ja"),
+            ]
+        );
+        let diagnostic = format!("{fields:?} {speaker:?}");
+        assert!(!diagnostic.contains("QUJDRA=="));
+        assert!(!diagnostic.contains("fixture-speaker"));
+        let auto = encode_transcription_fields_with_extras(
+            &request,
+            &model,
+            &config,
+            TranscriptionExtras {
+                chunking_strategy: Some(TranscriptionChunkingStrategy::Auto),
+                ..TranscriptionExtras::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(auto.last().unwrap().name(), "chunking_strategy");
+        assert_eq!(auto.last().unwrap().value(), "auto");
+    }
+
+    #[test]
+    fn transcription_decodes_native_language_and_logprob_metadata() {
+        let response = decode_transcription_response(
+            br#"{"text":"hello","languages":[{"code":"en"}],"logprobs":[{"token":"hello","bytes":[104,101,108,108,111],"logprob":-0.25}]}"#,
+            &ModelId::new("fixture-transcribe").unwrap(),
+        ).unwrap();
+        assert_eq!(response.language.as_deref(), Some("en"));
+        assert_eq!(
+            response.provider["languages"],
+            serde_json::json!([{"code": "en"}])
+        );
+        assert_eq!(
+            response.provider["logprobs"],
+            serde_json::json!([
+                {"token": "hello", "bytes": [104,101,108,108,111], "logprob": -0.25}
+            ])
+        );
+        let multilingual = decode_transcription_response(
+            br#"{"text":"hello","languages":[{"code":"en"},{"code":"ja"}]}"#,
+            &ModelId::new("gpt-transcribe").unwrap(),
+        )
+        .unwrap();
+        assert!(multilingual.language.is_none());
+        assert_eq!(multilingual.provider["languages"][1]["code"], "ja");
     }
 
     #[test]

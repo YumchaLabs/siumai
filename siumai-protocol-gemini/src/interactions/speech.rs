@@ -1,4 +1,4 @@
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 use siumai_core::{
     ContentPart, Error, ErrorKind, MediaData, ModelId, ProviderScope, SpeechResponse,
 };
@@ -11,16 +11,33 @@ pub const V1BETA_SPEECH_TARGET: &str = "v1beta/interactions";
 const DEFAULT_SAMPLE_RATE_HZ: u32 = 24_000;
 
 /// Checked single-speaker configuration for the portable buffered speech adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InteractionSpeechConfig {
     voice: String,
+    style: Option<String>,
+}
+
+impl std::fmt::Debug for InteractionSpeechConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InteractionSpeechConfig")
+            .finish_non_exhaustive()
+    }
 }
 
 impl InteractionSpeechConfig {
     pub fn new(voice: impl Into<String>) -> Result<Self, Error> {
         let voice = voice.into();
         validate_text(&voice, 256, "Gemini speech voice is invalid")?;
-        Ok(Self { voice })
+        Ok(Self { voice, style: None })
+    }
+
+    /// Give the current speech turn a sustained style instruction.
+    pub fn with_style(mut self, style: impl Into<String>) -> Result<Self, Error> {
+        let style = style.into();
+        validate_text(&style, 4096, "Gemini speech style is invalid")?;
+        self.style = Some(style);
+        Ok(self)
     }
 
     pub fn voice(&self) -> &str {
@@ -28,7 +45,7 @@ impl InteractionSpeechConfig {
     }
 }
 
-/// Encode one current v1beta Interactions buffered TTS request.
+/// Encode one v1beta Interactions request using the preview TTS text-input contract.
 pub fn encode_speech_request(
     model: &ModelId,
     text: &str,
@@ -36,21 +53,57 @@ pub fn encode_speech_request(
 ) -> Result<Value, Error> {
     validate_text(text, 1024 * 1024, "Gemini speech text is invalid")?;
 
-    let mut speech = Map::new();
-    speech.insert(
-        "voice".to_string(),
-        Value::String(config.voice().to_string()),
-    );
-
-    Ok(serde_json::json!({
+    if config.style.is_some() {
+        return Err(Error::unsupported(
+            "Gemini preview TTS does not support speech turn style",
+        ));
+    }
+    Ok(json!({
         "model": model.as_str(),
+        "store": false,
         "input": text,
         "response_format": {
             "type": "audio"
         },
         "generation_config": {
-            "speech_config": [Value::Object(speech)]
+            "speech_config": [{"voice": config.voice()}]
         }
+    }))
+}
+
+/// Output formats for buffered Gemini 3.8 TTS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InteractionSpeechFormat {
+    Wav,
+    Pcm,
+}
+
+/// Encode a v1beta Interactions single-speaker TTS turn.
+pub fn encode_speech_turn_request(
+    model: &ModelId,
+    text: &str,
+    config: &InteractionSpeechConfig,
+    format: Option<InteractionSpeechFormat>,
+) -> Result<Value, Error> {
+    validate_text(text, 1024 * 1024, "Gemini speech text is invalid")?;
+    let mut content = json!({"type": "text", "text": text});
+    if let Some(style) = &config.style {
+        content["annotations"] = json!([{"type": "speech_metadata", "style": style}]);
+    }
+    let mut response_format = json!({"type": "audio"});
+    if let Some(format) = format {
+        response_format["mime_type"] = json!(match format {
+            InteractionSpeechFormat::Wav => "audio/wav",
+            InteractionSpeechFormat::Pcm => "audio/l16",
+        });
+    }
+    Ok(json!({
+        "model": model.as_str(),
+        "store": false,
+        "input": [{"type": "user_input", "content": [content]}],
+        "response_format": response_format,
+        "generation_config": {"speech_config": [{"voice": config.voice()}]}
     }))
 }
 
@@ -92,7 +145,14 @@ pub fn decode_speech_response(
             "Gemini Interactions TTS response omitted buffered audio",
         ));
     };
-    let mut response = SpeechResponse {
+    let essence = media_type.split(';').next().unwrap_or_default().trim();
+    let media_type =
+        if essence.eq_ignore_ascii_case("audio/l16") || essence.eq_ignore_ascii_case("audio/pcm") {
+            "audio/pcm".to_string()
+        } else {
+            media_type
+        };
+    let response = SpeechResponse {
         media_type,
         audio,
         duration_seconds: None,
@@ -107,9 +167,6 @@ pub fn decode_speech_response(
         provider: canonical.provider_metadata().clone(),
     };
     response.validate()?;
-    if response.media_type.eq_ignore_ascii_case("audio/l16") {
-        response.media_type = "audio/pcm".to_string();
-    }
     Ok(response)
 }
 
@@ -153,6 +210,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(value["response_format"], json!({"type": "audio"}));
+        assert_eq!(value["store"], false);
         assert_eq!(
             value["generation_config"]["speech_config"],
             json!([{"voice": "Kore"}])

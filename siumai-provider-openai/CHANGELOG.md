@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Add native OpenAI Batches resource (`OpenAiProvider::batches()`), extended language/image/speech/transcription options (including GIF/SVG image options, custom voice IDs, and transcription controls), and refreshed dated model advisories.
+
+### Changed
+
+- Add `OpenAiSpeechOptions::custom_voice_id`, `OpenAiServiceTier::Ultrafast`, and `Option<Vec<_>>` for `OpenAiTranscriptionOptions::known_speakers` so per-call empty speaker lists clear provider defaults explicitly.
+- Switch internal `siumai-protocol-openai` dependency to workspace version inheritance.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Changed

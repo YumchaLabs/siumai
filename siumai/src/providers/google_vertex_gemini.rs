@@ -1,0 +1,33 @@
+//! Curated Google Vertex AI Gemini provider facade.
+
+pub use siumai_provider_gemini::vertex::{
+    GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockMethod,
+    GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,
+    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
+    GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
+    GeminiGenerateContentSearchTypes, GeminiGenerateContentThinking,
+    GeminiGenerateContentThinkingLevel, VERTEX_GEMINI_PROVIDER_ID, VertexGeminiAccessToken,
+    VertexGeminiConfigError, VertexGeminiCredential, VertexGeminiCredentialError,
+    VertexGeminiEmbeddingModel, VertexGeminiEndpointError, VertexGeminiGenerateContentOptions,
+    VertexGeminiImageModel, VertexGeminiLanguageModel, VertexGeminiProfileError,
+    VertexGeminiProvider, VertexGeminiProviderBuilder, VertexGeminiTokenSource,
+};
+
+/// Model identifiers from the Vertex Gemini language catalog.
+pub mod models {
+    pub use siumai_provider_gemini::{
+        GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH,
+        GEMINI_3_8_FLASH, GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON,
+    };
+}
+
+pub mod options {
+    pub use siumai_provider_gemini::vertex::{
+        GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockMethod,
+        GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,
+        GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
+        GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
+        GeminiGenerateContentSearchTypes, GeminiGenerateContentThinking,
+        GeminiGenerateContentThinkingLevel, VertexGeminiGenerateContentOptions,
+    };
+}

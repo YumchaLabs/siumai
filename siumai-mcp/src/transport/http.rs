@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
-use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE};
+use http::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, InvalidHeaderValue,
+    WWW_AUTHENTICATE,
+};
 use reqwest::dns::{Addrs, Name, Resolve as ReqwestResolve, Resolving};
 use reqwest::redirect;
 use rmcp::model::{ClientJsonRpcMessage, JsonRpcMessage, ServerJsonRpcMessage};
@@ -31,6 +34,7 @@ const HEADER_LAST_EVENT_ID: &str = "last-event-id";
 /// HTTP failure retained behind the explicit MCP sensitive-source boundary.
 pub(crate) enum McpHttpClientError {
     Request(reqwest::Error),
+    InvalidBearerToken(InvalidHeaderValue),
     Route(TransportConfigError),
     Peer(EndpointError),
     MessageTooLarge {
@@ -47,6 +51,9 @@ impl fmt::Debug for McpHttpClientError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request(_) => formatter.write_str("McpHttpClientError::Request([REDACTED])"),
+            Self::InvalidBearerToken(_) => {
+                formatter.write_str("McpHttpClientError::InvalidBearerToken")
+            }
             Self::Route(error) => formatter
                 .debug_tuple("McpHttpClientError::Route")
                 .field(error)
@@ -73,6 +80,7 @@ impl fmt::Display for McpHttpClientError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request(_) => formatter.write_str("MCP HTTP request failed"),
+            Self::InvalidBearerToken(_) => formatter.write_str("MCP bearer token is invalid"),
             Self::Route(_) => formatter.write_str("MCP HTTP route configuration failed"),
             Self::Peer(_) => formatter.write_str("MCP HTTP peer validation failed"),
             Self::MessageTooLarge { maximum } => {
@@ -89,6 +97,7 @@ impl std::error::Error for McpHttpClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Request(error) => Some(error),
+            Self::InvalidBearerToken(error) => Some(error),
             Self::Route(error) => Some(error),
             Self::Peer(error) => Some(error),
             Self::MessageTooLarge { .. } | Self::HttpStatus { .. } => None,
@@ -117,7 +126,9 @@ fn collect_sensitive_details(
                     details.endpoint = error.url().map(|url| Arc::from(url.as_str()));
                 }
             }
-            McpHttpClientError::Route(_) | McpHttpClientError::Peer(_) => {}
+            McpHttpClientError::InvalidBearerToken(_)
+            | McpHttpClientError::Route(_)
+            | McpHttpClientError::Peer(_) => {}
             McpHttpClientError::MessageTooLarge { .. } => {}
             McpHttpClientError::HttpStatus { endpoint, body, .. } => {
                 details.endpoint.get_or_insert_with(|| endpoint.clone());
@@ -223,8 +234,10 @@ impl BoundedHttpClient {
         let mut builder = builder
             .redirect(redirect::Policy::none())
             .referer(false)
-            .no_proxy()
             .retry(reqwest::retry::never());
+        if !matches!(route, HttpTransportRoute::SystemProxy) {
+            builder = builder.no_proxy();
+        }
         if let Some(endpoint) = &network_endpoint {
             builder = builder.dns_resolver(McpGuardedDnsResolver {
                 endpoint: endpoint.clone(),
@@ -663,12 +676,17 @@ pub(crate) fn http_transport(
     uri: &str,
     max_message_bytes: usize,
     route: &HttpTransportRoute,
+    bearer_token: Option<String>,
 ) -> Result<StreamableHttpClientTransport<BoundedHttpClient>, McpHttpClientError> {
+    let mut config = http_transport_config(uri, max_message_bytes);
+    if let Some(token) = bearer_token {
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(McpHttpClientError::InvalidBearerToken)?;
+        authorization.set_sensitive(true);
+        config.custom_headers.insert(AUTHORIZATION, authorization);
+    }
     let client = BoundedHttpClient::with_route(max_message_bytes, route)?;
-    Ok(StreamableHttpClientTransport::with_client(
-        client,
-        http_transport_config(uri, max_message_bytes),
-    ))
+    Ok(StreamableHttpClientTransport::with_client(client, config))
 }
 
 fn http_transport_config(
@@ -888,6 +906,47 @@ mod tests {
         }
         response.extend_from_slice(b"0\r\n\r\n");
         response
+    }
+
+    #[tokio::test]
+    async fn http_transport_sends_bearer_on_initialize() {
+        let (address, server) =
+            spawn_plain_proxy(Some(fixed_response(403, "text/plain", b"test"))).await;
+        let transport = http_transport(
+            &format!("http://{address}/mcp"),
+            1024,
+            &HttpTransportRoute::Direct,
+            Some("mcp-bearer-canary".to_string()),
+        )
+        .unwrap();
+
+        let deadline = std::time::Duration::from_secs(5);
+        let result = tokio::time::timeout(deadline, ().serve(transport))
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        let request = tokio::time::timeout(deadline, server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            header(&request, "authorization"),
+            Some("Bearer mcp-bearer-canary")
+        );
+    }
+
+    #[test]
+    fn invalid_bearer_is_rejected_without_exposing_the_token() {
+        let error = http_transport(
+            "https://mcp.example.invalid",
+            1024,
+            &HttpTransportRoute::Direct,
+            Some("invalid-bearer-canary\r\nInjected: value".to_string()),
+        )
+        .err()
+        .expect("invalid bearer token is rejected before creating the transport");
+        assert!(matches!(error, McpHttpClientError::InvalidBearerToken(_)));
+        assert!(!format!("{error:?} {error}").contains("invalid-bearer-canary"));
     }
 
     #[test]

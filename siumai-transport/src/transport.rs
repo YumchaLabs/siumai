@@ -162,6 +162,15 @@ pub trait TransportObserver: Send + Sync {
 /// The transport retains replay proof, attempt budgeting, backoff, and deadlines.
 pub trait RetryClassifier: Send + Sync {
     fn classify_status(&self, status: StatusCode) -> Option<RetryReason>;
+
+    /// Classify a response using its validated headers as well as its status.
+    fn classify_response_head(
+        &self,
+        status: StatusCode,
+        _headers: &HeaderMap,
+    ) -> Option<RetryReason> {
+        self.classify_status(status)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -229,16 +238,24 @@ impl ProviderTransportBuilder {
             .checked_add(limits.max_queued_requests)
             .ok_or(TransportConfigError::CapacityOverflow)?;
         let maximum_in_flight = limits.max_in_flight_requests;
-        let client = HttpRouteReqwestClient::build(
-            self.http_transport_settings.route(),
-            guarded_client_builder(
+        let client = if let Some(custom) = self.http_transport_settings.custom_client() {
+            HttpRouteReqwestClient::from_custom_client(custom.clone())
+        } else {
+            let mut builder = guarded_client_builder(
                 self.http_transport_settings.connect_timeout(),
                 self.http_transport_settings.read_timeout(),
                 limits,
-            ),
-            Some(&self.endpoint),
-            self.resolver,
-        )?;
+            );
+            if let Some(tls_config) = self.http_transport_settings.tls_config() {
+                builder = tls_config.apply_to(builder);
+            }
+            HttpRouteReqwestClient::build(
+                self.http_transport_settings.route(),
+                builder,
+                Some(&self.endpoint),
+                self.resolver,
+            )?
+        };
         Ok(ProviderTransport {
             inner: Arc::new(TransportInner {
                 endpoint: self.endpoint,
@@ -573,15 +590,15 @@ impl ProviderTransport {
                     response_limit_error(response.status(), response.headers(), Vec::new(), error);
                 return Err(self.finish_attempt_loop_error(call_id, attempts, error));
             }
-            let can_refresh = response.status() == StatusCode::UNAUTHORIZED
-                && self.inner.auth.supports_refresh()
-                && !refreshed_once
-                && credential_revision.is_some();
             let retry_reason = standard_retry_reason(response.status()).or_else(|| {
                 self.inner
                     .retry_classifier
-                    .classify_status(response.status())
+                    .classify_response_head(response.status(), response.headers())
             });
+            let can_refresh = matches!(retry_reason, Some(RetryReason::Unauthorized))
+                && self.inner.auth.supports_refresh()
+                && !refreshed_once
+                && credential_revision.is_some();
             let retry_reason = match retry_reason {
                 Some(RetryReason::Unauthorized) if !can_refresh => None,
                 reason => reason,
@@ -968,38 +985,134 @@ impl HttpRouteReqwestClient {
     /// guards the proxy endpoint instead. The caller still owns validation of
     /// the logical request destination; this adapter owns only the selected
     /// network route and peer.
+    fn from_custom_client(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            network_endpoint: None,
+            require_remote_peer: false,
+        }
+    }
+
     fn build(
         route: &HttpTransportRoute,
         builder: reqwest::ClientBuilder,
         direct_endpoint: Option<&EndpointConfig>,
         resolver: Arc<dyn ProviderResolver>,
     ) -> Result<Self, TransportConfigError> {
-        let network_endpoint = route
-            .proxy()
-            .map(|proxy| proxy.endpoint().clone())
-            .or_else(|| direct_endpoint.cloned());
+        Self::build_with_proxy_env(
+            route,
+            builder,
+            direct_endpoint,
+            resolver,
+            &ProxyEnvSnapshot::from_process_env(),
+        )
+    }
+
+    fn build_with_proxy_env(
+        route: &HttpTransportRoute,
+        builder: reqwest::ClientBuilder,
+        direct_endpoint: Option<&EndpointConfig>,
+        resolver: Arc<dyn ProviderResolver>,
+        proxy_env: &ProxyEnvSnapshot,
+    ) -> Result<Self, TransportConfigError> {
+        // Apply mandatory security invariants LAST so a caller's client customizer
+        // can never re-enable automatic redirects, referers, or client-level retries.
         let mut builder = builder
             .redirect(redirect::Policy::none())
             .referer(false)
-            .no_proxy()
             .retry(reqwest::retry::never());
-        if let Some(endpoint) = &network_endpoint {
-            builder = builder.dns_resolver(GuardedDnsResolver {
-                endpoint: endpoint.clone(),
-                resolver,
-            });
+
+        match route {
+            HttpTransportRoute::SystemProxy => {
+                if let Some(endpoint) = direct_endpoint {
+                    if let Some(proxy_url) = proxy_env.resolve_proxy_for(endpoint.expose_base_url())
+                    {
+                        // An environment proxy applies to this provider origin: route
+                        // explicitly through that proxy. Destination DNS and peer selection
+                        // are delegated to the configured environment proxy.
+                        let proxy = reqwest::Proxy::all(proxy_url)
+                            .map_err(|_| TransportConfigError::ClientBuild)?;
+                        let client = builder
+                            .no_proxy()
+                            .proxy(proxy)
+                            .build()
+                            .map_err(|_| TransportConfigError::ClientBuild)?;
+                        Ok(Self {
+                            client,
+                            network_endpoint: None,
+                            require_remote_peer: false,
+                        })
+                    } else {
+                        // No environment proxy applies (or NO_PROXY matched): this request
+                        // connects directly, so enforce full EndpointConfig DNS and peer guards.
+                        let network_endpoint = endpoint.clone();
+                        let client = builder
+                            .no_proxy()
+                            .dns_resolver(GuardedDnsResolver {
+                                endpoint: network_endpoint.clone(),
+                                resolver,
+                            })
+                            .build()
+                            .map_err(|_| TransportConfigError::ClientBuild)?;
+                        Ok(Self {
+                            client,
+                            network_endpoint: Some(network_endpoint),
+                            require_remote_peer: false,
+                        })
+                    }
+                } else {
+                    // Caller without a fixed provider endpoint (e.g., MCP Streamable HTTP):
+                    // allow reqwest to consult standard environment proxy variables directly.
+                    let client = builder
+                        .build()
+                        .map_err(|_| TransportConfigError::ClientBuild)?;
+                    Ok(Self {
+                        client,
+                        network_endpoint: None,
+                        require_remote_peer: false,
+                    })
+                }
+            }
+            HttpTransportRoute::Direct => {
+                let network_endpoint = direct_endpoint.cloned();
+                builder = builder.no_proxy();
+                if let Some(endpoint) = &network_endpoint {
+                    builder = builder.dns_resolver(GuardedDnsResolver {
+                        endpoint: endpoint.clone(),
+                        resolver,
+                    });
+                }
+                let client = builder
+                    .build()
+                    .map_err(|_| TransportConfigError::ClientBuild)?;
+                Ok(Self {
+                    client,
+                    network_endpoint,
+                    require_remote_peer: false,
+                })
+            }
+            HttpTransportRoute::TrustedConnect(_) => {
+                let network_endpoint = route.proxy().map(|proxy| proxy.endpoint().clone());
+                builder = builder.no_proxy();
+                if let Some(endpoint) = &network_endpoint {
+                    builder = builder.dns_resolver(GuardedDnsResolver {
+                        endpoint: endpoint.clone(),
+                        resolver,
+                    });
+                }
+                if let Some(proxy_config) = route.build_reqwest_proxy()? {
+                    builder = builder.proxy(proxy_config);
+                }
+                let client = builder
+                    .build()
+                    .map_err(|_| TransportConfigError::ClientBuild)?;
+                Ok(Self {
+                    client,
+                    network_endpoint,
+                    require_remote_peer: true,
+                })
+            }
         }
-        if let Some(proxy_config) = route.build_reqwest_proxy()? {
-            builder = builder.proxy(proxy_config);
-        }
-        let client = builder
-            .build()
-            .map_err(|_| TransportConfigError::ClientBuild)?;
-        Ok(Self {
-            client,
-            network_endpoint,
-            require_remote_peer: route.proxy().is_some(),
-        })
     }
 
     /// Start one request without exposing the configured reqwest client.
@@ -1042,6 +1155,7 @@ pub(crate) fn build_guarded_client(
     limits: &TransportLimits,
 ) -> Result<reqwest::Client, reqwest::Error> {
     guarded_client_builder(connect_timeout, read_timeout, limits)
+        .no_proxy()
         .dns_resolver(GuardedDnsResolver {
             endpoint: endpoint.clone(),
             resolver,
@@ -1061,7 +1175,6 @@ fn guarded_client_builder(
     reqwest::Client::builder()
         .redirect(redirect::Policy::none())
         .referer(false)
-        .no_proxy()
         .retry(reqwest::retry::never())
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
@@ -1069,6 +1182,165 @@ fn guarded_client_builder(
         .pool_max_idle_per_host(limits.max_connections)
         .tcp_nodelay(true)
         .user_agent(concat!("siumai-transport/", env!("CARGO_PKG_VERSION")))
+}
+
+#[derive(Default, Clone, Debug)]
+struct ProxyEnvSnapshot {
+    http_proxy: Option<String>,
+    https_proxy: Option<String>,
+    all_proxy: Option<String>,
+    no_proxy: Option<String>,
+}
+
+impl ProxyEnvSnapshot {
+    fn from_process_env() -> Self {
+        let is_cgi = std::env::var_os("REQUEST_METHOD").is_some();
+        Self::from_lookup(is_cgi, |name| std::env::var(name).ok())
+    }
+
+    /// Capture proxy settings using `hyper-util` / RFC 3875 CGI (`httpoxy`) protection:
+    /// when `REQUEST_METHOD` is set, untrusted `HTTP_PROXY` is ignored for HTTP targets
+    /// and only `CGI_HTTP_PROXY` (if present) is honored.
+    fn from_lookup(is_cgi: bool, mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        let mut read_first = |names: &[&str]| -> Option<String> {
+            for name in names {
+                if let Some(value) = lookup(name) {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            None
+        };
+        let http_proxy = if is_cgi {
+            read_first(&["CGI_HTTP_PROXY"])
+        } else {
+            read_first(&["HTTP_PROXY", "http_proxy"])
+        };
+        Self {
+            http_proxy,
+            https_proxy: read_first(&["HTTPS_PROXY", "https_proxy"]),
+            all_proxy: read_first(&["ALL_PROXY", "all_proxy"]),
+            no_proxy: read_first(&["NO_PROXY", "no_proxy"]),
+        }
+    }
+
+    fn resolve_proxy_for(&self, target: &reqwest::Url) -> Option<&str> {
+        if let Some(no_proxy) = self.no_proxy.as_deref()
+            && matches_no_proxy(no_proxy, target)
+        {
+            return None;
+        }
+        match target.scheme() {
+            "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
+            "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
+            _ => self.all_proxy.as_deref(),
+        }
+    }
+}
+
+fn matches_no_proxy(no_proxy: &str, target: &reqwest::Url) -> bool {
+    let Some(raw_host) = target.host_str() else {
+        return false;
+    };
+    let target_host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let target_port = target.port_or_known_default();
+    let target_ip = target_host.parse::<std::net::IpAddr>().ok();
+
+    for entry in no_proxy.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if entry == "*" {
+            return true;
+        }
+        if let Some((cidr_ip, prefix_str)) = entry.split_once('/') {
+            let cidr_clean = cidr_ip.trim_start_matches('[').trim_end_matches(']');
+            if let (Some(ip), Ok(net_ip), Ok(prefix)) = (
+                target_ip,
+                cidr_clean.parse::<std::net::IpAddr>(),
+                prefix_str.parse::<u8>(),
+            ) && ip_in_cidr(ip, net_ip, prefix)
+            {
+                return true;
+            }
+            continue;
+        }
+        let (pattern_host, pattern_port) = split_no_proxy_host_port(entry);
+        if let Some(required_port) = pattern_port
+            && target_port != Some(required_port)
+        {
+            continue;
+        }
+        let normalized = pattern_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if normalized.is_empty() {
+            continue;
+        }
+        if let (Some(ip), Ok(pattern_ip)) = (target_ip, normalized.parse::<std::net::IpAddr>()) {
+            if ip == pattern_ip {
+                return true;
+            }
+            continue;
+        }
+        if target_host == normalized {
+            return true;
+        }
+        if target_ip.is_none()
+            && target_host.ends_with(&normalized)
+            && target_host
+                .as_bytes()
+                .get(target_host.len().saturating_sub(normalized.len() + 1))
+                == Some(&b'.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_no_proxy_host_port(entry: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = entry.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        if let Some(port_str) = after.strip_prefix(':')
+            && let Ok(port) = port_str.parse::<u16>()
+        {
+            return (host, Some(port));
+        }
+        return (host, None);
+    }
+    if let Some((host, port_str)) = entry.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (host, Some(port));
+    }
+    (entry, None)
+}
+
+fn ip_in_cidr(ip: std::net::IpAddr, net: std::net::IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (std::net::IpAddr::V4(ip), std::net::IpAddr::V4(net)) if prefix <= 32 => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(ip) & mask) == (u32::from(net) & mask)
+        }
+        (std::net::IpAddr::V6(ip), std::net::IpAddr::V6(net)) if prefix <= 128 => {
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            (u128::from(ip) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
 }
 
 struct PendingResponse {
@@ -1982,5 +2254,279 @@ mod trusted_connect_tls_tests {
             let (name, value) = line.split_once(':')?;
             name.eq_ignore_ascii_case(expected).then(|| value.trim())
         })
+    }
+
+    #[tokio::test]
+    async fn system_proxy_routes_through_configured_env_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_http_head(&mut socket).await;
+            let body = br#"{"ok":true}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+            head
+        });
+
+        let endpoint = EndpointConfig::local_explicit("http://localhost:19999/v1").unwrap();
+        let limits = TransportLimits::default();
+        let env = ProxyEnvSnapshot {
+            http_proxy: Some(format!("http://{}", proxy_address)),
+            https_proxy: None,
+            all_proxy: None,
+            no_proxy: None,
+        };
+        let client = HttpRouteReqwestClient::build_with_proxy_env(
+            &HttpTransportRoute::SystemProxy,
+            guarded_client_builder(Duration::from_secs(2), Duration::from_secs(2), &limits),
+            Some(&endpoint),
+            Arc::new(FixtureResolver(proxy_address)),
+            &env,
+        )
+        .unwrap();
+
+        let transport = ProviderTransport {
+            inner: Arc::new(TransportInner {
+                endpoint,
+                auth: Arc::new(NoAuth),
+                retry_classifier: Arc::new(NoAdditionalRetryClassifier),
+                http_transport_settings: ProviderHttpTransportSettings::default(),
+                client,
+                admission: Arc::new(Semaphore::new(4)),
+                in_flight: Arc::new(Semaphore::new(4)),
+            }),
+        };
+
+        let response = transport
+            .execute(
+                RequestPlan::new(Method::GET, crate::RequestTarget::new("models").unwrap()),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, http::StatusCode::OK);
+        let head = server.await.unwrap();
+        assert!(
+            head.starts_with("GET http://localhost:19999/v1/models HTTP/1.1\r\n"),
+            "expected proxied absolute-form HTTP request, got: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn system_proxy_enforces_public_custom_dns_guard_when_connecting_directly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let loopback_address = listener.local_addr().unwrap();
+        let endpoint = EndpointConfig::public_custom("https://provider.example.test/v1").unwrap();
+        let limits = TransportLimits::default();
+
+        // Both no-proxy env and NO_PROXY match must connect directly WITH GuardedDnsResolver.
+        for env in [
+            ProxyEnvSnapshot::default(),
+            ProxyEnvSnapshot {
+                https_proxy: Some("http://127.0.0.1:10809".to_string()),
+                no_proxy: Some(".example.test".to_string()),
+                ..ProxyEnvSnapshot::default()
+            },
+        ] {
+            let client = HttpRouteReqwestClient::build_with_proxy_env(
+                &HttpTransportRoute::SystemProxy,
+                guarded_client_builder(Duration::from_secs(2), Duration::from_secs(2), &limits),
+                Some(&endpoint),
+                Arc::new(FixtureResolver(loopback_address)),
+                &env,
+            )
+            .unwrap();
+            assert!(
+                client.network_endpoint.is_some(),
+                "direct fallback must retain network_endpoint peer validation"
+            );
+            let transport = ProviderTransport {
+                inner: Arc::new(TransportInner {
+                    endpoint: endpoint.clone(),
+                    auth: Arc::new(NoAuth),
+                    retry_classifier: Arc::new(NoAdditionalRetryClassifier),
+                    http_transport_settings: ProviderHttpTransportSettings::default(),
+                    client,
+                    admission: Arc::new(Semaphore::new(4)),
+                    in_flight: Arc::new(Semaphore::new(4)),
+                }),
+            };
+            let error = transport
+                .execute(
+                    RequestPlan::new(Method::GET, crate::RequestTarget::new("models").unwrap()),
+                    CallOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Transport);
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_client_conflicts_with_strict_direct_and_customizer_preserves_no_redirect() {
+        let raw_client = reqwest::Client::new();
+
+        // Both setter orders reject combining custom_client with Direct / strict_direct.
+        assert_eq!(
+            ProviderHttpTransportSettings::strict_direct()
+                .with_custom_client(raw_client.clone())
+                .unwrap_err(),
+            TransportConfigError::CustomClientConflictsWithDirectRoute
+        );
+        assert_eq!(
+            ProviderHttpTransportSettings::default()
+                .with_custom_client(raw_client.clone())
+                .unwrap()
+                .with_route(HttpTransportRoute::Direct)
+                .unwrap_err(),
+            TransportConfigError::CustomClientConflictsWithDirectRoute
+        );
+        assert_eq!(
+            ProviderHttpTransportSettings::strict_direct()
+                .with_tls_config(crate::HttpClientTlsConfig::new())
+                .unwrap()
+                .with_custom_client(raw_client)
+                .unwrap_err(),
+            TransportConfigError::CustomClientConflictsWithTlsConfig
+        );
+
+        // HttpClientTlsConfig preserves Policy::none() and never follows redirects.
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+
+        let redirect_server = tokio::spawn(async move {
+            let (mut socket, _) = redirect_listener.accept().await.unwrap();
+            let _ = read_http_head(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{}/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                sink_addr
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let settings = ProviderHttpTransportSettings::strict_direct()
+            .with_tls_config(
+                crate::HttpClientTlsConfig::new().with_pool_idle_timeout(Duration::from_secs(30)),
+            )
+            .unwrap();
+        let endpoint =
+            EndpointConfig::local_explicit(format!("http://127.0.0.1:{}/v1", redirect_addr.port()))
+                .unwrap();
+        let transport = ProviderTransport::builder(endpoint)
+            .with_http_transport_settings(settings)
+            .build()
+            .unwrap();
+
+        let response = transport
+            .execute(
+                RequestPlan::new(Method::GET, crate::RequestTarget::new("models").unwrap()),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, http::StatusCode::FOUND);
+        redirect_server.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sink_listener.accept())
+                .await
+                .is_err(),
+            "redirect target must never be contacted"
+        );
+    }
+
+    #[test]
+    fn public_or_loopback_recognizes_all_loopback_ips_and_rejects_spoofs() {
+        use crate::{EndpointPolicy, LocalNetworkGrant};
+
+        assert_eq!(
+            EndpointConfig::public_or_loopback("http://127.0.0.2:11434/v1")
+                .unwrap()
+                .policy(),
+            EndpointPolicy::LocalExplicit(LocalNetworkGrant::Loopback)
+        );
+        assert_eq!(
+            EndpointConfig::public_or_loopback("http://[::1]:11434/v1")
+                .unwrap()
+                .policy(),
+            EndpointPolicy::LocalExplicit(LocalNetworkGrant::Loopback)
+        );
+        assert_eq!(
+            EndpointConfig::public_or_loopback("http://localhost:11434/v1")
+                .unwrap()
+                .policy(),
+            EndpointPolicy::LocalExplicit(LocalNetworkGrant::Loopback)
+        );
+        assert_eq!(
+            EndpointConfig::public_or_loopback("https://api.example.com/v1")
+                .unwrap()
+                .policy(),
+            EndpointPolicy::PublicCustom
+        );
+        assert!(EndpointConfig::public_or_loopback("http://localhost.evil.test/v1").is_err());
+        assert!(EndpointConfig::public_or_loopback("http://user:pass@127.0.0.1:11434/v1").is_err());
+    }
+
+    #[test]
+    fn system_proxy_cgi_guard_and_ipv6_no_proxy_matching() {
+        // In CGI environments (REQUEST_METHOD set), untrusted HTTP_PROXY is ignored for HTTP.
+        let cgi_env = ProxyEnvSnapshot::from_lookup(true, |name| match name {
+            "HTTP_PROXY" | "http_proxy" => Some("http://attacker.example:8080".to_string()),
+            "HTTPS_PROXY" => Some("http://trusted-https-proxy:8080".to_string()),
+            _ => None,
+        });
+        let http_target = reqwest::Url::parse("http://api.example.com/v1").unwrap();
+        let https_target = reqwest::Url::parse("https://api.example.com/v1").unwrap();
+        assert_eq!(cgi_env.resolve_proxy_for(&http_target), None);
+        assert_eq!(
+            cgi_env.resolve_proxy_for(&https_target),
+            Some("http://trusted-https-proxy:8080")
+        );
+
+        let cgi_explicit = ProxyEnvSnapshot::from_lookup(true, |name| match name {
+            "HTTP_PROXY" => Some("http://attacker.example:8080".to_string()),
+            "CGI_HTTP_PROXY" => Some("http://deploy-proxy:8080".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            cgi_explicit.resolve_proxy_for(&http_target),
+            Some("http://deploy-proxy:8080")
+        );
+
+        // NO_PROXY matches expanded IPv6 against compressed ::1 (with and without brackets/port).
+        let ipv6_target = reqwest::Url::parse("http://[::1]:11434/v1").unwrap();
+        for no_proxy in [
+            "0:0:0:0:0:0:0:1",
+            "[0:0:0:0:0:0:0:1]:11434",
+            "::1",
+            "[::1]:11434",
+        ] {
+            let env = ProxyEnvSnapshot {
+                http_proxy: Some("http://127.0.0.1:10809".to_string()),
+                no_proxy: Some(no_proxy.to_string()),
+                ..ProxyEnvSnapshot::default()
+            };
+            assert_eq!(
+                env.resolve_proxy_for(&ipv6_target),
+                None,
+                "expected NO_PROXY={no_proxy} to match {ipv6_target}"
+            );
+        }
+        // Mismatched port in NO_PROXY does not match.
+        let wrong_port = ProxyEnvSnapshot {
+            http_proxy: Some("http://127.0.0.1:10809".to_string()),
+            no_proxy: Some("[0:0:0:0:0:0:0:1]:9999".to_string()),
+            ..ProxyEnvSnapshot::default()
+        };
+        assert_eq!(
+            wrong_port.resolve_proxy_for(&ipv6_target),
+            Some("http://127.0.0.1:10809")
+        );
     }
 }

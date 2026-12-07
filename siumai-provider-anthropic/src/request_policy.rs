@@ -1,25 +1,35 @@
-use siumai_anthropic_compatible::{
+use siumai_core::{
+    ContentPart, Error, ErrorKind, LanguageRequest, MessageRole, ModelId, ToolChoice,
+};
+use siumai_protocol_anthropic::messages::{
+    AnthropicTool, ContextManagementEdit, InferenceSpeed, MessagesAnnotationResolver,
+    OPAQUE_CONTENT_BLOCK_KIND, OutputEffort, PROTOCOL_ID, ServerFallbacks, ThinkingConfig,
+    ThinkingDisplay, resolve_effective_reasoning,
+};
+use siumai_providers_compat::anthropic_compatible::{
     MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
 };
-use siumai_core::{ContentPart, Error, ErrorKind, LanguageRequest, MessageRole, ModelId};
-use siumai_protocol_anthropic::messages::{
-    AnthropicTool, ContextManagementEdit, InferenceSpeed, OPAQUE_CONTENT_BLOCK_KIND, PROTOCOL_ID,
-    ServerFallbacks,
-};
 
-use crate::annotations::{AnthropicContentOptions, AnthropicToolOptions};
+use crate::annotations::{
+    AnthropicAnnotationResolver, AnthropicContentOptions, AnthropicToolOptions,
+};
+use crate::models::*;
 
 const SERVER_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
-const TASK_BUDGET_BETA: &str = "task-budgets-2026-03-13";
-const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
-const COMPACTION_BETA: &str = "compact-2026-01-12";
+pub(crate) const TASK_BUDGET_BETA: &str = "task-budgets-2026-03-13";
+pub(crate) const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
+pub(crate) const COMPACTION_BETA: &str = "compact-2026-01-12";
 const SKILLS_BETA: &str = "skills-2025-10-02";
 const ADVISOR_TOOL_BETA: &str = "advisor-tool-2026-03-01";
 const MCP_CLIENT_BETA: &str = "mcp-client-2025-11-20";
-const COMPUTER_USE_BETA: &str = "computer-use-2025-11-24";
+pub(crate) const COMPUTER_USE_BETA: &str = "computer-use-2025-11-24";
 const MID_CONVERSATION_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
 const FILES_BETA: &str = "files-api-2025-04-14";
+pub(crate) const ON_DEMAND_COMPACTION_BETA: &str = "compact-2026-09-04";
+pub(crate) const COMPUTER_USE_20250124_BETA: &str = "computer-use-2025-01-24";
+pub(crate) const THINKING_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
+pub(crate) const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 
 /// Anthropic-owned feature-driven beta contracts.
 #[derive(Debug, Clone, Copy, Default)]
@@ -28,11 +38,12 @@ pub(crate) struct AnthropicRequestPolicy;
 impl MessagesRequestPolicy for AnthropicRequestPolicy {
     fn prepare(
         &self,
-        _model: &ModelId,
+        model: &ModelId,
         request: &LanguageRequest,
         options: &mut MessagesCallOptions,
     ) -> Result<MessagesRequestRequirements, Error> {
-        let mut requirements = MessagesRequestRequirements::new();
+        prepare_claude_reasoning(model, request, options)?;
+        let mut requirements = context_requirements(request, options)?;
         if has_mid_conversation_tool_changes(request)? {
             requirements = requirements.with_beta_feature(MID_CONVERSATION_TOOL_CHANGES_BETA)?;
         }
@@ -43,32 +54,18 @@ impl MessagesRequestPolicy for AnthropicRequestPolicy {
             requirements = requirements.with_beta_feature(SERVER_FALLBACK_BETA)?;
             if let ServerFallbacks::Explicit(fallbacks) = fallbacks {
                 for fallback in fallbacks {
-                    if fallback.speed() == Some(InferenceSpeed::Fast) {
+                    if needs_fast_mode_beta(fallback.model_name(), fallback.speed()) {
                         requirements = requirements.with_beta_feature(FAST_MODE_BETA)?;
+                    }
+                    if has_thinking_updates(fallback.thinking()) {
+                        requirements = requirements.with_beta_feature(THINKING_UPDATES_BETA)?;
                     }
                 }
             }
         }
 
-        if options.speed() == Some(InferenceSpeed::Fast) {
+        if needs_fast_mode_beta(model.as_str(), options.speed()) {
             requirements = requirements.with_beta_feature(FAST_MODE_BETA)?;
-        }
-        if options.task_budget().is_some() {
-            requirements = requirements.with_beta_feature(TASK_BUDGET_BETA)?;
-        }
-        if let Some(context) = options.context_management() {
-            for edit in context.edits() {
-                requirements = match edit {
-                    ContextManagementEdit::Compact(_) => {
-                        requirements.with_beta_feature(COMPACTION_BETA)?
-                    }
-                    ContextManagementEdit::ClearToolUses(_)
-                    | ContextManagementEdit::ClearThinking(_) => {
-                        requirements.with_beta_feature(CONTEXT_MANAGEMENT_BETA)?
-                    }
-                    _ => requirements,
-                };
-            }
         }
 
         let container_uses_skills = options
@@ -90,6 +87,7 @@ impl MessagesRequestPolicy for AnthropicRequestPolicy {
                 let beta = match anthropic_tool {
                     AnthropicTool::Advisor20260301(_) => Some(ADVISOR_TOOL_BETA),
                     AnthropicTool::McpToolset(_) => Some(MCP_CLIENT_BETA),
+                    AnthropicTool::Computer20250124(_) => Some(COMPUTER_USE_20250124_BETA),
                     AnthropicTool::Computer20251124(_) => Some(COMPUTER_USE_BETA),
                     _ => None,
                 };
@@ -133,6 +131,275 @@ impl MessagesRequestPolicy for AnthropicRequestPolicy {
 
         Ok(requirements)
     }
+}
+
+fn needs_fast_mode_beta(model: &str, speed: Option<InferenceSpeed>) -> bool {
+    speed == Some(InferenceSpeed::Fast) && matches!(model, CLAUDE_OPUS_5 | CLAUDE_OPUS_4_6)
+}
+
+fn has_thinking_updates(thinking: Option<ThinkingConfig>) -> bool {
+    thinking.and_then(ThinkingConfig::display) == Some(ThinkingDisplay::Updates)
+}
+
+pub(crate) fn context_requirements(
+    request: &LanguageRequest,
+    options: &MessagesCallOptions,
+) -> Result<MessagesRequestRequirements, Error> {
+    let mut requirements = MessagesRequestRequirements::new();
+    if options.task_budget().is_some() {
+        requirements = requirements.with_beta_feature(TASK_BUDGET_BETA)?;
+    }
+    if let Some(context) = options.context_management() {
+        for edit in context.edits() {
+            requirements = match edit {
+                ContextManagementEdit::Compact(_) => {
+                    requirements.with_beta_feature(COMPACTION_BETA)?
+                }
+                ContextManagementEdit::ClearToolUses(_)
+                | ContextManagementEdit::ClearThinking(_) => {
+                    requirements.with_beta_feature(CONTEXT_MANAGEMENT_BETA)?
+                }
+                _ => requirements,
+            };
+        }
+    }
+    if has_thinking_updates(options.thinking()) {
+        requirements = requirements.with_beta_feature(THINKING_UPDATES_BETA)?;
+    }
+    if options
+        .extra()
+        .get("compaction")
+        .is_some_and(|value| !value.is_null())
+    {
+        requirements = requirements.with_beta_feature(ON_DEMAND_COMPACTION_BETA)?;
+    }
+    for part in request
+        .messages
+        .iter()
+        .flat_map(|message| message.content())
+    {
+        let ContentPart::ProviderOpaque(item) = part.content() else {
+            continue;
+        };
+        if item.kind() == OPAQUE_CONTENT_BLOCK_KIND
+            && item.provenance().protocol().as_str() == PROTOCOL_ID
+            && item.data()["type"] == "compaction"
+        {
+            let beta = if item.data()["signature"].is_string() {
+                ON_DEMAND_COMPACTION_BETA
+            } else {
+                COMPACTION_BETA
+            };
+            requirements = requirements.with_beta_feature(beta)?;
+        }
+    }
+    Ok(requirements)
+}
+
+/// Fill in each missing reasoning control without replacing explicit Claude options.
+pub(crate) fn prepare_claude_reasoning(
+    model: &ModelId,
+    request: &LanguageRequest,
+    options: &mut MessagesCallOptions,
+) -> Result<(), Error> {
+    let (thinking, effort) = resolve_effective_reasoning(
+        request.generation.reasoning,
+        options.thinking(),
+        options.output_effort(),
+    )?;
+    if let Some(thinking) = thinking {
+        *options = std::mem::take(options).with_thinking(thinking);
+    }
+    if let Some(effort) = effort {
+        *options = std::mem::take(options).with_output_effort(effort);
+    }
+    let forced_tool = matches!(
+        request.tool_choice,
+        Some(ToolChoice::Required | ToolChoice::Named { .. })
+    );
+    validate_claude_reasoning(
+        claude_reasoning_model(model.as_str()),
+        forced_tool,
+        thinking,
+        effort,
+    )?;
+    if let Some(ServerFallbacks::Explicit(fallbacks)) = options.fallbacks() {
+        for fallback in fallbacks {
+            validate_claude_reasoning(
+                fallback.model_name(),
+                forced_tool,
+                fallback.thinking(),
+                fallback.output_config().and_then(|config| config.effort()),
+            )?;
+        }
+    }
+
+    if options
+        .task_budget()
+        .is_some_and(|budget| budget.total() < 20_000)
+        && matches!(
+            model.as_str(),
+            CLAUDE_FABLE_5_2
+                | CLAUDE_FABLE_5_1
+                | CLAUDE_FABLE_5
+                | CLAUDE_MYTHOS_5_2
+                | CLAUDE_MYTHOS_5_1
+                | CLAUDE_MYTHOS_5
+                | CLAUDE_MYTHOS_PREVIEW
+                | CLAUDE_OPUS_5_5
+                | CLAUDE_OPUS_5
+                | CLAUDE_OPUS_4_8
+                | CLAUDE_OPUS_4_7
+                | CLAUDE_SONNET_5_5
+                | CLAUDE_HAIKU_5_5
+        )
+    {
+        return Err(Error::invalid_input(
+            "Claude task budgets require at least 20000 tokens on this model",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "vertex")]
+pub(crate) fn claude_reasoning_model(model: &str) -> &str {
+    match model {
+        crate::vertex::CLAUDE_HAIKU_4_5_20251001 => CLAUDE_HAIKU_4_5_20251001,
+        _ => model,
+    }
+}
+
+#[cfg(not(feature = "vertex"))]
+fn claude_reasoning_model(model: &str) -> &str {
+    model
+}
+
+pub(crate) fn validate_claude_reasoning(
+    model: &str,
+    forced_tool: bool,
+    thinking: Option<ThinkingConfig>,
+    effort: Option<OutputEffort>,
+) -> Result<(), Error> {
+    resolve_effective_reasoning(None, thinking, effort)?;
+    let always_adaptive = matches!(
+        model,
+        CLAUDE_OPUS_5_5
+            | CLAUDE_FABLE_5_2
+            | CLAUDE_FABLE_5_1
+            | CLAUDE_FABLE_5
+            | CLAUDE_MYTHOS_5_2
+            | CLAUDE_MYTHOS_5_1
+            | CLAUDE_MYTHOS_5
+    );
+    if always_adaptive
+        && matches!(
+            thinking,
+            Some(
+                ThinkingConfig::Disabled
+                    | ThinkingConfig::Enabled { .. }
+                    | ThinkingConfig::BetweenTools
+            )
+        )
+    {
+        return Err(Error::invalid_input(
+            "this Claude model requires adaptive thinking",
+        ));
+    }
+    // The legacy thinking guide excludes manual budgets from Claude 4.7 onward.
+    // https://platform.claude.com/docs/en/build-with-claude/extended-thinking (2026-12-07)
+    if matches!(
+        model,
+        CLAUDE_OPUS_5
+            | CLAUDE_SONNET_5
+            | CLAUDE_OPUS_4_8
+            | CLAUDE_OPUS_4_7
+            | CLAUDE_SONNET_5_5
+            | CLAUDE_HAIKU_5_5
+    ) && matches!(thinking, Some(ThinkingConfig::Enabled { .. }))
+    {
+        return Err(Error::invalid_input(
+            "this Claude model does not support a manual thinking budget",
+        ));
+    }
+    if thinking == Some(ThinkingConfig::Disabled) {
+        if model == CLAUDE_SONNET_5_5 {
+            return Err(Error::invalid_input(
+                "Claude Sonnet 5.5 uses between_tools for its lowest thinking mode",
+            ));
+        }
+        if matches!(model, CLAUDE_HAIKU_5_5 | CLAUDE_OPUS_5)
+            && matches!(effort, Some(OutputEffort::XHigh | OutputEffort::Max))
+        {
+            return Err(Error::invalid_input(
+                "this Claude model cannot disable thinking at xhigh or max effort",
+            ));
+        }
+    }
+    if thinking == Some(ThinkingConfig::BetweenTools)
+        && matches!(
+            model,
+            CLAUDE_HAIKU_5_5
+                | CLAUDE_OPUS_5
+                | CLAUDE_SONNET_5
+                | CLAUDE_OPUS_4_8
+                | CLAUDE_OPUS_4_7
+                | CLAUDE_OPUS_4_6
+                | CLAUDE_SONNET_4_6
+                | CLAUDE_HAIKU_4_5
+                | CLAUDE_HAIKU_4_5_20251001
+                | CLAUDE_MYTHOS_PREVIEW
+        )
+    {
+        return Err(Error::invalid_input(
+            "between_tools is unsupported for this Claude model or effort",
+        ));
+    }
+    if forced_tool
+        && (matches!(thinking, Some(ThinkingConfig::Enabled { .. }))
+            || matches!(
+                model,
+                CLAUDE_OPUS_5_5
+                    | CLAUDE_SONNET_5_5
+                    | CLAUDE_FABLE_5_2
+                    | CLAUDE_MYTHOS_5_2
+                    | CLAUDE_FABLE_5_1
+                    | CLAUDE_MYTHOS_5_1
+            ))
+    {
+        return Err(Error::invalid_input(
+            "forced tool choice is incompatible with this Claude model or thinking mode",
+        ));
+    }
+    Ok(())
+}
+
+/// Suppress new tool declarations and tool changes, preserving historical calls and results.
+pub(crate) fn suppress_request_tools(request: &mut LanguageRequest) -> Result<(), Error> {
+    request.tools.clear();
+    request.tool_choice = None;
+    let mut messages = Vec::with_capacity(request.messages.len());
+    for mut message in request.messages.drain(..) {
+        if message.role() == MessageRole::System && !message.content().is_empty() {
+            let content = message.content_mut();
+            for part in std::mem::take(content) {
+                if matches!(part.content(), ContentPart::Text { text } if text.is_empty())
+                    && AnthropicAnnotationResolver
+                        .resolve_content(part.annotations())?
+                        .tool_change()
+                        .is_some()
+                {
+                    continue;
+                }
+                content.push(part);
+            }
+            if content.is_empty() {
+                continue;
+            }
+        }
+        messages.push(message);
+    }
+    request.messages = messages;
+    Ok(())
 }
 
 fn has_file_references(request: &LanguageRequest) -> Result<bool, Error> {
@@ -221,7 +488,7 @@ mod tests {
 
     #[test]
     fn preparation_collects_fallback_and_anthropic_tool_beta_contracts() {
-        let fallback = ServerFallback::new("fallback-model")
+        let fallback = ServerFallback::new(CLAUDE_OPUS_5)
             .expect("fallback")
             .with_speed(InferenceSpeed::Fast);
         let mut options = MessagesCallOptions::new()
@@ -354,7 +621,6 @@ mod tests {
             requirements.beta_features().collect::<Vec<_>>(),
             vec![
                 COMPACTION_BETA,
-                FAST_MODE_BETA,
                 MCP_CLIENT_BETA,
                 SKILLS_BETA,
                 TASK_BUDGET_BETA,
@@ -379,14 +645,14 @@ mod tests {
 
         let requirements = AnthropicRequestPolicy
             .prepare(
-                &ModelId::new(crate::models::CLAUDE_HAIKU_4_5).expect("model"),
+                &ModelId::new("claude-haiku-4-5-future").expect("model"),
                 &request,
                 &mut options,
             )
             .expect("request policy must preserve explicit caller intent");
 
         assert!(
-            requirements
+            !requirements
                 .beta_features()
                 .any(|feature| feature == FAST_MODE_BETA)
         );

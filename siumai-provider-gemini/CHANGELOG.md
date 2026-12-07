@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Add native Google Vertex AI Gemini support behind the additive `vertex` feature (Standard regional/`global` endpoints with OAuth 2.0 / `VertexGeminiTokenSource`, Express mode with API key, Vertex `:predict` embeddings and Imagen).
+- Add `GeminiCachedContents` context-caching resource (`v1beta/cachedContents`), extended Interactions and GenerateContent options/hosted tools, Gemini 3.8 TTS WAV/PCM support, and refreshed dated model advisories.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Changed

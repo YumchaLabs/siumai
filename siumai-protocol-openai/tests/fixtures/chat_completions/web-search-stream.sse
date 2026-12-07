@@ -1,0 +1,5 @@
+data: {"id":"chat-citation","choices":[{"index":0,"delta":{"content":"Café ","annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com/cafes","title":"Cafe guide","start_index":5,"end_index":10}}]}}]}
+
+data: {"id":"chat-citation","choices":[{"index":0,"delta":{"content":"guide"},"finish_reason":"stop"}]}
+
+data: [DONE]

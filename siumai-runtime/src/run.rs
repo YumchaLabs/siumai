@@ -12,8 +12,7 @@ use siumai_core::{
 };
 
 use crate::provider_deferred::{ProviderDeferredLedger, ProviderDeferredObservation};
-use crate::snapshot::ToolExecutionLog;
-use crate::tool::ToolJournal;
+use crate::tool::ToolExecutionError;
 use crate::{
     BudgetError, BudgetLedger, ModelTarget, ProjectionLoss, ProjectionPolicy, ProjectionScope,
 };
@@ -173,7 +172,7 @@ impl StepRecord {
     }
 }
 
-/// Durable, provider-neutral trace accumulated before a run terminal.
+/// Provider-neutral trace accumulated during a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunReport {
@@ -184,7 +183,6 @@ pub struct RunReport {
     usage: Usage,
     usage_settled: bool,
     budget: BudgetLedger,
-    tool_journal: ToolJournal,
     provider_deferred: ProviderDeferredLedger,
 }
 
@@ -198,7 +196,6 @@ impl RunReport {
             usage: Usage::default(),
             usage_settled: false,
             budget: BudgetLedger::default(),
-            tool_journal: ToolJournal::default(),
             provider_deferred: ProviderDeferredLedger::default(),
         }
     }
@@ -231,16 +228,8 @@ impl RunReport {
         &self.usage
     }
 
-    pub(crate) fn usage_is_settled(&self) -> bool {
-        self.usage_settled
-    }
-
     pub fn budget(&self) -> &BudgetLedger {
         &self.budget
-    }
-
-    pub fn execution_log(&self) -> &ToolExecutionLog {
-        self.tool_journal.view()
     }
 
     pub fn provider_deferred(&self) -> &[ProviderDeferredObservation] {
@@ -278,18 +267,6 @@ impl RunReport {
 
     pub(crate) fn budget_mut(&mut self) -> &mut BudgetLedger {
         &mut self.budget
-    }
-
-    pub(crate) fn tool_journal(&self) -> &ToolJournal {
-        &self.tool_journal
-    }
-
-    pub(crate) fn tool_journal_mut(&mut self) -> &mut ToolJournal {
-        &mut self.tool_journal
-    }
-
-    pub(crate) fn replace_tool_journal(&mut self, journal: ToolJournal) {
-        self.tool_journal = journal;
     }
 
     pub(crate) fn provider_deferred_ledger(&self) -> &ProviderDeferredLedger {
@@ -334,11 +311,85 @@ pub enum RunStopReason {
 }
 
 /// An effect that crossed dispatch but has no reliable completed checkpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Use [`Self::from_error`] to inspect this evidence on an SDK tool error.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("tool effect is indeterminate after dispatch")]
 pub struct IndeterminateEffect {
     pub call_id: String,
     pub binding_fingerprint: String,
     pub reason: String,
+}
+
+impl fmt::Debug for IndeterminateEffect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IndeterminateEffect")
+            .finish_non_exhaustive()
+    }
+}
+
+impl IndeterminateEffect {
+    /// Inspect an SDK error for an interrupted side effect and its frozen binding fingerprint.
+    pub fn from_error(error: &Error) -> Option<&Self> {
+        Self::find_in_error(error, true)
+    }
+
+    pub(crate) fn from_dispatch_error(error: &Error) -> Option<&Self> {
+        Self::find_in_error(error, false)
+    }
+
+    fn find_in_error(error: &Error, allow_bare_evidence: bool) -> Option<&Self> {
+        let mut source: &(dyn std::error::Error + 'static) = error;
+        // Error sources may be supplied by callers. Bound traversal even if a chain cycles.
+        for _ in 0..16 {
+            if allow_bare_evidence && let Some(effect) = source.downcast_ref::<Self>() {
+                return Some(effect);
+            }
+            if let Some(failure) = source.downcast_ref::<IndeterminateToolError>() {
+                return Some(&failure.effect);
+            }
+            if let Some(ToolExecutionError::IndeterminateDelegation { source, .. }) =
+                source.downcast_ref::<ToolExecutionError>()
+            {
+                return Some(source.effect());
+            }
+            source = match source.downcast_ref::<Error>() {
+                Some(error) => error.sensitive_source()?.expose(),
+                None => source.source()?,
+            };
+        }
+        None
+    }
+
+    pub(crate) fn into_tool_error(
+        self,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Error {
+        Error::tool("tool effect is indeterminate after dispatch").with_source(
+            IndeterminateToolError {
+                effect: self,
+                source: Box::new(source),
+            },
+        )
+    }
+}
+
+#[derive(thiserror::Error)]
+#[error("{effect}")]
+struct IndeterminateToolError {
+    effect: IndeterminateEffect,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl fmt::Debug for IndeterminateToolError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IndeterminateToolError")
+            .field("effect", &self.effect)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Exactly one terminal outcome for an observed high-level run.

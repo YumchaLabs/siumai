@@ -142,6 +142,25 @@ impl Default for McpToolPolicy {
 }
 
 impl McpToolPolicy {
+    /// Auto-approve trusted side-effecting tools for sequential execution without replay.
+    pub fn trusted_auto_approved() -> Self {
+        Self::default().with_approval(ApprovalPolicy::NotRequired)
+    }
+
+    /// Auto-approve a tool the host trusts to be read-only and safe for up to eight concurrent calls.
+    ///
+    /// Recovery may retry when the previous attempt is known to have had no effect.
+    pub fn read_only_auto_approved() -> Self {
+        Self {
+            effect: ToolEffect::ReadOnly,
+            concurrency: ToolConcurrency::SafeParallel {
+                max_in_flight: NonZeroUsize::new(8).expect("constant is non-zero"),
+            },
+            approval: ApprovalPolicy::NotRequired,
+            recovery: RecoveryPolicy::RetryWhenKnownNotApplied,
+        }
+    }
+
     pub fn with_effect(mut self, value: ToolEffect) -> Self {
         self.effect = value;
         self
@@ -191,6 +210,15 @@ pub struct McpClientConfig {
 }
 
 impl McpClientConfig {
+    /// Use default limits and auto-approve tools from a trusted stdio or loopback server.
+    ///
+    /// The endpoint policy also permits plain HTTP on literal loopback addresses.
+    pub fn trusted_local() -> Self {
+        Self::default()
+            .with_http_endpoint_policy(McpHttpEndpointPolicy::AllowHttpLoopback)
+            .with_default_tool_policy(McpToolPolicy::trusted_auto_approved())
+    }
+
     pub fn with_namespace(mut self, namespace: impl Into<String>) -> Result<Self, McpError> {
         let namespace = namespace.into();
         if namespace.is_empty()
@@ -215,7 +243,7 @@ impl McpClientConfig {
         self
     }
 
-    /// Select Direct or one explicit trusted CONNECT route for Streamable HTTP MCP.
+    /// Select SystemProxy (default), Direct, or one explicit trusted CONNECT route for Streamable HTTP MCP.
     ///
     /// This changes network reachability only. MCP endpoint policy, bearer
     /// authentication, message limits, session lifecycle, and replay behavior
@@ -274,10 +302,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_route_defaults_to_direct_and_can_be_replaced_explicitly() {
+    fn trusted_local_opts_into_loopback_and_auto_approval() {
+        let default = McpClientConfig::default();
+        assert_eq!(default.endpoint_policy(), McpHttpEndpointPolicy::HttpsOnly);
+        assert_eq!(
+            default.tool_policy("lookup").approval(),
+            ApprovalPolicy::Required
+        );
+
+        let trusted = McpClientConfig::trusted_local();
+        assert_eq!(
+            trusted.endpoint_policy(),
+            McpHttpEndpointPolicy::AllowHttpLoopback
+        );
+        assert_eq!(
+            trusted.tool_policy("lookup"),
+            McpToolPolicy::trusted_auto_approved()
+        );
+        assert_eq!(
+            trusted.tool_policy("lookup").approval(),
+            ApprovalPolicy::NotRequired
+        );
+    }
+
+    #[test]
+    fn auto_approved_tool_presets_define_effect_concurrency_and_recovery() {
+        let trusted = McpToolPolicy::trusted_auto_approved();
+        assert_eq!(trusted.effect(), ToolEffect::SideEffecting);
+        assert_eq!(trusted.concurrency(), ToolConcurrency::Sequential);
+        assert_eq!(trusted.approval(), ApprovalPolicy::NotRequired);
+        assert_eq!(trusted.recovery(), RecoveryPolicy::NeverReplay);
+
+        let read_only = McpToolPolicy::read_only_auto_approved();
+        assert_eq!(read_only.effect(), ToolEffect::ReadOnly);
+        assert!(matches!(
+            read_only.concurrency(),
+            ToolConcurrency::SafeParallel { max_in_flight } if max_in_flight.get() == 8
+        ));
+        assert_eq!(read_only.approval(), ApprovalPolicy::NotRequired);
+        assert_eq!(
+            read_only.recovery(),
+            RecoveryPolicy::RetryWhenKnownNotApplied
+        );
+    }
+
+    #[test]
+    fn http_route_defaults_to_system_proxy_and_can_be_replaced_explicitly() {
         let config = McpClientConfig::default();
         assert!(matches!(
             config.http_transport_route(),
+            HttpTransportRoute::SystemProxy
+        ));
+
+        let direct = config
+            .clone()
+            .with_http_transport_route(HttpTransportRoute::Direct);
+        assert!(matches!(
+            direct.http_transport_route(),
             HttpTransportRoute::Direct
         ));
 

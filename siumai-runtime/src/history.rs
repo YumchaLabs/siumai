@@ -223,7 +223,17 @@ pub fn project_history(
     target: &ModelTarget,
     policy: ProjectionPolicy,
 ) -> Result<ProjectedHistory, HistoryProjectionError> {
-    let same_domain = same_replay_domain(source, target);
+    project_history_from(request, Some(source), target, policy)
+}
+
+pub(crate) fn project_history_from(
+    request: LanguageRequest,
+    source: Option<&ModelTarget>,
+    target: &ModelTarget,
+    policy: ProjectionPolicy,
+) -> Result<ProjectedHistory, HistoryProjectionError> {
+    let same_domain =
+        source.is_some_and(|source| source.scope().shares_replay_domain(target.scope()));
     let scope = if same_domain {
         ProjectionScope::ReplayDomain
     } else {
@@ -265,7 +275,7 @@ pub fn project_history(
                     ));
                 }
                 ContentPart::ProviderOpaque(item) => {
-                    if opaque_matches_target(&item, target) {
+                    if source.is_some() && opaque_matches_target(&item, target) {
                         projected_content.push(MessagePart::from_parts(
                             ContentPart::ProviderOpaque(item),
                             content_annotations,
@@ -350,10 +360,6 @@ pub fn project_history(
     Ok(projected)
 }
 
-fn same_replay_domain(source: &ModelTarget, target: &ModelTarget) -> bool {
-    source.scope().shares_replay_domain(target.scope())
-}
-
 fn opaque_matches_target(item: &OpaqueProviderItem, target: &ModelTarget) -> bool {
     item.provenance().matches_replay_target(target.scope())
 }
@@ -421,7 +427,9 @@ fn should_reject(policy: ProjectionPolicy, losses: &[ProjectionLoss]) -> bool {
     })
 }
 
-fn classify_opaque_loss(item: &OpaqueProviderItem) -> (ProjectionLossReason, ProjectionSeverity) {
+pub(crate) fn classify_opaque_loss(
+    item: &OpaqueProviderItem,
+) -> (ProjectionLossReason, ProjectionSeverity) {
     let kind = normalize_kind(item.kind());
     let object = item.data().as_object();
     let top_level =

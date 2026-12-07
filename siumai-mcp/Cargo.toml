@@ -7,7 +7,6 @@ authors.workspace = true
 description = "Lifecycle-safe MCP tool bindings for the Siumai runtime"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/siumai-mcp"
 readme = "README.md"
 keywords = ["llm", "ai", "mcp", "tools"]

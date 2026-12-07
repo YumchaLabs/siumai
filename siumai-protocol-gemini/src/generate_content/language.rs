@@ -1,14 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{self, Write};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
+    Citation, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageTermination, MediaData,
     MediaPart, Message, MessageRole, ModelId, OpaqueProviderItem, PartialLanguageOutput,
     PartialLanguageOutputPart, ProviderItemRelation, ProviderProvenance, ProviderScope, ToolCall,
-    ToolChoice, ToolOutcome, ToolResult, Usage, UsageValue, Warning, WarningKind,
+    ToolChoice, ToolOutcome, ToolResult, ToolSpec, Usage, UsageValue, Warning, WarningKind,
+};
+
+use super::controls::{
+    GenerateContentHostedTool, GenerateContentMediaResolution, GenerateContentSafetySetting,
+    valid_developer_cached_content_name, valid_vertex_cached_content_name, validate_hosted_tools,
+    validate_safety_settings,
 };
 
 /// Stable v1 target template for Google's Legacy Generate Content product mode.
@@ -20,25 +27,27 @@ pub const LEGACY_STABLE_V1_STREAM_GENERATE_CONTENT_TARGET: &str =
 /// Provider-native replay kind used for one Generate Content response part.
 pub const GENERATE_CONTENT_PART_KIND: &str = "google.generate_content.part";
 
-const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEDIA_ENCODED_BYTES: usize = (MAX_MEDIA_BYTES / 3 + 1) * 4;
-const MAX_CONTENTS: usize = 512;
-const MAX_PARTS_PER_CONTENT: usize = 256;
+pub(super) const MAX_CONTENTS: usize = 512;
+pub(super) const MAX_PARTS_PER_CONTENT: usize = 256;
 const MAX_CANDIDATES: usize = 1;
-const MAX_RESPONSE_ID_BYTES: usize = 4 * 1024;
-const MAX_METADATA_TEXT_BYTES: usize = 4 * 1024;
-const MAX_PROVIDER_METADATA_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_RESPONSE_ID_BYTES: usize = 4 * 1024;
+pub(super) const MAX_METADATA_TEXT_BYTES: usize = 4 * 1024;
+pub(super) const MAX_PROVIDER_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_MODALITY_ENTRIES: usize = 32;
 const MAX_MODALITY_BYTES: usize = 64;
-const MAX_STOP_SEQUENCES: usize = 5;
+pub(super) const MAX_STOP_SEQUENCES: usize = 5;
+const MAX_GROUNDING_URI_BYTES: usize = 16 * 1024;
 
 /// Service tier accepted by stable v1 Generate Content requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum GenerateContentServiceTier {
+    Unspecified,
     Standard,
     Flex,
     Priority,
@@ -47,6 +56,7 @@ pub enum GenerateContentServiceTier {
 impl GenerateContentServiceTier {
     const fn as_wire(self) -> &'static str {
         match self {
+            Self::Unspecified => "unspecified",
             Self::Standard => "standard",
             Self::Flex => "flex",
             Self::Priority => "priority",
@@ -59,10 +69,16 @@ impl GenerateContentServiceTier {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum GenerateContentThinkingLevel {
+    #[serde(alias = "MINIMAL")]
     Minimal,
+    #[serde(alias = "LOW")]
     Low,
+    #[serde(alias = "MEDIUM")]
     Medium,
+    #[serde(alias = "HIGH")]
     High,
+    #[serde(alias = "XHIGH")]
+    XHigh,
 }
 
 impl GenerateContentThinkingLevel {
@@ -72,6 +88,7 @@ impl GenerateContentThinkingLevel {
             Self::Low => "LOW",
             Self::Medium => "MEDIUM",
             Self::High => "HIGH",
+            Self::XHigh => "XHIGH",
         }
     }
 }
@@ -119,15 +136,52 @@ impl GenerateContentThinkingConfig {
     pub const fn level(&self) -> Option<GenerateContentThinkingLevel> {
         self.level
     }
+
+    /// Check the budget range and exclusivity of Generate Content thinking controls.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.budget.is_some_and(|budget| budget < -1) {
+            return Err(Error::configuration(
+                "Gemini thinking budget must be at least -1",
+            ));
+        }
+        if self.budget.is_some() && self.level.is_some() {
+            return Err(Error::configuration(
+                "Gemini thinking budget and thinking level are mutually exclusive",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Checked protocol-level settings for one portable Generate Content request.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct GenerateContentLanguageConfig {
     service_tier: Option<GenerateContentServiceTier>,
     store: Option<bool>,
     top_k: Option<u32>,
     thinking: Option<GenerateContentThinkingConfig>,
+    hosted_tools: Vec<GenerateContentHostedTool>,
+    safety_settings: Vec<GenerateContentSafetySetting>,
+    media_resolution: Option<GenerateContentMediaResolution>,
+    cached_content: Option<String>,
+    tools_disabled: bool,
+}
+
+impl std::fmt::Debug for GenerateContentLanguageConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GenerateContentLanguageConfig")
+            .field("service_tier", &self.service_tier)
+            .field("store", &self.store)
+            .field("top_k", &self.top_k)
+            .field("thinking", &self.thinking)
+            .field("hosted_tools", &self.hosted_tools)
+            .field("safety_settings", &self.safety_settings)
+            .field("media_resolution", &self.media_resolution)
+            .field("cached_content_present", &self.cached_content.is_some())
+            .field("tools_disabled", &self.tools_disabled)
+            .finish()
+    }
 }
 
 impl GenerateContentLanguageConfig {
@@ -137,6 +191,11 @@ impl GenerateContentLanguageConfig {
             store: None,
             top_k: None,
             thinking: None,
+            hosted_tools: Vec::new(),
+            safety_settings: Vec::new(),
+            media_resolution: None,
+            cached_content: None,
+            tools_disabled: false,
         }
     }
 
@@ -158,6 +217,44 @@ impl GenerateContentLanguageConfig {
     pub const fn with_thinking(mut self, thinking: GenerateContentThinkingConfig) -> Self {
         self.thinking = Some(thinking);
         self
+    }
+
+    pub fn with_hosted_tools(mut self, tools: Vec<GenerateContentHostedTool>) -> Self {
+        self.hosted_tools = tools;
+        self
+    }
+
+    pub fn with_safety_settings(mut self, settings: Vec<GenerateContentSafetySetting>) -> Self {
+        self.safety_settings = settings;
+        self
+    }
+
+    pub const fn with_media_resolution(
+        mut self,
+        resolution: GenerateContentMediaResolution,
+    ) -> Self {
+        self.media_resolution = Some(resolution);
+        self
+    }
+
+    pub fn with_cached_content(mut self, name: impl Into<String>) -> Self {
+        self.cached_content = Some(name.into());
+        self
+    }
+
+    /// Omit tool declarations, tool choice, and the cache reference. A cache may
+    /// contain additional tools, so it cannot participate in a tool-free call.
+    pub const fn with_tools_disabled(mut self, disabled: bool) -> Self {
+        self.tools_disabled = disabled;
+        self
+    }
+
+    pub fn hosted_tools(&self) -> &[GenerateContentHostedTool] {
+        if self.tools_disabled {
+            &[]
+        } else {
+            &self.hosted_tools
+        }
     }
 
     pub const fn service_tier(&self) -> Option<GenerateContentServiceTier> {
@@ -216,48 +313,61 @@ impl DecodedGenerateContent {
     }
 }
 
-/// Encode one stable v1 Generate Content language request.
+/// Encode one Generate Content language request.
+///
+/// Gemini Developer API callers must use v1beta when sending `cachedContent`.
 pub fn encode_language_request(
     request: &LanguageRequest,
     model: &ModelId,
     scope: &ProviderScope,
     config: &GenerateContentLanguageConfig,
 ) -> Result<Value, Error> {
-    request.validate().map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            "Gemini Generate Content language request is invalid",
-        )
-        .with_source(source)
-    })?;
+    let mut without_tools;
+    let request =
+        if config.tools_disabled && (!request.tools.is_empty() || request.tool_choice.is_some()) {
+            without_tools = request.clone();
+            without_tools.tools.clear();
+            without_tools.tool_choice = None;
+            &without_tools
+        } else {
+            request
+        };
+    let mut body = encode_context(
+        request,
+        model,
+        scope,
+        config.hosted_tools(),
+        &mut InlineMedia::Base64,
+    )?;
 
-    let (system_instruction, contents) = encode_messages(&request.messages, scope, model)?;
-    if contents.is_empty() {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
+    if !body.contains_key("contents") {
+        return Err(Error::invalid_input(
             "Gemini Generate Content requires at least one non-system content turn",
         ));
     }
-    if contents.len() > MAX_CONTENTS {
-        return Err(Error::new(
-            ErrorKind::LimitExceeded,
-            "Gemini Generate Content request exceeded the content-turn limit",
-        ));
+    if let Some(name) = config
+        .cached_content
+        .as_ref()
+        .filter(|_| !config.tools_disabled)
+    {
+        if !valid_developer_cached_content_name(name) && !valid_vertex_cached_content_name(name) {
+            return Err(Error::invalid_input(
+                "Gemini cached content name is invalid",
+            ));
+        }
+        if body.contains_key("systemInstruction")
+            || body.contains_key("tools")
+            || request.tool_choice.is_some()
+        {
+            return Err(Error::invalid_input(
+                "Gemini cached content cannot be combined with request-level system instructions, tools, or tool choice",
+            ));
+        }
+        body.insert("cachedContent".to_string(), Value::from(name.as_str()));
     }
-
-    let mut body = Map::new();
-    body.insert("contents".to_string(), Value::Array(contents));
-    if let Some(system_instruction) = system_instruction {
-        body.insert(
-            "systemInstruction".to_string(),
-            json!({"parts": system_instruction}),
-        );
-    }
-    if !request.tools.is_empty() {
-        body.insert("tools".to_string(), encode_tools(request)?);
-    }
-    if let Some(tool_config) = encode_tool_choice(request)? {
-        body.insert("toolConfig".to_string(), tool_config);
+    validate_safety_settings(&config.safety_settings)?;
+    if !config.safety_settings.is_empty() {
+        body.insert("safetySettings".to_string(), json!(config.safety_settings));
     }
 
     let generation_config = encode_generation_config(request, config)?;
@@ -286,7 +396,121 @@ pub fn encode_language_request(
     Ok(body)
 }
 
+/// Encode the content and tool fields shared by Generate Content and CachedContent.
+///
+/// The resource caller supplies its model name, expiration and display name.
+pub fn encode_cached_content_context(
+    model: &ModelId,
+    scope: &ProviderScope,
+    messages: Vec<Message>,
+    tools: Vec<ToolSpec>,
+    hosted_tools: &[GenerateContentHostedTool],
+) -> Result<Map<String, Value>, Error> {
+    encode_cached_context(model, scope, messages, tools, hosted_tools, None)
+}
+
+/// Encode a cached content context within a compact JSON byte budget.
+///
+/// Reserve space for resource fields such as `model` before choosing the budget.
+/// Inline base64 data are allocated only after the context fits.
+pub fn encode_cached_content_context_with_limit(
+    model: &ModelId,
+    scope: &ProviderScope,
+    messages: Vec<Message>,
+    tools: Vec<ToolSpec>,
+    hosted_tools: &[GenerateContentHostedTool],
+    max_bytes: usize,
+) -> Result<Map<String, Value>, Error> {
+    encode_cached_context(model, scope, messages, tools, hosted_tools, Some(max_bytes))
+}
+
+fn encode_cached_context(
+    model: &ModelId,
+    scope: &ProviderScope,
+    messages: Vec<Message>,
+    tools: Vec<ToolSpec>,
+    hosted_tools: &[GenerateContentHostedTool],
+    max_bytes: Option<usize>,
+) -> Result<Map<String, Value>, Error> {
+    let request = LanguageRequest::new(messages).with_tools(tools);
+    let mut media = if max_bytes.is_some() {
+        InlineMedia::Measure(0)
+    } else {
+        InlineMedia::Base64
+    };
+    let body = encode_context(&request, model, scope, hosted_tools, &mut media)?;
+    if body.is_empty() {
+        return Err(Error::invalid_input(
+            "Gemini cached content requires content, instructions, or tools",
+        ));
+    }
+    if let (Some(max_bytes), InlineMedia::Measure(base64_bytes)) = (max_bytes, media) {
+        let json_bytes = encoded_json_size(&body).map_err(|source| {
+            Error::invalid_input("Gemini cached content context could not be measured")
+                .with_source(source)
+        })?;
+        if json_bytes.saturating_add(base64_bytes) > max_bytes {
+            return Err(Error::invalid_input(
+                "Gemini cached content request exceeded the configured body limit",
+            ));
+        }
+        if base64_bytes != 0 {
+            drop(body);
+            return encode_context(
+                &request,
+                model,
+                scope,
+                hosted_tools,
+                &mut InlineMedia::Base64,
+            );
+        }
+    }
+    Ok(body)
+}
+
+fn encode_context(
+    request: &LanguageRequest,
+    model: &ModelId,
+    scope: &ProviderScope,
+    hosted_tools: &[GenerateContentHostedTool],
+    media: &mut InlineMedia,
+) -> Result<Map<String, Value>, Error> {
+    request.validate().map_err(|source| {
+        Error::invalid_input("Gemini language context is invalid").with_source(source)
+    })?;
+    let (system_instruction, contents) = encode_messages(&request.messages, scope, model, media)?;
+    if contents.len() > MAX_CONTENTS
+        || system_instruction
+            .as_ref()
+            .is_some_and(|parts| parts.len() > MAX_PARTS_PER_CONTENT)
+    {
+        return Err(Error::new(
+            ErrorKind::LimitExceeded,
+            "Gemini language context exceeded the content limit",
+        ));
+    }
+    let mut body = Map::new();
+    if !contents.is_empty() {
+        body.insert("contents".to_string(), Value::Array(contents));
+    }
+    if let Some(parts) = system_instruction {
+        body.insert("systemInstruction".to_string(), json!({"parts": parts}));
+    }
+    let tools = encode_tools(&request.tools, hosted_tools)?;
+    if !tools.is_empty() {
+        body.insert("tools".to_string(), Value::Array(tools));
+    }
+    let mixed_tools = !hosted_tools.is_empty() && !request.tools.is_empty();
+    if let Some(tool_config) = encode_tool_config(request, mixed_tools)? {
+        body.insert("toolConfig".to_string(), tool_config);
+    }
+    Ok(body)
+}
+
 /// Decode one complete stable v1 Generate Content language response.
+///
+/// Web and Maps grounding sources with citable URIs become portable citations.
+/// Original grounding attribution remains available in the response's provider metadata.
 pub fn decode_language_response(
     body: &[u8],
     scope: &ProviderScope,
@@ -372,29 +596,44 @@ fn encode_generation_config(
         }
         wire.insert("topK".to_string(), Value::from(top_k));
     }
-    if let Some(thinking) = &config.thinking {
-        if thinking.budget.is_some() && thinking.level.is_some() {
-            return Err(Error::new(
-                ErrorKind::Configuration,
-                "Gemini thinking budget and thinking level are mutually exclusive",
+    if let Some(resolution) = config.media_resolution {
+        wire.insert("mediaResolution".to_string(), json!(resolution));
+    }
+    let mut thinking = config.thinking.unwrap_or_default();
+    if let Some(reasoning) = generation.reasoning {
+        if thinking.budget.is_some() || thinking.level.is_some() {
+            return Err(Error::configuration(
+                "Gemini thinking budget or level conflicts with the unified reasoning effort",
             ));
         }
-        let mut value = Map::new();
-        if let Some(include) = thinking.include_thoughts {
-            value.insert("includeThoughts".to_string(), Value::Bool(include));
-        }
-        if let Some(budget) = thinking.budget {
-            value.insert("thinkingBudget".to_string(), Value::from(budget));
-        }
-        if let Some(level) = thinking.level {
-            value.insert(
-                "thinkingLevel".to_string(),
-                Value::String(level.as_wire().to_string()),
-            );
-        }
-        if !value.is_empty() {
-            wire.insert("thinkingConfig".to_string(), Value::Object(value));
-        }
+        use siumai_core::ReasoningEffort;
+        thinking = match reasoning {
+            ReasoningEffort::None => thinking.with_budget(0),
+            ReasoningEffort::Minimal => thinking.with_level(GenerateContentThinkingLevel::Minimal),
+            ReasoningEffort::Low => thinking.with_level(GenerateContentThinkingLevel::Low),
+            ReasoningEffort::Medium => thinking.with_level(GenerateContentThinkingLevel::Medium),
+            ReasoningEffort::High => thinking.with_level(GenerateContentThinkingLevel::High),
+            ReasoningEffort::XHigh => thinking.with_level(GenerateContentThinkingLevel::XHigh),
+            _ => {
+                return Err(Error::unsupported(
+                    "Gemini Generate Content does not support this reasoning effort",
+                ));
+            }
+        };
+    }
+    thinking.validate()?;
+    let mut value = Map::new();
+    if let Some(include) = thinking.include_thoughts {
+        value.insert("includeThoughts".to_string(), Value::Bool(include));
+    }
+    if let Some(budget) = thinking.budget {
+        value.insert("thinkingBudget".to_string(), Value::from(budget));
+    }
+    if let Some(level) = thinking.level {
+        value.insert("thinkingLevel".to_string(), Value::from(level.as_wire()));
+    }
+    if !value.is_empty() {
+        wire.insert("thinkingConfig".to_string(), Value::Object(value));
     }
     if let Some(structured) = &request.structured_output {
         if !structured.strict {
@@ -420,15 +659,19 @@ fn encode_messages(
     messages: &[Message],
     scope: &ProviderScope,
     model: &ModelId,
+    inline_media: &mut InlineMedia,
 ) -> Result<(Option<Vec<Value>>, Vec<Value>), Error> {
     let mut system_parts = Vec::new();
     let mut contents = Vec::new();
-    let mut ordinary_turn_seen = false;
+    let mut preceding_calls = None;
 
-    for message in messages {
+    for turn in messages.chunk_by(|left, right| {
+        left.role() == MessageRole::Tool && right.role() == MessageRole::Tool
+    }) {
+        let message = &turn[0];
         match message.role() {
             MessageRole::System | MessageRole::Developer => {
-                if ordinary_turn_seen {
+                if !contents.is_empty() {
                     return Err(Error::new(
                         ErrorKind::Unsupported,
                         "Gemini cannot preserve a system or developer instruction after conversation content",
@@ -445,13 +688,13 @@ fn encode_messages(
                 }
             }
             MessageRole::User => {
-                ordinary_turn_seen = true;
+                preceding_calls = None;
                 let parts = message
                     .content()
                     .iter()
                     .map(|part| match part.content() {
                         ContentPart::Text { text } => Ok(json!({"text": text})),
-                        ContentPart::Media(media) => encode_media(media),
+                        ContentPart::Media(media) => encode_media(media, inline_media),
                         _ => Err(Error::new(
                             ErrorKind::InvalidInput,
                             "Gemini user content contains an unsupported part",
@@ -461,24 +704,21 @@ fn encode_messages(
                 push_content(&mut contents, "user", parts)?;
             }
             MessageRole::Assistant => {
-                ordinary_turn_seen = true;
-                let parts = encode_assistant_message(message, scope, model)?;
-                push_content(&mut contents, "model", parts)?;
+                let assistant = encode_assistant_message(message, scope, model, inline_media)?;
+                push_content(&mut contents, "model", assistant.parts)?;
+                preceding_calls = Some(assistant.calls);
             }
             MessageRole::Tool => {
-                ordinary_turn_seen = true;
-                let parts = message
-                    .content()
-                    .iter()
-                    .map(|part| match part.content() {
-                        ContentPart::ToolResult(result) => encode_tool_result(result),
-                        _ => Err(Error::new(
-                            ErrorKind::InvalidInput,
-                            "Gemini tool message contains an unsupported part",
-                        )),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                push_content(&mut contents, "user", parts)?;
+                if let Some(calls) = preceding_calls.take() {
+                    let parts = encode_tool_turn(turn, &calls)?;
+                    push_content(&mut contents, "user", parts)?;
+                } else {
+                    let calls = BTreeMap::new();
+                    for message in turn {
+                        let parts = encode_tool_turn(std::slice::from_ref(message), &calls)?;
+                        push_content(&mut contents, "user", parts)?;
+                    }
+                }
             }
             _ => {
                 return Err(Error::new(
@@ -509,11 +749,36 @@ fn push_content(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) -> Res
     Ok(())
 }
 
-fn encode_assistant_message(
-    message: &Message,
+#[derive(Default)]
+struct AssistantTurn<'a> {
+    parts: Vec<Value>,
+    calls: BTreeMap<&'a str, ReplayedCall<'a>>,
+}
+
+struct ReplayedCall<'a> {
+    name: &'a str,
+    native_id: Option<&'a str>,
+    position: usize,
+}
+
+impl<'a> AssistantTurn<'a> {
+    fn record_call(&mut self, local_id: &'a str, call: ReplayedCall<'a>) -> Result<(), Error> {
+        if self.calls.insert(local_id, call).is_some() {
+            return Err(Error::invalid_input(
+                "Gemini assistant history has duplicate function-call identities in one turn",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn encode_assistant_message<'a>(
+    message: &'a Message,
     scope: &ProviderScope,
     model: &ModelId,
-) -> Result<Vec<Value>, Error> {
+    inline_media: &mut InlineMedia,
+) -> Result<AssistantTurn<'a>, Error> {
+    let mut assistant = AssistantTurn::default();
     let mut suppressed = BTreeSet::new();
     for (opaque_index, part) in message.content().iter().enumerate() {
         let ContentPart::ProviderOpaque(opaque) = part.content() else {
@@ -530,31 +795,47 @@ fn encode_assistant_message(
                     "Gemini replay function-call arguments must be a JSON object",
                 ));
             }
-            let caller_id = opaque
+            let native_id = call.get("id").and_then(Value::as_str);
+            let local_id = opaque
                 .relations()
                 .iter()
                 .find(|relation| relation.kind() == "call")
                 .map(ProviderItemRelation::target_id)
-                .or_else(|| call.get("id").and_then(Value::as_str));
-            if let Some(caller_id) = caller_id
-                && let Some((index, sibling)) = message
+                .or(native_id);
+            if let Some(local_id) = local_id {
+                assistant.record_call(local_id, ReplayedCall {
+                    name,
+                    native_id,
+                    position: opaque_index,
+                })?;
+                if let Some((index, sibling)) = message
                     .content()
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, candidate)| match candidate.content() {
-                        ContentPart::ToolCall(call) if call.id() == caller_id => {
+                    .find_map(|(index, candidate)| match candidate.content() {
+                        ContentPart::ToolCall(call) if call.id() == local_id => {
                             Some((index, call))
                         }
                         _ => None,
                     })
-                    .next()
-            {
-                if sibling.name() != name || sibling.arguments() != &arguments {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        "Gemini native function-call replay disagrees with its portable sibling",
-                    ));
+                {
+                    if sibling.name() != name || sibling.arguments() != &arguments {
+                        return Err(Error::invalid_input(
+                            "Gemini native function-call replay disagrees with its portable sibling",
+                        ));
+                    }
+                    suppressed.insert(index);
                 }
+            }
+        } else if raw.get("thoughtSignature").is_some()
+            && (raw.get("inlineData").is_some() || raw.get("fileData").is_some())
+        {
+            // Projection places the matching media immediately before its native part.
+            // Pair by position so a separate attachment with the same data is preserved.
+            if let Some(index) = opaque_index.checked_sub(1)
+                && let ContentPart::Media(media) = message.content()[index].content()
+                && media == &decode_media(raw)?
+            {
                 suppressed.insert(index);
             }
         } else if raw.get("thought").and_then(Value::as_bool) == Some(true)
@@ -583,17 +864,14 @@ fn encode_assistant_message(
         }
     }
 
-    let mut parts = Vec::new();
     for (index, part) in message.content().iter().enumerate() {
         if suppressed.contains(&index) {
             continue;
         }
-        match part.content() {
-            ContentPart::Text { text } => parts.push(json!({"text": text})),
-            ContentPart::Reasoning { text } => {
-                parts.push(json!({"text": text, "thought": true}));
-            }
-            ContentPart::Media(media) => parts.push(encode_media(media)?),
+        let wire = match part.content() {
+            ContentPart::Text { text } => json!({"text": text}),
+            ContentPart::Reasoning { text } => json!({"text": text, "thought": true}),
+            ContentPart::Media(media) => encode_media(media, inline_media)?,
             ContentPart::ToolCall(call) => {
                 if !call.arguments().is_object() {
                     return Err(Error::new(
@@ -601,24 +879,32 @@ fn encode_assistant_message(
                         "Gemini function-call arguments must be a JSON object",
                     ));
                 }
-                parts.push(json!({
+                assistant.record_call(
+                    call.id(),
+                    ReplayedCall {
+                        name: call.name(),
+                        native_id: None,
+                        position: index,
+                    },
+                )?;
+                json!({
                     "functionCall": {
-                        "id": call.id(),
                         "name": call.name(),
                         "args": call.arguments(),
                     }
-                }));
+                })
             }
-            ContentPart::ProviderOpaque(opaque) => parts.push(opaque.data().clone()),
+            ContentPart::ProviderOpaque(opaque) => opaque.data().clone(),
             _ => {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     "Gemini assistant history contains an unsupported content part",
                 ));
             }
-        }
+        };
+        assistant.parts.push(wire);
     }
-    Ok(parts)
+    Ok(assistant)
 }
 
 fn validate_replay_item(
@@ -644,7 +930,15 @@ fn validate_replay_item(
     Ok(())
 }
 
-fn encode_media(media: &MediaPart) -> Result<Value, Error> {
+pub(super) enum InlineMedia {
+    Base64,
+    Measure(usize),
+}
+
+pub(super) fn encode_media(
+    media: &MediaPart,
+    inline_media: &mut InlineMedia,
+) -> Result<Value, Error> {
     if media.name.is_some() {
         return Err(Error::new(
             ErrorKind::Unsupported,
@@ -665,10 +959,17 @@ fn encode_media(media: &MediaPart) -> Result<Value, Error> {
                     "Gemini inline media violated the protocol media limit",
                 ));
             }
+            let data = match inline_media {
+                InlineMedia::Base64 => base64::engine::general_purpose::STANDARD.encode(bytes),
+                InlineMedia::Measure(encoded_bytes) => {
+                    *encoded_bytes = encoded_bytes.saturating_add(bytes.len().div_ceil(3) * 4);
+                    String::new()
+                }
+            };
             Ok(json!({
                 "inlineData": {
                     "mimeType": media.media_type,
-                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                    "data": data,
                 }
             }))
         }
@@ -693,7 +994,56 @@ fn encode_media(media: &MediaPart) -> Result<Value, Error> {
     }
 }
 
-fn encode_tool_result(result: &ToolResult) -> Result<Value, Error> {
+fn encode_tool_turn(
+    messages: &[Message],
+    calls: &BTreeMap<&str, ReplayedCall<'_>>,
+) -> Result<Vec<Value>, Error> {
+    let mut responses = BTreeMap::new();
+    for message in messages {
+        if message.content().is_empty() {
+            return Err(Error::invalid_input(
+                "Gemini content turns must not be empty",
+            ));
+        }
+        for part in message.content() {
+            let ContentPart::ToolResult(result) = part.content() else {
+                return Err(Error::invalid_input(
+                    "Gemini tool message contains an unsupported part",
+                ));
+            };
+            if responses.len() >= MAX_PARTS_PER_CONTENT {
+                return Err(Error::new(
+                    ErrorKind::LimitExceeded,
+                    "Gemini content turn exceeded the part limit",
+                ));
+            }
+            let (position, native_id) = if calls.is_empty() {
+                (responses.len(), None)
+            } else {
+                let call = calls.get(result.call_id.as_str()).ok_or_else(|| {
+                    Error::invalid_input(
+                        "Gemini tool result does not match a call in the preceding model turn",
+                    )
+                })?;
+                if call.name != result.name || responses.contains_key(&call.position) {
+                    return Err(Error::invalid_input(
+                        "Gemini tool result has a mismatched name or duplicates a call in this turn",
+                    ));
+                }
+                (call.position, call.native_id)
+            };
+            responses.insert(position, encode_tool_result(result, native_id)?);
+        }
+    }
+    if !calls.is_empty() && responses.len() != calls.len() {
+        return Err(Error::invalid_input(
+            "Gemini requires a result for every function call in the preceding model turn",
+        ));
+    }
+    Ok(responses.into_values().collect())
+}
+
+fn encode_tool_result(result: &ToolResult, native_id: Option<&str>) -> Result<Value, Error> {
     if !valid_bounded_text(&result.call_id, MAX_METADATA_TEXT_BYTES)
         || !valid_bounded_text(&result.name, 128)
     {
@@ -737,18 +1087,21 @@ fn encode_tool_result(result: &ToolResult) -> Result<Value, Error> {
         MAX_PROVIDER_METADATA_BYTES,
         "Gemini tool result exceeded the protocol value limit",
     )?;
-    Ok(json!({
-        "functionResponse": {
-            "id": result.call_id,
-            "name": result.name,
-            "response": response,
-        }
-    }))
+    let mut function_response = Map::new();
+    function_response.insert("name".to_string(), Value::from(result.name.as_str()));
+    function_response.insert("response".to_string(), response);
+    if let Some(id) = native_id {
+        function_response.insert("id".to_string(), Value::from(id));
+    }
+    Ok(json!({"functionResponse": function_response}))
 }
 
-fn encode_tools(request: &LanguageRequest) -> Result<Value, Error> {
-    let declarations = request
-        .tools
+fn encode_tools(
+    functions: &[ToolSpec],
+    hosted: &[GenerateContentHostedTool],
+) -> Result<Vec<Value>, Error> {
+    validate_hosted_tools(hosted)?;
+    let declarations = functions
         .iter()
         .map(|tool| {
             if !tool.input_schema().is_object() {
@@ -757,47 +1110,145 @@ fn encode_tools(request: &LanguageRequest) -> Result<Value, Error> {
                     "Gemini function declarations require an object schema",
                 ));
             }
-            let description = tool.description().ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "Gemini function declarations require a description",
-                )
-            })?;
-            Ok(json!({
-                "name": tool.name(),
-                "description": description,
-                "parameters": tool.input_schema(),
-            }))
+            let mut declaration = Map::new();
+            declaration.insert("name".to_string(), Value::from(tool.name()));
+            if let Some(description) = tool.description().filter(|text| !text.trim().is_empty()) {
+                declaration.insert("description".to_string(), Value::from(description));
+            }
+            declaration.insert(
+                "parametersJsonSchema".to_string(),
+                tool.input_schema().clone(),
+            );
+            Ok(Value::Object(declaration))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    Ok(json!([{"functionDeclarations": declarations}]))
+    let mut tools = Vec::with_capacity(usize::from(!declarations.is_empty()) + hosted.len());
+    if !declarations.is_empty() {
+        tools.push(json!({"functionDeclarations": declarations}));
+    }
+    tools.extend(hosted.iter().map(|tool| json!(tool)));
+    Ok(tools)
 }
 
-fn encode_tool_choice(request: &LanguageRequest) -> Result<Option<Value>, Error> {
-    let Some(choice) = &request.tool_choice else {
-        return Ok(None);
-    };
-    if request.tools.is_empty() {
+fn encode_tool_config(
+    request: &LanguageRequest,
+    mixed_tools: bool,
+) -> Result<Option<Value>, Error> {
+    if request.tool_choice.is_some() && request.tools.is_empty() {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "Gemini tool choice requires at least one function declaration",
         ));
     }
-    let config = match choice {
-        ToolChoice::Auto => json!({"mode": "AUTO"}),
-        ToolChoice::None => json!({"mode": "NONE"}),
-        ToolChoice::Required => json!({"mode": "ANY"}),
-        ToolChoice::Named { name } => {
-            json!({"mode": "ANY", "allowedFunctionNames": [name]})
-        }
-        _ => {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "Gemini does not support this portable tool choice",
+    let mut config = Map::new();
+    if mixed_tools {
+        config.insert(
+            "includeServerSideToolInvocations".to_string(),
+            Value::Bool(true),
+        );
+    }
+    if let Some(choice) = &request.tool_choice {
+        let calling = match choice {
+            ToolChoice::Auto if mixed_tools => json!({"mode": "VALIDATED"}),
+            ToolChoice::Auto => json!({"mode": "AUTO"}),
+            ToolChoice::None => json!({"mode": "NONE"}),
+            ToolChoice::Required => json!({"mode": "ANY"}),
+            ToolChoice::Named { name } => json!({"mode": "ANY", "allowedFunctionNames": [name]}),
+            _ => {
+                return Err(Error::unsupported(
+                    "Gemini does not support this portable tool choice",
+                ));
+            }
+        };
+        config.insert("functionCallingConfig".to_string(), calling);
+    }
+    Ok((!config.is_empty()).then_some(Value::Object(config)))
+}
+
+fn validate_grounding_indices(metadata: &Value) -> Result<(), Error> {
+    if !metadata.is_object() {
+        return Err(Error::protocol_violation(
+            "Gemini grounding metadata was not an object",
+        ));
+    }
+    let chunk_count = grounding_array(metadata, "groundingChunks")?.len();
+    for support in grounding_array(metadata, "groundingSupports")? {
+        if !support.is_object() {
+            return Err(Error::protocol_violation(
+                "Gemini grounding support was not an object",
             ));
         }
-    };
-    Ok(Some(json!({"functionCallingConfig": config})))
+        if grounding_array(support, "groundingChunkIndices")?
+            .iter()
+            .any(|index| {
+                index
+                    .as_u64()
+                    .is_none_or(|index| index >= chunk_count as u64)
+            })
+        {
+            return Err(Error::protocol_violation(
+                "Gemini grounding support contained an invalid grounding chunk index",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn grounding_array<'a>(parent: &'a Value, field: &str) -> Result<&'a [Value], Error> {
+    match parent.get(field) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(values)) => Ok(values),
+        _ => Err(Error::protocol_violation(
+            "Gemini grounding metadata contained an invalid array",
+        )),
+    }
+}
+
+fn grounding_citations(metadata: &Value) -> impl Iterator<Item = Citation> {
+    let mut seen = HashSet::new();
+    metadata
+        .get("groundingChunks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(move |(index, chunk)| {
+            let (kind, source) = chunk
+                .get("web")
+                .and_then(Value::as_object)
+                .map(|web| ("web", web))
+                .or_else(|| {
+                    chunk
+                        .get("maps")
+                        .and_then(Value::as_object)
+                        .map(|maps| ("maps", maps))
+                })?;
+            let uri = source.get("uri")?.as_str()?;
+            if !valid_grounding_uri(uri) || !seen.insert(uri) {
+                return None;
+            }
+            let title = source
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| valid_bounded_text(title, MAX_METADATA_TEXT_BYTES));
+            Some(Citation {
+                source_id: format!("gemini-grounding-{kind}-{index}"),
+                title: title.map(str::to_owned),
+                url: Some(uri.to_owned()),
+                start: None,
+                end: None,
+                provider: BTreeMap::new(),
+            })
+        })
+}
+
+pub(super) fn valid_grounding_uri(uri: &str) -> bool {
+    valid_bounded_text(uri, MAX_GROUNDING_URI_BYTES)
+        && !uri.chars().any(char::is_whitespace)
+        && ["https://", "http://"].iter().any(|prefix| {
+            uri.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        })
 }
 
 pub(crate) fn project_response_value(
@@ -894,6 +1345,10 @@ pub(crate) fn project_response_value(
             "google.generate_content.candidate",
             Some(&metadata),
         )?;
+        if let Some(grounding) = &candidate.grounding_metadata {
+            validate_grounding_indices(grounding)?;
+            projected.extend(grounding_citations(grounding).map(ContentPart::Citation));
+        }
         (terminal, projected, warnings)
     } else if prompt_block_reason(wire.prompt_feedback.as_ref())?.is_some() {
         (
@@ -1003,7 +1458,6 @@ pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, 
                 == thought
             && compatible_text_part(previous)
             && compatible_text_part(&part)
-            && compatible_text_signatures(previous, &part)
         {
             let previous_text = previous
                 .get("text")
@@ -1011,9 +1465,6 @@ pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, 
                 .unwrap_or_default()
                 .to_string();
             previous["text"] = Value::String(previous_text + text);
-            if let Some(signature) = part.get("thoughtSignature") {
-                previous["thoughtSignature"] = signature.clone();
-            }
             continue;
         }
         normalized.push(part);
@@ -1021,16 +1472,12 @@ pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, 
     Ok(normalized)
 }
 
-fn compatible_text_part(part: &Value) -> bool {
+pub(super) fn compatible_text_part(part: &Value) -> bool {
     part.as_object().is_some_and(|object| {
         object
             .keys()
-            .all(|key| matches!(key.as_str(), "text" | "thought" | "thoughtSignature"))
+            .all(|key| matches!(key.as_str(), "text" | "thought"))
     })
-}
-
-fn compatible_text_signatures(left: &Value, right: &Value) -> bool {
-    left.get("thoughtSignature").is_none() && right.get("thoughtSignature").is_none()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1044,6 +1491,12 @@ pub(crate) fn project_response_part(
     content: &mut Vec<ContentPart>,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), Error> {
+    if is_code_part(part) {
+        content.push(ContentPart::ProviderOpaque(opaque_part(
+            part, scope, model, None, None,
+        )?));
+        return Ok(());
+    }
     if let Some(text) = part.get("text").and_then(Value::as_str) {
         if part.get("thought").and_then(Value::as_bool) == Some(true) {
             content.push(ContentPart::Reasoning {
@@ -1066,6 +1519,11 @@ pub(crate) fn project_response_part(
     }
     if part.get("inlineData").is_some() || part.get("fileData").is_some() {
         content.push(ContentPart::Media(decode_media(part)?));
+        if part.get("thoughtSignature").is_some() {
+            content.push(ContentPart::ProviderOpaque(opaque_part(
+                part, scope, model, None, None,
+            )?));
+        }
         return Ok(());
     }
     if let Some(call) = part.get("functionCall") {
@@ -1110,7 +1568,11 @@ pub(crate) fn project_response_part(
     Ok(())
 }
 
-fn decode_media(part: &Value) -> Result<MediaPart, Error> {
+pub(crate) fn is_code_part(part: &Value) -> bool {
+    part.get("executableCode").is_some() || part.get("codeExecutionResult").is_some()
+}
+
+pub(super) fn decode_media(part: &Value) -> Result<MediaPart, Error> {
     if let Some(inline) = part.get("inlineData") {
         let media_type = required_text(
             inline,
@@ -1122,23 +1584,24 @@ fn decode_media(part: &Value) -> Result<MediaPart, Error> {
                 "Gemini returned an invalid inline-media MIME type",
             ));
         }
-        let encoded = required_text(
-            inline,
-            "data",
-            "Gemini inline media omitted its base64 data",
-        )?;
+        let encoded = inline.get("data").and_then(Value::as_str).ok_or_else(|| {
+            Error::protocol_violation("Gemini inline media omitted its base64 data")
+        })?;
         if encoded.len() > MAX_MEDIA_ENCODED_BYTES {
             return Err(Error::new(
                 ErrorKind::ResponseLimit,
                 "Gemini inline media exceeded the encoded media limit",
             ));
         }
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|source| {
-                Error::protocol_violation("Gemini returned invalid base64 media")
-                    .with_source(source)
-            })?;
+        use base64::engine::general_purpose::{STANDARD_PAD_INDIFFERENT, URL_SAFE_PAD_INDIFFERENT};
+        let engine = if encoded.contains(['-', '_']) {
+            URL_SAFE_PAD_INDIFFERENT
+        } else {
+            STANDARD_PAD_INDIFFERENT
+        };
+        let decoded = engine.decode(encoded).map_err(|source| {
+            Error::protocol_violation("Gemini returned invalid base64 media").with_source(source)
+        })?;
         if decoded.is_empty() || decoded.len() > MAX_MEDIA_BYTES {
             return Err(Error::new(
                 ErrorKind::ResponseLimit,
@@ -1154,7 +1617,10 @@ fn decode_media(part: &Value) -> Result<MediaPart, Error> {
     if let Some(file) = part.get("fileData") {
         let media_type =
             required_text(file, "mimeType", "Gemini file media omitted its MIME type")?;
-        let uri = required_text(file, "fileUri", "Gemini file media omitted its URI")?;
+        let uri = file
+            .get("fileUri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::protocol_violation("Gemini file media omitted its URI"))?;
         if !valid_media_type(media_type) || !valid_bounded_text(uri, MAX_METADATA_TEXT_BYTES * 4) {
             return Err(Error::protocol_violation(
                 "Gemini returned invalid file media",
@@ -1297,7 +1763,13 @@ pub(crate) fn decode_usage(wire: Option<UsageMetadataWire>) -> Result<Usage, Err
         .or(sum_all_modalities(wire.cache_tokens_details.as_deref())?);
     let mut usage = Usage::default()
         .with_input_tokens(wire.prompt_token_count)
+        .with_no_cache_input_tokens(
+            wire.prompt_token_count
+                .zip(cached)
+                .and_then(|(prompt, cached)| prompt.checked_sub(cached)),
+        )
         .with_output_tokens(wire.candidates_token_count)
+        .with_text_output_tokens(wire.candidates_token_count)
         .with_total_tokens(wire.total_token_count)
         .with_reasoning_tokens(wire.thoughts_token_count)
         .with_cache_read_tokens(cached)
@@ -1476,20 +1948,38 @@ fn ensure_encoded_value_limit(
     maximum: usize,
     message: &'static str,
 ) -> Result<(), Error> {
-    let length = serde_json::to_vec(value)
-        .map_err(|source| {
-            Error::new(
-                ErrorKind::Internal,
-                "Gemini protocol value could not be measured",
-            )
-            .with_source(source)
-        })?
-        .len();
+    let length = encoded_json_size(value).map_err(|source| {
+        Error::new(
+            ErrorKind::Internal,
+            "Gemini protocol value could not be measured",
+        )
+        .with_source(source)
+    })?;
     if length > maximum {
         Err(Error::new(ErrorKind::ResponseLimit, message))
     } else {
         Ok(())
     }
+}
+
+pub(super) fn encoded_json_size(value: &impl Serialize) -> Result<usize, serde_json::Error> {
+    #[derive(Default)]
+    struct ByteCounter(usize);
+
+    impl Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1637,6 +2127,308 @@ mod tests {
     }
 
     #[test]
+    fn native_controls_encode_one_tool_kind_per_entry_and_documented_enums() {
+        use super::super::controls::{
+            GenerateContentHarmBlockThreshold::*, GenerateContentHarmCategory::*,
+        };
+        use GenerateContentHostedTool::*;
+        use GenerateContentMediaResolution::*;
+
+        let request = LanguageRequest::new(vec![Message::user("hello")])
+            .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()])
+            .with_tool_choice(ToolChoice::Auto);
+        let model = ModelId::new("future-id").unwrap();
+        let config = GenerateContentLanguageConfig::new()
+            .with_hosted_tools(vec![
+                GenerateContentHostedTool::google_search(),
+                CodeExecution {},
+                UrlContext {},
+                GoogleMaps {
+                    enable_widget: Some(true),
+                },
+            ])
+            .with_safety_settings(vec![
+                GenerateContentSafetySetting::new(HateSpeech, BlockNone),
+                GenerateContentSafetySetting::new(Harassment, BlockOnlyHigh),
+                GenerateContentSafetySetting::new(SexuallyExplicit, BlockMediumAndAbove),
+                GenerateContentSafetySetting::new(DangerousContent, BlockLowAndAbove),
+                GenerateContentSafetySetting::new(CivicIntegrity, Off),
+            ]);
+        for (resolution, wire_value) in [
+            (Low, "MEDIA_RESOLUTION_LOW"),
+            (Medium, "MEDIA_RESOLUTION_MEDIUM"),
+            (High, "MEDIA_RESOLUTION_HIGH"),
+        ] {
+            let body = encode_language_request(
+                &request,
+                &model,
+                &scope(),
+                &config.clone().with_media_resolution(resolution),
+            )
+            .unwrap();
+            assert_eq!(
+                body["tools"],
+                json!([
+                    {"functionDeclarations": [{"name": "lookup", "parametersJsonSchema": {"type": "object"}}]},
+                    {"googleSearch": {}}, {"codeExecution": {}}, {"urlContext": {}}, {"googleMaps": {"enableWidget": true}}
+                ])
+            );
+            assert_eq!(
+                body["toolConfig"],
+                json!({"includeServerSideToolInvocations": true, "functionCallingConfig": {"mode": "VALIDATED"}})
+            );
+            assert_eq!(
+                body["safetySettings"],
+                json!([
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_LOW_AND_ABOVE"},
+                    {"category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "OFF"}
+                ])
+            );
+            assert_eq!(body["generationConfig"]["mediaResolution"], wire_value);
+        }
+        assert_eq!(
+            json!(GoogleMaps {
+                enable_widget: None
+            }),
+            json!({"googleMaps": {}})
+        );
+        assert_eq!(
+            serde_json::from_value::<GenerateContentHostedTool>(
+                json!({"googleMaps":{"enableWidget":false}})
+            )
+            .unwrap(),
+            GoogleMaps {
+                enable_widget: Some(false)
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_tool_and_safety_duplicates_and_suppresses_all_tool_sources() {
+        use super::super::controls::{
+            GenerateContentHarmBlockThreshold::Off, GenerateContentHarmCategory::Harassment,
+        };
+        let model = ModelId::new("future-id").unwrap();
+        let request = LanguageRequest::new(vec![Message::user("hello")]);
+        let tool = GenerateContentHostedTool::GoogleMaps {
+            enable_widget: Some(true),
+        };
+        let setting = GenerateContentSafetySetting::new(Harassment, Off);
+        for config in [
+            GenerateContentLanguageConfig::new().with_hosted_tools(vec![
+                tool,
+                GenerateContentHostedTool::GoogleMaps {
+                    enable_widget: None,
+                },
+            ]),
+            GenerateContentLanguageConfig::new().with_safety_settings(vec![setting, setting]),
+        ] {
+            assert_eq!(
+                encode_language_request(&request, &model, &scope(), &config)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+
+        let request = request
+            .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()])
+            .with_tool_choice(ToolChoice::Named {
+                name: "unused-choice".to_owned(),
+            });
+        let config = GenerateContentLanguageConfig::new()
+            .with_hosted_tools(vec![tool])
+            .with_cached_content("cachedContents/contains-tools")
+            .with_safety_settings(vec![setting])
+            .with_tools_disabled(true);
+        let body = encode_language_request(&request, &model, &scope(), &config).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "safetySettings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"}],
+            })
+        );
+    }
+
+    #[test]
+    fn caches_encode_by_reference_and_reject_competing_context() {
+        let model = ModelId::new("future-id").unwrap();
+        let request = LanguageRequest::new(vec![Message::user("hello")]);
+        for name in [
+            "cachedContents/demo",
+            "projects/123456789012/locations/global/cachedContents/demo",
+        ] {
+            let config = GenerateContentLanguageConfig::new().with_cached_content(name);
+            let body = encode_language_request(&request, &model, &scope(), &config).unwrap();
+            assert_eq!(body["cachedContent"], name);
+            let with_instruction = request.clone().with_system("override");
+            let with_function = request.clone().with_tools([ToolSpec::new(
+                "lookup",
+                None,
+                json!({"type": "object"}),
+            )
+            .unwrap()]);
+            let with_choice = request.clone().with_tool_choice(ToolChoice::Auto);
+            for conflict in [with_instruction, with_function, with_choice] {
+                assert_eq!(
+                    encode_language_request(&conflict, &model, &scope(), &config)
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::InvalidInput
+                );
+            }
+            assert_eq!(
+                encode_language_request(
+                    &request,
+                    &model,
+                    &scope(),
+                    &config.with_hosted_tools(vec![GenerateContentHostedTool::google_search()])
+                )
+                .unwrap_err()
+                .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        let config =
+            GenerateContentLanguageConfig::new().with_cached_content("cachedContents/../invalid");
+        assert_eq!(
+            encode_language_request(&request, &model, &scope(), &config)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn grounding_projects_citable_web_and_maps_uris_and_retains_native_metadata() {
+        let model = ModelId::new("future-id").unwrap();
+        let mut chunks = vec![
+            json!({"web": {"uri": "https://example.test/first", "title": "First"}}),
+            json!({"web": {"uri": "https://example.test/first", "title": "Repeated"}}),
+            json!({"web": null, "maps": {"uri": "https://example.test/map", "title": "Place", "placeId": "places/123"}}),
+            json!({"maps": {"placeId": "places/456"}}),
+            json!({"web": {"uri": "javascript:ignored"}}),
+            json!({"web": {"uri": format!("https://example.test/{}", "a".repeat(MAX_GROUNDING_URI_BYTES))}}),
+            json!({"web": {"uri": "https://example.test/missing-title"}}),
+            json!({"web": {"uri": "https://example.test/long-title", "title": "t".repeat(MAX_METADATA_TEXT_BYTES + 1)}}),
+        ];
+        chunks.extend(
+            (0..129)
+                .map(|index| json!({ "web": {"uri": format!("https://example.test/{index}")} })),
+        );
+        let metadata = json!({"groundingChunks": chunks, "groundingSupports": [{"groundingChunkIndices": [0]}], "future": {"value": true}});
+        let native = json!({"candidates": [{"content": {"parts": [{"text": "answer"}]}, "finishReason": "STOP", "groundingMetadata": metadata}]});
+        let decoded =
+            decode_language_response(native.to_string().as_bytes(), &scope(), &model).unwrap();
+        let response = decoded.portable().unwrap();
+        let citations = response
+            .content()
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Citation(citation) => Some(citation),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(citations.len(), 133);
+        assert_eq!(citations[0].title.as_deref(), Some("First"));
+        assert_eq!(
+            citations[0].url.as_deref(),
+            Some("https://example.test/first")
+        );
+        assert_eq!(citations[0].source_id, "gemini-grounding-web-0");
+        assert_eq!(citations[1].source_id, "gemini-grounding-maps-2");
+        assert_eq!(citations[1].url(), Some("https://example.test/map"));
+        assert_eq!(citations[1].title.as_deref(), Some("Place"));
+        assert_eq!(
+            citations[2].url(),
+            Some("https://example.test/missing-title")
+        );
+        assert_eq!(citations[3].url(), Some("https://example.test/long-title"));
+        assert!(citations[2].title.is_none() && citations[3].title.is_none());
+        assert_eq!(
+            response.provider_metadata()["google.generate_content.candidate"]["groundingMetadata"],
+            metadata
+        );
+
+        let oversized = json!({"candidates": [{"finishReason": "STOP", "groundingMetadata": {"future": "a".repeat(MAX_PROVIDER_METADATA_BYTES)}}]});
+        assert_eq!(
+            decode_language_response(oversized.to_string().as_bytes(), &scope(), &model)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ResponseLimit
+        );
+    }
+
+    #[test]
+    fn usage_keeps_candidate_and_thought_output_separate() {
+        use siumai_core::UsageValue;
+
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        for (cached, no_cache) in [(Some(4), UsageValue::Known(6)), (None, UsageValue::Unknown)] {
+            let body = serde_json::to_vec(&json!({
+                "candidates": [{
+                    "index": 0,
+                    "content": {"role": "model", "parts": [{"text": "result"}]},
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "cachedContentTokenCount": cached,
+                    "candidatesTokenCount": 20,
+                    "thoughtsTokenCount": 7
+                }
+            }))
+            .unwrap();
+            let decoded = decode_language_response(&body, &scope(), &model).unwrap();
+            let usage = decoded.portable().unwrap().usage();
+            assert_eq!(usage.no_cache_input_tokens(), no_cache);
+            assert_eq!(usage.text_output_tokens(), UsageValue::Known(20));
+            assert_eq!(usage.reasoning_tokens, UsageValue::Known(7));
+        }
+    }
+
+    #[test]
+    fn thinking_options_merge_include_thoughts_with_unified_reasoning() {
+        use siumai_core::ReasoningEffort;
+
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        let mut request = LanguageRequest::new(vec![Message::user("hello")]);
+        let thinking = GenerateContentThinkingConfig::new().with_include_thoughts(true);
+        let config = GenerateContentLanguageConfig::new().with_thinking(thinking);
+        for (effort, expected) in [
+            (
+                ReasoningEffort::High,
+                json!({"includeThoughts": true, "thinkingLevel": "HIGH"}),
+            ),
+            (
+                ReasoningEffort::None,
+                json!({"includeThoughts": true, "thinkingBudget": 0}),
+            ),
+        ] {
+            request.generation.reasoning = Some(effort);
+            let body = encode_language_request(&request, &model, &scope(), &config).unwrap();
+            assert_eq!(body["generationConfig"]["thinkingConfig"], expected);
+        }
+        for conflict in [
+            thinking.with_budget(1024),
+            thinking.with_level(GenerateContentThinkingLevel::Low),
+        ] {
+            let error = encode_language_request(
+                &request,
+                &model,
+                &scope(),
+                &GenerateContentLanguageConfig::new().with_thinking(conflict),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Configuration);
+        }
+    }
+
+    #[test]
     fn request_preserves_instruction_order_and_uses_current_response_format() {
         let model = ModelId::new("gemini-3.6-flash").unwrap();
         let tool = ToolSpec::new(
@@ -1769,6 +2561,137 @@ mod tests {
     }
 
     #[test]
+    fn parallel_tool_results_follow_call_order_and_preserve_optional_native_ids() {
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        for native_ids in [
+            [None, None],
+            [Some("native-first"), Some("native-second")],
+            [None, Some("native-second")],
+        ] {
+            let mut calls = [
+                json!({"functionCall": {"name": "lookup", "args": {"key": "first"}}, "thoughtSignature": "c2ln"}),
+                json!({"functionCall": {"name": "lookup", "args": {"key": "second"}}}),
+            ];
+            for (part, id) in calls.iter_mut().zip(native_ids) {
+                if let Some(id) = id {
+                    part["functionCall"]["id"] = json!(id);
+                }
+            }
+            let native = json!({
+                "responseId": "parallel-calls",
+                "candidates": [{
+                    "content": {"role": "model", "parts": calls},
+                    "finishReason": "STOP"
+                }]
+            });
+            let response =
+                decode_language_response(native.to_string().as_bytes(), &scope(), &model)
+                    .unwrap()
+                    .into_result()
+                    .unwrap();
+            let calls_in_response = response
+                .content()
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::ToolCall(call) => Some(call),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(calls_in_response.len(), 2);
+            assert_ne!(calls_in_response[0].id(), calls_in_response[1].id());
+
+            let mut turns = vec![
+                Message::user("look up both keys"),
+                response.project_assistant_history().into_message().unwrap(),
+            ];
+            turns.extend(calls_in_response.iter().rev().map(|call| {
+                Message::tool_result(ToolResult {
+                    call_id: call.id().to_owned(),
+                    name: call.name().to_owned(),
+                    outcome: ToolOutcome::Success {
+                        value: call.arguments().clone(),
+                    },
+                })
+            }));
+            turns.push(Message::user("summarize"));
+            let encoded = encode_language_request(
+                &LanguageRequest::new(turns),
+                &model,
+                &scope(),
+                &GenerateContentLanguageConfig::new(),
+            )
+            .unwrap();
+            let contents = encoded["contents"].as_array().unwrap();
+            assert_eq!(contents.len(), 4);
+            assert_eq!(contents[1], native["candidates"][0]["content"]);
+            assert_eq!(contents[2]["role"], "user");
+            let responses = contents[2]["parts"].as_array().unwrap();
+            assert_eq!(responses.len(), 2);
+            for ((part, key), native_id) in
+                responses.iter().zip(["first", "second"]).zip(native_ids)
+            {
+                let mut expected = json!({"name": "lookup", "response": {"key": key}});
+                if let Some(id) = native_id {
+                    expected["id"] = json!(id);
+                }
+                assert_eq!(part["functionResponse"], expected);
+            }
+            assert_eq!(contents[3]["parts"], json!([{"text": "summarize"}]));
+        }
+    }
+
+    #[test]
+    fn portable_tool_call_ids_are_local_and_results_must_match_the_call() {
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        let assistant = Message::assistant_parts([ContentPart::ToolCall(
+            ToolCall::local("local-id", "lookup", json!({})).unwrap(),
+        )])
+        .unwrap();
+        let result = |id: &str, name: &str| {
+            Message::tool_result(ToolResult {
+                call_id: id.to_owned(),
+                name: name.to_owned(),
+                outcome: ToolOutcome::Success { value: json!(42) },
+            })
+        };
+        let encode = |messages| {
+            encode_language_request(
+                &LanguageRequest::new(messages),
+                &model,
+                &scope(),
+                &GenerateContentLanguageConfig::new(),
+            )
+        };
+        let body = encode(vec![assistant.clone(), result("local-id", "lookup")]).unwrap();
+        assert!(
+            body["contents"][0]["parts"][0]["functionCall"]
+                .get("id")
+                .is_none()
+        );
+        assert!(
+            body["contents"][1]["parts"][0]["functionResponse"]
+                .get("id")
+                .is_none()
+        );
+        for invalid in [result("unmatched", "lookup"), result("local-id", "other")] {
+            assert_eq!(
+                encode(vec![assistant.clone(), invalid]).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            encode(vec![
+                assistant,
+                result("local-id", "lookup"),
+                result("local-id", "lookup")
+            ])
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
     fn signed_gemini_parts_are_never_merged_with_adjacent_parts() {
         let parts = normalize_response_parts(vec![
             json!({"text": "signed", "thoughtSignature": "sig-1"}),
@@ -1810,9 +2733,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            body["contents"][0]["parts"][0]["functionResponse"]["response"],
-            json!({"output": 42})
+            body["contents"][0]["parts"][0]["functionResponse"],
+            json!({"name": "lookup", "response": {"output": 42}})
         );
+    }
+
+    #[test]
+    fn descriptions_are_optional_and_parameter_schemas_must_be_objects() {
+        let model = ModelId::new("gemini-3.6-flash").unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {"key": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
+            "additionalProperties": false,
+        });
+        let encode = |tool| {
+            encode_language_request(
+                &LanguageRequest::new(vec![Message::user("lookup x")]).with_tools([tool]),
+                &model,
+                &scope(),
+                &GenerateContentLanguageConfig::new(),
+            )
+        };
+        for description in [None, Some(String::new()), Some("  ".to_owned())] {
+            let tool = ToolSpec::new("lookup", description, schema.clone()).unwrap();
+            assert_eq!(
+                encode(tool).unwrap()["tools"],
+                json!([{
+                    "functionDeclarations": [{"name": "lookup", "parametersJsonSchema": schema}]
+                }])
+            );
+        }
+        assert!(ToolSpec::new("invalid name", None, schema).is_err());
+        let invalid = ToolSpec::new("lookup", None, json!(true)).unwrap();
+        assert_eq!(encode(invalid).unwrap_err().kind(), ErrorKind::Unsupported);
     }
 
     #[test]

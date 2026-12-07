@@ -1,26 +1,31 @@
 //! Canonical Anthropic Messages wire codec.
 //!
-//! This module maps provider-neutral language requests, responses, and stream
-//! events to the Anthropic Messages protocol. It intentionally owns no
-//! credentials, endpoints, HTTP execution, retries, model catalog, or provider
-//! construction.
+//! This module maps requests and responses between the Anthropic Messages
+//! protocol and provider-neutral language types, and projects stream events
+//! in both directions. It intentionally owns no credentials, endpoints, HTTP
+//! execution, retries, model catalog, or provider construction.
 
 mod annotations;
+mod compaction;
 mod error;
+mod inbound;
 mod native_content;
 mod options;
 mod request;
 mod response;
 mod rules;
+mod sse;
 mod stream;
 mod wire;
 
 pub use annotations::{
-    AnthropicToolReference, CacheControl, CacheTtl, ContentNodeOptions, MessageNodeOptions,
-    MessagesAnnotationResolver, MessagesFileBlock, MessagesFileReference,
+    AnthropicToolReference, CacheControl, CacheTtl, ContentNodeOptions, CustomToolConstraints,
+    MessageNodeOptions, MessagesAnnotationResolver, MessagesFileBlock, MessagesFileReference,
     MidConversationToolChange, NoMessagesAnnotations, ToolNodeOptions,
 };
+pub use compaction::{OnDemandCompaction, validate_compaction_request};
 pub use error::MessagesCodecError;
+pub use inbound::{DecodedMessagesRequest, MAX_INBOUND_REQUEST_BYTES, decode_messages_request};
 pub use native_content::{
     AnthropicHostedToolBlockRef, AnthropicHostedToolResultKind, AnthropicHostedToolResultRef,
     AnthropicMcpToolUseRef, AnthropicOpaqueContentExt, AnthropicServerToolUseRef,
@@ -42,12 +47,16 @@ pub use request::{
     encode_count_tokens_request_with_resolver_and_rules, encode_request, encode_request_for_scope,
     encode_request_for_scope_with_resolver, encode_request_for_scope_with_resolver_and_rules,
     encode_request_with_resolver, encode_request_with_resolver_and_rules,
-    encode_request_with_rules, is_protected_option_field,
+    encode_request_with_rules, is_protected_option_field, resolve_effective_reasoning,
 };
 pub use response::decode_response;
 pub use rules::{
     CacheControlWireStyle, MessagesEncodingRuleError, MessagesEncodingRules,
     MidConversationSystemEncoding, TemperatureEncodingRule,
+};
+pub use sse::{
+    MessagesProjectionMode, MessagesSseEncoder, encode_messages_response,
+    encode_messages_response_with_mode,
 };
 pub use stream::MessagesStreamDecoder;
 
@@ -67,8 +76,12 @@ pub const MESSAGES_COUNT_TOKENS_TARGET: &str = "messages/count_tokens";
 pub const OPAQUE_CONTENT_BLOCK_KIND: &str = "anthropic.messages.content-block";
 
 #[cfg(test)]
+mod inbound_tests;
+#[cfg(test)]
 mod request_contract_tests;
 #[cfg(test)]
 mod response_contract_tests;
+#[cfg(test)]
+mod sse_tests;
 #[cfg(test)]
 mod tests;

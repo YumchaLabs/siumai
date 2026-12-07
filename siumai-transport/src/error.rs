@@ -66,6 +66,14 @@ pub enum TransportConfigError {
     ProxyCredentialInvalid { field: &'static str },
     #[error("proxy credential field `{field}` exceeds {maximum} bytes")]
     ProxyCredentialTooLarge { field: &'static str, maximum: usize },
+    #[error("a custom reqwest client cannot be combined with a trusted CONNECT proxy route")]
+    CustomClientConflictsWithProxyRoute,
+    #[error(
+        "a custom reqwest client cannot be combined with a strict Direct route; use with_tls_config instead"
+    )]
+    CustomClientConflictsWithDirectRoute,
+    #[error("a prebuilt custom reqwest client cannot be combined with TLS/pool client options")]
+    CustomClientConflictsWithTlsConfig,
     #[error("transport timeout `{name}` must be greater than zero")]
     ZeroTimeout { name: &'static str },
     #[error("transport timeout `{name}` is too large for this platform")]

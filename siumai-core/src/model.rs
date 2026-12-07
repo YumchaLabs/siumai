@@ -1,6 +1,7 @@
 //! The six stable, object-safe model family contracts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
@@ -214,6 +215,22 @@ pub trait LanguageModel: Model {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageStream, Error>;
+
+    /// Whether this model enforces [`CallOptions::tools_disabled`] after merging
+    /// provider defaults and per-call options (stripping both local and
+    /// provider-hosted tools, tool-specific options, and tool-choice directives).
+    ///
+    /// Defaults to `false` for unknown custom implementations; Siumai-owned
+    /// provider models return `true`.
+    fn supports_tool_suppression(&self) -> bool {
+        false
+    }
+
+    /// Whether response caches must forward calls to a policy on this model.
+    #[doc(hidden)]
+    fn requires_uncached_response(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -236,14 +253,33 @@ where
     ) -> Result<LanguageStream, Error> {
         self.as_ref().stream(request, options).await
     }
+
+    fn supports_tool_suppression(&self) -> bool {
+        self.as_ref().supports_tool_suppression()
+    }
+
+    fn requires_uncached_response(&self) -> bool {
+        self.as_ref().requires_uncached_response()
+    }
 }
 
 /// Lightweight identifiers returned with a provider operation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponseMetadata {
     pub response_id: Option<String>,
     pub request_id: Option<String>,
     pub model: Option<ModelId>,
+}
+
+impl fmt::Debug for ResponseMetadata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResponseMetadata")
+            .field("response_id_present", &self.response_id.is_some())
+            .field("request_id_present", &self.request_id.is_some())
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 /// Published limits for one embedding model and API mode.
@@ -356,6 +392,16 @@ pub struct EmbeddingResponse {
 }
 
 impl EmbeddingResponse {
+    /// Borrow the first embedding vector, when present.
+    pub fn first(&self) -> Option<&[f32]> {
+        self.embeddings.first().map(Vec::as_slice)
+    }
+
+    /// Consume the response and return the first embedding vector, when present.
+    pub fn into_first(self) -> Option<Vec<f32>> {
+        self.embeddings.into_iter().next()
+    }
+
     pub fn validate(&self, request: &EmbeddingRequest) -> Result<(), Error> {
         if self.embeddings.len() != request.inputs.len() {
             return Err(Error::protocol_violation(
@@ -376,6 +422,37 @@ impl EmbeddingResponse {
         }
         Ok(())
     }
+}
+
+/// Compute the cosine similarity between two equal-length finite embedding vectors.
+///
+/// Returns `None` when the slices are empty, differ in length, contain non-finite
+/// values (`NaN`/`Inf`), or when either vector has zero magnitude.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let mut dot = 0.0_f64;
+    let mut norm_a = 0.0_f64;
+    let mut norm_b = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let x = f64::from(x);
+        let y = f64::from(y);
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
+    if norm_a == 0.0 || norm_b == 0.0 || !norm_a.is_finite() || !norm_b.is_finite() {
+        return None;
+    }
+    let denom = norm_a.sqrt() * norm_b.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
+        return None;
+    }
+    Some((dot / denom).clamp(-1.0, 1.0) as f32)
 }
 
 #[async_trait]
@@ -1498,5 +1575,17 @@ mod tests {
         let returned = std::thread::spawn(move || cloned).join().unwrap();
 
         assert_eq!(returned, original);
+    }
+
+    #[test]
+    fn cosine_similarity_handles_normal_and_degenerate_vectors() {
+        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]).unwrap() - 1.0).abs() < 1e-6);
+        assert!((cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).unwrap() - 0.0).abs() < 1e-6);
+        assert!((cosine_similarity(&[1.0, 2.0], &[-1.0, -2.0]).unwrap() + 1.0).abs() < 1e-6);
+        assert_eq!(cosine_similarity(&[], &[]), None);
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 2.0]), None);
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), None);
+        assert_eq!(cosine_similarity(&[f32::NAN, 1.0], &[1.0, 1.0]), None);
+        assert_eq!(cosine_similarity(&[f32::INFINITY, 1.0], &[1.0, 1.0]), None);
     }
 }

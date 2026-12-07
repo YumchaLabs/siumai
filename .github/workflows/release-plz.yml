@@ -1,5 +1,8 @@
 name: Release-plz
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -22,7 +25,8 @@ jobs:
   # Create/update the release PR (version bumps, etc.).
   release-plz-pr:
     name: Release-plz PR
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     if: ${{ github.repository_owner == 'YumchaLabs' && (github.event_name != 'workflow_dispatch' || inputs.release != 'true') }}
     env:
       RELEASE_PLZ_APP_ID: ${{ secrets.RELEASE_PLZ_APP_ID }}
@@ -35,27 +39,27 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Generate GitHub token (optional)
         id: app_token
         if: ${{ env.RELEASE_PLZ_APP_ID != '' && env.RELEASE_PLZ_APP_PRIVATE_KEY != '' }}
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ env.RELEASE_PLZ_APP_ID }}
           private-key: ${{ env.RELEASE_PLZ_APP_PRIVATE_KEY }}
 
       - name: Run release-plz (release-pr)
-        uses: release-plz/action@v0.5.128
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
         env:
@@ -69,7 +73,8 @@ jobs:
   # The actual publish step is intentionally manual; release PR creation stays automatic.
   release-plz-release:
     name: Release-plz release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
     if: ${{ github.repository_owner == 'YumchaLabs' && github.event_name == 'workflow_dispatch' && inputs.release == 'true' && github.ref == 'refs/heads/main' }}
     env:
       RELEASE_PLZ_APP_ID: ${{ secrets.RELEASE_PLZ_APP_ID }}
@@ -82,7 +87,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -101,23 +106,23 @@ jobs:
           fi
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
 
       - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Generate GitHub token (optional)
         id: app_token
         if: ${{ env.RELEASE_PLZ_APP_ID != '' && env.RELEASE_PLZ_APP_PRIVATE_KEY != '' }}
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ env.RELEASE_PLZ_APP_ID }}
           private-key: ${{ env.RELEASE_PLZ_APP_PRIVATE_KEY }}
 
       - name: Install release tooling
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: release-plz@0.3.157
+          tool: release-plz@0.5.0
 
       - name: Run release-plz (release)
         if: ${{ inputs.dry_run != 'true' }}

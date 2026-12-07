@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::env::{self, VarError};
 use std::fmt;
 use std::sync::Arc;
 #[cfg(any(
@@ -8,7 +9,8 @@ use std::sync::Arc;
 ))]
 use std::time::Duration;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
+use rand::{TryRng, rngs::SysRng};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -52,7 +54,7 @@ use super::realtime::{
 };
 #[cfg(feature = "openai-realtime")]
 use super::realtime_resource::OpenAiRealtimeResource;
-use super::resources::{OpenAiConversations, OpenAiFiles, OpenAiVectorStores};
+use super::resources::{OpenAiBatches, OpenAiConversations, OpenAiFiles, OpenAiVectorStores};
 use super::responses_resource::OpenAiResponsesResource;
 #[cfg(feature = "openai-responses-websocket")]
 use super::responses_websocket::{
@@ -61,7 +63,9 @@ use super::responses_websocket::{
 };
 use super::speech::{OpenAiSpeechModel, OpenAiSpeechOptions};
 use super::tools::OpenAiResponsesTool;
-use super::transcription::{OpenAiTranscriptionModel, OpenAiTranscriptionOptions};
+use super::transcription::{
+    OpenAiTranscriptionModel, OpenAiTranscriptionOptions, TranscriptionDefaults,
+};
 
 const OFFICIAL_ORIGIN: &str = "https://api.openai.com";
 const OFFICIAL_BASE_URL: &str = "https://api.openai.com/v1";
@@ -71,6 +75,8 @@ const CONVERSATIONS_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/conversations/methods/create";
 const FILES_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/files/methods/create";
+const BATCHES_SOURCE: &str = "https://developers.openai.com/api/reference/resources/batches/";
+const BATCHES_SUPPORT_VERIFIED_ON: &str = "2026-12-06";
 const VECTOR_STORES_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/vector-stores/methods/create";
 const SKILLS_SOURCE: &str =
@@ -92,6 +98,12 @@ pub struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// Build an OpenAI provider using `OPENAI_API_KEY`.
+    /// See [`OpenAiProviderBuilder::from_env`] for optional settings.
+    pub fn from_env() -> Result<Self, OpenAiConfigError> {
+        OpenAiProviderBuilder::from_env()?.build()
+    }
+
     pub fn builder(credential: OpenAiCredential) -> OpenAiProviderBuilder {
         OpenAiProviderBuilder::new(credential)
     }
@@ -182,6 +194,33 @@ impl OpenAiProvider {
     /// Access the provider-owned Files lifecycle.
     pub fn files(&self) -> OpenAiFiles {
         OpenAiFiles::new(self.runtime.clone())
+    }
+
+    /// Access the provider-owned Batches lifecycle.
+    ///
+    /// Submit an input file already uploaded with purpose `batch`.
+    ///
+    /// ```no_run
+    /// use siumai_provider_openai::OpenAiProvider;
+    /// use siumai_provider_openai::resources::{
+    ///     OpenAiBatch, OpenAiBatchCreateRequest, OpenAiBatchEndpoint,
+    /// };
+    ///
+    /// # async fn submit(
+    /// #     provider: &OpenAiProvider,
+    /// #     input_file_id: &str,
+    /// # ) -> Result<OpenAiBatch, siumai_core::Error> {
+    /// provider
+    ///     .batches()
+    ///     .create(OpenAiBatchCreateRequest::new(
+    ///         input_file_id,
+    ///         OpenAiBatchEndpoint::Responses,
+    ///     ))
+    ///     .await
+    /// # }
+    /// ```
+    pub fn batches(&self) -> OpenAiBatches {
+        OpenAiBatches::new(self.runtime.clone())
     }
 
     /// Access the provider-owned Vector Stores lifecycle.
@@ -491,6 +530,55 @@ pub struct OpenAiProviderBuilder {
 }
 
 impl OpenAiProviderBuilder {
+    /// Load `OPENAI_API_KEY` and optional `OPENAI_BASE_URL`, `OPENAI_ORGANIZATION`, and
+    /// `OPENAI_PROJECT`.
+    /// A URL override uses public HTTPS or a loopback-only grant and an instance-specific
+    /// replay domain. Blank optional settings are ignored.
+    pub fn from_env() -> Result<Self, OpenAiConfigError> {
+        Self::from_env_with(|name| env::var(name))
+    }
+
+    fn from_env_with(
+        read: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<Self, OpenAiConfigError> {
+        let read_optional = |name| match read(name) {
+            Ok(value) => Ok((!value.trim().is_empty()).then_some(value)),
+            Err(VarError::NotPresent) => Ok(None),
+            Err(VarError::NotUnicode(_)) => {
+                Err(OpenAiConfigError::InvalidEnvironmentVariable(name))
+            }
+        };
+        let key = read_optional("OPENAI_API_KEY")?.ok_or(OpenAiConfigError::MissingApiKey)?;
+        let credential = OpenAiCredential::api_key(key);
+        credential.validate()?;
+        let mut builder = Self::new(credential);
+        if let Some(base_url) = read_optional("OPENAI_BASE_URL")? {
+            let endpoint = EndpointConfig::public_or_loopback(&base_url)?;
+            builder = builder.with_endpoint(endpoint);
+        }
+        builder.organization = read_optional("OPENAI_ORGANIZATION")?;
+        builder.project = read_optional("OPENAI_PROJECT")?;
+        let has_account_scope = builder.organization.is_some() || builder.project.is_some();
+        if builder.custom_endpoint || has_account_scope {
+            let mut bytes = [0; 16];
+            SysRng
+                .try_fill_bytes(&mut bytes)
+                .map_err(OpenAiConfigError::ReplayIdentityUnavailable)?;
+            let scope =
+                ReplayDomainId::new(format!("instance-{:032x}", u128::from_be_bytes(bytes)))?;
+            let mut domain = if builder.custom_endpoint {
+                ReplayDomain::custom(scope.clone())
+            } else {
+                ReplayDomain::official(ReplayDomainId::new("official")?)
+            };
+            if has_account_scope {
+                domain = domain.with_caller_scope(scope);
+            }
+            builder = builder.with_replay_domain(domain);
+        }
+        Ok(builder)
+    }
+
     fn new(credential: OpenAiCredential) -> Self {
         let endpoint = OfficialOrigin::new(OFFICIAL_ORIGIN)
             .and_then(|origin| EndpointConfig::official(OFFICIAL_BASE_URL, origin));
@@ -814,6 +902,13 @@ impl OpenAiProviderBuilder {
                     RESOURCE_SUPPORT_VERIFIED_ON,
                 )?,
                 native_support_claim(
+                    "batches-lifecycle",
+                    NativeSurfaceKind::Resource,
+                    ApiStability::Stable,
+                    BATCHES_SOURCE,
+                    BATCHES_SUPPORT_VERIFIED_ON,
+                )?,
+                native_support_claim(
                     "vector-stores-basic-files",
                     NativeSurfaceKind::Resource,
                     ApiStability::Stable,
@@ -913,7 +1008,16 @@ impl OpenAiProviderBuilder {
                 embedding_options: self.embedding_defaults,
                 image_options: self.image_defaults,
                 speech_options: self.speech_defaults,
-                transcription_options: self.transcription_defaults,
+                transcription_options: Arc::new(
+                    TranscriptionDefaults::new(self.transcription_defaults).map_err(|_| {
+                        OpenAiConfigError::InvalidTranscriptionDefaults(
+                            ProviderOptionError::Rejected {
+                                path: "known_speakers".to_string(),
+                                reason: "could not encode speaker reference fields".to_string(),
+                            },
+                        )
+                    })?,
+                ),
                 replay_safety: ReplaySafety::Never,
                 #[cfg(feature = "openai-realtime")]
                 realtime_credential,
@@ -998,7 +1102,7 @@ pub(crate) struct OpenAiRuntime {
     embedding_options: OpenAiEmbeddingOptions,
     image_options: OpenAiImageOptions,
     speech_options: OpenAiSpeechOptions,
-    transcription_options: OpenAiTranscriptionOptions,
+    transcription_options: Arc<TranscriptionDefaults>,
     pub(crate) replay_safety: ReplaySafety,
     #[cfg(feature = "openai-realtime")]
     realtime_credential: OpenAiCredential,
@@ -1040,7 +1144,7 @@ fn native_support_claim(
         stability,
         NativeVerificationEvidence::new(
             OfficialSource::new(source)?,
-            VerificationDate::new(NaiveDate::parse_from_str(verified_on, "%Y-%m-%d")?),
+            VerificationDate::new(Date::strptime("%Y-%m-%d", verified_on)?),
         ),
     ))
 }
@@ -1072,7 +1176,7 @@ impl OpenAiRuntime {
             OpenAiApiMode::Responses => &self.responses_options,
             OpenAiApiMode::ChatCompletions => &self.chat_completions_options,
         };
-        merger.merge_selected(&selection)
+        merger.merge_selected(&selection, options.tools_disabled())
     }
 }
 
@@ -1099,6 +1203,7 @@ struct OpenAiOptionMerger {
 }
 
 pub(crate) struct OpenAiMergedOptions {
+    pub(crate) tools_disabled: bool,
     pub(crate) wire: BTreeMap<String, Value>,
     pub(crate) native_tools: Vec<Value>,
     pub(crate) function_tools: BTreeMap<String, FunctionToolEncodingOptions>,
@@ -1169,23 +1274,45 @@ impl OpenAiOptionMerger {
     fn merge_selected(
         &self,
         selection: &ProviderOptionSelection<'_>,
+        tools_disabled: bool,
     ) -> Result<OpenAiMergedOptions, ProviderOptionError> {
         let mut typed = self.defaults.clone();
         for options in selection.typed() {
-            self.validate_typed(options.value())?;
-            merge_typed_layer(&mut typed, options.value());
+            let filtered;
+            let layer = if tools_disabled {
+                filtered = options
+                    .value()
+                    .iter()
+                    .filter(|(field, _)| !is_tool_option(field))
+                    .map(|(field, value)| (field.clone(), value.clone()))
+                    .collect();
+                &filtered
+            } else {
+                options.value()
+            };
+            self.validate_typed(layer)?;
+            merge_typed_layer(&mut typed, layer);
         }
-        let raw = selection.raw_override().map(|options| options.value());
-        if let Some(raw) = raw {
+        let mut raw = selection
+            .raw_override()
+            .map(|options| options.value().clone());
+        if tools_disabled {
+            typed.retain(|field, _| !is_tool_option(field));
+            if let Some(raw) = &mut raw {
+                raw.retain(|field, _| !is_tool_option(field));
+            }
+        }
+        if let Some(raw) = &raw {
             self.validate_raw(raw)?;
         }
-        self.finish_merge(typed, raw)
+        self.finish_merge(typed, raw.as_ref(), tools_disabled)
     }
 
     fn finish_merge(
         &self,
         typed: Map<String, Value>,
         raw: Option<&Map<String, Value>>,
+        tools_disabled: bool,
     ) -> Result<OpenAiMergedOptions, ProviderOptionError> {
         self.validate_typed(&typed)?;
         let (mut wire, native_tools, function_tools) = match self.mode {
@@ -1210,6 +1337,7 @@ impl OpenAiOptionMerger {
         let validation_wire = wire.clone().into_iter().collect::<Map<_, _>>();
         validate_raw_wire_shape(self.mode, &validation_wire)?;
         Ok(OpenAiMergedOptions {
+            tools_disabled,
             wire,
             native_tools,
             function_tools,
@@ -1256,6 +1384,7 @@ const CHAT_COMPLETIONS_OPTION_FIELDS: &[&str] = &[
     "prompt_cache_options",
     "prompt_cache_retention",
     "safety_identifier",
+    "web_search_options",
 ];
 
 fn merge_typed_layer(base: &mut Map<String, Value>, higher: &Map<String, Value>) {
@@ -1330,6 +1459,7 @@ fn validate_raw_chat_wire_shape(wire: &Map<String, Value>) -> Result<(), Provide
     validate_string_field(wire, "safety_identifier")?;
     validate_string_field(wire, "verbosity")?;
     validate_object_field(wire, "metadata")?;
+    validate_object_field(wire, "web_search_options")?;
     validate_bool_field(wire, "logprobs")?;
     validate_bool_field(wire, "parallel_tool_calls")?;
     validate_bool_field(wire, "store")?;
@@ -1492,12 +1622,32 @@ fn rejected_wire(path: impl Into<String>, reason: impl Into<String>) -> Provider
     }
 }
 
-fn is_protected_field(mode: OptionMode, field: &str) -> bool {
-    let field = field
+fn option_field_name(field: &str) -> String {
+    field
         .chars()
         .filter(|character| character.is_ascii_alphanumeric())
         .flat_map(char::to_lowercase)
-        .collect::<String>();
+        .collect()
+}
+
+fn is_tool_option(field: &str) -> bool {
+    matches!(
+        option_field_name(field).as_str(),
+        "tools"
+            | "toolchoice"
+            | "paralleltoolcalls"
+            | "nativetools"
+            | "functiontools"
+            | "functiontooloptions"
+            | "maxtoolcalls"
+            | "websearchoptions"
+            | "functions"
+            | "functioncall"
+    )
+}
+
+fn is_protected_field(mode: OptionMode, field: &str) -> bool {
+    let field = option_field_name(field);
     let common = [
         "model",
         "stream",
@@ -1621,6 +1771,12 @@ fn parse_model_id(model: impl Into<String>) -> Result<ModelId, ModelLookupError>
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum OpenAiConfigError {
+    #[error("OPENAI_API_KEY must be set to a non-empty API key")]
+    MissingApiKey,
+    #[error("{0} must contain valid Unicode")]
+    InvalidEnvironmentVariable(&'static str),
+    #[error("could not generate an instance replay identity")]
+    ReplayIdentityUnavailable(#[source] rand::rngs::SysError),
     #[error(transparent)]
     InvalidIdentity(#[from] InvalidId),
     #[error(transparent)]
@@ -1636,7 +1792,7 @@ pub enum OpenAiConfigError {
     #[error(transparent)]
     SupportManifest(#[from] SupportManifestError),
     #[error("OpenAI support verification date is invalid: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("OpenAI verification date is invalid")]
     InvalidVerificationDate,
     #[error("the official OpenAI endpoint requires authenticated credentials")]
@@ -1670,6 +1826,99 @@ pub enum OpenAiConfigError {
 }
 
 #[cfg(test)]
+mod environment_tests {
+    use super::*;
+    use siumai_core::{LanguageRequest, Message};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn environment_checks_loopback_addresses_and_rejects_spoofed_authorities() {
+        let from_env = |url: &str| {
+            OpenAiProviderBuilder::from_env_with(|name| match name {
+                "OPENAI_API_KEY" => Ok("offline-test-key".to_owned()),
+                "OPENAI_BASE_URL" => Ok(url.to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+        };
+        assert!(
+            from_env("http://127.0.0.2:11434/v1")
+                .unwrap()
+                .build()
+                .is_ok()
+        );
+        assert!(matches!(
+            from_env("http://localhost.evil.test/v1"),
+            Err(OpenAiConfigError::Endpoint(EndpointError::SchemeNotAllowed))
+        ));
+        assert!(matches!(
+            from_env("http://user:pass@127.0.0.1:11434/v1"),
+            Err(OpenAiConfigError::Endpoint(
+                EndpointError::UserInfoNotAllowed
+            ))
+        ));
+    }
+
+    #[test]
+    fn missing_and_blank_api_keys_return_typed_errors() {
+        for key in [None, Some("   ")] {
+            assert!(matches!(
+                OpenAiProviderBuilder::from_env_with(|_| key
+                    .map(str::to_owned)
+                    .ok_or(VarError::NotPresent)),
+                Err(OpenAiConfigError::MissingApiKey)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn env_configures_the_endpoint_and_account_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer openai-env-canary"))
+            .and(header("openai-organization", "org-canary"))
+            .and(header("openai-project", "project-canary"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chat-1",
+                "model": "future-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "hello"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let builder = OpenAiProviderBuilder::from_env_with(|name| match name {
+            "OPENAI_API_KEY" => Ok("openai-env-canary".to_owned()),
+            "OPENAI_BASE_URL" => Ok(format!("{}/v1", server.uri())),
+            "OPENAI_ORGANIZATION" => Ok("org-canary".to_owned()),
+            "OPENAI_PROJECT" => Ok("project-canary".to_owned()),
+            _ => Err(VarError::NotPresent),
+        })
+        .unwrap();
+        let debug = format!("{builder:?}");
+        for secret in ["openai-env-canary", "org-canary", "project-canary"] {
+            assert!(!debug.contains(secret));
+        }
+        let provider = builder.build().unwrap();
+        let model = provider.chat_completions("future-model").unwrap();
+        let replay = model.descriptor().scope().replay_domain().unwrap();
+        assert!(!replay.audience().is_official());
+        assert!(replay.caller_scope().is_some());
+        model
+            .generate(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
     use siumai_core::{
@@ -1682,7 +1931,8 @@ mod tests {
 
     use super::*;
     use crate::configured::{
-        DALL_E_2, GPT_4O_MINI_TRANSCRIBE, GPT_4O_MINI_TTS, GPT_IMAGE_1, TEXT_EMBEDDING_3_SMALL,
+        DALL_E_2, GPT_4O_MINI_TRANSCRIBE, GPT_4O_MINI_TTS, GPT_IMAGE_1, GPT_IMAGE_1_5,
+        TEXT_EMBEDDING_3_SMALL,
         catalog::{GPT_5_6, GPT_5_6_SOL},
     };
 
@@ -1920,7 +2170,7 @@ mod tests {
             .find(|claim| claim.scope().family() == ModelFamily::Image)
             .unwrap()
             .scope();
-        let retired = ModelId::new(DALL_E_2).unwrap();
+        let retired = ModelId::new(GPT_IMAGE_1_5).unwrap();
         assert!(matches!(
             profile
                 .catalog()
@@ -2044,6 +2294,7 @@ mod tests {
             "responses-resource-lifecycle",
             "conversations-basic-items",
             "files-basic-lifecycle",
+            "batches-lifecycle",
             "vector-stores-basic-files",
         ] {
             assert!(manifest.native_claims().iter().any(|claim| {
@@ -2200,7 +2451,7 @@ mod tests {
             }]),
         );
 
-        let error = match merger.finish_merge(typed, None) {
+        let error = match merger.finish_merge(typed, None, false) {
             Ok(_) => panic!("malformed known hosted tool unexpectedly passed validation"),
             Err(error) => error,
         };

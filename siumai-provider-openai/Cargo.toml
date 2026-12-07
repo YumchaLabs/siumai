@@ -7,7 +7,6 @@ authors.workspace = true
 description = "OpenAI provider implementation for siumai"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/siumai-provider-openai"
 readme = "../README.md"
 keywords = ["llm", "ai", "openai"]
@@ -21,9 +20,9 @@ doctest = false
 
 [dependencies]
 siumai-core = { workspace = true, default-features = false }
-siumai-openai-compatible = { version = "0.11.0-beta.12", path = "../siumai-openai-compatible", default-features = false }
+siumai-providers-compat = { workspace = true, default-features = false, features = ["openai-compatible"] }
 siumai-transport = { workspace = true, default-features = false }
-siumai-protocol-openai = { version = "0.11.0-beta.12", path = "../siumai-protocol-openai", default-features = false, features = ["openai-responses"] }
+siumai-protocol-openai = { workspace = true, default-features = false, features = ["openai-responses"] }
 
 async-trait.workspace = true
 serde.workspace = true
@@ -32,21 +31,27 @@ http.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
 async-stream.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 urlencoding.workspace = true
 secrecy.workspace = true
+rand.workspace = true
 
 [features]
 default = []
 
 # Experimental persistent OpenAI Responses WebSocket sessions.
-openai-responses-websocket = ["dep:uuid"]
+openai-responses-websocket = ["dep:uuid", "siumai-transport/websocket"]
 
 # Experimental native OpenAI Realtime and Realtime Translation sessions.
-openai-realtime = ["dep:url", "dep:uuid", "siumai-protocol-openai/openai-realtime"]
+openai-realtime = [
+    "dep:url",
+    "dep:uuid",
+    "siumai-protocol-openai/openai-realtime",
+    "siumai-transport/websocket",
+]
 
 [dev-dependencies]
 wiremock.workspace = true

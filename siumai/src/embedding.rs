@@ -1,7 +1,16 @@
 //! Provider-neutral embedding facade.
 
-use crate::call::define_call_wrapper;
-use crate::{CallOptions, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error, ErrorKind};
+use std::fmt;
+use std::sync::Arc;
+
+use crate::call::{define_call_wrapper, impl_model_sources};
+use crate::{
+    CallOptions, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error, ErrorKind,
+    ResponseMetadata, Usage, Warning,
+};
+
+pub use siumai_core::cosine_similarity;
+
 define_call_wrapper!(
     /// A single-use embedding call bound to one live model handle.
     EmbeddingCall,
@@ -59,4 +68,76 @@ where
     M: EmbeddingModel + ?Sized,
 {
     call(model, request).embed().await
+}
+
+/// Source that resolves into a shared [`EmbeddingModel`] handle for [`embed_text`] and [`embed_many`].
+pub trait EmbeddingModelSource {
+    fn resolve_embedding_model(self) -> Result<Arc<dyn EmbeddingModel>, Error>;
+}
+
+impl_model_sources!(
+    EmbeddingModelSource,
+    resolve_embedding_model,
+    EmbeddingSelector,
+    EmbeddingModel,
+    EmbeddingClient,
+    MockEmbeddingModel
+);
+
+/// Result returned by [`embed_text`] for a single embedded text input.
+#[derive(Clone, PartialEq)]
+pub struct EmbedResult {
+    pub embedding: Vec<f32>,
+    pub usage: Usage,
+    pub metadata: ResponseMetadata,
+    pub warnings: Vec<Warning>,
+}
+
+impl fmt::Debug for EmbedResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EmbedResult")
+            .field("dimensions", &self.embedding.len())
+            .field("input_tokens", &self.usage.input_tokens)
+            .field("total_tokens", &self.usage.total_tokens)
+            .field("usage_provider_fields", &self.usage.provider.len())
+            .field("warnings", &self.warnings.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Embed a single text value using either a lazy selector (such as `openai_embedding(...)`)
+/// or a concrete shared [`EmbeddingModel`] handle.
+pub async fn embed_text<M: EmbeddingModelSource>(
+    model: M,
+    value: impl Into<String>,
+) -> Result<EmbedResult, Error> {
+    let model = model.resolve_embedding_model()?;
+    let request = EmbeddingRequest::single(value)?;
+    let response = embed(model.as_ref(), request).await?;
+    let mut embeddings = response.embeddings;
+    let Some(embedding) = embeddings.pop().filter(|_| embeddings.is_empty()) else {
+        return Err(Error::protocol_violation(
+            "embedding model did not return exactly one vector for a single input",
+        ));
+    };
+    Ok(EmbedResult {
+        embedding,
+        usage: response.usage,
+        metadata: response.metadata,
+        warnings: response.warnings,
+    })
+}
+
+/// Embed a batch of text values in one provider request using either a lazy selector
+/// or a concrete shared [`EmbeddingModel`] handle.
+pub async fn embed_many<M, I, S>(model: M, values: I) -> Result<EmbeddingResponse, Error>
+where
+    M: EmbeddingModelSource,
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let model = model.resolve_embedding_model()?;
+    let request = EmbeddingRequest::new(values)?;
+    embed(model.as_ref(), request).await
 }

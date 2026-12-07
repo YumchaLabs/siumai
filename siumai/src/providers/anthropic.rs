@@ -10,10 +10,12 @@ pub use siumai_provider_anthropic::{
 
 pub mod models {
     pub use siumai_provider_anthropic::{
-        CLAUDE_FABLE_5, CLAUDE_FABLE_5_1, CLAUDE_HAIKU_4_5, CLAUDE_HAIKU_4_5_20251001,
-        CLAUDE_HAIKU_5_5, CLAUDE_MYTHOS_5, CLAUDE_MYTHOS_PREVIEW, CLAUDE_OPUS_4_1_20250805,
-        CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5,
-        CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5, current_models,
+        CLAUDE_FABLE_5, CLAUDE_FABLE_5_1, CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5,
+        CLAUDE_HAIKU_4_5_20251001, CLAUDE_HAIKU_5_5, CLAUDE_MYTHOS_5, CLAUDE_MYTHOS_5_1,
+        CLAUDE_MYTHOS_5_2, CLAUDE_MYTHOS_PREVIEW, CLAUDE_OPUS_4_1_20250805, CLAUDE_OPUS_4_5,
+        CLAUDE_OPUS_4_5_20251101, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5,
+        CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_5, CLAUDE_SONNET_4_5_20250929, CLAUDE_SONNET_4_6,
+        CLAUDE_SONNET_5, CLAUDE_SONNET_5_5, current_models,
     };
 }
 
@@ -41,9 +43,9 @@ pub mod messages {
         ContextManagementTrigger, FallbackOutputConfig, InferenceGeo, InferenceSpeed,
         McpAuthorizationToken, McpServer, McpToolConfig, McpToolsetOptions, MessagesCodecError,
         MessagesContainer, MessagesMetadata, MessagesServiceTierPreference,
-        MidConversationToolChange, OutputEffort, ResponseInclusion, ServerFallback,
-        ServerFallbacks, TextEditorToolOptions, ThinkingDisplay, TokenTaskBudget, ToolCaller,
-        UserLocation, WebFetchToolOptions, WebSearchToolOptions,
+        MidConversationToolChange, OnDemandCompaction, OutputEffort, ResponseInclusion,
+        ServerFallback, ServerFallbacks, TextEditorToolOptions, ThinkingDisplay, TokenTaskBudget,
+        ToolCaller, UserLocation, WebFetchToolOptions, WebSearchToolOptions,
     };
 }
 

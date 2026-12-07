@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -27,6 +27,7 @@ impl OpenAiListOrder {
 /// A forward-compatible OpenAI cursor page.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenAiCursorPage<T> {
+    #[serde(deserialize_with = "deserialize_list_object")]
     pub object: String,
     pub data: Vec<T>,
     #[serde(default)]
@@ -36,6 +37,24 @@ pub struct OpenAiCursorPage<T> {
     pub has_more: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+fn deserialize_list_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    deserialize_object(deserializer, "list")
+}
+
+pub(super) fn deserialize_object<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    expected: &'static str,
+) -> Result<String, D::Error> {
+    let object = String::deserialize(deserializer)?;
+    if object == expected {
+        Ok(object)
+    } else {
+        Err(de::Error::custom(format_args!(
+            "expected OpenAI object type `{expected}`"
+        )))
+    }
 }
 
 impl<T> fmt::Debug for OpenAiCursorPage<T> {
@@ -56,6 +75,8 @@ impl<T> fmt::Debug for OpenAiCursorPage<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum OpenAiResourceCodecError {
+    #[error("OpenAI batch endpoint must be a bounded /v1/ path with unreserved segments")]
+    InvalidBatchEndpoint,
     #[error("OpenAI conversation input item must be a JSON object")]
     ConversationItemNotObject,
     #[error("OpenAI conversation input item must contain a non-empty string type")]

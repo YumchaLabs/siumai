@@ -10,8 +10,11 @@ use siumai_core::{
 };
 
 use super::MessagesCodecError;
+use super::compaction::is_signed_compaction;
 use super::error::classify_stream_failure;
-use super::native_content::{caller_is_replayable, is_hosted_tool_use_kind, validate_caller};
+use super::native_content::{
+    caller_is_replayable, is_hosted_tool_use_kind, toolset_name, validate_caller,
+};
 use super::response::{
     StreamResponseParts, build_stream_response, decode_content_block, decode_refusal_reason,
     decode_usage,
@@ -23,6 +26,7 @@ use super::wire::{StreamEventWire, StreamMessageDeltaWire, StreamMessageStartWir
 /// Transport owns SSE framing and passes each `data` payload to [`decode`](LanguageStreamDecoder::decode).
 /// The explicit `message_stop` event is the only successful protocol terminal;
 /// clean EOF before it is an unexpected-EOF failure.
+/// A thinking block requires a signature by `content_block_stop`.
 pub struct MessagesStreamDecoder {
     scope: ProviderScope,
     requested_model: ModelId,
@@ -499,6 +503,7 @@ enum ActiveBlock {
         object: Map<String, Value>,
         content: Option<String>,
         encrypted_content: Option<String>,
+        signed: bool,
     },
     ToolUse {
         object: Map<String, Value>,
@@ -558,20 +563,27 @@ impl ActiveBlock {
                     .to_string(),
                 object,
             }),
-            "thinking" => Ok(Self::Thinking {
-                index,
-                thinking: object
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                signature: object
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                object,
-            }),
+            "thinking" => {
+                let signature = match object.get("signature") {
+                    None => String::new(),
+                    Some(Value::String(signature)) => signature.clone(),
+                    Some(_) => {
+                        return Err(MessagesCodecError::ProtocolViolation {
+                            reason: "streamed thinking signature was not a string",
+                        });
+                    }
+                };
+                Ok(Self::Thinking {
+                    index,
+                    thinking: object
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    signature,
+                    object,
+                })
+            }
             "compaction" => {
                 let content = match object.get("content") {
                     Some(Value::Null) => None,
@@ -600,15 +612,17 @@ impl ActiveBlock {
                     object,
                     content,
                     encrypted_content,
+                    signed: is_signed_compaction(&value),
                 })
             }
             "tool_use" => {
                 let id = required_object_string(&object, "id")?.to_string();
                 let name = required_object_string(&object, "name")?.to_string();
-                let caller_is_local = caller_is_replayable(validate_caller(&object)?);
+                let caller = validate_caller(&object)?;
+                let toolset = toolset_name(&object)?;
                 let initial_input = object.get("input").cloned();
                 ensure_initial_tool_input_bound(initial_input.as_ref())?;
-                if caller_is_local {
+                if toolset.is_none() && caller_is_replayable(caller) {
                     Ok(Self::ToolUse {
                         object,
                         id,
@@ -736,10 +750,15 @@ impl ActiveBlock {
                     object: block,
                     content,
                     encrypted_content,
-                    ..
+                    signed,
                 },
                 "compaction_delta",
             ) => {
+                if *signed {
+                    return Err(MessagesCodecError::ProtocolViolation {
+                        reason: "signed compaction block received a trailing delta",
+                    });
+                }
                 let encrypted_observed = object.contains_key("encrypted_content");
                 let content_delta = match object.get("content") {
                     None | Some(Value::Null) => None,
@@ -885,6 +904,7 @@ impl ActiveBlock {
                 object,
                 content,
                 encrypted_content,
+                ..
             } => {
                 object.insert(
                     "content".to_string(),

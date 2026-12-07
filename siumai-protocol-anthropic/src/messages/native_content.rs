@@ -256,6 +256,11 @@ pub trait AnthropicOpaqueContentExt {
     fn anthropic_hosted_tool(
         &self,
     ) -> Result<Option<AnthropicHostedToolBlockRef<'_>>, MessagesCodecError>;
+
+    /// Toolset identity carried by a native client tool call.
+    fn anthropic_client_toolset_name(&self) -> Result<Option<&str>, MessagesCodecError> {
+        Ok(None)
+    }
 }
 
 impl AnthropicOpaqueContentExt for OpaqueProviderItem {
@@ -268,6 +273,25 @@ impl AnthropicOpaqueContentExt for OpaqueProviderItem {
             return Ok(None);
         }
         inspect_hosted_tool_value(self.data())
+    }
+
+    fn anthropic_client_toolset_name(&self) -> Result<Option<&str>, MessagesCodecError> {
+        if self.kind() != OPAQUE_CONTENT_BLOCK_KIND
+            || self.provenance().protocol().as_str() != PROTOCOL_ID
+            || self.data()["type"] != "tool_use"
+        {
+            return Ok(None);
+        }
+        self.data().as_object().map_or(Ok(None), toolset_name)
+    }
+}
+
+pub(crate) fn toolset_name(
+    object: &Map<String, Value>,
+) -> Result<Option<&str>, MessagesCodecError> {
+    match object.get("toolset_name") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => required_identifier(object, "toolset_name").map(Some),
     }
 }
 

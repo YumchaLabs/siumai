@@ -21,7 +21,8 @@ mod provider;
 mod realtime;
 #[cfg(feature = "openai-realtime")]
 mod realtime_resource;
-mod resources;
+/// Provider-owned lifecycle clients and their native request and response types.
+pub mod resources;
 mod responses_native;
 mod responses_resource;
 #[cfg(feature = "openai-responses-websocket")]
@@ -54,7 +55,9 @@ async fn wait_for_deadline(deadline: Option<std::time::Instant>) {
 pub use annotations::OpenAiContentOptions;
 pub use catalog::{
     GPT_5_5, GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL,
-    GPT_6_ASTRA, GPT_6_LUNA, OpenAiModelClass, classify_model,
+    GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL, GPT_AUDIO_1_5,
+    GPT_LIVE_1_1, GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI, OpenAiModelClass,
+    OpenAiModelShutdown, classify_model, model_shutdown_advisory,
 };
 pub use credential::{OpenAiCredential, OpenAiCredentialError};
 pub use embedding::{
@@ -62,18 +65,20 @@ pub use embedding::{
     TEXT_EMBEDDING_ADA_002,
 };
 pub use image::{
-    CHATGPT_IMAGE_LATEST, DALL_E_2, DALL_E_3, GPT_IMAGE_1, GPT_IMAGE_1_5, GPT_IMAGE_1_MINI,
-    GPT_IMAGE_2, GPT_IMAGE_2_5_SUNBURST, OpenAiImageGenerationQuality, OpenAiImageModel,
+    CHATGPT_IMAGE_LATEST, DALL_E_2, DALL_E_3, GPT_IMAGE_1, GPT_IMAGE_1_5, GPT_IMAGE_1_5_2025_12_16,
+    GPT_IMAGE_1_MINI, GPT_IMAGE_2, GPT_IMAGE_2_5_FLARE, GPT_IMAGE_2_5_FLARE_2026_09_08,
+    GPT_IMAGE_2_5_SUNBURST, GPT_IMAGE_2_5_SUNBURST_2026_09_08, GPT_IMAGE_2_6_FLARE,
+    GPT_IMAGE_2_6_SUNBURST, GPT_IMAGE_2_2026_04_21, OpenAiImageGenerationQuality, OpenAiImageModel,
     OpenAiImageOptions, OpenAiImageResponseFormat, OpenAiImageStyle,
 };
 pub use mode::OpenAiApiMode;
 pub use model::{OpenAiChatCompletionsModel, OpenAiResponsesModel};
 pub use options::{
-    OpenAiChatCompletionsOptions, OpenAiContextManagement, OpenAiFunctionToolOptions,
-    OpenAiPromptCacheMode, OpenAiPromptCacheOptions, OpenAiPromptCacheRetention,
-    OpenAiPromptCacheTtl, OpenAiReasoning, OpenAiReasoningContext, OpenAiReasoningEffort,
-    OpenAiReasoningMode, OpenAiReasoningSummary, OpenAiResponseInclude, OpenAiResponsesOptions,
-    OpenAiServiceTier, OpenAiTextVerbosity, OpenAiTruncation,
+    OpenAiChatCompletionsOptions, OpenAiChatWebSearchOptions, OpenAiContextManagement,
+    OpenAiFunctionToolOptions, OpenAiPromptCacheMode, OpenAiPromptCacheOptions,
+    OpenAiPromptCacheRetention, OpenAiPromptCacheTtl, OpenAiReasoning, OpenAiReasoningContext,
+    OpenAiReasoningEffort, OpenAiReasoningMode, OpenAiReasoningSummary, OpenAiResponseInclude,
+    OpenAiResponsesOptions, OpenAiServiceTier, OpenAiTextVerbosity, OpenAiTruncation,
 };
 pub use profile::OpenAiProfile;
 pub use provider::{OpenAiConfigError, OpenAiProvider, OpenAiProviderBuilder};
@@ -122,21 +127,23 @@ pub use tools::{
     OpenAiCustomTool, OpenAiCustomToolFormat, OpenAiDomainSecret, OpenAiFileSearchFilter,
     OpenAiFileSearchFilterList, OpenAiFileSearchFilterScalar, OpenAiFileSearchHybridSearch,
     OpenAiFileSearchRankingOptions, OpenAiFileSearchTool, OpenAiGrammarSyntax, OpenAiImageAction,
-    OpenAiImageBackground, OpenAiImageGenerationTool, OpenAiImageInputFidelity,
-    OpenAiImageInputMask, OpenAiImageModeration, OpenAiImageOutputFormat, OpenAiImageQuality,
-    OpenAiImageSize, OpenAiInlineSkillSource, OpenAiLocalShellSkill, OpenAiMcpAllowedTools,
-    OpenAiMcpApproval, OpenAiMcpApprovalFilter, OpenAiMcpEndpoint, OpenAiMcpTool, OpenAiRawTool,
-    OpenAiResponsesTool, OpenAiShellEnvironment, OpenAiShellSkill, OpenAiShellTool,
-    OpenAiToolCaller, OpenAiToolNamespace, OpenAiToolSearchExecution, OpenAiToolSearchTool,
+    OpenAiImageBackground, OpenAiImageComplexity, OpenAiImageGenerationTool,
+    OpenAiImageInputFidelity, OpenAiImageInputMask, OpenAiImageModeration, OpenAiImageOutputFormat,
+    OpenAiImageQuality, OpenAiImageSize, OpenAiImageSvgOptions, OpenAiImageSvgReasoning,
+    OpenAiInlineSkillSource, OpenAiLocalShellSkill, OpenAiMcpAllowedTools, OpenAiMcpApproval,
+    OpenAiMcpApprovalFilter, OpenAiMcpEndpoint, OpenAiMcpTool, OpenAiRawTool, OpenAiResponsesTool,
+    OpenAiShellEnvironment, OpenAiShellSkill, OpenAiShellTool, OpenAiToolCaller,
+    OpenAiToolNamespace, OpenAiToolSearchExecution, OpenAiToolSearchTool,
     OpenAiWebSearchContentType, OpenAiWebSearchContextSize, OpenAiWebSearchFilters,
     OpenAiWebSearchImageSettings, OpenAiWebSearchPreviewTool, OpenAiWebSearchPreviewVersion,
     OpenAiWebSearchReturnTokenBudget, OpenAiWebSearchTool,
 };
 pub use transcription::{
     GPT_4O_MINI_TRANSCRIBE, GPT_4O_MINI_TRANSCRIBE_2025_03_20, GPT_4O_MINI_TRANSCRIBE_2025_12_15,
-    GPT_4O_TRANSCRIBE, GPT_4O_TRANSCRIBE_DIARIZE, GPT_TRANSCRIBE, OpenAiTranscriptionModel,
+    GPT_4O_TRANSCRIBE, GPT_4O_TRANSCRIBE_DIARIZE, GPT_TRANSCRIBE,
+    OpenAiTranscriptionChunkingStrategy, OpenAiTranscriptionInclude, OpenAiTranscriptionModel,
     OpenAiTranscriptionOptions, OpenAiTranscriptionResponseFormat,
-    OpenAiTranscriptionTimestampGranularity, WHISPER_1,
+    OpenAiTranscriptionSpeakerReference, OpenAiTranscriptionTimestampGranularity, WHISPER_1,
 };
 
 /// Provider-faithful Responses models, options, resources, and native wire values.
@@ -148,16 +155,16 @@ pub mod responses {
         OpenAiCustomTool, OpenAiCustomToolFormat, OpenAiDomainSecret, OpenAiFileSearchFilter,
         OpenAiFileSearchFilterList, OpenAiFileSearchFilterScalar, OpenAiFileSearchHybridSearch,
         OpenAiFileSearchRankingOptions, OpenAiFileSearchTool, OpenAiGrammarSyntax,
-        OpenAiImageAction, OpenAiImageBackground, OpenAiImageGenerationTool,
+        OpenAiImageAction, OpenAiImageBackground, OpenAiImageComplexity, OpenAiImageGenerationTool,
         OpenAiImageInputFidelity, OpenAiImageInputMask, OpenAiImageModeration,
-        OpenAiImageOutputFormat, OpenAiImageQuality, OpenAiImageSize, OpenAiInlineSkillSource,
-        OpenAiLocalShellSkill, OpenAiMcpAllowedTools, OpenAiMcpApproval, OpenAiMcpApprovalFilter,
-        OpenAiMcpEndpoint, OpenAiMcpTool, OpenAiRawTool, OpenAiResponsesTool,
-        OpenAiShellEnvironment, OpenAiShellSkill, OpenAiShellTool, OpenAiToolNamespace,
-        OpenAiToolSearchExecution, OpenAiToolSearchTool, OpenAiWebSearchContentType,
-        OpenAiWebSearchContextSize, OpenAiWebSearchFilters, OpenAiWebSearchImageSettings,
-        OpenAiWebSearchPreviewTool, OpenAiWebSearchPreviewVersion,
-        OpenAiWebSearchReturnTokenBudget, OpenAiWebSearchTool,
+        OpenAiImageOutputFormat, OpenAiImageQuality, OpenAiImageSize, OpenAiImageSvgOptions,
+        OpenAiImageSvgReasoning, OpenAiInlineSkillSource, OpenAiLocalShellSkill,
+        OpenAiMcpAllowedTools, OpenAiMcpApproval, OpenAiMcpApprovalFilter, OpenAiMcpEndpoint,
+        OpenAiMcpTool, OpenAiRawTool, OpenAiResponsesTool, OpenAiShellEnvironment,
+        OpenAiShellSkill, OpenAiShellTool, OpenAiToolNamespace, OpenAiToolSearchExecution,
+        OpenAiToolSearchTool, OpenAiWebSearchContentType, OpenAiWebSearchContextSize,
+        OpenAiWebSearchFilters, OpenAiWebSearchImageSettings, OpenAiWebSearchPreviewTool,
+        OpenAiWebSearchPreviewVersion, OpenAiWebSearchReturnTokenBudget, OpenAiWebSearchTool,
     };
     pub use crate::configured::{
         OpenAiBackgroundResponse, OpenAiDeletedResponse, OpenAiFunctionToolOptions,

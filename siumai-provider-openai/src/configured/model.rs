@@ -8,7 +8,6 @@ use siumai_core::{
     LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
     ProviderOptionError, ProviderScope,
 };
-use siumai_openai_compatible::extension::v2::{execute_direct, execute_sse};
 use siumai_protocol_openai::chat_completions::{
     CHAT_COMPLETIONS_TARGET, ChatCompletionsDialect, ChatCompletionsStreamDecoder,
     ChatRequestEncodingOptions, MaxOutputTokensField,
@@ -17,13 +16,17 @@ use siumai_protocol_openai::chat_completions::{
 use siumai_protocol_openai::responses::{
     RequestEncodingOptions, encode_request_with_options_and_resolver as encode_request_with_options,
 };
+use siumai_providers_compat::openai_compatible::extension::v2::{execute_direct, execute_sse};
 
 use super::annotations::OpenAiAnnotationResolver;
+use super::catalog::{GPT_6_2_ASTRA, GPT_6_2_SOL};
 use super::language_execution::{
     BackgroundDirectDecoder, ChatDirectDecoder, ChatSseDecoder, ResponsesDirectDecoder,
     ResponsesSseDecoder, model_error_context, prepare_call,
 };
 use super::mode::OpenAiApiMode;
+use super::options::OpenAiResponseInclude;
+use super::profile::PLATFORM_ID;
 use super::provider::{OpenAiMergedOptions, OpenAiRuntime};
 use super::responses_native::{OpenAiResponsesResponse, OpenAiResponsesStream};
 use super::responses_resource::OpenAiBackgroundResponse;
@@ -122,7 +125,8 @@ impl OpenAiResponsesModel {
             #[cfg(feature = "openai-responses-websocket")]
             OpenAiResponsesBodyMode::WebSocket { .. } => RequestEncodingOptions::websocket(),
         }
-        .with_extra(merged.wire);
+        .with_extra(merged.wire)
+        .with_tools_disabled(merged.tools_disabled);
         for tool in merged.native_tools {
             encoding = encoding.with_native_tool(tool);
         }
@@ -175,14 +179,14 @@ impl OpenAiResponsesModel {
         generate: bool,
     ) -> Result<PreparedOpenAiResponsesWebSocketCall, Error> {
         let operation = ModelOperation::Stream;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::Responses, options)
-            .map_err(|source| {
-                self.contextualize(operation, option_error(OpenAiApiMode::Responses, source))
-            })?;
-        let request = normalize_request(OpenAiApiMode::Responses, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::Responses,
+            request,
+            options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .encode_body(
                 scope,
@@ -209,14 +213,14 @@ impl OpenAiResponsesModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::Responses, &options)
-            .map_err(|source| {
-                self.contextualize(operation, option_error(OpenAiApiMode::Responses, source))
-            })?;
-        let request = normalize_request(OpenAiApiMode::Responses, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::Responses,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .background_body(&request, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -243,14 +247,14 @@ impl OpenAiResponsesModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::Responses, &options)
-            .map_err(|source| {
-                self.contextualize(operation, option_error(OpenAiApiMode::Responses, source))
-            })?;
-        let request = normalize_request(OpenAiApiMode::Responses, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::Responses,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .http_body(&request, false, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -283,14 +287,14 @@ impl OpenAiResponsesModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::Responses, &options)
-            .map_err(|source| {
-                self.contextualize(operation, option_error(OpenAiApiMode::Responses, source))
-            })?;
-        let request = normalize_request(OpenAiApiMode::Responses, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::Responses,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .http_body(&request, true, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -329,6 +333,10 @@ impl Model for OpenAiResponsesModel {
 
 #[async_trait]
 impl LanguageModel for OpenAiResponsesModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
@@ -423,6 +431,10 @@ impl Model for OpenAiChatCompletionsModel {
 
 #[async_trait]
 impl LanguageModel for OpenAiChatCompletionsModel {
+    fn supports_tool_suppression(&self) -> bool {
+        !is_official_chat_search_model(self)
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
@@ -433,17 +445,14 @@ impl LanguageModel for OpenAiChatCompletionsModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::ChatCompletions, &options)
-            .map_err(|source| {
-                self.contextualize(
-                    operation,
-                    option_error(OpenAiApiMode::ChatCompletions, source),
-                )
-            })?;
-        let request = normalize_request(OpenAiApiMode::ChatCompletions, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::ChatCompletions,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .body(&request, false, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -475,17 +484,14 @@ impl LanguageModel for OpenAiChatCompletionsModel {
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let merged = self
-            .runtime
-            .merge_options_for(self, OpenAiApiMode::ChatCompletions, &options)
-            .map_err(|source| {
-                self.contextualize(
-                    operation,
-                    option_error(OpenAiApiMode::ChatCompletions, source),
-                )
-            })?;
-        let request = normalize_request(OpenAiApiMode::ChatCompletions, request)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::ChatCompletions,
+            request,
+            &options,
+        )
+        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .body(&request, true, merged)
             .map_err(|error| self.contextualize(operation, error))?;
@@ -513,6 +519,102 @@ fn official_chat_dialect() -> ChatCompletionsDialect {
         .with_developer_role(true)
         .with_max_output_tokens_field(MaxOutputTokensField::MaxCompletionTokens)
         .with_stream_usage(true)
+}
+
+fn prepare_request(
+    runtime: &OpenAiRuntime,
+    model: &impl Model,
+    mode: OpenAiApiMode,
+    mut request: LanguageRequest,
+    call: &CallOptions,
+) -> Result<(LanguageRequest, OpenAiMergedOptions), Error> {
+    let merged = runtime
+        .merge_options_for(model, mode, call)
+        .map_err(|source| option_error(mode, source))?;
+    if merged.tools_disabled {
+        request.tools.clear();
+        request.tool_choice = None;
+    }
+    validate_official_request(model, mode, &request, &merged)?;
+    Ok((normalize_request(mode, request)?, merged))
+}
+
+fn is_official_model(model: &impl Model) -> bool {
+    model.descriptor().platform() == Some(PLATFORM_ID)
+}
+
+fn is_official_chat_search_model(model: &impl Model) -> bool {
+    // The OpenAI web-search guide documents always-on search for these Chat model families.
+    is_official_model(model)
+        && matches!(
+            model.model_id().as_str(),
+            "gpt-5-search-api"
+                | "gpt-5-search-api-2025-10-14"
+                | "gpt-4o-search-preview"
+                | "gpt-4o-search-preview-2025-03-11"
+                | "gpt-4o-mini-search-preview"
+                | "gpt-4o-mini-search-preview-2025-03-11"
+        )
+}
+
+fn validate_official_request(
+    model: &impl Model,
+    mode: OpenAiApiMode,
+    request: &LanguageRequest,
+    options: &OpenAiMergedOptions,
+) -> Result<(), Error> {
+    if !is_official_model(model) {
+        return Ok(());
+    }
+    if mode == OpenAiApiMode::ChatCompletions
+        && options.tools_disabled
+        && is_official_chat_search_model(model)
+    {
+        return Err(Error::unsupported(
+            "the selected OpenAI Chat Completions model always uses web search",
+        ));
+    }
+    if matches!(model.model_id().as_str(), GPT_6_2_ASTRA | GPT_6_2_SOL) {
+        if request.generation.temperature.is_some() || request.generation.top_p.is_some() {
+            return Err(Error::unsupported(
+                "the selected OpenAI model does not support temperature or top_p",
+            ));
+        }
+        match mode {
+            OpenAiApiMode::ChatCompletions if !request.tools.is_empty() => {
+                return Err(Error::unsupported(
+                    "the selected OpenAI model requires Responses for function tools",
+                ));
+            }
+            OpenAiApiMode::Responses
+                if options
+                    .wire
+                    .get("top_logprobs")
+                    .is_some_and(|value| !value.is_null())
+                    || options
+                        .wire
+                        .get("include")
+                        .and_then(Value::as_array)
+                        .is_some_and(|includes| {
+                            includes.iter().any(|value| {
+                                value.as_str()
+                                    == Some(OpenAiResponseInclude::OutputTextLogprobs.as_str())
+                            })
+                        }) =>
+            {
+                return Err(Error::unsupported(
+                    "the selected OpenAI model does not support Responses output text logprobs",
+                ));
+            }
+            _ => {}
+        }
+    }
+    if mode == OpenAiApiMode::Responses {
+        for tool in &options.native_tools {
+            super::tools::validate_hosted_image_format(tool)?;
+        }
+    }
+    Ok(())
 }
 
 fn normalize_request(
@@ -562,21 +664,24 @@ mod tests {
     use serde_json::json;
     use siumai_core::{
         Cancellation, ContentPart, LanguageStreamEvent, Message, MessagePart, MessageRole,
-        ReplayDomain, ReplayDomainId, StreamTerminal, ToolSpec,
+        OpaqueProviderItem, ProviderProvenance, ReplayDomain, ReplayDomainId, StreamTerminal,
+        ToolCall, ToolOutcome, ToolResult, ToolSpec,
     };
-    use siumai_protocol_openai::responses::ResponsesWireDialect;
+    use siumai_protocol_openai::responses::{OPENAI_RESPONSES_OPAQUE_KIND, ResponsesWireDialect};
     use siumai_transport::{EndpointConfig, TransportEvent, TransportObserver};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::configured::{
-        GPT_5_5, GPT_5_6_SOL, OpenAiChatCompletionsOptions, OpenAiContentOptions,
-        OpenAiContextManagement, OpenAiCredential, OpenAiFunctionToolOptions,
-        OpenAiPromptCacheMode, OpenAiPromptCacheOptions, OpenAiPromptCacheRetention,
-        OpenAiPromptCacheTtl, OpenAiProvider, OpenAiReasoning, OpenAiReasoningEffort,
-        OpenAiReasoningMode, OpenAiResponsesOptions, OpenAiResponsesTool, OpenAiServiceTier,
-        OpenAiTextVerbosity, OpenAiToolNamespace,
+        GPT_5_5, GPT_5_6_SOL, OpenAiApproximateLocation, OpenAiChatCompletionsOptions,
+        OpenAiChatWebSearchOptions, OpenAiContentOptions, OpenAiContextManagement,
+        OpenAiCredential, OpenAiFunctionToolOptions, OpenAiMcpTool, OpenAiPromptCacheMode,
+        OpenAiPromptCacheOptions, OpenAiPromptCacheRetention, OpenAiPromptCacheTtl, OpenAiProvider,
+        OpenAiReasoning, OpenAiReasoningEffort, OpenAiReasoningMode, OpenAiReasoningSummary,
+        OpenAiResponseInclude, OpenAiResponsesOptions, OpenAiResponsesTool, OpenAiServiceTier,
+        OpenAiShellTool, OpenAiTextVerbosity, OpenAiToolNamespace, OpenAiToolSearchTool,
+        OpenAiTruncation, OpenAiWebSearchContextSize,
     };
 
     #[derive(Default)]
@@ -750,6 +855,469 @@ mod tests {
         assert_eq!(body["tools"][1]["type"], "programmatic_tool_calling");
         assert!(body.get("native_tools").is_none());
         assert!(body.get("prompt_cache_breakpoints").is_none());
+    }
+
+    #[test]
+    fn responses_native_controls_reach_the_request_body() {
+        let model = provider().responses(GPT_5_6_SOL).unwrap();
+        let typed = OpenAiResponsesOptions {
+            reasoning: Some(
+                OpenAiReasoning::default()
+                    .with_effort(OpenAiReasoningEffort::Xhigh)
+                    .with_summary(OpenAiReasoningSummary::Detailed),
+            ),
+            text_verbosity: Some(OpenAiTextVerbosity::Low),
+            service_tier: Some(OpenAiServiceTier::Ultrafast),
+            prompt_cache_key: Some("private-cache-key".into()),
+            prompt_cache_options: Some(OpenAiPromptCacheOptions {
+                mode: Some(OpenAiPromptCacheMode::Implicit),
+                ttl: Some(OpenAiPromptCacheTtl::TwelveHours),
+            }),
+            prompt_cache_retention: Some(OpenAiPromptCacheRetention::TwentyFourHours),
+            safety_identifier: Some("private-safety-id".into()),
+            truncation: Some(OpenAiTruncation::Auto),
+            max_tool_calls: Some(2),
+            include: vec![
+                OpenAiResponseInclude::ReasoningEncryptedContent,
+                OpenAiResponseInclude::WebSearchResults,
+                OpenAiResponseInclude::WebSearchActionSources,
+                OpenAiResponseInclude::FileSearchResults,
+                OpenAiResponseInclude::CodeInterpreterOutputs,
+                OpenAiResponseInclude::ComputerOutputImageUrl,
+                OpenAiResponseInclude::InputImageUrl,
+                OpenAiResponseInclude::OutputTextLogprobs,
+            ],
+            ..OpenAiResponsesOptions::default()
+        };
+        let diagnostic = format!("{typed:?}");
+        assert!(!diagnostic.contains("private-cache-key"));
+        assert!(!diagnostic.contains("private-safety-id"));
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &typed)
+            .unwrap();
+        let (request, options) =
+            prepare_request(&model.runtime, &model, model.api_mode(), request(), &call).unwrap();
+        let body = model.http_body(&request, false, options).unwrap();
+        for (field, expected) in [
+            (
+                "reasoning",
+                json!({"effort": "xhigh", "summary": "detailed"}),
+            ),
+            ("text", json!({"verbosity": "low"})),
+            ("service_tier", json!("ultrafast")),
+            ("prompt_cache_key", json!("private-cache-key")),
+            (
+                "prompt_cache_options",
+                json!({"mode": "implicit", "ttl": "12h"}),
+            ),
+            ("prompt_cache_retention", json!("24h")),
+            ("safety_identifier", json!("private-safety-id")),
+            ("truncation", json!("auto")),
+            ("max_tool_calls", json!(2)),
+            (
+                "include",
+                json!([
+                    "reasoning.encrypted_content",
+                    "web_search_call.results",
+                    "web_search_call.action.sources",
+                    "file_search_call.results",
+                    "code_interpreter_call.outputs",
+                    "computer_call_output.output.image_url",
+                    "message.input_image.image_url",
+                    "message.output_text.logprobs"
+                ]),
+            ),
+        ] {
+            assert_eq!(body[field], expected, "{field}");
+        }
+    }
+
+    #[test]
+    fn chat_web_search_uses_the_chat_location_shape() {
+        let model = provider().chat_completions("future-chat-model").unwrap();
+        let mut location = OpenAiApproximateLocation::new();
+        location.city = Some("Fixture City".into());
+        location.country = Some("US".into());
+        let typed =
+            OpenAiChatCompletionsOptions::default().with_web_search(OpenAiChatWebSearchOptions {
+                search_context_size: Some(OpenAiWebSearchContextSize::Low),
+                user_location: Some(location.clone()),
+            });
+        let diagnostic = format!("{typed:?} {location:?}");
+        assert!(!diagnostic.contains("Fixture City"));
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &typed)
+            .unwrap();
+        let (request, options) =
+            prepare_request(&model.runtime, &model, model.api_mode(), request(), &call).unwrap();
+        let body = model.body(&request, false, options).unwrap();
+        assert_eq!(
+            body["web_search_options"],
+            json!({
+                "search_context_size": "low",
+                "user_location": {"type": "approximate", "approximate": {"city": "Fixture City", "country": "US"}}
+            })
+        );
+
+        location.city = Some("invalid\ncity".into());
+        let invalid_location =
+            OpenAiChatCompletionsOptions::default().with_web_search(OpenAiChatWebSearchOptions {
+                user_location: Some(location),
+                ..OpenAiChatWebSearchOptions::default()
+            });
+        for (options, field) in [
+            (invalid_location, "web_search_options.user_location.city"),
+            (
+                OpenAiChatCompletionsOptions {
+                    service_tier: Some(OpenAiServiceTier::Ultrafast),
+                    ..OpenAiChatCompletionsOptions::default()
+                },
+                "service_tier",
+            ),
+            (
+                OpenAiChatCompletionsOptions::default().with_prompt_cache(
+                    OpenAiPromptCacheOptions {
+                        mode: None,
+                        ttl: Some(OpenAiPromptCacheTtl::TwelveHours),
+                    },
+                ),
+                "prompt_cache_options.ttl",
+            ),
+        ] {
+            let error = CallOptions::default()
+                .with_provider_options_for(&model, &options)
+                .unwrap_err();
+            assert!(matches!(error, ProviderOptionError::Rejected { path, .. } if path == field));
+        }
+    }
+
+    #[tokio::test]
+    async fn mandatory_chat_search_rejects_tool_suppression_without_submitting_http() {
+        let server = MockServer::start().await;
+        let local = provider_for(&server).await;
+        let mut official = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .build()
+            .unwrap();
+        // Exercise the official model policy with an offline transport.
+        Arc::get_mut(&mut official.runtime).unwrap().transport = local.runtime.transport.clone();
+        for id in [
+            "gpt-5-search-api",
+            "gpt-5-search-api-2025-10-14",
+            "gpt-4o-search-preview",
+            "gpt-4o-search-preview-2025-03-11",
+            "gpt-4o-mini-search-preview",
+            "gpt-4o-mini-search-preview-2025-03-11",
+        ] {
+            let chat = official.chat_completions(id).unwrap();
+            assert!(!chat.supports_tool_suppression());
+            let call = CallOptions::default().with_tools_disabled(true);
+            assert_eq!(
+                chat.generate(request(), call.clone())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Unsupported
+            );
+            let Err(error) = chat.stream(request(), call).await else {
+                panic!("search stream opened")
+            };
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(
+            local
+                .chat_completions("gpt-5-search-api")
+                .unwrap()
+                .supports_tool_suppression()
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_tool_suppression_rejects_a_configured_conversation() {
+        let server = MockServer::start().await;
+        let provider = provider_for(&server).await;
+        let model = provider.responses(GPT_5_6_SOL).unwrap();
+        let call = CallOptions::default()
+            .with_tools_disabled(true)
+            .with_provider_options_for(
+                &model,
+                &OpenAiResponsesOptions {
+                    conversation: Some("conv_fixture".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            model.generate(request(), call).await.unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn responses_tool_suppression_rejects_a_raw_previous_response_id() {
+        let server = MockServer::start().await;
+        let provider = provider_for(&server).await;
+        let model = provider.responses(GPT_5_6_SOL).unwrap();
+        let call = CallOptions::default()
+            .with_tools_disabled(true)
+            .with_raw_provider_options_for(&model, json!({"previous_response_id": "resp_fixture"}))
+            .unwrap();
+        let Err(error) = model.stream(request(), call).await else {
+            panic!("history stream opened")
+        };
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn gpt_6_2_controls_are_checked_after_merge_and_tool_suppression() {
+        let official = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .with_responses_defaults(OpenAiResponsesOptions {
+                include: vec![OpenAiResponseInclude::OutputTextLogprobs],
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        let tools =
+            request()
+                .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()]);
+        let mut temperature = request();
+        temperature.generation.temperature = Some(0.5);
+        let mut top_p = request();
+        top_p.generation.top_p = Some(0.8);
+        for id in [GPT_6_2_ASTRA, GPT_6_2_SOL] {
+            let chat = official.chat_completions(id).unwrap();
+            let responses = official.responses(id).unwrap();
+            let call = CallOptions::default();
+            for input in [tools.clone(), temperature.clone(), top_p.clone()] {
+                assert!(
+                    matches!(prepare_request(&chat.runtime, &chat, chat.api_mode(), input, &call), Err(error) if error.kind() == ErrorKind::Unsupported)
+                );
+            }
+            let suppressed = call.clone().with_tools_disabled(true);
+            let (input, merged) = prepare_request(
+                &chat.runtime,
+                &chat,
+                chat.api_mode(),
+                tools.clone(),
+                &suppressed,
+            )
+            .unwrap();
+            assert!(
+                chat.body(&input, false, merged)
+                    .unwrap()
+                    .get("tools")
+                    .is_none()
+            );
+            assert!(
+                matches!(prepare_request(&responses.runtime, &responses, responses.api_mode(), request(), &call), Err(error) if error.kind() == ErrorKind::Unsupported && error.message().contains("logprobs"))
+            );
+
+            let override_include = call
+                .with_raw_provider_options_for(
+                    &responses,
+                    json!({"include": ["reasoning.encrypted_content"]}),
+                )
+                .unwrap();
+            for input in [temperature.clone(), top_p.clone()] {
+                assert!(
+                    matches!(prepare_request(&responses.runtime, &responses, responses.api_mode(), input, &override_include), Err(error) if error.kind() == ErrorKind::Unsupported && error.message().contains("top_p"))
+                );
+            }
+            let (input, merged) = prepare_request(
+                &responses.runtime,
+                &responses,
+                responses.api_mode(),
+                tools.clone(),
+                &override_include,
+            )
+            .unwrap();
+            assert_eq!(
+                responses.http_body(&input, false, merged).unwrap()["tools"][0]["name"],
+                "lookup"
+            );
+        }
+        for chat in [
+            official.chat_completions("gpt-6.2-sol-future").unwrap(),
+            provider().chat_completions(GPT_6_2_SOL).unwrap(),
+        ] {
+            let mut input = tools.clone();
+            input.generation.temperature = Some(0.5);
+            input.generation.top_p = Some(0.8);
+            let (input, merged) = prepare_request(
+                &chat.runtime,
+                &chat,
+                chat.api_mode(),
+                input,
+                &CallOptions::default(),
+            )
+            .unwrap();
+            let body = chat.body(&input, false, merged).unwrap();
+            assert_eq!(body["temperature"], 0.5);
+            assert_eq!(body["tools"][0]["function"]["name"], "lookup");
+        }
+        let future = official.responses("gpt-6.2-sol-future").unwrap();
+        let (input, merged) = prepare_request(
+            &future.runtime,
+            &future,
+            future.api_mode(),
+            top_p,
+            &CallOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            future.http_body(&input, false, merged).unwrap()["include"],
+            json!(["message.output_text.logprobs"])
+        );
+    }
+
+    #[test]
+    fn web_search_location_country_uses_assigned_uppercase_iso_codes_in_both_modes() {
+        let provider = provider();
+        let chat = provider.chat_completions(GPT_5_6_SOL).unwrap();
+        let responses = provider.responses(GPT_5_6_SOL).unwrap();
+        for country in ["US", "GB", "United States", "ZZ", "us", "UK"] {
+            let location = json!({"type": "approximate", "country": country, "city": "Fixture City", "region": "Fixture Region"});
+            let chat_options: OpenAiChatCompletionsOptions =
+                serde_json::from_value(json!({"web_search_options": {"user_location": location}}))
+                    .unwrap();
+            let search = serde_json::from_value(json!({"user_location": location})).unwrap();
+            let responses_options =
+                OpenAiResponsesOptions::default().with_tool(OpenAiResponsesTool::WebSearch(search));
+            let chat_call = CallOptions::default().with_provider_options_for(&chat, &chat_options);
+            let responses_call =
+                CallOptions::default().with_provider_options_for(&responses, &responses_options);
+            if matches!(country, "US" | "GB") {
+                let (input, merged) = prepare_request(
+                    &chat.runtime,
+                    &chat,
+                    chat.api_mode(),
+                    request(),
+                    &chat_call.unwrap(),
+                )
+                .unwrap();
+                let chat_body = chat.body(&input, false, merged).unwrap();
+                let (input, merged) = prepare_request(
+                    &responses.runtime,
+                    &responses,
+                    responses.api_mode(),
+                    request(),
+                    &responses_call.unwrap(),
+                )
+                .unwrap();
+                let responses_body = responses.http_body(&input, false, merged).unwrap();
+                assert_eq!(
+                    chat_body["web_search_options"]["user_location"]["approximate"]["country"],
+                    country
+                );
+                assert_eq!(responses_body["tools"][0]["user_location"], location);
+            } else {
+                assert!(
+                    matches!(chat_call.unwrap_err(), ProviderOptionError::Rejected { path, .. } if path == "web_search_options.user_location.country")
+                );
+                assert!(
+                    matches!(responses_call.unwrap_err(), ProviderOptionError::Rejected { path, .. } if path == "tools.user_location.country")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hosted_image_format_validation_uses_the_final_official_responses_tool_list() {
+        let official = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .with_responses_defaults(
+                OpenAiResponsesOptions::default().with_tool(
+                    crate::configured::OpenAiImageGenerationTool {
+                        model: Some(crate::configured::GPT_IMAGE_2.into()),
+                        output_format: Some(crate::configured::OpenAiImageOutputFormat::Gif),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+            )
+            .build()
+            .unwrap();
+        let model = official.responses(GPT_5_6_SOL).unwrap();
+        let call = CallOptions::default();
+        assert!(
+            matches!(prepare_request(&model.runtime, &model, model.api_mode(), request(), &call), Err(error) if error.kind() == ErrorKind::InvalidInput && error.message().contains("GIF"))
+        );
+        let suppressed = call.with_tools_disabled(true);
+        let (input, merged) = prepare_request(
+            &model.runtime,
+            &model,
+            model.api_mode(),
+            request(),
+            &suppressed,
+        )
+        .unwrap();
+        assert!(
+            model
+                .http_body(&input, false, merged)
+                .unwrap()
+                .get("tools")
+                .is_none()
+        );
+        let supported = CallOptions::default()
+            .with_provider_options_for(
+                &model,
+                &OpenAiResponsesOptions::default().with_tool(
+                    crate::configured::OpenAiImageGenerationTool {
+                        model: Some(crate::configured::GPT_IMAGE_2_6_SUNBURST.into()),
+                        output_format: Some(crate::configured::OpenAiImageOutputFormat::Gif),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+            )
+            .unwrap();
+        let (input, merged) = prepare_request(
+            &model.runtime,
+            &model,
+            model.api_mode(),
+            request(),
+            &supported,
+        )
+        .unwrap();
+        assert_eq!(
+            model.http_body(&input, false, merged).unwrap()["tools"][0]["output_format"],
+            "gif"
+        );
+    }
+
+    #[test]
+    fn unknown_official_language_models_use_baseline_requests() {
+        let provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .build()
+            .unwrap();
+        let id = "gpt-6.2-sol-future";
+        let responses = provider.responses(id).unwrap();
+        let chat = provider.chat_completions(id).unwrap();
+        let call = CallOptions::default();
+        let (input, options) = prepare_request(
+            &responses.runtime,
+            &responses,
+            responses.api_mode(),
+            request(),
+            &call,
+        )
+        .unwrap();
+        let body = responses.http_body(&input, false, options).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": id, "stream": false,
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
+            })
+        );
+        let (input, options) =
+            prepare_request(&chat.runtime, &chat, chat.api_mode(), request(), &call).unwrap();
+        let body = chat.body(&input, false, options).unwrap();
+        assert_eq!(
+            body,
+            json!({"model": id, "stream": false, "messages": [{"role":"user", "content":"hello"}]})
+        );
     }
 
     #[test]
@@ -1075,6 +1643,32 @@ mod tests {
     }
 
     #[test]
+    fn unified_max_uses_the_same_wire_values_as_native_reasoning() {
+        let provider = provider();
+        let responses = provider.responses("private-reasoning-model").unwrap();
+        let chat = provider
+            .chat_completions("private-reasoning-model")
+            .unwrap();
+        let call = CallOptions::default();
+        let mut request = request();
+        request.generation.reasoning = Some(siumai_core::ReasoningEffort::Max);
+        let (normalized, merged) = prepare_request(
+            &responses.runtime,
+            &responses,
+            responses.api_mode(),
+            request.clone(),
+            &call,
+        )
+        .unwrap();
+        let body = responses.http_body(&normalized, false, merged).unwrap();
+        assert_eq!(body["reasoning"], json!({"effort": "max"}));
+        let (normalized, merged) =
+            prepare_request(&chat.runtime, &chat, chat.api_mode(), request, &call).unwrap();
+        let body = chat.body(&normalized, false, merged).unwrap();
+        assert_eq!(body["reasoning_effort"], "max");
+    }
+
+    #[test]
     fn prompt_cache_controls_are_not_filtered_by_model_identity() {
         let provider = provider();
 
@@ -1272,6 +1866,199 @@ mod tests {
 
         assert_eq!(responses.descriptor().protocol(), Some("openai.responses"));
         assert_eq!(chat.descriptor().protocol(), Some("openai"));
+    }
+
+    #[tokio::test]
+    async fn tool_suppression_removes_local_default_and_call_tools_in_both_modes() {
+        let server = MockServer::start().await;
+        for (target, response) in [
+            (
+                "/v1/responses",
+                json!({
+                    "id": "resp_suppressed",
+                    "model": GPT_5_6_SOL,
+                    "status": "completed",
+                    "output": [{"id": "msg_suppressed", "type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}]}]
+                }),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({
+                    "id": "chat_suppressed",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                }),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(target))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let provider = OpenAiProvider::builder(OpenAiCredential::unauthenticated())
+            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.uri())).unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("tool-suppression").unwrap(),
+            ))
+            .with_responses_defaults(OpenAiResponsesOptions {
+                parallel_tool_calls: Some(true),
+                max_tool_calls: Some(3),
+                tools: vec![
+                    OpenAiResponsesTool::web_search(),
+                    OpenAiResponsesTool::web_search_2025_08_26(),
+                    OpenAiResponsesTool::web_search_preview(),
+                    OpenAiResponsesTool::file_search(vec!["vs_fixture".into()]),
+                    OpenAiResponsesTool::code_interpreter(),
+                    OpenAiResponsesTool::Computer,
+                    OpenAiResponsesTool::image_generation(),
+                    OpenAiResponsesTool::mcp(OpenAiMcpTool::server(
+                        "fixture",
+                        "https://example.com/mcp",
+                    )),
+                    OpenAiResponsesTool::local_shell(),
+                    OpenAiResponsesTool::Shell(OpenAiShellTool::default()),
+                    OpenAiResponsesTool::apply_patch(),
+                    OpenAiResponsesTool::ToolSearch(OpenAiToolSearchTool::server()),
+                    OpenAiResponsesTool::programmatic_tool_calling(),
+                ],
+                ..OpenAiResponsesOptions::default()
+            })
+            .with_chat_completions_defaults(OpenAiChatCompletionsOptions {
+                parallel_tool_calls: Some(true),
+                ..OpenAiChatCompletionsOptions::default()
+            })
+            .build()
+            .unwrap();
+        let request = request()
+            .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()])
+            .with_tool_choice(siumai_core::ToolChoice::Named {
+                name: "lookup".to_string(),
+            });
+        let responses = provider.responses(GPT_5_6_SOL).unwrap();
+        assert!(responses.supports_tool_suppression());
+        let options = CallOptions::default()
+            .with_tools_disabled(true)
+            .with_provider_options_for(
+                &responses,
+                &OpenAiResponsesOptions::default()
+                    .with_tool(OpenAiResponsesTool::raw(json!({"type": "future_tool"})).unwrap())
+                    .with_function_tool_options(
+                        "lookup",
+                        OpenAiFunctionToolOptions::default().with_strict(true),
+                    ),
+            )
+            .unwrap();
+        let provenance = ProviderProvenance::from_scope(
+            responses.descriptor().scope(),
+            responses.model_id().clone(),
+        )
+        .unwrap();
+        let tool = json!({"type": "function", "name": "lookup", "parameters": {"type": "object"}});
+        for (data, message) in [
+            (
+                json!({"type": "tool_search_output", "call_id": "search-1", "tools": [tool]}),
+                "cannot replay tool_search_output items when tools are disabled",
+            ),
+            (
+                json!({"type": "additional_tools", "role": "developer", "tools": [tool]}),
+                "cannot replay additional_tools items when tools are disabled",
+            ),
+            (
+                json!({"type": "mcp_list_tools", "id": "list-1", "server_label": "example", "tools": []}),
+                "cannot replay mcp_list_tools items when tools are disabled",
+            ),
+            (
+                json!({"type": "item_reference", "id": "history-1"}),
+                "cannot replay item_reference items when tools are disabled",
+            ),
+            (
+                json!({"type": "mcp_approval_response", "approval_request_id": "approval-1", "approve": true}),
+                "cannot approve an MCP tool call when tools are disabled",
+            ),
+        ] {
+            let item =
+                OpaqueProviderItem::new(provenance.clone(), OPENAI_RESPONSES_OPAQUE_KIND, data)
+                    .unwrap();
+            let mut replay = request.clone();
+            replay.messages.push(Message::new(
+                MessageRole::Assistant,
+                [ContentPart::ProviderOpaque(item)],
+            ));
+            let error = responses
+                .generate(replay.clone(), options.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert_eq!(error.message(), message);
+            let Err(error) = responses.stream(replay, options.clone()).await else {
+                panic!("tools-disabled stream accepted history that can load or activate tools");
+            };
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert_eq!(error.message(), message);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let mut replay = request.clone();
+        replay.messages.extend([
+            Message::new(
+                MessageRole::Assistant,
+                [ContentPart::ToolCall(
+                    ToolCall::local("call-1", "lookup", json!({})).unwrap(),
+                )],
+            ),
+            Message::tool_result(ToolResult {
+                call_id: "call-1".to_string(),
+                name: "lookup".to_string(),
+                outcome: ToolOutcome::Success {
+                    value: json!({"ok": true}),
+                },
+            }),
+        ]);
+        let response = responses.generate(replay, options).await.unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
+
+        let chat = provider.chat_completions(GPT_5_6_SOL).unwrap();
+        assert!(chat.supports_tool_suppression());
+        let options = CallOptions::default()
+            .with_tools_disabled(true)
+            .with_provider_options_for(
+                &chat,
+                &OpenAiChatCompletionsOptions::default().with_web_search(
+                    OpenAiChatWebSearchOptions {
+                        search_context_size: Some(OpenAiWebSearchContextSize::High),
+                        user_location: None,
+                    },
+                ),
+            )
+            .unwrap()
+            .with_raw_provider_options_for(
+                &chat,
+                json!({"web_search_options": {}, "tool_choice": "auto"}),
+            )
+            .unwrap();
+        let response = chat.generate(request, options).await.unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        for request in received {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            if request.url.path() == "/v1/responses" {
+                assert!(body["input"].as_array().unwrap().iter().any(|item| {
+                    item["type"] == "function_call_output" && item["call_id"] == "call-1"
+                }));
+            }
+            for field in [
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "max_tool_calls",
+                "web_search_options",
+            ] {
+                assert!(body.get(field).is_none(), "{field}");
+            }
+        }
     }
 
     #[tokio::test]

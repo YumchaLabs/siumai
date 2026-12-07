@@ -7,7 +7,6 @@ authors.workspace = true
 description = "Google Gemini wire codecs for siumai"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/siumai-protocol-gemini"
 readme = "../README.md"
 keywords = ["llm", "ai", "gemini", "google", "protocol"]

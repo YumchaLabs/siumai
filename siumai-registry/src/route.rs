@@ -162,6 +162,14 @@ impl LanguageModel for RouteLanguageModel {
             .map(|stream| stream.with_route_context(self.route.clone()))
             .map_err(|error| error.with_route(self.route.clone()))
     }
+
+    fn supports_tool_suppression(&self) -> bool {
+        self.inner.supports_tool_suppression()
+    }
+
+    fn requires_uncached_response(&self) -> bool {
+        self.inner.requires_uncached_response()
+    }
 }
 
 macro_rules! route_model_wrapper {

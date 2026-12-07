@@ -1,0 +1,161 @@
+{
+  "id": "resp-gateway",
+  "model": "upstream-responses",
+  "termination": {
+    "Completed": "ToolCalls"
+  },
+  "content": [
+    {
+      "Reasoning": {
+        "text": "Check."
+      }
+    },
+    {
+      "ProviderOpaque": {
+        "provenance": {
+          "provider": "openai",
+          "platform": "openai-api",
+          "protocol": "openai-responses",
+          "api_mode": "responses",
+          "replay_domain": {
+            "audience": {
+              "Official": "openai-api"
+            }
+          },
+          "model": "upstream-responses"
+        },
+        "kind": "response.output_item",
+        "item_id": "rs-fixture",
+        "data": {
+          "id": "rs-fixture",
+          "type": "reasoning",
+          "summary": [
+            {
+              "type": "summary_text",
+              "text": "Check."
+            }
+          ],
+          "encrypted_content": "opaque-upstream-marker"
+        }
+      }
+    },
+    {
+      "Text": {
+        "text": "Hello, world"
+      }
+    },
+    {
+      "Citation": {
+        "source_id": "https://example.test/source",
+        "title": "Source",
+        "url": "https://example.test/source",
+        "start": 0,
+        "end": 5
+      }
+    },
+    {
+      "ProviderOpaque": {
+        "provenance": {
+          "provider": "openai",
+          "platform": "openai-api",
+          "protocol": "openai-responses",
+          "api_mode": "responses",
+          "replay_domain": {
+            "audience": {
+              "Official": "openai-api"
+            }
+          },
+          "model": "upstream-responses"
+        },
+        "kind": "response.output_item",
+        "item_id": "msg-fixture",
+        "data": {
+          "id": "msg-fixture",
+          "type": "message",
+          "role": "assistant",
+          "status": "completed",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Hello, world",
+              "annotations": [
+                {
+                  "type": "url_citation",
+                  "url": "https://example.test/source",
+                  "title": "Source",
+                  "start_index": 0,
+                  "end_index": 5
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "ToolCall": {
+        "id": "call-tool",
+        "name": "lookup",
+        "arguments": {
+          "query_key": "abc"
+        },
+        "owner": "Local"
+      }
+    },
+    {
+      "ProviderOpaque": {
+        "provenance": {
+          "provider": "openai",
+          "platform": "openai-api",
+          "protocol": "openai-responses",
+          "api_mode": "responses",
+          "replay_domain": {
+            "audience": {
+              "Official": "openai-api"
+            }
+          },
+          "model": "upstream-responses"
+        },
+        "kind": "response.output_item",
+        "item_id": "fc-fixture",
+        "relations": [
+          {
+            "kind": "call",
+            "target_id": "call-tool"
+          }
+        ],
+        "data": {
+          "type": "function_call",
+          "id": "fc-fixture",
+          "call_id": "call-tool",
+          "name": "lookup",
+          "arguments": "{\"query_key\":\"abc\"}",
+          "status": "completed"
+        }
+      }
+    }
+  ],
+  "usage": {
+    "input_tokens": 12,
+    "output_tokens": 5,
+    "total_tokens": 21,
+    "reasoning_tokens": 2,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": null,
+    "audio_input_tokens": null,
+    "audio_output_tokens": null,
+    "orchestration_tokens": 4,
+    "no_cache_input_tokens": 12,
+    "text_output_tokens": 3
+  },
+  "provider": {
+    "openai.responses": {
+      "status": "completed",
+      "created_at": null,
+      "has_incomplete_details": false,
+      "has_error": false,
+      "has_reasoning": false,
+      "extra_field_count": 1
+    }
+  }
+}

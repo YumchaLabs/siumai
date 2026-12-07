@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Absorb Vertex AI Claude support under the additive `vertex` feature (`siumai_provider_anthropic::vertex`), replacing the standalone `siumai-provider-google-vertex` crate.
+- Extend Messages thinking, effort, compaction replay, versioned hosted tools, Skills metadata/version CRUD, and refreshed dated model advisories.
+
+### Changed
+
+- Switch internal `siumai-protocol-anthropic` dependency to workspace version inheritance.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Changed

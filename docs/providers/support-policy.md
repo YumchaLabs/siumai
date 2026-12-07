@@ -1,8 +1,8 @@
 # Provider Support Policy
 
-This document defines what Siumai means when it claims support for a provider. It
-does not list model IDs; provider-owned catalogs carry dated lifecycle advice and
-unknown IDs remain valid input.
+This document defines what Siumai means when it claims support for a provider. The 2026-12-07
+snapshot below preserves the dates of individual claims. Provider-owned catalogs carry dated
+[model lifecycle advice](model-advisories.md), and unknown IDs remain valid input.
 
 ## Claim scope
 
@@ -13,8 +13,8 @@ provider + technical_platform + family + protocol + api_mode + fidelity + stabil
 ```
 
 Provider-native resources, sessions, and jobs use the same identity and evidence fields but name a
-native surface instead of pretending to be a model family. Every public named scope also carries an
-official source and verification date through a provider-owned profile or support manifest.
+native surface. Each `native` or `verified-compatible` claim carries an official source and
+verification date through a provider-owned profile or support manifest.
 
 Profiles and manifests are evidence surfaces, not executable capability authorities. Registry uses
 only the selected registration's exact scope and family factory. Concrete providers own stable
@@ -68,117 +68,152 @@ deferred`, not implied defects in the implemented slice.
 
 ## Current facade surface
 
-The `0.11.0-beta.12` facade exposes the narrow provider slices below through typed `Siumai`
-construction and curated provider namespaces. The published `0.11.0-beta.10` crate has an earlier
-construction API. Every row is `claimed slice complete`; the last column
-is `intentionally deferred`. This inventory is not a promise that every account can use every model
-or endpoint.
+Siumai `0.11.0` exposes the provider slices below through typed `Siumai` construction and
+curated provider namespaces. Every row describes a `claimed slice complete`. The last column
+lists `intentionally deferred` surfaces. Account and model availability remain host inputs.
 
 | Facade feature | Public scope | `intentionally deferred` |
 |---|---|---|
-| `openai` | Native Chat Completions and Responses; portable text embedding, image generation, buffered speech, and final-result transcription; provider-owned Responses, Conversations, Files, Vector Stores, and Skills slices | Image edits/streaming, transcription keywords/speaker references/realtime streaming, vector search/batches, zip skill upload, or a universal resource client |
+| `openai` | Native Chat Completions and Responses with typed web search, reasoning, and caching controls. Text embeddings, image generation with model-specific GIF and SVG options, buffered speech with custom voice IDs, and final-result transcription with typed keyword, language, chunking, and speaker-reference controls. Provider-owned Responses, Conversations, Files, Batches, Vector Stores, and Skills slices. | Image edits or streaming, realtime transcription within the final-result adapter, vector store search or file batches, and ZIP skill upload. |
 | `openai-realtime` | Experimental native Realtime bootstrap and session transport | A stable provider-neutral realtime family |
 | `openai-responses-websocket` | Experimental provider-owned persistent Responses WebSocket sessions over the official OpenAI endpoint | A provider-neutral session family, concurrent turns on one connection, or an official claim for caller-controlled endpoints |
-| `anthropic` | Native Messages plus Anthropic-owned Files, Message Batches, token counting, and Skills metadata/version CRUD with bounded multipart uploads | Agents/Sessions, OpenAI-shaped language modes, hidden batch polling or result-count reconciliation, client-side ZIP inspection, Skill version-content download, or a universal native-resource client |
-| `google` | Stable-v1 Interactions language/image, explicit stable-v1 Legacy GenerateContent, text embedding, provider-native single-content v1beta multimodal embedding, buffered speech, Files metadata, and Veo submit/status | Multimodal batch embedding, stored/background Interactions, Live, File upload/register, broad Veo workflows, and broad Vertex support |
-| `google-vertex-anthropic` | Verified Anthropic Messages execution on the caller-selected Vertex project and location | Vertex Gemini/media APIs or an SDK-maintained region/model catalog |
-| `alibaba` | Verified Chat Completions, Responses, and Anthropic-compatible Messages modes, native embeddings, and experimental Wan video jobs | Complete Anthropic parity, a separate DashScope provider identity, or business-region routing |
-| `moonshotai` | Verified Moonshot AI Kimi Chat Completions dialect with typed Kimi options, Partial Mode, and Files lifecycle | Kimi Batch, token-estimate, Formula, or other resources not implemented by the branded provider |
-| `volcengine` | Verified Volcengine ARK Chat Completions/Responses dialects, portable Image, Remote MCP, and typed Video task lifecycle | Account-specific ARK deployments and media features outside the implemented Image/Video slices |
+| `anthropic` | Native Messages with typed thinking and effort, compaction and replay, and versioned hosted tools. Anthropic-owned Files, Message Batches, token counting, and Skills metadata/version CRUD with bounded multipart uploads. | Agents/Sessions, OpenAI-shaped language modes, hidden batch polling or result-count reconciliation, client-side ZIP inspection, and Skill version-content download. |
+| `google` | Stable-v1 Interactions language with typed service tier, thinking, and hosted tools, plus Interactions image generation. Explicit Legacy Generate Content, text embedding, single-content v1beta multimodal embedding, buffered v1beta speech including WAV and PCM for Gemini 3.8 TTS, Files metadata, v1beta CachedContents lifecycle, and Veo submit/status. | Multimodal batch embedding, stored/background Interactions, Live, File upload/register, and broad Veo workflows. |
+| `google-vertex-gemini` | Standard Generate Content and SSE with OAuth 2.0, text embedding and Imagen `predict` codecs, and key-authenticated Express Generate Content and SSE | Vertex `embedContent`, Express embedding/image, or a Vertex media catalog |
+| `google-vertex-anthropic` | Verified Anthropic Messages on the caller-selected Vertex project and location, including typed reasoning, caching, strict structured output, and on-demand compaction. | Vertex Gemini/media APIs and an SDK-maintained region/model catalog. |
+| `aws-bedrock` | Native Converse and ConverseStream with Claude thinking, effort, and beta controls, Nova v1 top-k, service tier, and performance latency. InvokeModel text embeddings and the historical `TEXT_IMAGE` codec. Native Agent Runtime `POST /rerank` with SigV4 and explicit pagination through the provider-owned model handle. [Amazon Bedrock guide](amazon-bedrock.md) | AWS credential discovery, control-plane resources, and other model-specific InvokeModel codecs. |
+| `alibaba` | Verified Qwen Chat Completions, Responses, and Anthropic-compatible Messages, native text embeddings, and experimental Wan video jobs. | Complete Anthropic parity, a separate DashScope provider identity, and business-region routing. |
+| `moonshotai` | Verified Moonshot AI Kimi Chat Completions with typed thinking controls, Partial Mode, and Files lifecycle. | Kimi Batch, token estimation, and Formula. |
+| `volcengine` | Verified ARK Chat Completions and Responses with typed reasoning controls, portable and provider-native image generation, Remote MCP, and typed video tasks. | Account-specific ARK deployments and media features outside the implemented Image and Video slices. |
 | `openai-compatible` | Explicit generic-compatible configuration for caller-owned endpoints | Named-provider fidelity, model advice, or native-provider resources |
-| `groq` | Verified Chat Completions and Responses dialects, final-result transcription, buffered Orpheus speech, typed Remote MCP, and provider-owned URL-audio/translation operations | Files, Batch, live audio sessions, or a universal OpenAI clone |
-| `xai` | Responses-primary language with explicit Chat Completions, typed hosted tools, portable image/speech/final transcription, Files lifecycle, and typed video jobs | Realtime, Batch, image/video editing, or a generic native-resource client |
-| `minimax` | Verified Messages, Chat Completions, and bounded Responses modes; portable image and buffered speech; native files, media, input-token counting, and voice lifecycle resources | WebSocket speech streaming, cross-provider media/voice abstractions, or hidden polling workflows |
-| `deepseek` | Verified Chat Completions, explicit beta Chat strict/prefix, Responses, and Anthropic-compatible Messages language modes | Unverified non-language products |
-| `cohere` | Native v2 embedding, including Embed v4, rerank through Rerank v4/v3, and model-less audio transcription | Cohere chat or streaming transcription |
-| `deepgram` | Native final-result prerecorded transcription plus portable buffered Aura speech | Flux/live transcription or legacy-model lifecycle claims |
-| `elevenlabs` | Native buffered speech synthesis plus portable final-result/batch transcription | Streaming speech, realtime transcription sessions, or broad resource clients |
+| `anthropic-compatible` | Explicit generic-compatible Messages configuration for caller-owned endpoints | Named-provider fidelity, model advice, or native-provider resources |
+| `groq` | Verified Chat Completions and Responses with typed browser search, code execution, and Remote MCP controls. Final-result transcription, buffered Orpheus speech, and provider-owned URL-audio transcription and translation. | Files, Batch, and live audio sessions. |
+| `xai` | Responses-primary language with explicit Chat Completions and mode-specific hosted tools. Portable image generation, buffered speech, and final transcription, plus Files lifecycle and typed video jobs. | Realtime, Batch, and image/video editing. |
+| `minimax` | Verified Messages, Chat Completions, and bounded Responses with typed thinking and service tiers. Portable image generation including H3 and buffered speech, plus native files, H3 video tasks, music, input-token counting, and voice lifecycle. | WebSocket speech streaming and hidden polling workflows. |
+| `deepseek` | Verified Chat Completions, Responses, and Anthropic-compatible Messages with bounded Flash image input. Explicit experimental beta Chat supports strict tools and assistant prefix. | Non-language products and image input through beta Chat. |
+| `cohere` | Native v2 Chat (`POST /v2/chat`) with streaming, tools, typed thinking, and structured output. Native v2 Embedding and Rerank and model-less audio transcription. | Streaming transcription. |
+| `deepgram` | Native final-result prerecorded transcription and buffered Aura speech. | Flux and live transcription. |
+| `elevenlabs` | Native buffered single-voice speech synthesis and final-result batch transcription. | Streaming speech, realtime transcription sessions, and broad resource clients. |
+| `openrouter` | Chat Completions with typed provider routing, reasoning, transforms, and usage controls. | Other model families and other OpenRouter API modes. |
+| `azure-openai` | Deployment-bound Language, Embedding, Image, Speech, and Transcription. Resource `/openai/v1` supports explicit Responses alongside default Chat Completions. | Responses on legacy deployment routes and Speech on legacy `2024-10-21`. |
+| `mistral` | Chat Completions with typed chat options, text embeddings, and final-result audio transcription. | Streaming transcription and non-text embedding input. |
+| `perplexity` | Compatible Sonar `POST /v1/sonar` with typed search controls and citation projection. | Agent API and general tool suppression. |
+| `together` | Chat Completions at `https://api.together.ai/v1`. | Other Together model families and resources. |
+| `ollama`, `lmstudio`, `vllm`, `fireworks`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` | Chat Completions with preset endpoint and authentication configuration. | Other model families and provider-native resources. |
 
-`all-providers` activates the retained branded provider slices but intentionally does not enable
-the generic `openai-compatible` escape hatch, experimental `openai-realtime` transport, or
-experimental `openai-responses-websocket` session.
+`ollama`, `lmstudio`, and `vllm` default to loopback. The other ten presets use hosted endpoints.
+[Compatible endpoint configuration](openai-compatible.md)
+
+`all-providers` activates the native and focused provider features, all 13 presets, and both
+compatible engines. Enable `openai-realtime` and `openai-responses-websocket` separately for
+OpenAI WebSocket sessions. See the [facade feature table](../../siumai/README.md#cargo-features).
 
 ## Exact portable claim matrix
 
-The rows below mirror the provider-owned profiles shipped in this release. `Protocol / API mode`
-names the exact execution surface; it is not provider-wide identity.
+The rows below mirror the verified family claims in the provider-owned profiles.
+`Protocol / API mode` identifies the exact execution surface.
 
 | Facade feature / provider | Provider / platform | Family | Protocol / API mode | Fidelity | Stability | Official source | Verified |
 |---|---|---|---|---|---|---|---|
-| `openai` / OpenAI | `openai` / `openai-api` | Language | `openai.responses` / `responses` | `native` | `stable` | https://developers.openai.com/api/reference/resources/responses/methods/create | 2026-08-11 |
-| `openai` / OpenAI | `openai` / `openai-api` | Language | `openai` / `chat-completions` | `native` | `stable` | https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create | 2026-08-11 |
-| `openai` / OpenAI | `openai` / `openai-api` | Embedding | `openai.embeddings` / `embeddings` | `native` | `stable` | https://developers.openai.com/api/docs/guides/embeddings | 2026-08-08 |
-| `openai` / OpenAI | `openai` / `openai-api` | Image | `openai.images` / `image-generations` | `native` | `stable` | https://developers.openai.com/api/docs/guides/image-generation | 2026-08-15 |
-| `openai` / OpenAI | `openai` / `openai-api` | Speech | `openai.audio` / `audio-speech` | `native` | `stable` | https://developers.openai.com/api/docs/guides/text-to-speech | 2026-08-15 |
-| `openai` / OpenAI | `openai` / `openai-api` | Transcription | `openai.audio` / `audio-transcriptions` | `native` | `stable` | https://developers.openai.com/api/docs/guides/speech-to-text | 2026-08-15 |
+| `openai` / OpenAI | `openai` / `openai-api` | Language | `openai.responses` / `responses` | `native` | `stable` | https://developers.openai.com/api/reference/resources/responses/methods/create | 2026-12-07 |
+| `openai` / OpenAI | `openai` / `openai-api` | Language | `openai` / `chat-completions` | `native` | `stable` | https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create | 2026-12-07 |
+| `openai` / OpenAI | `openai` / `openai-api` | Embedding | `openai.embeddings` / `embeddings` | `native` | `stable` | https://developers.openai.com/api/reference/resources/embeddings/methods/create | 2026-12-07 |
+| `openai` / OpenAI | `openai` / `openai-api` | Image | `openai.images` / `image-generations` | `native` | `stable` | https://developers.openai.com/api/reference/resources/images/methods/generate | 2026-12-07 |
+| `openai` / OpenAI | `openai` / `openai-api` | Speech | `openai.audio` / `audio-speech` | `native` | `stable` | https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create | 2026-12-07 |
+| `openai` / OpenAI | `openai` / `openai-api` | Transcription | `openai.audio` / `audio-transcriptions` | `native` | `stable` | https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create | 2026-12-07 |
 | `anthropic` / Anthropic | `anthropic` / `anthropic-api` | Language | `anthropic-messages` / `messages` | `native` | `stable` | https://platform.claude.com/docs/en/api/messages | 2026-08-06 |
-| `google` / Google Gemini | `google` / `gemini-api` | Language | `gemini-interactions` / `interactions` | `native` | `stable` | https://ai.google.dev/api/interactions-api | 2026-08-08 |
-| `google` / Google Gemini | `google` / `gemini-api` | Image | `gemini-interactions` / `interactions` | `native` | `stable` | https://ai.google.dev/gemini-api/docs/image-generation | 2026-08-14 |
+| `google` / Google Gemini | `google` / `gemini-api` | Language | `gemini-interactions` / `interactions` | `native` | `stable` | https://aistudio.google.com/api-reference/interactions-api?api-version=v1 | 2026-12-07 |
+| `google` / Google Gemini | `google` / `gemini-api` | Image | `gemini-interactions` / `interactions` | `native` | `stable` | https://ai.google.dev/gemini-api/docs/image-generation | 2026-12-07 |
 | `google` / Google Gemini | `google` / `gemini-api` | Language | `gemini-generate-content` / `generate-content` | `native` | `stable` | https://ai.google.dev/gemini-api/docs/generate-content/text-generation | 2026-08-08 |
 | `google` / Google Gemini | `google` / `gemini-api` | Embedding | `gemini-embed-content` / `embed-content-v1` | `native` | `stable` | https://ai.google.dev/gemini-api/docs/embeddings | 2026-08-08 |
-| `google` / Google Gemini | `google` / `gemini-api` | Speech | `gemini-interactions` / `interactions-speech` | `native` | `experimental` | https://ai.google.dev/gemini-api/docs/speech-generation | 2026-08-08 |
+| `google` / Google Gemini | `google` / `gemini-api` | Speech | `gemini-interactions` / `interactions-speech` | `native` | `experimental` | https://ai.google.dev/gemini-api/docs/speech-generation | 2026-12-07 |
+| `google-vertex-gemini` / Gemini on Vertex AI (Standard) | `google-vertex-gemini` / `vertex-ai` | Language | `gemini-generate-content` / `generate-content` | `native` | `stable` | https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/generateContent | 2026-12-06 |
+| `google-vertex-gemini` / Gemini on Vertex AI (Standard) | `google-vertex-gemini` / `vertex-ai` | Embedding | `vertex-predict` / `text-embedding-predict` | `native` | `stable` | https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/text-embeddings-api | 2026-12-06 |
+| `google-vertex-gemini` / Imagen on Vertex AI (Standard) | `google-vertex-gemini` / `vertex-ai` | Image | `vertex-predict` / `imagen-predict` | `native` | `stable` | https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions | 2026-12-06 |
+| `google-vertex-gemini` / Gemini on Vertex AI (Express) | `google-vertex-gemini` / `vertex-ai` | Language | `gemini-generate-content` / `generate-content` | `native` | `stable` | https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/express-mode/api-reference | 2026-12-06 |
 | `google-vertex-anthropic` / Claude on Vertex AI | `google` / `vertex-ai` | Language | `anthropic-messages` / `messages` | `verified-compatible` | `stable` | https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/use-claude | 2026-08-14 |
-| `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions | 2026-08-05 |
-| `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-responses | 2026-08-05 |
-| `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Language | `anthropic-messages` / `messages` | `verified-compatible` | `stable` | https://www.alibabacloud.com/help/en/model-studio/anthropic-api-messages | 2026-08-08 |
+| `aws-bedrock` / Amazon Bedrock | `amazon-bedrock` / `aws` | Language | `bedrock-converse` / `converse` | `native` | `stable` | https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html | 2026-12-06 |
+| `aws-bedrock` / Amazon Bedrock | `amazon-bedrock` / `aws` | Embedding | `bedrock-invoke` / `invoke` | `native` | `stable` | https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html | 2026-12-06 |
+| `aws-bedrock` / Amazon Bedrock | `amazon-bedrock` / `aws` | Image (historical `TEXT_IMAGE` codec) | `bedrock-invoke` / `invoke` | `native` | `stable` | https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html | 2026-12-06 |
+| `aws-bedrock` / Amazon Bedrock | `amazon-bedrock` / `aws` | Rerank | `bedrock-agent-runtime-rerank` / `rerank` | `native` | `stable` | https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html | 2026-12-07 |
+| `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions | 2026-12-07 |
+| `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-responses | 2026-12-07 |
+| `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Language | `anthropic-messages` / `messages` | `verified-compatible` | `stable` | https://www.alibabacloud.com/help/en/model-studio/anthropic-api-messages | 2026-12-07 |
 | `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Embedding | `alibaba-native` / `text-embedding` | `native` | `stable` | https://www.alibabacloud.com/help/en/model-studio/text-embedding-synchronous-api | 2026-08-06 |
-| `moonshotai` / Kimi | `moonshotai` / `kimi-public-api` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://platform.kimi.ai/docs/api/chat | 2026-08-08 |
-| `volcengine` / ARK | `volcengine` / `ark-cn-beijing` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://www.volcengine.com/docs/82379/1330626 | 2026-08-08 |
-| `volcengine` / ARK | `volcengine` / `ark-cn-beijing` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://www.volcengine.com/docs/82379/1585128 | 2026-08-08 |
+| `moonshotai` / Kimi | `moonshotai` / `kimi-public-api` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://platform.kimi.ai/docs/api/chat | 2026-12-07 |
+| `volcengine` / ARK | `volcengine` / `ark-cn-beijing` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://www.volcengine.com/docs/82379/1330626 | 2026-12-07 |
+| `volcengine` / ARK | `volcengine` / `ark-cn-beijing` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://www.volcengine.com/docs/82379/1585128 | 2026-12-07 |
 | `volcengine` / ARK | `volcengine` / `ark-cn-beijing` | Image | `ark-images` / `images-generations` | `native` | `stable` | https://api.volcengine.com/api-docs/view?action=ImageGenerations&serviceCode=ark&version=2024-01-01 | 2026-08-08 |
-| `volcengine` / ARK | `volcengine` / `ark-cn-beijing` | Video task | `ark-native` / `video-generation-tasks` | `native` | `stable` | https://api.volcengine.com/api-docs/view?action=CreateContentsGenerationsTasks&serviceCode=ark&version=2024-01-01 | 2026-08-08 |
-| `groq` / Groq | `groq` / `groq-cloud` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://console.groq.com/docs/openai | 2026-08-05 |
-| `groq` / Groq | `groq` / `groq-cloud` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://console.groq.com/docs/responses-api | 2026-08-05 |
+| `groq` / Groq | `groq` / `groq-cloud` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://console.groq.com/docs/openai | 2026-12-07 |
+| `groq` / Groq | `groq` / `groq-cloud` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://console.groq.com/docs/responses-api | 2026-12-07 |
 | `groq` / Groq | `groq` / `groq-cloud` | Transcription | `groq-audio-transcriptions` / `audio-transcriptions` | `native` | `stable` | https://console.groq.com/docs/speech-to-text | 2026-08-06 |
 | `groq` / Groq | `groq` / `groq-cloud` | Speech | `groq-orpheus` / `audio-speech` | `native` | `stable` | https://console.groq.com/docs/text-to-speech | 2026-08-09 |
-| `xai` / xAI | `xai` / `xai-public-api` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://docs.x.ai/developers/rest-api-reference/inference/chat | 2026-08-06 |
-| `xai` / xAI | `xai` / `xai-public-api` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://docs.x.ai/developers/rest-api-reference/inference/responses | 2026-08-06 |
-| `xai` / xAI | `xai` / `xai-public-api` | Image | `xai-images` / `image-generations` | `native` | `stable` | https://docs.x.ai/developers/rest-api-reference/images/generate-image | 2026-08-09 |
-| `xai` / xAI | `xai` / `xai-public-api` | Speech | `xai-tts` / `tts` | `native` | `stable` | https://docs.x.ai/developers/model-capabilities/audio/tts | 2026-08-09 |
-| `xai` / xAI | `xai` / `xai-public-api` | Transcription | `xai-stt` / `stt` | `native` | `stable` | https://docs.x.ai/developers/model-capabilities/audio/stt | 2026-08-09 |
-| `minimax` / MiniMax | `minimax` / `minimax-api` | Language | `anthropic-messages` / `messages` | `verified-compatible` | `stable` | https://platform.minimax.io/docs/api-reference/text-chat-anthropic | 2026-08-06 |
-| `minimax` / MiniMax | `minimax` / `minimax-api` | Language | `openai` / `chat-completions` | `verified-compatible` | `experimental` | https://platform.minimax.io/docs/api-reference/text-chat-openai | 2026-09-03 |
-| `minimax` / MiniMax | `minimax` / `minimax-api` | Language | `openai.responses` / `responses` | `verified-compatible` | `experimental` | https://platform.minimax.io/docs/api-reference/responses-create | 2026-08-06 |
+| `xai` / xAI | `xai` / `xai-public-api` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://docs.grok.com/developers/rest-api-reference/inference/chat-completions | 2026-12-07 |
+| `xai` / xAI | `xai` / `xai-public-api` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://docs.grok.com/developers/rest-api-reference/inference/responses | 2026-12-07 |
+| `xai` / xAI | `xai` / `xai-public-api` | Image | `xai-images` / `image-generations` | `native` | `stable` | https://docs.grok.com/developers/model-capabilities/images/generation | 2026-12-07 |
+| `xai` / xAI | `xai` / `xai-public-api` | Speech | `xai-tts` / `tts` | `native` | `stable` | https://docs.grok.com/developers/model-capabilities/audio/text-to-speech | 2026-12-07 |
+| `xai` / xAI | `xai` / `xai-public-api` | Transcription | `xai-stt` / `stt` | `native` | `stable` | https://docs.grok.com/developers/model-capabilities/audio/speech-to-text | 2026-12-07 |
+| `minimax` / MiniMax | `minimax` / `minimax-api` | Language | `anthropic-messages` / `messages` | `verified-compatible` | `stable` | https://platform.minimax.io/docs/api-reference/text-chat-anthropic | 2026-12-07 |
+| `minimax` / MiniMax | `minimax` / `minimax-api` | Language | `openai` / `chat-completions` | `verified-compatible` | `experimental` | https://platform.minimax.io/docs/api-reference/text-chat-openai | 2026-12-07 |
+| `minimax` / MiniMax | `minimax` / `minimax-api` | Language | `openai.responses` / `responses` | `verified-compatible` | `experimental` | https://platform.minimax.io/docs/api-reference/responses-create | 2026-12-07 |
 | `minimax` / MiniMax | `minimax` / `minimax-api` | Image | `minimax-image` / `image-generation` | `native` | `stable` | https://platform.minimax.io/docs/api-reference/image-generation-t2i | 2026-08-15 |
 | `minimax` / MiniMax | `minimax` / `minimax-api` | Speech | `minimax-speech` / `speech-http` | `native` | `stable` | https://platform.minimax.io/docs/api-reference/speech-t2a-http | 2026-08-15 |
 | `deepseek` / DeepSeek | `deepseek` / `deepseek-api` | Language | `openai` / `chat-completions` | `verified-compatible` | `stable` | https://api-docs.deepseek.com/api/create-chat-completion | 2026-08-05 |
 | `deepseek` / DeepSeek | `deepseek` / `deepseek-api` | Language | `openai.responses` / `responses` | `verified-compatible` | `stable` | https://api-docs.deepseek.com/guides/responses_api | 2026-08-14 |
 | `deepseek` / DeepSeek | `deepseek` / `deepseek-api` | Language | `anthropic-messages` / `messages` | `verified-compatible` | `stable` | https://api-docs.deepseek.com/guides/anthropic_api | 2026-08-08 |
 | `deepseek` / DeepSeek | `deepseek` / `deepseek-beta-api` | Language | `openai` / `chat-completions` | `verified-compatible` | `experimental` | https://api-docs.deepseek.com/guides/tool_calls | 2026-08-08 |
-| `cohere` / Cohere | `cohere` / `public-api` | Embedding | `cohere-native` / `v2` | `native` | `stable` | https://docs.cohere.com/v2/reference/embed | 2026-08-14 |
-| `cohere` / Cohere | `cohere` / `public-api` | Rerank | `cohere-native` / `v2` | `native` | `stable` | https://docs.cohere.com/v2/reference/rerank | 2026-08-06 |
-| `deepgram` / Deepgram | `deepgram` / `public-api` | Transcription | `deepgram-prerecorded` / `prerecorded` | `native` | `stable` | https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded | 2026-08-09 |
-| `deepgram` / Deepgram | `deepgram` / `public-api` | Speech | `deepgram-aura-tts` / `tts` | `native` | `stable` | https://developers.deepgram.com/reference/text-to-speech/speak | 2026-08-09 |
-| `elevenlabs` / ElevenLabs | `elevenlabs` / `public-api` | Speech | `elevenlabs-native` / `text-to-speech` | `native` | `stable` | https://elevenlabs.io/docs/api-reference/text-to-speech/convert | 2026-08-09 |
-| `elevenlabs` / ElevenLabs | `elevenlabs` / `public-api` | Transcription | `elevenlabs-speech-to-text` / `batch-transcription` | `native` | `stable` | https://elevenlabs.io/docs/api-reference/speech-to-text/convert | 2026-08-09 |
+| `cohere` / Cohere | `cohere` / `public-api` | Language | `cohere-native` / `v2-chat` | `native` | `stable` | https://docs.cohere.com/v2/reference/chat | 2026-12-07 |
+| `cohere` / Cohere | `cohere` / `public-api` | Embedding | `cohere-native` / `v2` | `native` | `stable` | https://docs.cohere.com/v2/reference/embed | 2026-12-07 |
+| `cohere` / Cohere | `cohere` / `public-api` | Rerank | `cohere-native` / `v2` | `native` | `stable` | https://docs.cohere.com/v2/reference/rerank | 2026-12-07 |
+| `deepgram` / Deepgram | `deepgram` / `public-api` | Transcription | `deepgram-prerecorded` / `prerecorded` | `native` | `stable` | https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded | 2026-12-07 |
+| `deepgram` / Deepgram | `deepgram` / `public-api` | Speech | `deepgram-aura-tts` / `tts` | `native` | `stable` | https://developers.deepgram.com/reference/text-to-speech/speak-request | 2026-12-07 |
+| `elevenlabs` / ElevenLabs | `elevenlabs` / `public-api` | Speech | `elevenlabs-native` / `text-to-speech` | `native` | `stable` | https://elevenlabs.io/docs/api-reference/text-to-speech/convert | 2026-12-07 |
+| `elevenlabs` / ElevenLabs | `elevenlabs` / `public-api` | Transcription | `elevenlabs-speech-to-text` / `batch-transcription` | `native` | `stable` | https://elevenlabs.io/docs/api-reference/speech-to-text/convert | 2026-12-07 |
 
-Model catalog entries are advisory rather than execution gates. The
-[2026-10-25 model advisory refresh](model-advisories.md) records newly checked IDs, lifecycle
-corrections, and the limits of this model-only update separately from protocol verification.
+The Vertex Gemini Standard image row covers the historical Imagen `predict` codec and records
+upstream `retired` status. The Express language row records upstream `preview` maturity. Siumai
+marks both surfaces `stable`. The Vertex Gemini Standard language catalog, Vertex Claude catalog,
+and first-party Anthropic model catalog carry 2026-12-07 model evidence independently of their
+protocol dates. [Vertex Gemini family support](google-vertex-gemini.md#families-and-support-evidence) ·
+[Model advisories](model-advisories.md)
 
-As verified on 2026-08-15,
-`dall-e-2` and `dall-e-3` are retired, `gpt-image-1.5`, `gpt-image-1-mini`, and
-`chatgpt-image-latest` are deprecated in favor of `gpt-image-2`, and `gpt-transcribe` is exposed as
-the current transcription discovery constant. Callers may still construct retired, private, or
-future model identifiers; the configured endpoint remains the authority on callability.
-On 2026-10-25, `gpt-image-1` was rechecked as retired with `gpt-image-2.5-sunburst` as the official
-replacement hint; its earlier Active advisory no longer applies.
+The Bedrock Rerank claim applies to AWS Agent Runtime with SigV4. Claude on Bedrock and the
+December Converse extensions use the existing `bedrock-converse` / `converse` claim.
+[Amazon Bedrock model families](amazon-bedrock.md#model-families)
 
-The caller-supplied `openai-compatible` builder exposes either Chat Completions or Responses with a
-caller-selected provider ID and `custom-endpoint` or `local` platform. Those claims are
-`generic-compatible` and `experimental`; by design they have no Siumai-owned official source or
-verification date.
+### Compatible preset profiles
+
+Each preset uses its own provider ID. The compatible language profiles use `generic-compatible`
+fidelity and `experimental` stability with platform `custom-endpoint` or `local` for loopback.
+The dates below come from the module documentation for the named behavior. Those profiles carry
+no `VerificationDate`. Azure OpenAI and Mistral register their additional family handles with
+the exact execution scopes shown below.
+
+| Preset | Family and protocol / API mode | Documented behavior and source |
+|---|---|---|
+| `openrouter` | Language `openai` / `chat-completions` | Provider preferences, transforms, reasoning, and usage controls documented on 2026-12-07. [Chat API](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion) · [Routing](https://openrouter.ai/docs/features/provider-routing) · [Transforms](https://openrouter.ai/docs/guides/features/message-transforms) · [Usage accounting](https://openrouter.ai/blog/announcements/smarter-charts-inline-svgs-and-live-usage-accounting/) |
+| `azure-openai` | Language `openai` / `chat-completions` and v1-only `openai.responses` / `responses`. Embedding `openai.embeddings` / `embeddings`. Image `openai.images` / `image-generations`. Speech `openai.audio` / `audio-speech`. Transcription `openai.audio` / `audio-transcriptions`. | Resource v1 and deployment-scoped endpoints checked on 2026-12-07. Legacy `2024-10-21` excludes Speech. [v1 lifecycle](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/api-version-lifecycle) · [Responses](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses) · [v1 media](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/reference-preview-latest) · [Legacy media](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/reference) · [Legacy speech](https://learn.microsoft.com/azure/ai-services/openai/text-to-speech-quickstart?tabs=command-line%2Capi-key) |
+| `mistral` | Language `openai` / `chat-completions`. Embedding `mistral.embeddings` / `embeddings`. Transcription `mistral.audio` / `audio-transcriptions`. | Typed chat controls, embedding dimensions and output dtype, and final-result multipart transcription with optional segment timestamps documented on 2026-12-07. [Chat](https://docs.mistral.ai/api/endpoint/chat) · [Embeddings](https://docs.mistral.ai/api/endpoint/embeddings) · [Transcription](https://docs.mistral.ai/api/endpoint/audio/transcriptions) |
+| `perplexity` | Language `openai` / `chat-completions` | `/v1/sonar` compatibility, search filters, and citations for buffered and streaming calls documented on 2026-12-07. [Sonar migration](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) · [Search filters](https://docs.perplexity.ai/docs/legacy/sonar/filters) |
+| `together` | Language `openai` / `chat-completions` | `https://api.together.ai/v1` as of 2026-12-07. [Together compatibility](https://docs.together.ai/docs/inference/openai-compatibility) |
+| `ollama`, `lmstudio`, `vllm`, `fireworks`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` | Language `openai` / `chat-completions` | Endpoint and authentication presets. |
+
+The caller-supplied `openai-compatible` builder exposes Language through `openai` /
+`chat-completions` or `openai.responses` / `responses` with a caller-selected identity.
+`anthropic-compatible` exposes Language through `anthropic-messages` / `messages`. Both generic
+builders carry `experimental` claims without provider verification dates.
 
 ## Exact provider-native claim matrix
 
-Native resources, sessions, and jobs remain provider-owned lifecycle APIs rather than additional
-portable model families.
+Native resources, sessions, and jobs expose provider-owned lifecycles. Each row gives the exact
+surface ID or protocol and API mode from the provider's support manifest.
 
 | Facade feature / provider | Provider / platform | Kind / surface | Fidelity | Stability | Official source | Verified |
 |---|---|---|---|---|---|---|
 | `openai` / OpenAI | `openai` / `openai-api` | Resource / `responses-resource-lifecycle` | `native` | `stable` | https://developers.openai.com/api/reference/resources/responses/methods/create | 2026-08-11 |
 | `openai` / OpenAI | `openai` / `openai-api` | Resource / `conversations-basic-items` | `native` | `stable` | https://developers.openai.com/api/reference/resources/conversations/methods/create | 2026-08-11 |
 | `openai` / OpenAI | `openai` / `openai-api` | Resource / `files-basic-lifecycle` | `native` | `stable` | https://developers.openai.com/api/reference/resources/files/methods/create | 2026-08-11 |
+| `openai` / OpenAI | `openai` / `openai-api` | Resource / `batches-lifecycle` (`OpenAiProvider::batches()`) | `native` | `stable` | https://developers.openai.com/api/reference/resources/batches/ | 2026-12-06 |
 | `openai` / OpenAI | `openai` / `openai-api` | Resource / `vector-stores-basic-files` | `native` | `stable` | https://developers.openai.com/api/reference/resources/vector-stores/methods/create | 2026-08-11 |
 | `openai` / OpenAI | `openai` / `openai-api` | Resource / `skills-directory-lifecycle` | `native` | `experimental` | https://developers.openai.com/api/reference/resources/skills/methods/create | 2026-08-11 |
 | `openai-realtime` / OpenAI | `openai` / `openai-api` | Session / `realtime` | `native` | `experimental` | https://developers.openai.com/api/docs/guides/realtime-websocket | 2026-08-06 |
@@ -189,18 +224,22 @@ portable model families.
 | `anthropic` / Anthropic | `anthropic` / `anthropic-api` | Resource / `token-counting` | `native` | `stable` | https://platform.claude.com/docs/en/api/messages-count-tokens | 2026-08-11 |
 | `anthropic` / Anthropic | `anthropic` / `anthropic-api` | Resource / `skills` | `native` | `experimental` | https://platform.claude.com/docs/en/build-with-claude/skills-guide | 2026-08-11 |
 | `google` / Google Gemini | `google` / `gemini-api` | Resource / `files-metadata` | `native` | `stable` | https://ai.google.dev/gemini-api/docs/files | 2026-08-08 |
-| `google` / Google Gemini | `google` / `gemini-api` | Job / `veo-predict-long-running` | `native` | `experimental` | https://ai.google.dev/gemini-api/docs/veo | 2026-08-14 |
+| `google` / Google Gemini | `google` / `gemini-api` | Resource / `cached-contents-lifecycle` (`GeminiProvider::cached_contents()`) | `native` | `stable` | https://ai.google.dev/api/caching | 2026-12-06 |
+| `google` / Google Gemini | `google` / `gemini-api` | Job / `veo-predict-long-running` | `native` | `experimental` | https://ai.google.dev/gemini-api/docs/veo | 2026-08-08 |
 | `google` / Google Gemini | `google` / `gemini-api` | Resource / `gemini-embed-content` / `embed-content-v1beta-multimodal` | `native` | `experimental` | https://ai.google.dev/gemini-api/docs/embeddings | 2026-08-15 |
 | `alibaba` / Alibaba | `alibaba` / `alibaba-model-studio` | Job / `video-tasks` | `native` | `experimental` | https://www.alibabacloud.com/help/en/model-studio/text-to-video-api-reference | 2026-08-06 |
 | `moonshotai` / Kimi | `moonshotai` / `kimi-public-api` | Resource / `files-basic-lifecycle` | `native` | `stable` | https://platform.kimi.ai/docs/api/files | 2026-08-08 |
+| `volcengine` / ARK | `volcengine` / `ark-cn-beijing` | Resource / `image-generation` | `native` | `stable` | https://api.volcengine.com/api-docs/view?action=ImageGenerations&serviceCode=ark&version=2024-01-01 | 2026-08-08 |
+| `volcengine` / ARK | `volcengine` / `ark-cn-beijing` | Job / `video-generation-tasks` | `native` | `stable` | https://api.volcengine.com/api-docs/view?action=CreateContentsGenerationsTasks&serviceCode=ark&version=2024-01-01 | 2026-08-08 |
 | `cohere` / Cohere | `cohere` / `public-api` | Resource / `audio-transcriptions` | `native` | `stable` | https://docs.cohere.com/reference/create-audio-transcription | 2026-08-15 |
 | `groq` / Groq | `groq` / `groq-cloud` | Resource / `url-audio-transcription` | `native` | `stable` | https://console.groq.com/docs/speech-to-text | 2026-08-09 |
 | `groq` / Groq | `groq` / `groq-cloud` | Resource / `audio-translation` | `native` | `stable` | https://console.groq.com/docs/speech-to-text | 2026-08-09 |
 | `xai` / xAI | `xai` / `xai-public-api` | Resource / `files-lifecycle` | `native` | `stable` | https://docs.x.ai/developers/files/managing-files | 2026-08-09 |
-| `xai` / xAI | `xai` / `xai-public-api` | Job / `video-generation-jobs` | `native` | `stable` | https://docs.x.ai/developers/model-capabilities/video/generation | 2026-08-09 |
+| `xai` / xAI | `xai` / `xai-public-api` | Job / `video-generation-jobs` | `native` | `stable` | https://docs.grok.com/developers/model-capabilities/video/generation | 2026-12-07 |
 | `minimax` / MiniMax | `minimax` / `minimax-api` | Resource / `files` | `native` | `stable` | https://platform.minimax.io/docs/api-reference/file-management-upload | 2026-08-08 |
 | `minimax` / MiniMax | `minimax` / `minimax-api` | Resource / `images` | `native` | `stable` | https://platform.minimax.io/docs/api-reference/image-generation-t2i | 2026-08-15 |
-| `minimax` / MiniMax | `minimax` / `minimax-api` | Job / `video-tasks` | `native` | `experimental` | https://platform.minimax.io/docs/api-reference/video-generation-v2-create | 2026-08-08 |
+| `minimax` / MiniMax | `minimax` / `minimax-api` | Resource / `h3-images` | `native` | `stable` | https://platform.minimax.io/docs/api-reference/image-generation-h3-generations | 2026-12-07 |
+| `minimax` / MiniMax | `minimax` / `minimax-api` | Job / `video-tasks` | `native` | `experimental` | https://platform.minimax.io/docs/api-reference/video-generation-v2-create | 2026-12-07 |
 | `minimax` / MiniMax | `minimax` / `minimax-api` | Resource / `music` | `native` | `stable` | https://platform.minimax.io/docs/api-reference/music-generation | 2026-08-08 |
 | `minimax` / MiniMax | `minimax` / `minimax-api` | Resource / `speech-http` | `native` | `stable` | https://platform.minimax.io/docs/api-reference/speech-t2a-http | 2026-08-15 |
 | `minimax` / MiniMax | `minimax` / `minimax-api` | Job / `speech-async-tasks` | `native` | `experimental` | https://platform.minimax.io/docs/api-reference/speech-t2a-async-create | 2026-08-08 |

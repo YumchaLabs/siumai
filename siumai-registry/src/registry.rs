@@ -316,17 +316,20 @@ fn flatten_aliases(
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
+    use siumai_core::testing::MockLanguageModel;
     use siumai_core::{
-        ApiModeId, CallOptions, EmbeddingLimits, EmbeddingRequest, EmbeddingResponse, Error,
-        ErrorContext, ErrorKind, ImageRequest, ImageResponse, LanguageCallError,
-        LanguageCompletionReason, LanguageRequest, LanguageResponse, LanguageStream, Model,
-        ModelDescriptor, ModelFamily, ModelLookupError, ModelOperation, ProtocolId, ProviderId,
-        ProviderInstanceId, ProviderScope, RerankRequest, RerankResponse, SpeechRequest,
-        SpeechResponse, TranscriptionRequest, TranscriptionResponse, Usage,
+        ApiModeId, CacheMiddleware, CallOptions, EmbeddingLimits, EmbeddingRequest,
+        EmbeddingResponse, Error, ErrorContext, ErrorKind, GuardrailDecision, GuardrailMiddleware,
+        ImageRequest, ImageResponse, LanguageCallError, LanguageCompletionReason, LanguageRequest,
+        LanguageResponse, LanguageStream, Message, Model, ModelDescriptor, ModelFamily,
+        ModelLookupError, ModelOperation, ProtocolId, ProviderId, ProviderInstanceId,
+        ProviderScope, RerankRequest, RerankResponse, SpeechRequest, SpeechResponse,
+        TranscriptionRequest, TranscriptionResponse, Usage, wrap_language_model,
+        wrap_shared_language_model,
     };
 
     use super::*;
@@ -667,6 +670,116 @@ mod tests {
 
     fn route(value: &str) -> RouteId {
         RouteId::new(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolved_guarded_model_keeps_dynamic_policy_when_wrapped_by_a_cache() {
+        let mock = MockLanguageModel::new().with_text("allowed");
+        let blocked = Arc::new(AtomicBool::new(false));
+        let guarded = wrap_language_model(mock.clone()).layer(
+            GuardrailMiddleware::builder()
+                .before_request({
+                    let blocked = blocked.clone();
+                    move |_, _| {
+                        if blocked.load(Ordering::SeqCst) {
+                            GuardrailDecision::Reject {
+                                reason: "policy changed".into(),
+                            }
+                        } else {
+                            GuardrailDecision::Allow
+                        }
+                    }
+                })
+                .build(),
+        );
+        let registration = ProviderRegistration::from_language(
+            Arc::new(guarded.descriptor().scope().clone()),
+            Arc::new(move |_| Ok(Arc::new(guarded.clone()) as Arc<dyn LanguageModel>)),
+        );
+        let mut builder = Registry::builder();
+        builder.register_named("guarded", registration).unwrap();
+        let routed = builder
+            .build()
+            .unwrap()
+            .language_model("guarded:mock-model")
+            .unwrap();
+        assert!(routed.supports_tool_suppression());
+        let model = wrap_shared_language_model(routed).layer(CacheMiddleware::in_memory(4));
+        let request = LanguageRequest::new(vec![Message::user("fixture")]);
+        let response = model
+            .generate(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("allowed"));
+
+        blocked.store(true, Ordering::SeqCst);
+        let error = model
+            .generate(request, CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.message(), "guardrail rejected the language request");
+        assert_eq!(
+            error.context().route.as_ref().map(RouteId::as_str),
+            Some("guarded")
+        );
+        assert_eq!(mock.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_caches_distinguish_canonical_routes_and_configured_instances() {
+        for cache_inside_registry in [false, true] {
+            let mock = MockLanguageModel::new()
+                .with_text("primary")
+                .with_text("alternate");
+            let independent = MockLanguageModel::new().with_text("independent");
+            assert_eq!(mock.descriptor(), independent.descriptor());
+            let cache = CacheMiddleware::in_memory(8);
+            let registration = |mock: &MockLanguageModel| {
+                let scope = Arc::new(mock.descriptor().scope().clone());
+                let mut wrapped = wrap_language_model(mock.clone());
+                if cache_inside_registry {
+                    wrapped = wrapped.layer(cache.clone());
+                }
+                ProviderRegistration::from_language(
+                    scope,
+                    Arc::new(move |_| Ok(Arc::new(wrapped.clone()) as Arc<dyn LanguageModel>)),
+                )
+            };
+            let shared = registration(&mock);
+            let mut builder = Registry::builder();
+            builder.register_named("primary", shared.clone()).unwrap();
+            builder.register_named("alternate", shared).unwrap();
+            builder.alias_named("alias", "primary").unwrap();
+            let registry = builder.build().unwrap();
+            let mut builder = Registry::builder();
+            builder
+                .register_named("primary", registration(&independent))
+                .unwrap();
+            let other_registry = builder.build().unwrap();
+
+            for (registry, route, expected) in [
+                (&registry, "primary:mock-model", "primary"),
+                (&registry, "alternate:mock-model", "alternate"),
+                (&other_registry, "primary:mock-model", "independent"),
+                (&registry, "alias:mock-model", "primary"),
+            ] {
+                let model = registry.language_model(route).unwrap();
+                let mut model = wrap_shared_language_model(model);
+                if !cache_inside_registry {
+                    model = model.layer(cache.clone());
+                }
+                let response = model
+                    .generate(
+                        LanguageRequest::new(vec![Message::user("same prompt")]),
+                        CallOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.output_text().as_deref(), Some(expected));
+            }
+            assert_eq!(mock.call_count(), 2);
+            assert_eq!(independent.call_count(), 1);
+        }
     }
 
     #[tokio::test]

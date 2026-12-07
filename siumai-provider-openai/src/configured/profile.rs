@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use siumai_core::{
     ApiModeId, ApiStability, GenericSupportClaim, ModelCatalog, ModelFamily, ModelId,
     ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileId,
@@ -21,12 +21,16 @@ use siumai_protocol_openai::transcription::{
 };
 
 use super::catalog::{
-    GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL, GPT_6_ASTRA, GPT_6_LUNA,
+    GPT_5_5, GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL,
+    GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL,
+    model_shutdown_advisory,
 };
 use super::embedding::{TEXT_EMBEDDING_3_LARGE, TEXT_EMBEDDING_3_SMALL, TEXT_EMBEDDING_ADA_002};
 use super::image::{
-    CHATGPT_IMAGE_LATEST, DALL_E_2, DALL_E_3, GPT_IMAGE_1, GPT_IMAGE_1_5, GPT_IMAGE_1_MINI,
-    GPT_IMAGE_2,
+    CHATGPT_IMAGE_LATEST, DALL_E_2, DALL_E_3, GPT_IMAGE_1, GPT_IMAGE_1_5, GPT_IMAGE_1_5_2025_12_16,
+    GPT_IMAGE_1_MINI, GPT_IMAGE_2, GPT_IMAGE_2_5_FLARE, GPT_IMAGE_2_5_FLARE_2026_09_08,
+    GPT_IMAGE_2_5_SUNBURST, GPT_IMAGE_2_5_SUNBURST_2026_09_08, GPT_IMAGE_2_6_FLARE,
+    GPT_IMAGE_2_6_SUNBURST, GPT_IMAGE_2_2026_04_21,
 };
 use super::mode::OpenAiApiMode;
 use super::provider::OpenAiConfigError;
@@ -43,22 +47,25 @@ pub(crate) const PROVIDER_ID: &str = "openai";
 pub(crate) const PLATFORM_ID: &str = "openai-api";
 const CUSTOM_PLATFORM_ID: &str = "custom-openai-api";
 
-const MODEL_GUIDANCE_SOURCE: &str = "https://developers.openai.com/api/docs/guides/latest-model";
+const MODEL_SOURCE: &str = "https://developers.openai.com/api/docs/models";
+const DEPRECATIONS_SOURCE: &str = "https://developers.openai.com/api/docs/deprecations";
 const RESPONSES_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/responses/methods/create";
 const CHAT_COMPLETIONS_SOURCE: &str = "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create";
-const EMBEDDING_SOURCE: &str = "https://developers.openai.com/api/docs/guides/embeddings";
-const IMAGE_SOURCE: &str = "https://developers.openai.com/api/docs/guides/image-generation";
-const SPEECH_SOURCE: &str = "https://developers.openai.com/api/docs/guides/text-to-speech";
-const TRANSCRIPTION_SOURCE: &str = "https://developers.openai.com/api/docs/guides/speech-to-text";
+const EMBEDDING_SOURCE: &str =
+    "https://developers.openai.com/api/reference/resources/embeddings/methods/create";
+const IMAGE_SOURCE: &str =
+    "https://developers.openai.com/api/reference/resources/images/methods/generate";
+const SPEECH_SOURCE: &str = "https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create";
+const TRANSCRIPTION_SOURCE: &str = "https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create";
 
-const MODEL_GUIDANCE_CONTRACT: &str = "openai-model-guidance-2026-08-04";
-const RESPONSES_CONTRACT: &str = "openai-responses-2026-08-11";
-const CHAT_COMPLETIONS_CONTRACT: &str = "openai-chat-completions-2026-08-11";
-const EMBEDDING_CONTRACT: &str = "openai-embeddings-2026-08-08";
-const IMAGE_CONTRACT: &str = "openai-image-generations-2026-08-15";
-const SPEECH_CONTRACT: &str = "openai-audio-speech-2026-08-15";
-const TRANSCRIPTION_CONTRACT: &str = "openai-audio-transcriptions-2026-08-15";
+const MODEL_CONTRACT: &str = "openai-model-hints-2026-12-07";
+const RESPONSES_CONTRACT: &str = "openai-responses-2026-12-07";
+const CHAT_COMPLETIONS_CONTRACT: &str = "openai-chat-completions-2026-12-07";
+const EMBEDDING_CONTRACT: &str = "openai-embeddings-2026-12-07";
+const IMAGE_CONTRACT: &str = "openai-image-generations-2026-12-07";
+const SPEECH_CONTRACT: &str = "openai-audio-speech-2026-12-07";
+const TRANSCRIPTION_CONTRACT: &str = "openai-audio-transcriptions-2026-12-07";
 
 /// Evidence-backed OpenAI profile for the stable portable families and explicit language modes.
 #[derive(Debug, Clone)]
@@ -142,73 +149,97 @@ impl OpenAiProfile {
             &replay_domain,
         )?;
 
-        let model_evidence = evidence(MODEL_GUIDANCE_SOURCE, MODEL_GUIDANCE_CONTRACT, 2026, 8, 4)?;
-        let responses_evidence = evidence(RESPONSES_SOURCE, RESPONSES_CONTRACT, 2026, 8, 11)?;
+        let model_evidence = evidence(MODEL_SOURCE, MODEL_CONTRACT, 2026, 12, 7)?;
+        // The current catalog lists the named GPT-5.6 tiers. Keep the existing
+        // rolling alias under its original verification evidence.
+        let legacy_alias_evidence = evidence(
+            "https://developers.openai.com/api/docs/guides/latest-model",
+            "openai-model-guidance-2026-08-04",
+            2026,
+            8,
+            4,
+        )?;
+        let retirement_evidence = evidence(
+            DEPRECATIONS_SOURCE,
+            "openai-model-shutdowns-2026-12-07",
+            2026,
+            12,
+            7,
+        )?;
+        let responses_evidence = evidence(RESPONSES_SOURCE, RESPONSES_CONTRACT, 2026, 12, 7)?;
         let chat_evidence = evidence(
             CHAT_COMPLETIONS_SOURCE,
             CHAT_COMPLETIONS_CONTRACT,
             2026,
-            8,
-            11,
+            12,
+            7,
         )?;
-        let embedding_evidence = evidence(EMBEDDING_SOURCE, EMBEDDING_CONTRACT, 2026, 8, 8)?;
-        let image_evidence = evidence(IMAGE_SOURCE, IMAGE_CONTRACT, 2026, 8, 15)?;
-        let speech_evidence = evidence(SPEECH_SOURCE, SPEECH_CONTRACT, 2026, 8, 15)?;
+        let embedding_evidence = evidence(EMBEDDING_SOURCE, EMBEDDING_CONTRACT, 2026, 12, 7)?;
+        let image_evidence = evidence(IMAGE_SOURCE, IMAGE_CONTRACT, 2026, 12, 7)?;
+        let speech_evidence = evidence(SPEECH_SOURCE, SPEECH_CONTRACT, 2026, 12, 7)?;
         let transcription_evidence =
-            evidence(TRANSCRIPTION_SOURCE, TRANSCRIPTION_CONTRACT, 2026, 8, 15)?;
-
+            evidence(TRANSCRIPTION_SOURCE, TRANSCRIPTION_CONTRACT, 2026, 12, 7)?;
         let claims = vec![
-            verified_claim(responses_scope.clone(), responses_evidence.clone()),
-            verified_claim(chat_completions_scope.clone(), chat_evidence.clone()),
+            verified_claim(responses_scope.clone(), responses_evidence),
+            verified_claim(chat_completions_scope.clone(), chat_evidence),
             verified_claim(embedding_scope.clone(), embedding_evidence.clone()),
             verified_claim(image_scope.clone(), image_evidence.clone()),
-            verified_claim(speech_scope.clone(), speech_evidence.clone()),
+            verified_claim(speech_scope.clone(), speech_evidence),
             verified_claim(transcription_scope.clone(), transcription_evidence.clone()),
         ];
-        let current_model_evidence = evidence(
-            "https://developers.openai.com/api/docs/models",
-            "openai-model-hints-2026-10-25",
-            2026,
-            10,
-            25,
-        )?;
-        let retirement_evidence = evidence(
-            "https://developers.openai.com/api/docs/deprecations",
-            "openai-image-retirements-2026-10-25",
-            2026,
-            10,
-            25,
-        )?;
-        let mut models = Vec::with_capacity(38);
+        let mut models = Vec::new();
         for scope in [&responses_scope, &chat_completions_scope] {
             extend_models(
                 &mut models,
                 scope,
-                &current_model_evidence,
+                &model_evidence,
                 [ModelOperation::Generate, ModelOperation::Stream],
-                [GPT_6_ASTRA, GPT_6_1_SOL, GPT_6_LUNA].map(|id| (id, ModelLifecycle::Active)),
+                language_models(),
+            )?;
+            extend_models(
+                &mut models,
+                scope,
+                &legacy_alias_evidence,
+                [ModelOperation::Generate, ModelOperation::Stream],
+                [(GPT_5_6, ModelLifecycle::RollingAlias)],
+            )?;
+            extend_shutdown_models(
+                &mut models,
+                scope,
+                &retirement_evidence,
+                [ModelOperation::Generate, ModelOperation::Stream],
+                [
+                    "gpt-5",
+                    "gpt-5-2025-08-07",
+                    "gpt-5-mini",
+                    "gpt-5-mini-2025-08-07",
+                    "gpt-5-nano",
+                    "gpt-5-nano-2025-08-07",
+                    "o3",
+                    "o3-2025-04-16",
+                ],
             )?;
         }
         extend_models(
             &mut models,
-            &image_scope,
-            &retirement_evidence,
-            [ModelOperation::GenerateImage],
-            [(GPT_IMAGE_1, ModelLifecycle::Retired { replacement: None })],
-        )?;
-        extend_models(
-            &mut models,
             &responses_scope,
             &model_evidence,
-            [ModelOperation::Generate, ModelOperation::Stream],
-            language_models(),
+            [ModelOperation::Generate],
+            [(GPT_5_5_PRO, ModelLifecycle::Active)],
         )?;
-        extend_models(
+        extend_shutdown_models(
             &mut models,
-            &chat_completions_scope,
-            &model_evidence,
+            &responses_scope,
+            &retirement_evidence,
             [ModelOperation::Generate, ModelOperation::Stream],
-            language_models(),
+            ["gpt-5-pro", "gpt-5-pro-2025-10-06"],
+        )?;
+        extend_shutdown_models(
+            &mut models,
+            &responses_scope,
+            &retirement_evidence,
+            [ModelOperation::Generate],
+            ["o3-pro", "o3-pro-2025-06-10"],
         )?;
         extend_models(
             &mut models,
@@ -222,21 +253,81 @@ impl OpenAiProfile {
             &image_scope,
             &image_evidence,
             [ModelOperation::GenerateImage],
-            image_models()?,
+            [
+                GPT_IMAGE_2_5_SUNBURST,
+                GPT_IMAGE_2_5_SUNBURST_2026_09_08,
+                GPT_IMAGE_2_5_FLARE,
+                GPT_IMAGE_2_5_FLARE_2026_09_08,
+                GPT_IMAGE_2_6_SUNBURST,
+                GPT_IMAGE_2_6_FLARE,
+            ]
+            .map(|id| (id, ModelLifecycle::Active)),
+        )?;
+        extend_shutdown_models(
+            &mut models,
+            &image_scope,
+            &retirement_evidence,
+            [ModelOperation::GenerateImage],
+            [
+                GPT_IMAGE_1,
+                GPT_IMAGE_1_MINI,
+                GPT_IMAGE_1_5,
+                GPT_IMAGE_1_5_2025_12_16,
+                CHATGPT_IMAGE_LATEST,
+                GPT_IMAGE_2,
+                GPT_IMAGE_2_2026_04_21,
+                DALL_E_2,
+                DALL_E_3,
+            ],
+        )?;
+        extend_shutdown_models(
+            &mut models,
+            &speech_scope,
+            &retirement_evidence,
+            [ModelOperation::SynthesizeSpeech],
+            [
+                GPT_4O_MINI_TTS,
+                GPT_4O_MINI_TTS_2025_03_20,
+                GPT_4O_MINI_TTS_2025_12_15,
+                TTS_1,
+                TTS_1_HD,
+            ],
+        )?;
+        // The current shutdown notice does not independently name these legacy snapshots.
+        let legacy_speech_evidence = evidence(
+            "https://developers.openai.com/api/docs/guides/text-to-speech",
+            "openai-audio-speech-2026-08-15",
+            2026,
+            8,
+            15,
         )?;
         extend_models(
             &mut models,
             &speech_scope,
-            &speech_evidence,
+            &legacy_speech_evidence,
             [ModelOperation::SynthesizeSpeech],
-            speech_models(),
+            [TTS_1_1106, TTS_1_HD_1106].map(|id| (id, ModelLifecycle::Active)),
         )?;
         extend_models(
             &mut models,
             &transcription_scope,
             &transcription_evidence,
             [ModelOperation::Transcribe],
-            transcription_models(),
+            [(GPT_TRANSCRIBE, ModelLifecycle::Active)],
+        )?;
+        extend_shutdown_models(
+            &mut models,
+            &transcription_scope,
+            &retirement_evidence,
+            [ModelOperation::Transcribe],
+            [
+                WHISPER_1,
+                GPT_4O_MINI_TRANSCRIBE,
+                GPT_4O_MINI_TRANSCRIBE_2025_03_20,
+                GPT_4O_MINI_TRANSCRIBE_2025_12_15,
+                GPT_4O_TRANSCRIBE,
+                GPT_4O_TRANSCRIBE_DIARIZE,
+            ],
         )?;
         let profile = ProviderProfile::verified(
             ProfileId::new(PROVIDER_ID)?,
@@ -426,11 +517,12 @@ fn family_scope_pair(
 fn evidence(
     source: &str,
     contract: &str,
-    year: i32,
-    month: u32,
-    day: u32,
+    year: i16,
+    month: i8,
+    day: i8,
 ) -> Result<VerificationEvidence, OpenAiConfigError> {
-    let verified_at = NaiveDate::from_ymd_opt(year, month, day)
+    let verified_at = Date::new(year, month, day)
+        .ok()
         .map(VerificationDate::new)
         .ok_or(OpenAiConfigError::InvalidVerificationDate)?;
     Ok(VerificationEvidence::new(
@@ -468,12 +560,51 @@ fn extend_models<const N: usize>(
     Ok(())
 }
 
+fn extend_shutdown_models<const N: usize>(
+    models: &mut Vec<ModelProfile>,
+    scope: &SupportScope,
+    evidence: &VerificationEvidence,
+    operations: [ModelOperation; N],
+    ids: impl IntoIterator<Item = &'static str>,
+) -> Result<(), OpenAiConfigError> {
+    for id in ids {
+        let advice =
+            model_shutdown_advisory(id).ok_or(OpenAiConfigError::InvalidVerificationDate)?;
+        // The core catalog requires replacements in the same API mode. Speech
+        // migrations use Realtime and are available via model_shutdown_advisory.
+        let replacement = if scope.family() == ModelFamily::Speech {
+            None
+        } else {
+            advice
+                .replacements
+                .first()
+                .copied()
+                .map(ModelId::new)
+                .transpose()?
+        };
+        let lifecycle = if advice.shutdown_date <= evidence.verified_at().value() {
+            ModelLifecycle::Retired { replacement }
+        } else {
+            ModelLifecycle::Deprecated { replacement }
+        };
+        extend_models(models, scope, evidence, operations, [(id, lifecycle)])?;
+    }
+    Ok(())
+}
+
 fn language_models() -> impl IntoIterator<Item = (&'static str, ModelLifecycle)> {
     [
+        (GPT_6_2_ASTRA, ModelLifecycle::Active),
+        (GPT_6_2_SOL, ModelLifecycle::Active),
+        (GPT_6_ASTRA, ModelLifecycle::Active),
+        (GPT_6_1_SOL, ModelLifecycle::Active),
+        (GPT_6_1_TERRA, ModelLifecycle::Active),
+        (GPT_6_SOL, ModelLifecycle::Active),
+        (GPT_6_LUNA, ModelLifecycle::Active),
+        (GPT_5_5, ModelLifecycle::Active),
         (GPT_5_6_SOL, ModelLifecycle::Active),
         (GPT_5_6_TERRA, ModelLifecycle::Active),
         (GPT_5_6_LUNA, ModelLifecycle::Active),
-        (GPT_5_6, ModelLifecycle::RollingAlias),
     ]
 }
 
@@ -482,67 +613,6 @@ fn embedding_models() -> impl IntoIterator<Item = (&'static str, ModelLifecycle)
         (TEXT_EMBEDDING_3_SMALL, ModelLifecycle::Active),
         (TEXT_EMBEDDING_3_LARGE, ModelLifecycle::Active),
         (TEXT_EMBEDDING_ADA_002, ModelLifecycle::Active),
-    ]
-}
-
-fn image_models() -> Result<Vec<(&'static str, ModelLifecycle)>, OpenAiConfigError> {
-    let gpt_image_2 = ModelId::new(GPT_IMAGE_2)?;
-    Ok(vec![
-        (
-            GPT_IMAGE_1_MINI,
-            ModelLifecycle::Deprecated {
-                replacement: Some(gpt_image_2.clone()),
-            },
-        ),
-        (
-            GPT_IMAGE_1_5,
-            ModelLifecycle::Deprecated {
-                replacement: Some(gpt_image_2.clone()),
-            },
-        ),
-        (GPT_IMAGE_2, ModelLifecycle::Active),
-        (
-            CHATGPT_IMAGE_LATEST,
-            ModelLifecycle::Deprecated {
-                replacement: Some(gpt_image_2.clone()),
-            },
-        ),
-        (
-            DALL_E_2,
-            ModelLifecycle::Retired {
-                replacement: Some(gpt_image_2.clone()),
-            },
-        ),
-        (
-            DALL_E_3,
-            ModelLifecycle::Retired {
-                replacement: Some(gpt_image_2),
-            },
-        ),
-    ])
-}
-
-fn speech_models() -> impl IntoIterator<Item = (&'static str, ModelLifecycle)> {
-    [
-        (GPT_4O_MINI_TTS, ModelLifecycle::RollingAlias),
-        (GPT_4O_MINI_TTS_2025_03_20, ModelLifecycle::Active),
-        (GPT_4O_MINI_TTS_2025_12_15, ModelLifecycle::Active),
-        (TTS_1, ModelLifecycle::Active),
-        (TTS_1_1106, ModelLifecycle::Active),
-        (TTS_1_HD, ModelLifecycle::Active),
-        (TTS_1_HD_1106, ModelLifecycle::Active),
-    ]
-}
-
-fn transcription_models() -> impl IntoIterator<Item = (&'static str, ModelLifecycle)> {
-    [
-        (WHISPER_1, ModelLifecycle::Active),
-        (GPT_4O_MINI_TRANSCRIBE, ModelLifecycle::Active),
-        (GPT_4O_MINI_TRANSCRIBE_2025_03_20, ModelLifecycle::Active),
-        (GPT_4O_MINI_TRANSCRIBE_2025_12_15, ModelLifecycle::Active),
-        (GPT_4O_TRANSCRIBE, ModelLifecycle::Active),
-        (GPT_4O_TRANSCRIBE_DIARIZE, ModelLifecycle::Active),
-        (GPT_TRANSCRIBE, ModelLifecycle::Active),
     ]
 }
 
@@ -560,10 +630,33 @@ mod tests {
             claim.fidelity() == VerifiedFidelity::Native
                 && claim.stability() == ApiStability::Stable
         }));
-        assert_eq!(
-            profile.provider_profile().catalog().unwrap().iter().count(),
-            38
-        );
+        let catalog = profile.provider_profile().catalog().unwrap();
+        for claim in claims
+            .iter()
+            .filter(|claim| claim.scope().family() == ModelFamily::Language)
+        {
+            for id in [
+                GPT_6_2_ASTRA,
+                GPT_6_2_SOL,
+                GPT_6_1_TERRA,
+                GPT_6_SOL,
+                GPT_5_6_SOL,
+            ] {
+                let row = catalog
+                    .get(claim.scope(), &ModelId::new(id).unwrap())
+                    .unwrap();
+                assert_eq!(
+                    row.evidence().verified_at().value(),
+                    Date::new(2026, 12, 7).ok().unwrap()
+                );
+                assert!(row.operations().contains(&ModelOperation::Stream));
+            }
+            assert!(
+                catalog
+                    .get(claim.scope(), &ModelId::new("gpt-6.3-future").unwrap())
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -582,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn image_lifecycle_advisories_point_to_gpt_image_2() {
+    fn image_lifecycle_advisories_use_current_shutdowns_and_replacements() {
         let profile = OpenAiProfile::current().unwrap();
         let scope = profile
             .provider_profile()
@@ -593,36 +686,76 @@ mod tests {
             .unwrap()
             .scope();
         let catalog = profile.provider_profile().catalog().unwrap();
-
-        assert!(matches!(
-            catalog
-                .get(scope, &ModelId::new(GPT_IMAGE_1).unwrap())
-                .unwrap()
-                .lifecycle(),
-            ModelLifecycle::Retired { .. }
-        ));
-        for model in [DALL_E_2, DALL_E_3] {
+        for model in [
+            GPT_IMAGE_1_MINI,
+            GPT_IMAGE_1_5,
+            GPT_IMAGE_1_5_2025_12_16,
+            CHATGPT_IMAGE_LATEST,
+        ] {
+            let row = catalog.get(scope, &ModelId::new(model).unwrap()).unwrap();
             assert_eq!(
-                catalog
-                    .get(scope, &ModelId::new(model).unwrap())
-                    .unwrap()
-                    .lifecycle(),
+                row.lifecycle(),
                 &ModelLifecycle::Retired {
-                    replacement: Some(ModelId::new(GPT_IMAGE_2).unwrap()),
+                    replacement: Some(ModelId::new(GPT_IMAGE_2_6_SUNBURST).unwrap()),
                 }
             );
+            assert_eq!(
+                model_shutdown_advisory(model).unwrap().shutdown_date,
+                Date::new(2026, 12, 1).ok().unwrap()
+            );
         }
-
-        for model in [GPT_IMAGE_1_MINI, GPT_IMAGE_1_5, CHATGPT_IMAGE_LATEST] {
+        for model in [GPT_IMAGE_2, GPT_IMAGE_2_2026_04_21] {
             assert_eq!(
                 catalog
                     .get(scope, &ModelId::new(model).unwrap())
                     .unwrap()
                     .lifecycle(),
                 &ModelLifecycle::Deprecated {
-                    replacement: Some(ModelId::new(GPT_IMAGE_2).unwrap()),
+                    replacement: Some(ModelId::new(GPT_IMAGE_2_6_SUNBURST).unwrap())
                 }
             );
+            assert_eq!(
+                model_shutdown_advisory(model).unwrap().shutdown_date,
+                Date::new(2027, 2, 10).ok().unwrap()
+            );
         }
+        assert_eq!(
+            catalog
+                .get(scope, &ModelId::new(GPT_IMAGE_1).unwrap())
+                .unwrap()
+                .lifecycle(),
+            &ModelLifecycle::Retired {
+                replacement: Some(ModelId::new(GPT_IMAGE_2_5_SUNBURST).unwrap())
+            }
+        );
+    }
+
+    #[test]
+    fn speech_migration_advice_preserves_the_endpoint_boundary() {
+        let advice = model_shutdown_advisory(GPT_4O_MINI_TTS).unwrap();
+        assert_eq!(advice.shutdown_date, Date::new(2027, 1, 6).ok().unwrap());
+        assert_eq!(
+            advice.replacements,
+            &[super::super::catalog::GPT_REALTIME_2_1_MINI]
+        );
+        let profile = OpenAiProfile::current().unwrap();
+        let scope = profile
+            .provider_profile()
+            .verified_claims()
+            .unwrap()
+            .iter()
+            .find(|claim| claim.scope().family() == ModelFamily::Speech)
+            .unwrap()
+            .scope();
+        assert_eq!(
+            profile
+                .provider_profile()
+                .catalog()
+                .unwrap()
+                .get(scope, &ModelId::new(GPT_4O_MINI_TTS).unwrap())
+                .unwrap()
+                .lifecycle(),
+            &ModelLifecycle::Deprecated { replacement: None }
+        );
     }
 }

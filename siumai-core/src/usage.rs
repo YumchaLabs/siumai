@@ -1,6 +1,7 @@
 //! Provider-neutral usage accounting that preserves unknown values.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +18,10 @@ pub enum UsageValue {
 impl UsageValue {
     pub const fn known(value: u64) -> Self {
         Self::Known(value)
+    }
+
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
     }
 
     pub const fn value(self) -> Option<u64> {
@@ -51,7 +56,7 @@ impl From<Option<u64>> for UsageValue {
 }
 
 /// Stable usage dimensions plus provider-owned details.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Usage {
     pub input_tokens: UsageValue,
@@ -63,11 +68,72 @@ pub struct Usage {
     pub audio_input_tokens: UsageValue,
     pub audio_output_tokens: UsageValue,
     pub orchestration_tokens: UsageValue,
+    #[serde(default, skip_serializing_if = "UsageValue::is_unknown")]
+    pub no_cache_input_tokens: UsageValue,
+    #[serde(default, skip_serializing_if = "UsageValue::is_unknown")]
+    pub text_output_tokens: UsageValue,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
 
+impl fmt::Debug for Usage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Usage")
+            .field("input_tokens", &self.input_tokens)
+            .field("output_tokens", &self.output_tokens)
+            .field("total_tokens", &self.total_tokens)
+            .field("reasoning_tokens", &self.reasoning_tokens)
+            .field("cache_read_tokens", &self.cache_read_tokens)
+            .field("cache_write_tokens", &self.cache_write_tokens)
+            .field("audio_input_tokens", &self.audio_input_tokens)
+            .field("audio_output_tokens", &self.audio_output_tokens)
+            .field("orchestration_tokens", &self.orchestration_tokens)
+            .field("no_cache_input_tokens", &self.no_cache_input_tokens)
+            .field("text_output_tokens", &self.text_output_tokens)
+            .field("provider_entries", &self.provider.len())
+            .finish()
+    }
+}
+
 impl Usage {
+    /// Merge cumulative stream or terminal counts without regressing a dimension.
+    /// Provider-specific fields stay with the reporting boundary.
+    pub(crate) fn reconcile_token_snapshot(&mut self, snapshot: &Self) {
+        self.merge_token_counts(snapshot, |existing, incoming| {
+            existing.value().max(incoming.value()).into()
+        });
+    }
+
+    pub(crate) fn reconcile_token_delta(&mut self, delta: &Self) {
+        self.merge_token_counts(delta, |existing, incoming| {
+            match (existing.value(), incoming.value()) {
+                (Some(left), Some(right)) => left.checked_add(right).into(),
+                (None, Some(_)) => incoming,
+                (_, None) => existing,
+            }
+        });
+    }
+
+    fn merge_token_counts(
+        &mut self,
+        incoming: &Self,
+        merge: impl Fn(UsageValue, UsageValue) -> UsageValue,
+    ) {
+        self.input_tokens = merge(self.input_tokens, incoming.input_tokens);
+        self.output_tokens = merge(self.output_tokens, incoming.output_tokens);
+        self.total_tokens = merge(self.total_tokens, incoming.total_tokens);
+        self.reasoning_tokens = merge(self.reasoning_tokens, incoming.reasoning_tokens);
+        self.cache_read_tokens = merge(self.cache_read_tokens, incoming.cache_read_tokens);
+        self.cache_write_tokens = merge(self.cache_write_tokens, incoming.cache_write_tokens);
+        self.audio_input_tokens = merge(self.audio_input_tokens, incoming.audio_input_tokens);
+        self.audio_output_tokens = merge(self.audio_output_tokens, incoming.audio_output_tokens);
+        self.orchestration_tokens = merge(self.orchestration_tokens, incoming.orchestration_tokens);
+        self.no_cache_input_tokens =
+            merge(self.no_cache_input_tokens, incoming.no_cache_input_tokens);
+        self.text_output_tokens = merge(self.text_output_tokens, incoming.text_output_tokens);
+    }
+
     pub fn with_input_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.input_tokens = value.into();
         self
@@ -113,9 +179,59 @@ impl Usage {
         self
     }
 
+    pub fn with_no_cache_input_tokens(mut self, value: impl Into<UsageValue>) -> Self {
+        self.no_cache_input_tokens = value.into();
+        self
+    }
+
+    pub fn with_text_output_tokens(mut self, value: impl Into<UsageValue>) -> Self {
+        self.text_output_tokens = value.into();
+        self
+    }
+
     pub fn with_provider_value(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.provider.insert(key.into(), value.into());
         self
+    }
+
+    /// Return known non-cached input tokens recorded by the protocol codec.
+    ///
+    /// Remains [`UsageValue::Unknown`] when the protocol or provider does not
+    /// establish whether `input_tokens` already excludes cached tokens.
+    pub const fn no_cache_input_tokens(&self) -> UsageValue {
+        self.no_cache_input_tokens
+    }
+
+    /// Return known non-reasoning output tokens recorded by the protocol codec.
+    ///
+    /// Remains [`UsageValue::Unknown`] when the protocol or provider does not
+    /// establish whether `output_tokens` already excludes reasoning tokens.
+    pub const fn text_output_tokens(&self) -> UsageValue {
+        self.text_output_tokens
+    }
+
+    pub const fn input_tokens_opt(&self) -> Option<u64> {
+        self.input_tokens.value()
+    }
+
+    pub const fn output_tokens_opt(&self) -> Option<u64> {
+        self.output_tokens.value()
+    }
+
+    pub const fn total_tokens_opt(&self) -> Option<u64> {
+        self.total_tokens.value()
+    }
+
+    pub const fn reasoning_tokens_opt(&self) -> Option<u64> {
+        self.reasoning_tokens.value()
+    }
+
+    pub const fn cache_read_tokens_opt(&self) -> Option<u64> {
+        self.cache_read_tokens.value()
+    }
+
+    pub const fn cache_write_tokens_opt(&self) -> Option<u64> {
+        self.cache_write_tokens.value()
     }
 
     /// Combine usage from two steps while preserving unknown dimensions.
@@ -142,6 +258,12 @@ impl Usage {
             orchestration_tokens: self
                 .orchestration_tokens
                 .checked_add(other.orchestration_tokens),
+            no_cache_input_tokens: self
+                .no_cache_input_tokens
+                .checked_add(other.no_cache_input_tokens),
+            text_output_tokens: self
+                .text_output_tokens
+                .checked_add(other.text_output_tokens),
             provider,
         }
     }

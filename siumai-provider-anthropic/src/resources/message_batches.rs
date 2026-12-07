@@ -12,13 +12,14 @@ use http::header::HeaderValue;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
-use siumai_anthropic_compatible::{MessagesRequestPolicy, MessagesRequestRequirements};
 use siumai_core::{CallOptions, Error, ErrorKind, LanguageRequest, ModelId};
 use siumai_protocol_anthropic::messages::encode_request_for_scope_with_resolver;
+use siumai_providers_compat::anthropic_compatible::MessagesRequestPolicy;
 use siumai_transport::{
     ReplaySafety, RequestBody, RequestPlan, RequestTarget, TransportByteStream, TransportLimits,
 };
 
+use crate::projection::validate_toolset_betas;
 use crate::{AnthropicMessagesOptions, request_policy::AnthropicRequestPolicy};
 
 use super::NativeRuntime;
@@ -959,8 +960,9 @@ impl AnthropicMessageBatches {
             MAX_BATCH_REQUEST_BYTES.min(self.runtime.transport.limits().max_request_bytes);
         let mut body = BatchCreateBodyEncoder::new(maximum_body_bytes)?;
         let mut beta_features = BTreeSet::new();
+        let tools_disabled = call_options.tools_disabled();
         for item in request.requests {
-            let item = self.encode_item(item, &mut beta_features)?;
+            let item = self.encode_item(item, &mut beta_features, tools_disabled)?;
             body.push(&item)?;
         }
         let body = body.finish()?;
@@ -1111,12 +1113,25 @@ impl AnthropicMessageBatches {
 
     fn encode_item(
         &self,
-        item: AnthropicBatchItem,
+        mut item: AnthropicBatchItem,
         beta_features: &mut BTreeSet<String>,
+        tools_disabled: bool,
     ) -> Result<BatchItemWire, Error> {
+        if tools_disabled {
+            crate::request_policy::suppress_request_tools(&mut item.request)?;
+            item.options.suppress_tools();
+        }
         item.validate_for_batch()?;
-        extend_item_beta_features(&item, beta_features)?;
-        let protocol_options = item.options.to_protocol(false);
+        let mut engine_options = item.options.to_engine();
+        let requirements =
+            AnthropicRequestPolicy.prepare(&item.model, &item.request, &mut engine_options)?;
+        let mut protocol_options = item.options.to_protocol(false);
+        if let Some(thinking) = engine_options.thinking() {
+            protocol_options = protocol_options.with_thinking(thinking);
+        }
+        if let Some(effort) = engine_options.output_effort() {
+            protocol_options = protocol_options.with_output_effort(effort);
+        }
         let mut params = encode_request_for_scope_with_resolver(
             &self.runtime.scope,
             &item.model,
@@ -1125,6 +1140,11 @@ impl AnthropicMessageBatches {
             self.runtime.annotation_resolver.as_ref(),
         )
         .map_err(Error::from)?;
+        validate_toolset_betas(
+            &params,
+            self.runtime.beta_features.iter().map(String::as_str),
+        )?;
+        beta_features.extend(requirements.beta_features().map(str::to_owned));
         if let Some(params) = params.as_object_mut() {
             params.remove("stream");
         }
@@ -1148,22 +1168,6 @@ impl std::fmt::Debug for AnthropicMessageBatches {
 struct BatchItemWire {
     custom_id: String,
     params: Value,
-}
-
-fn derive_item_requirements(
-    item: &AnthropicBatchItem,
-) -> Result<MessagesRequestRequirements, Error> {
-    let mut options = item.options.to_engine();
-    AnthropicRequestPolicy.prepare(&item.model, &item.request, &mut options)
-}
-
-fn extend_item_beta_features(
-    item: &AnthropicBatchItem,
-    beta_features: &mut BTreeSet<String>,
-) -> Result<(), Error> {
-    let requirements = derive_item_requirements(item)?;
-    beta_features.extend(requirements.beta_features().map(str::to_owned));
-    Ok(())
 }
 
 struct BatchCreateBodyEncoder {

@@ -1,0 +1,38 @@
+# Restore a warm Cargo cache produced by `.github/workflows/update-caches.yml`.
+#
+# Following Bevy's CI caching architecture, PR and verification jobs only restore
+# pre-warmed caches and never upload new caches. This eliminates per-job upload latency
+# and prevents PR branches from thrashing the repository's 10 GiB cache budget.
+
+name: Restore Cargo Cache
+description: Read-only restore of pre-warmed Cargo registry, tools, and target cache.
+
+inputs:
+  toolchain:
+    description: Toolchain channel or explicit version key (must match `update-caches.yml`).
+    required: false
+    default: stable
+  profile-key:
+    description: Logical cache namespace (must match `update-caches.yml`).
+    required: false
+    default: workspace
+
+runs:
+  using: composite
+  steps:
+    - name: Restore Cargo cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        # Trailing `-` intentionally delegates to `restore-keys` so CI always picks the
+        # freshest matching warm cache saved by `update-caches.yml`.
+        key: siumai-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolchain }}-${{ inputs.profile-key }}-${{ hashFiles('**/Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}-
+        restore-keys: |
+          siumai-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolchain }}-${{ inputs.profile-key }}-${{ hashFiles('**/Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}-
+          siumai-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolchain }}-${{ inputs.profile-key }}-${{ hashFiles('**/Cargo.toml') }}-
+          siumai-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolchain }}-${{ inputs.profile-key }}-
+        path: |
+          ~/.cargo/bin/
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/

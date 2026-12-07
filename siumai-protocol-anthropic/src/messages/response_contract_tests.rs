@@ -3,7 +3,8 @@ use siumai_core::{
     ApiModeId, ContentPart, ErrorKind, ExecutionOwner, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageRequest, LanguageStreamDecoder, LanguageStreamEvent,
     LanguageTermination, Message, MessageRole, ModelId, PlatformId, ProtocolId, ProviderId,
-    ProviderScope, ReplayDomain, ReplayDomainId, StreamTerminal, ToolCall, UsageValue,
+    ProviderScope, ReplayDomain, ReplayDomainId, StreamTerminal, ToolCall, ToolOutcome, ToolResult,
+    UsageValue,
 };
 
 use super::*;
@@ -19,6 +20,66 @@ fn scope() -> ProviderScope {
         .with_replay_domain(ReplayDomain::official(
             ReplayDomainId::new("anthropic-test").expect("valid replay domain"),
         ))
+}
+
+#[test]
+fn thinking_requires_a_signature_in_json_and_at_stream_block_stop() {
+    let model = model();
+    let start = json!({
+        "id": "msg_gateway", "type": "message", "role": "assistant", "model": model.as_str(),
+        "content": []
+    });
+    let block = json!({"type":"thinking", "thinking":"considering"});
+    let expected = [ContentPart::Reasoning {
+        text: "considering".into(),
+    }];
+    let mut body = start.clone();
+    body["content"] = json!([block]);
+    body["stop_reason"] = json!("end_turn");
+    assert!(decode_response(body.to_string().as_bytes(), &scope(), &model).is_err());
+    for invalid in [json!(""), json!(null), json!(123)] {
+        body["content"][0]["signature"] = invalid;
+        assert!(decode_response(body.to_string().as_bytes(), &scope(), &model).is_err());
+    }
+    body["content"][0]["signature"] = json!("native-signature");
+    let signed = decode_response(body.to_string().as_bytes(), &scope(), &model).unwrap();
+    assert_eq!(&signed.content()[..1], &expected);
+    assert!(matches!(
+        signed.content()[1],
+        ContentPart::ProviderOpaque(_)
+    ));
+
+    for signed in [false, true] {
+        let mut decoder = MessagesStreamDecoder::new(scope(), model.clone());
+        for frame in [
+            json!({"type":"message_start", "message":start}),
+            json!({"type":"content_block_start", "index":0, "content_block":{"type":"thinking", "thinking":"", "signature":""}}),
+            json!({"type":"content_block_delta", "index":0, "delta":{"type":"thinking_delta", "thinking":"considering"}}),
+        ] {
+            decoder.decode(&frame.to_string()).unwrap();
+        }
+        if signed {
+            decoder.decode(&json!({"type":"content_block_delta", "index":0, "delta":{"type":"signature_delta", "signature":"native-signature"}}).to_string()).unwrap();
+        }
+        let stopped = decoder.decode(r#"{"type":"content_block_stop","index":0}"#);
+        if signed {
+            assert!(
+                stopped
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, LanguageStreamEvent::ProviderOpaque(_)))
+            );
+            decoder
+                .decode(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#)
+                .unwrap();
+            let terminal = decoder.decode(r#"{"type":"message_stop"}"#).unwrap();
+            assert!(
+                matches!(terminal.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) if &response.content()[..1] == expected.as_slice())
+            );
+        } else {
+            assert_eq!(stopped.unwrap_err().kind(), ErrorKind::Protocol);
+        }
+    }
 }
 
 fn scoped_replay_domain(caller_scope: &str) -> ProviderScope {
@@ -82,6 +143,38 @@ fn response_with_content(content: serde_json::Value, stop_reason: &str) -> Vec<u
         "usage": {"input_tokens": 12, "output_tokens": 6}
     }))
     .expect("serialize native tool fixture")
+}
+
+#[test]
+fn messages_usage_distinguishes_uncached_input_and_non_thinking_output() {
+    for (thinking, text_output) in [
+        (Some(7), UsageValue::Known(13)),
+        (None, UsageValue::Unknown),
+        (Some(21), UsageValue::Unknown),
+    ] {
+        let response = json!({
+            "id": "msg_usage",
+            "type": "message",
+            "role": "assistant",
+            "model": model().as_str(),
+            "content": [{"type": "text", "text": "result"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 10,
+                "cache_read_input_tokens": 4,
+                "cache_creation_input_tokens": 2,
+                "output_tokens": 20,
+                "output_tokens_details": {"thinking_tokens": thinking}
+            }
+        });
+        let response =
+            decode_response(&serde_json::to_vec(&response).unwrap(), &scope(), &model()).unwrap();
+        assert_eq!(
+            response.usage().no_cache_input_tokens(),
+            UsageValue::Known(10)
+        );
+        assert_eq!(response.usage().text_output_tokens(), text_output);
+    }
 }
 
 #[test]
@@ -696,6 +789,122 @@ fn caller_linked_tool_use_keeps_one_local_call_and_one_native_replay_block() {
             ..
         })
     ));
+}
+
+#[test]
+fn json_and_sse_keep_same_name_toolset_calls_opaque_and_replay_results() {
+    let source_scope = scoped_replay_domain("workspace-a");
+    let calls = [
+        json!({"type": "tool_use", "id": "tool_browser", "name": "screenshot",
+            "input": {"tab_id": "tab_a"}, "toolset_name": "browser"}),
+        json!({"type": "tool_use", "id": "tool_computer", "name": "screenshot",
+            "input": {}, "toolset_name": "computer"}),
+    ];
+    let direct = decode_response(
+        &response_with_content(json!(calls), "tool_use"),
+        &source_scope,
+        &model(),
+    )
+    .unwrap();
+    let start = json!({
+        "id": "msg_toolset", "type": "message", "role": "assistant", "model": model().as_str(),
+        "content": []
+    });
+    let mut decoder = MessagesStreamDecoder::new(source_scope.clone(), model());
+    decoder
+        .decode(&json!({"type": "message_start", "message": start}).to_string())
+        .unwrap();
+    for (index, call) in calls.iter().enumerate() {
+        let mut start = call.clone();
+        start["input"] = json!({});
+        for frame in [
+            json!({"type": "content_block_start", "index": index, "content_block": start}),
+            json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": call["input"].to_string()}}),
+        ] {
+            assert!(decoder.decode(&frame.to_string()).unwrap().is_empty());
+        }
+        let events = decoder
+            .decode(&json!({"type": "content_block_stop", "index": index}).to_string())
+            .unwrap();
+        assert!(
+            matches!(&events[..], [LanguageStreamEvent::ProviderOpaque(item)] if item.data() == call)
+        );
+    }
+    decoder
+        .decode(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#)
+        .unwrap();
+    let terminal = decoder.decode(r#"{"type":"message_stop"}"#).unwrap();
+    let [
+        LanguageStreamEvent::Usage(_),
+        LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }),
+    ] = terminal.as_slice()
+    else {
+        panic!("completed toolset response expected");
+    };
+    assert_eq!(response.content(), direct.content());
+    let [
+        ContentPart::ProviderOpaque(browser),
+        ContentPart::ProviderOpaque(computer),
+    ] = response.content()
+    else {
+        panic!("only provider-native calls expected");
+    };
+    let items = [browser, computer];
+    let mut results = Vec::new();
+    for (item, call) in items.into_iter().zip(&calls) {
+        assert_eq!(item.data(), call);
+        assert_eq!(
+            item.anthropic_client_toolset_name().unwrap(),
+            call["toolset_name"].as_str()
+        );
+        results.push(ContentPart::ToolResult(ToolResult {
+            call_id: item.item_id().unwrap().to_string(),
+            name: "screenshot".to_string(),
+            outcome: ToolOutcome::Success {
+                value: json!("captured"),
+            },
+        }));
+    }
+    let assistant = response.project_assistant_history().into_message().unwrap();
+    let result = Message::new(MessageRole::Tool, results);
+    let continuation = LanguageRequest::new(vec![Message::user("capture"), assistant, result])
+        .with_max_output_tokens(64);
+    let encoded = encode_request_for_scope(
+        &source_scope,
+        &model(),
+        &continuation,
+        &MessagesRequestOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(encoded["messages"][1]["content"], json!(calls));
+    assert_eq!(
+        encoded["messages"][2]["content"],
+        json!([
+            {"type": "tool_result", "tool_use_id": "tool_browser", "content": "captured", "toolset_name": "browser"},
+            {"type": "tool_result", "tool_use_id": "tool_computer", "content": "captured", "toolset_name": "computer"},
+        ])
+    );
+
+    // Histories produced by older versions can include the redundant local projection.
+    let legacy = &mut continuation.clone();
+    legacy.messages[1].content_mut().insert(
+        0,
+        ContentPart::ToolCall(
+            ToolCall::local("tool_browser", "screenshot", calls[0]["input"].clone()).unwrap(),
+        )
+        .into(),
+    );
+    assert_eq!(
+        encode_request_for_scope(
+            &source_scope,
+            &model(),
+            legacy,
+            &MessagesRequestOptions::default(),
+        )
+        .unwrap(),
+        encoded
+    );
 }
 
 #[test]
@@ -1385,6 +1594,70 @@ fn direct_compaction_is_incomplete_and_replays_only_in_the_same_scope() {
 }
 
 #[test]
+fn streamed_signed_compaction_replays_at_the_start_of_its_source_conversation() {
+    let source_scope = scoped_replay_domain("workspace-a");
+    let raw = json!({
+        "type": "compaction", "content": "verified summary", "signature": "summary-signature"
+    });
+    let direct = decode_response(
+        &response_with_content(json!([raw]), "compaction"),
+        &source_scope,
+        &model(),
+    )
+    .unwrap();
+    let mut decoder = MessagesStreamDecoder::new(source_scope.clone(), model());
+    let events = [
+        json!({"type": "message_start", "message": {
+            "type": "message", "role": "assistant", "model": model().as_str(),
+            "id": "msg_native_tools", "content": []
+        }}),
+        json!({"type": "content_block_start", "index": 0, "content_block": raw}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "compaction"}}),
+        json!({"type": "message_stop"}),
+    ]
+    .iter()
+    .flat_map(|frame| decoder.decode(&frame.to_string()).unwrap())
+    .collect::<Vec<_>>();
+    let terminal_count = events
+        .iter()
+        .filter(|event| matches!(event, LanguageStreamEvent::Terminal(_)))
+        .count();
+    assert_eq!(terminal_count, 1);
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("completed compaction response expected");
+    };
+    assert_eq!(response.content(), direct.content());
+    assert!(decoder.finish().unwrap().is_empty());
+    assert!(!format!("{:?}", response.content()[0]).contains("summary-signature"));
+    let lead = response.project_assistant_history().into_message().unwrap();
+    let mut continuation =
+        LanguageRequest::new(vec![lead, Message::user("continue")]).with_max_output_tokens(64);
+    let options = MessagesRequestOptions::default();
+    let encoded =
+        encode_request_for_scope(&source_scope, &model(), &continuation, &options).unwrap();
+    assert_eq!(encoded["messages"][0]["content"][0], raw);
+    assert!(
+        encode_request_for_scope(
+            &scoped_replay_domain("workspace-b"),
+            &model(),
+            &continuation,
+            &options,
+        )
+        .is_err()
+    );
+    continuation.messages.swap(0, 1);
+    assert!(matches!(
+        encode_request_for_scope(&source_scope, &model(), &continuation, &options),
+        Err(MessagesCodecError::InvalidOption {
+            field: "compaction",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn null_compaction_state_round_trips_only_in_the_same_scope() {
     let source_scope = scoped_replay_domain("workspace-a");
     let body = serde_json::to_vec(&json!({
@@ -1968,4 +2241,100 @@ fn malformed_stop_details_are_rejected() {
     )
     .expect_err("malformed stop details must fail");
     assert_eq!(error.error_kind(), ErrorKind::Protocol);
+}
+
+#[test]
+fn signed_compaction_can_lead_a_user_turn_with_complete_scope() {
+    let complete = scoped_replay_domain("workspace-a");
+    let incomplete = scope();
+    let raw = json!({"type": "compaction", "content": "summary", "signature": "signature"});
+    let body = response_with_content(json!([raw]), "compaction");
+    for (scope, allowed) in [(&complete, true), (&incomplete, false)] {
+        let response = decode_response(&body, scope, &model()).unwrap();
+        let summary = response.content()[0].clone();
+        let user = Message::new(
+            MessageRole::User,
+            [summary.clone(), ContentPart::text("continue")],
+        );
+        let request =
+            LanguageRequest::new(vec![Message::text(MessageRole::System, "preamble"), user])
+                .with_max_output_tokens(64);
+        let options = MessagesRequestOptions::default();
+        let encoded = encode_request_for_scope(scope, &model(), &request, &options);
+        if allowed {
+            let encoded = encoded.unwrap();
+            assert_eq!(encoded["messages"][0]["role"], "user");
+            assert_eq!(encoded["messages"][0]["content"][0], raw);
+            let misplaced = LanguageRequest::new(vec![Message::new(
+                MessageRole::User,
+                [ContentPart::text("earlier"), summary.clone()],
+            )])
+            .with_max_output_tokens(64);
+            assert!(encode_request_for_scope(scope, &model(), &misplaced, &options).is_err());
+            let thread = options.with_extra(std::collections::BTreeMap::from([(
+                "thread".into(),
+                json!({"type": "create"}),
+            )]));
+            assert!(matches!(
+                encode_request_for_scope(scope, &model(), &request, &thread),
+                Err(MessagesCodecError::InvalidOption {
+                    field: "compaction",
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(
+                encoded,
+                Err(MessagesCodecError::Unsupported { .. })
+            ));
+        }
+    }
+    let response =
+        decode_response(&compaction_response_body("threshold"), &complete, &model()).unwrap();
+    let request = LanguageRequest::new(vec![Message::new(
+        MessageRole::User,
+        response.content().iter().cloned(),
+    )])
+    .with_max_output_tokens(64);
+    assert!(matches!(
+        encode_request_for_scope(
+            &complete,
+            &model(),
+            &request,
+            &MessagesRequestOptions::default()
+        ),
+        Err(MessagesCodecError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn streamed_signed_compaction_rejects_deltas_but_threshold_compaction_accumulates() {
+    for signed in [true, false] {
+        let mut decoder = MessagesStreamDecoder::new(scoped_replay_domain("workspace-a"), model());
+        decoder.decode(&json!({"type": "message_start", "message": {
+            "id": "msg_summary", "type": "message", "role": "assistant", "model": model().as_str(), "content": []
+        }}).to_string()).unwrap();
+        let mut block = json!({"type": "compaction", "content": "summary"});
+        if signed {
+            block["signature"] = json!("signature");
+        }
+        decoder
+            .decode(
+                &json!({"type": "content_block_start", "index": 0, "content_block": block})
+                    .to_string(),
+            )
+            .unwrap();
+        let delta = decoder.decode(r#"{"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":" continued"}}"#);
+        if signed {
+            assert_eq!(delta.unwrap_err().kind(), ErrorKind::Protocol);
+        } else {
+            assert!(delta.unwrap().is_empty());
+            let stopped = decoder
+                .decode(r#"{"type":"content_block_stop","index":0}"#)
+                .unwrap();
+            assert!(
+                matches!(&stopped[..], [LanguageStreamEvent::ProviderOpaque(item)] if item.data()["content"] == "summary continued")
+            );
+        }
+    }
 }

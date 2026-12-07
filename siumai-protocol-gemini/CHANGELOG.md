@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Add bidirectional GenerateContent server codecs (`decode_generate_content_request`, `encode_generate_content_response`, `GenerateContentSseEncoder`).
+- Add typed hosted tools (`GoogleSearch`, `CodeExecution`, `UrlContext`, `GoogleMaps`), safety settings, media resolution, `cached_content` references, grounding citations, and portable `ReasoningEffort`.
+
+### Fixed
+
+- Coalesce parallel `functionResponse` parts with native `functionCall.id`, scope-bind signed media `thoughtSignature` replay, and handle Interactions `store: false` optional lifecycle fields and trailing `[DONE]` SSE sentinels.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Fixed

@@ -213,6 +213,27 @@ impl EndpointConfig {
         )
     }
 
+    /// Construct a loopback endpoint when `base_url` targets `localhost` or any IPv4/IPv6
+    /// loopback address (e.g. `127.0.0.1`, `127.0.0.2`, `[::1]`), or a public HTTPS
+    /// custom endpoint otherwise.
+    ///
+    /// Userinfo, fragments, non-loopback HTTP URLs, and private/link-local addresses are
+    /// still rejected by [`EndpointConfig::new`].
+    pub fn public_or_loopback(base_url: impl AsRef<str>) -> Result<Self, EndpointError> {
+        let parsed = Url::parse(base_url.as_ref()).map_err(|_| EndpointError::InvalidUrl)?;
+        let is_loopback = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => return Err(EndpointError::MissingHost),
+        };
+        if is_loopback {
+            Self::local_explicit(base_url)
+        } else {
+            Self::public_custom(base_url)
+        }
+    }
+
     /// Construct an endpoint explicitly authorized for RFC 1918 or IPv6 ULA targets.
     pub fn private_network_explicit(base_url: impl AsRef<str>) -> Result<Self, EndpointError> {
         Self::new(
@@ -315,6 +336,7 @@ impl EndpointConfig {
         Ok(url)
     }
 
+    #[cfg(any(test, feature = "websocket"))]
     pub(crate) async fn validated_addresses<R: Resolver + ?Sized>(
         &self,
         resolver: &R,

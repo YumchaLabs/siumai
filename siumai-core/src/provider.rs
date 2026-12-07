@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -208,12 +209,22 @@ canonical_id!(ReplayDomainId, "replay domain");
 #[derive(Clone)]
 pub struct ProviderInstanceId(Arc<ProviderInstanceMarker>);
 
-struct ProviderInstanceMarker;
+struct ProviderInstanceMarker {
+    cache_ordinal: u64,
+}
 
 impl ProviderInstanceId {
     /// Create a fresh configured-instance capability.
     pub fn new() -> Self {
-        Self(Arc::new(ProviderInstanceMarker))
+        static NEXT_CACHE_ORDINAL: AtomicU64 = AtomicU64::new(0);
+        Self(Arc::new(ProviderInstanceMarker {
+            cache_ordinal: NEXT_CACHE_ORDINAL.fetch_add(1, Ordering::Relaxed),
+        }))
+    }
+
+    /// Keep cache identities distinct even after the instance's allocation is freed.
+    pub(crate) fn cache_ordinal(&self) -> u64 {
+        self.0.cache_ordinal
     }
 }
 

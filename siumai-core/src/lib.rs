@@ -6,12 +6,16 @@
 pub mod annotations;
 pub mod error;
 pub mod experimental;
+pub mod fallback;
+mod json_budget;
 pub mod language;
+pub mod middleware;
 pub mod model;
 pub mod options;
 pub mod profile;
 pub mod provider;
 pub mod stream;
+pub mod testing;
 pub mod tool;
 pub mod usage;
 
@@ -28,6 +32,10 @@ pub use error::{
     PublicDiagnosticText, ResourceKind, ResponseDiagnostics, SensitiveErrorSource,
     SensitiveResponse,
 };
+pub use fallback::{
+    FallbackConfigError, FallbackEvent, FallbackLanguageModel, FallbackLanguageModelBuilder,
+    FallbackObserver, FallbackPolicy, MAX_FALLBACK_CANDIDATES,
+};
 pub use language::{
     AssistantHistoryOmission, AssistantHistoryOmissionKind, AssistantHistoryProjection, Citation,
     ContentPart, DEFAULT_OPAQUE_COLLECTION_BYTE_LIMIT, DEFAULT_OPAQUE_ITEM_COUNT_LIMIT,
@@ -41,7 +49,14 @@ pub use language::{
     OpaqueProviderItemBuilder, OpaqueProviderItemError, PartialLanguageOutput,
     PartialLanguageOutputBudget, PartialLanguageOutputError, PartialLanguageOutputPart,
     PartialStructuredOutput, ProviderItemRelation, ProviderProvenance, ProviderProvenanceError,
-    StructuredOutputSpec, ToolChoice, Warning, WarningKind,
+    ReasoningEffort, StructuredOutputSpec, ToolChoice, Warning, WarningKind,
+};
+pub use middleware::{
+    CacheMiddleware, DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
+    GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder, InMemoryResponseCache,
+    LanguageModelMiddleware, NextGenerate, NextStream, ResponseCache, SimulateStreamingMiddleware,
+    TelemetryEvent, TelemetryMiddleware, TracingMiddleware, WrappedLanguageModel,
+    wrap_language_model, wrap_shared_language_model,
 };
 pub use model::{
     EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, ImageArtifact,
@@ -49,7 +64,7 @@ pub use model::{
     ModelDescriptor, ModelFamily, RerankCandidate, RerankLimits, RerankModel, RerankRequest,
     RerankResponse, RerankResult, ResponseMetadata, SpeechLimits, SpeechModel, SpeechRequest,
     SpeechResponse, TranscriptSegment, TranscriptionLimits, TranscriptionModel,
-    TranscriptionRequest, TranscriptionResponse,
+    TranscriptionRequest, TranscriptionResponse, cosine_similarity,
 };
 pub use options::{
     CallOptions, CallOptionsError, Cancellation, MAX_PROVIDER_OPTION_ENTRIES,
@@ -57,6 +72,7 @@ pub use options::{
     ProviderOptionError, ProviderOptionPatch, ProviderOptionSelection, ProviderOptionTarget,
     ProviderOptions, RetryIntent, TypedProviderOptions,
 };
+#[doc(hidden)]
 pub use profile::{
     ApiStability, CatalogError, GenericSupportClaim, ModelCatalog, ModelLifecycle, ModelProfile,
     NativeSupportScope, NativeSurfaceBinding, NativeSurfaceKind, NativeVerificationEvidence,

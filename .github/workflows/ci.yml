@@ -1,6 +1,10 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
+  merge_group:
   push:
     branches: [main, develop]
   pull_request:
@@ -9,35 +13,38 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Keep Cargo environment variables strictly identical with `.github/workflows/update-caches.yml`
+# so restored build artifacts reuse 100% of Cargo fingerprints without recompilation.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   RUSTFLAGS: "-C debuginfo=0"
 
 jobs:
-  test:
-    name: Test
-    runs-on: ubuntu-latest
+  preflight:
+    name: Preflight (fmt, metadata, scripts, packaging)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: ./.github/actions/install-rust
         with:
-          toolchain: stable
-          components: rustfmt, clippy
+          components: rustfmt
 
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
-      - name: Install nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
+      - name: Verify locked workspace metadata
+        run: cargo metadata --format-version 1 --locked > /dev/null
 
       - name: Run repository script tests
         run: python3 -B -m unittest discover -s scripts/tests -p 'test_*.py'
@@ -45,110 +52,173 @@ jobs:
       - name: Inspect package file lists
         run: python3 -B scripts/check_package_file_list.py
 
-      - name: Run focused PR tests
-        if: ${{ github.event_name == 'pull_request' }}
-        run: |
-          python3 -B scripts/test-workspace.py fast --runner nextest
-          cargo nextest run -p siumai --all-features --test siumai_builder_contract --test-threads 1
-          cargo nextest run -p siumai-runtime --all-features --test runtime_contract --test-threads 1
-
-      - name: Run flagship PR tests
-        if: ${{ github.event_name == 'pull_request' }}
-        run: python3 -B scripts/test-workspace.py flagship --runner nextest
-
-      - name: Run focused PR clippy
-        if: ${{ github.event_name == 'pull_request' }}
-        run: |
-          cargo clippy -j 1 -p siumai-core -p siumai-transport -p siumai-runtime -p siumai-registry --all-targets -- -D warnings
-          cargo clippy -j 1 -p siumai --no-default-features --features runtime,registry,openai,anthropic,google,google-vertex-anthropic,minimax --all-targets -- -D warnings
-          cargo check -j 1 -p siumai-runtime --no-default-features --features json-schema
-
-      - name: Check facade features, contracts, and examples
-        if: ${{ github.event_name == 'pull_request' }}
-        run: |
-          cargo check -j 1 -p siumai --no-default-features --lib
-          cargo check -j 1 -p siumai --no-default-features --features registry --lib
-          cargo check -j 1 -p siumai --no-default-features --features runtime --lib
-          cargo nextest run -p siumai --no-default-features --test facade_contract --test facade_migration_contract --test siumai_builder_contract --test-threads 1
-          cargo nextest run -p siumai --no-default-features --features registry --test facade_contract --test siumai_builder_contract --test-threads 1
-          cargo nextest run -p siumai --no-default-features --features runtime --test facade_contract --test facade_migration_contract --test siumai_builder_contract --test-threads 1
-          cargo nextest run -p siumai --no-default-features --features openai,registry --test facade_contract --test siumai_builder_contract --test-threads 1
-          provider_features="$(
-            python3 - <<'PY'
-          import json
-          import subprocess
-
-          facade_metadata = json.loads(
-              subprocess.check_output(
-                  ["cargo", "metadata", "--format-version", "1", "--locked", "--no-deps"],
-                  text=True,
-              )
-          )
-          package = next(
-              package for package in facade_metadata["packages"] if package["name"] == "siumai"
-          )
-          features = [
-              name
-              for name, members in package["features"].items()
-              if any(
-                  member.startswith("dep:siumai-provider-")
-                  or member == "dep:siumai-openai-compatible"
-                  for member in members
-              )
-          ]
-          if not features:
-              raise SystemExit("no facade provider features found in Cargo metadata")
-
-          print("\n".join(sorted(features)))
-          PY
-          )" || exit $?
-          while IFS= read -r feature
-          do
-            cargo check -j 1 -p siumai --no-default-features --features "${feature}" --test siumai_builder_contract
-          done <<< "${provider_features}"
-          cargo check -j 1 -p siumai --no-default-features --features all-providers,openai-compatible --lib
-          cargo check -j 1 -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib
-          cargo check -j 1 -p siumai --no-default-features --features openai --example openai_flagship
-          cargo check -j 1 -p siumai --no-default-features --features anthropic --example anthropic_flagship
-          cargo check -j 1 -p siumai --no-default-features --features openai,anthropic,google --example provider_switching
-          cargo check -j 1 -p siumai --no-default-features --features openai,registry --example registry_switching
-          cargo metadata --format-version 1 --locked > /dev/null
-
-      - name: Run release-level tests
-        if: ${{ github.event_name != 'pull_request' }}
-        run: python3 -B scripts/test-workspace.py full --runner nextest
-
-      - name: Run release-level clippy
-        if: ${{ github.event_name != 'pull_request' }}
-        run: cargo clippy -j 1 --workspace --all-targets --all-features -- -D warnings
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-  security:
-    name: Dependency Security
-    runs-on: ubuntu-latest
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            build_jobs: ""
+          - os: macos-26
+            build_jobs: ""
+          - os: windows-2025
+            build_jobs: "2"
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          tool: cargo-audit
+          persist-credentials: false
 
-      - name: Audit locked dependencies
-        run: cargo audit --deny warnings
+      - name: Restore warm Cargo cache
+        uses: ./.github/actions/restore-cargo-cache
+        with:
+          toolchain: stable
+          profile-key: workspace
+
+      - name: Install Rust
+        uses: ./.github/actions/install-rust
+
+      - name: Ensure cargo-nextest
+        uses: ./.github/actions/ensure-nextest
+
+      - name: Run workspace test suite
+        shell: bash
+        env:
+          BUILD_JOBS: ${{ matrix.build_jobs }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BUILD_JOBS" ]; then
+            cargo nextest run --locked --profile ci --build-jobs "$BUILD_JOBS" --workspace --all-features --no-fail-fast
+          else
+            cargo nextest run --locked --profile ci --workspace --all-features --no-fail-fast
+          fi
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore warm Cargo cache
+        uses: ./.github/actions/restore-cargo-cache
+        with:
+          toolchain: stable
+          profile-key: workspace
+
+      - name: Install Rust
+        uses: ./.github/actions/install-rust
+        with:
+          components: clippy
+
+      - name: Clippy workspace (all targets, all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy minimal (--no-default-features)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in \
+            siumai \
+            siumai-runtime \
+            siumai-server \
+            siumai-protocol-openai \
+            siumai-provider-openai \
+            siumai-provider-anthropic \
+            siumai-provider-gemini \
+            siumai-provider-bedrock; do
+            echo "=== clippy --no-default-features: $pkg ==="
+            cargo clippy --locked -p "$pkg" --all-targets --no-default-features -- -D warnings
+          done
+
+  features-and-examples:
+    name: Features & Examples
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore warm Cargo cache
+        uses: ./.github/actions/restore-cargo-cache
+        with:
+          toolchain: stable
+          profile-key: workspace
+
+      - name: Install Rust
+        uses: ./.github/actions/install-rust
+
+      - name: Check minimal facade feature combinations
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p siumai --no-default-features --lib
+          for feat in \
+            registry \
+            runtime \
+            ollama \
+            cohere \
+            mistral \
+            azure-openai \
+            google-vertex-gemini \
+            all-providers \
+            openai-responses-websocket,openai-realtime; do
+            echo "=== check siumai --no-default-features --features $feat ==="
+            cargo check --locked -p siumai --no-default-features --features "$feat" --lib
+          done
+          cargo check --locked -p siumai --no-default-features --features aws-bedrock --test facade_v2_contract
+
+      - name: Check minimal-feature examples
+        run: python3 -B scripts/test-workspace.py examples
+
+  docs:
+    name: Documentation & Doctests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore warm Cargo cache
+        uses: ./.github/actions/restore-cargo-cache
+        with:
+          toolchain: stable
+          profile-key: workspace
+
+      - name: Install Rust
+        uses: ./.github/actions/install-rust
+
+      - name: Build rustdoc (deny warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --all-features --no-deps
+
+      - name: Run workspace doctests
+        run: cargo test --locked --doc --workspace --all-features
 
   msrv:
     name: MSRV
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read workspace MSRV
         id: workspace-msrv
+        shell: bash
         run: |
           python3 - <<'PY'
           import os
@@ -161,32 +231,34 @@ jobs:
               print(f"version={version}", file=output)
           PY
 
-      - name: Install workspace MSRV
-        uses: dtolnay/rust-toolchain@master
+      - name: Restore warm MSRV Cargo cache
+        uses: ./.github/actions/restore-cargo-cache
         with:
           toolchain: ${{ steps.workspace-msrv.outputs.version }}
+          profile-key: workspace
 
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
+      - name: Install workspace MSRV
+        uses: ./.github/actions/install-rust
+        with:
+          channel: ${{ steps.workspace-msrv.outputs.version }}
 
       - name: Check supported workspace surface
-        run: cargo check --locked -j 1 --workspace --all-targets --all-features
+        run: cargo check --locked --workspace --all-targets --all-features
 
-  docs:
-    name: Documentation
-    runs-on: ubuntu-latest
+  security:
+    name: Dependency Security
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-audit
 
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build docs
-        run: |
-          cargo doc -j 1 -p siumai-provider-openai --all-features --no-deps
-          cargo doc -j 1 --workspace --all-features --no-deps
-          cargo test -j 1 --doc --workspace --all-features
+      - name: Audit locked dependencies
+        run: cargo audit --deny warnings

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Add `McpClient::{stdio, stdio_trusted, http, http_with_bearer, tools, tool_set, into_tools, into_tool_set}` quickstarts with session-retaining tool bindings.
+
+### Changed
+
+- [**breaking**] Default Streamable HTTP MCP routing to `HttpTransportRoute::SystemProxy` (with explicit `HttpTransportRoute::Direct` and `TrustedConnect` overrides) and upgrade `rmcp` to `3.12`.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Fixed

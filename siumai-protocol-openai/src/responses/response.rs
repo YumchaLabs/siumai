@@ -15,7 +15,7 @@ use siumai_core::{
 use crate::openai_error::classify_stream_error;
 
 use super::wire::{
-    AnnotationWire, MessageItemWire, OutputContentPart, OutputItem, ResponseStatus,
+    AnnotationWire, ItemStatus, MessageItemWire, OutputContentPart, OutputItem, ResponseStatus,
     ResponseUsageWire, ResponseWire,
 };
 use super::{OPENAI_RESPONSES_OPAQUE_KIND, OPENAI_RESPONSES_PROTOCOL};
@@ -271,6 +271,12 @@ fn project_item(
                 "OpenAI function call arguments exceeded the byte limit",
             ));
         }
+        OutputItem::FunctionCall(call)
+            if matches!(response_status, ResponseStatus::Incomplete)
+                && matches!(
+                    call.status,
+                    Some(ItemStatus::InProgress | ItemStatus::Incomplete | ItemStatus::Failed)
+                ) => {}
         OutputItem::FunctionCall(call) => match serde_json::from_str::<Value>(&call.arguments) {
             Ok(arguments) => {
                 let tool_call = ToolCall::local(call.call_id.clone(), call.name.clone(), arguments)
@@ -488,6 +494,7 @@ pub(crate) fn decode_usage(wire: &ResponseUsageWire) -> Usage {
     if orchestration > 0 {
         usage = usage.with_orchestration_tokens(orchestration);
     }
+    crate::usage::record_token_breakdown(&mut usage);
     usage
 }
 

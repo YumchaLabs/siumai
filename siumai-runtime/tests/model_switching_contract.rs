@@ -16,12 +16,10 @@ use siumai_core::{
     StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome, ToolSpec, TypedProviderAnnotation,
     Usage,
 };
-use siumai_runtime::snapshot::SnapshotFingerprint;
 use siumai_runtime::tool::{ApprovalPolicy, ToolBinding, ToolSet};
 use siumai_runtime::{
     Agent, AgentConfigError, ModelTransitionOutcome, ProjectionLossReason, ProjectionPolicy,
-    ProjectionScope, RunEvent, RunTerminal, StepModelContext, StepModelSelectorIdentity, ToolLoop,
-    VersionedStepModelSelector,
+    ProjectionScope, RunEvent, RunTerminal, StepModelContext, ToolLoop,
 };
 
 struct ScriptedModel {
@@ -191,6 +189,7 @@ fn rich_agent_request() -> LanguageRequest {
             top_p: Some(0.8),
             stop_sequences: vec!["STOP".to_string()],
             seed: Some(42),
+            reasoning: None,
         },
         tools: vec![
             ToolSpec::new(
@@ -267,14 +266,7 @@ fn switching_loop(
     let target: Arc<dyn LanguageModel> = target;
     ToolLoop::new(source, tools())
         .with_projection_policy(policy)
-        .with_model_selector(VersionedStepModelSelector::new(
-            StepModelSelectorIdentity::new(
-                1,
-                SnapshotFingerprint::new("sha256:model-switching-contract")
-                    .expect("valid selector fingerprint"),
-            ),
-            move |_: StepModelContext<'_>| Ok(Arc::clone(&target)),
-        ))
+        .with_model_selector(move |_: StepModelContext<'_>| Ok(Arc::clone(&target)))
 }
 
 #[tokio::test]

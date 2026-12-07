@@ -6,8 +6,9 @@
 
 mod approval;
 mod binding;
+mod dispatch;
 mod execution;
-mod journal;
+mod search;
 
 pub use approval::{
     ApprovalDecider, ApprovalDecision, ApprovalDecisionError, ApprovalDecisionFuture,
@@ -18,14 +19,17 @@ pub use binding::{
     ToolSetBuilder, canonical_arguments_digest,
 };
 pub(crate) use binding::{
-    PreparedVisibleToolCatalog, VisibleToolCatalogError, VisibleToolCatalogSource,
-    prepare_visible_tool_catalog,
+    PreparedVisibleToolCatalog, VisibleToolCatalogError, prepare_visible_tool_catalog,
+    validate_visible_tool_catalog,
 };
+pub(crate) use dispatch::{Delegation, ToolDispatch};
 pub(crate) use execution::AuthorizedToolCall;
 pub use execution::{
-    ApprovalPolicy, EffectCertainty, RecoveryPolicy, ToolArgumentError, ToolArgumentValidator,
-    ToolConcurrency, ToolEffect, ToolExecutionAttempt, ToolExecutionError, ToolExecutionFuture,
-    ToolExecutionRequest, ToolExecutor, ToolIdempotencyKey, ToolIdempotencyKeyError,
-    ToolIdempotencyKeyProvider,
+    ApprovalPolicy, EffectCertainty, IndeterminateDelegationError, RecoveryPolicy,
+    ToolArgumentError, ToolArgumentValidator, ToolConcurrency, ToolEffect, ToolExecutionAttempt,
+    ToolExecutionError, ToolExecutionFuture, ToolExecutionRequest, ToolExecutor,
+    ToolIdempotencyKey, ToolIdempotencyKeyError, ToolIdempotencyKeyProvider,
+    ToolOutputSerializationError,
 };
-pub(crate) use journal::{ToolJournal, ToolJournalError};
+pub(crate) use search::ToolSearchConfig;
+pub use search::{DeferredTool, DeferredToolSet, ToolSearchOptions};

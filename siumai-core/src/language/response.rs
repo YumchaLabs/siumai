@@ -26,7 +26,12 @@ struct LanguageCallErrorInner {
 }
 
 impl LanguageCallError {
-    pub fn new(error: SiumaiError, partial: Option<PartialLanguageOutput>) -> Self {
+    pub fn new(mut error: SiumaiError, partial: Option<PartialLanguageOutput>) -> Self {
+        // Maintain a single owner for `partial`: move any partial attached to the
+        // inner `SiumaiError` into `LanguageCallError` so `partial()`, `into_parts()`,
+        // and `into_error()` never disagree.
+        let inner_partial = error.take_partial();
+        let partial = partial.or(inner_partial);
         Self {
             inner: Box::new(LanguageCallErrorInner { error, partial }),
         }
@@ -171,7 +176,7 @@ impl Warning {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct LanguageResponse {
     id: Option<String>,
     model: Option<ModelId>,
@@ -182,6 +187,21 @@ pub struct LanguageResponse {
     warnings: Vec<Warning>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     provider: BTreeMap<String, Value>,
+}
+
+impl fmt::Debug for LanguageResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LanguageResponse")
+            .field("id_present", &self.id.is_some())
+            .field("model", &self.model)
+            .field("termination", &self.termination)
+            .field("content", &self.content)
+            .field("usage", &self.usage)
+            .field("warnings", &self.warnings)
+            .field("provider_entries", &self.provider.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -297,10 +317,15 @@ impl LanguageResponse {
         &self.usage
     }
 
+    pub(crate) fn usage_mut(&mut self) -> &mut Usage {
+        &mut self.usage
+    }
+
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
 
+    /// Borrow native provider data, which may contain private fields or signed URLs.
     pub fn provider_metadata(&self) -> &BTreeMap<String, Value> {
         &self.provider
     }

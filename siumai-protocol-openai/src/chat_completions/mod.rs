@@ -1,6 +1,7 @@
 //! OpenAI-compatible Chat Completions wire codec for the canonical core.
 
 mod dialect;
+mod inbound;
 mod reasoning;
 mod request;
 mod response;
@@ -8,10 +9,12 @@ mod sse;
 mod stream;
 mod wire;
 
+pub use crate::inbound::{AssistantRefusal, FunctionToolStrict, MAX_INBOUND_REQUEST_BYTES};
 pub use dialect::{
     ChatCompletionsDialect, ChatCompletionsStreamEndPolicy, DialectError, MaxOutputTokensField,
     WireFieldName,
 };
+pub use inbound::{DecodedChatCompletionsRequest, decode_chat_completions_request};
 pub use reasoning::REASONING_DETAILS_OPAQUE_KIND;
 pub use request::{
     CHAT_COMPLETIONS_TARGET, ChatRequestEncodingOptions, encode_request,
@@ -19,7 +22,7 @@ pub use request::{
     is_protected_option_field,
 };
 pub use response::decode_response;
-pub use sse::ChatCompletionsSseEncoder;
+pub use sse::{ChatCompletionsSseEncoder, encode_chat_completions_response};
 pub use stream::ChatCompletionsStreamDecoder;
 
 /// Stable protocol identity used by configured-provider scopes.

@@ -1,9 +1,12 @@
+use std::env::{self, VarError};
 use std::fmt;
 use std::sync::Arc;
 
+use rand::{TryRng, rngs::SysRng};
+
 use async_trait::async_trait;
-use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
+use jiff::civil::Date;
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{
     ApiModeId, ApiStability, EmbeddingModel, EmbeddingModelProvider, Error as CoreError, ErrorKind,
@@ -21,6 +24,7 @@ use siumai_transport::{
 };
 use thiserror::Error;
 
+use crate::cached_contents::GeminiCachedContents;
 use crate::embedding::{GeminiEmbeddingModel, GeminiEmbeddingOptions};
 use crate::files::GeminiFiles;
 use crate::generate_content::{GeminiGenerateContentModel, GeminiGenerateContentOptions};
@@ -133,6 +137,12 @@ pub struct GeminiProvider {
 }
 
 impl GeminiProvider {
+    /// Build a Gemini provider from `GEMINI_API_KEY` or `GOOGLE_GENERATIVE_AI_API_KEY`.
+    /// See [`GeminiProviderBuilder::from_env`] for optional settings.
+    pub fn from_env() -> Result<Self, GeminiConfigError> {
+        GeminiProviderBuilder::from_env()?.build()
+    }
+
     pub fn builder(credential: GeminiCredential) -> GeminiProviderBuilder {
         GeminiProviderBuilder::new(credential)
     }
@@ -171,6 +181,35 @@ impl GeminiProvider {
         GeminiFiles::new(self.runtime.clone())
     }
 
+    /// Access the Gemini Developer API v1beta context cache lifecycle.
+    ///
+    /// Use the same model ID when referencing a created cache in Generate Content.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use siumai_core::{CallOptions, LanguageModel, LanguageRequest, LanguageResponse, Message};
+    /// use siumai_provider_gemini::{
+    ///     GeminiCachedContentExpiration, GeminiCreateCachedContentRequest,
+    ///     GeminiGenerateContentOptions, GeminiProvider,
+    /// };
+    ///
+    /// # async fn ask(
+    /// #     provider: &GeminiProvider, model_id: &str, context: String, question: &str,
+    /// # ) -> Result<LanguageResponse, Box<dyn std::error::Error>> {
+    /// let request = GeminiCreateCachedContentRequest::new(model_id, vec![Message::user(context)])
+    ///     .with_expiration(GeminiCachedContentExpiration::Ttl(Duration::from_secs(3600)));
+    /// let cache = provider.cached_contents().create(request).await?;
+    /// let model = provider.generate_content(model_id)?;
+    /// let settings = GeminiGenerateContentOptions::new().with_cached_content(cache.name.as_str());
+    /// let call = CallOptions::default().with_provider_options_for(&model, &settings)?;
+    /// let request = LanguageRequest::new(vec![Message::user(question)]);
+    /// Ok(model.generate(request, call).await?)
+    /// # }
+    /// ```
+    pub fn cached_contents(&self) -> GeminiCachedContents {
+        GeminiCachedContents::new(self.runtime.clone())
+    }
+
     /// Access typed Veo long-running submit and operation-status APIs.
     pub fn veo(&self) -> GeminiVeo {
         GeminiVeo::new(self.runtime.clone())
@@ -193,10 +232,11 @@ impl GeminiProvider {
         Ok(self.create_language_model(model))
     }
 
-    /// Create the explicit stable-v1 Generate Content language model handle.
+    /// Create the explicit Generate Content language model handle.
     ///
     /// This is a secondary compatibility mode. [`Self::language`] remains the primary
-    /// Interactions API path.
+    /// Interactions API path. Generate Content uses v1 by default and v1beta
+    /// when referencing Developer API cached content.
     pub fn generate_content(
         &self,
         model: impl Into<String>,
@@ -366,6 +406,46 @@ pub struct GeminiProviderBuilder {
 }
 
 impl GeminiProviderBuilder {
+    /// Load `GEMINI_API_KEY`, falling back to `GOOGLE_GENERATIVE_AI_API_KEY`, and optional
+    /// `GEMINI_BASE_URL`.
+    /// A URL override uses public HTTPS or a loopback-only grant and an instance-specific
+    /// replay domain. Blank optional settings are ignored.
+    pub fn from_env() -> Result<Self, GeminiConfigError> {
+        Self::from_env_with(|name| env::var(name))
+    }
+
+    fn from_env_with(
+        read: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<Self, GeminiConfigError> {
+        let read_optional = |name| match read(name) {
+            Ok(value) => Ok((!value.trim().is_empty()).then_some(value)),
+            Err(VarError::NotPresent) => Ok(None),
+            Err(VarError::NotUnicode(_)) => {
+                Err(GeminiConfigError::InvalidEnvironmentVariable(name))
+            }
+        };
+        let key = match read_optional("GEMINI_API_KEY")? {
+            Some(key) => key,
+            None => read_optional("GOOGLE_GENERATIVE_AI_API_KEY")?
+                .ok_or(GeminiConfigError::MissingApiKey)?,
+        };
+        let credential = GeminiCredential::api_key(key);
+        credential.validate()?;
+        let mut builder = Self::new(credential);
+        if let Some(base_url) = read_optional("GEMINI_BASE_URL")? {
+            let endpoint = EndpointConfig::public_or_loopback(&base_url)?;
+            builder = builder.with_endpoint(endpoint);
+            let mut bytes = [0; 16];
+            SysRng
+                .try_fill_bytes(&mut bytes)
+                .map_err(GeminiConfigError::ReplayIdentityUnavailable)?;
+            let audience =
+                ReplayDomainId::new(format!("instance-{:032x}", u128::from_be_bytes(bytes)))?;
+            builder = builder.with_replay_domain(ReplayDomain::custom(audience));
+        }
+        Ok(builder)
+    }
+
     fn new(credential: GeminiCredential) -> Self {
         let endpoint = OfficialOrigin::new(OFFICIAL_ORIGIN)
             .and_then(|origin| EndpointConfig::official(OFFICIAL_BASE_URL, origin));
@@ -502,6 +582,12 @@ impl GeminiProviderBuilder {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum GeminiConfigError {
+    #[error("GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY must be set to a non-empty API key")]
+    MissingApiKey,
+    #[error("{0} must contain valid Unicode")]
+    InvalidEnvironmentVariable(&'static str),
+    #[error("could not generate an instance replay identity")]
+    ReplayIdentityUnavailable(#[source] rand::rngs::SysError),
     #[error("Gemini API key must be non-empty and at most 16 KiB")]
     InvalidCredential,
     #[error("invalid Gemini profile: {0}")]
@@ -572,7 +658,9 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
     let provider = siumai_core::ProviderId::new(PROVIDER_ID)?;
     let platform = PlatformId::new(PLATFORM_ID)?;
     let verified_at = VerificationDate::new(
-        NaiveDate::from_ymd_opt(2026, 8, 8).ok_or(GeminiConfigError::SupportVerificationDate)?,
+        Date::new(2026, 8, 8)
+            .ok()
+            .ok_or(GeminiConfigError::SupportVerificationDate)?,
     );
     let mut claims = [
         (
@@ -615,6 +703,29 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
     })
     .collect::<Result<Vec<_>, GeminiConfigError>>()?;
     claims.push(VerifiedNativeSupportClaim::new(
+        NativeSupportScope::surface(
+            provider.clone(),
+            platform.clone(),
+            NativeSurfaceKind::Resource,
+            NativeSurfaceId::new("cached-contents-lifecycle")?,
+        ),
+        VerifiedFidelity::Native,
+        ApiStability::Stable,
+        NativeVerificationEvidence::new(
+            OfficialSource::new("https://ai.google.dev/api/caching")?,
+            VerificationDate::new(
+                Date::new(2026, 12, 6)
+                    .ok()
+                    .ok_or(GeminiConfigError::SupportVerificationDate)?,
+            ),
+        )
+        .with_upstream(UpstreamLifecycle::new(
+            None,
+            Some(UpstreamSupportStatus::Active),
+            Some("v1beta".to_string()),
+        )),
+    ));
+    claims.push(VerifiedNativeSupportClaim::new(
         NativeSupportScope::protocol(
             provider,
             platform,
@@ -627,7 +738,8 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
         NativeVerificationEvidence::new(
             OfficialSource::new(crate::profile::EMBEDDING_SOURCE)?,
             VerificationDate::new(
-                NaiveDate::from_ymd_opt(2026, 8, 15)
+                Date::new(2026, 8, 15)
+                    .ok()
                     .ok_or(GeminiConfigError::SupportVerificationDate)?,
             ),
         )
@@ -660,6 +772,70 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn environment_checks_loopback_addresses_and_rejects_spoofed_authorities() {
+        let from_env = |url: &str| {
+            GeminiProviderBuilder::from_env_with(|name| match name {
+                "GEMINI_API_KEY" => Ok("offline-test-key".to_owned()),
+                "GEMINI_BASE_URL" => Ok(url.to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+        };
+        assert!(
+            from_env("http://127.0.0.2:11434/v1")
+                .unwrap()
+                .build()
+                .is_ok()
+        );
+        assert!(matches!(
+            from_env("http://localhost.evil.test/v1"),
+            Err(GeminiConfigError::Endpoint(EndpointError::SchemeNotAllowed))
+        ));
+        assert!(matches!(
+            from_env("http://user:pass@127.0.0.1:11434/v1"),
+            Err(GeminiConfigError::Endpoint(
+                EndpointError::UserInfoNotAllowed
+            ))
+        ));
+    }
+
+    #[test]
+    fn environment_prefers_gemini_key_and_supports_google_key_fallback() {
+        for primary in [None, Some("  "), Some("gemini-env-key")] {
+            let builder = GeminiProviderBuilder::from_env_with(|name| match name {
+                "GEMINI_API_KEY" => primary.map(str::to_owned).ok_or(VarError::NotPresent),
+                "GOOGLE_GENERATIVE_AI_API_KEY" => Ok("google-env-key".to_owned()),
+                "GEMINI_BASE_URL" => Ok("http://localhost:1234/gemini".to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+            .unwrap();
+            let GeminiCredential::ApiKey(key) = &builder.credential else {
+                panic!("environment credential should use an API key");
+            };
+            let expected = if primary == Some("gemini-env-key") {
+                "gemini-env-key"
+            } else {
+                "google-env-key"
+            };
+            assert_eq!(key.expose_secret(), expected);
+            let provider = builder.build().unwrap();
+            let endpoint = provider.runtime.transport.endpoint();
+            assert_eq!(endpoint.expose_base_url().path(), "/gemini");
+            assert!(matches!(
+                endpoint.policy(),
+                siumai_transport::EndpointPolicy::LocalExplicit(
+                    siumai_transport::LocalNetworkGrant::Loopback
+                )
+            ));
+            let debug = format!("{provider:?}");
+            assert!(!debug.contains(expected));
+        }
+        assert!(matches!(
+            GeminiProviderBuilder::from_env_with(|_| Err(VarError::NotPresent)),
+            Err(GeminiConfigError::MissingApiKey)
+        ));
+    }
+
     #[derive(Default)]
     struct RecordingObserver {
         events: Mutex<Vec<TransportEvent>>,
@@ -681,6 +857,22 @@ mod tests {
         let debug = format!("{:?}", GeminiCredential::api_key("canary-secret"));
         assert!(!debug.contains("canary-secret"));
         assert!(debug.contains("REDACTED"));
+    }
+
+    #[test]
+    fn provider_debug_redacts_default_speech_voice() {
+        let provider = GeminiProvider::builder(GeminiCredential::api_key("fixture"))
+            .with_speech_defaults(
+                GeminiSpeechOptions::new()
+                    .with_voice("voicekey_secret_marker")
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(!format!("{provider:?}").contains("voicekey_secret_marker"));
+        let debug = format!("{:?}", provider.runtime);
+        assert!(debug.contains("voice_configured: true"));
+        assert!(!debug.contains("voicekey_secret_marker"));
     }
 
     #[test]

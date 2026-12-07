@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Add bidirectional Chat Completions and Responses server codecs (`decode_chat_completions_request`, `encode_chat_completions_response`, `decode_responses_request`, `encode_responses_response`, `ResponsesSseEncoder`) for multi-protocol gateways.
+- Support portable `ReasoningEffort`, `CallOptions::with_tools_disabled`, and `OpenAiServiceTier::Ultrafast`.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Fixed

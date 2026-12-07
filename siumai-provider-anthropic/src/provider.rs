@@ -1,12 +1,10 @@
+use std::env::{self, VarError};
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::NaiveDate;
-use siumai_anthropic_compatible::{
-    AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProfile,
-    AnthropicCompatibleProvider,
-};
+use jiff::civil::Date;
+use rand::{TryRng, rngs::SysRng};
 use siumai_core::{
     ApiStability, CallOptions, Error, InvalidId, LanguageCallError, LanguageModel,
     LanguageModelProvider, LanguageRequest, LanguageResponse, LanguageStream, Model,
@@ -15,6 +13,10 @@ use siumai_core::{
     ProviderInstanceId, ProviderOptionError, ProviderRegistration, ProviderSupportManifest,
     ReplayDomain, ReplayDomainId, SupportManifestError, TypedProviderOptions, VerificationDate,
     VerifiedFidelity, VerifiedNativeSupportClaim,
+};
+use siumai_providers_compat::anthropic_compatible::{
+    AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProfile,
+    AnthropicCompatibleProvider,
 };
 use siumai_transport::{
     AuthApplier, EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
@@ -51,6 +53,12 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
+    /// Build an Anthropic provider using `ANTHROPIC_API_KEY`.
+    /// See [`AnthropicProviderBuilder::from_env`] for optional settings.
+    pub fn from_env() -> Result<Self, AnthropicConfigError> {
+        AnthropicProviderBuilder::from_env()?.build()
+    }
+
     pub fn builder(credential: AnthropicCredential) -> AnthropicProviderBuilder {
         AnthropicProviderBuilder::new(credential)
     }
@@ -144,6 +152,41 @@ pub struct AnthropicProviderBuilder {
 }
 
 impl AnthropicProviderBuilder {
+    /// Load `ANTHROPIC_API_KEY` and optional `ANTHROPIC_BASE_URL`.
+    /// A URL override uses public HTTPS or a loopback-only grant and an instance-specific
+    /// replay domain. Blank optional settings are ignored.
+    pub fn from_env() -> Result<Self, AnthropicConfigError> {
+        Self::from_env_with(|name| env::var(name))
+    }
+
+    fn from_env_with(
+        read: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<Self, AnthropicConfigError> {
+        let read_optional = |name| match read(name) {
+            Ok(value) => Ok((!value.trim().is_empty()).then_some(value)),
+            Err(VarError::NotPresent) => Ok(None),
+            Err(VarError::NotUnicode(_)) => {
+                Err(AnthropicConfigError::InvalidEnvironmentVariable(name))
+            }
+        };
+        let key = read_optional("ANTHROPIC_API_KEY")?.ok_or(AnthropicConfigError::MissingApiKey)?;
+        let credential = AnthropicCredential::api_key(key);
+        credential.validate()?;
+        let mut builder = Self::new(credential);
+        if let Some(base_url) = read_optional("ANTHROPIC_BASE_URL")? {
+            let endpoint = EndpointConfig::public_or_loopback(&base_url)?;
+            builder = builder.with_endpoint(endpoint);
+            let mut bytes = [0; 16];
+            SysRng
+                .try_fill_bytes(&mut bytes)
+                .map_err(AnthropicConfigError::ReplayIdentityUnavailable)?;
+            let audience =
+                ReplayDomainId::new(format!("instance-{:032x}", u128::from_be_bytes(bytes)))?;
+            builder = builder.with_replay_domain(ReplayDomain::custom(audience));
+        }
+        Ok(builder)
+    }
+
     fn new(credential: AnthropicCredential) -> Self {
         Self::from_auth(ConfiguredAuth::Credential(credential))
     }
@@ -193,7 +236,8 @@ impl AnthropicProviderBuilder {
     ///
     /// The provider keeps ownership of the official or custom replay audience selected by the
     /// endpoint configuration. This method changes only the caller scope and is the preferred path
-    /// for Files-in-Messages and hosted-tool continuation on the official endpoint.
+    /// for replay across separately configured providers in the same account or workspace.
+    /// The official endpoint defaults to a fresh scope for each provider instance.
     pub fn with_caller_scope(mut self, caller_scope: ReplayDomainId) -> Self {
         self.caller_scope = Some(caller_scope);
         self
@@ -227,6 +271,16 @@ impl AnthropicProviderBuilder {
         };
         let replay_domain = match self.caller_scope {
             Some(caller_scope) => replay_domain.with_caller_scope(caller_scope),
+            None if provider_verified_endpoint && replay_domain.caller_scope().is_none() => {
+                let mut bytes = [0; 16];
+                SysRng
+                    .try_fill_bytes(&mut bytes)
+                    .map_err(AnthropicConfigError::ReplayIdentityUnavailable)?;
+                replay_domain.with_caller_scope(ReplayDomainId::new(format!(
+                    "instance-{:032x}",
+                    u128::from_be_bytes(bytes)
+                ))?)
+            }
             None => replay_domain,
         };
         if replay_domain.audience().is_official() != provider_verified_endpoint {
@@ -352,12 +406,21 @@ impl Model for AnthropicLanguageModel {
 
 #[async_trait]
 impl LanguageModel for AnthropicLanguageModel {
+    fn supports_tool_suppression(&self) -> bool {
+        true
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageResponse, LanguageCallError> {
         let options = options.resolve_deadline().map_err(Error::from)?;
+        crate::projection::validate_compaction_call_options(self, &options)?;
+        let mut request = request;
+        if options.tools_disabled() {
+            crate::request_policy::suppress_request_tools(&mut request)?;
+        }
         self.inner.generate(request, options).await
     }
 
@@ -367,6 +430,11 @@ impl LanguageModel for AnthropicLanguageModel {
         options: CallOptions,
     ) -> Result<LanguageStream, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
+        crate::projection::validate_compaction_call_options(self, &options)?;
+        let mut request = request;
+        if options.tools_disabled() {
+            crate::request_policy::suppress_request_tools(&mut request)?;
+        }
         self.inner.stream(request, options).await
     }
 }
@@ -432,8 +500,7 @@ fn official_endpoint() -> Result<EndpointConfig, EndpointError> {
 fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, AnthropicConfigError> {
     let provider = siumai_core::ProviderId::new(PROVIDER_ID)?;
     let platform = siumai_core::PlatformId::new("anthropic-api")?;
-    let verified_at =
-        VerificationDate::new(NaiveDate::parse_from_str(SUPPORT_VERIFIED_ON, "%Y-%m-%d")?);
+    let verified_at = VerificationDate::new(Date::strptime("%Y-%m-%d", SUPPORT_VERIFIED_ON)?);
     [
         (
             "files",
@@ -480,6 +547,12 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, AnthropicC
 #[derive(Debug, ThisError)]
 #[non_exhaustive]
 pub enum AnthropicConfigError {
+    #[error("ANTHROPIC_API_KEY must be set to a non-empty API key")]
+    MissingApiKey,
+    #[error("{0} must contain valid Unicode")]
+    InvalidEnvironmentVariable(&'static str),
+    #[error("could not generate an instance replay identity")]
+    ReplayIdentityUnavailable(#[source] rand::rngs::SysError),
     #[error("invalid Anthropic endpoint: {0}")]
     Endpoint(#[from] EndpointError),
     #[error("invalid Anthropic credential: {0}")]
@@ -497,7 +570,7 @@ pub enum AnthropicConfigError {
     #[error("invalid Anthropic support evidence: {0}")]
     SupportEvidence(#[from] ProfileError),
     #[error("invalid Anthropic support verification date: {0}")]
-    SupportDate(#[from] chrono::ParseError),
+    SupportDate(#[from] jiff::Error),
     #[error("invalid Anthropic support manifest: {0}")]
     SupportManifest(#[from] SupportManifestError),
     #[error("invalid Anthropic Messages defaults: {0}")]
@@ -506,4 +579,65 @@ pub enum AnthropicConfigError {
     Compatible(#[from] AnthropicCompatibleConfigError),
     #[error("invalid Anthropic resource transport: {0}")]
     Transport(#[from] TransportConfigError),
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    #[test]
+    fn environment_checks_loopback_addresses_and_rejects_spoofed_authorities() {
+        let from_env = |url: &str| {
+            AnthropicProviderBuilder::from_env_with(|name| match name {
+                "ANTHROPIC_API_KEY" => Ok("offline-test-key".to_owned()),
+                "ANTHROPIC_BASE_URL" => Ok(url.to_owned()),
+                _ => Err(VarError::NotPresent),
+            })
+        };
+        assert!(
+            from_env("http://127.0.0.2:11434/v1")
+                .unwrap()
+                .build()
+                .is_ok()
+        );
+        assert!(matches!(
+            from_env("http://localhost.evil.test/v1"),
+            Err(AnthropicConfigError::Endpoint(
+                EndpointError::SchemeNotAllowed
+            ))
+        ));
+        assert!(matches!(
+            from_env("http://user:pass@127.0.0.1:11434/v1"),
+            Err(AnthropicConfigError::Endpoint(
+                EndpointError::UserInfoNotAllowed
+            ))
+        ));
+    }
+
+    #[test]
+    fn environment_requires_a_nonempty_key_and_accepts_a_custom_base() {
+        assert!(matches!(
+            AnthropicProviderBuilder::from_env_with(|_| Err(VarError::NotPresent)),
+            Err(AnthropicConfigError::MissingApiKey)
+        ));
+        assert!(matches!(
+            AnthropicProviderBuilder::from_env_with(|_| Ok(" ".to_owned())),
+            Err(AnthropicConfigError::MissingApiKey)
+        ));
+        let provider = AnthropicProviderBuilder::from_env_with(|name| match name {
+            "ANTHROPIC_API_KEY" => Ok("anthropic-env-canary".to_owned()),
+            "ANTHROPIC_BASE_URL" => Ok("https://relay.example/v1?signature=canary".to_owned()),
+            _ => Err(VarError::NotPresent),
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+        let model = provider.language("future-model").unwrap();
+        let replay = model.descriptor().scope().replay_domain().unwrap();
+        assert!(!replay.audience().is_official());
+        assert!(provider.support_manifest().native_claims().is_empty());
+        let debug = format!("{provider:?}");
+        assert!(!debug.contains("anthropic-env-canary"));
+        assert!(!debug.contains("signature=canary"));
+    }
 }

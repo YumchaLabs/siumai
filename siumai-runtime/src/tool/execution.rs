@@ -1,16 +1,22 @@
+use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use siumai_core::{ExecutionOwner, ToolBindingIdentity, ToolCall, ToolResult, ToolSpec};
+use siumai_core::{
+    Cancellation, ExecutionOwner, ToolBindingIdentity, ToolCall, ToolResult, ToolSpec,
+};
 use thiserror::Error;
 
-use crate::approval::{ApprovalClaimField, VerifiedApproval};
+use crate::IndeterminateEffect;
+use crate::call::CancelOnDrop;
 
 use super::binding::ToolBinding;
 use super::binding::canonical_arguments_digest;
+use super::dispatch::{Delegation, ToolDispatch};
 
 /// Whether a tool can change state outside the runtime.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -160,10 +166,6 @@ impl ToolExecutionAttempt {
     pub fn get(self) -> u32 {
         self.0
     }
-
-    pub(crate) fn next(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
-    }
 }
 
 /// A rejected tool argument payload.
@@ -220,6 +222,8 @@ pub struct ToolExecutionRequest {
     idempotency_key: Option<ToolIdempotencyKey>,
     recovery_policy: RecoveryPolicy,
     attempt: ToolExecutionAttempt,
+    cancellation: Option<Cancellation>,
+    delegation: Option<(Delegation, ToolDispatch)>,
 }
 
 impl std::fmt::Debug for ToolExecutionRequest {
@@ -256,6 +260,8 @@ impl ToolExecutionRequest {
             idempotency_key,
             recovery_policy,
             attempt: ToolExecutionAttempt::INITIAL,
+            cancellation: None,
+            delegation: None,
         })
     }
 
@@ -315,6 +321,14 @@ impl ToolExecutionRequest {
         self.attempt
     }
 
+    pub(crate) fn cancellation(&self) -> Cancellation {
+        self.cancellation.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn delegation(&self) -> Option<&(Delegation, ToolDispatch)> {
+        self.delegation.as_ref()
+    }
+
     /// Return whether this exact frozen request may be retried under the
     /// supplied effect evidence.
     pub fn permits_retry(&self, certainty: EffectCertainty) -> bool {
@@ -335,29 +349,33 @@ impl ToolExecutionRequest {
         })
     }
 
-    /// Validate and dispatch the exact frozen binding.
-    ///
-    /// Executor errors retain their effect certainty. In particular, an
-    /// indeterminate side effect is never converted into a normal tool outcome.
-    pub(crate) async fn execute(&self) -> Result<ToolResult, ToolExecutionError> {
+    /// Validate the frozen arguments once, before approval or dispatch.
+    pub(crate) fn into_validated(self) -> Result<ValidatedToolCall, ToolExecutionError> {
         self.validate()?;
+        Ok(ValidatedToolCall(self))
+    }
+}
 
-        let outcome = self.binding.execute(self).await?;
-        Ok(ToolResult {
-            call_id: self.call.id().to_owned(),
-            name: self.call.name().to_owned(),
-            outcome,
-        })
+/// A frozen call whose arguments passed batch validation.
+pub(crate) struct ValidatedToolCall(ToolExecutionRequest);
+
+impl ValidatedToolCall {
+    pub(crate) fn request(&self) -> &ToolExecutionRequest {
+        &self.0
+    }
+
+    pub(crate) fn into_request(self) -> ToolExecutionRequest {
+        self.0
     }
 
     /// Authorize a binding that explicitly opted out of approval.
     pub(crate) fn authorize_not_required(
         self,
     ) -> Result<AuthorizedToolCall, ToolAuthorizationError> {
-        if self.approval_policy() != ApprovalPolicy::NotRequired {
+        if self.0.approval_policy() != ApprovalPolicy::NotRequired {
             return Err(ToolAuthorizationError::ApprovalRequired {
-                call_id: self.call.id().to_owned(),
-                tool: self.call.name().to_owned(),
+                call_id: self.0.call_id().to_owned(),
+                tool: self.0.name().to_owned(),
             });
         }
         Ok(AuthorizedToolCall::new(
@@ -370,87 +388,11 @@ impl ToolExecutionRequest {
     pub(crate) fn authorize_host_auto_approved(self) -> AuthorizedToolCall {
         AuthorizedToolCall::new(self, AuthorizationEvidence::HostAutoApproved)
     }
-
-    /// Bind a consumed external approval to this exact frozen request.
-    pub(crate) fn authorize_verified(
-        self,
-        approval: VerifiedApproval,
-    ) -> Result<AuthorizedToolCall, ToolAuthorizationError> {
-        let claims = approval.claims();
-        require_approval_field(
-            claims.execution_owner() == self.owner(),
-            ApprovalClaimField::ExecutionOwner,
-        )?;
-        require_approval_field(
-            claims.binding_identity() == self.binding_identity(),
-            ApprovalClaimField::BindingIdentity,
-        )?;
-        require_approval_field(
-            claims.tool_call_id() == self.call_id(),
-            ApprovalClaimField::ToolCallId,
-        )?;
-        require_approval_field(
-            claims.canonical_arguments_digest() == self.canonical_arguments_digest(),
-            ApprovalClaimField::CanonicalArgumentsDigest,
-        )?;
-        Ok(AuthorizedToolCall::new(
-            self,
-            AuthorizationEvidence::Verified(Box::new(approval)),
-        ))
-    }
-
-    /// Create the next attempt without changing the frozen binding, call, key,
-    /// or recovery contract.
-    pub(crate) fn next_attempt(
-        &self,
-        certainty: EffectCertainty,
-    ) -> Result<Self, ToolAuthorizationError> {
-        if !self.permits_retry(certainty) {
-            return Err(ToolAuthorizationError::RecoveryNotPermitted {
-                call_id: self.call.id().to_owned(),
-                tool: self.call.name().to_owned(),
-                certainty,
-            });
-        }
-        let attempt =
-            self.attempt
-                .next()
-                .ok_or_else(|| ToolAuthorizationError::AttemptOverflow {
-                    call_id: self.call.id().to_owned(),
-                    tool: self.call.name().to_owned(),
-                })?;
-        let mut next = self.clone();
-        next.attempt = attempt;
-        Ok(next)
-    }
-}
-
-fn require_approval_field(
-    matches: bool,
-    field: ApprovalClaimField,
-) -> Result<(), ToolAuthorizationError> {
-    if matches {
-        Ok(())
-    } else {
-        Err(ToolAuthorizationError::VerifiedApprovalMismatch { field })
-    }
 }
 
 enum AuthorizationEvidence {
     NotRequired,
     HostAutoApproved,
-    Verified(Box<VerifiedApproval>),
-}
-
-impl AuthorizationEvidence {
-    /// Consume the single-use proof exactly when dispatch crosses the trusted
-    /// executor boundary. Verified claims remain owned by the permit until
-    /// this point and cannot be reused to construct another permit.
-    fn consume(self) {
-        if let Self::Verified(approval) = self {
-            let _ = (*approval).into_claims();
-        }
-    }
 }
 
 impl std::fmt::Debug for AuthorizationEvidence {
@@ -458,7 +400,6 @@ impl std::fmt::Debug for AuthorizationEvidence {
         formatter.write_str(match self {
             Self::NotRequired => "NotRequired",
             Self::HostAutoApproved => "HostAutoApproved",
-            Self::Verified(_) => "Verified",
         })
     }
 }
@@ -483,39 +424,111 @@ impl std::fmt::Debug for AuthorizedToolCall {
 }
 
 impl AuthorizedToolCall {
-    fn new(request: ToolExecutionRequest, evidence: AuthorizationEvidence) -> Self {
-        Self { request, evidence }
+    fn new(call: ValidatedToolCall, evidence: AuthorizationEvidence) -> Self {
+        Self {
+            request: call.into_request(),
+            evidence,
+        }
     }
 
     pub(crate) fn request(&self) -> &ToolExecutionRequest {
         &self.request
     }
 
-    /// Consume the permit and dispatch the already-frozen executor directly.
-    pub(crate) async fn dispatch(self) -> Result<ToolResult, ToolExecutionError> {
-        let Self { request, evidence } = self;
-        evidence.consume();
-        request.execute().await
+    /// Dispatch the validated, authorized call, retaining executor error certainty.
+    pub(crate) async fn dispatch(
+        self,
+        parent_cancellation: &Cancellation,
+        delegation: &Delegation,
+        dispatch: &ToolDispatch,
+    ) -> Result<ToolResult, ToolExecutionError> {
+        let Self { mut request, .. } = self;
+        let cancellation = CancelOnDrop(parent_cancellation.child());
+        request.cancellation = Some(cancellation.0.clone());
+        request.delegation = Some((delegation.clone(), dispatch.clone()));
+        dispatch.started();
+        let outcome = request.binding.execute(&request).await?;
+        Ok(ToolResult {
+            call_id: request.call_id().to_owned(),
+            name: request.name().to_owned(),
+            outcome,
+        })
     }
 }
 
-/// Failure to authorize or recover a frozen local tool call.
+/// Failure to authorize a frozen local tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub(crate) enum ToolAuthorizationError {
     #[error("tool `{tool}` requires approval before dispatch")]
     ApprovalRequired { call_id: String, tool: String },
-    #[error("verified approval does not match frozen field {field:?}")]
-    VerifiedApprovalMismatch { field: ApprovalClaimField },
-    #[error("tool `{tool}` cannot recover from effect certainty {certainty:?}")]
-    RecoveryNotPermitted {
-        call_id: String,
-        tool: String,
-        certainty: EffectCertainty,
-    },
-    #[error("tool `{tool}` execution attempt overflowed")]
-    AttemptOverflow { call_id: String, tool: String },
 }
+
+/// A serialization failure whose underlying diagnostic may contain private output.
+#[derive(Clone, Error)]
+#[error("tool output serialization failed")]
+pub struct ToolOutputSerializationError(Arc<serde_json::Error>);
+
+impl ToolOutputSerializationError {
+    /// Explicitly inspect the original serializer error in trusted code.
+    pub fn expose(&self) -> &serde_json::Error {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ToolOutputSerializationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ToolOutputSerializationError([REDACTED])")
+    }
+}
+
+impl PartialEq for ToolOutputSerializationError {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ToolOutputSerializationError {}
+
+/// Host evidence and the original SDK error from a delegated tool interruption.
+#[derive(Clone, Error)]
+#[error("delegated agent reported an indeterminate tool effect")]
+pub struct IndeterminateDelegationError {
+    effect: IndeterminateEffect,
+    #[source]
+    cause: Arc<siumai_core::Error>,
+}
+
+impl IndeterminateDelegationError {
+    pub fn effect(&self) -> &IndeterminateEffect {
+        &self.effect
+    }
+
+    /// Inspect the original child error in trusted code.
+    pub fn expose(&self) -> &siumai_core::Error {
+        &self.cause
+    }
+
+    pub(crate) fn into_effect(self) -> IndeterminateEffect {
+        self.effect
+    }
+}
+
+impl fmt::Debug for IndeterminateDelegationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IndeterminateDelegationError")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for IndeterminateDelegationError {
+    fn eq(&self, other: &Self) -> bool {
+        self.effect == other.effect && Arc::ptr_eq(&self.cause, &other.cause)
+    }
+}
+
+impl Eq for IndeterminateDelegationError {}
 
 /// Failure to resolve, validate, or dispatch a local tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -545,9 +558,30 @@ pub enum ToolExecutionError {
         retryable: bool,
         certainty: EffectCertainty,
     },
+    /// A delegated agent reported an interrupted side effect. The source is host evidence.
+    #[non_exhaustive]
+    #[error("delegated agent reported an indeterminate tool effect")]
+    IndeterminateDelegation {
+        #[source]
+        source: IndeterminateDelegationError,
+    },
+    #[error("{0}")]
+    OutputSerializationFailed(#[source] ToolOutputSerializationError),
 }
 
 impl ToolExecutionError {
+    pub(crate) fn indeterminate_delegation(
+        effect: IndeterminateEffect,
+        cause: siumai_core::Error,
+    ) -> Self {
+        Self::IndeterminateDelegation {
+            source: IndeterminateDelegationError {
+                effect,
+                cause: Arc::new(cause),
+            },
+        }
+    }
+
     pub fn executor_failed(
         tool: impl Into<String>,
         message: impl Into<String>,
@@ -562,10 +596,17 @@ impl ToolExecutionError {
         }
     }
 
+    pub(crate) fn output_serialization_failed(error: serde_json::Error) -> Self {
+        Self::OutputSerializationFailed(ToolOutputSerializationError(Arc::new(error)))
+    }
+
     /// Effect evidence available to the step engine after this failure.
     pub fn effect_certainty(&self) -> EffectCertainty {
         match self {
             Self::ExecutorFailed { certainty, .. } => *certainty,
+            Self::IndeterminateDelegation { .. } | Self::OutputSerializationFailed(_) => {
+                EffectCertainty::Indeterminate
+            }
             _ => EffectCertainty::NotDispatched,
         }
     }

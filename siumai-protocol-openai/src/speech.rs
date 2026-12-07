@@ -48,12 +48,30 @@ impl SpeechFormat {
 }
 
 /// Fully resolved provider-owned speech request fields.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SpeechConfig {
     pub voice: String,
     pub format: SpeechFormat,
     pub speed: Option<f32>,
     pub instructions: Option<String>,
+}
+
+impl std::fmt::Debug for SpeechConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SpeechConfig")
+            .field("format", &self.format)
+            .field("speed", &self.speed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Built-in voice name or a reference to a custom voice resource.
+#[derive(Clone, Copy, Serialize)]
+#[serde(untagged)]
+pub enum SpeechVoice<'a> {
+    Named(&'a str),
+    Custom { id: &'a str },
 }
 
 /// Encode one non-streaming OpenAI speech request.
@@ -62,13 +80,32 @@ pub fn encode_speech_request(
     input: &str,
     config: &SpeechConfig,
 ) -> Result<Value, Error> {
+    encode_speech_request_with_voice(
+        model,
+        input,
+        SpeechVoice::Named(&config.voice),
+        config.format,
+        config.speed,
+        config.instructions.as_deref(),
+    )
+}
+
+/// Encode buffered speech with an explicit voice representation.
+pub fn encode_speech_request_with_voice(
+    model: &ModelId,
+    input: &str,
+    voice: SpeechVoice<'_>,
+    format: SpeechFormat,
+    speed: Option<f32>,
+    instructions: Option<&str>,
+) -> Result<Value, Error> {
     serde_json::to_value(SpeechRequestWire {
         model: model.as_str(),
         input,
-        voice: &config.voice,
-        response_format: config.format.as_wire(),
-        speed: config.speed,
-        instructions: config.instructions.as_deref(),
+        voice,
+        response_format: format.as_wire(),
+        speed,
+        instructions,
     })
     .map_err(|source| {
         Error::new(
@@ -103,11 +140,11 @@ pub fn decode_speech_response(
     Ok(response)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct SpeechRequestWire<'a> {
     model: &'a str,
     input: &'a str,
-    voice: &'a str,
+    voice: SpeechVoice<'a>,
     response_format: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     speed: Option<f32>,

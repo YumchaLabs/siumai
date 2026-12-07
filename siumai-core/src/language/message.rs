@@ -47,7 +47,34 @@ pub struct MediaPart {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl MediaPart {
+    /// Construct a media attachment from inline bytes and a MIME media type.
+    pub fn bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: MediaData::Bytes(data.into()),
+            name: None,
+        }
+    }
+
+    /// Construct a media attachment referencing a URL and a MIME media type.
+    pub fn url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: MediaData::Url(url.into()),
+            name: None,
+        }
+    }
+
+    /// Attach an optional display filename for this media part.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+}
+
+/// A source cited by generated content. Debug output redacts source data.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Citation {
     pub source_id: String,
     pub title: Option<String>,
@@ -56,6 +83,27 @@ pub struct Citation {
     pub end: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
+}
+
+impl Citation {
+    /// Borrow the original source URL, which may contain private access parameters.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+}
+
+impl fmt::Debug for Citation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Citation")
+            .field("source_id_bytes", &self.source_id.len())
+            .field("title_present", &self.title.is_some())
+            .field("url_present", &self.url.is_some())
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("provider_entries", &self.provider.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,6 +117,48 @@ pub enum ContentPart {
     ToolCall(ToolCall),
     ToolResult(ToolResult),
     ProviderOpaque(OpaqueProviderItem),
+}
+
+impl ContentPart {
+    /// Construct a portable text content part.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    /// Construct an inline image attachment from bytes (e.g. `"image/png"`, `"image/jpeg"`).
+    pub fn image_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::Media(MediaPart::bytes(media_type, data))
+    }
+
+    /// Construct an image attachment from a URL and MIME media type.
+    pub fn image_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::Media(MediaPart::url(media_type, url))
+    }
+
+    /// Construct an inline audio attachment from bytes (e.g. `"audio/wav"`, `"audio/mpeg"`).
+    pub fn audio_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::Media(MediaPart::bytes(media_type, data))
+    }
+
+    /// Construct an inline file attachment from bytes and MIME media type.
+    pub fn file_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::Media(MediaPart::bytes(media_type, data))
+    }
+
+    /// Construct a file attachment referencing a URL and MIME media type.
+    pub fn file_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::Media(MediaPart::url(media_type, url))
+    }
+
+    /// Construct an inline PDF document attachment (`application/pdf`).
+    pub fn pdf_bytes(data: impl Into<Bytes>) -> Self {
+        Self::Media(MediaPart::bytes("application/pdf", data))
+    }
+
+    /// Construct a PDF document attachment referencing a URL (`application/pdf`).
+    pub fn pdf_url(url: impl Into<String>) -> Self {
+        Self::Media(MediaPart::url("application/pdf", url))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,6 +200,41 @@ impl MessagePart {
 
     pub fn text(text: impl Into<String>) -> Self {
         Self::new(ContentPart::Text { text: text.into() })
+    }
+
+    /// Construct a message part carrying inline image bytes.
+    pub fn image_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::new(ContentPart::image_bytes(media_type, data))
+    }
+
+    /// Construct a message part carrying an image URL.
+    pub fn image_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::new(ContentPart::image_url(media_type, url))
+    }
+
+    /// Construct a message part carrying inline audio bytes.
+    pub fn audio_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::new(ContentPart::audio_bytes(media_type, data))
+    }
+
+    /// Construct a message part carrying inline file bytes.
+    pub fn file_bytes(media_type: impl Into<String>, data: impl Into<Bytes>) -> Self {
+        Self::new(ContentPart::file_bytes(media_type, data))
+    }
+
+    /// Construct a message part carrying a file URL.
+    pub fn file_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::new(ContentPart::file_url(media_type, url))
+    }
+
+    /// Construct a message part carrying an inline PDF document (`application/pdf`).
+    pub fn pdf_bytes(data: impl Into<Bytes>) -> Self {
+        Self::new(ContentPart::pdf_bytes(data))
+    }
+
+    /// Construct a message part carrying a PDF document URL (`application/pdf`).
+    pub fn pdf_url(url: impl Into<String>) -> Self {
+        Self::new(ContentPart::pdf_url(url))
     }
 
     pub fn content(&self) -> &ContentPart {
@@ -354,7 +479,10 @@ fn content_allowed_for_role(role: MessageRole, content: &ContentPart) -> bool {
         MessageRole::System | MessageRole::Developer => {
             matches!(content, ContentPart::Text { .. })
         }
-        MessageRole::User => matches!(content, ContentPart::Text { .. } | ContentPart::Media(_)),
+        MessageRole::User => matches!(
+            content,
+            ContentPart::Text { .. } | ContentPart::Media(_) | ContentPart::ProviderOpaque(_)
+        ),
         MessageRole::Assistant => matches!(
             content,
             ContentPart::Text { .. }

@@ -1,5 +1,6 @@
 //! Structurally unauthenticated resource downloads with per-hop validation.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Read;
@@ -31,6 +32,28 @@ const DATA_URL_METADATA_BYTES: usize = 1024;
 const DECODE_CHECK_BYTES: usize = 64 * 1024;
 const ERROR_BODY_CAPTURE_BYTES: usize = 64 * 1024;
 const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+fn is_data_url(value: &str) -> bool {
+    value
+        .get(.."data:".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+}
+
+fn parses_as_data_url(value: &str) -> bool {
+    if value.len() > MAX_NETWORK_RESOURCE_URL_BYTES {
+        return is_data_url(value);
+    }
+    // The URL parser trims leading C0 controls and spaces and ignores tabs and newlines.
+    let mut bytes = value
+        .trim_start_matches(|ch| ch <= ' ')
+        .bytes()
+        .filter(|byte| !matches!(byte, b'\t' | b'\r' | b'\n'));
+    b"data:".iter().all(|expected| {
+        bytes
+            .next()
+            .is_some_and(|byte| byte.eq_ignore_ascii_case(expected))
+    })
+}
 
 /// Invalid resource URL. Raw URLs are intentionally absent from diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -97,9 +120,7 @@ impl ResourceUrl {
         ) {
             return Err(ResourceUrlError::Endpoint);
         }
-        let is_data = value
-            .get(.."data:".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"));
+        let is_data = is_data_url(value);
         let maximum = if is_data {
             MAX_DATA_RESOURCE_URL_BYTES
         } else {
@@ -152,11 +173,12 @@ impl fmt::Debug for ResourceUrl {
     }
 }
 
-/// Cancellation and deadline for one resource fetch.
+/// Cancellation, deadline, and byte limit for one resource fetch.
 #[derive(Clone, Default)]
 pub struct ResourceDownloadOptions {
     deadline: Option<Instant>,
     cancellation: Cancellation,
+    max_bytes: Option<usize>,
 }
 
 impl ResourceDownloadOptions {
@@ -169,6 +191,17 @@ impl ResourceDownloadOptions {
         self.cancellation = cancellation;
         self
     }
+
+    /// Lower the download byte limit for this call. Zero is treated as one byte.
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = Some(max_bytes.max(1));
+        self
+    }
+
+    /// Return the caller's byte ceiling, if set. The downloader's ceiling also applies.
+    pub fn max_bytes(&self) -> Option<usize> {
+        self.max_bytes
+    }
 }
 
 impl fmt::Debug for ResourceDownloadOptions {
@@ -177,6 +210,7 @@ impl fmt::Debug for ResourceDownloadOptions {
             .debug_struct("ResourceDownloadOptions")
             .field("deadline", &self.deadline)
             .field("cancellation", &self.cancellation)
+            .field("max_bytes", &self.max_bytes)
             .finish()
     }
 }
@@ -367,6 +401,16 @@ pub struct ResourceDownloader {
     download_timeout: Duration,
 }
 
+enum DownloadSource {
+    Validated(ResourceUrl),
+    Public(String),
+}
+
+fn parse_public_url(value: String) -> Result<ResourceUrl, Error> {
+    ResourceUrl::public(value)
+        .map_err(|error| Error::invalid_input("public resource URL is invalid").with_source(error))
+}
+
 impl ResourceDownloader {
     pub fn builder() -> ResourceDownloaderBuilder {
         ResourceDownloaderBuilder::new()
@@ -377,22 +421,70 @@ impl ResourceDownloader {
         resource: ResourceUrl,
         options: ResourceDownloadOptions,
     ) -> Result<DownloadedResource, Error> {
+        self.download_source(DownloadSource::Validated(resource), options)
+            .await
+    }
+
+    /// Download a public HTTPS or inline data URL. Cancellation and deadline
+    /// checks precede parsing. Inline URLs are parsed and decoded in admitted
+    /// blocking work.
+    pub async fn download_public_url(
+        &self,
+        raw_url: String,
+        options: ResourceDownloadOptions,
+    ) -> Result<DownloadedResource, Error> {
+        self.download_source(DownloadSource::Public(raw_url), options)
+            .await
+    }
+
+    async fn download_source(
+        &self,
+        source: DownloadSource,
+        options: ResourceDownloadOptions,
+    ) -> Result<DownloadedResource, Error> {
         let cancellation = options.cancellation.child();
-        let deadline =
+        let deadline = Some(
             effective_deadline(options.deadline, self.download_timeout).ok_or_else(|| {
                 Error::new(
                     ErrorKind::Configuration,
                     "resource download timeout cannot be represented on this platform",
                 )
-            })?;
-        let permits = self.acquire(&cancellation, Some(deadline)).await?;
-        if resource.url.scheme() == "data" {
-            return self
-                .decode_data_url(resource, permits, cancellation, Some(deadline))
-                .await;
+            })?,
+        );
+        ensure_download_active(&cancellation, deadline)?;
+        let permits = self.acquire(&cancellation, deadline).await?;
+        ensure_download_active(&cancellation, deadline)?;
+        let maximum = self
+            .limits
+            .max_response_bytes
+            .min(options.max_bytes().unwrap_or(usize::MAX));
+        let source = match source {
+            DownloadSource::Public(raw_url) if !parses_as_data_url(&raw_url) => {
+                DownloadSource::Validated(parse_public_url(raw_url)?)
+            }
+            source => source,
+        };
+        match source {
+            DownloadSource::Validated(resource) if resource.scheme() != "data" => {
+                let _permits = permits;
+                self.download_network(resource, &cancellation, deadline, maximum)
+                    .await
+            }
+            inline => {
+                DataDecodeTask::spawn(inline, maximum, permits, &cancellation, deadline)
+                    .finish(&cancellation, deadline)
+                    .await
+            }
         }
-        let _permits = permits;
-        let mut current = resource;
+    }
+
+    async fn download_network(
+        &self,
+        mut current: ResourceUrl,
+        cancellation: &Cancellation,
+        deadline: Option<Instant>,
+        maximum: usize,
+    ) -> Result<DownloadedResource, Error> {
         let mut visited = HashSet::new();
         for redirect_count in 0..=self.limits.max_redirects {
             if !visited.insert(current.url.as_str().to_owned()) {
@@ -419,8 +511,8 @@ impl ResourceDownloader {
             })?;
             let response = run_controlled(
                 client.get(current.url.clone()).send(),
-                &cancellation,
-                Some(deadline),
+                cancellation,
+                deadline,
             )
             .await?
             .map_err(transport_source_error)?;
@@ -477,18 +569,11 @@ impl ResourceDownloader {
                 continue;
             }
             if !response.status().is_success() {
-                let error = resource_status_error(
-                    response,
-                    &cancellation,
-                    Some(deadline),
-                    self.limits.max_response_bytes,
-                )
-                .await?;
+                let error =
+                    resource_status_error(response, cancellation, deadline, maximum).await?;
                 return Err(error);
             }
-            return self
-                .read_success(response, current, &cancellation, Some(deadline))
-                .await;
+            return Self::read_success(response, current, cancellation, deadline, maximum).await;
         }
         Err(Error::new(
             ErrorKind::Internal,
@@ -497,18 +582,18 @@ impl ResourceDownloader {
     }
 
     async fn read_success(
-        &self,
         response: reqwest::Response,
         final_url: ResourceUrl,
         cancellation: &Cancellation,
         deadline: Option<Instant>,
+        maximum: usize,
     ) -> Result<DownloadedResource, Error> {
         if let Some(length) = response
             .headers()
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
-            && length > self.limits.max_response_bytes as u64
+            && length > maximum as u64
         {
             return Err(response_limit_error(
                 response.status(),
@@ -528,11 +613,11 @@ impl ResourceDownloader {
         let mut stream = response.bytes_stream();
         while let Some(chunk) = run_controlled(stream.next(), cancellation, deadline).await? {
             let chunk = chunk.map_err(transport_source_error)?;
-            if body.len().saturating_add(chunk.len()) > self.limits.max_response_bytes {
+            if body.len().saturating_add(chunk.len()) > maximum {
                 return Err(response_limit_error(
                     status,
                     &headers,
-                    bounded_body_prefix(&body, Some(&chunk), self.limits.max_response_bytes),
+                    bounded_body_prefix(&body, Some(&chunk), maximum),
                     "resource body exceeds the configured limit",
                 ));
             }
@@ -546,24 +631,6 @@ impl ResourceDownloader {
             detected_media_type,
             provenance: ResourceProvenance::Network(final_url),
         })
-    }
-
-    async fn decode_data_url(
-        &self,
-        resource: ResourceUrl,
-        permits: ResourcePermits,
-        cancellation: Cancellation,
-        deadline: Option<Instant>,
-    ) -> Result<DownloadedResource, Error> {
-        DataDecodeTask::spawn(
-            resource,
-            self.limits.max_response_bytes,
-            permits,
-            &cancellation,
-            deadline,
-        )
-        .finish(&cancellation, deadline)
-        .await
     }
 
     async fn acquire(
@@ -632,7 +699,7 @@ struct DataDecodeTask {
 
 impl DataDecodeTask {
     fn spawn(
-        resource: ResourceUrl,
+        source: DownloadSource,
         maximum: usize,
         permits: ResourcePermits,
         parent_cancellation: &Cancellation,
@@ -642,6 +709,11 @@ impl DataDecodeTask {
         let decode_cancellation = cancellation.clone();
         let task = tokio::task::spawn_blocking(move || {
             let _permits = permits;
+            ensure_download_active(&decode_cancellation, deadline)?;
+            let resource = match source {
+                DownloadSource::Validated(resource) => resource,
+                DownloadSource::Public(raw_url) => parse_public_url(raw_url)?,
+            };
             decode_data_url_blocking(resource, maximum, &decode_cancellation, deadline)
         });
         Self {
@@ -715,19 +787,18 @@ fn decode_data_url_blocking(
     cancellation: &Cancellation,
     deadline: Option<Instant>,
 ) -> Result<DownloadedResource, Error> {
-    ensure_decode_active(cancellation, deadline)?;
+    ensure_download_active(cancellation, deadline)?;
     let source_bytes = resource.url.as_str().len();
     let value = resource.url.as_str();
-    let (metadata, payload) = value
+    let value = value
         .strip_prefix("data:")
-        .and_then(|value| value.split_once(','))
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "data URL is invalid"))?;
-    if metadata.len() > DATA_URL_METADATA_BYTES {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            "data URL metadata exceeds the configured limit",
-        ));
-    }
+    let separator = value
+        .bytes()
+        .take(DATA_URL_METADATA_BYTES + 1)
+        .position(|byte| byte == b',')
+        .ok_or_else(|| Error::invalid_input("data URL has invalid or oversized metadata"))?;
+    let (metadata, payload) = (&value[..separator], &value[separator + 1..]);
     let mut parts = metadata.split(';');
     let declared_media_type = parts
         .next()
@@ -737,12 +808,17 @@ fn decode_data_url_blocking(
     let data = if is_base64 {
         decode_base64_bounded(payload, maximum, cancellation, deadline)?
     } else {
-        percent_decode_bounded(payload, maximum, cancellation, deadline)?
+        percent_decode_bounded(payload, maximum, cancellation, deadline)?.into_owned()
     };
-    ensure_decode_active(cancellation, deadline)?;
     let data = Bytes::from(data);
-    let sha256 = Sha256::digest(&data).into();
+    let mut hash = Sha256::new();
+    for chunk in data.chunks(DECODE_CHECK_BYTES) {
+        ensure_download_active(cancellation, deadline)?;
+        hash.update(chunk);
+    }
+    let sha256 = hash.finalize().into();
     let detected_media_type = infer::get(&data).map(|kind| kind.mime_type().to_owned());
+    ensure_download_active(cancellation, deadline)?;
     Ok(DownloadedResource {
         data,
         declared_media_type,
@@ -764,24 +840,20 @@ fn decode_base64_bounded(
         .saturating_add(2)
         .saturating_div(3)
         .saturating_mul(4);
-    if payload.len() > maximum_encoded {
-        return Err(data_url_limit_error());
-    }
+    let encoded = percent_decode_bounded(payload, maximum_encoded, cancellation, deadline)?;
 
-    let estimated = payload
+    let estimated = encoded
         .len()
         .saturating_div(4)
         .saturating_mul(3)
         .saturating_add(3)
         .min(maximum);
     let mut output = Vec::with_capacity(estimated);
-    let mut decoder = DecoderReader::new(
-        payload.as_bytes(),
-        &base64::engine::general_purpose::STANDARD,
-    );
+    let mut decoder =
+        DecoderReader::new(encoded.as_ref(), &base64::engine::general_purpose::STANDARD);
     let mut buffer = [0_u8; DECODE_CHECK_BYTES];
     loop {
-        ensure_decode_active(cancellation, deadline)?;
+        ensure_download_active(cancellation, deadline)?;
         let remaining_with_overflow_probe = maximum
             .saturating_sub(output.len())
             .saturating_add(1)
@@ -809,22 +881,40 @@ fn data_url_limit_error() -> Error {
     )
 }
 
-fn percent_decode_bounded(
-    value: &str,
+fn percent_decode_bounded<'a>(
+    value: &'a str,
     maximum: usize,
     cancellation: &Cancellation,
     deadline: Option<Instant>,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Cow<'a, [u8]>, Error> {
     if value.len() > maximum.saturating_mul(3) {
         return Err(data_url_limit_error());
     }
     let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len().min(maximum));
     let mut index = 0;
+    for chunk in bytes.chunks(DECODE_CHECK_BYTES) {
+        ensure_download_active(cancellation, deadline)?;
+        if let Some(first_escape) = chunk.iter().position(|&byte| byte == b'%') {
+            index += first_escape;
+            break;
+        }
+        index += chunk.len();
+        if index > maximum {
+            return Err(data_url_limit_error());
+        }
+    }
+    if index == bytes.len() {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    if index >= maximum {
+        return Err(data_url_limit_error());
+    }
+    let mut output = Vec::with_capacity(bytes.len().min(maximum));
+    output.extend_from_slice(&bytes[..index]);
     let mut bytes_since_control_check = 0;
     while index < bytes.len() {
         if bytes_since_control_check >= DECODE_CHECK_BYTES {
-            ensure_decode_active(cancellation, deadline)?;
+            ensure_download_active(cancellation, deadline)?;
             bytes_since_control_check = 0;
         }
         if output.len() >= maximum {
@@ -850,10 +940,10 @@ fn percent_decode_bounded(
             bytes_since_control_check += 1;
         }
     }
-    Ok(output)
+    Ok(Cow::Owned(output))
 }
 
-fn ensure_decode_active(
+fn ensure_download_active(
     cancellation: &Cancellation,
     deadline: Option<Instant>,
 ) -> Result<(), Error> {
@@ -1009,6 +1099,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn data_url_base64_decodes_percent_escapes_and_rejects_malformed_ones() {
+        let downloader = ResourceDownloader::builder().build().unwrap();
+        let downloaded = downloader
+            .download(
+                ResourceUrl::public("data:application/octet-stream;base64,%2B%2F8%3D").unwrap(),
+                ResourceDownloadOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(downloaded.data().as_ref(), &[0xfb, 0xff]);
+
+        let error = downloader
+            .download(
+                ResourceUrl::public("data:application/octet-stream;base64,%ZZ8%3D").unwrap(),
+                ResourceDownloadOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(!format!("{error:?}").contains("%ZZ"));
+    }
+
+    #[tokio::test]
+    async fn per_call_byte_limit_bounds_raw_and_validated_inline_downloads() {
+        let downloader = ResourceDownloader::builder()
+            .with_limits(TransportLimits {
+                max_response_bytes: 4,
+                ..TransportLimits::default()
+            })
+            .build()
+            .unwrap();
+        let encoded = " \tDA\nTA:application/octet-stream;base64,%2B%2F8%3D";
+        let options = ResourceDownloadOptions::default().with_max_bytes(2);
+        assert_eq!(options.max_bytes(), Some(2));
+        let resource = downloader
+            .download_public_url(encoded.into(), options.clone())
+            .await
+            .unwrap();
+        assert_eq!(resource.data().as_ref(), &[0xfb, 0xff]);
+
+        let one_byte = options.clone().with_max_bytes(0);
+        assert_eq!(one_byte.max_bytes(), Some(1));
+        let error = downloader
+            .download(ResourceUrl::public(encoded).unwrap(), one_byte)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+        let error = downloader
+            .download_public_url("data:text/plain,%41%42%43".into(), options.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+        let error = downloader
+            .download_public_url("data:text/plain,12345".into(), options.with_max_bytes(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+    }
+
+    #[tokio::test]
+    async fn raw_download_checks_cancellation_and_deadline_before_parsing() {
+        let downloader = ResourceDownloader::builder().build().unwrap();
+        let malformed = "data:text/plain,x#invalid-fragment".to_owned();
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        for (options, kind) in [
+            (
+                ResourceDownloadOptions::default().with_cancellation(cancellation),
+                ErrorKind::Cancelled,
+            ),
+            (
+                ResourceDownloadOptions::default().with_deadline(Instant::now()),
+                ErrorKind::Timeout,
+            ),
+            (ResourceDownloadOptions::default(), ErrorKind::InvalidInput),
+        ] {
+            let error = downloader
+                .download_public_url(malformed.clone(), options)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
+    }
+
+    #[tokio::test]
     async fn data_url_debug_and_errors_do_not_expose_payload_canaries() {
         let downloader = ResourceDownloader::builder().build().unwrap();
         let downloaded = downloader
@@ -1114,8 +1289,8 @@ mod tests {
             let cancellation = first_cancellation.clone();
             async move {
                 downloader
-                    .download(
-                        ResourceUrl::public("data:text/plain,first").unwrap(),
+                    .download_public_url(
+                        "data:text/plain,first#invalid-fragment".to_owned(),
                         ResourceDownloadOptions::default().with_cancellation(cancellation),
                     )
                     .await
@@ -1139,8 +1314,8 @@ mod tests {
         wait_for_available_permits(&downloader.admission, 0).await;
 
         let queue_error = downloader
-            .download(
-                ResourceUrl::public("data:text/plain,third").unwrap(),
+            .download_public_url(
+                "data:text/plain,third#invalid-fragment".to_owned(),
                 ResourceDownloadOptions::default(),
             )
             .await
