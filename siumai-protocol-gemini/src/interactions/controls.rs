@@ -151,5 +151,12 @@ pub fn validate_hosted_tools(tools: &[InteractionHostedTool]) -> Result<(), Erro
             InteractionHostedTool::CodeExecution {} | InteractionHostedTool::UrlContext {} => {}
         }
     }
+    if kinds.contains("file_search")
+        && (kinds.contains("google_search") || kinds.contains("url_context"))
+    {
+        return Err(Error::invalid_input(
+            "Gemini Interactions File Search cannot be combined with Google Search or URL Context",
+        ));
+    }
     Ok(())
 }

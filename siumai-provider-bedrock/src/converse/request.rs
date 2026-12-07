@@ -6,11 +6,12 @@ use siumai_core::{
     ToolChoice, ToolSpec,
 };
 
-use crate::BedrockConverseOptions;
 use crate::annotations::{cache_point, validate_cache_points};
 use crate::endpoint::is_managed_prompt;
 use crate::http::json_len;
-use crate::models::base_model;
+use crate::models::{base_model, is_known_non_anthropic};
+use crate::options::normalized_key;
+use crate::{BedrockConverseOptions, BedrockReasoningConfig};
 
 use super::{
     media::{InlineMedia, image_format, plan_document, plan_image},
@@ -127,6 +128,30 @@ pub(super) fn encode(
     }
     let model = base_model(model_id);
     let mut additional = options.additional_model_request_fields;
+    if is_known_non_anthropic(model) {
+        if !options.anthropic_beta.is_empty()
+            || additional
+                .keys()
+                .any(|key| normalized_key(key) == "anthropicbeta")
+        {
+            return Err(Error::unsupported(
+                "anthropic_beta requires an Anthropic model on Bedrock",
+            ));
+        }
+        if matches!(
+            options.reasoning,
+            Some(
+                BedrockReasoningConfig::Adaptive
+                    | BedrockReasoningConfig::Effort(_)
+                    | BedrockReasoningConfig::Disabled
+                    | BedrockReasoningConfig::BudgetTokens(_)
+            )
+        ) {
+            return Err(Error::unsupported(
+                "Claude reasoning options require an Anthropic model on Bedrock",
+            ));
+        }
+    }
     if !options.anthropic_beta.is_empty() {
         additional.insert("anthropic_beta".into(), json!(options.anthropic_beta));
     }

@@ -101,25 +101,7 @@ pub(crate) fn rerank_model_arn(
     };
     let model = model.as_str();
     if model.starts_with("arn:") {
-        let fields = model.splitn(6, ':').collect::<Vec<_>>();
-        let [
-            "arn",
-            partition,
-            "bedrock" | "sagemaker",
-            region,
-            account,
-            resource,
-        ] = fields[..]
-        else {
-            return Err(invalid_arn());
-        };
-        if !(partition == "aws" || partition.strip_prefix("aws-").is_some_and(valid_arn_label))
-            || !valid_arn_label(region)
-            || region.len() > 20
-            || (!account.is_empty()
-                && (account.len() != 12 || !account.bytes().all(|byte| byte.is_ascii_digit())))
-            || !resource.split('/').all(valid_rerank_model_id)
-        {
+        if !valid_rerank_model_arn(model) {
             return Err(invalid_arn());
         }
         return Ok(model.to_owned());
@@ -141,10 +123,64 @@ pub(crate) fn rerank_model_arn(
         _ => "aws",
     };
     let arn = format!("arn:{partition}:bedrock:{region}::foundation-model/{model}");
-    if arn.len() > 2048 || region.len() > 20 {
+    if !valid_rerank_model_arn(&arn) {
         return Err(invalid_arn());
     }
     Ok(arn)
+}
+
+fn valid_rerank_model_arn(arn: &str) -> bool {
+    if arn.len() > 2048 {
+        return false;
+    }
+    let mut fields = arn.splitn(6, ':');
+    let (Some("arn"), Some(partition), Some(service), Some(region), Some(account), Some(resource)) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return false;
+    };
+    let account_present = account.len() == 12 && account.bytes().all(|byte| byte.is_ascii_digit());
+    let Some((kind, id)) = resource.split_once('/') else {
+        return false;
+    };
+    if !(partition == "aws" || partition.strip_prefix("aws-").is_some_and(valid_arn_label))
+        || region.len() > 20
+        || validate_region(region).is_err()
+        || (!account.is_empty() && !account_present)
+    {
+        return false;
+    }
+    match (service, kind) {
+        ("bedrock", "foundation-model") => account.is_empty() && valid_rerank_model_id(id),
+        (
+            "bedrock",
+            "inference-profile"
+            | "application-inference-profile"
+            | "provisioned-model"
+            | "custom-model-deployment"
+            | "imported-model"
+            | "marketplace-model-endpoint",
+        ) => account_present && valid_rerank_model_id(id),
+        ("bedrock", "custom-model") => {
+            account_present
+                && id.split_once('/').is_some_and(|(model, name)| {
+                    valid_rerank_model_id(model) && valid_rerank_model_id(name)
+                })
+        }
+        ("sagemaker", "endpoint") => {
+            account_present
+                && id.len() <= 63
+                && id.split('-').all(|segment| {
+                    !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+        }
+        _ => false,
+    }
 }
 
 fn valid_arn_label(label: &str) -> bool {
@@ -158,15 +194,29 @@ fn valid_rerank_model_id(value: &str) -> bool {
     let mut segments = value.split(':');
     segments.next().is_some_and(|name| {
         (1..=126).contains(&name.len())
-            && name.bytes().any(|byte| byte.is_ascii_alphanumeric())
-            && name.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+            && name.split('.').all(|segment| {
+                valid_arn_label(segment)
+                    && segment
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    && segment
+                        .as_bytes()
+                        .last()
+                        .is_some_and(u8::is_ascii_alphanumeric)
             })
-    }) && segments
-        .by_ref()
-        .take(2)
-        .all(|segment| segment.len() <= 63 && valid_arn_label(segment))
-        && segments.next().is_none()
+    }) && segments.by_ref().take(2).all(|segment| {
+        segment.len() <= 63
+            && valid_arn_label(segment)
+            && segment
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && segment
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+    }) && segments.next().is_none()
 }
 
 pub(crate) fn bedrock_arn(value: &str) -> Option<(&str, &str, &str)> {

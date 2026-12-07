@@ -1,9 +1,8 @@
-# Amazon Bedrock Runtime for Siumai
+# Amazon Bedrock for Siumai
 
-`siumai-provider-bedrock` implements Amazon Bedrock Runtime over Siumai's HTTP transport.
-The provider ID is `amazon-bedrock` and the platform ID is `aws`. Model handles use the
-`bedrock-converse` protocol with the `converse` mode or the `bedrock-invoke` protocol
-with the `invoke` mode.
+`siumai-provider-bedrock` implements Amazon Bedrock Runtime and Agent Runtime over Siumai's HTTP
+transport. The provider ID is `amazon-bedrock` and the platform ID is `aws`. Model handles expose
+Converse, InvokeModel, and [Rerank].
 
 ```rust,no_run
 use siumai_core::{CallOptions, LanguageModel, LanguageRequest, Message};
@@ -18,8 +17,10 @@ async fn example() -> Result<Option<String>, Box<dyn std::error::Error>> {
 }
 ```
 
-`BedrockProvider` shares one configured transport across inexpensive clones and model
-handles. Construction, registration, and model lookup are synchronous and network-free.
+`BedrockProvider` clones and model handles share the provider configuration. With official SigV4
+configuration, Converse and InvokeModel share the `bedrock-runtime` transport, and Rerank uses a
+separate `bedrock-agent-runtime` transport. Construction, registration, and model lookup are
+synchronous and network-free.
 `language`, `embedding`, and `image` accept model IDs, inference profiles, and ARNs. The
 `models` constants are dated examples. The caller selects the region, model, and profile.
 
@@ -75,7 +76,7 @@ with `OpaqueProviderItem::data()`. The item's default `Debug` redacts the payloa
 The portable reasoning control maps to verified Claude adaptive-thinking and Nova 2 Lite
 controls for those models. Explicit `BedrockReasoningConfig` variants choose a native
 reasoning format, including Claude manual budgets. When both are supplied they must agree.
-For Claude Sonnet 5.5 and Opus 5.5, the typed reasoning control supports adaptive thinking.
+Claude Sonnet 5.5, Opus 5.5, Fable 5.2, and Mythos 5.2 use adaptive thinking in this typed control.
 `BedrockConverseOptions::nova_top_k` sets top-k sampling for supported Nova v1 models.
 Visible reasoning is available in the response. Replay uses the signed or redacted opaque
 block and requires matching provider scopes and model IDs. For conversation history, use
@@ -111,6 +112,13 @@ cacheWriteInputTokens`, adding the reported cache counts. Omitted cache counts s
 unknown. `total_tokens` is normalized input plus `outputTokens` when both base buckets are
 reported. Otherwise Siumai preserves a reported `totalTokens` if available. The API combines
 reasoning and visible output tokens, so their individual counts remain unknown.
+
+## Rerank
+
+With SigV4 credentials, `provider.rerank(models::AMAZON_RERANK_1_0)` binds a model for `POST /rerank`
+on the regional Agent Runtime endpoint. `RerankModel::rerank` follows continuation tokens within
+one call deadline, up to 32 pages. Use `BedrockRerankModel::rerank_page` and bind
+`BedrockRerankOptions::next_token` for explicit single-page calls. [Rerank]
 
 ## InvokeModel
 
@@ -155,6 +163,7 @@ independent test package. Run it from the workspace root with the configured Car
 cargo test --manifest-path siumai-provider-bedrock/tests/structured-repair/Cargo.toml --test structured_repair
 ```
 
+[Rerank]: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html
 [Converse]: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
 [ConverseStream]: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html
 [prompt caching]: https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html

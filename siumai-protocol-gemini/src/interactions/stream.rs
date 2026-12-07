@@ -235,6 +235,9 @@ impl InteractionsStreamDecoder {
                 ContentPart::ProviderOpaque(item) => {
                     events.push(LanguageStreamEvent::ProviderOpaque(item.clone()));
                 }
+                ContentPart::Citation(citation) => {
+                    events.push(LanguageStreamEvent::Citation(citation.clone()));
+                }
                 _ => {}
             }
         }
@@ -1131,6 +1134,49 @@ fn merge_model_output_delta(content: &mut Vec<Value>, delta: Value) -> Result<()
         .filter(|value| valid_bounded_text(value, 128))
         .ok_or_else(|| Error::protocol_violation("Gemini model-output delta has an invalid type"))?
         .to_string();
+    if kind == "text_annotation_delta" {
+        let mut fields = match delta {
+            Value::Object(fields) => fields,
+            _ => {
+                return Err(Error::protocol_violation(
+                    "Gemini text annotation delta was not an object",
+                ));
+            }
+        };
+        let mut incoming = match (fields.remove("annotations"), fields.remove("annotation")) {
+            (Some(Value::Array(items)), None) => items,
+            (None, Some(item @ Value::Object(_))) => vec![item],
+            _ => {
+                return Err(Error::protocol_violation(
+                    "Gemini text annotation delta omitted its annotations",
+                ));
+            }
+        };
+        let target = content
+            .iter_mut()
+            .rev()
+            .find_map(|block| {
+                let fields = block.as_object_mut()?;
+                (fields.get("type").and_then(Value::as_str) == Some("text")).then_some(fields)
+            })
+            .ok_or_else(|| {
+                Error::protocol_violation("Gemini text annotation delta had no text target")
+            })?;
+        let annotations = target
+            .entry("annotations")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let annotations = annotations.as_array_mut().ok_or_else(|| {
+            Error::protocol_violation("Gemini text annotations were not an array")
+        })?;
+        if annotations.len().saturating_add(incoming.len()) > MAX_STREAM_CONTENT_PARTS {
+            return Err(Error::new(
+                ErrorKind::ResponseLimit,
+                "Gemini text annotations exceeded the stream limit",
+            ));
+        }
+        annotations.append(&mut incoming);
+        return Ok(());
+    }
     if let Some(last) = content.last_mut()
         && last.get("type").and_then(Value::as_str) == Some(kind.as_str())
     {

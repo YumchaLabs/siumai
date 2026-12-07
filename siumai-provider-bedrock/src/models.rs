@@ -31,6 +31,26 @@ pub const COHERE_RERANK_3_5: &str = "cohere.rerank-v3-5:0";
 pub const AMAZON_NOVA_CANVAS: &str = "amazon.nova-canvas-v1:0";
 pub const AMAZON_TITAN_IMAGE_GENERATOR_V2: &str = "amazon.titan-image-generator-v2:0";
 
+pub(crate) fn is_known_non_anthropic(model: &str) -> bool {
+    matches!(
+        model,
+        AMAZON_NOVA_PRO
+            | AMAZON_NOVA_LITE
+            | AMAZON_NOVA_MICRO
+            | AMAZON_NOVA_2_LITE
+            | "amazon.nova-premier-v1:0"
+            | AMAZON_TITAN_EMBED_TEXT_V1
+            | AMAZON_TITAN_EMBED_TEXT_V2
+            | COHERE_EMBED_ENGLISH_V3
+            | COHERE_EMBED_MULTILINGUAL_V3
+            | COHERE_EMBED_V4
+            | AMAZON_RERANK_1_0
+            | COHERE_RERANK_3_5
+            | AMAZON_NOVA_CANVAS
+            | AMAZON_TITAN_IMAGE_GENERATOR_V2
+    )
+}
+
 /// Identify the model portion of a documented model ARN or inference profile.
 pub(crate) fn base_model(id: &str) -> &str {
     let id = if id.starts_with("arn:") {
