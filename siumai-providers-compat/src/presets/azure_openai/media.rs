@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use siumai_core::{
-    CallOptions, Error, ImageModel, ImageRequest, ImageResponse, Model, ModelDescriptor,
+    CallOptions, Error, ErrorKind, ImageModel, ImageRequest, ImageResponse, Model, ModelDescriptor,
     ModelFamily, ModelId, ModelOperation, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse,
     TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse,
 };
@@ -189,14 +189,33 @@ impl SpeechModel for AzureOpenAiSpeechModel {
                 )
                 .await?;
             let (_, headers, body) = response.into_parts();
-            let media_type = headers
-                .get(&http::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(';').next())
-                .map(str::trim)
-                .filter(|value| value.starts_with("audio/"))
-                .unwrap_or_else(|| format.media_type());
-            let mut decoded = speech::decode_speech_response(body, self.model_id(), media_type)?;
+            let media_type = match headers.get(&http::header::CONTENT_TYPE) {
+                None => format.media_type().to_owned(),
+                Some(value) => {
+                    let essence = value
+                        .to_str()
+                        .ok()
+                        .map(super::super::native::mime_essence)
+                        .map(str::to_ascii_lowercase);
+                    match essence.as_deref() {
+                        Some("application/octet-stream") => format.media_type().to_owned(),
+                        Some(value)
+                            if value
+                                .strip_prefix("audio/")
+                                .is_some_and(|subtype| !subtype.is_empty()) =>
+                        {
+                            value.to_owned()
+                        }
+                        _ => {
+                            return Err(Error::new(
+                                ErrorKind::Protocol,
+                                "Azure OpenAI speech returned a non-audio Content-Type",
+                            ));
+                        }
+                    }
+                }
+            };
+            let mut decoded = speech::decode_speech_response(body, self.model_id(), &media_type)?;
             decoded.metadata.request_id = response_request_id(&headers);
             Ok::<_, Error>(decoded)
         }

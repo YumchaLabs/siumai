@@ -285,6 +285,119 @@ mod openrouter {
         );
         assert!(server.received_requests().await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn validates_the_final_fallback_list_and_routing_budget() {
+        let server = MockServer::start().await;
+        let model = model(&server);
+        let fallbacks = OpenRouterOptions {
+            models: vec!["one".into(), "two".into(), "three".into()],
+            ..Default::default()
+        };
+        let invalid = [
+            CallOptions::default()
+                .with_provider_options_for(&model, &fallbacks)
+                .unwrap(),
+            CallOptions::default()
+                .with_raw_provider_options_for(
+                    &model,
+                    json!({"models":["future-model","one","two","three"]}),
+                )
+                .unwrap(),
+            CallOptions::default()
+                .with_raw_provider_options_for(&model, json!({"models":["future-model",5]}))
+                .unwrap(),
+            CallOptions::default()
+                .with_raw_provider_options_for(&model, json!({"user":"x".repeat(257)}))
+                .unwrap(),
+            CallOptions::default()
+                .with_raw_provider_options_for(
+                    &model,
+                    json!({"provider":{
+                        "order": vec!["x".repeat(200); 50], "ignore": vec!["y".repeat(200); 50]
+                    }}),
+                )
+                .unwrap(),
+        ];
+        for call in invalid {
+            assert_eq!(
+                model.generate(request(), call).await.unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        for options in [
+            OpenRouterOptions {
+                user: Some("x".repeat(257)),
+                ..Default::default()
+            },
+            OpenRouterOptions {
+                provider: Some(OpenRouterProviderPreferences {
+                    order: vec!["x".repeat(257)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            OpenRouterOptions {
+                provider: Some(OpenRouterProviderPreferences {
+                    quantizations: vec![OpenRouterQuantization::Fp16; 13],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            OpenRouterOptions {
+                provider: Some(OpenRouterProviderPreferences {
+                    only: vec!["x".into(); 129],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            OpenRouterOptions {
+                provider: Some(OpenRouterProviderPreferences {
+                    order: vec!["x".repeat(200); 50],
+                    ignore: vec!["y".repeat(200); 50],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                CallOptions::default()
+                    .with_provider_options_for(&model, &options)
+                    .is_err()
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        post(
+            "/api/v1/chat/completions",
+            "authorization",
+            &format!("Bearer {KEY}"),
+        )
+        .and(body_json(
+            json!({"model":"future-model","models":["future-model","one","two"],
+                "messages":[{"role":"user","content":"hello"}],"stream":false}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_response()))
+        .expect(3)
+        .mount(&server)
+        .await;
+        for models in [
+            vec!["one".into(), "two".into()],
+            vec!["one".into(), "future-model".into(), "two".into()],
+        ] {
+            let typed = OpenRouterOptions {
+                models,
+                ..Default::default()
+            };
+            let call = CallOptions::default()
+                .with_provider_options_for(&model, &typed)
+                .unwrap();
+            model.generate(request(), call).await.unwrap();
+        }
+        let raw = CallOptions::default()
+            .with_raw_provider_options_for(&model, json!({"models":["future-model","one","two"]}))
+            .unwrap();
+        model.generate(request(), raw).await.unwrap();
+    }
 }
 
 #[cfg(feature = "azure-openai")]
@@ -620,6 +733,42 @@ mod azure {
         assert_eq!(error.kind(), ErrorKind::LimitExceeded);
         assert!(server.received_requests().await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn speech_requires_audio_or_an_unspecified_binary_content_type() {
+        let server = MockServer::start().await;
+        let model = provider(&server, "").speech_model("future-model").unwrap();
+        for (content_type, expected) in [
+            ("application/json", None),
+            ("text/html", None),
+            ("application/octet-stream", Some("audio/mpeg")),
+            ("Audio/Wav; codec=pcm", Some("audio/wav")),
+        ] {
+            post("/openai/v1/audio/speech", "api-key", KEY)
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(b"fixture".to_vec(), content_type),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let response = model
+                .synthesize(
+                    SpeechRequest::new("hello")
+                        .unwrap()
+                        .with_voice("alloy")
+                        .unwrap(),
+                    CallOptions::default(),
+                )
+                .await;
+            if let Some(expected) = expected {
+                assert_eq!(response.unwrap().media_type, expected);
+            } else {
+                assert_eq!(response.unwrap_err().kind(), ErrorKind::Protocol);
+            }
+            server.verify().await;
+            server.reset().await;
+        }
+    }
 }
 
 #[cfg(feature = "mistral")]
@@ -834,6 +983,108 @@ mod mistral {
     }
 
     #[tokio::test]
+    async fn quantized_embeddings_require_exact_in_range_json_integers() {
+        let server = MockServer::start().await;
+        let model = provider(&server).embedding_model("future-embed").unwrap();
+        for (dtype, number) in [
+            (MistralEmbeddingDtype::Int8, "127.000001"),
+            (MistralEmbeddingDtype::Int8, "127.0"),
+            (MistralEmbeddingDtype::Int8, "128"),
+            (MistralEmbeddingDtype::Binary, "-129"),
+            (MistralEmbeddingDtype::Uint8, "-1"),
+            (MistralEmbeddingDtype::Ubinary, "256"),
+        ] {
+            post("/v1/embeddings", "authorization", &format!("Bearer {KEY}"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    format!(r#"{{"data":[{{"index":0,"embedding":[{number}]}}]}}"#),
+                    "application/json",
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let call = CallOptions::default()
+                .with_provider_options_for(
+                    &model,
+                    &MistralEmbeddingOptions {
+                        output_dtype: Some(dtype),
+                    },
+                )
+                .unwrap();
+            let request = EmbeddingRequest::single("text")
+                .unwrap()
+                .with_dimensions(1)
+                .unwrap();
+            assert_eq!(
+                model.embed(request, call).await.unwrap_err().kind(),
+                ErrorKind::ProtocolViolation,
+                "{dtype:?} {number}"
+            );
+            server.verify().await;
+            server.reset().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn transcription_accepts_explicit_language_and_preserves_mime_parameters() {
+        let server = MockServer::start().await;
+        post(
+            "/v1/audio/transcriptions",
+            "authorization",
+            &format!("Bearer {KEY}"),
+        )
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"text":"hello","language":"en"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        let model = provider(&server)
+            .transcription_model("future-voxtral")
+            .unwrap();
+        let input = TranscriptionRequest::new(
+            b"fixture".to_vec(),
+            "audio/webm;codecs=opus;profile=CaseSensitive",
+        )
+        .unwrap()
+        .with_language("en")
+        .unwrap();
+        let response = model
+            .transcribe(input, CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.language.as_deref(), Some("en"));
+        let requests = server.received_requests().await.unwrap();
+        let body = std::str::from_utf8(&requests[0].body).unwrap();
+        assert!(body.contains("name=\"file\"; filename=\"audio.webm\""));
+        assert!(body.contains("audio/webm;codecs=opus;profile=CaseSensitive"));
+        assert_form_field(body, "language", "en");
+        assert!(!body.contains("name=\"timestamp_granularities\""));
+    }
+
+    #[tokio::test]
+    async fn transcription_rejects_explicit_language_with_timestamps_before_upload() {
+        let server = MockServer::start().await;
+        let model = provider(&server)
+            .transcription_model("future-voxtral")
+            .unwrap();
+        let call = CallOptions::default()
+            .with_provider_options_for(
+                &model,
+                &MistralTranscriptionOptions {
+                    segment_timestamps: Some(true),
+                },
+            )
+            .unwrap();
+        let input = TranscriptionRequest::new(b"fixture".to_vec(), "audio/mpeg")
+            .unwrap()
+            .with_language("en")
+            .unwrap();
+        let error = model.transcribe(input, call).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn transcription_uploads_audio_and_decodes_timed_segments() {
         let server = MockServer::start().await;
         post(
@@ -873,8 +1124,6 @@ mod mistral {
             .unwrap();
         let input = TranscriptionRequest::new(b"transcription fixture".to_vec(), "audio/mpeg")
             .unwrap()
-            .with_language("en")
-            .unwrap()
             .with_prompt("Northwind")
             .unwrap();
         let output = model.transcribe(input, call).await.unwrap();
@@ -901,7 +1150,7 @@ mod mistral {
         assert!(body.contains("name=\"file\"; filename=\"audio.mp3\""));
         assert!(body.contains("transcription fixture"));
         assert_form_field(body, "model", "future-voxtral");
-        assert_form_field(body, "language", "en");
+        assert!(!body.contains("name=\"language\""));
         assert_form_field(body, "context_bias", "Northwind");
         assert_form_field(body, "timestamp_granularities", "segment");
     }
@@ -1079,6 +1328,126 @@ mod perplexity {
         assert_eq!(response.id(), Some("sonar-stream"));
         assert_eq!(response.usage().total_tokens_opt(), Some(5));
         assert_citations(response);
+    }
+
+    #[tokio::test]
+    async fn sonar_citation_validation_is_shared_by_buffered_and_terminal_responses() {
+        let server = MockServer::start().await;
+        let model = model(&server);
+        let assert_sanitized = |response: &LanguageResponse| {
+            let [ContentPart::Text { .. }, ContentPart::Citation(citation)] = response.content()
+            else {
+                panic!("expected one citation")
+            };
+            assert_eq!(citation.source_id, "2");
+            assert_eq!(citation.url.as_deref(), Some(SOURCE));
+            assert!(citation.title.is_none());
+            assert_eq!(
+                response.provider_metadata()["perplexity"]["search_results"][0]["title"],
+                "A\nB"
+            );
+        };
+        for (urls, title, expected) in [
+            (json!([null, SOURCE]), "A\nB".to_owned(), None),
+            (
+                json!(vec![SOURCE; 64]),
+                "x".repeat(3000),
+                Some(ErrorKind::ResponseLimit),
+            ),
+            (
+                json!(vec![SOURCE; 129]),
+                String::new(),
+                Some(ErrorKind::ResponseLimit),
+            ),
+            (
+                json!([SOURCE]),
+                "x".repeat(4097),
+                Some(ErrorKind::ResponseLimit),
+            ),
+            (
+                json!([format!("{SOURCE}/{}", "x".repeat(2048))]),
+                String::new(),
+                Some(ErrorKind::ResponseLimit),
+            ),
+            (
+                json!(["ftp://example.org/file"]),
+                String::new(),
+                Some(ErrorKind::Protocol),
+            ),
+            (
+                json!(["https://user:pass@example.org/file"]),
+                String::new(),
+                Some(ErrorKind::Protocol),
+            ),
+            (
+                json!(["https://@example.org/file"]),
+                String::new(),
+                Some(ErrorKind::Protocol),
+            ),
+            (
+                json!(["https:///file"]),
+                String::new(),
+                Some(ErrorKind::Protocol),
+            ),
+        ] {
+            let results = json!([{"url":SOURCE,"title":title}]);
+            let mut completion = chat_response();
+            completion["citations"] = urls.clone();
+            completion["search_results"] = results.clone();
+            let chunk = json!({"model":"future-model","citations":urls,"search_results":results,
+                "choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":"stop"}]});
+            let auth = format!("Bearer {KEY}");
+            post("/v1/sonar", "authorization", &auth)
+                .and(wiremock::matchers::body_partial_json(
+                    json!({"stream":false}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(completion))
+                .expect(1)
+                .mount(&server)
+                .await;
+            post("/v1/sonar", "authorization", &auth)
+                .and(wiremock::matchers::body_partial_json(
+                    json!({"stream":true}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    "text/event-stream",
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let buffered = model.generate(request(), CallOptions::default()).await;
+            let events = model
+                .stream(request(), CallOptions::default())
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.terminal().is_some())
+                    .count(),
+                1
+            );
+            if let Some(kind) = expected {
+                assert_eq!(buffered.unwrap_err().kind(), kind);
+                assert!(
+                    matches!(events.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. })) if error.kind() == kind),
+                    "{events:?}"
+                );
+            } else {
+                assert_sanitized(&buffered.unwrap());
+                let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+                    events.last()
+                else {
+                    panic!("expected a completed Sonar stream")
+                };
+                assert_sanitized(response);
+            }
+            server.verify().await;
+            server.reset().await;
+        }
     }
 
     #[tokio::test]

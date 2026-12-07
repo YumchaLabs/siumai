@@ -213,9 +213,16 @@ pub(super) fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
     headers.diagnostics().request_id().map(str::to_owned)
 }
 
+pub(super) fn mime_essence(media_type: &str) -> &str {
+    media_type
+        .split_once(';')
+        .map_or(media_type, |(essence, _)| essence)
+        .trim()
+}
+
 pub(super) fn audio_file(request: &TranscriptionRequest) -> Result<MultipartPart, Error> {
-    let media_type = request.media_type().trim().to_ascii_lowercase();
-    let filename = match media_type.as_str() {
+    let media_type = request.media_type().trim();
+    let filename = match mime_essence(media_type).to_ascii_lowercase().as_str() {
         "audio/wav" | "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => "audio.wav",
         "audio/mpeg" | "audio/mp3" => "audio.mp3",
         "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "audio.m4a",
@@ -227,7 +234,7 @@ pub(super) fn audio_file(request: &TranscriptionRequest) -> Result<MultipartPart
         "audio/opus" => "audio.opus",
         _ => "audio",
     };
-    let content_type = HeaderValue::from_str(&media_type).map_err(|source| {
+    let content_type = HeaderValue::from_str(media_type).map_err(|source| {
         Error::invalid_input("audio file media type is invalid").with_source(source)
     })?;
     MultipartPart::file("file", filename, content_type, request.audio().clone())

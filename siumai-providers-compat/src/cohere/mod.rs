@@ -6,6 +6,7 @@
 //! Chat-specific controls live in [`provider_options::CohereChatOptions`].
 
 mod chat;
+mod chat_limits;
 mod chat_stream;
 mod chat_wire;
 mod model;

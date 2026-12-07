@@ -2,19 +2,25 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 use siumai_core::{
-    Citation, ContentPart, Error, LanguageRequest, LanguageResponse, LanguageStreamDecoder,
-    LanguageStreamEvent, ModelId, ProviderOptionError, ProviderScope, ResponseDiagnostics,
-    StreamTerminal,
+    Citation, ContentPart, Error, ErrorKind, LanguageRequest, LanguageResponse,
+    LanguageStreamDecoder, LanguageStreamEvent, ModelId, ProviderOptionError, ProviderScope,
+    ResponseDiagnostics, StreamTerminal,
 };
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsDialect, ChatCompletionsStreamDecoder, decode_response,
 };
 use siumai_transport::{RequestHeaders, ResponseHeaders};
+use url::Url;
 
 use crate::extension::v1::{ChatCodecPolicy, CompatibleStreamDecoder, PreparedChatCall};
 
 use super::super::chat::{apply_raw_chat_options, decode_options, encode_options};
 use super::options::{PerplexityOptions, validate_effort};
+
+const MAX_CITATIONS: usize = 128;
+const MAX_CITATION_URL_BYTES: usize = 2048;
+const MAX_CITATION_TITLE_BYTES: usize = 4096;
+const MAX_CITATION_BYTES: usize = 128 * 1024;
 
 pub(super) struct PerplexityChatCodec;
 
@@ -62,7 +68,8 @@ impl ChatCodecPolicy for PerplexityChatCodec {
         body: &[u8],
         dialect: &ChatCompletionsDialect,
     ) -> Result<LanguageResponse, Error> {
-        annotate_response(decode_response(scope, model, body, dialect)?)
+        let response = decode_response(scope, model, body, dialect)?;
+        Ok(annotate_response(&response)?.unwrap_or(response))
     }
 
     fn stream_decoder(
@@ -103,17 +110,28 @@ fn annotate_terminal(
     mut events: Vec<LanguageStreamEvent>,
 ) -> Result<Vec<LanguageStreamEvent>, Error> {
     for event in &mut events {
-        if let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = event {
-            **response = annotate_response(response.as_ref().clone())?;
+        if let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = event
+            && let Some(annotated) = annotate_response(response)?
+        {
+            **response = annotated;
         }
     }
     Ok(events)
 }
 
-fn annotate_response(response: LanguageResponse) -> Result<LanguageResponse, Error> {
+fn annotate_response(response: &LanguageResponse) -> Result<Option<LanguageResponse>, Error> {
     let Some(extensions) = response.provider_metadata().get("openai") else {
-        return Ok(response);
+        return Ok(None);
     };
+    let citations = extensions.get("citations").and_then(Value::as_array);
+    let results = extensions.get("search_results").and_then(Value::as_array);
+    if citations.is_none() && results.is_none() {
+        return Ok(None);
+    }
+    let parts = project_citations(
+        citations.map_or(&[], Vec::as_slice),
+        results.map_or(&[], Vec::as_slice),
+    )?;
     let sonar = ["citations", "search_results"]
         .into_iter()
         .filter_map(|key| {
@@ -123,37 +141,8 @@ fn annotate_response(response: LanguageResponse) -> Result<LanguageResponse, Err
                 .map(|value| (key.to_owned(), value.clone()))
         })
         .collect::<Map<_, _>>();
-    if sonar.is_empty() {
-        return Ok(response);
-    }
-    let citations = sonar.get("citations").and_then(Value::as_array);
-    let results = sonar.get("search_results").and_then(Value::as_array);
-    let titles = results
-        .into_iter()
-        .flatten()
-        .filter_map(|result| Some((result.get("url")?.as_str()?, result.get("title")?.as_str()?)))
-        .collect::<BTreeMap<_, _>>();
-    let parts = citations
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(index, citation)| {
-            let url = citation.as_str().filter(|url| !url.is_empty())?;
-            Some(ContentPart::Citation(Citation {
-                source_id: (index + 1).to_string(),
-                title: titles.get(url).map(|title| (*title).to_owned()),
-                url: Some(url.to_owned()),
-                start: None,
-                end: None,
-                provider: BTreeMap::new(),
-            }))
-        })
-        .collect::<Vec<_>>();
     let mut metadata = response.provider_metadata().clone();
     metadata.insert("perplexity".to_owned(), Value::Object(sonar));
-    if parts.is_empty() {
-        return Ok(response.with_provider_metadata(metadata));
-    }
     let mut content = response.content().to_vec();
     content.extend(parts);
     let mut annotated = LanguageResponse::new(
@@ -173,5 +162,89 @@ fn annotate_response(response: LanguageResponse) -> Result<LanguageResponse, Err
     if let Some(model) = response.model() {
         annotated = annotated.with_model(model.clone());
     }
-    Ok(annotated)
+    Ok(Some(annotated))
+}
+
+fn project_citations(urls: &[Value], results: &[Value]) -> Result<Vec<ContentPart>, Error> {
+    if urls.len() > MAX_CITATIONS {
+        return Err(citation_limit());
+    }
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let titles = results
+        .iter()
+        .filter_map(|result| Some((result.get("url")?.as_str()?, result.get("title")?.as_str()?)))
+        .collect::<BTreeMap<_, _>>();
+    let mut bytes = 0usize;
+    let mut validated = Vec::new();
+    for (index, url) in urls.iter().enumerate() {
+        let Some(url) = url.as_str().filter(|url| !url.is_empty()) else {
+            continue;
+        };
+        let title = titles.get(url).copied();
+        if url.len() > MAX_CITATION_URL_BYTES
+            || title.is_some_and(|title| title.len() > MAX_CITATION_TITLE_BYTES)
+        {
+            return Err(citation_limit());
+        }
+        if !valid_citation_url(url) {
+            return Err(Error::new(
+                ErrorKind::Protocol,
+                "Perplexity returned an invalid citation URL",
+            ));
+        }
+        let title = title.filter(|title| !title.chars().any(char::is_control));
+        // Include the ID and fixed fields of each projected item as well as its strings.
+        bytes = bytes.saturating_add(128 + url.len() + title.map_or(0, str::len));
+        if bytes > MAX_CITATION_BYTES {
+            return Err(citation_limit());
+        }
+        validated.push((index + 1, url, title));
+    }
+    Ok(validated
+        .into_iter()
+        .map(|(index, url, title)| {
+            ContentPart::Citation(Citation {
+                source_id: index.to_string(),
+                title: title.map(str::to_owned),
+                url: Some(url.to_owned()),
+                start: None,
+                end: None,
+                provider: BTreeMap::new(),
+            })
+        })
+        .collect())
+}
+
+fn valid_citation_url(raw: &str) -> bool {
+    let Some((_, authority_and_path)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = authority_and_path
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // The URL parser may normalize empty userinfo or repair missing slashes.
+    if authority.is_empty()
+        || authority.contains('@')
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return false;
+    }
+    Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn citation_limit() -> Error {
+    Error::new(
+        ErrorKind::ResponseLimit,
+        "Perplexity citations exceed their count or byte limit",
+    )
 }

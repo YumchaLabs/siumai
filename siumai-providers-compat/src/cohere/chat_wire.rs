@@ -3,14 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use siumai_core::{
-    Citation, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
-    LanguageRequest, LanguageResponse, LanguageTermination, MediaData, MessageRole, ModelId,
-    PartialLanguageOutput, PartialLanguageOutputPart, ReasoningEffort, ToolCall, ToolChoice,
-    ToolOutcome, Usage, UsageValue,
+    Citation, ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
+    LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageTermination, MediaData,
+    MessageRole, ModelId, PartialLanguageOutput, PartialLanguageOutputPart, ReasoningEffort,
+    ToolCall, ToolChoice, ToolOutcome, Usage, UsageValue,
 };
 
+use super::chat_limits::{
+    CitationBudget, JsonBudget, MAX_SCHEMA_DEPTH, validate_output_schema, validate_tool_plan,
+};
 use super::provider_options::{
     CohereChatOptions, CohereResponseFormat, CohereThinking, CohereToolPlan,
 };
@@ -27,6 +30,13 @@ pub(super) fn encode_request(
         request.tools.clear();
         request.tool_choice = None;
         options.strict_tools = None;
+    }
+    for message in &mut request.messages {
+        if message.role() == MessageRole::Assistant {
+            message
+                .content_mut()
+                .retain(|part| !matches!(part.content(), ContentPart::Citation(_)));
+        }
     }
     request
         .validate()
@@ -103,14 +113,15 @@ pub(super) fn encode_request(
             "Cohere Chat strict_tools requires tool declarations",
         ));
     }
-    if let Some(output) = &request.structured_output {
+    if let Some(output) = request.structured_output.take() {
         if output.schema.get("type").and_then(Value::as_str) != Some("object") {
             return Err(unsupported(
                 "Cohere Chat structured output requires an object schema",
             ));
         }
+        validate_output_schema(&output.schema).map_err(invalid)?;
         let format = CohereResponseFormat::JsonObject {
-            json_schema: Some(output.schema.clone()),
+            json_schema: Some(output.schema),
         };
         if options
             .response_format
@@ -143,7 +154,18 @@ pub(super) fn encode_request(
     insert_optional(&mut body, "presence_penalty", options.presence_penalty);
     insert_optional(&mut body, "thinking", thinking);
     insert_optional(&mut body, "safety_mode", options.safety_mode);
-    insert_optional(&mut body, "response_format", options.response_format);
+    if let Some(format) = options.response_format {
+        body["response_format"] = match format {
+            CohereResponseFormat::Text => json!({"type": "text"}),
+            CohereResponseFormat::JsonObject { json_schema } => {
+                let mut format = json!({"type": "json_object"});
+                if let Some(schema) = json_schema {
+                    format["json_schema"] = schema;
+                }
+                format
+            }
+        };
+    }
     if has_documents {
         insert_optional(&mut body, "documents", options.documents);
     }
@@ -167,14 +189,57 @@ fn validate_strict_tools(request: &LanguageRequest) -> Result<(), Error> {
                 "Cohere strict_tools requires an object schema with a required parameter for each tool",
             ));
         }
-        fields += schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .map_or(0, serde_json::Map::len);
-        if fields > 200 {
-            return Err(invalid(
-                "Cohere strict_tools allows at most 200 fields across all tools",
-            ));
+        count_strict_fields(schema, MAX_SCHEMA_DEPTH, &mut fields)?;
+        JsonBudget::new(usize::MAX)
+            .charge_value(schema, MAX_SCHEMA_DEPTH)
+            .map_err(invalid)?;
+    }
+    Ok(())
+}
+
+fn count_strict_fields(schema: &Value, depth: usize, fields: &mut usize) -> Result<(), Error> {
+    let child_depth = depth
+        .checked_sub(1)
+        .ok_or_else(|| invalid("Cohere strict_tools schema exceeds its nesting limit"))?;
+    let Some(schema) = schema.as_object() else {
+        return Ok(());
+    };
+    for (keyword, value) in schema {
+        match keyword.as_str() {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
+            | "dependencies" => {
+                if let Some(schemas) = value.as_object() {
+                    if keyword == "properties" {
+                        *fields = fields.saturating_add(schemas.len());
+                        if *fields > 200 {
+                            return Err(invalid(
+                                "Cohere strict_tools allows at most 200 fields across all tools",
+                            ));
+                        }
+                    }
+                    for child in schemas.values() {
+                        count_strict_fields(child, child_depth, fields)?;
+                    }
+                }
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if value.is_array() => {
+                for child in value.as_array().into_iter().flatten() {
+                    count_strict_fields(child, child_depth, fields)?;
+                }
+            }
+            "items"
+            | "additionalItems"
+            | "additionalProperties"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "contains"
+            | "propertyNames"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contentSchema" => count_strict_fields(value, child_depth, fields)?,
+            _ => {}
         }
     }
     Ok(())
@@ -251,6 +316,7 @@ fn encode_messages(request: &LanguageRequest) -> Result<Vec<Value>, Error> {
                     content.push(json!({"type": "image_url", "image_url": {"url": url}}));
                 }
                 ContentPart::ToolCall(call) => {
+                    validate_historical_tool_owner(call.owner())?;
                     let arguments =
                         serde_json::to_string(call.arguments()).map_err(json_encode_error)?;
                     calls.push(json!({"id": call.id(), "type": "function", "function": {"name": call.name(), "arguments": arguments}}));
@@ -302,7 +368,12 @@ fn encode_messages(request: &LanguageRequest) -> Result<Vec<Value>, Error> {
                     assistant["tool_calls"] = json!(calls);
                 }
                 if let Some(plan) = plan {
-                    assistant["tool_plan"] = json!(plan.tool_plan);
+                    if assistant.get("tool_calls").is_none() {
+                        return Err(invalid(
+                            "Cohere tool_plan requires tool calls on the same assistant message",
+                        ));
+                    }
+                    assistant["tool_plan"] = Value::String(plan.tool_plan);
                 }
                 messages.push(assistant);
             }
@@ -314,6 +385,15 @@ fn encode_messages(request: &LanguageRequest) -> Result<Vec<Value>, Error> {
         }
     }
     Ok(messages)
+}
+
+pub(super) fn validate_historical_tool_owner(owner: &ExecutionOwner) -> Result<(), Error> {
+    if !matches!(owner, ExecutionOwner::Local) {
+        return Err(unsupported(
+            "Cohere Chat can only replay local function calls",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -417,22 +497,63 @@ pub(super) struct WireCitation {
 }
 
 impl WireCitation {
-    pub(super) fn into_citations(self) -> Vec<Citation> {
-        let mut sources = self.sources.unwrap_or_default();
+    pub(super) fn into_citations(
+        mut self,
+        budget: &mut CitationBudget,
+    ) -> Result<Vec<Citation>, Error> {
+        let mut sources = self.sources.take().unwrap_or_default();
+        budget.reserve_sources(sources.len().max(1))?;
         if sources.is_empty() {
             sources.push(Value::Null);
         }
-        sources.into_iter().map(|source| {
-            let document = source.get("document").or_else(|| source.get("tool_output"));
-            let title = document.and_then(|doc| doc.get("title")).and_then(Value::as_str).map(str::to_owned);
-            let url = document.and_then(|doc| doc.get("url")).and_then(Value::as_str).map(str::to_owned);
-            let source_id = source.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-            let provider = BTreeMap::from([("cohere".to_owned(), json!({
-                "source": source, "text": self.text, "content_index": self.content_index, "type": self.kind
-            }))]);
-            Citation { source_id, title, url, start: self.start, end: self.end, provider }
-        }).collect()
+        for (index, source) in sources.iter().enumerate() {
+            let (id, title, url) = citation_source_fields(source);
+            let text = if index == 0 {
+                self.text.as_deref()
+            } else {
+                None
+            };
+            budget.reserve_bytes(source, [Some(id), title, url, text, self.kind.as_deref()])?;
+        }
+        Ok(sources
+            .into_iter()
+            .map(|source| {
+                let (id, title, url) = citation_source_fields(&source);
+                let source_id = id.to_owned();
+                let title = title.map(str::to_owned);
+                let url = url.map(str::to_owned);
+                let metadata = Map::from_iter([
+                    ("source".to_owned(), source),
+                    (
+                        "text".to_owned(),
+                        self.text.take().map_or(Value::Null, Value::String),
+                    ),
+                    ("content_index".to_owned(), json!(self.content_index)),
+                    ("type".to_owned(), json!(self.kind)),
+                ]);
+                Citation {
+                    source_id,
+                    title,
+                    url,
+                    start: self.start,
+                    end: self.end,
+                    provider: BTreeMap::from([("cohere".to_owned(), Value::Object(metadata))]),
+                }
+            })
+            .collect())
     }
+}
+
+fn citation_source_fields(source: &Value) -> (&str, Option<&str>, Option<&str>) {
+    let document = source.get("document").or_else(|| source.get("tool_output"));
+    let title = document
+        .and_then(|doc| doc.get("title"))
+        .and_then(Value::as_str);
+    let url = document
+        .and_then(|doc| doc.get("url"))
+        .and_then(Value::as_str);
+    let id = source.get("id").and_then(Value::as_str).unwrap_or_default();
+    (id, title, url)
 }
 
 pub(super) fn decode_response(body: &[u8], model: &ModelId) -> Result<LanguageResponse, Error> {
@@ -441,6 +562,10 @@ pub(super) fn decode_response(body: &[u8], model: &ModelId) -> Result<LanguageRe
         return Err(protocol(
             "Cohere Chat returned an invalid assistant message or response ID",
         ));
+    }
+    if let Some(plan) = &response.message.tool_plan {
+        validate_tool_plan(plan.len())
+            .map_err(|reason| Error::new(ErrorKind::ResponseLimit, reason))?;
     }
     let usage = decode_usage(response.usage.as_ref());
     let mut content: Vec<ContentPart> = response
@@ -480,10 +605,11 @@ pub(super) fn decode_response(body: &[u8], model: &ModelId) -> Result<LanguageRe
         }
         content.push(ContentPart::ToolCall(call));
     }
+    let mut citation_budget = CitationBudget::default();
     for citation in response.message.citations.unwrap_or_default() {
         content.extend(
             citation
-                .into_citations()
+                .into_citations(&mut citation_budget)?
                 .into_iter()
                 .map(ContentPart::Citation),
         );

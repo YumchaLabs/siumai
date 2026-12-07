@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use siumai_core::stream::established_stream;
 use siumai_core::{
     CallOptions, Error, ErrorKind, LanguageCallError, LanguageModel, LanguageRequest,
@@ -129,33 +130,53 @@ impl LanguageModel for CohereLanguageModel {
         if !response.status().is_success() {
             return Err(with_context(stream_status_error(response).await));
         }
-        let (status, headers, mut body) = response.into_parts();
+        let (status, headers, body) = response.into_parts();
         let diagnostics = headers.diagnostics().with_status(status.as_u16());
-        let mut decoder = ChatStreamDecoder::new(self.model_id().clone(), diagnostics);
-        let mut framing = SseDecoder::new(self.runtime.transport.limits());
-        let descriptor = self.descriptor.clone();
-        Ok(established_stream(cancellation, move |_| {
-            async_stream::try_stream! {
-                let with_context = |error| contextualize(error, ModelOperation::Stream, &descriptor);
-                while let Some(chunk) = body.next().await {
-                    let chunk = chunk.map_err(with_context)?;
-                    for frame in framing.push(&chunk).map_err(sse_error).map_err(with_context)? {
-                        let events = decoder.decode(&frame).map_err(with_context)?;
-                        for event in events {
+        Ok(decode_chat_stream(
+            body,
+            SseDecoder::new(self.runtime.transport.limits()),
+            ChatStreamDecoder::new(self.model_id().clone(), diagnostics),
+            self.descriptor.clone(),
+            cancellation,
+        ))
+    }
+}
+
+fn decode_chat_stream(
+    mut body: impl Stream<Item = Result<Bytes, Error>> + Send + Unpin + 'static,
+    mut framing: SseDecoder,
+    mut decoder: ChatStreamDecoder,
+    descriptor: ModelDescriptor,
+    cancellation: siumai_core::Cancellation,
+) -> LanguageStream {
+    established_stream(cancellation, move |_| {
+        async_stream::try_stream! {
+            let with_context = |error| contextualize(error, ModelOperation::Stream, &descriptor);
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk.map_err(with_context)?;
+                // The framer reports errors for the whole supplied slice. Feed one line at a
+                // time so a dispatched message-end settles before any trailing data is read.
+                for line in chunk.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
+                    for frame in framing.push(line).map_err(sse_error).map_err(with_context)? {
+                        for event in decoder.decode(&frame).map_err(with_context)? {
                             let event = match event {
                                 LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => LanguageStreamEvent::Terminal(StreamTerminal::Failed { error: with_context(error), partial }),
                                 event => event,
                             };
                             yield event;
                         }
-                        if decoder.terminal_seen() { return; }
+                        if decoder.terminal_seen() {
+                            return;
+                        }
                     }
                 }
-                framing.finish().map_err(sse_error).map_err(with_context)?;
-                for event in decoder.finish().map_err(with_context)? { yield event; }
             }
-        }))
-    }
+            framing.finish().map_err(sse_error).map_err(with_context)?;
+            for event in decoder.finish().map_err(with_context)? {
+                yield event;
+            }
+        }
+    })
 }
 
 fn sse_error(source: SseFrameError) -> Error {
@@ -185,4 +206,53 @@ async fn stream_status_error(response: TransportStreamResponse) -> Error {
         }
     }
     provider_status_error_parts(status, &headers, &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siumai_transport::TransportLimits;
+
+    #[tokio::test]
+    async fn terminal_settlement_is_invariant_to_chunk_boundaries() {
+        let model = super::super::CohereProvider::builder("offline-key")
+            .build()
+            .unwrap()
+            .language("future-command")
+            .unwrap();
+        let terminal = b"data: {\"type\":\"message-start\"}\r\n\r\ndata: {\"type\":\"message-end\",\"delta\":{\"finish_reason\":\"COMPLETE\"}}\r\n\r\n";
+        let bytes = [terminal.as_slice(), b"data: \xff\n\n"].concat();
+        for split in [
+            0,
+            1,
+            terminal.len() - 1,
+            terminal.len(),
+            terminal.len() + 2,
+            bytes.len(),
+        ] {
+            let chunks = [
+                Bytes::copy_from_slice(&bytes[..split]),
+                Bytes::copy_from_slice(&bytes[split..]),
+            ];
+            let events = decode_chat_stream(
+                futures_util::stream::iter(chunks.into_iter().map(Ok)),
+                SseDecoder::new(&TransportLimits::default()),
+                ChatStreamDecoder::new(model.model_id().clone(), Default::default()),
+                model.descriptor().clone(),
+                Default::default(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        LanguageStreamEvent::Started { .. },
+                        LanguageStreamEvent::Terminal(StreamTerminal::Completed { .. })
+                    ]
+                ),
+                "split at {split}: {events:?}"
+            );
+        }
+    }
 }

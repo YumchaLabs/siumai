@@ -130,17 +130,17 @@ struct EmbeddingRequestWire<'a> {
 }
 
 #[derive(Deserialize)]
-struct EmbeddingResponseWire {
+struct EmbeddingResponseWire<T> {
     id: Option<String>,
     model: Option<String>,
-    data: Vec<EmbeddingItem>,
+    data: Vec<EmbeddingItem<T>>,
     usage: Option<EmbeddingUsage>,
 }
 
 #[derive(Deserialize)]
-struct EmbeddingItem {
+struct EmbeddingItem<T> {
     index: usize,
-    embedding: Vec<f32>,
+    embedding: Vec<T>,
 }
 
 #[derive(Default, Deserialize)]
@@ -156,9 +156,39 @@ fn decode_embedding(
     model: &ModelId,
     dtype: Option<MistralEmbeddingDtype>,
 ) -> Result<EmbeddingResponse, Error> {
-    let wire: EmbeddingResponseWire =
+    use MistralEmbeddingDtype::{Binary, Float, Int8, Ubinary, Uint8};
+    match dtype {
+        None | Some(Float) => decode_embedding_as::<f32>(response, request, model, Ok),
+        Some(Int8) => decode_embedding_as::<i8>(response, request, model, |vector| {
+            Ok(vector.into_iter().map(f32::from).collect())
+        }),
+        Some(Uint8) => decode_embedding_as::<u8>(response, request, model, |vector| {
+            Ok(vector.into_iter().map(f32::from).collect())
+        }),
+        Some(Binary) => decode_embedding_as::<i8>(response, request, model, |vector| {
+            decode_packed_vector(
+                vector.into_iter().map(|byte| (byte as i16 + 128) as u8),
+                request.dimensions(),
+            )
+        }),
+        Some(Ubinary) => decode_embedding_as::<u8>(response, request, model, |vector| {
+            decode_packed_vector(vector.into_iter(), request.dimensions())
+        }),
+    }
+}
+
+fn decode_embedding_as<T: serde::de::DeserializeOwned>(
+    response: DirectResponse<'_>,
+    request: &EmbeddingRequest,
+    model: &ModelId,
+    decode_vector: impl Fn(Vec<T>) -> Result<Vec<f32>, Error>,
+) -> Result<EmbeddingResponse, Error> {
+    let wire: EmbeddingResponseWire<T> =
         serde_json::from_slice(response.body()).map_err(|source| {
-            Error::protocol_violation("Mistral returned invalid embedding JSON").with_source(source)
+            Error::protocol_violation(
+                "Mistral returned invalid embedding JSON for the selected dtype",
+            )
+            .with_source(source)
         })?;
     let mut ordered = vec![None; request.inputs().len()];
     for item in wire.data {
@@ -170,7 +200,7 @@ fn decode_embedding(
                 "Mistral returned a duplicate embedding index",
             ));
         }
-        *slot = Some(decode_vector(item.embedding, request.dimensions(), dtype)?);
+        *slot = Some(decode_vector(item.embedding)?);
     }
     let embeddings = ordered
         .into_iter()
@@ -195,44 +225,23 @@ fn decode_embedding(
     Ok(response)
 }
 
-fn decode_vector(
-    vector: Vec<f32>,
+fn decode_packed_vector(
+    bytes: impl ExactSizeIterator<Item = u8>,
     dimensions: Option<NonZeroU32>,
-    dtype: Option<MistralEmbeddingDtype>,
 ) -> Result<Vec<f32>, Error> {
-    use MistralEmbeddingDtype::{Binary, Int8, Ubinary, Uint8};
-    let range = match dtype {
-        Some(Binary | Int8) => -128.0..=127.0,
-        Some(Ubinary | Uint8) => 0.0..=255.0,
-        _ => return Ok(vector),
-    };
-    if vector
-        .iter()
-        .any(|value| !range.contains(value) || value.fract() != 0.0)
-    {
-        return Err(Error::protocol_violation(
-            "Mistral returned values outside the selected embedding dtype",
-        ));
-    }
-    if !dtype.is_some_and(MistralEmbeddingDtype::packed) {
-        return Ok(vector);
-    }
     let dimensions = dimensions
         .ok_or_else(|| {
             Error::invalid_input("Mistral packed embeddings require an explicit output dimension")
         })?
         .get() as usize;
-    if vector.len() != dimensions.div_ceil(8) {
+    if bytes.len() != dimensions.div_ceil(8) {
         return Err(Error::protocol_violation(
             "Mistral returned an invalid packed embedding length",
         ));
     }
-    // Binary uses offset-binary int8 codes. Both representations store the first dimension in the high bit.
-    let offset = if dtype == Some(Binary) { 128 } else { 0 };
-    Ok(vector
-        .into_iter()
+    // Both representations store the first dimension in the high bit.
+    Ok(bytes
         .flat_map(|byte| {
-            let byte = (byte as i16 + offset) as u8;
             (0..8)
                 .rev()
                 .map(move |bit| if byte & (1 << bit) == 0 { -1.0 } else { 1.0 })

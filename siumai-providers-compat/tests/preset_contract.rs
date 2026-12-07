@@ -258,6 +258,70 @@ fn azure_legacy_deployment_is_checked_by_direct_and_registration_factories() {
 
 #[cfg(feature = "azure-openai")]
 #[test]
+fn azure_speech_lookup_and_registration_agree_on_api_version_support() {
+    use siumai_core::{Model, ModelFamily, ModelId, ModelLookupError};
+    use siumai_providers_compat::AzureOpenAiProvider;
+
+    let id = ModelId::new("speech-prod").unwrap();
+    for (suffix, supported) in [
+        ("/openai/v1", true),
+        (
+            "/openai/deployments/speech-prod?api-version=2025-04-01-preview",
+            true,
+        ),
+        ("/openai/deployments/speech-prod", false),
+        (
+            "/openai/deployments/speech-prod?api-version=2024-10-21",
+            false,
+        ),
+        (
+            "/openai/deployments/speech-prod?api-version=2024-06-01",
+            false,
+        ),
+        (
+            "/openai/deployments/speech-prod?api-version=2023-05-15",
+            false,
+        ),
+        (
+            "/openai/deployments/speech-prod?api-version=2099-01-01-preview",
+            false,
+        ),
+    ] {
+        let provider = AzureOpenAiProvider::builder()
+            .with_endpoint(format!("https://resource.openai.azure.com{suffix}"))
+            .with_api_key("offline-test-key")
+            .build()
+            .unwrap();
+        let registration = provider.registration();
+        assert_eq!(
+            registration
+                .families()
+                .any(|family| family == ModelFamily::Speech),
+            supported,
+            "{suffix}"
+        );
+        let direct = provider.speech_model(id.as_str());
+        let routed = registration.speech_model(id.clone());
+        if supported {
+            assert_eq!(direct.unwrap().descriptor(), routed.unwrap().descriptor());
+        } else {
+            let unsupported = |error| {
+                matches!(
+                    error,
+                    ModelLookupError::UnsupportedFamily {
+                        family: ModelFamily::Speech,
+                        ..
+                    }
+                )
+            };
+            assert!(direct.err().is_some_and(unsupported), "{suffix}");
+            assert!(routed.err().is_some_and(unsupported), "{suffix}");
+        }
+    }
+}
+
+#[cfg(feature = "azure-openai")]
+#[test]
 fn azure_rejects_malformed_or_unsafe_encoded_deployment_names() {
     use siumai_providers_compat::{AzureOpenAiProvider, PresetConfigError};
 

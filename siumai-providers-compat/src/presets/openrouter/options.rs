@@ -17,6 +17,14 @@ use super::super::chat::{
 };
 use super::tool_suppression_error;
 
+const MAX_MODELS: usize = 3;
+const MAX_MODEL_BYTES: usize = 2048;
+const MAX_USER_BYTES: usize = 256;
+const MAX_PROVIDER_SLUG_BYTES: usize = 256;
+const MAX_PROVIDER_LIST_ENTRIES: usize = 128;
+const MAX_QUANTIZATIONS: usize = 12;
+const MAX_ROUTING_BYTES: usize = 16 * 1024;
+
 /// Per-call OpenRouter options. Bind these to a model with `CallOptions::with_provider_options_for`.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -26,7 +34,7 @@ pub struct OpenRouterOptions {
     /// Use `middle-out` to request the context compression plugin.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub transforms: Vec<String>,
-    /// Ordered model IDs for server-side fallback from the selected model.
+    /// Ordered model IDs for server-side fallback, including the selected model in the three-model limit.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
     /// Legacy `fallback` or `sort` alias for the provider sort partition.
@@ -185,28 +193,13 @@ impl TypedProviderOptions for OpenRouterOptions {
                 "expected a single middle-out transform",
             ));
         }
-        if self.models.iter().any(|model| ModelId::new(model).is_err()) {
-            return Err(invalid_option(
-                "models",
-                "each fallback must be a valid model ID",
-            ));
-        }
+        self.validate_routing(None)?;
         let partition = match self.route.as_deref() {
             None => None,
             Some("fallback") => Some(OpenRouterSortPartition::Model),
             Some("sort") => Some(OpenRouterSortPartition::None),
             Some(_) => return Err(invalid_option("route", "expected fallback or sort")),
         };
-        if self
-            .user
-            .as_deref()
-            .is_some_and(|user| !valid_option_text(user))
-        {
-            return Err(invalid_option(
-                "user",
-                "expected a nonempty identifier without control characters",
-            ));
-        }
         if let Some(provider) = &self.provider {
             provider.validate(partition)?;
         }
@@ -223,20 +216,157 @@ impl TypedProviderOptions for OpenRouterOptions {
     }
 }
 
-impl OpenRouterProviderPreferences {
-    fn validate(&self, route: Option<OpenRouterSortPartition>) -> Result<(), ProviderOptionError> {
-        for (path, slugs) in [
-            ("provider.order", &self.order),
-            ("provider.only", &self.only),
-            ("provider.ignore", &self.ignore),
-        ] {
-            if slugs.iter().any(|slug| !valid_option_text(slug)) {
-                return Err(invalid_option(
+impl OpenRouterOptions {
+    fn validate_routing(&self, primary: Option<&str>) -> Result<(), ProviderOptionError> {
+        let mut budget = RoutingBudget(MAX_ROUTING_BYTES);
+        let prepend =
+            primary.filter(|primary| self.models.first().is_some_and(|first| first != primary));
+        let fallbacks = self
+            .models
+            .iter()
+            .map(String::as_str)
+            .filter(|id| Some(*id) != prepend);
+        budget.list(
+            "models",
+            MAX_MODELS,
+            MAX_MODEL_BYTES,
+            prepend.into_iter().chain(fallbacks).map(Some),
+        )?;
+        if let Some(user) = &self.user {
+            budget.text("user", MAX_USER_BYTES, Some(user))?;
+        }
+        if let Some(provider) = &self.provider {
+            for (path, slugs) in [
+                ("provider.order", &provider.order),
+                ("provider.only", &provider.only),
+                ("provider.ignore", &provider.ignore),
+            ] {
+                budget.list(
                     path,
-                    "each provider slug must be nonempty and trimmed",
+                    MAX_PROVIDER_LIST_ENTRIES,
+                    MAX_PROVIDER_SLUG_BYTES,
+                    slugs.iter().map(|value| Some(value.as_str())),
+                )?;
+            }
+            if provider.quantizations.len() > MAX_QUANTIZATIONS {
+                return Err(invalid_option(
+                    "provider.quantizations",
+                    "too many quantizations",
                 ));
             }
+            // The longest quantization name is seven bytes.
+            budget.charge("provider.quantizations", provider.quantizations.len() * 7)?;
         }
+        if let Some(route) = &self.route {
+            budget.text("route", 8, Some(route))?;
+        }
+        budget.list(
+            "transforms",
+            1,
+            10,
+            self.transforms.iter().map(|value| Some(value.as_str())),
+        )?;
+        Ok(())
+    }
+}
+
+struct RoutingBudget(usize);
+
+impl RoutingBudget {
+    fn charge(&mut self, path: &'static str, bytes: usize) -> Result<(), ProviderOptionError> {
+        self.0 = self
+            .0
+            .checked_sub(bytes)
+            .ok_or_else(|| invalid_option(path, "routing options exceed the total byte limit"))?;
+        Ok(())
+    }
+
+    fn text(
+        &mut self,
+        path: &'static str,
+        max_bytes: usize,
+        value: Option<&str>,
+    ) -> Result<(), ProviderOptionError> {
+        let value = value
+            .filter(|value| value.len() <= max_bytes && valid_option_text(value))
+            .ok_or_else(|| {
+                invalid_option(
+                    path,
+                    "expected a bounded, nonempty identifier without control characters",
+                )
+            })?;
+        self.charge(path, value.len())
+    }
+
+    fn list<'a>(
+        &mut self,
+        path: &'static str,
+        max_count: usize,
+        max_bytes: usize,
+        values: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> Result<(), ProviderOptionError> {
+        for (index, value) in values.into_iter().enumerate() {
+            if index >= max_count {
+                return Err(invalid_option(path, "routing list exceeds its entry limit"));
+            }
+            self.text(path, max_bytes, value)?;
+        }
+        Ok(())
+    }
+
+    fn json_list(
+        &mut self,
+        path: &'static str,
+        max_count: usize,
+        max_bytes: usize,
+        value: Option<&Value>,
+    ) -> Result<(), ProviderOptionError> {
+        if let Some(value) = value.filter(|value| !value.is_null()) {
+            let list = value
+                .as_array()
+                .ok_or_else(|| invalid_option(path, "expected an array"))?;
+            self.list(path, max_count, max_bytes, list.iter().map(Value::as_str))?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_raw_routing(body: &Value, raw: &Map<String, Value>) -> Result<(), ProviderOptionError> {
+    let effective = |field| raw.get(field).or_else(|| body.get(field));
+    let mut budget = RoutingBudget(MAX_ROUTING_BYTES);
+    budget.json_list("models", MAX_MODELS, MAX_MODEL_BYTES, effective("models"))?;
+    if let Some(user) = effective("user").filter(|value| !value.is_null()) {
+        budget.text("user", MAX_USER_BYTES, user.as_str())?;
+    }
+    if let Some(provider) = effective("provider") {
+        for (path, field) in [
+            ("provider.order", "order"),
+            ("provider.only", "only"),
+            ("provider.ignore", "ignore"),
+        ] {
+            budget.json_list(
+                path,
+                MAX_PROVIDER_LIST_ENTRIES,
+                MAX_PROVIDER_SLUG_BYTES,
+                provider.get(field),
+            )?;
+        }
+        budget.json_list(
+            "provider.quantizations",
+            MAX_QUANTIZATIONS,
+            7,
+            provider.get("quantizations"),
+        )?;
+    }
+    if let Some(route) = effective("route").filter(|value| !value.is_null()) {
+        budget.text("route", 8, route.as_str())?;
+    }
+    budget.json_list("transforms", 1, 10, effective("transforms"))?;
+    Ok(())
+}
+
+impl OpenRouterProviderPreferences {
+    fn validate(&self, route: Option<OpenRouterSortPartition>) -> Result<(), ProviderOptionError> {
         if let Some(OpenRouterProviderSort::Partitioned {
             partition: Some(partition),
             ..
@@ -287,7 +417,16 @@ impl ChatCodecPolicy for OpenRouterChatCodec {
         dialect: ChatCompletionsDialect,
         extra: BTreeMap<String, Value>,
     ) -> Result<PreparedChatCall, Error> {
-        let options = decode_options::<OpenRouterOptions>(extra)?;
+        let mut options = decode_options::<OpenRouterOptions>(extra)?;
+        options
+            .validate_routing(Some(model.as_str()))
+            .map_err(|source| {
+                Error::invalid_input("OpenRouter routing options are invalid").with_source(source)
+            })?;
+        if !options.models.is_empty() && options.models[0] != model.as_str() {
+            options.models.retain(|id| id != model.as_str());
+            options.models.insert(0, model.as_str().to_owned());
+        }
         let mut extra = encode_options(&options)?;
         if let Some(prices) = extra
             .get_mut("provider")
@@ -303,18 +442,6 @@ impl ChatCodecPolicy for OpenRouterChatCodec {
         }
         if let Some(include) = extra.remove("include_usage") {
             extra.insert("usage".to_owned(), json!({"include": include}));
-        }
-        if !options.models.is_empty() && options.models[0] != model.as_str() {
-            let fallbacks = std::iter::once(model.as_str())
-                .chain(
-                    options
-                        .models
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|id| *id != model.as_str()),
-                )
-                .collect::<Vec<_>>();
-            extra.insert("models".to_owned(), json!(fallbacks));
         }
         if let Some(reasoning) = &options.reasoning
             && (reasoning.effort.is_some()
@@ -356,6 +483,9 @@ impl ChatCodecPolicy for OpenRouterChatCodec {
                 "models",
                 "raw fallbacks must begin with the selected model ID",
             ));
+        }
+        if let Some(raw) = raw {
+            validate_raw_routing(body, raw)?;
         }
         apply_raw_chat_options(body, raw)?;
         if tools_disabled {

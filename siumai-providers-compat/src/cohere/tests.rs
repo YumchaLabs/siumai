@@ -1156,3 +1156,371 @@ async fn native_chat_sse_eof_and_provider_error_retain_partial_output() {
         server.reset().await;
     }
 }
+
+#[tokio::test]
+async fn native_chat_replays_cited_assistant_text_on_the_next_turn() {
+    use siumai_core::MessageRole;
+
+    let server = MockServer::start().await;
+    let model = test_provider(&server).language("future-command").unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .respond_with(chat_response(json!({
+            "id":"cited", "finish_reason":"COMPLETE", "message":{"role":"assistant",
+                "content":[{"type":"text","text":"Sunny"}],
+                "citations":[{"text":"Sunny","sources":[{"id":"doc-1"}]}]}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let prompt = Message::user("Weather?");
+    let response = model
+        .generate(
+            LanguageRequest::new(vec![prompt.clone()]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(&response.content()[1], ContentPart::Citation(_)));
+    let history = Message::new(
+        MessageRole::Assistant,
+        response
+            .content()
+            .iter()
+            .cloned()
+            .map(siumai_core::MessagePart::new),
+    );
+    server.verify().await;
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .and(body_json(
+            json!({"model":"future-command","stream":false,"messages":[
+                {"role":"user","content":[{"type":"text","text":"Weather?"}]},
+                {"role":"assistant","content":[{"type":"text","text":"Sunny"}]},
+                {"role":"user","content":[{"type":"text","text":"And tomorrow?"}]}
+            ]}),
+        ))
+        .respond_with(chat_response(
+            json!({"id":"second","finish_reason":"COMPLETE",
+            "message":{"role":"assistant","content":[{"type":"text","text":"Cloudy"}]}}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let replay = LanguageRequest::new(vec![prompt, history, Message::user("And tomorrow?")]);
+    assert_eq!(
+        model
+            .generate(replay, CallOptions::default())
+            .await
+            .unwrap()
+            .output_text()
+            .as_deref(),
+        Some("Cloudy")
+    );
+}
+
+#[test]
+fn historical_hosted_tool_activity_cannot_be_replayed_as_a_function() {
+    use siumai_core::{ExecutionOwner, ProviderId};
+
+    let owner = ExecutionOwner::Provider {
+        provider: ProviderId::new("cohere").unwrap(),
+    };
+    let result = super::chat_wire::validate_historical_tool_owner(&owner);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Unsupported);
+    assert!(super::chat_wire::validate_historical_tool_owner(&ExecutionOwner::Local).is_ok());
+}
+
+#[tokio::test]
+async fn native_chat_citations_bound_fanout_and_carry_shared_text_once() {
+    let server = MockServer::start().await;
+    let model = test_provider(&server).language("future-command").unwrap();
+    let request = LanguageRequest::new(vec![Message::user("hello")]);
+    let shared = "shared ".repeat(1024);
+    let large_title = "x".repeat(600_000);
+    for (sources, limited) in [
+        (
+            vec![json!({"id":"a"}), json!({"id":"b"}), json!({"id":"c"})],
+            false,
+        ),
+        (vec![json!({"id":"doc"}); 257], true),
+        (
+            vec![json!({"id":"doc","document":{"title":large_title}})],
+            true,
+        ),
+    ] {
+        let citation = json!({"text":shared,"sources":sources});
+        Mock::given(method("POST"))
+            .and(path("/v2/chat"))
+            .and(header("accept", "application/json"))
+            .respond_with(chat_response(
+                json!({"id":"cited","finish_reason":"COMPLETE",
+                "message":{"role":"assistant","citations":[citation]}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/chat"))
+            .and(header("accept", "text/event-stream"))
+            .respond_with(chat_sse([
+                json!({"type":"message-start","id":"cited"}),
+                json!({"type":"citation-start","delta":{"message":{"citations":citation}}}),
+                json!({"type":"citation-end"}),
+                json!({"type":"message-end","delta":{"finish_reason":"COMPLETE"}}),
+            ]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let sync = model
+            .generate(request.clone(), CallOptions::default())
+            .await;
+        let events = model
+            .stream(request.clone(), CallOptions::default())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.terminal().is_some())
+                .count(),
+            1
+        );
+        if limited {
+            let error: siumai_core::Error = sync.unwrap_err().into();
+            assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+            assert!(
+                matches!(events.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. })) if error.kind() == ErrorKind::ResponseLimit)
+            );
+        } else {
+            let assert_citations = |content: &[ContentPart]| {
+                let [
+                    ContentPart::Citation(first),
+                    ContentPart::Citation(second),
+                    ContentPart::Citation(third),
+                ] = content
+                else {
+                    panic!("expected three citations")
+                };
+                assert_eq!(
+                    first.provider["cohere"]["text"].as_str(),
+                    Some(shared.as_str())
+                );
+                assert!(second.provider["cohere"]["text"].is_null());
+                assert!(third.provider["cohere"]["text"].is_null());
+            };
+            assert_citations(sync.unwrap().content());
+            let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+                events.last()
+            else {
+                panic!("expected a completed stream")
+            };
+            assert_citations(response.content());
+        }
+        server.verify().await;
+        server.reset().await;
+    }
+}
+
+#[tokio::test]
+async fn native_chat_limits_tool_plans_in_sync_stream_and_history() {
+    use siumai_core::{MessageAnnotationTarget, ToolCall, TypedProviderAnnotation};
+
+    // Exercise replay-time validation on an annotation written by an older caller.
+    #[derive(serde::Serialize)]
+    struct LegacyPlan {
+        tool_plan: String,
+    }
+    impl TypedProviderAnnotation for LegacyPlan {
+        type Target = MessageAnnotationTarget;
+        const NAMESPACE: &'static str = "cohere";
+        const API_MODE: Option<&'static str> = Some(super::profile::CHAT_API_MODE_ID);
+    }
+
+    let server = MockServer::start().await;
+    let model = test_provider(&server).language("future-command").unwrap();
+    let limit = super::chat_limits::MAX_TOOL_PLAN_BYTES;
+    let long = "x".repeat(limit + 1);
+    let history = Message::assistant_parts([ContentPart::ToolCall(
+        ToolCall::local("call-1", "lookup", json!({})).unwrap(),
+    )])
+    .unwrap();
+    assert!(
+        history
+            .clone()
+            .with_provider_annotation(&CohereToolPlan::new(long.clone()))
+            .is_err()
+    );
+    for assistant in [
+        history
+            .with_provider_annotation(&LegacyPlan {
+                tool_plan: long.clone(),
+            })
+            .unwrap(),
+        Message::assistant("text")
+            .with_provider_annotation(&CohereToolPlan::new("orphan"))
+            .unwrap(),
+    ] {
+        let error: siumai_core::Error = model
+            .generate(
+                LanguageRequest::new(vec![Message::user("hello"), assistant]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err()
+            .into();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .and(header("accept", "application/json"))
+        .respond_with(chat_response(
+            json!({"id":"oversized","finish_reason":"COMPLETE",
+            "message":{"role":"assistant","tool_plan":long}}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .and(header("accept", "text/event-stream"))
+        .respond_with(chat_sse([
+            json!({"type":"message-start"}),
+            json!({"type":"tool-plan-delta","delta":{"message":{"tool_plan":"x".repeat(limit)}}}),
+            json!({"type":"tool-plan-delta","delta":{"message":{"tool_plan":"y"}}}),
+            json!({"type":"message-end","delta":{"finish_reason":"COMPLETE"}}),
+        ]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let request = LanguageRequest::new(vec![Message::user("hello")]);
+    let error: siumai_core::Error = model
+        .generate(request.clone(), CallOptions::default())
+        .await
+        .unwrap_err()
+        .into();
+    assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+    let events = model
+        .stream(request, CallOptions::default())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. })) if error.kind() == ErrorKind::ResponseLimit)
+    );
+    let deltas = events
+        .iter()
+        .filter_map(|event| match event {
+            LanguageStreamEvent::ReasoningDelta { delta, .. } => Some(delta.len()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(deltas, [limit]);
+}
+
+#[test]
+fn strict_tools_count_nested_schema_fields_across_the_request() {
+    let schema = |count, nested| {
+        let fields: serde_json::Map<_, _> = (0..count)
+            .map(|i| (format!("field{i}"), json!({"type":"string"})))
+            .collect();
+        if nested {
+            json!({"type":"object","required":["rows"],"properties":{"rows":{
+                "type":"array","items":{"type":"object","properties":fields}
+            }}})
+        } else {
+            json!({"type":"object","required":["field0"],"properties":fields})
+        }
+    };
+    for (tools, allowed) in [
+        (
+            vec![ToolSpec::new("one", None, schema(199, true)).unwrap()],
+            true,
+        ),
+        (
+            vec![ToolSpec::new("one", None, schema(200, true)).unwrap()],
+            false,
+        ),
+        (
+            vec![
+                ToolSpec::new("one", None, schema(99, true)).unwrap(),
+                ToolSpec::new("two", None, schema(101, false)).unwrap(),
+            ],
+            false,
+        ),
+    ] {
+        let request = LanguageRequest::new(vec![Message::user("hello")]).with_tools(tools);
+        let result = super::chat_wire::encode_request(
+            &ModelId::new("future-command").unwrap(),
+            request,
+            CohereChatOptions::new().with_strict_tools(true),
+            false,
+            false,
+        );
+        if allowed {
+            assert!(result.is_ok());
+        } else {
+            assert!(result.unwrap_err().message().contains("200 fields"));
+        }
+    }
+    let mut nested = json!({"type":"string"});
+    for _ in 0..=super::chat_limits::MAX_SCHEMA_DEPTH {
+        nested = json!({"type":"array","items":nested});
+    }
+    let schema = json!({"type":"object","required":["value"],"properties":{"value":nested}});
+    let request = LanguageRequest::new(vec![Message::user("hello")])
+        .with_tools([ToolSpec::new("deep", None, schema).unwrap()]);
+    let result = super::chat_wire::encode_request(
+        &ModelId::new("future-command").unwrap(),
+        request,
+        CohereChatOptions::new().with_strict_tools(true),
+        false,
+        false,
+    );
+    assert!(result.unwrap_err().message().contains("nesting"));
+}
+
+#[tokio::test]
+async fn native_chat_bounds_portable_and_typed_output_schemas_before_encoding() {
+    use super::provider_options::CohereResponseFormat;
+
+    let server = MockServer::start().await;
+    let model = test_provider(&server).language("future-command").unwrap();
+    let mut nested = json!(true);
+    for _ in 0..=super::chat_limits::MAX_SCHEMA_DEPTH {
+        nested = json!([nested]);
+    }
+    for schema in [
+        json!({"type":"object","description":"\"".repeat(31 * 1024)}),
+        json!({"type":"object","allOf":nested}),
+    ] {
+        let typed =
+            CohereChatOptions::new().with_response_format(CohereResponseFormat::JsonObject {
+                json_schema: Some(schema.clone()),
+            });
+        assert!(
+            matches!(CallOptions::default().with_provider_options_for(&model, &typed),
+            Err(siumai_core::ProviderOptionError::Rejected { path, .. }) if path == "responseFormat.json_schema")
+        );
+        let request = LanguageRequest::new(vec![Message::user("hello")]).with_structured_output(
+            StructuredOutputSpec {
+                name: "result".to_owned(),
+                description: None,
+                schema,
+                strict: true,
+            },
+        );
+        let error: siumai_core::Error = model
+            .generate(request, CallOptions::default())
+            .await
+            .unwrap_err()
+            .into();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
