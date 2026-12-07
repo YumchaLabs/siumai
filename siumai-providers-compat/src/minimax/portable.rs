@@ -12,9 +12,10 @@ use siumai_core::{
 };
 
 use crate::minimax::resources::{
-    MAX_IMAGE_COUNT, MinimaxImageDimensions, MinimaxImageRequest, MinimaxImageResponseFormat,
-    MinimaxImages, MinimaxSpeech, MinimaxSpeechAudioFormat, MinimaxSpeechAudioSettings,
-    MinimaxSpeechOutput, MinimaxSpeechOutputFormat, MinimaxSpeechResponse, MinimaxSpeechSpeed,
+    MAX_H3_IMAGE_COUNT, MAX_IMAGE_COUNT, MinimaxImageDimensions, MinimaxImageOutputFormat,
+    MinimaxImageRequest, MinimaxImageResponseFormat, MinimaxImages, MinimaxSpeech,
+    MinimaxSpeechAudioFormat, MinimaxSpeechAudioSettings, MinimaxSpeechOutput,
+    MinimaxSpeechOutputFormat, MinimaxSpeechResponse, MinimaxSpeechSpeed,
     MinimaxSpeechSynthesisRequest, MinimaxVoiceId, MinimaxVoiceSettings, NativeRuntime,
     SYNCHRONOUS_TEXT_LIMIT,
 };
@@ -59,12 +60,27 @@ impl MinimaxImageModel {
     }
 
     fn request(&self, request: &ImageRequest) -> Result<MinimaxImageRequest, Error> {
-        if request.format().is_some() {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "MiniMax portable image generation does not promise a selectable media encoding",
-            ));
-        }
+        let h3 = crate::minimax::models::image::is_h3_image(self.model_id().as_str());
+        let format = match request.format() {
+            None => None,
+            Some(format) if h3 => Some(match format.to_ascii_lowercase().as_str() {
+                "png" | "image/png" => MinimaxImageOutputFormat::Png,
+                "jpeg" | "jpg" | "image/jpeg" => MinimaxImageOutputFormat::Jpeg,
+                "webp" | "image/webp" => MinimaxImageOutputFormat::Webp,
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        "MiniMax H3 Image supports PNG, JPEG, and WebP output",
+                    ));
+                }
+            }),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "MiniMax portable image generation does not promise a selectable media encoding",
+                ));
+            }
+        };
         let count = u8::try_from(request.count()).map_err(|source| {
             Error::new(
                 ErrorKind::InvalidInput,
@@ -75,6 +91,9 @@ impl MinimaxImageModel {
         let mut native = MinimaxImageRequest::new(self.model_id().as_str(), request.prompt())?
             .with_count(count)?
             .with_response_format(MinimaxImageResponseFormat::Base64);
+        if let Some(format) = format {
+            native = native.with_output_format(format);
+        }
         if let Some(size) = request.size() {
             let width = u16::try_from(size.width()).map_err(|source| {
                 Error::new(
@@ -90,7 +109,12 @@ impl MinimaxImageModel {
                 )
                 .with_source(source)
             })?;
-            native = native.with_dimensions(MinimaxImageDimensions::new(width, height)?)?;
+            let dimensions = if h3 {
+                MinimaxImageDimensions::new_h3(width, height)?
+            } else {
+                MinimaxImageDimensions::new(width, height)?
+            };
+            native = native.with_dimensions(dimensions)?;
         }
         Ok(native)
     }
@@ -102,7 +126,13 @@ crate::internal::media::impl_model_descriptor!(MinimaxImageModel);
 impl ImageModel for MinimaxImageModel {
     fn limits(&self) -> ImageLimits {
         ImageLimits {
-            max_outputs_per_call: Some(u32::from(MAX_IMAGE_COUNT)),
+            max_outputs_per_call: Some(u32::from(
+                if crate::minimax::models::image::is_h3_image(self.model_id().as_str()) {
+                    MAX_H3_IMAGE_COUNT
+                } else {
+                    MAX_IMAGE_COUNT
+                },
+            )),
         }
     }
 

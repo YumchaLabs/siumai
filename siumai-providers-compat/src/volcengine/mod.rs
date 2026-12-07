@@ -21,13 +21,13 @@ pub use image::{
     ArkOptimizePromptMode, ArkSequentialImageGeneration,
 };
 pub use language::{
-    CHAT_SOURCE, DEFAULT_BASE_URL, MODEL_SOURCE, PLATFORM_ID, PROVIDER_ID, RESPONSES_SOURCE,
-    VERIFIED_ON, VolcengineProfileError,
+    CHAT_SOURCE, DEFAULT_BASE_URL, MODEL_LIFECYCLE_SOURCE, MODEL_SOURCE, PLATFORM_ID, PROVIDER_ID,
+    REASONING_SOURCE, RESPONSES_SOURCE, VERIFIED_ON, VolcengineProfileError,
 };
 pub use options::{
     ARK_BETA_IMAGE_PROCESS_HEADER, ARK_BETA_KNOWLEDGE_SEARCH_HEADER, ARK_BETA_MCP_HEADER,
-    ArkCaching, ArkCachingType, ArkChatOptions, ArkMcpApproval, ArkMcpTool, ArkResponsesOptions,
-    ArkResponsesTool, ArkThinking, ArkThinkingType,
+    ArkCaching, ArkCachingType, ArkChatOptions, ArkMcpApproval, ArkMcpTool, ArkReasoningEffort,
+    ArkResponsesOptions, ArkResponsesTool, ArkThinking, ArkThinkingType,
 };
 pub use provider::{
     VolcengineConfigError, VolcengineCredential, VolcengineLanguageApi, VolcengineLanguageModel,

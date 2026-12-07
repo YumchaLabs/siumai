@@ -28,12 +28,12 @@ use siumai_core::{
     ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, LanguageResponse,
     LanguageStreamEvent, ModelCatalog, ModelFamily, ModelId, ModelLifecycle, ModelProfile,
     OfficialSource, PartialLanguageOutput, PlatformId, ProfileError, ProfileId, ProtocolContractId,
-    ProviderId, ProviderScope, ReplayDomain, StreamTerminal, SupportScope, Usage, UsageUpdate,
-    UsageValue, VerificationDate, VerificationEvidence, VerifiedFidelity, Warning,
+    ProviderId, ProviderScope, ReasoningEffort, ReplayDomain, StreamTerminal, SupportScope, Usage,
+    UsageUpdate, UsageValue, VerificationDate, VerificationEvidence, VerifiedFidelity, Warning,
 };
 use siumai_protocol_anthropic::messages::{
     API_MODE_ID as MESSAGES_API_MODE_ID, MessagesEncodingRuleError, MessagesEncodingRules,
-    PROTOCOL_ID as MESSAGES_PROTOCOL_ID, TemperatureEncodingRule, ThinkingConfig,
+    OutputEffort, PROTOCOL_ID as MESSAGES_PROTOCOL_ID, TemperatureEncodingRule, ThinkingConfig,
 };
 use siumai_protocol_openai::chat_completions::{
     API_MODE_ID as CHAT_API_MODE_ID, ChatCompletionsDialect, ChatCompletionsStreamDecoder,
@@ -46,10 +46,13 @@ use thiserror::Error as ThisError;
 
 use crate::deepseek::annotations::DeepSeekAssistantPrefix;
 use crate::deepseek::models::{
-    DEEPSEEK_FLASH, DEEPSEEK_V4_FLASH, DEEPSEEK_V4_PRO, MODEL_CATALOG_SOURCE,
-    MODEL_CATALOG_VERIFIED_ON,
+    DEEPSEEK_CHAT, DEEPSEEK_FLASH, DEEPSEEK_REASONER, DEEPSEEK_V4_FLASH,
+    DEEPSEEK_V4_FLASH_VISION_EXP, DEEPSEEK_V4_PRO, LEGACY_MODEL_RETIREMENT_SOURCE,
+    MODEL_CATALOG_SOURCE, MODEL_CATALOG_VERIFIED_ON, MODEL_LIFECYCLE_VERIFIED_ON,
 };
-use crate::deepseek::options::{DeepSeekChatOptions, DeepSeekResponsesOptions};
+use crate::deepseek::options::{
+    DeepSeekChatOptions, DeepSeekReasoningEffort, DeepSeekResponsesOptions,
+};
 
 pub(crate) const PROVIDER_ID: &str = "deepseek";
 pub(crate) const PLATFORM_ID: &str = "deepseek-api";
@@ -90,11 +93,7 @@ pub(crate) fn messages_profile(
             verified_at,
             "deepseek-anthropic-messages-2026-08",
         )?;
-        let catalog = ModelCatalog::new([
-            model_profile(DEEPSEEK_FLASH, &scope, &evidence)?,
-            model_profile(DEEPSEEK_V4_FLASH, &scope, &evidence)?,
-            model_profile(DEEPSEEK_V4_PRO, &scope, &evidence)?,
-        ])?;
+        let catalog = ModelCatalog::new(current_models(&scope, &evidence)?)?;
         let provider_profile = build_verified_profile(
             ProfileId::new("deepseek.messages")?,
             VerifiedFidelity::Compatible,
@@ -179,27 +178,24 @@ struct DeepSeekMessagesPolicy;
 impl MessagesRequestPolicy for DeepSeekMessagesPolicy {
     fn prepare(
         &self,
-        _model: &ModelId,
+        model: &ModelId,
         request: &LanguageRequest,
         options: &mut MessagesCallOptions,
     ) -> Result<MessagesRequestRequirements, Error> {
-        reject_media(request)?;
+        validate_media(model, request, false)?;
         if request.structured_output.is_some() {
             return Err(unsupported(
-                "DeepSeek Messages only supports output effort from Anthropic output_config",
+                "DeepSeek Messages does not support structured output",
             ));
         }
-        if let Some(thinking) = options.thinking() {
+        let thinking = options.thinking();
+        let effort = options.output_effort();
+        if let Some(thinking) = thinking {
             match thinking {
-                ThinkingConfig::Disabled => {}
+                ThinkingConfig::Disabled | ThinkingConfig::Adaptive { display: None } => {}
                 ThinkingConfig::Enabled { .. } => {
                     return Err(unsupported(
                         "DeepSeek Messages ignores explicit thinking budgets",
-                    ));
-                }
-                ThinkingConfig::Adaptive { .. } => {
-                    return Err(unsupported(
-                        "DeepSeek Messages does not support adaptive thinking",
                     ));
                 }
                 _ => {
@@ -209,10 +205,44 @@ impl MessagesRequestPolicy for DeepSeekMessagesPolicy {
                 }
             }
         }
+        // The shared policy helper checks the other Anthropic controls as well as effort.
+        // DeepSeek supports effort, so validate the remaining controls independently.
+        options.set_reasoning(thinking, None);
         if has_unverified_messages_options(options) {
             return Err(unsupported(
                 "DeepSeek Messages does not support the selected Anthropic request control",
             ));
+        }
+        options.set_reasoning(thinking, effort);
+        if matches!(thinking, Some(ThinkingConfig::Disabled)) && effort.is_some() {
+            return Err(invalid(
+                "DeepSeek Messages output effort conflicts with disabled thinking",
+            ));
+        }
+        if let Some(portable) = request.generation.reasoning {
+            let consistent = match portable {
+                ReasoningEffort::None => {
+                    matches!(thinking, Some(ThinkingConfig::Disabled)) && effort.is_none()
+                }
+                _ => {
+                    !matches!(thinking, Some(ThinkingConfig::Disabled))
+                        && effort.is_some_and(|effort| {
+                            matches!(
+                                (portable, effort),
+                                (ReasoningEffort::Low, OutputEffort::Low)
+                                    | (ReasoningEffort::Medium, OutputEffort::Medium)
+                                    | (ReasoningEffort::High, OutputEffort::High)
+                                    | (ReasoningEffort::XHigh, OutputEffort::XHigh)
+                                    | (ReasoningEffort::Max, OutputEffort::Max)
+                            )
+                        })
+                }
+            };
+            if !consistent {
+                return Err(invalid(
+                    "DeepSeek Messages provider reasoning conflicts with portable reasoning",
+                ));
+            }
         }
         Ok(MessagesRequestRequirements::new())
     }
@@ -241,14 +271,9 @@ fn verified_profile(
         responses_verified_at,
         "deepseek-v4-openai-responses-2026-08",
     )?;
-    let catalog = ModelCatalog::new([
-        model_profile(DEEPSEEK_FLASH, &chat_scope, &chat_evidence)?,
-        model_profile(DEEPSEEK_V4_FLASH, &chat_scope, &chat_evidence)?,
-        model_profile(DEEPSEEK_V4_PRO, &chat_scope, &chat_evidence)?,
-        model_profile(DEEPSEEK_FLASH, &responses_scope, &responses_evidence)?,
-        model_profile(DEEPSEEK_V4_FLASH, &responses_scope, &responses_evidence)?,
-        model_profile(DEEPSEEK_V4_PRO, &responses_scope, &responses_evidence)?,
-    ])?;
+    let mut models = current_models(&chat_scope, &chat_evidence)?;
+    models.extend(current_models(&responses_scope, &responses_evidence)?);
+    let catalog = ModelCatalog::new(models)?;
     Ok(build_verified_profile(
         ProfileId::new(PROVIDER_ID)?,
         VerifiedFidelity::Compatible,
@@ -296,6 +321,51 @@ fn verified_beta_profile(
     Ok(OpenAiCompatibleProfile::verified_chat(
         profile, endpoint, dialect,
     )?)
+}
+
+fn current_models(
+    scope: &SupportScope,
+    evidence: &VerificationEvidence,
+) -> Result<Vec<ModelProfile>, DeepSeekProfileError> {
+    let mut models = vec![
+        model_profile(DEEPSEEK_FLASH, scope, evidence)?,
+        model_profile(DEEPSEEK_V4_PRO, scope, evidence)?,
+    ];
+    let verified_at = VerificationDate::new(
+        NaiveDate::parse_from_str(MODEL_LIFECYCLE_VERIFIED_ON, "%Y-%m-%d")
+            .map_err(|_| DeepSeekProfileError::InvalidVerificationDate)?,
+    );
+    let aliases = protocol_evidence::<DeepSeekProfileError>(
+        MODEL_CATALOG_SOURCE,
+        verified_at,
+        "deepseek-flash-compatibility-ids-2026-12",
+    )?;
+    for model in [DEEPSEEK_V4_FLASH, DEEPSEEK_V4_FLASH_VISION_EXP] {
+        models.push(language_model_profile::<DeepSeekProfileError>(
+            model,
+            scope,
+            ModelLifecycle::Deprecated {
+                replacement: Some(ModelId::new(DEEPSEEK_FLASH)?),
+            },
+            aliases.clone(),
+        )?);
+    }
+    let retired = protocol_evidence::<DeepSeekProfileError>(
+        LEGACY_MODEL_RETIREMENT_SOURCE,
+        verified_at,
+        "deepseek-chat-reasoner-retirement-2026-12",
+    )?;
+    for model in [DEEPSEEK_CHAT, DEEPSEEK_REASONER] {
+        models.push(language_model_profile::<DeepSeekProfileError>(
+            model,
+            scope,
+            ModelLifecycle::Retired {
+                replacement: Some(ModelId::new(DEEPSEEK_FLASH)?),
+            },
+            retired.clone(),
+        )?);
+    }
+    Ok(models)
 }
 
 fn model_profile(
@@ -365,18 +435,31 @@ impl ChatCodecPolicy for DeepSeekChatCodecPolicy {
 
     fn prepare(
         &self,
-        _model: &ModelId,
+        model: &ModelId,
         request: LanguageRequest,
         dialect: ChatCompletionsDialect,
         mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedChatCall, Error> {
         reject_legacy_options(&extra)?;
-        reject_media(&request)?;
+        validate_media(model, &request, self.beta)?;
         let options: DeepSeekChatOptions = parse_options(
             &extra,
             "DeepSeek Chat options have an invalid wire shape",
             "DeepSeek Chat options are invalid",
         )?;
+        if let Some(portable) = request.generation.reasoning
+            && (options
+                .reasoning_effort
+                .is_some_and(|effort| effort != canonical_effort(portable))
+                || options.thinking.is_some_and(|thinking| {
+                    (thinking.kind == super::options::DeepSeekThinkingType::Disabled)
+                        != (portable == ReasoningEffort::None)
+                }))
+        {
+            return Err(invalid(
+                "DeepSeek provider reasoning conflicts with portable reasoning",
+            ));
+        }
         let has_prefix = has_assistant_prefix(&request)?;
         if !self.beta {
             if options.strict_tools == Some(true) {
@@ -507,17 +590,27 @@ impl ResponsesCodecPolicy for DeepSeekResponsesCodecPolicy {
 
     fn prepare(
         &self,
-        _model: &ModelId,
-        request: LanguageRequest,
+        model: &ModelId,
+        mut request: LanguageRequest,
         mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedResponsesCall, Error> {
-        reject_media(&request)?;
+        validate_media(model, &request, false)?;
         reject_unsupported_responses_fields(&extra)?;
         let options: DeepSeekResponsesOptions = parse_options(
             &extra,
             "DeepSeek Responses options have an invalid wire shape",
             "DeepSeek Responses options are invalid",
         )?;
+        if let (Some(portable), Some(native)) =
+            (request.generation.reasoning, options.reasoning_effort)
+        {
+            if canonical_effort(portable) != native {
+                return Err(invalid(
+                    "DeepSeek provider reasoning conflicts with portable reasoning",
+                ));
+            }
+            request.generation.reasoning = None;
+        }
         extra.remove("reasoning_effort");
         extra.remove("native_tools");
         project_serialized_effort(
@@ -721,11 +814,34 @@ fn reject_legacy_options(extra: &BTreeMap<String, Value>) -> Result<(), Error> {
     Ok(())
 }
 
-fn reject_media(request: &LanguageRequest) -> Result<(), Error> {
-    if media_parts(request).next().is_some() {
-        return Err(unsupported(
-            "DeepSeek V4 language endpoints do not declare media input support",
-        ));
+// DeepSeek documents these compatibility aliases for portable effort levels.
+fn canonical_effort(effort: ReasoningEffort) -> DeepSeekReasoningEffort {
+    match effort {
+        ReasoningEffort::None => DeepSeekReasoningEffort::None,
+        ReasoningEffort::Minimal | ReasoningEffort::Low => DeepSeekReasoningEffort::Low,
+        ReasoningEffort::Max => DeepSeekReasoningEffort::Max,
+        _ => DeepSeekReasoningEffort::High,
+    }
+}
+
+fn validate_media(model: &ModelId, request: &LanguageRequest, beta: bool) -> Result<(), Error> {
+    for media in media_parts(request) {
+        // Keep the existing text-only legacy and beta dialects. The current Flash
+        // identifier and its vision compatibility alias have explicit image evidence.
+        if beta
+            || !matches!(
+                model.as_str(),
+                DEEPSEEK_FLASH | DEEPSEEK_V4_FLASH_VISION_EXP
+            )
+            || !matches!(
+                media.media_type.as_str(),
+                "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+            )
+        {
+            return Err(unsupported(
+                "DeepSeek image input requires a supported Flash image model and format",
+            ));
+        }
     }
     Ok(())
 }
@@ -922,7 +1038,6 @@ mod tests {
         ApiModeId, ContentPart, Message, MessageRole, ProtocolId, StructuredOutputSpec, ToolCall,
         ToolOutcome, ToolResult, ToolSpec,
     };
-    use siumai_protocol_anthropic::messages::OutputEffort;
 
     fn model(value: &str) -> ModelId {
         ModelId::new(value).expect("test model id")
@@ -951,10 +1066,6 @@ mod tests {
             (
                 "service_tier",
                 MessagesCallOptions::new().with_service_tier(MessagesServiceTierPreference::Auto),
-            ),
-            (
-                "output_effort",
-                MessagesCallOptions::new().with_output_effort(OutputEffort::High),
             ),
             (
                 "task_budget",

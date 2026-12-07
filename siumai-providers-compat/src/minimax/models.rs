@@ -7,7 +7,9 @@
 pub const MODEL_CATALOG_SOURCE: &str =
     "https://platform.minimax.io/docs/api-reference/text-chat-anthropic";
 /// Date of the latest model-ID advisory verification, independent of protocol evidence.
-pub const MODEL_CATALOG_VERIFIED_ON: &str = "2026-10-25";
+pub const MODEL_CATALOG_VERIFIED_ON: &str = "2026-12-07";
+/// MiniMax M4, released December 3, 2026.
+pub const MINIMAX_M4: &str = "MiniMax-M4";
 
 /// MiniMax M3.1 Flash identifier for the existing language API modes.
 pub const MINIMAX_M3_1_FLASH: &str = "MiniMax-M3.1-Flash";
@@ -21,6 +23,7 @@ pub const MINIMAX_M2_1_HIGHSPEED: &str = "MiniMax-M2.1-highspeed";
 pub const MINIMAX_M2: &str = "MiniMax-M2";
 
 pub const ALL_LANGUAGE: &[&str] = &[
+    MINIMAX_M4,
     MINIMAX_M3_1_FLASH,
     MINIMAX_M3,
     MINIMAX_M2_7,
@@ -44,7 +47,16 @@ pub mod speech {
 }
 
 pub mod video {
+    pub const SOURCE: &str =
+        "https://platform.minimax.io/docs/api-reference/video-generation-v2-create";
+    pub const VERIFIED_ON: &str = "2026-12-07";
     pub const MINIMAX_H3: &str = "MiniMax-H3";
+    pub const MINIMAX_H3_HIGHSPEED: &str = "MiniMax-H3-Highspeed";
+    pub const MINIMAX_H3_LITE: &str = "MiniMax-H3-Lite";
+    pub const MINIMAX_H3_MAX: &str = "MiniMax-H3-Max";
+    pub const MINIMAX_H3_MAX_TURBO: &str = "MiniMax-H3-Max-Turbo";
+    pub const MINIMAX_H3_MG: &str = "MiniMax-H3-MG";
+    pub const MINIMAX_H3_NC: &str = "MiniMax-H3-NC";
 }
 
 pub mod music {
@@ -57,6 +69,16 @@ pub mod music {
 }
 
 pub mod image {
+    pub const H3_SOURCE: &str =
+        "https://platform.minimax.io/docs/api-reference/image-generation-h3-generations";
+    pub const H3_VERIFIED_ON: &str = "2026-12-07";
+    pub const MINIMAX_H3_IMAGE: &str = "MiniMax-H3-Image";
+    pub const MINIMAX_H3_IMAGE_HIGHSPEED: &str = "MiniMax-H3-Image-Highspeed";
+
+    pub(crate) fn is_h3_image(model: &str) -> bool {
+        matches!(model, MINIMAX_H3_IMAGE | MINIMAX_H3_IMAGE_HIGHSPEED)
+    }
+
     pub const IMAGE_01: &str = "image-01";
     pub const IMAGE_01_LIVE: &str = "image-01-live";
 }

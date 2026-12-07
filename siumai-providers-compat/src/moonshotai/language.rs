@@ -8,7 +8,7 @@ use serde_json::Value;
 use siumai_core::{
     ApiStability, ContentPart, Error, LanguageRequest, MediaData, Message, ModelCatalog,
     ModelFamily, ModelId, ModelLifecycle, PlatformId, ProfileId, ProviderId, ProviderProfile,
-    ReplayDomain, VerificationDate, VerifiedFidelity,
+    ReasoningEffort, ReplayDomain, VerificationDate, VerifiedFidelity,
 };
 use siumai_protocol_openai::chat_completions::{
     API_MODE_ID, ChatCompletionsDialect, MaxOutputTokensField, PROTOCOL_ID, WireFieldName,
@@ -28,23 +28,39 @@ use crate::openai_compatible::extension::v1::{ChatCodecPolicy, PreparedChatCall}
 use super::provider::MoonshotConfigError;
 
 use crate::moonshotai::annotations::KimiAssistantPartial;
-use crate::moonshotai::options::KimiLanguageOptions;
+use crate::moonshotai::options::{KimiLanguageOptions, KimiThinking, KimiThinkingMode};
 
 pub const PROVIDER_ID: &str = "moonshotai";
 pub const PLATFORM_ID: &str = "kimi-public-api";
 pub const DEFAULT_BASE_URL: &str = "https://api.moonshot.ai/v1";
+pub const KIMI_K3_1_PRO: &str = "kimi-k3.1-pro";
+pub const KIMI_K3_1_PRO_HIGHSPEED: &str = "kimi-k3.1-pro-highspeed";
 pub const KIMI_K3: &str = "kimi-k3";
+/// Scheduled for retirement in late December 2026.
 pub const KIMI_K2_7_CODE: &str = "kimi-k2.7-code";
+/// Scheduled for retirement in late December 2026.
 pub const KIMI_K2_7_CODE_HIGHSPEED: &str = "kimi-k2.7-code-highspeed";
+/// Scheduled for retirement in late December 2026.
 pub const KIMI_K2_6: &str = "kimi-k2.6";
+/// Retired Kimi K2.5 identifier.
 pub const KIMI_K2_5: &str = "kimi-k2.5";
 pub const CHAT: &str = KIMI_K3;
-pub const VERIFIED_ON: &str = "2026-08-08";
+pub const VERIFIED_ON: &str = "2026-12-07";
 pub const API_OVERVIEW_SOURCE: &str = "https://platform.kimi.ai/docs/api/overview";
 pub const OFFICIAL_SOURCE: &str = "https://platform.kimi.ai/docs/api/chat";
 pub const MODEL_SOURCE: &str = "https://platform.kimi.ai/docs/models";
 
+// The Chinese catalog explicitly distinguishes completed and planned retirements.
+const MODEL_LIFECYCLE_SOURCE: &str = "https://platform.kimi.com/docs/models";
 const RETIRED_MODELS: &[&str] = &[
+    KIMI_K2_5,
+    "moonshot-v1-8k",
+    "moonshot-v1-32k",
+    "moonshot-v1-128k",
+    "moonshot-v1-auto",
+    "moonshot-v1-8k-vision-preview",
+    "moonshot-v1-32k-vision-preview",
+    "moonshot-v1-128k-vision-preview",
     "kimi-k2-0905-preview",
     "kimi-k2-0711-preview",
     "kimi-k2-turbo-preview",
@@ -52,14 +68,6 @@ const RETIRED_MODELS: &[&str] = &[
     "kimi-k2-thinking-turbo",
     "kimi-latest",
     "kimi-thinking-preview",
-];
-
-const MOONSHOT_V1_TEXT_MODELS: &[&str] = &["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"];
-
-const MOONSHOT_V1_VISION_MODELS: &[&str] = &[
-    "moonshot-v1-8k-vision-preview",
-    "moonshot-v1-32k-vision-preview",
-    "moonshot-v1-128k-vision-preview",
 ];
 
 pub(crate) fn profile(
@@ -102,46 +110,38 @@ fn verified_profile() -> Result<ProviderProfile, MoonshotConfigError> {
     let claim_evidence = protocol_evidence::<MoonshotConfigError>(
         OFFICIAL_SOURCE,
         verified_at,
-        "moonshotai-kimi-openai-chat-2026-08",
+        "moonshotai-kimi-openai-chat-2026-12",
     )?;
     let model_evidence = protocol_evidence::<MoonshotConfigError>(
         MODEL_SOURCE,
         verified_at,
-        "moonshotai-kimi-model-lifecycle-2026-08",
+        "moonshotai-kimi-model-lifecycle-2026-12",
+    )?;
+    let retirement_evidence = protocol_evidence::<MoonshotConfigError>(
+        MODEL_LIFECYCLE_SOURCE,
+        verified_at,
+        "moonshotai-kimi-model-retirement-2026-12",
     )?;
     let replacement = ModelId::new(KIMI_K3)?;
     let model = |id: &str, lifecycle: ModelLifecycle| -> Result<_, MoonshotConfigError> {
         language_model_profile(id, &scope, lifecycle, model_evidence.clone())
     };
     let mut models = vec![
+        model(KIMI_K3_1_PRO, ModelLifecycle::Active)?,
+        model(KIMI_K3_1_PRO_HIGHSPEED, ModelLifecycle::Active)?,
         model(KIMI_K3, ModelLifecycle::Active)?,
-        model(KIMI_K2_7_CODE, ModelLifecycle::Active)?,
-        model(KIMI_K2_7_CODE_HIGHSPEED, ModelLifecycle::Active)?,
-        model(KIMI_K2_6, ModelLifecycle::Active)?,
-        model(
-            KIMI_K2_5,
-            ModelLifecycle::Deprecated {
-                replacement: Some(replacement.clone()),
-            },
-        )?,
     ];
-    for id in MOONSHOT_V1_TEXT_MODELS
-        .iter()
-        .chain(MOONSHOT_V1_VISION_MODELS)
-    {
-        models.push(model(
-            id,
-            ModelLifecycle::Deprecated {
-                replacement: Some(replacement.clone()),
-            },
-        )?);
+    for id in [KIMI_K2_6, KIMI_K2_7_CODE, KIMI_K2_7_CODE_HIGHSPEED] {
+        models.push(model(id, ModelLifecycle::Deprecated { replacement: None })?);
     }
     for id in RETIRED_MODELS {
-        models.push(model(
+        models.push(language_model_profile::<MoonshotConfigError>(
             id,
+            &scope,
             ModelLifecycle::Retired {
                 replacement: Some(replacement.clone()),
             },
+            retirement_evidence.clone(),
         )?);
     }
     Ok(build_verified_profile(
@@ -165,20 +165,28 @@ impl ChatCodecPolicy for KimiChatCodecPolicy {
 
     fn prepare(
         &self,
-        _model: &ModelId,
-        request: LanguageRequest,
+        model: &ModelId,
+        mut request: LanguageRequest,
         dialect: ChatCompletionsDialect,
-        extra: BTreeMap<String, Value>,
+        mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedChatCall, Error> {
         validate_api_limits(&request)?;
         validate_media_sources(&request)?;
         has_kimi_partial(&request)?;
         validate_schema_annotations(&request)?;
-        parse_options::<KimiLanguageOptions>(
+        let options: KimiLanguageOptions = parse_options(
             &extra,
             "Kimi provider options have an invalid wire shape",
             "Kimi provider options are invalid",
         )?;
+        validate_model_options(model, &request, &options)?;
+        if let Some(strict) = options.strict_json_schema {
+            let output = request.structured_output.as_mut().ok_or_else(|| {
+                invalid("Kimi strict_json_schema requires a structured-output schema")
+            })?;
+            output.strict = strict;
+        }
+        extra.remove("strict_json_schema");
         let dialect = dialect
             .with_video_input(true)
             .with_reasoning_input_field(self.reasoning.clone())
@@ -200,6 +208,61 @@ impl ChatCodecPolicy for KimiChatCodecPolicy {
             PARTIAL_MODE.mark(&mut body)?;
         }
         Ok(body)
+    }
+}
+
+fn validate_model_options(
+    model: &ModelId,
+    request: &LanguageRequest,
+    options: &KimiLanguageOptions,
+) -> Result<(), Error> {
+    let portable_effort = request.generation.reasoning;
+    if portable_effort.is_some()
+        && (options.reasoning_effort.is_some() || options.thinking.is_some())
+    {
+        return Err(invalid(
+            "Kimi portable reasoning conflicts with provider reasoning controls",
+        ));
+    }
+    if portable_effort.is_some_and(|effort| {
+        !matches!(
+            effort,
+            ReasoningEffort::Low | ReasoningEffort::High | ReasoningEffort::Max
+        )
+    }) {
+        return Err(invalid("Kimi reasoning effort must be low, high, or max"));
+    }
+    match model.as_str() {
+        KIMI_K3 | KIMI_K3_1_PRO | KIMI_K3_1_PRO_HIGHSPEED if options.thinking.is_some() => Err(
+            invalid("Kimi K3 models use reasoning_effort and always enable thinking"),
+        ),
+        KIMI_K2_5 | KIMI_K2_6 | KIMI_K2_7_CODE | KIMI_K2_7_CODE_HIGHSPEED
+            if portable_effort.is_some()
+                || options.reasoning_effort.is_some()
+                || options.prompt_cache_options.is_some() =>
+        {
+            Err(invalid(
+                "Kimi K2 models do not support reasoning_effort or prompt_cache_options",
+            ))
+        }
+        KIMI_K2_5
+            if options
+                .thinking
+                .as_ref()
+                .and_then(KimiThinking::retention)
+                .is_some() =>
+        {
+            Err(invalid("Kimi K2.5 does not support thinking.keep"))
+        }
+        KIMI_K2_7_CODE | KIMI_K2_7_CODE_HIGHSPEED
+            if options
+                .thinking
+                .as_ref()
+                .is_some_and(|thinking| thinking.mode() == KimiThinkingMode::Disabled) =>
+        {
+            Err(invalid("Kimi K2.7 Code models always enable thinking"))
+        }
+        _ => Ok(()),
     }
 }
 

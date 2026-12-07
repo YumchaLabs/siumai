@@ -67,11 +67,11 @@ impl MessagesAnnotationResolver for AlibabaAnnotationResolver {
     }
 }
 
-/// Project Alibaba content cache annotations into its OpenAI-shaped Chat wire.
+/// Project Alibaba content cache annotations into its Chat and Responses wire.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct AlibabaChatAnnotationResolver;
+pub(crate) struct AlibabaPromptCacheResolver;
 
-impl PromptCacheAnnotationResolver for AlibabaChatAnnotationResolver {
+impl PromptCacheAnnotationResolver for AlibabaPromptCacheResolver {
     fn resolve_content(
         &self,
         annotations: &ContentAnnotations,

@@ -4,6 +4,8 @@
 //! endpoints share an OpenAI-shaped transport, but their provider tools, cache semantics, and
 //! source/citation behavior are not interchangeable.
 
+use std::fmt;
+
 use crate::anthropic_compatible::MessagesCallOptions;
 use crate::internal::language_codec::{option_value, rejected, validate_previous_response_id};
 use serde::{Deserialize, Serialize};
@@ -106,18 +108,19 @@ impl AlibabaPromptCacheBreakpoint {
     }
 }
 
-/// Qwen reasoning effort accepted by the Responses adapter.
-///
-/// Alibaba uses the nested wire shape `reasoning: { "effort": "..." }`.
-/// The provider option keeps that detail out of the call site while retaining
-/// the exact values currently documented by Alibaba.
+/// Qwen reasoning effort accepted by the Chat and Responses adapters.
+/// Alibaba uses `reasoning_effort` in Chat and `reasoning.effort` in Responses.
+/// The effective level varies by model according to Alibaba's documented mappings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AlibabaReasoningEffort {
     None,
     Minimal,
+    Low,
     Medium,
     High,
+    XHigh,
+    Max,
 }
 
 impl AlibabaReasoningEffort {
@@ -125,8 +128,11 @@ impl AlibabaReasoningEffort {
         match self {
             Self::None => "none",
             Self::Minimal => "minimal",
+            Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 }
@@ -135,6 +141,8 @@ impl AlibabaReasoningEffort {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlibabaSearchStrategy {
+    Turbo,
+    Max,
     Agent,
 }
 
@@ -144,13 +152,67 @@ pub enum AlibabaSearchStrategy {
 pub struct AlibabaSearchOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_strategy: Option<AlibabaSearchStrategy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forced_search: Option<bool>,
 }
 
 impl AlibabaSearchOptions {
     pub const fn agent() -> Self {
         Self {
             search_strategy: Some(AlibabaSearchStrategy::Agent),
+            forced_search: None,
         }
+    }
+
+    pub const fn with_strategy(mut self, strategy: AlibabaSearchStrategy) -> Self {
+        self.search_strategy = Some(strategy);
+        self
+    }
+
+    pub const fn with_forced_search(mut self, enabled: bool) -> Self {
+        self.forced_search = Some(enabled);
+        self
+    }
+}
+
+/// Prompt-cache lifetime for Model Studio's documented top-level cache controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AlibabaPromptCacheTtl {
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
+/// Optional cache-prefix selection mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlibabaPromptCacheMode {
+    Implicit,
+    Explicit,
+}
+
+/// Request-wide prompt-cache controls on Qwen4 Chat Completions and Responses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlibabaPromptCacheOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<AlibabaPromptCacheMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<AlibabaPromptCacheTtl>,
+}
+
+impl AlibabaPromptCacheOptions {
+    pub const fn new(mode: AlibabaPromptCacheMode) -> Self {
+        Self {
+            mode: Some(mode),
+            ttl: None,
+        }
+    }
+
+    pub const fn with_ttl(mut self, ttl: AlibabaPromptCacheTtl) -> Self {
+        self.ttl = Some(ttl);
+        self
     }
 }
 
@@ -162,6 +224,10 @@ pub struct AlibabaChatOptions {
     pub enable_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<AlibabaReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_options: Option<AlibabaPromptCacheOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +244,8 @@ impl AlibabaChatOptions {
         Self {
             enable_thinking: None,
             thinking_budget: None,
+            reasoning_effort: None,
+            prompt_cache_options: None,
             parallel_tool_calls: None,
             enable_search: None,
             search_options: None,
@@ -192,6 +260,16 @@ impl AlibabaChatOptions {
 
     pub const fn with_thinking_budget(mut self, budget: u32) -> Self {
         self.thinking_budget = Some(budget);
+        self
+    }
+
+    pub const fn with_reasoning_effort(mut self, effort: AlibabaReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
+        self
+    }
+
+    pub const fn with_prompt_cache_options(mut self, options: AlibabaPromptCacheOptions) -> Self {
+        self.prompt_cache_options = Some(options);
         self
     }
 
@@ -231,6 +309,31 @@ impl TypedProviderOptions for AlibabaChatOptions {
                 "thinking budget must be greater than zero",
             ));
         }
+        if self.thinking_budget.is_some() && self.reasoning_effort.is_some() {
+            return Err(rejected(
+                "thinking_budget",
+                "cannot be combined with reasoning_effort",
+            ));
+        }
+        if self.enable_thinking == Some(false)
+            && (self.thinking_budget.is_some()
+                || self
+                    .reasoning_effort
+                    .is_some_and(|effort| effort != AlibabaReasoningEffort::None))
+        {
+            return Err(rejected(
+                "enable_thinking",
+                "conflicts with the requested thinking depth",
+            ));
+        }
+        if self.enable_thinking == Some(true)
+            && self.reasoning_effort == Some(AlibabaReasoningEffort::None)
+        {
+            return Err(rejected(
+                "reasoning_effort",
+                "conflicts with enabled thinking",
+            ));
+        }
         if self.search_options.is_some() && self.enable_search != Some(true) {
             return Err(rejected(
                 "search_options",
@@ -248,7 +351,7 @@ impl TypedProviderOptions for AlibabaChatOptions {
 }
 
 /// Alibaba Responses built-in tools.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AlibabaResponsesTool {
     WebSearch,
@@ -264,6 +367,20 @@ pub enum AlibabaResponsesTool {
         server_label: String,
         server_url: String,
     },
+}
+
+impl fmt::Debug for AlibabaResponsesTool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::WebSearch => "WebSearch",
+            Self::WebExtractor => "WebExtractor",
+            Self::CodeInterpreter => "CodeInterpreter",
+            Self::WebSearchImage => "WebSearchImage",
+            Self::ImageSearch => "ImageSearch",
+            Self::FileSearch { .. } => "FileSearch([REDACTED])",
+            Self::Mcp { .. } => "Mcp([REDACTED])",
+        })
+    }
 }
 
 impl AlibabaResponsesTool {
@@ -331,7 +448,7 @@ impl AlibabaResponsesTool {
 }
 
 /// Provider-owned Responses options for Qwen.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct AlibabaResponsesOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -342,12 +459,35 @@ pub struct AlibabaResponsesOptions {
     pub store: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<AlibabaReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_options: Option<AlibabaPromptCacheOptions>,
     /// Enables the native `x-dashscope-session-cache: enable` wire header.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_cache: Option<bool>,
     /// Provider-native Responses tools, extracted by the configured codec policy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_tools: Vec<AlibabaResponsesTool>,
+}
+
+impl fmt::Debug for AlibabaResponsesOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AlibabaResponsesOptions")
+            .field(
+                "previous_response_id",
+                &self.previous_response_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "conversation",
+                &self.conversation.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("store", &self.store)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("prompt_cache_options", &self.prompt_cache_options)
+            .field("session_cache", &self.session_cache)
+            .field("native_tools", &self.native_tools)
+            .finish()
+    }
 }
 
 impl AlibabaResponsesOptions {
@@ -357,6 +497,7 @@ impl AlibabaResponsesOptions {
             conversation: None,
             store: None,
             reasoning_effort: None,
+            prompt_cache_options: None,
             session_cache: None,
             native_tools: Vec::new(),
         }
@@ -379,6 +520,11 @@ impl AlibabaResponsesOptions {
 
     pub const fn with_reasoning_effort(mut self, value: AlibabaReasoningEffort) -> Self {
         self.reasoning_effort = Some(value);
+        self
+    }
+
+    pub const fn with_prompt_cache_options(mut self, options: AlibabaPromptCacheOptions) -> Self {
+        self.prompt_cache_options = Some(options);
         self
     }
 

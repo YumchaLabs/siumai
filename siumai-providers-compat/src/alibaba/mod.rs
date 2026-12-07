@@ -7,6 +7,7 @@
 mod annotations;
 mod embedding;
 mod language;
+pub mod models;
 mod native_error;
 pub mod options;
 mod provider;
@@ -28,7 +29,8 @@ pub use language::{
 };
 pub use options::{
     ALIBABA_SESSION_CACHE_HEADER, AlibabaChatOptions, AlibabaMessagesOptions,
-    AlibabaMessagesThinking, AlibabaPromptCacheBreakpoint, AlibabaReasoningEffort,
+    AlibabaMessagesThinking, AlibabaPromptCacheBreakpoint, AlibabaPromptCacheMode,
+    AlibabaPromptCacheOptions, AlibabaPromptCacheTtl, AlibabaReasoningEffort,
     AlibabaResponsesOptions, AlibabaResponsesTool, AlibabaSearchOptions, AlibabaSearchStrategy,
 };
 pub use provider::{

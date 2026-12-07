@@ -4,8 +4,11 @@
 //! typed options preserve ARK-only thinking, caching, and built-in-tool semantics without putting
 //! them into provider-neutral core requests.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use siumai_core::ReasoningEffort as ArkReasoningEffort;
 use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
 use siumai_protocol_openai::chat_completions::API_MODE_ID as CHAT_API_MODE_ID;
 use siumai_protocol_openai::responses::API_MODE_ID as RESPONSES_API_MODE_ID;
@@ -14,7 +17,7 @@ use crate::internal::language_codec::{
     option_value, rejected, validate_previous_response_id, validate_top_logprobs,
 };
 
-/// ARK Chat thinking mode.
+/// ARK thinking mode. `auto` is supported only by selected models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArkThinkingType {
@@ -23,7 +26,7 @@ pub enum ArkThinkingType {
     Auto,
 }
 
-/// ARK Chat thinking object.
+/// ARK Chat and Responses thinking object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArkThinking {
     #[serde(rename = "type")]
@@ -57,6 +60,8 @@ pub struct ArkChatOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ArkThinking>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ArkReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
@@ -70,6 +75,7 @@ impl ArkChatOptions {
     pub const fn new() -> Self {
         Self {
             thinking: None,
+            reasoning_effort: None,
             parallel_tool_calls: None,
             service_tier: None,
             logprobs: None,
@@ -79,6 +85,11 @@ impl ArkChatOptions {
 
     pub const fn with_thinking(mut self, value: ArkThinking) -> Self {
         self.thinking = Some(value);
+        self
+    }
+
+    pub const fn with_reasoning_effort(mut self, effort: ArkReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
         self
     }
 
@@ -109,11 +120,16 @@ impl TypedProviderOptions for ArkChatOptions {
     const API_MODE: Option<&'static str> = Some(CHAT_API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
+        validate_reasoning(self.thinking, self.reasoning_effort)?;
         validate_top_logprobs(
             self.top_logprobs.map(u32::from),
             20,
             "ARK top_logprobs must not exceed 20",
-        )
+        )?;
+        if self.top_logprobs.is_some() && self.logprobs != Some(true) {
+            return Err(rejected("top_logprobs", "requires logprobs=true"));
+        }
+        Ok(())
     }
 }
 
@@ -155,7 +171,7 @@ impl ArkCaching {
 }
 
 /// ARK Responses built-in tools.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ArkResponsesTool {
     WebSearch {
@@ -181,6 +197,31 @@ pub enum ArkResponsesTool {
     Mcp(ArkMcpTool),
 }
 
+impl fmt::Debug for ArkResponsesTool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WebSearch {
+                max_keyword, limit, ..
+            } => formatter
+                .debug_struct("WebSearch")
+                .field("max_keyword", max_keyword)
+                .field("limit", limit)
+                .finish_non_exhaustive(),
+            Self::ImageProcess => formatter.write_str("ImageProcess"),
+            Self::KnowledgeSearch {
+                limit,
+                dense_weight,
+                ..
+            } => formatter
+                .debug_struct("KnowledgeSearch")
+                .field("limit", limit)
+                .field("dense_weight", dense_weight)
+                .finish_non_exhaustive(),
+            Self::Mcp(tool) => formatter.debug_tuple("Mcp").field(tool).finish(),
+        }
+    }
+}
+
 /// Remote MCP approval policy for ARK Responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -194,7 +235,7 @@ pub enum ArkMcpApproval {
 ///
 /// Provider-controlled authorization headers are intentionally excluded. Callers should use an
 /// MCP endpoint whose own authentication policy is appropriate for the remote service.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArkMcpTool {
     server_label: String,
     server_url: String,
@@ -202,6 +243,17 @@ pub struct ArkMcpTool {
     allowed_tools: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     require_approval: Option<ArkMcpApproval>,
+}
+
+impl fmt::Debug for ArkMcpTool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArkMcpTool")
+            .field("server_url", &"[REDACTED]")
+            .field("allowed_tool_count", &self.allowed_tools.len())
+            .field("require_approval", &self.require_approval)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ArkMcpTool {
@@ -341,9 +393,14 @@ impl ArkResponsesTool {
 }
 
 /// Provider-owned ARK Responses options.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ArkResponsesOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ArkThinking>,
+    /// Encoded as `reasoning.effort` by the Responses codec.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ArkReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_response_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -360,9 +417,34 @@ pub struct ArkResponsesOptions {
     pub native_tools: Vec<ArkResponsesTool>,
 }
 
+impl fmt::Debug for ArkResponsesOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ArkResponsesOptions")
+            .field("thinking", &self.thinking)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field(
+                "previous_response_id",
+                &self.previous_response_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("store", &self.store)
+            .field("caching", &self.caching)
+            .field("expire_at", &self.expire_at)
+            .field("max_tool_calls", &self.max_tool_calls)
+            .field(
+                "context_management",
+                &self.context_management.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("native_tools", &self.native_tools)
+            .finish()
+    }
+}
+
 impl ArkResponsesOptions {
     pub const fn new() -> Self {
         Self {
+            thinking: None,
+            reasoning_effort: None,
             previous_response_id: None,
             store: None,
             caching: None,
@@ -371,6 +453,16 @@ impl ArkResponsesOptions {
             context_management: None,
             native_tools: Vec::new(),
         }
+    }
+
+    pub const fn with_thinking(mut self, thinking: ArkThinking) -> Self {
+        self.thinking = Some(thinking);
+        self
+    }
+
+    pub const fn with_reasoning_effort(mut self, effort: ArkReasoningEffort) -> Self {
+        self.reasoning_effort = Some(effort);
+        self
     }
 
     pub fn with_previous_response_id(mut self, value: impl Into<String>) -> Self {
@@ -415,6 +507,7 @@ impl TypedProviderOptions for ArkResponsesOptions {
     const API_MODE: Option<&'static str> = Some(RESPONSES_API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
+        validate_reasoning(self.thinking, self.reasoning_effort)?;
         validate_previous_response_id(self.previous_response_id.as_deref())?;
         if self.expire_at.is_some_and(|value| value <= 0) {
             return Err(rejected(
@@ -442,6 +535,32 @@ impl TypedProviderOptions for ArkResponsesOptions {
         }
         Ok(())
     }
+}
+
+pub(super) fn validate_reasoning(
+    thinking: Option<ArkThinking>,
+    effort: Option<ArkReasoningEffort>,
+) -> Result<(), ProviderOptionError> {
+    if let (Some(thinking), Some(effort)) = (thinking, effort) {
+        if thinking.r#type == ArkThinkingType::Disabled
+            && !matches!(
+                effort,
+                ArkReasoningEffort::None | ArkReasoningEffort::Minimal
+            )
+        {
+            return Err(rejected(
+                "reasoning_effort",
+                "conflicts with disabled thinking",
+            ));
+        }
+        if thinking.r#type == ArkThinkingType::Enabled && effort == ArkReasoningEffort::None {
+            return Err(rejected(
+                "reasoning_effort",
+                "conflicts with enabled thinking",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub const ARK_BETA_IMAGE_PROCESS_HEADER: &str = "ark-beta-image-process";

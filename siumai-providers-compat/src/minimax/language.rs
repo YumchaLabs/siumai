@@ -23,12 +23,12 @@ use serde_json::Value;
 use siumai_core::{
     ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, MessageRole,
     ModelCatalog, ModelFamily, ModelId, ModelLifecycle, ModelProfile, PlatformId, ProfileError,
-    ProfileId, ProviderId, ReplayDomain, SupportScope, ToolChoice, VerificationDate,
-    VerificationEvidence, VerifiedFidelity,
+    ProfileId, ProviderId, ReasoningEffort, ReplayDomain, SupportScope, ToolChoice,
+    VerificationDate, VerificationEvidence, VerifiedFidelity,
 };
 use siumai_protocol_anthropic::messages::{
     API_MODE_ID as MESSAGES_API_MODE_ID, CacheControlWireStyle, MessagesEncodingRules,
-    PROTOCOL_ID as MESSAGES_PROTOCOL_ID, TemperatureEncodingRule, ThinkingConfig,
+    OutputEffort, PROTOCOL_ID as MESSAGES_PROTOCOL_ID, TemperatureEncodingRule, ThinkingConfig,
 };
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsDialect, ChatCompletionsStreamEndPolicy, DialectError, MaxOutputTokensField,
@@ -42,9 +42,12 @@ use siumai_transport::{EndpointConfig, RequestHeaders};
 use thiserror::Error as ThisError;
 
 use crate::minimax::MinimaxAnnotationResolver;
-use crate::minimax::models::{ALL_LANGUAGE, MINIMAX_M3_1_FLASH, MODEL_CATALOG_VERIFIED_ON};
+use crate::minimax::models::{
+    ALL_LANGUAGE, MINIMAX_M3, MINIMAX_M3_1_FLASH, MINIMAX_M4, MODEL_CATALOG_VERIFIED_ON,
+};
 use crate::minimax::options::{
-    MINIMAX_MESSAGES_SERVICE_TIER_OPTION, MinimaxResponsesReasoning, MinimaxThinking,
+    MINIMAX_MESSAGES_SERVICE_TIER_OPTION, MinimaxReasoningEffort, MinimaxResponsesReasoning,
+    MinimaxThinking,
 };
 
 pub(crate) const PROVIDER_ID: &str = "minimax";
@@ -58,8 +61,7 @@ pub(crate) const OFFICIAL_ORIGIN: &str = "https://api.minimax.io";
 const MESSAGES_SOURCE: &str = "https://platform.minimax.io/docs/api-reference/text-chat-anthropic";
 const CHAT_SOURCE: &str = "https://platform.minimax.io/docs/api-reference/text-chat-openai";
 const RESPONSES_SOURCE: &str = "https://platform.minimax.io/docs/api-reference/responses-create";
-const VERIFIED_ON: &str = "2026-08-06";
-const CHAT_VERIFIED_ON: &str = "2026-09-03";
+const VERIFIED_ON: &str = "2026-12-07";
 const COMPATIBLE_API_VERSION: &str = "2023-06-01";
 
 pub(crate) fn messages_profile(
@@ -134,7 +136,7 @@ fn verified_messages_profile(
         MESSAGES_PROTOCOL_ID,
         MESSAGES_API_MODE_ID,
     )?;
-    let evidence = evidence(MESSAGES_SOURCE, "minimax-messages-2026-08")?;
+    let evidence = evidence(MESSAGES_SOURCE, "minimax-messages-2026-12")?;
     let catalog = ModelCatalog::new(
         ALL_LANGUAGE
             .iter()
@@ -160,8 +162,8 @@ fn verified_openai_profile(
 ) -> Result<siumai_core::ProviderProfile, MinimaxLanguageProfileError> {
     let platform = PlatformId::new(PLATFORM_ID)?;
     let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
-    let chat_evidence = evidence_on(CHAT_SOURCE, CHAT_VERIFIED_ON, "minimax-openai-chat-2026-09")?;
-    let responses_evidence = evidence(RESPONSES_SOURCE, "minimax-responses-2026-08")?;
+    let chat_evidence = evidence(CHAT_SOURCE, "minimax-openai-chat-2026-12")?;
+    let responses_evidence = evidence(RESPONSES_SOURCE, "minimax-responses-2026-12")?;
     let mut profiles = Vec::with_capacity(ALL_LANGUAGE.len() * 2);
     for model in ALL_LANGUAGE {
         profiles.push(model_profile(model, &chat_scope, &chat_evidence)?);
@@ -203,14 +205,20 @@ fn model_profile(
     scope: &SupportScope,
     evidence: &VerificationEvidence,
 ) -> Result<ModelProfile, MinimaxLanguageProfileError> {
-    let evidence = if model == MINIMAX_M3_1_FLASH {
+    let evidence = if matches!(model, MINIMAX_M4 | MINIMAX_M3_1_FLASH | MINIMAX_M3) {
         evidence_on(
             evidence.source().as_str(),
             MODEL_CATALOG_VERIFIED_ON,
-            "minimax-m3.1-flash-model-advisory-2026-10",
+            "minimax-current-language-models-2026-12",
         )?
     } else {
-        evidence.clone()
+        // Older identifiers retain the evidence of their earlier protocol verification.
+        let (date, contract) = match scope.api_mode().as_str() {
+            "chat-completions" => ("2026-09-03", "minimax-openai-chat-2026-09"),
+            "messages" => ("2026-08-06", "minimax-messages-2026-08"),
+            _ => ("2026-08-06", "minimax-responses-2026-08"),
+        };
+        evidence_on(evidence.source().as_str(), date, contract)?
     };
     language_model_profile(model, scope, ModelLifecycle::Active, evidence)
 }
@@ -248,7 +256,7 @@ struct MinimaxMessagesPolicy;
 impl MessagesRequestPolicy for MinimaxMessagesPolicy {
     fn prepare(
         &self,
-        _model: &ModelId,
+        model: &ModelId,
         request: &LanguageRequest,
         options: &mut MessagesCallOptions,
     ) -> Result<MessagesRequestRequirements, Error> {
@@ -256,10 +264,46 @@ impl MessagesRequestPolicy for MinimaxMessagesPolicy {
         if options.top_k().is_some() {
             return Err(unsupported("MiniMax Messages does not support top_k"));
         }
-        if options.output_effort().is_some() {
+        let thinking = options.thinking();
+        let effort = options.output_effort();
+        if effort.is_some() && !supports_tunable_thinking(model) {
             return Err(unsupported(
-                "MiniMax Messages does not support Anthropic output effort",
+                "MiniMax Messages model does not support output effort",
             ));
+        }
+        if matches!(thinking, Some(ThinkingConfig::Disabled)) {
+            if always_thinks(model) {
+                return Err(unsupported(
+                    "MiniMax M4 and M3.1 Flash always enable thinking",
+                ));
+            }
+            if effort.is_some() {
+                return Err(invalid(
+                    "MiniMax output effort conflicts with disabled thinking",
+                ));
+            }
+        }
+        if let Some(portable) = request.generation.reasoning {
+            let consistent = match portable {
+                ReasoningEffort::None => {
+                    matches!(thinking, Some(ThinkingConfig::Disabled)) && effort.is_none()
+                }
+                _ => effort.is_some_and(|effort| {
+                    matches!(
+                        (portable, effort),
+                        (ReasoningEffort::Low, OutputEffort::Low)
+                            | (ReasoningEffort::Medium, OutputEffort::Medium)
+                            | (ReasoningEffort::High, OutputEffort::High)
+                            | (ReasoningEffort::XHigh, OutputEffort::XHigh)
+                            | (ReasoningEffort::Max, OutputEffort::Max)
+                    )
+                }),
+            };
+            if !consistent {
+                return Err(invalid(
+                    "MiniMax Messages provider reasoning conflicts with portable reasoning",
+                ));
+            }
         }
         if options.fallbacks().is_some() {
             return Err(unsupported(
@@ -316,8 +360,8 @@ impl ChatCodecPolicy for MinimaxChatPolicy {
 
     fn prepare(
         &self,
-        _model: &ModelId,
-        request: LanguageRequest,
+        model: &ModelId,
+        mut request: LanguageRequest,
         dialect: ChatCompletionsDialect,
         mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedChatCall, Error> {
@@ -341,6 +385,7 @@ impl ChatCodecPolicy for MinimaxChatPolicy {
         }
         validate_tool_choice(request.tool_choice.as_ref(), false)?;
         validate_openai_extra(&extra, false)?;
+        prepare_chat_reasoning(model, &mut request, &mut extra)?;
         extra.insert("reasoning_split".to_string(), Value::Bool(true));
         let dialect = dialect
             .with_replayable_reasoning_details_field(self.reasoning_details.clone())
@@ -365,7 +410,7 @@ impl ResponsesCodecPolicy for MinimaxResponsesPolicy {
 
     fn prepare(
         &self,
-        _model: &ModelId,
+        model: &ModelId,
         request: LanguageRequest,
         extra: BTreeMap<String, Value>,
     ) -> Result<PreparedResponsesCall, Error> {
@@ -386,6 +431,16 @@ impl ResponsesCodecPolicy for MinimaxResponsesPolicy {
         }
         validate_tool_choice(request.tool_choice.as_ref(), true)?;
         validate_openai_extra(&extra, true)?;
+        let effort = extra
+            .get("reasoning")
+            .and_then(|reasoning| reasoning.get("effort"))
+            .and_then(Value::as_str)
+            .or_else(|| request.generation.reasoning.map(ReasoningEffort::as_str));
+        if always_thinks(model) && matches!(effort, Some("none" | "minimal")) {
+            return Err(unsupported(
+                "MiniMax M4 and M3.1 Flash require a reasoning effort from low through max",
+            ));
+        }
         Ok(responses_call(request, extra, Vec::new()))
     }
 
@@ -498,6 +553,17 @@ fn validate_openai_extra(extra: &BTreeMap<String, Value>, responses: bool) -> Re
                     invalid("invalid MiniMax thinking option").with_source(source)
                 })?;
             }
+            "reasoning_effort" if !responses => {
+                let effort: MinimaxReasoningEffort = serde_json::from_value(value.clone())
+                    .map_err(|source| {
+                        invalid("invalid MiniMax reasoning_effort option").with_source(source)
+                    })?;
+                if effort.output_effort().is_none() {
+                    return Err(invalid(
+                        "MiniMax Chat reasoning_effort must be low, medium, high, xhigh, or max",
+                    ));
+                }
+            }
             "reasoning" if responses => {
                 serde_json::from_value::<MinimaxResponsesReasoning>(value.clone()).map_err(
                     |source| invalid("invalid MiniMax reasoning option").with_source(source),
@@ -512,6 +578,70 @@ fn validate_openai_extra(extra: &BTreeMap<String, Value>, responses: bool) -> Re
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+fn always_thinks(model: &ModelId) -> bool {
+    matches!(model.as_str(), MINIMAX_M4 | MINIMAX_M3_1_FLASH)
+}
+
+fn supports_tunable_thinking(model: &ModelId) -> bool {
+    always_thinks(model) || !ALL_LANGUAGE.contains(&model.as_str())
+}
+
+fn prepare_chat_reasoning(
+    model: &ModelId,
+    request: &mut LanguageRequest,
+    extra: &mut BTreeMap<String, Value>,
+) -> Result<(), Error> {
+    let thinking = extra
+        .get("thinking")
+        .and_then(|thinking| thinking.get("type"))
+        .and_then(Value::as_str);
+    let native_effort = extra.get("reasoning_effort").and_then(Value::as_str);
+    let portable = request.generation.reasoning;
+    if let (Some(native), Some(portable)) = (native_effort, portable)
+        && native != portable.as_str()
+    {
+        return Err(invalid(
+            "MiniMax Chat provider reasoning conflicts with portable reasoning",
+        ));
+    }
+    let disabled = thinking == Some("disabled") || portable == Some(ReasoningEffort::None);
+    let effort = native_effort.or_else(|| {
+        portable
+            .filter(|effort| *effort != ReasoningEffort::None)
+            .map(ReasoningEffort::as_str)
+    });
+    if disabled && always_thinks(model) {
+        return Err(unsupported(
+            "MiniMax M4 and M3.1 Flash always enable thinking",
+        ));
+    }
+    if disabled && (effort.is_some() || thinking == Some("adaptive")) {
+        return Err(invalid(
+            "MiniMax reasoning effort conflicts with the selected thinking mode",
+        ));
+    }
+    if let Some(effort) = effort {
+        if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+            return Err(unsupported(
+                "MiniMax Chat reasoning effort must be low, medium, high, xhigh, or max",
+            ));
+        }
+        if !supports_tunable_thinking(model) {
+            return Err(unsupported(
+                "MiniMax Chat model does not support tuning thinking depth",
+            ));
+        }
+    }
+    if portable == Some(ReasoningEffort::None) {
+        request.generation.reasoning = None;
+        extra.insert(
+            "thinking".to_string(),
+            serde_json::json!({"type": "disabled"}),
+        );
     }
     Ok(())
 }

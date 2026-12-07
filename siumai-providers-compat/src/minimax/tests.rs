@@ -219,7 +219,7 @@ fn provider_identity_modes_and_credentials_are_rust_first() {
     );
     let manifest = provider.support_manifest();
     assert_eq!(manifest.profiles().len(), 4);
-    assert_eq!(manifest.native_claims().len(), 11);
+    assert_eq!(manifest.native_claims().len(), 12);
     assert!(manifest.native_claims().iter().any(|claim| {
         claim
             .scope()
@@ -261,13 +261,18 @@ fn provider_identity_modes_and_credentials_are_rust_first() {
 }
 
 #[test]
-fn m3_1_flash_advisory_has_independent_evidence_and_preserves_open_ids() {
+fn current_model_advisories_have_december_evidence_and_preserve_open_ids() {
     assert_eq!(MINIMAX_M3_1_FLASH, "MiniMax-M3.1-Flash");
     assert!(crate::minimax::models::ALL_LANGUAGE.contains(&MINIMAX_M3_1_FLASH));
     let provider = MinimaxProvider::builder(MinimaxCredential::api_key("test-key"))
         .build()
         .expect("provider");
-    for id in [MINIMAX_M3_1_FLASH, MINIMAX_M3, "future-minimax-model"] {
+    for id in [
+        crate::minimax::MINIMAX_M4,
+        MINIMAX_M3_1_FLASH,
+        MINIMAX_M3,
+        "future-minimax-model",
+    ] {
         for api in [
             MinimaxLanguageApi::Messages,
             MinimaxLanguageApi::ChatCompletions,
@@ -294,24 +299,19 @@ fn m3_1_flash_advisory_has_independent_evidence_and_preserves_open_ids() {
                 .expect("M3.1 Flash advisory");
             assert_eq!(
                 advisory.evidence().verified_at().value().to_string(),
-                "2026-10-25"
+                "2026-12-07"
             );
             assert_eq!(advisory.evidence().source(), claim.evidence().source());
-            let protocol_date = if claim.scope().api_mode().as_str() == "chat-completions" {
-                "2026-09-03"
-            } else {
-                "2026-08-06"
-            };
             assert_eq!(
                 claim.evidence().verified_at().value().to_string(),
-                protocol_date
+                "2026-12-07"
             );
             assert_eq!(
                 catalog
                     .get(claim.scope(), &previous)
                     .expect("retained M3 advisory")
                     .evidence(),
-                claim.evidence()
+                advisory.evidence()
             );
         }
     }

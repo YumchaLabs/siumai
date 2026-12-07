@@ -13,7 +13,7 @@ use crate::internal::language_codec::{
     parse_options, project_typed_reasoning, responses_call,
 };
 use crate::internal::support::{
-    chat_and_responses_scopes, protocol_evidence, scope as support_scope,
+    chat_and_responses_scopes, model_profile, protocol_evidence, scope as support_scope,
     verified_profile as build_verified_profile,
 };
 use crate::openai_compatible::extension::v1::{
@@ -24,8 +24,9 @@ use chrono::NaiveDate;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use siumai_core::{
-    ApiStability, Error, ErrorKind, InvalidId, LanguageRequest, ModelCatalog, ModelFamily, ModelId,
-    PlatformId, ProfileError, ProfileId, ProviderId, ProviderScope, ReplayDomain, VerificationDate,
+    ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, ModelCatalog,
+    ModelFamily, ModelId, ModelLifecycle, ModelOperation, PlatformId, ProfileError, ProfileId,
+    ProviderId, ProviderScope, ReasoningEffort, ReplayDomain, SupportScope, VerificationDate,
     VerifiedFidelity,
 };
 use siumai_protocol_anthropic::messages::{
@@ -35,13 +36,16 @@ use siumai_protocol_anthropic::messages::{
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsDialect, DialectError, MaxOutputTokensField, WireFieldName,
 };
-use siumai_protocol_openai::responses::ResponsesWireDialect;
+use siumai_protocol_openai::responses::{
+    RequestEncodingOptions, ResponsesWireDialect, encode_request_with_options_and_resolver,
+};
 use siumai_transport::EndpointConfig;
 use thiserror::Error as ThisError;
 
 use crate::alibaba::annotations::{
-    AlibabaAnnotationResolver, AlibabaChatAnnotationResolver, AlibabaContentCache,
+    AlibabaAnnotationResolver, AlibabaContentCache, AlibabaPromptCacheResolver,
 };
+use crate::alibaba::models;
 use crate::alibaba::options::{
     ALIBABA_SESSION_CACHE_HEADER, AlibabaChatOptions, AlibabaPromptCacheBreakpoint,
     AlibabaResponsesOptions, AlibabaResponsesTool,
@@ -57,10 +61,11 @@ pub const CHAT_SOURCE: &str =
     "https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions";
 pub const RESPONSES_SOURCE: &str =
     "https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-responses";
-pub const VERIFIED_ON: &str = "2026-08-05";
+pub const VERIFIED_ON: &str = "2026-12-07";
+const RESPONSES_VERIFIED_ON: &str = "2026-12-07";
 pub const MESSAGES_SOURCE: &str =
     "https://www.alibabacloud.com/help/en/model-studio/anthropic-api-messages";
-pub const MESSAGES_VERIFIED_ON: &str = "2026-08-08";
+pub const MESSAGES_VERIFIED_ON: &str = "2026-12-07";
 
 pub(crate) const MESSAGES_API_VERSION: &str = "2023-06-01";
 
@@ -86,14 +91,15 @@ pub(crate) fn messages_profile(
         let evidence = protocol_evidence::<AlibabaProfileError>(
             MESSAGES_SOURCE,
             verified_at,
-            "alibaba-anthropic-messages-2026-08",
+            "alibaba-anthropic-messages-2026-12",
         )?;
+        let catalog = language_catalog(&scope, &evidence)?;
         let provider_profile = build_verified_profile(
             ProfileId::new("alibaba-messages")?,
             VerifiedFidelity::Compatible,
             ApiStability::Stable,
             [(scope, evidence)],
-            ModelCatalog::default(),
+            ModelCatalog::new(catalog)?,
         )?;
         AnthropicCompatibleProfile::verified(provider_profile, endpoint, MESSAGES_API_VERSION)?
             .with_replay_domain(replay_domain)?
@@ -175,18 +181,24 @@ fn verified_profile(
     let platform = PlatformId::new(PLATFORM_ID)?;
     let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
     let verified_at = VerificationDate::new(
-        NaiveDate::from_ymd_opt(2026, 8, 5).ok_or(AlibabaProfileError::InvalidVerificationDate)?,
+        NaiveDate::parse_from_str(VERIFIED_ON, "%Y-%m-%d")
+            .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
     );
     let chat_evidence = protocol_evidence::<AlibabaProfileError>(
         CHAT_SOURCE,
         verified_at,
-        "alibaba-openai-chat-2026-08",
+        "alibaba-openai-chat-2026-12",
     )?;
     let responses_evidence = protocol_evidence::<AlibabaProfileError>(
         RESPONSES_SOURCE,
-        verified_at,
-        "alibaba-openai-responses-2026-08",
+        VerificationDate::new(
+            NaiveDate::parse_from_str(RESPONSES_VERIFIED_ON, "%Y-%m-%d")
+                .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
+        ),
+        "alibaba-openai-responses-2026-12",
     )?;
+    let mut catalog = language_catalog(&chat_scope, &chat_evidence)?;
+    catalog.extend(language_catalog(&responses_scope, &responses_evidence)?);
     Ok(build_verified_profile(
         ProfileId::new(PROVIDER_ID)?,
         VerifiedFidelity::Compatible,
@@ -195,8 +207,59 @@ fn verified_profile(
             (chat_scope, chat_evidence),
             (responses_scope, responses_evidence),
         ],
-        ModelCatalog::default(),
+        ModelCatalog::new(catalog)?,
     )?)
+}
+
+fn language_catalog(
+    scope: &SupportScope,
+    evidence: &siumai_core::VerificationEvidence,
+) -> Result<Vec<siumai_core::ModelProfile>, AlibabaProfileError> {
+    let lifecycle_evidence = protocol_evidence::<AlibabaProfileError>(
+        models::MODEL_LIFECYCLE_SOURCE,
+        VerificationDate::new(
+            NaiveDate::parse_from_str(models::MODEL_VERIFIED_ON, "%Y-%m-%d")
+                .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
+        ),
+        "alibaba-model-lifecycle-2026-12",
+    )?;
+    let mut catalog = Vec::new();
+    for model in models::CURRENT_LANGUAGE {
+        catalog.push(model_profile::<AlibabaProfileError>(
+            model,
+            scope,
+            [ModelOperation::Generate, ModelOperation::Stream],
+            ModelLifecycle::Active,
+            evidence.clone(),
+        )?);
+    }
+    for (model, lifecycle) in [
+        (
+            models::QWEN_PLUS,
+            ModelLifecycle::Deprecated { replacement: None },
+        ),
+        (
+            models::QWEN_FLASH,
+            ModelLifecycle::Deprecated { replacement: None },
+        ),
+        (
+            models::QWEN3_MAX,
+            ModelLifecycle::Retired { replacement: None },
+        ),
+        (
+            models::QWEN_MAX,
+            ModelLifecycle::Deprecated { replacement: None },
+        ),
+    ] {
+        catalog.push(model_profile::<AlibabaProfileError>(
+            model,
+            scope,
+            [ModelOperation::Generate, ModelOperation::Stream],
+            lifecycle,
+            lifecycle_evidence.clone(),
+        )?);
+    }
+    Ok(catalog)
 }
 
 #[derive(Debug, ThisError)]
@@ -204,6 +267,8 @@ fn verified_profile(
 pub enum AlibabaProfileError {
     #[error("invalid Alibaba identity: {0}")]
     Identity(#[from] InvalidId),
+    #[error("invalid Alibaba model catalog: {0}")]
+    Catalog(#[from] CatalogError),
     #[error("invalid Alibaba support evidence: {0}")]
     Profile(#[from] ProfileError),
     #[error("invalid Alibaba Chat dialect: {0}")]
@@ -221,12 +286,12 @@ struct AlibabaChatCodecPolicy;
 
 impl ChatCodecPolicy for AlibabaChatCodecPolicy {
     fn name(&self) -> &'static str {
-        "alibaba-qwen-chat-2026-08"
+        "alibaba-qwen-chat-2026-12"
     }
 
     fn prepare(
         &self,
-        _model: &ModelId,
+        model: &ModelId,
         request: LanguageRequest,
         dialect: ChatCompletionsDialect,
         mut extra: BTreeMap<String, Value>,
@@ -236,12 +301,11 @@ impl ChatCodecPolicy for AlibabaChatCodecPolicy {
             "Alibaba Chat options have an invalid wire shape",
             "Alibaba Chat options are invalid",
         )?;
-        let has_prompt_cache = !options.prompt_cache_breakpoints.is_empty();
+        validate_chat_reasoning(model, &request, &options)?;
         let request = attach_chat_cache_annotations(request, &options.prompt_cache_breakpoints)?;
         extra.remove("prompt_cache_breakpoints");
         Ok(PreparedChatCall {
-            prompt_cache_resolver: has_prompt_cache
-                .then(|| Arc::new(AlibabaChatAnnotationResolver) as Arc<_>),
+            prompt_cache_resolver: Some(Arc::new(AlibabaPromptCacheResolver)),
             ..chat_call(request, dialect, extra)
         })
     }
@@ -271,7 +335,9 @@ impl ChatCodecPolicy for AlibabaChatCodecPolicy {
                 let Some(block) = block.as_object_mut() else {
                     continue;
                 };
-                if block.remove("prompt_cache_breakpoint").is_some() {
+                if !prepared.extra.contains_key("prompt_cache_options")
+                    && block.remove("prompt_cache_breakpoint").is_some()
+                {
                     block.insert(
                         "cache_control".to_string(),
                         serde_json::json!({"type": "ephemeral"}),
@@ -288,7 +354,7 @@ struct AlibabaResponsesCodecPolicy;
 
 impl ResponsesCodecPolicy for AlibabaResponsesCodecPolicy {
     fn name(&self) -> &'static str {
-        "alibaba-qwen-responses-2026-08"
+        "alibaba-qwen-responses-2026-12"
     }
 
     fn prepare(
@@ -351,6 +417,63 @@ impl ResponsesCodecPolicy for AlibabaResponsesCodecPolicy {
         }
         Ok(prepared)
     }
+
+    fn encode_request(
+        &self,
+        scope: &ProviderScope,
+        model: &ModelId,
+        prepared: &PreparedResponsesCall,
+        stream: bool,
+    ) -> Result<Value, Error> {
+        let mut encoding = RequestEncodingOptions::new(stream).with_extra(prepared.extra.clone());
+        for tool in &prepared.native_tools {
+            encoding = encoding.with_native_tool(tool.clone());
+        }
+        for (name, options) in &prepared.function_tools {
+            encoding = encoding.with_function_tool_options(name, options.clone());
+        }
+        encode_request_with_options_and_resolver(
+            scope,
+            model,
+            &prepared.request,
+            &encoding,
+            &AlibabaPromptCacheResolver,
+        )
+    }
+}
+
+fn validate_chat_reasoning(
+    model: &ModelId,
+    request: &LanguageRequest,
+    options: &AlibabaChatOptions,
+) -> Result<(), Error> {
+    if model.as_str() == models::QWEN4_MAX
+        && options
+            .thinking_budget
+            .is_some_and(|budget| budget > 262_144)
+    {
+        return Err(invalid("Qwen4 Max thinking_budget must not exceed 262144"));
+    }
+    if let Some(effort) = request.generation.reasoning {
+        if options
+            .reasoning_effort
+            .is_some_and(|native| native.as_str() != effort.as_str())
+            || options.thinking_budget.is_some()
+        {
+            return Err(invalid(
+                "Alibaba portable reasoning conflicts with provider reasoning controls",
+            ));
+        }
+        if options
+            .enable_thinking
+            .is_some_and(|enabled| enabled == (effort == ReasoningEffort::None))
+        {
+            return Err(invalid(
+                "Alibaba portable reasoning conflicts with enable_thinking",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn attach_chat_cache_annotations(
@@ -400,7 +523,7 @@ fn prepare_reasoning_options(
         }
         if let Some(effort) = reasoning.get("effort") {
             match effort.as_str() {
-                Some("none" | "minimal" | "medium" | "high") => {}
+                Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") => {}
                 Some(_) | None => {
                     return Err(invalid("Alibaba reasoning.effort is invalid"));
                 }
