@@ -48,7 +48,7 @@ async fn fetch_ticket(id: String, #[state] tenant: String) -> String {
 }
 
 async fn example() -> Result<(), Error> {
-    let result = generate_text(openai("gpt-5"))
+    let result = generate_text(openai("gpt-6.2-sol"))
         .system("Summarize the support ticket.")
         .prompt("Check ticket T-42.")
         .tool(fetch_ticket("acme".to_owned()))
@@ -63,8 +63,8 @@ async fn example() -> Result<(), Error> {
 
 Key mappings:
 
-- `openai("gpt-5")` / `anthropic("claude-sonnet-4-6")` / `google("gemini-2.5-flash")` /
-  `bedrock("amazon.nova-lite-v1:0")` / `vertex_gemini("gemini-2.5-flash")` map directly to
+- `openai("gpt-6.2-sol")` / `anthropic("claude-sonnet-5-5")` / `google("gemini-4-hydrogen")` /
+  `bedrock("amazon.nova-lite-v1:0")` / `vertex_gemini("gemini-4-hydrogen")` map directly to
   process-shared lazy selectors (no manual client plumbing required).
 - `stopWhen` -> `StopWhen::{step_count, has_tool_call, all, any, token_budget, no_tool_calls, custom}`.
 - `prepareStep` -> `.prepare_step(...)` (and built-in `.deferred_tool(...)` for dynamic tool discovery).
@@ -97,9 +97,8 @@ If you use `async-openai` for OpenAI endpoints, Siumai offers both:
 1. **Higher-level portable calls**: Language calls (`generate_text`, `stream_text`) switch cleanly
    across OpenAI, Anthropic, Gemini, Vertex AI Gemini, Amazon Bedrock, 13 compatible presets
    (`ollama`, `vllm`, `openrouter`, `azure_openai`, etc.), and focused vendor integrations such as
-   `deepseek`, `groq`, and `xai`. For embeddings, images, speech, transcription, and reranking, see
-   the [six-family selector table](../../README.md#choose-a-model-family) for each provider's
-   supported families.
+   `cohere`, `deepseek`, `groq`, and `xai`. The selector table lists each provider's supported
+   families. [Six-family selectors](../../README.md#choose-a-model-family)
 2. **Faithful native OpenAI access** via `Siumai::builder().openai_from_env()?` or
    `siumai-provider-openai` directly: OpenAI Responses API, Files, Vector Stores, Conversations,
    Batches, typed Responses options, and optional Realtime / Responses WebSocket sessions.
@@ -108,6 +107,16 @@ If you use `async-openai` for OpenAI endpoints, Siumai offers both:
    requests and project canonical responses/streams across OpenAI Chat Completions, OpenAI Responses,
    Anthropic Messages (strict or `MessagesProjectionMode::CrossProtocol`), and Gemini
    GenerateContent, alongside Vercel UI Message Stream v1 (UI history/approval decoding and UI SSE).
+
+## Provider-specific calls
+
+| To migrate | Siumai API |
+|---|---|
+| Bedrock Agent Runtime Rerank | Use `bedrock_rerank` with SigV4 credentials. For an explicit next-page token, call `BedrockRerankModel::rerank_page`. [Amazon Bedrock guide](../providers/amazon-bedrock.md#rerank-text-candidates) |
+| Cohere v2 Chat | Use `cohere` for buffered or streaming language calls with tools. `CohereChatOptions` exposes typed thinking, JSON output, and strict tool controls. [Cohere guide](../providers/cohere.md#v2-chat) |
+| Azure OpenAI | Use the deployment name with the Language, Embedding, Image, Speech, or Transcription selector. Resource v1 accepts an explicit Responses handle. [Azure OpenAI guide](../providers/openai-compatible.md#azure-openai-deployments) |
+| Mistral | Use `mistral` for Chat Completions, `mistral_embedding` for text vectors, and `mistral_transcription` for final-result transcription. [Mistral guide](../providers/openai-compatible.md#mistral-chat-embeddings-and-transcription) |
+| OpenRouter or Perplexity | Bind `OpenRouterOptions` for provider routing, reasoning, or usage reporting. Bind `PerplexityOptions` for Sonar search filters and read citations from the completed response. [Preset options](../providers/openai-compatible.md#openrouter-and-perplexity-call-options) |
 
 ## Opt-in live verification
 

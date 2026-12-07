@@ -6,6 +6,11 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ### Added
 
+- *(providers)* **Wave 10 provider and model advisory refresh (2026-12-07)**
+  - Added native Amazon Bedrock Agent Runtime Rerank with SigV4 and Cohere v2 Chat with streaming, tools, thinking, and JSON output.
+  - Expanded Azure OpenAI to five model families with explicit resource-v1 Responses. Added Mistral text embeddings and final-result transcription, OpenRouter routing and usage options, and Perplexity Sonar search controls and citations. Updated the Together base URL to `https://api.together.ai/v1`.
+  - Extended OpenAI language and media options, Anthropic Messages thinking and compaction, Gemini Interactions controls, and Bedrock Converse options.
+  - Refreshed model IDs and lifecycle advice across the native and focused vendor providers. [Model advisories](docs/providers/model-advisories.md) · [Provider support policy](docs/providers/support-policy.md)
 - *(protocols/server)* **Multi-protocol gateway kernel (4 bidirectional model wire protocols + Vercel UI Stream v1)**:
   - Added inbound request decoders and outbound JSON/SSE encoders across `siumai-protocol-openai` (`decode_chat_completions_request`, `encode_chat_completions_response`, `decode_responses_request`, `encode_responses_response`, `ResponsesSseEncoder`), `siumai-protocol-anthropic` (`decode_messages_request`, `MessagesProjectionMode::{Strict, CrossProtocol}`, mode-aware JSON/SSE encoders), and `siumai-protocol-gemini` (`decode_generate_content_request`, `encode_generate_content_response`, `GenerateContentSseEncoder`).
   - Wired all four model wire protocols (inbound decode, JSON, SSE, and Axum helpers) alongside Vercel UI Message Stream v1 (UI history/approval decoding and UI SSE) into `siumai-server` (adding `openai-responses-sse` and `gemini-sse` features) and enabled them under `siumai`'s `server` feature for cross-protocol projection of canonical text, tool calls, and supported streaming events.

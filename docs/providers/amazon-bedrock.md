@@ -1,6 +1,7 @@
 # Amazon Bedrock Runtime
 
-Enable `aws-bedrock` in the facade for `bedrock`, `bedrock_embedding`, and `bedrock_image`.
+Enable `aws-bedrock` in the facade for `bedrock`, `bedrock_embedding`, `bedrock_image`, and
+`bedrock_rerank`.
 Use `Siumai::builder().aws_bedrock()` or `siumai::providers::aws_bedrock::BedrockProvider`
 for explicit configuration. The provider ID is `amazon-bedrock` on platform `aws`. Building
 a provider and binding model handles are network-free. Choose the region and model ID or
@@ -15,7 +16,7 @@ Explicit configuration uses `BedrockCredential::api_key` or `BedrockCredential::
 [Bedrock API keys](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html) ·
 [AWS SigV4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html)
 
-The three selectors share a static snapshot of `AWS_*` credentials taken when the shared
+The selectors share a static snapshot of `AWS_*` credentials taken when the shared
 provider first initializes. For a service that rotates temporary STS credentials, pass
 `BedrockCredential::sigv4_provider(source)` to `with_credential` through
 `Siumai::builder().aws_bedrock().configure(...)`. The host-owned `BedrockCredentialSource`
@@ -25,15 +26,41 @@ material changes. Both `AuthRefresh` and `CredentialRevision` are available from
 
 ## Model families
 
-Siumai's official Bedrock Runtime scopes are native and stable. The wire contracts below were
-verified against AWS documentation on 2026-12-06. Offline fixtures cover signing, request and
-response mapping, and EventStream framing.
+Siumai's official Bedrock scopes are native and stable. Offline fixtures cover signing, request
+and response mapping, EventStream framing, and Rerank page boundaries.
 
-| Family | Protocol / API mode | Siumai scope | AWS evidence |
-|---|---|---|---|
-| Language | `bedrock-converse` / `converse` | `Converse` for buffered output and `ConverseStream` for streaming. `BedrockCachePoint` annotates a message, content block, or tool with an explicit cache checkpoint. `BedrockCacheTtl` exposes 5-minute and 1-hour TTLs. | [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), [prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html) |
-| Embedding | `bedrock-invoke` / `invoke` | Text embeddings via `InvokeModel`. Titan Text Embeddings v1/v2 take one text per call. Cohere Embed v3/v4 accept batches of text. | [Titan Text Embeddings](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html), [Cohere Embed v3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html), [Cohere Embed v4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html) |
-| Image | `bedrock-invoke` / `invoke` | Historical `TEXT_IMAGE` codec with PNG output and `BedrockImageOptions`. Live use requires a deployment that accepts this request shape. | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html), [Titan Image request format](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-image.html) |
+| Family | Protocol / API mode | Siumai scope | Verified | AWS evidence |
+|---|---|---|---|---|
+| Language | `bedrock-converse` / `converse` | `Converse` for buffered output and `ConverseStream` for streaming. `BedrockCachePoint` annotates a message, content block, or tool with a cache checkpoint and `BedrockCacheTtl` exposes 5-minute and 1-hour TTLs. | 2026-12-06 | [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), [prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html) |
+| Embedding | `bedrock-invoke` / `invoke` | Text embeddings via `InvokeModel`. Titan Text Embeddings v1/v2 take one text per call. Cohere Embed v3/v4 accept batches of text. | 2026-12-06 | [Model parameters](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html), [Titan Text Embeddings](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html), [Cohere Embed v3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html), [Cohere Embed v4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html) |
+| Image | `bedrock-invoke` / `invoke` | Historical `TEXT_IMAGE` codec with PNG output and `BedrockImageOptions`. Live use requires a deployment that accepts this request shape. | 2026-12-06 | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html), [Titan Image request format](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-image.html) |
+| Rerank | `bedrock-agent-runtime-rerank` / `rerank` | `POST /rerank` on the regional `bedrock-agent-runtime` endpoint. Ranks inline text candidates against a text query. | 2026-12-07 | [Rerank API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html), [Rerank models](https://docs.aws.amazon.com/bedrock/latest/userguide/rerank-supported.html) |
+
+## Claude and Nova on Converse
+
+`BedrockConverseOptions::with_adaptive_thinking` encodes Claude adaptive thinking and optional
+`output_config.effort`. `anthropic_beta` sets `additionalModelRequestFields.anthropic_beta` for
+explicit Claude beta opt-ins. `nova_top_k` sends values from 0 through 128 for supported Nova v1
+understanding models. `with_service_tier` and `with_performance_latency` set the corresponding
+Converse request fields. The provider validates known sampling and thinking conflicts before
+submission. The Claude-on-Bedrock hints checked on 2026-12-07 include `anthropic.claude-fable-5-2`
+and `anthropic.claude-mythos-5-2`. [Bedrock model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html) ·
+[Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html)
+
+## Rerank text candidates
+
+Use SigV4 credentials to bind `provider.rerank(model)` on AWS. Rerank uses the regional Agent
+Runtime endpoint even when Converse and InvokeModel use the regional Runtime endpoint. An AWS
+Bearer API key configuration omits Rerank. Pass a foundation-model ID such as
+`amazon.rerank-v1:0` or `cohere.rerank-v3-5:0`, or supply a model ARN explicitly.
+
+The portable `RerankModel` returns one response. For pagination, use
+`BedrockRerankModel::rerank_page` and read `BedrockRerankPage::next_token()`. Bind
+`BedrockRerankOptions::next_token` with `CallOptions::with_provider_options_for` for the next
+page using the same model and request. The request accepts up to 1,000 candidates, with up to
+32,000 characters in the query and each candidate. [Rerank API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html)
+
+## Historical image codec
 
 AWS retired Nova Canvas on 2026-09-30. Titan Image Generator G1 v2 reached end of life on
 2026-06-30. The image codec and offline fixtures retain these historical contracts. For live

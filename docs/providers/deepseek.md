@@ -3,8 +3,8 @@
 - Provider identity: `deepseek`
 - Technical platforms: `deepseek-api` and `deepseek-beta-api`
 - Language modes: Chat Completions, Responses, and Anthropic-compatible Messages
-- Protocol evidence refreshed: 2026-08-14
-- Latest model-ID evidence: 2026-10-25
+- Lifecycle and Responses model advisory refresh: 2026-12-07
+- Protocol evidence: [Evidence](#evidence)
 - Owning crate: `siumai-providers-compat` (feature `deepseek`, facade feature `deepseek`)
 
 DeepSeek model identifiers are open caller input. Known model constants and profile catalog entries
@@ -13,40 +13,34 @@ callable when they satisfy the selected protocol's structural requirements.
 
 ## Model-ID advisories
 
-As checked on 2026-10-25, the official model catalog names `deepseek-flash` as the current Flash
-identifier. `DEEPSEEK_FLASH` is available in the provider's public `models` module and the facade's
-`siumai::providers::deepseek::models` module. The existing ordinary Chat Completions, Responses,
-and Messages advisory catalogs include this identifier for basic generation and streaming through
-their existing codecs. The beta Chat catalog is unchanged; open model IDs remain constructible
-there without a new named advisory claim.
+`DEEPSEEK_FLASH` names `deepseek-flash`, the active Flash ID first recorded on 2026-10-25.
+`deepseek-v4-pro` also has active rows in ordinary Chat Completions, Responses, and Messages.
+Those catalogs mark `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` deprecated with
+`deepseek-flash` as the replacement. `deepseek-chat` and `deepseek-reasoner` retired on
+2026-07-24 with the same replacement. [Model advisories](model-advisories.md)
 
-The old `DEEPSEEK_V4_FLASH` constant retains the literal `deepseek-v4-flash`; the provider still
-accepts that name for compatibility routing. V4 Pro's existing advisory state is unchanged.
-Only the new Flash row carries the independent 2026-10-25 model-ID evidence. Existing model rows
-and protocol compatibility claims retain their previous evidence dates. This refresh does not
-add vision support, request parameters, or new protocol behavior.
+## Language modes and typed options
 
-## Responses API
+| Provider method | Protocol / API mode | Scope |
+|---|---|---|
+| `chat_completions(model)` | `openai` / `chat-completions` | `DeepSeekChatOptions` exposes thinking, reasoning effort, `logprobs`, `top_logprobs`, and `user_id`. |
+| `responses(model)` | `openai.responses` / `responses` | `POST /v1/responses` accepts the reasoning effort, logprobs, caller identity, and hosted tool controls in `DeepSeekResponsesOptions`. Unsupported stateful controls fail before submission. |
+| `messages(model)` | `anthropic-messages` / `messages` | `DeepSeekMessagesOptions` exposes adaptive or disabled thinking and `output_config.effort`. |
+| `beta_chat_completions(model)` | `openai` / `chat-completions` | The experimental `deepseek-beta-api` platform supports strict tools and assistant prefixes, with text-only media scope. |
 
-The Responses protocol contract was verified on 2026-08-14. The model-ID advisory checked on
-2026-10-25 adds `deepseek-flash` alongside the retained `deepseek-v4-flash` and `deepseek-v4-pro`
-entries in the Responses profile and public advisory catalog. The runtime does not reject a model
-merely because it is absent from that dated catalog.
-
-Siumai retains provider-owned validation for the implemented Responses wire contract. Unsupported
-stateful and service-owned controls fail before submission, while supported reasoning, logprobs,
-caller identity, and provider-executed tool controls reach `POST /v1/responses`.
+The three ordinary modes accept JPEG, PNG, GIF, and WebP image input for `deepseek-flash` and
+the vision compatibility ID `deepseek-v4-flash-vision-exp`. Other IDs retain text-only request
+validation. The beta Chat model catalog retains its previous `deepseek-v4-flash` and
+`deepseek-v4-pro` hints. [DeepSeek Responses guide](https://api-docs.deepseek.com/guides/responses_api/)
 
 ## Evidence
 
-| Exact slice | Official source | Verified |
+| Exact slice | Verified | Official source |
 |---|---|---|
-| Responses model IDs, request fields, tools, and response shape | https://api-docs.deepseek.com/guides/responses_api/ | 2026-08-14 |
-| Flash model ID and retained legacy-name routing | https://api-docs.deepseek.com/quick_start/pricing/ | 2026-10-25 |
-| Flash identifier in the existing Responses mode | https://api-docs.deepseek.com/guides/responses_api/ | 2026-10-25 |
-| Flash identifier in the existing Messages mode | https://api-docs.deepseek.com/guides/anthropic_api/ | 2026-10-25 |
-
-Deterministic offline fixtures cover the new Flash identifier reaching all three basic language
-wire formats, plus V4 Pro and a private future model reaching the final Responses wire and decoding
-a completed response. A separate negative fixture preserves rejection of an unsupported stateful
-Responses field before transport submission.
+| Chat Completions protocol | 2026-08-05 | [Create Chat Completion](https://api-docs.deepseek.com/api/create-chat-completion) |
+| Responses protocol | 2026-08-14 | [Responses API](https://api-docs.deepseek.com/guides/responses_api) |
+| Messages protocol | 2026-08-08 | [Anthropic-compatible API](https://api-docs.deepseek.com/guides/anthropic_api) |
+| Beta Chat protocol | 2026-08-08 | [Tool calls](https://api-docs.deepseek.com/guides/tool_calls) |
+| `deepseek-flash` catalog entry | 2026-10-25 | [Model catalog](https://api-docs.deepseek.com/quick_start/pricing) |
+| Flash compatibility IDs and legacy retirements | 2026-12-07 | [Model catalog](https://api-docs.deepseek.com/quick_start/pricing), [Retirement notice](https://api-docs.deepseek.com/news/news260424/) |
+| Responses model ID advisory | 2026-12-07 | [Responses model notes](https://api-docs.deepseek.com/guides/responses_api/) |

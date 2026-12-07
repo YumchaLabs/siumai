@@ -35,13 +35,13 @@ use siumai::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let reply = generate_text(openai("gpt-5"))
+    let reply = generate_text(openai("gpt-6.2-sol"))
         .system("You are a concise Rust tutor.")
         .prompt("Explain ownership in one sentence.")
         .await?;
     println!("{}", reply.text());
 
-    let mut stream = stream_text(openai("gpt-5"))
+    let mut stream = stream_text(openai("gpt-6.2-sol"))
         .prompt("Write a haiku about Rust.")
         .await?;
     {
@@ -63,12 +63,12 @@ configuration error can be retried. Model identifiers are caller-supplied string
 
 | Family | Facade calls | Lazy selectors |
 |---|---|---|
-| Language | `generate_text`, `stream_text` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax` |
-| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai_embedding`, `google_embedding` / `gemini_embedding`, `vertex_gemini_embedding`, `bedrock_embedding`, `azure_openai_embedding`, `alibaba_embedding`, `cohere_embedding` |
-| Image | `generate_image` | `openai_image`, `google_image` / `gemini_image`, `vertex_gemini_image`, `bedrock_image`, `volcengine_image`, `xai_image`, `minimax_image` |
-| Speech | `generate_speech` | `openai_speech`, `google_speech` / `gemini_speech`, `groq_speech`, `deepgram_speech`, `elevenlabs_speech`, `xai_speech`, `minimax_speech` |
-| Transcription | `transcribe` | `openai_transcription`, `groq_transcription`, `deepgram_transcription`, `elevenlabs_transcription`, `xai_transcription` |
-| Rerank | `rerank` | `cohere_rerank` |
+| Language | `generate_text`, `stream_text` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
+| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai_embedding`, `google_embedding` / `gemini_embedding`, `vertex_gemini_embedding`, `bedrock_embedding`, `azure_openai_embedding`, `mistral_embedding`, `alibaba_embedding`, `cohere_embedding` |
+| Image | `generate_image` | `openai_image`, `google_image` / `gemini_image`, `vertex_gemini_image`, `bedrock_image`, `azure_openai_image`, `volcengine_image`, `xai_image`, `minimax_image` |
+| Speech | `generate_speech` | `openai_speech`, `google_speech` / `gemini_speech`, `azure_openai_speech`, `groq_speech`, `deepgram_speech`, `elevenlabs_speech`, `xai_speech`, `minimax_speech` |
+| Transcription | `transcribe` | `openai_transcription`, `azure_openai_transcription`, `mistral_transcription`, `groq_transcription`, `deepgram_transcription`, `elevenlabs_transcription`, `xai_transcription` |
+| Rerank | `rerank` | `bedrock_rerank`, `cohere_rerank` |
 
 Language, image, speech, transcription, and rerank return owned `IntoFuture` builders. Await a
 builder directly or call `.send()` for a sendable future. `embed_text` and `embed_many` are async
@@ -147,7 +147,7 @@ endpoint explicitly. Google Vertex AI Gemini has its own feature, builders, and 
 project-scoped and Express modes. See [compatible endpoints](docs/providers/openai-compatible.md)
 and the [Vertex Gemini guide](docs/providers/google-vertex-gemini.md).
 
-Enable `aws-bedrock` for Amazon Bedrock Converse and InvokeModel. Use
+Enable `aws-bedrock` for Amazon Bedrock Converse, InvokeModel, and Rerank. Use
 `Siumai::builder().aws_bedrock()` to configure an explicit credential source. See the
 [Amazon Bedrock guide](docs/providers/amazon-bedrock.md).
 
