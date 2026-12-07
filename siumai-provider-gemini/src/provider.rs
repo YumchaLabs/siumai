@@ -856,6 +856,22 @@ mod tests {
     }
 
     #[test]
+    fn provider_debug_redacts_default_speech_voice() {
+        let provider = GeminiProvider::builder(GeminiCredential::api_key("fixture"))
+            .with_speech_defaults(
+                GeminiSpeechOptions::new()
+                    .with_voice("voicekey_secret_marker")
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(!format!("{provider:?}").contains("voicekey_secret_marker"));
+        let debug = format!("{:?}", provider.runtime);
+        assert!(debug.contains("voice_configured: true"));
+        assert!(!debug.contains("voicekey_secret_marker"));
+    }
+
+    #[test]
     fn configured_provider_models_share_one_instance_capability() {
         let first = GeminiProvider::builder(GeminiCredential::api_key("first-key"))
             .build()

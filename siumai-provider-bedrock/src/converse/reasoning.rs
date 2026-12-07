@@ -2,12 +2,42 @@ use serde_json::{Map, Value, json};
 use siumai_core::{Error, GenerationConfig, LanguageRequest, ReasoningEffort, ToolChoice};
 
 use crate::models::{
-    AMAZON_NOVA_2_LITE, AMAZON_NOVA_LITE, AMAZON_NOVA_MICRO, AMAZON_NOVA_PRO, CLAUDE_HAIKU_4_5,
-    CLAUDE_HAIKU_5_5, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6,
+    AMAZON_NOVA_2_LITE, AMAZON_NOVA_LITE, AMAZON_NOVA_MICRO, AMAZON_NOVA_PRO, CLAUDE_FABLE_5_2,
+    CLAUDE_HAIKU_4_5, CLAUDE_HAIKU_5_5, CLAUDE_MYTHOS_5_2, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7,
+    CLAUDE_OPUS_4_8, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5,
     CLAUDE_SONNET_5_5,
 };
 use crate::options::normalized_key;
 use crate::{BedrockReasoningConfig, BedrockReasoningEffort};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaudeThinking {
+    Manual,
+    ManualOrAdaptive,
+    AdaptiveOrDisabled,
+    AdaptiveRequired,
+}
+
+fn claude_thinking(model: &str) -> Option<ClaudeThinking> {
+    use ClaudeThinking::*;
+
+    Some(match model {
+        CLAUDE_FABLE_5_2 | CLAUDE_MYTHOS_5_2 | CLAUDE_SONNET_5_5 | CLAUDE_OPUS_5_5 => {
+            AdaptiveRequired
+        }
+        CLAUDE_OPUS_4_7 | CLAUDE_OPUS_4_8 | CLAUDE_OPUS_5 | CLAUDE_SONNET_5 | CLAUDE_HAIKU_5_5 => {
+            AdaptiveOrDisabled
+        }
+        CLAUDE_SONNET_4_6 | CLAUDE_OPUS_4_6 => ManualOrAdaptive,
+        CLAUDE_HAIKU_4_5
+        | "anthropic.claude-sonnet-4-5-20250929-v1:0"
+        | "anthropic.claude-sonnet-4-20250514-v1:0"
+        | "anthropic.claude-opus-4-5-20251101-v1:0"
+        | "anthropic.claude-opus-4-1-20250805-v1:0"
+        | "anthropic.claude-opus-4-20250514-v1:0" => Manual,
+        _ => return None,
+    })
+}
 
 pub(super) fn encode(
     model: &str,
@@ -18,6 +48,7 @@ pub(super) fn encode(
     use BedrockReasoningConfig as Native;
     use BedrockReasoningEffort as Effort;
 
+    let claude = claude_thinking(model);
     let requested = generation.reasoning;
     let effort = match requested {
         Some(ReasoningEffort::Low) => Some(Effort::Low),
@@ -48,8 +79,9 @@ pub(super) fn encode(
         explicit
     } else if requested.is_some() {
         match model {
-            CLAUDE_SONNET_4_6 | CLAUDE_OPUS_4_6 | CLAUDE_OPUS_4_8 | CLAUDE_SONNET_5_5
-            | CLAUDE_OPUS_5_5 | CLAUDE_HAIKU_5_5 => effort.map_or(Native::Disabled, Native::Effort),
+            _ if claude.is_some_and(|mode| mode != ClaudeThinking::Manual) => {
+                effort.map_or(Native::Disabled, Native::Effort)
+            }
             AMAZON_NOVA_2_LITE => effort.map_or(Native::NovaDisabled, Native::NovaEffort),
             _ => {
                 return Err(Error::unsupported(
@@ -79,7 +111,7 @@ pub(super) fn encode(
     }
     match setting {
         Native::Disabled => {
-            if matches!(model, CLAUDE_SONNET_5_5 | CLAUDE_OPUS_5_5) {
+            if claude == Some(ClaudeThinking::AdaptiveRequired) {
                 return Err(Error::unsupported(
                     "this Bedrock Claude model cannot disable thinking",
                 ));
@@ -88,8 +120,8 @@ pub(super) fn encode(
         }
         Native::BudgetTokens(budget) => {
             if matches!(
-                model,
-                CLAUDE_OPUS_4_8 | CLAUDE_SONNET_5_5 | CLAUDE_OPUS_5_5 | CLAUDE_HAIKU_5_5
+                claude,
+                Some(ClaudeThinking::AdaptiveOrDisabled | ClaudeThinking::AdaptiveRequired)
             ) {
                 return Err(Error::unsupported(
                     "this Bedrock Claude model requires adaptive thinking instead of a manual budget",
@@ -100,15 +132,19 @@ pub(super) fn encode(
                 json!({"type": "enabled", "budget_tokens": budget}),
             );
         }
-        Native::Adaptive => {
+        Native::Adaptive | Native::Effort(_) => {
+            if claude == Some(ClaudeThinking::Manual) {
+                return Err(Error::unsupported(
+                    "this Bedrock Claude model does not support adaptive thinking",
+                ));
+            }
             additional.insert("thinking".into(), json!({"type": "adaptive"}));
-        }
-        Native::Effort(effort) => {
-            additional.insert("thinking".into(), json!({"type": "adaptive"}));
-            let output = additional
-                .entry("output_config")
-                .or_insert_with(|| json!({}));
-            output["effort"] = json!(effort);
+            if let Native::Effort(effort) = setting {
+                let output = additional
+                    .entry("output_config")
+                    .or_insert_with(|| json!({}));
+                output["effort"] = json!(effort);
+            }
         }
         Native::NovaDisabled => {
             additional.insert("reasoningConfig".into(), json!({"type": "disabled"}));

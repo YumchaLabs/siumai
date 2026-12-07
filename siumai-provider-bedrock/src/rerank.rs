@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use siumai_core::{
-    CallOptions, Error, Model, ModelDescriptor, ModelFamily, ModelOperation,
+    CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelOperation,
     ProviderOptionBindingRequirement, ProviderOptionError, RerankLimits, RerankModel,
     RerankRequest, RerankResponse, RerankResult, TypedProviderOptions,
 };
@@ -16,6 +17,7 @@ use crate::options::{normalized_key, rejected, typed_options, validate_additiona
 use crate::{BEDROCK_PROVIDER_ID, BEDROCK_RERANK_API_MODE_ID};
 
 const MAX_CANDIDATES: usize = 1_000;
+const MAX_RERANK_PAGES: usize = 32;
 const MAX_TEXT_CHARS: usize = 32_000;
 
 /// Bedrock Agent Runtime options for one Rerank request.
@@ -120,6 +122,7 @@ pub struct BedrockRerankModel {
     transport: ProviderTransport,
     descriptor: ModelDescriptor,
     model_arn: String,
+    call_timeout: Duration,
 }
 
 impl BedrockRerankModel {
@@ -127,11 +130,13 @@ impl BedrockRerankModel {
         transport: ProviderTransport,
         descriptor: ModelDescriptor,
         model_arn: String,
+        call_timeout: Duration,
     ) -> Self {
         Self {
             transport,
             descriptor,
             model_arn,
+            call_timeout,
         }
     }
 
@@ -147,18 +152,27 @@ impl BedrockRerankModel {
         request: RerankRequest,
         options: CallOptions,
     ) -> Result<BedrockRerankPage, Error> {
-        self.execute_page(&request, options, true)
+        self.rerank_page_with_options(request, options)
             .await
             .map_err(|error| http::with_context(error, self, ModelOperation::Rerank))
     }
 
-    async fn execute_page(
+    async fn rerank_page_with_options(
         &self,
-        request: &RerankRequest,
+        request: RerankRequest,
         options: CallOptions,
-        paginate: bool,
     ) -> Result<BedrockRerankPage, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
+        self.validate_request(&request)?;
+        let native = typed_options(&options, self)?;
+        let page = self.execute_page(&request, options, &native).await?;
+        if native.next_token.is_none() && page.next_token.is_none() {
+            page.response.validate(&request)?;
+        }
+        Ok(page)
+    }
+
+    fn validate_request(&self, request: &RerankRequest) -> Result<(), Error> {
         self.limits().validate(request)?;
         if !within_char_limit(request.query(), MAX_TEXT_CHARS)
             || request
@@ -170,12 +184,15 @@ impl BedrockRerankModel {
                 "Bedrock Rerank query and sources accept at most 32000 characters each",
             ));
         }
-        let native: BedrockRerankOptions = typed_options(&options, self)?;
-        if !paginate && native.next_token.is_some() {
-            return Err(Error::invalid_input(
-                "Bedrock Rerank continuation tokens require rerank_page",
-            ));
-        }
+        Ok(())
+    }
+
+    async fn execute_page(
+        &self,
+        request: &RerankRequest,
+        options: CallOptions,
+        native: &BedrockRerankOptions,
+    ) -> Result<BedrockRerankPage, Error> {
         let count = request.top_n().unwrap_or(request.candidates().len());
         let body = RequestWire {
             next_token: native.next_token.as_deref(),
@@ -265,13 +282,69 @@ impl BedrockRerankModel {
             warnings: Vec::new(),
             provider: Default::default(),
         };
-        if !paginate || (native.next_token.is_none() && wire.next_token.is_none()) {
-            response.validate(request)?;
-        }
         Ok(BedrockRerankPage {
             response,
             next_token: wire.next_token,
         })
+    }
+
+    async fn rerank_all_pages(
+        &self,
+        request: &RerankRequest,
+        options: CallOptions,
+    ) -> Result<RerankResponse, Error> {
+        let mut options = options.resolve_deadline().map_err(Error::from)?;
+        if let Some(default_deadline) = Instant::now().checked_add(self.call_timeout) {
+            let deadline = options
+                .deadline()
+                .map_or(default_deadline, |deadline| deadline.min(default_deadline));
+            options = options.with_deadline(deadline);
+        }
+        self.validate_request(request)?;
+        let mut native: BedrockRerankOptions = typed_options(&options, self)?;
+        if native.next_token.is_some() {
+            return Err(Error::invalid_input(
+                "Bedrock Rerank continuation tokens require rerank_page",
+            ));
+        }
+
+        let expected = request.top_n().unwrap_or(request.candidates().len());
+        let BedrockRerankPage {
+            mut response,
+            mut next_token,
+        } = self.execute_page(request, options.clone(), &native).await?;
+        let mut indices: BTreeSet<_> = response.results.iter().map(RerankResult::index).collect();
+        let mut tokens = BTreeSet::new();
+        for page_count in 1..=MAX_RERANK_PAGES {
+            let Some(token) = next_token else { break };
+            if !tokens.insert(token.clone()) {
+                return Err(Error::protocol_violation(
+                    "Bedrock Rerank repeated a continuation token",
+                ));
+            }
+            if response.results.len() >= expected {
+                break;
+            }
+            if page_count == MAX_RERANK_PAGES {
+                return Err(Error::new(
+                    ErrorKind::ResponseLimit,
+                    "Bedrock Rerank exceeded the page limit",
+                ));
+            }
+            native.next_token = Some(token);
+            let page = self.execute_page(request, options.clone(), &native).await?;
+            for result in page.response.results {
+                if !indices.insert(result.index()) {
+                    return Err(Error::protocol_violation(
+                        "Bedrock Rerank returned a duplicate result index across pages",
+                    ));
+                }
+                response.results.push(result);
+            }
+            next_token = page.next_token;
+        }
+        response.validate(request)?;
+        Ok(response)
     }
 }
 
@@ -294,9 +367,8 @@ impl RerankModel for BedrockRerankModel {
         request: RerankRequest,
         options: CallOptions,
     ) -> Result<RerankResponse, Error> {
-        self.execute_page(&request, options, false)
+        self.rerank_all_pages(&request, options)
             .await
-            .map(|page| page.response)
             .map_err(|error| http::with_context(error, self, ModelOperation::Rerank))
     }
 }

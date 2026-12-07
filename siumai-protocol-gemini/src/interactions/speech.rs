@@ -60,6 +60,7 @@ pub fn encode_speech_request(
     }
     Ok(json!({
         "model": model.as_str(),
+        "store": false,
         "input": text,
         "response_format": {
             "type": "audio"
@@ -99,6 +100,7 @@ pub fn encode_speech_turn_request(
     }
     Ok(json!({
         "model": model.as_str(),
+        "store": false,
         "input": [{"type": "user_input", "content": [content]}],
         "response_format": response_format,
         "generation_config": {"speech_config": [{"voice": config.voice()}]}
@@ -143,7 +145,14 @@ pub fn decode_speech_response(
             "Gemini Interactions TTS response omitted buffered audio",
         ));
     };
-    let mut response = SpeechResponse {
+    let essence = media_type.split(';').next().unwrap_or_default().trim();
+    let media_type =
+        if essence.eq_ignore_ascii_case("audio/l16") || essence.eq_ignore_ascii_case("audio/pcm") {
+            "audio/pcm".to_string()
+        } else {
+            media_type
+        };
+    let response = SpeechResponse {
         media_type,
         audio,
         duration_seconds: None,
@@ -158,9 +167,6 @@ pub fn decode_speech_response(
         provider: canonical.provider_metadata().clone(),
     };
     response.validate()?;
-    if response.media_type.eq_ignore_ascii_case("audio/l16") {
-        response.media_type = "audio/pcm".to_string();
-    }
     Ok(response)
 }
 
@@ -204,6 +210,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(value["response_format"], json!({"type": "audio"}));
+        assert_eq!(value["store"], false);
         assert_eq!(
             value["generation_config"]["speech_config"],
             json!([{"voice": "Kore"}])

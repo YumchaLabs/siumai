@@ -4,7 +4,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
+    Citation, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageTermination, MediaData,
     MediaPart, Message, MessageRole, ModelId, OpaqueProviderItem, ProviderItemRelation,
     ProviderProvenance, ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, Usage,
@@ -30,6 +30,8 @@ const MAX_RESPONSE_ID_BYTES: usize = 4 * 1024;
 const MAX_METADATA_TEXT_BYTES: usize = 4 * 1024;
 const MAX_MODALITY_ENTRIES: usize = 32;
 const MAX_MODALITY_BYTES: usize = 64;
+const MAX_CITATION_TEXT_BYTES: usize = 4 * 1024;
+const MAX_CITATION_URL_BYTES: usize = 8 * 1024;
 
 /// Whether the Interactions service may retain the request and response.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -876,6 +878,7 @@ fn project_model_output(
             "Gemini model output exceeded the content-part limit",
         ));
     }
+    let mut annotation_count = 0;
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
@@ -885,6 +888,23 @@ fn project_model_output(
                 content.push(ContentPart::Text {
                     text: text.to_string(),
                 });
+                if let Some(annotations) = block.get("annotations") {
+                    let annotations = annotations.as_array().ok_or_else(|| {
+                        Error::protocol_violation("Gemini text annotations were not an array")
+                    })?;
+                    annotation_count += annotations.len();
+                    if annotation_count > MAX_CONTENT_PARTS_PER_STEP {
+                        return Err(Error::new(
+                            ErrorKind::ResponseLimit,
+                            "Gemini text annotations exceeded the content-part limit",
+                        ));
+                    }
+                    for annotation in annotations {
+                        if let Some(citation) = project_inline_citation(annotation, text)? {
+                            content.push(ContentPart::Citation(citation));
+                        }
+                    }
+                }
             }
             Some("image" | "audio" | "document") => {
                 content.push(ContentPart::Media(decode_media(block)?));
@@ -901,6 +921,115 @@ fn project_model_output(
         }
     }
     Ok(())
+}
+
+fn project_inline_citation(annotation: &Value, text: &str) -> Result<Option<Citation>, Error> {
+    let kind = match annotation.get("type").and_then(Value::as_str) {
+        Some(kind @ ("url_citation" | "place_citation")) => kind,
+        _ => return Ok(None),
+    };
+    let url = annotation.get("url").or_else(|| annotation.get("maps_uri"));
+    let url = match url {
+        Some(Value::String(url)) if valid_http_url(url) => Some(url.clone()),
+        None | Some(Value::Null) if kind == "place_citation" => None,
+        _ => {
+            return Err(Error::protocol_violation(
+                "Gemini text citation has an invalid URL",
+            ));
+        }
+    };
+    let title = annotation
+        .get("title")
+        .or_else(|| annotation.get("place_name"))
+        .or_else(|| annotation.get("name"))
+        .and_then(Value::as_str)
+        .filter(|title| valid_bounded_text(title, MAX_CITATION_TEXT_BYTES))
+        .map(str::to_owned);
+    let offset = |field, alias| match annotation.get(field).or_else(|| annotation.get(alias)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(offset) => offset
+            .as_u64()
+            .filter(|&offset| offset <= text.len() as u64)
+            .map(Some)
+            .ok_or_else(|| Error::protocol_violation("Gemini citation text offset is invalid")),
+    };
+    let start = offset("start_index", "start")?;
+    let end = offset("end_index", "end")?;
+    if start.zip(end).is_some_and(|(start, end)| start > end) {
+        return Err(Error::protocol_violation(
+            "Gemini citation text offsets are reversed",
+        ));
+    }
+    let mut metadata = Map::new();
+    metadata.insert("type".into(), Value::String(kind.to_owned()));
+    let place_id = annotation
+        .get("place_id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_bounded_text(id, MAX_CITATION_TEXT_BYTES));
+    if let Some(id) = place_id {
+        metadata.insert("place_id".into(), Value::String(id.to_owned()));
+    }
+    Ok(Some(Citation {
+        source_id: place_id.or(url.as_deref()).unwrap_or(kind).to_owned(),
+        title,
+        url,
+        start,
+        end,
+        provider: BTreeMap::from([(
+            "google.interactions.annotation".into(),
+            Value::Object(metadata),
+        )]),
+    }))
+}
+
+fn valid_http_url(value: &str) -> bool {
+    if !valid_bounded_text(value, MAX_CITATION_URL_BYTES)
+        || value.chars().any(char::is_whitespace)
+        || value.contains('\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
+        let Some((ip, tail)) = ip.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match tail {
+            "" => (ip, None),
+            tail => match tail.strip_prefix(':') {
+                Some(port) => (ip, Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        if !host.trim_end_matches('.').split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|character| character.is_alphanumeric() || character == '-')
+        }) {
+            return false;
+        }
+        (host, port)
+    };
+    !host.is_empty()
+        && port.is_none_or(|port| {
+            !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        })
 }
 
 fn decode_media(block: &Value) -> Result<MediaPart, Error> {
@@ -1506,5 +1635,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(encoded["input"][0]["content"][1]["type"], "future_content");
+    }
+}
+
+#[cfg(test)]
+mod citation_tests {
+    use super::*;
+
+    #[test]
+    fn inline_citations_bound_metadata_and_check_urls_and_offsets() {
+        let mut annotation = json!({
+            "type":"place_citation", "url":"https://maps.example.com/museum",
+            "title":"é".repeat(MAX_CITATION_TEXT_BYTES), "place_id":"x".repeat(MAX_CITATION_TEXT_BYTES + 1),
+            "start_index":0, "end_index":2, "extra": {"unbounded":"x".repeat(MAX_CITATION_TEXT_BYTES)}
+        });
+        let citation = project_inline_citation(&annotation, "é").unwrap().unwrap();
+        assert_eq!((citation.start, citation.end), (Some(0), Some(2)));
+        assert!(citation.title.is_none());
+        assert_eq!(
+            citation.provider["google.interactions.annotation"],
+            json!({"type":"place_citation"})
+        );
+        for url in [
+            "javascript:alert(1)",
+            "https:///missing-host",
+            "https://example.com:abc",
+            "https://user@example.com",
+            "https://white space.example",
+            "https://",
+        ] {
+            annotation["url"] = json!(url);
+            assert_eq!(
+                project_inline_citation(&annotation, "é")
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::ProtocolViolation
+            );
+        }
+        annotation["url"] = json!("http://[::1]:8080/museum");
+        assert!(project_inline_citation(&annotation, "é").is_ok());
+        annotation["start_index"] = json!(2);
+        annotation["end_index"] = json!(0);
+        assert_eq!(
+            project_inline_citation(&annotation, "é")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ProtocolViolation
+        );
     }
 }

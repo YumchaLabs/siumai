@@ -773,7 +773,7 @@ async fn reasoning_replays_only_for_the_original_scope_and_model() {
 }
 
 #[tokio::test]
-async fn claude_5_5_reasoning_follows_the_selected_model_contract() {
+async fn claude_reasoning_follows_the_selected_model_contract() {
     let server = MockServer::start().await;
     let provider = custom_provider(&server);
     for (model, effort, fields) in [
@@ -786,6 +786,16 @@ async fn claude_5_5_reasoning_follows_the_selected_model_contract() {
             "ca.anthropic.claude-sonnet-5-5",
             ReasoningEffort::Low,
             json!({"thinking":{"type":"adaptive"}, "output_config":{"effort":"low"}}),
+        ),
+        (
+            models::CLAUDE_FABLE_5_2,
+            ReasoningEffort::High,
+            json!({"thinking":{"type":"adaptive"}, "output_config":{"effort":"high"}}),
+        ),
+        (
+            models::CLAUDE_MYTHOS_5_2,
+            ReasoningEffort::High,
+            json!({"thinking":{"type":"adaptive"}, "output_config":{"effort":"high"}}),
         ),
     ] {
         Mock::given(path(format!("/model/{model}/converse")))
@@ -804,7 +814,12 @@ async fn claude_5_5_reasoning_follows_the_selected_model_contract() {
             .await
             .unwrap();
     }
-    for model in [models::CLAUDE_SONNET_5_5, models::CLAUDE_OPUS_5_5] {
+    for model in [
+        models::CLAUDE_SONNET_5_5,
+        models::CLAUDE_OPUS_5_5,
+        models::CLAUDE_FABLE_5_2,
+        models::CLAUDE_MYTHOS_5_2,
+    ] {
         let model = provider.language(model).unwrap();
         let error = model
             .generate(
@@ -823,7 +838,55 @@ async fn claude_5_5_reasoning_follows_the_selected_model_contract() {
         let error = model.generate(prompt(), options).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    for id in [
+        models::CLAUDE_HAIKU_4_5,
+        "us.anthropic.claude-opus-4-5-20251101-v1:0",
+    ] {
+        let model = provider.language(id).unwrap();
+        for effort in [None, Some(BedrockReasoningEffort::High)] {
+            let native = BedrockConverseOptions::default().with_adaptive_thinking(effort);
+            let options = CallOptions::default()
+                .with_provider_options(&native)
+                .unwrap();
+            assert_eq!(
+                model.generate(prompt(), options).await.unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
+        }
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn claude_betas_reject_known_nova_but_allow_unknown_models() {
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    let mut native = BedrockConverseOptions::default();
+    native.anthropic_beta.push("fixture-beta-2025-05-14".into());
+    for id in [models::AMAZON_NOVA_LITE, "us.amazon.nova-2-lite-v1:0"] {
+        let model = provider.language(id).unwrap();
+        let options = CallOptions::default()
+            .with_provider_options_for(&model, &native)
+            .unwrap();
+        let error = model.generate(prompt(), options).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(error.message().contains("anthropic_beta"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    native.reasoning = Some(BedrockReasoningConfig::Adaptive);
+    let future = provider.language("amazon.future-model-v1:0").unwrap();
+    Mock::given(path("/model/amazon.future-model-v1%3A0/converse"))
+        .and(body_json(json!({
+            "messages":[{"role":"user","content":[{"text":"fixture prompt"}]}],
+            "additionalModelRequestFields":{"anthropic_beta":["fixture-beta-2025-05-14"], "thinking":{"type":"adaptive"}}
+        })))
+        .respond_with(text_response())
+        .expect(1).mount(&server).await;
+    let options = CallOptions::default()
+        .with_provider_options_for(&future, &native)
+        .unwrap();
+    future.generate(prompt(), options).await.unwrap();
 }
 
 #[tokio::test]

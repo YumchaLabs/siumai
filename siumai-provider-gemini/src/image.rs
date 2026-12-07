@@ -105,13 +105,18 @@ impl GeminiImageModel {
 
 fn validate_model_options(model: &ModelId, options: &GeminiImageOptions) -> Result<(), Error> {
     let model = model.as_str();
-    if matches!(
-        model,
-        GEMINI_NANO_BANANA_2_1 | GEMINI_3_PRO_IMAGE | GEMINI_3_1_FLASH_LITE_IMAGE
-    ) && options.image_size == Some(GeminiImageSize::Pixels512)
+    if matches!(model, GEMINI_NANO_BANANA_2_1 | GEMINI_3_PRO_IMAGE)
+        && options.image_size == Some(GeminiImageSize::Pixels512)
     {
         return Err(Error::unsupported(
             "the selected Gemini image model does not support the 512px image size",
+        ));
+    }
+    if model == GEMINI_3_1_FLASH_LITE_IMAGE
+        && !matches!(options.image_size, None | Some(GeminiImageSize::OneK))
+    {
+        return Err(Error::unsupported(
+            "Gemini 3.1 Flash Lite Image supports only the 1K image size",
         ));
     }
     if model == GEMINI_3_PRO_IMAGE
@@ -510,6 +515,32 @@ mod tests {
             MediaData::Bytes(bytes) if bytes.as_ref() == b"image-0"
         ));
         mock.assert_async().await;
+    }
+
+    #[test]
+    fn official_flash_lite_image_accepts_default_or_1k() {
+        use GeminiImageSize::*;
+
+        let official = GeminiProvider::builder(GeminiCredential::api_key("fixture"))
+            .build()
+            .unwrap();
+        let model = official.image(GEMINI_3_1_FLASH_LITE_IMAGE).unwrap();
+        let request = ImageRequest::new("fixture").unwrap();
+        assert!(model.plan(&request, GeminiImageOptions::new()).is_ok());
+        assert!(
+            model
+                .plan(&request, GeminiImageOptions::new().with_image_size(OneK))
+                .is_ok()
+        );
+        for size in [Pixels512, TwoK, FourK] {
+            assert_eq!(
+                model
+                    .plan(&request, GeminiImageOptions::new().with_image_size(size))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Unsupported
+            );
+        }
     }
 
     #[test]

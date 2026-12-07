@@ -324,3 +324,222 @@ async fn rerank_validates_limits_and_redacts_aws_failures() {
         ErrorKind::ProtocolViolation
     );
 }
+
+#[test]
+fn rerank_validates_the_complete_model_arn() {
+    let provider = BedrockProvider::builder()
+        .with_region("us-east-1")
+        .with_credential(BedrockCredential::sigv4("FIXTUREACCESS", "fixture-secret"))
+        .build()
+        .unwrap();
+    for arn in [
+        "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0",
+        "arn:aws-cn:bedrock:cn-north-1::foundation-model/amazon.rerank-v1:0",
+        "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:inference-profile/us.vendor.rerank-v1:0",
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+    ] {
+        assert!(provider.rerank(arn).is_ok(), "{arn}");
+    }
+    for arn in [
+        "arn:aws:bedrock:us-east-1::garbage/cohere.rerank-v3-5:0",
+        "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0/extra",
+        "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0:",
+        "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0:-",
+        "arn:aws:bedrock:us-east-1::foundation-model/cohere..rerank-v3-5:0",
+        "arn:aws:bedrock:us-east-1:12345:inference-profile/us.vendor.rerank-v1:0",
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.vendor.rerank-v1:0/extra",
+        "arn:aws:bedrock:us-east-1::foundation-model/",
+        "arn:aws:bedrock:us-east-1::cohere.rerank-v3-5:0",
+    ] {
+        assert!(provider.rerank(arn).is_err(), "{arn}");
+    }
+    let long = format!(
+        "arn:aws-{}:bedrock:us-east-1::foundation-model/amazon.rerank-v1:0",
+        "x".repeat(2048)
+    );
+    assert!(provider.rerank(long).is_err());
+}
+
+async fn mount_page(server: &MockServer, token: Option<String>, body: Value) {
+    Mock::given(method("POST"))
+        .and(path("/rerank"))
+        .and(move |request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            body.get("nextToken").and_then(Value::as_str) == token.as_deref()
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn portable_rerank_aggregates_pages_until_top_n_or_all_candidates() {
+    for top_n in [Some(2), None] {
+        let server = MockServer::start().await;
+        let model = custom_provider(&server).rerank(FUTURE_MODEL).unwrap();
+        mount_page(
+            &server,
+            None,
+            json!({"results":[{"index":1,"relevanceScore":0.875}],"nextToken":"fixture-first"}),
+        )
+        .await;
+        mount_page(
+            &server,
+            Some("fixture-first".into()),
+            json!({"results":[{"index":0,"relevanceScore":0.25}],"nextToken":"fixture-second"}),
+        )
+        .await;
+        let request = if let Some(top_n) = top_n {
+            request().with_top_n(top_n).unwrap()
+        } else {
+            let (query, candidates, _) = request().into_parts();
+            mount_page(
+                &server,
+                Some("fixture-second".into()),
+                json!({"results":[{"index":2,"relevanceScore":0.125}]}),
+            )
+            .await;
+            RerankRequest::new(query, candidates).unwrap()
+        };
+        let response = model
+            .rerank(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        response.validate(&request).unwrap();
+        assert_eq!(
+            response
+                .results
+                .iter()
+                .map(|result| (result.index(), result.candidate_id()))
+                .collect::<Vec<_>>(),
+            [(1, Some("second-id")), (0, Some("first-id")), (2, None)][..top_n.unwrap_or(3)]
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), top_n.unwrap_or(3));
+        let original: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        for request in &requests[1..] {
+            let mut continuation: Value = serde_json::from_slice(&request.body).unwrap();
+            continuation.as_object_mut().unwrap().remove("nextToken");
+            assert_eq!(continuation, original);
+        }
+    }
+}
+
+#[tokio::test]
+async fn portable_rerank_rejects_looping_tokens_and_invalid_indices() {
+    for (second, message) in [
+        (
+            json!({"results":[],"nextToken":"fixture-cursor"}),
+            "continuation token",
+        ),
+        (
+            json!({"results":[{"index":1,"relevanceScore":0.25}]}),
+            "duplicate result index",
+        ),
+        (
+            json!({"results":[{"index":3,"relevanceScore":0.25}]}),
+            "index is out of range",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let model = custom_provider(&server).rerank(FUTURE_MODEL).unwrap();
+        mount_page(
+            &server,
+            None,
+            json!({"results":[{"index":1,"relevanceScore":0.875}],"nextToken":"fixture-cursor"}),
+        )
+        .await;
+        mount_page(&server, Some("fixture-cursor".into()), second).await;
+        let error = model
+            .rerank(request(), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+        assert!(error.message().contains(message), "{error}");
+        assert!(!format!("{error:?}").contains("fixture-cursor"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn portable_rerank_bounds_empty_continuation_pages() {
+    let server = MockServer::start().await;
+    let model = custom_provider(&server).rerank(FUTURE_MODEL).unwrap();
+    for page in 0..32 {
+        let token = (page > 0).then(|| format!("fixture-{page}"));
+        mount_page(
+            &server,
+            token,
+            json!({"results":[], "nextToken":format!("fixture-{}", page + 1)}),
+        )
+        .await;
+    }
+    let error = model
+        .rerank(request(), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+    assert_eq!(server.received_requests().await.unwrap().len(), 32);
+}
+
+#[tokio::test]
+async fn portable_rerank_requires_all_requested_results_at_end_of_pagination() {
+    let server = MockServer::start().await;
+    let model = custom_provider(&server).rerank(FUTURE_MODEL).unwrap();
+    mount_page(
+        &server,
+        None,
+        json!({"results":[{"index":1,"relevanceScore":0.875}],"nextToken":"fixture-cursor"}),
+    )
+    .await;
+    mount_page(
+        &server,
+        Some("fixture-cursor".into()),
+        json!({"results":[]}),
+    )
+    .await;
+    let error = model
+        .rerank(request(), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PartialResult);
+}
+
+#[tokio::test]
+async fn portable_rerank_shares_the_call_timeout_across_pages() {
+    use std::time::Duration;
+
+    let server = MockServer::start().await;
+    let model = custom_provider(&server).rerank(FUTURE_MODEL).unwrap();
+    for (token, response) in [
+        (
+            None,
+            json!({"results":[{"index":1,"relevanceScore":0.875}],"nextToken":"fixture-cursor"}),
+        ),
+        (
+            Some("fixture-cursor"),
+            json!({"results":[{"index":0,"relevanceScore":0.25}]}),
+        ),
+    ] {
+        Mock::given(path("/rerank"))
+            .and(move |request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                body.get("nextToken").and_then(Value::as_str) == token
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(response)
+                    .set_delay(Duration::from_millis(650)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let options = CallOptions::default()
+        .with_timeout(Duration::from_millis(1100))
+        .unwrap();
+    let error = model.rerank(request(), options).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Timeout);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}

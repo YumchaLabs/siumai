@@ -36,11 +36,20 @@ pub const GEMINI_3_8_FLASH_LITE_TTS: &str = "gemini-3.8-flash-lite-tts";
 pub const GEMINI_SPEECH_API_MODE_ID: &str = "interactions-speech";
 
 /// Provider-owned defaults for Gemini's current single-speaker Interactions TTS slice.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GeminiSpeechOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+}
+
+impl fmt::Debug for GeminiSpeechOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GeminiSpeechOptions")
+            .field("voice_configured", &self.voice.is_some())
+            .finish()
+    }
 }
 
 impl GeminiSpeechOptions {
@@ -139,7 +148,7 @@ impl GeminiSpeechModel {
         &self,
         request: &SpeechRequest,
         options: &SpeechCallOptions,
-    ) -> Result<RequestPlan, Error> {
+    ) -> Result<(RequestPlan, Option<InteractionSpeechFormat>), Error> {
         if request.speed().is_some() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -165,7 +174,7 @@ impl GeminiSpeechModel {
         if let Some(style) = &options.style {
             config = config.with_style(style)?;
         }
-        let body = match self.model_id().as_str() {
+        let (body, format) = match self.model_id().as_str() {
             GEMINI_3_8_FLASH_TTS | GEMINI_3_8_FLASH_LITE_TTS => {
                 let format = match request.format().map(str::to_ascii_lowercase).as_deref() {
                     None => None,
@@ -177,7 +186,10 @@ impl GeminiSpeechModel {
                         ));
                     }
                 };
-                encode_speech_turn_request(self.model_id(), request.text(), &config, format)?
+                (
+                    encode_speech_turn_request(self.model_id(), request.text(), &config, format)?,
+                    format,
+                )
             }
             _ => {
                 if request.format().is_some() {
@@ -185,20 +197,24 @@ impl GeminiSpeechModel {
                         "this Gemini TTS contract only accepts its default audio output",
                     ));
                 }
-                encode_speech_request(self.model_id(), request.text(), &config)?
+                (
+                    encode_speech_request(self.model_id(), request.text(), &config)?,
+                    None,
+                )
             }
         };
         let headers = RequestHeaders::new()
             .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
             .map_err(request_build_error)?;
-        RequestPlan::new(
+        let plan = RequestPlan::new(
             Method::POST,
             RequestTarget::new(V1BETA_SPEECH_TARGET).map_err(request_build_error)?,
         )
         .with_headers(headers)
         .with_body(RequestBody::json(&body).map_err(request_build_error)?)
         .with_replay_safety(ReplaySafety::Never)
-        .map_err(request_build_error)
+        .map_err(request_build_error)?;
+        Ok((plan, format))
     }
 
     fn contextualize(&self, error: Error) -> Error {
@@ -242,7 +258,7 @@ impl SpeechModel for GeminiSpeechModel {
             .map_err(Error::from)
             .map_err(|error| self.contextualize(error))?;
         let provider_options = self.options(&options)?;
-        let plan = self
+        let (plan, format) = self
             .plan(&request, &provider_options)
             .map_err(|error| self.contextualize(error))?;
         let response = self
@@ -260,6 +276,28 @@ impl SpeechModel for GeminiSpeechModel {
         let (_, headers, body) = response.into_parts();
         let mut response = decode_speech_response(&body, self.descriptor.scope(), self.model_id())
             .map_err(|error| self.contextualize(error))?;
+        if let Some(format) = format {
+            let expected = match format {
+                InteractionSpeechFormat::Wav => "audio/wav",
+                InteractionSpeechFormat::Pcm => "audio/pcm",
+                _ => {
+                    return Err(
+                        self.contextualize(Error::unsupported("unknown Gemini speech format"))
+                    );
+                }
+            };
+            let actual = response
+                .media_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(self.contextualize(Error::protocol_violation(
+                    "Gemini returned a different audio format than requested",
+                )));
+            }
+        }
         response.metadata.request_id = response_request_id(&headers);
         Ok(response)
     }
@@ -352,15 +390,34 @@ mod tests {
         assert!(GeminiSpeechOptions::new().with_voice("\n").is_err());
     }
 
+    #[test]
+    fn speech_options_debug_redacts_the_voice() {
+        let options = GeminiSpeechOptions::new()
+            .with_voice("voicekey_secret_marker")
+            .unwrap();
+        let debug = format!("{options:?}");
+        assert!(debug.contains("voice_configured: true"));
+        assert!(!debug.contains("voicekey_secret_marker"));
+    }
+
     #[tokio::test]
     async fn current_speech_uses_turn_metadata_and_preserves_default_wav() {
         use crate::{GeminiCredential, GeminiProvider};
+        use base64::Engine as _;
 
         let mut server = mockito::Server::new_async().await;
-        let mock = server.mock("POST", "/v1beta/interactions")
+        let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+        let wav_response = json!({"id":"fixture-tts", "status":"completed", "steps":[
+            {"type":"model_output", "content":[{"type":"audio", "mime_type":"audio/wav",
+                "data":base64::engine::general_purpose::STANDARD.encode(wav)}]}
+        ]})
+        .to_string();
+        let mock = server
+            .mock("POST", "/v1beta/interactions")
             .match_header("x-goog-api-key", "fixture")
             .match_body(mockito::Matcher::Json(json!({
                 "model": GEMINI_3_8_FLASH_TTS,
+                "store": false,
                 "input": [{"type":"user_input", "content":[{
                     "type":"text", "text":"Hello", "annotations":[
                         {"type":"speech_metadata", "style":"Cheerful fixture"}
@@ -370,10 +427,9 @@ mod tests {
                 "generation_config":{"speech_config":[{"voice":"Kore"}]}
             })))
             .with_status(200)
-            .with_body(json!({"id":"fixture-tts", "status":"completed", "steps":[
-                {"type":"model_output", "content":[{"type":"audio", "mime_type":"audio/wav", "data":"UklGRg=="}]}
-            ]}).to_string())
-            .create_async().await;
+            .with_body(wav_response.clone())
+            .create_async()
+            .await;
         let provider = GeminiProvider::builder(GeminiCredential::api_key("fixture"))
             .with_endpoint(EndpointConfig::local_explicit(server.url()).unwrap())
             .with_replay_domain(ReplayDomain::custom(
@@ -391,14 +447,14 @@ mod tests {
         let request = SpeechRequest::new("Hello").unwrap();
         let response = model.synthesize(request.clone(), options).await.unwrap();
         assert_eq!(response.media_type, "audio/wav");
-        assert_eq!(response.audio.as_ref(), b"RIFF");
+        assert_eq!(response.audio.as_ref(), wav);
         assert_eq!(response.sample_rate_hz, Some(24_000));
         mock.assert_async().await;
 
         let request = request.with_format("pcm").unwrap();
         let lite = provider.speech(GEMINI_3_8_FLASH_LITE_TTS).unwrap();
         let options = lite.options(&CallOptions::default()).unwrap();
-        let plan = lite.plan(&request, &options).unwrap();
+        let (plan, _) = lite.plan(&request, &options).unwrap();
         let RequestBody::Bytes { data, .. } = plan.body() else {
             panic!("expected JSON body")
         };
@@ -407,6 +463,44 @@ mod tests {
             wire["response_format"],
             json!({"type":"audio", "mime_type":"audio/l16"})
         );
+        assert_eq!(wire["store"], false);
+        let matcher = mockito::Matcher::Json(wire);
+        let mismatch = server
+            .mock("POST", "/v1beta/interactions")
+            .match_body(matcher.clone())
+            .with_status(200)
+            .with_body(wav_response)
+            .create_async()
+            .await;
+        assert_eq!(
+            lite.synthesize(request.clone(), CallOptions::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ProtocolViolation
+        );
+        mismatch.assert_async().await;
+        mismatch.remove_async().await;
+
+        let pcm = server
+            .mock("POST", "/v1beta/interactions")
+            .match_body(matcher)
+            .with_status(200)
+            .with_body(
+                json!({"status":"completed", "steps":[{"type":"model_output", "content":[
+                    {"type":"audio", "mime_type":"Audio/L16; rate=24000", "data":"AAECAw=="}
+                ]}]})
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let response = lite
+            .synthesize(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.media_type, "audio/pcm");
+        assert_eq!(response.audio.as_ref(), &[0, 1, 2, 3]);
+        pcm.assert_async().await;
         let preview = provider.speech(GEMINI_3_1_FLASH_TTS_PREVIEW).unwrap();
         assert_eq!(
             preview.plan(&request, &options).unwrap_err().kind(),

@@ -34,6 +34,7 @@ pub struct BedrockProvider(Arc<Runtime>);
 struct Runtime {
     transport: ProviderTransport,
     rerank_transport: Option<ProviderTransport>,
+    rerank_call_timeout: std::time::Duration,
     region: Option<String>,
     profile: BedrockProfile,
     instance: ProviderInstanceId,
@@ -213,6 +214,7 @@ impl RerankModelProvider for BedrockProvider {
             transport.clone(),
             descriptor,
             model_arn,
+            self.0.rerank_call_timeout,
         ))
     }
 }
@@ -389,6 +391,7 @@ impl BedrockProviderBuilder {
         Ok(BedrockProvider(Arc::new(Runtime {
             transport,
             rerank_transport,
+            rerank_call_timeout: self.settings.call_timeout(),
             region,
             profile,
             instance: ProviderInstanceId::new(),

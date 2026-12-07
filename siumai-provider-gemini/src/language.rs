@@ -27,8 +27,8 @@ use crate::http::{
     response_diagnostics, response_error, response_request_id, sse_error, stream_response_error,
 };
 use crate::models::{
-    GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_8_FLASH, GEMINI_4_ARGON, GEMINI_4_CARBON,
-    GEMINI_4_HYDROGEN, GEMINI_4_NEON,
+    GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
+    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON,
 };
 use crate::options::{
     GeminiInteractionStorage, GeminiInteractionsHostedTool, GeminiInteractionsOptions,
@@ -91,11 +91,13 @@ impl GeminiLanguageModel {
                 .map(GeminiThinkingLevel::as_str)
                 .or(request.generation.reasoning.map(|level| level.as_str()));
             let supported = match self.model_id().as_str() {
-                GEMINI_4_ARGON | GEMINI_4_CARBON | GEMINI_3_8_FLASH => {
+                GEMINI_4_ARGON | GEMINI_4_CARBON | GEMINI_3_8_FLASH | GEMINI_3_7_FLASH => {
                     !matches!(level, Some("minimal" | "xhigh"))
                 }
                 GEMINI_4_HYDROGEN | GEMINI_4_NEON => level != Some("minimal"),
-                GEMINI_3_6_FLASH | GEMINI_3_5_FLASH_LITE => level != Some("xhigh"),
+                GEMINI_3_6_FLASH | GEMINI_3_5_FLASH | GEMINI_3_5_FLASH_LITE => {
+                    level != Some("xhigh")
+                }
                 _ => true,
             };
             if !supported {
@@ -571,11 +573,6 @@ mod tests {
                 longitude: Some(-122.5),
                 enable_widget: Some(true),
             },
-            GeminiInteractionsHostedTool::FileSearch {
-                file_search_store_names: vec!["fileSearchStores/fixture-store".into()],
-                top_k: Some(3),
-                metadata_filter: None,
-            },
             GeminiInteractionsHostedTool::CodeExecution {},
             GeminiInteractionsHostedTool::UrlContext {},
         ];
@@ -601,7 +598,6 @@ mod tests {
         enabled["tools"] = json!([
             {"type":"google_search", "search_types":["web_search"]},
             {"type":"google_maps", "latitude":37.5, "longitude":-122.5, "enable_widget":true},
-            {"type":"file_search", "file_search_store_names":["fileSearchStores/fixture-store"], "top_k":3},
             {"type":"code_execution"},
             {"type":"url_context"},
         ]);
@@ -642,6 +638,124 @@ mod tests {
                     .with_provider_options_for(&model, &controls)
                     .is_err()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn file_search_runs_alone_or_with_functions_and_rejects_web_tools() {
+        use crate::GeminiInteractionsControls;
+        use serde_json::json;
+
+        let mut server = mockito::Server::new_async().await;
+        let model = provider(server.url()).language(GEMINI_4_HYDROGEN).unwrap();
+        let file_search = GeminiInteractionsHostedTool::FileSearch {
+            file_search_store_names: vec!["fileSearchStores/fixture-store".into()],
+            top_k: Some(3),
+            metadata_filter: None,
+        };
+        let request = LanguageRequest::new(vec![Message::user("hello")]);
+        let function = ToolSpec::new("lookup", None, json!({"type":"object"})).unwrap();
+        let controls =
+            GeminiInteractionsControls::new().with_hosted_tools(vec![file_search.clone()]);
+        let options = CallOptions::default()
+            .with_provider_options_for(&model, &controls)
+            .unwrap();
+        for (request, count) in [(request.clone(), 1), (request.with_tools([function]), 2)] {
+            let response = server.mock("POST", "/v1/interactions")
+                .match_body(mockito::Matcher::Regex(r#""type":"file_search""#.to_owned()))
+                .with_status(200)
+                .with_body(json!({"status":"completed", "steps":[{"type":"model_output", "content":[{"type":"text","text":"hello"}]}]}).to_string())
+                .create_async().await;
+            let provider_options = model.options(&options).unwrap();
+            let plan = model
+                .plan(request.clone(), &provider_options, false, false)
+                .unwrap();
+            let RequestBody::Bytes { data, .. } = plan.body() else {
+                panic!("expected JSON body")
+            };
+            let wire: Value = serde_json::from_slice(data).unwrap();
+            let tools = wire["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), count);
+            assert!(tools.iter().any(|tool| tool["type"] == "file_search"));
+            assert_eq!(
+                tools.iter().any(|tool| tool["type"] == "function"),
+                count == 2
+            );
+            model.generate(request, options.clone()).await.unwrap();
+            response.assert_async().await;
+            response.remove_async().await;
+        }
+        for conflicting in [
+            GeminiInteractionsHostedTool::GoogleSearch {
+                search_types: Vec::new(),
+            },
+            GeminiInteractionsHostedTool::UrlContext {},
+        ] {
+            let tools = vec![file_search.clone(), conflicting];
+            let controls = GeminiInteractionsControls::new().with_hosted_tools(tools.clone());
+            assert!(
+                CallOptions::default()
+                    .with_provider_options_for(&model, &controls)
+                    .is_err()
+            );
+            let options = InteractionCallOptions {
+                hosted_tools: Some(tools),
+                ..Default::default()
+            };
+            let error = model
+                .plan(
+                    LanguageRequest::new(vec![Message::user("hello")]),
+                    &options,
+                    false,
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(error.message().contains("File Search"));
+        }
+    }
+
+    #[test]
+    fn official_forwarding_aliases_use_target_thinking_levels_and_preserve_wire_ids() {
+        let official = GeminiProvider::builder(GeminiCredential::api_key("fixture"))
+            .build()
+            .unwrap();
+        let custom = provider("http://127.0.0.1:9".into());
+        let request = LanguageRequest::new(vec![Message::user("fixture")]);
+        for (id, rejected) in [
+            (GEMINI_3_7_FLASH, GeminiThinkingLevel::Minimal),
+            (GEMINI_3_5_FLASH, GeminiThinkingLevel::XHigh),
+        ] {
+            let options = InteractionCallOptions {
+                thinking_level: Some(rejected),
+                ..Default::default()
+            };
+            let model = official.language(id).unwrap();
+            assert_eq!(
+                model
+                    .plan(request.clone(), &options, false, false)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Unsupported
+            );
+            assert!(
+                custom
+                    .language(id)
+                    .unwrap()
+                    .plan(request.clone(), &options, false, false)
+                    .is_ok()
+            );
+            let options = InteractionCallOptions {
+                thinking_level: Some(GeminiThinkingLevel::Low),
+                ..Default::default()
+            };
+            let plan = model.plan(request.clone(), &options, false, false).unwrap();
+            let RequestBody::Bytes { data, .. } = plan.body() else {
+                panic!("expected JSON body")
+            };
+            let wire: Value = serde_json::from_slice(data).unwrap();
+            assert_eq!(wire["model"], id);
+            assert_eq!(wire["generation_config"]["thinking_level"], "low");
         }
     }
 
@@ -780,6 +894,105 @@ mod tests {
         ));
         direct.assert_async().await;
         stream.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn generate_and_stream_project_google_search_and_maps_citations() {
+        use serde_json::json;
+
+        let mut server = mockito::Server::new_async().await;
+        let model = provider(server.url()).language(GEMINI_3_8_FLASH).unwrap();
+        let request = LanguageRequest::new(vec![Message::user("Find a museum")]);
+        let url = json!({"type":"url_citation", "url":"https://example.com/reference", "title":"Museum guide", "start_index":0, "end_index":5});
+        let place = json!({"type":"place_citation", "url":"https://maps.example.com/museum", "place_id":"fixture-place-id", "place_name":"Museum", "start_index":6, "end_index":12});
+        let steps = json!([{"type":"model_output", "content":[
+            {"type":"text", "text":"Visit Museum", "annotations":[url, place]}
+        ]}]);
+        let direct = server
+            .mock("POST", "/v1/interactions")
+            .match_header("accept", "application/json")
+            .with_status(200)
+            .with_body(json!({"status":"completed", "steps":steps}).to_string())
+            .create_async()
+            .await;
+        let response = model
+            .generate(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("Visit Museum"));
+        let citations = response
+            .content()
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Citation(citation) => Some(citation),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(citations.len(), 2);
+        assert_eq!(citations[0].title.as_deref(), Some("Museum guide"));
+        assert_eq!(citations[0].url(), Some("https://example.com/reference"));
+        assert_eq!((citations[0].start, citations[0].end), (Some(0), Some(5)));
+        assert_eq!(citations[1].title.as_deref(), Some("Museum"));
+        assert_eq!(citations[1].url(), Some("https://maps.example.com/museum"));
+        assert_eq!((citations[1].start, citations[1].end), (Some(6), Some(12)));
+        assert_eq!(
+            citations[1].provider["google.interactions.annotation"]["place_id"],
+            "fixture-place-id"
+        );
+        direct.assert_async().await;
+
+        for terminal_steps in [false, true] {
+            let mut completed = json!({"status":"completed"});
+            if terminal_steps {
+                completed["steps"] = steps.clone();
+            }
+            let frames = [
+                json!({"event_type":"step.start", "index":0, "step":{"type":"model_output"}}),
+                json!({"event_type":"step.delta", "index":0, "delta":{"type":"text","text":"Visit "}}),
+                json!({"event_type":"step.delta", "index":0, "delta":{"type":"text_annotation_delta","annotations":[url]}}),
+                json!({"event_type":"step.delta", "index":0, "delta":{"type":"text","text":"Museum"}}),
+                json!({"event_type":"step.delta", "index":0, "delta":{"type":"text_annotation_delta","annotations":[place]}}),
+                json!({"event_type":"step.stop", "index":0}),
+                json!({"event_type":"interaction.completed", "interaction":completed}),
+            ];
+            let stream = server
+                .mock("POST", "/v1/interactions")
+                .match_header("accept", "text/event-stream")
+                .with_status(200)
+                .with_header("content-type", "text/event-stream")
+                .with_body(
+                    frames
+                        .into_iter()
+                        .map(|frame| format!("data: {frame}\n\n"))
+                        .collect::<String>(),
+                )
+                .create_async()
+                .await;
+            let events = model
+                .stream(request.clone(), CallOptions::default())
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            let streamed = events
+                .iter()
+                .filter_map(|event| match event {
+                    LanguageStreamEvent::Citation(citation) => Some(citation),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(streamed, citations);
+            let terminals = events
+                .iter()
+                .filter_map(LanguageStreamEvent::terminal)
+                .collect::<Vec<_>>();
+            let [StreamTerminal::Completed { response: terminal }] = terminals.as_slice() else {
+                panic!("expected one completed stream, got {terminals:?}");
+            };
+            assert_eq!(terminal.content(), response.content());
+            stream.assert_async().await;
+            stream.remove_async().await;
+        }
     }
 
     #[tokio::test]
