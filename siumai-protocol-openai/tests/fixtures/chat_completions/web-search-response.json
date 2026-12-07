@@ -1,0 +1,20 @@
+{
+  "id": "chat-citation",
+  "choices": [{
+    "index": 0,
+    "message": {
+      "role": "assistant",
+      "content": "Café guide",
+      "annotations": [{
+        "type": "url_citation",
+        "url_citation": {
+          "url": "https://example.com/cafes",
+          "title": "Cafe guide",
+          "start_index": 5,
+          "end_index": 10
+        }
+      }]
+    },
+    "finish_reason": "stop"
+  }]
+}

@@ -142,6 +142,11 @@ impl TranscriptionFormField {
     pub fn value(&self) -> &str {
         &self.value
     }
+
+    /// Consume the field for multipart assembly without copying its value.
+    pub fn into_parts(self) -> (&'static str, String) {
+        (self.name, self.value)
+    }
 }
 
 /// Encode all non-file multipart fields for one transcription request.
@@ -155,7 +160,12 @@ pub fn encode_transcription_fields(
         field("response_format", config.response_format.as_wire()),
     ];
     if let Some(language) = request.language() {
-        fields.push(field("language", language));
+        let name = if model.as_str() == "gpt-transcribe" {
+            "languages[]"
+        } else {
+            "language"
+        };
+        fields.push(field(name, language));
     }
     if let Some(prompt) = request.prompt() {
         fields.push(field("prompt", prompt));
@@ -179,6 +189,14 @@ pub fn encode_transcription_fields_with_extras(
     config: &TranscriptionConfig,
     extras: TranscriptionExtras<'_>,
 ) -> Result<Vec<TranscriptionFormField>, Error> {
+    if model.as_str() == "gpt-transcribe"
+        && request.language().is_some()
+        && !extras.languages.is_empty()
+    {
+        return Err(Error::invalid_input(
+            "portable language conflicts with OpenAI languages",
+        ));
+    }
     let mut fields = encode_transcription_fields(request, model, config);
     for include in extras.include {
         match include {
@@ -220,13 +238,7 @@ pub fn encode_transcription_fields_with_extras(
             }
         }
     }
-    for speaker in extras.known_speakers {
-        fields.push(field("known_speaker_names[]", speaker.name.as_str()));
-        fields.push(field(
-            "known_speaker_references[]",
-            speaker.audio_data_url.as_str(),
-        ));
-    }
+    fields.extend(encode_known_speaker_fields(extras.known_speakers));
     for keyword in extras.keywords {
         fields.push(field("keywords[]", keyword.as_str()));
     }
@@ -234,6 +246,21 @@ pub fn encode_transcription_fields_with_extras(
         fields.push(field("languages[]", language.as_str()));
     }
     Ok(fields)
+}
+
+/// Encode paired names and audio data URLs for validated known speakers.
+pub fn encode_known_speaker_fields(
+    speakers: &[TranscriptionSpeakerReference],
+) -> impl Iterator<Item = TranscriptionFormField> + '_ {
+    speakers.iter().flat_map(|speaker| {
+        [
+            field("known_speaker_names[]", speaker.name.as_str()),
+            field(
+                "known_speaker_references[]",
+                speaker.audio_data_url.as_str(),
+            ),
+        ]
+    })
 }
 
 /// Decode JSON, verbose JSON, or diarized JSON into the portable contract.

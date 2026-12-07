@@ -3547,3 +3547,38 @@ fn terminal_frame(
     })
     .to_string()
 }
+
+#[test]
+fn function_tool_options_match_declarations_and_are_skipped_with_tools_disabled() {
+    use super::request::{
+        FunctionToolEncodingOptions, RequestEncodingOptions, encode_request_with_options,
+    };
+    use super::{API_MODE_ID, OPENAI_RESPONSES_PROTOCOL};
+    use siumai_core::{
+        ApiModeId, ErrorKind, LanguageRequest, Message, MessageRole, ModelId, ProtocolId,
+        ProviderId, ProviderScope, ToolSpec,
+    };
+
+    let scope = ProviderScope::new(ProviderId::new("openai").unwrap())
+        .with_protocol(ProtocolId::new(OPENAI_RESPONSES_PROTOCOL).unwrap())
+        .with_api_mode(ApiModeId::new(API_MODE_ID).unwrap());
+    let model = ModelId::new("fixture-model").unwrap();
+    let request =
+        LanguageRequest::new(vec![Message::text(MessageRole::User, "hello")]).with_tools([
+            ToolSpec::new("declared_tool", None, serde_json::json!({"type": "object"})).unwrap(),
+        ]);
+    let options = RequestEncodingOptions::new(false).with_function_tool_options(
+        "declared_tool",
+        FunctionToolEncodingOptions::default().with_strict(true),
+    );
+    let body = encode_request_with_options(&scope, &model, &request, &options).unwrap();
+    assert_eq!(body["tools"][0]["strict"], true);
+    let unmatched =
+        options.with_function_tool_options("absent_tool", FunctionToolEncodingOptions::default());
+    let error = encode_request_with_options(&scope, &model, &request, &unmatched).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(error.message().contains("absent"));
+    let suppressed = unmatched.with_tools_disabled(true);
+    let body = encode_request_with_options(&scope, &model, &request, &suppressed).unwrap();
+    assert!(body.get("tools").is_none());
+}

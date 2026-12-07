@@ -11,10 +11,11 @@ use serde::de::Error as DeError;
 use serde::ser::{Error as SerError, SerializeMap};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
-use siumai_core::ProviderOptionError;
+use siumai_core::{Error, ProviderOptionError};
 
 pub use siumai_protocol_openai::image::ImageComplexity as OpenAiImageComplexity;
 
+use super::image::validate_known_output_format;
 use super::options::OpenAiReasoningEffort;
 
 pub(crate) const MAX_RAW_TOOL_BYTES: usize = 1024 * 1024;
@@ -729,8 +730,15 @@ impl OpenAiApproximateLocation {
                 "OpenAI web-search location type must be approximate",
             ));
         }
+        if let Some(country) = self.country.as_deref()
+            && !is_iso_3166_1_alpha_2(country)
+        {
+            return Err(rejected(
+                format!("{path}.country"),
+                "country must be an uppercase ISO 3166-1 alpha-2 code",
+            ));
+        }
         for (key, value) in [
-            ("country", self.country.as_deref()),
             ("city", self.city.as_deref()),
             ("region", self.region.as_deref()),
             ("timezone", self.timezone.as_deref()),
@@ -741,6 +749,17 @@ impl OpenAiApproximateLocation {
         }
         Ok(())
     }
+}
+
+// Officially assigned alpha-2 codes from https://www.iso.org/obp/ui/#iso:pub:PUB500001:en.
+fn is_iso_3166_1_alpha_2(country: &str) -> bool {
+    const CODES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ \
+        CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR \
+        GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP \
+        KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ \
+        NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ \
+        TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
+    country.len() == 2 && CODES.split_ascii_whitespace().any(|code| code == country)
 }
 
 /// Preview computer-use display and environment controls.
@@ -1180,6 +1199,28 @@ impl OpenAiImageGenerationTool {
         }
         Ok(())
     }
+}
+
+// Called on the final Responses tool list, after suppression and platform selection.
+pub(crate) fn validate_hosted_image_format(tool: &Value) -> Result<(), Error> {
+    if tool.get("type").and_then(Value::as_str) != Some("image_generation") {
+        return Ok(());
+    }
+    if let (Some(model), Some(format)) = (
+        tool.get("model").and_then(Value::as_str),
+        tool.get("output_format").and_then(Value::as_str),
+    ) {
+        let format = match format {
+            "png" => OpenAiImageOutputFormat::Png,
+            "jpeg" => OpenAiImageOutputFormat::Jpeg,
+            "webp" => OpenAiImageOutputFormat::Webp,
+            "gif" => OpenAiImageOutputFormat::Gif,
+            "svg" => OpenAiImageOutputFormat::Svg,
+            _ => return Ok(()),
+        };
+        validate_known_output_format(model, format)?;
+    }
+    Ok(())
 }
 
 /// Image generation background mode.

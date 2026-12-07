@@ -307,9 +307,14 @@ impl OpenAiImageModel {
         }
     }
 
-    fn options(&self, call: &CallOptions) -> Result<OpenAiImageOptions, Error> {
+    fn options(
+        &self,
+        request: &ImageRequest,
+        call: &CallOptions,
+    ) -> Result<OpenAiImageOptions, Error> {
         let selection = call.provider_options_for(self).map_err(option_error)?;
-        merge_options(&self.defaults, &selection).map_err(option_error)
+        let portable_format = request.format().map(parse_portable_format).transpose()?;
+        merge_options(&self.defaults, portable_format, &selection).map_err(option_error)
     }
 
     fn plan(
@@ -422,7 +427,7 @@ impl ImageModel for OpenAiImageModel {
     fn limits(&self) -> ImageLimits {
         ImageLimits {
             max_outputs_per_call: Some(
-                if known_image_model(self.descriptor.scope(), self.model_id())
+                if known_official_image_model(self.descriptor.scope(), self.model_id())
                     == Some(KnownImageModel::DallE3)
                 {
                     1
@@ -446,7 +451,7 @@ impl ImageModel for OpenAiImageModel {
             .validate(&request)
             .map_err(|error| self.contextualize(error))?;
         let options = self
-            .options(&call)
+            .options(&request, &call)
             .map_err(|error| self.contextualize(error))?;
         let (plan, output_format) = self
             .plan(&request, &options)
@@ -473,6 +478,7 @@ impl ImageModel for OpenAiImageModel {
 
 fn merge_options(
     defaults: &OpenAiImageOptions,
+    portable_format: Option<OpenAiImageOutputFormat>,
     selection: &ProviderOptionSelection<'_>,
 ) -> Result<OpenAiImageOptions, ProviderOptionError> {
     let mut merged = serde_json::to_value(defaults)
@@ -480,8 +486,16 @@ fn merge_options(
         .as_object()
         .cloned()
         .unwrap_or_default();
+    if let Some(format) = portable_format {
+        clear_inherited_output_controls(&mut merged, format);
+        merged.shift_remove("output_format");
+    }
     for options in selection.typed() {
-        decode_options(options)?.validate()?;
+        let layer = decode_options(options)?;
+        layer.validate()?;
+        if let Some(format) = layer.output_format {
+            clear_inherited_output_controls(&mut merged, format);
+        }
         merged.extend(options.value().clone());
     }
     if selection.raw_override().is_some() {
@@ -494,6 +508,25 @@ fn merge_options(
         .map_err(|error| ProviderOptionError::Serialization(error.to_string()))?;
     output.validate()?;
     Ok(output)
+}
+
+fn clear_inherited_output_controls(
+    options: &mut serde_json::Map<String, Value>,
+    format: OpenAiImageOutputFormat,
+) {
+    if format != OpenAiImageOutputFormat::Gif {
+        options.shift_remove("frame_count");
+        options.shift_remove("frame_duration_ms");
+    }
+    if format != OpenAiImageOutputFormat::Svg {
+        options.shift_remove("svg");
+    }
+    if !matches!(
+        format,
+        OpenAiImageOutputFormat::Jpeg | OpenAiImageOutputFormat::Webp
+    ) {
+        options.shift_remove("output_compression");
+    }
 }
 
 fn decode_options(options: &ProviderOptions) -> Result<OpenAiImageOptions, ProviderOptionError> {
@@ -529,11 +562,8 @@ enum KnownImageModel {
     DallE3,
 }
 
-fn known_image_model(scope: &ProviderScope, model: &ModelId) -> Option<KnownImageModel> {
-    if scope.platform().map(|value| value.as_str()) != Some("openai-api") {
-        return None;
-    }
-    match model.as_str() {
+fn known_image_model(model: &str) -> Option<KnownImageModel> {
+    match model {
         GPT_IMAGE_1
         | GPT_IMAGE_1_MINI
         | GPT_IMAGE_1_5
@@ -551,6 +581,13 @@ fn known_image_model(scope: &ProviderScope, model: &ModelId) -> Option<KnownImag
     }
 }
 
+fn known_official_image_model(scope: &ProviderScope, model: &ModelId) -> Option<KnownImageModel> {
+    if scope.platform().map(|value| value.as_str()) != Some(super::profile::PLATFORM_ID) {
+        return None;
+    }
+    known_image_model(model.as_str())
+}
+
 fn validate_known_request(
     scope: &ProviderScope,
     model: &ModelId,
@@ -558,9 +595,21 @@ fn validate_known_request(
     options: &OpenAiImageOptions,
     output_format: Option<ImageOutputFormat>,
 ) -> Result<(), Error> {
-    let Some(model_kind) = known_image_model(scope, model) else {
+    let Some(model_kind) = known_official_image_model(scope, model) else {
         return Ok(());
     };
+    if let Some(format) = output_format {
+        validate_known_output_format(
+            model.as_str(),
+            match format {
+                ImageOutputFormat::Png => OpenAiImageOutputFormat::Png,
+                ImageOutputFormat::Jpeg => OpenAiImageOutputFormat::Jpeg,
+                ImageOutputFormat::Webp => OpenAiImageOutputFormat::Webp,
+                ImageOutputFormat::Gif => OpenAiImageOutputFormat::Gif,
+                ImageOutputFormat::Svg => OpenAiImageOutputFormat::Svg,
+            },
+        )?;
+    }
     let prompt_chars = request.prompt().chars().count();
     let maximum = match model_kind {
         KnownImageModel::DallE2 => 1_000,
@@ -652,15 +701,9 @@ fn validate_known_request(
                     "OpenAI GPT Image models do not support DALL-E style",
                 ));
             }
-            if model_kind != KnownImageModel::GptImage26
-                && (options.complexity.is_some()
-                    || matches!(
-                        output_format,
-                        Some(ImageOutputFormat::Gif | ImageOutputFormat::Svg)
-                    ))
-            {
+            if model_kind != KnownImageModel::GptImage26 && options.complexity.is_some() {
                 return Err(invalid_known_request(
-                    "the selected OpenAI image model does not support complexity, GIF, or SVG controls",
+                    "the selected OpenAI image model does not support complexity controls",
                 ));
             }
         }
@@ -669,7 +712,6 @@ fn validate_known_request(
                 || options.moderation.is_some()
                 || options.output_compression.is_some()
                 || options.complexity.is_some()
-                || output_format.is_some()
             {
                 return Err(invalid_known_request(
                     "OpenAI DALL-E models do not support GPT Image output controls",
@@ -683,6 +725,29 @@ fn validate_known_request(
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_known_output_format(
+    model: &str,
+    format: OpenAiImageOutputFormat,
+) -> Result<(), Error> {
+    match known_image_model(model) {
+        Some(KnownImageModel::DallE2 | KnownImageModel::DallE3) => Err(invalid_known_request(
+            "OpenAI DALL-E models do not support GPT Image output controls",
+        )),
+        Some(
+            KnownImageModel::GptImage | KnownImageModel::GptImage2 | KnownImageModel::GptImage25,
+        ) if matches!(
+            format,
+            OpenAiImageOutputFormat::Gif | OpenAiImageOutputFormat::Svg
+        ) =>
+        {
+            Err(invalid_known_request(
+                "the selected OpenAI image model does not support GIF or SVG output",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn valid_gpt_image_2_size(width: u32, height: u32) -> bool {
@@ -934,7 +999,7 @@ mod tests {
                 .with_provider_options_for(&model, &typed)
                 .unwrap();
             let (plan, _) = model
-                .plan(&request, &model.options(&call).unwrap())
+                .plan(&request, &model.options(&request, &call).unwrap())
                 .unwrap();
             let RequestBody::Bytes { data, .. } = plan.body() else {
                 panic!("expected JSON image-generation request");
@@ -997,6 +1062,75 @@ mod tests {
                 ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[test]
+    fn per_call_png_clears_lower_precedence_gif_and_svg_controls() {
+        use crate::configured::{OpenAiCredential, OpenAiProvider};
+
+        for defaults in [
+            OpenAiImageOptions::new().with_gif_frames(4, 100).unwrap(),
+            OpenAiImageOptions::new()
+                .with_svg_author(OpenAiImageSvgOptions::new("gpt-6.2-sol"))
+                .unwrap(),
+        ] {
+            let provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+                .with_image_defaults(defaults.clone())
+                .build()
+                .unwrap();
+            let model = provider.image(GPT_IMAGE_2_6_SUNBURST).unwrap();
+            let request = ImageRequest::new("Draw a lantern").unwrap();
+            let png = OpenAiImageOptions::new().with_output_format(OpenAiImageOutputFormat::Png);
+            let call = CallOptions::default()
+                .with_provider_options_for(&model, &png)
+                .unwrap();
+            for (request, call) in [
+                (request.clone(), call),
+                (request.with_format("png").unwrap(), CallOptions::default()),
+            ] {
+                let options = model.options(&request, &call).unwrap();
+                let (plan, _) = model.plan(&request, &options).unwrap();
+                let RequestBody::Bytes { data, .. } = plan.body() else {
+                    panic!("expected JSON image request")
+                };
+                let body: Value = serde_json::from_slice(data).unwrap();
+                assert_eq!(body["output_format"], "png");
+                for field in ["frame_count", "frame_duration_ms", "svg"] {
+                    assert!(body.get(field).is_none(), "{field}");
+                }
+            }
+            let conflicting = defaults.with_output_format(OpenAiImageOutputFormat::Png);
+            assert!(
+                CallOptions::default()
+                    .with_provider_options_for(&model, &conflicting)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn direct_images_reject_gpt_image_2_gif_and_accept_it_on_gpt_image_2_6() {
+        use crate::configured::{OpenAiCredential, OpenAiProvider};
+
+        let provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .build()
+            .unwrap();
+        let request = ImageRequest::new("Draw a lantern").unwrap();
+        let options = OpenAiImageOptions::new().with_output_format(OpenAiImageOutputFormat::Gif);
+        let error = provider
+            .image(GPT_IMAGE_2)
+            .unwrap()
+            .plan(&request, &options)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.message().contains("GIF"));
+        assert!(
+            provider
+                .image(GPT_IMAGE_2_6_SUNBURST)
+                .unwrap()
+                .plan(&request, &options)
+                .is_ok()
+        );
     }
 
     #[test]
