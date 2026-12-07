@@ -1,0 +1,185 @@
+name: Update Caches
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+  schedule:
+    # Refresh daily so toolchain updates and GitHub's 7-day cache TTL never leave PRs cold.
+    - cron: "0 2 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Keep Cargo environment variables strictly identical with `.github/workflows/ci.yml`
+# so restored build artifacts reuse 100% of Cargo fingerprints without recompilation.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  RUSTFLAGS: "-C debuginfo=0"
+
+jobs:
+  resolve-msrv:
+    name: Resolve MSRV
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      msrv: ${{ steps.msrv.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read workspace MSRV
+        id: msrv
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          version = manifest["workspace"]["package"]["rust-version"]
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"version={version}", file=output)
+          PY
+
+  build-caches:
+    name: Warm Cache (${{ matrix.os }}, ${{ matrix.toolchain }})
+    needs: [resolve-msrv]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            toolchain: stable
+            profile_key: workspace
+            warm_tests: true
+            build_jobs: ""
+          - os: ubuntu-26.04
+            toolchain: ${{ needs.resolve-msrv.outputs.msrv }}
+            profile_key: workspace
+            warm_tests: false
+            build_jobs: ""
+          - os: macos-26
+            toolchain: stable
+            profile_key: workspace
+            warm_tests: true
+            build_jobs: ""
+          - os: windows-2025
+            toolchain: stable
+            profile_key: workspace
+            warm_tests: true
+            build_jobs: "2"
+    steps:
+      - name: Get UTC date
+        id: date
+        shell: bash
+        run: echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check whether today's exact cache already exists
+        id: cache-lookup
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: siumai-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.toolchain }}-${{ matrix.profile_key }}-${{ hashFiles('**/Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ steps.date.outputs.date }}
+          lookup-only: true
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+
+      - name: Restore prior warm cache for incremental refresh
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: ./.github/actions/restore-cargo-cache
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          profile-key: ${{ matrix.profile_key }}
+
+      - name: Install Rust
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: ./.github/actions/install-rust
+        with:
+          channel: ${{ matrix.toolchain }}
+
+      - name: Prune stale target directory on rustc upgrade
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          current_rustc="$(rustc -V)"
+          if [ -f target/.siumai-rustc-version ] && [ "$(cat target/.siumai-rustc-version)" != "$current_rustc" ]; then
+            echo "Rust toolchain changed; clearing stale target/ before warming cache"
+            rm -rf target
+          fi
+          mkdir -p target
+          printf '%s\n' "$current_rustc" > target/.siumai-rustc-version
+
+      - name: Ensure cargo-nextest is cached
+        if: steps.cache-lookup.outputs.cache-hit != 'true' && matrix.warm_tests
+        uses: ./.github/actions/ensure-nextest
+
+      - name: Fetch locked dependencies
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo fetch --locked
+
+      - name: Warm dev profile cache
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          BUILD_JOBS: ${{ matrix.build_jobs }}
+        run: |
+          set -euo pipefail
+          job_args=()
+          if [ -n "$BUILD_JOBS" ]; then
+            job_args=(-j "$BUILD_JOBS")
+          fi
+          cargo check --locked "${job_args[@]}" --workspace --all-targets --all-features
+
+      - name: Warm test profile cache
+        if: steps.cache-lookup.outputs.cache-hit != 'true' && matrix.warm_tests
+        shell: bash
+        env:
+          BUILD_JOBS: ${{ matrix.build_jobs }}
+        run: |
+          set -euo pipefail
+          job_args=()
+          if [ -n "$BUILD_JOBS" ]; then
+            job_args=(-j "$BUILD_JOBS")
+          fi
+          cargo test --locked --no-run "${job_args[@]}" --workspace --all-features
+
+      - name: Prune transient directories before saving cache
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        shell: bash
+        run: rm -rf target/doc target/nextest
+
+      - name: Save warm cache
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: siumai-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.toolchain }}-${{ matrix.profile_key }}-${{ hashFiles('**/Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ steps.date.outputs.date }}
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
