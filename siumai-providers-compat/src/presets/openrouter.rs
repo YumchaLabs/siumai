@@ -1,4 +1,14 @@
-//! OpenRouter Chat Completions preset with app attribution headers.
+//! OpenRouter Chat Completions with app attribution and typed routing controls.
+//!
+//! Request fields verified on 2026-12-07 against the [chat API], [provider routing],
+//! [message transforms], and [usage accounting] documentation.
+//!
+//! [chat API]: https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion
+//! [provider routing]: https://openrouter.ai/docs/features/provider-routing
+//! [message transforms]: https://openrouter.ai/docs/guides/features/message-transforms
+//! [usage accounting]: https://openrouter.ai/blog/announcements/smarter-charts-inline-svgs-and-live-usage-accounting/
+
+use std::sync::Arc;
 
 use http::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
@@ -8,6 +18,23 @@ use crate::openai_compatible::instance_profile;
 use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleProvider};
 
 use super::{PresetConfigError, optional_env};
+
+mod options;
+pub use options::{
+    OpenRouterDataCollection, OpenRouterMaxPrice, OpenRouterOptions, OpenRouterProviderPreferences,
+    OpenRouterProviderSort, OpenRouterQuantization, OpenRouterReasoningConfig, OpenRouterSortBy,
+    OpenRouterSortPartition,
+};
+
+fn tool_suppression_error(model: &str) -> Option<&'static str> {
+    if model.ends_with(":online") {
+        Some("OpenRouter :online models cannot disable server-side web search")
+    } else if model.contains("@preset/") {
+        Some("OpenRouter saved presets can configure server-side tools")
+    } else {
+        None
+    }
+}
 
 /// Default OpenRouter API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -111,13 +138,9 @@ impl OpenRouterProviderBuilder {
             endpoint,
             OpenAiCompatibleApiMode::ChatCompletions,
         )?
-        .with_chat_headers(headers)
-        .with_tool_suppression_check(|model| {
-            model
-                .as_str()
-                .ends_with(":online")
-                .then_some("OpenRouter :online models cannot disable server-side web search")
-        });
+        .with_chat_headers(headers.clone())
+        .with_chat_codec_policy(Arc::new(options::OpenRouterChatCodec(headers)))
+        .with_tool_suppression_check(|model| tool_suppression_error(model.as_str()));
         let credential = OpenAiCompatibleCredential::api_key(api_key.expose_secret());
         Ok(OpenRouterProvider(
             OpenAiCompatibleProvider::builder(profile, credential)

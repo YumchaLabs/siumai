@@ -1,4 +1,14 @@
-//! Azure OpenAI v1 and deployment-scoped Chat Completions preset.
+//! Azure OpenAI deployments on resource v1 and legacy deployment endpoints.
+//!
+//! Verified on 2026-12-07 against the [v1 lifecycle], [Responses guide], [v1 media reference],
+//! [legacy media reference], and [legacy speech quickstart]. Deployments determine which
+//! models and controls the Azure endpoint can serve.
+//!
+//! [v1 lifecycle]: https://learn.microsoft.com/en-us/azure/ai-foundry/openai/api-version-lifecycle
+//! [Responses guide]: https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses
+//! [v1 media reference]: https://learn.microsoft.com/en-us/azure/ai-foundry/openai/reference-preview-latest
+//! [legacy media reference]: https://learn.microsoft.com/en-us/azure/ai-foundry/openai/reference
+//! [legacy speech quickstart]: https://learn.microsoft.com/azure/ai-services/openai/text-to-speech-quickstart?tabs=command-line%2Capi-key
 
 use std::{fmt, sync::Arc};
 
@@ -6,21 +16,28 @@ use async_trait::async_trait;
 use http::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{
-    ApiModeId, EmbeddingModel, EmbeddingModelProvider, Error, ErrorContext, LanguageModel,
-    LanguageModelProvider, ModelId, ModelLookupError, ProtocolId, Provider, ProviderId,
-    ProviderRegistration, ProviderScope,
+    EmbeddingModelProvider, Error, ErrorContext, ImageModelProvider, LanguageModelProvider,
+    ModelFamily, ModelId, ModelLookupError, Provider, ProviderId, ProviderRegistration,
+    ProviderScope, SpeechModelProvider, TranscriptionModelProvider,
 };
-use siumai_protocol_openai::embedding::{API_MODE_ID, PROTOCOL_ID};
+use siumai_protocol_openai::{
+    chat_completions::ChatCompletionsDialect, embedding as embedding_wire, image, speech,
+    transcription,
+};
 use siumai_transport::{
     AuthApplier, AuthContext, AuthRefresh, CredentialPatch, EndpointConfig, EndpointError,
     ProviderHttpTransportSettings,
 };
 use url::Url;
 
-use crate::openai_compatible::instance_profile;
-use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider};
+use crate::internal::configured::language_registration;
+use crate::openai_compatible::{instance_profile, instance_replay_domain};
+use crate::{
+    OpenAiCompatibleApiMode, OpenAiCompatibleConfigError, OpenAiCompatibleLanguageModel,
+    OpenAiCompatibleProfile, OpenAiCompatibleProvider,
+};
 
-use super::{PresetConfigError, optional_env};
+use super::{PresetConfigError, native::family_scope, optional_env};
 
 /// Environment variable containing the Azure OpenAI API key.
 pub const ENV_API_KEY: &str = "AZURE_OPENAI_API_KEY";
@@ -29,14 +46,20 @@ pub const ENV_ENDPOINT: &str = "AZURE_OPENAI_ENDPOINT";
 const LEGACY_API_VERSION: &str = "2024-10-21";
 
 mod embedding;
+mod media;
 pub use embedding::AzureOpenAiEmbeddingModel;
+pub use media::{AzureOpenAiImageModel, AzureOpenAiSpeechModel, AzureOpenAiTranscriptionModel};
 
 /// Azure OpenAI provider. Use the Azure deployment name as the model ID.
 #[derive(Clone)]
 pub struct AzureOpenAiProvider {
     inner: OpenAiCompatibleProvider,
     fixed_deployment: Option<String>,
+    legacy_ga: bool,
     embedding_scope: Arc<ProviderScope>,
+    image_scope: Arc<ProviderScope>,
+    speech_scope: Arc<ProviderScope>,
+    transcription_scope: Arc<ProviderScope>,
 }
 
 impl AzureOpenAiProvider {
@@ -59,7 +82,8 @@ impl AzureOpenAiProvider {
         LanguageModelProvider::language_model(self, ModelId::new(model.into())?)
     }
 
-    /// Select a language mode exposed by this preset for the specified deployment.
+    /// Select Chat Completions or Responses for the specified deployment.
+    /// Responses requires a resource origin or an `/openai/v1` base URL.
     pub fn language_model_with_mode(
         &self,
         mode: OpenAiCompatibleApiMode,
@@ -78,29 +102,83 @@ impl AzureOpenAiProvider {
         EmbeddingModelProvider::embedding_model(self, ModelId::new(model.into())?)
     }
 
-    /// Register language and embedding factories with the same deployment checks as direct lookup.
+    /// Create an image generation handle for an Azure deployment.
+    pub fn image_model(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<AzureOpenAiImageModel, ModelLookupError> {
+        ImageModelProvider::image_model(self, ModelId::new(model.into())?)
+    }
+
+    /// Create a speech synthesis handle for an Azure deployment.
+    /// Deployment-scoped speech requires an API version that exposes speech, such as `2025-04-01-preview`.
+    pub fn speech_model(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<AzureOpenAiSpeechModel, ModelLookupError> {
+        SpeechModelProvider::speech_model(self, ModelId::new(model.into())?)
+    }
+
+    /// Create an audio transcription handle for an Azure deployment.
+    pub fn transcription_model(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<AzureOpenAiTranscriptionModel, ModelLookupError> {
+        TranscriptionModelProvider::transcription_model(self, ModelId::new(model.into())?)
+    }
+
+    /// Register the model families exposed by the configured Azure endpoint.
+    /// Language lookup defaults to Chat Completions.
+    /// Factories apply the same endpoint and deployment checks as direct lookup.
     pub fn registration(&self) -> ProviderRegistration {
         let language = self.clone();
         let embedding = self.clone();
-        ProviderRegistration::from_language(
-            self.inner.profile().recommended_scope().clone(),
-            Arc::new(move |model| {
-                Ok(
-                    Arc::new(LanguageModelProvider::language_model(&language, model)?)
-                        as Arc<dyn LanguageModel>,
-                )
-            }),
-        )
+        let image = self.clone();
+        let transcription = self.clone();
+        let chat_scope = self
+            .inner
+            .profile()
+            .scope_arc(OpenAiCompatibleApiMode::ChatCompletions)
+            .expect("Azure OpenAI always exposes Chat Completions");
+        let registration = language_registration(chat_scope, move |model| {
+            LanguageModelProvider::language_model(&language, model)
+        })
         .bind_embedding(
             self.embedding_scope.clone(),
             Arc::new(move |model| {
-                Ok(
-                    Arc::new(EmbeddingModelProvider::embedding_model(&embedding, model)?)
-                        as Arc<dyn EmbeddingModel>,
-                )
+                Ok(Arc::new(EmbeddingModelProvider::embedding_model(
+                    &embedding, model,
+                )?))
             }),
         )
-        .expect("Azure OpenAI embedding and language share a provider identity")
+        .expect("Azure OpenAI family scopes share one provider identity")
+        .bind_image(
+            self.image_scope.clone(),
+            Arc::new(move |model| Ok(Arc::new(ImageModelProvider::image_model(&image, model)?))),
+        )
+        .expect("Azure OpenAI family scopes share one provider identity")
+        .bind_transcription(
+            self.transcription_scope.clone(),
+            Arc::new(move |model| {
+                Ok(Arc::new(TranscriptionModelProvider::transcription_model(
+                    &transcription,
+                    model,
+                )?))
+            }),
+        )
+        .expect("Azure OpenAI family scopes share one provider identity");
+        if self.legacy_ga {
+            return registration;
+        }
+        let speech = self.clone();
+        registration
+            .bind_speech(
+                self.speech_scope.clone(),
+                Arc::new(move |model| {
+                    Ok(Arc::new(SpeechModelProvider::speech_model(&speech, model)?))
+                }),
+            )
+            .expect("Azure OpenAI family scopes share one provider identity")
     }
 
     fn validate_deployment(&self, model: &ModelId) -> Result<(), ModelLookupError> {
@@ -155,7 +233,8 @@ impl LanguageModelProvider for AzureOpenAiProvider {
 
     fn language_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         self.validate_deployment(&model)?;
-        self.inner.language_model(model)
+        self.inner
+            .create_language_model(OpenAiCompatibleApiMode::ChatCompletions, model)
     }
 }
 
@@ -165,6 +244,39 @@ impl EmbeddingModelProvider for AzureOpenAiProvider {
     fn embedding_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         self.validate_deployment(&model)?;
         Ok(AzureOpenAiEmbeddingModel::new(self, model))
+    }
+}
+
+impl ImageModelProvider for AzureOpenAiProvider {
+    type Model = AzureOpenAiImageModel;
+
+    fn image_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        self.validate_deployment(&model)?;
+        Ok(AzureOpenAiImageModel::new(self, model))
+    }
+}
+
+impl SpeechModelProvider for AzureOpenAiProvider {
+    type Model = AzureOpenAiSpeechModel;
+
+    fn speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        self.validate_deployment(&model)?;
+        if self.legacy_ga {
+            return Err(ModelLookupError::UnsupportedFamily {
+                provider: self.provider_id().clone(),
+                family: ModelFamily::Speech,
+            });
+        }
+        Ok(AzureOpenAiSpeechModel::new(self, model))
+    }
+}
+
+impl TranscriptionModelProvider for AzureOpenAiProvider {
+    type Model = AzureOpenAiTranscriptionModel;
+
+    fn transcription_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        self.validate_deployment(&model)?;
+        Ok(AzureOpenAiTranscriptionModel::new(self, model))
     }
 }
 
@@ -219,20 +331,36 @@ impl AzureOpenAiProviderBuilder {
         let key = HeaderValue::from_str(key).map_err(|_| PresetConfigError::InvalidAzureApiKey)?;
         let patch = CredentialPatch::new().try_insert(HeaderName::from_static("api-key"), key)?;
         let (url, fixed_deployment) = azure_base_url(endpoint.expose_secret())?;
-        let profile = instance_profile(
-            "azure-openai",
-            EndpointConfig::public_or_loopback(url.as_str())?,
-            OpenAiCompatibleApiMode::ChatCompletions,
-        )?
+        let endpoint = EndpointConfig::public_or_loopback(url.as_str())?;
+        let legacy_ga = fixed_deployment.is_some()
+            && url
+                .query_pairs()
+                .any(|(name, value)| name == "api-version" && value == LEGACY_API_VERSION);
+        let profile = if fixed_deployment.is_some() {
+            instance_profile(
+                "azure-openai",
+                endpoint,
+                OpenAiCompatibleApiMode::ChatCompletions,
+            )?
+        } else {
+            OpenAiCompatibleProfile::custom_chat_and_responses(
+                ProviderId::new("azure-openai").map_err(OpenAiCompatibleConfigError::from)?,
+                endpoint,
+                instance_replay_domain()?,
+                ChatCompletionsDialect::generic(),
+            )?
+        }
         .with_tool_suppression(true);
-        let embedding_scope = Arc::new(
-            profile
-                .recommended_scope()
-                .as_ref()
-                .clone()
-                .with_protocol(ProtocolId::new(PROTOCOL_ID).expect("static protocol ID"))
-                .with_api_mode(ApiModeId::new(API_MODE_ID).expect("static API mode ID")),
+        let base = profile.recommended_scope();
+        let embedding_scope = family_scope(
+            base,
+            embedding_wire::PROTOCOL_ID,
+            embedding_wire::API_MODE_ID,
         );
+        let image_scope = family_scope(base, image::PROTOCOL_ID, image::API_MODE_ID);
+        let speech_scope = family_scope(base, speech::PROTOCOL_ID, speech::API_MODE_ID);
+        let transcription_scope =
+            family_scope(base, transcription::PROTOCOL_ID, transcription::API_MODE_ID);
         let inner =
             OpenAiCompatibleProvider::builder_with_auth(profile, Arc::new(AzureApiKeyAuth(patch)))
                 .with_http_transport_settings(self.http_transport_settings)
@@ -240,7 +368,11 @@ impl AzureOpenAiProviderBuilder {
         Ok(AzureOpenAiProvider {
             inner,
             fixed_deployment,
+            legacy_ga,
             embedding_scope,
+            image_scope,
+            speech_scope,
+            transcription_scope,
         })
     }
 }

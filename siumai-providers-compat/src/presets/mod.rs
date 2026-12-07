@@ -1,4 +1,4 @@
-//! Preconfigured OpenAI-compatible language providers.
+//! Preconfigured providers for OpenAI-compatible endpoints and vendor-native operations.
 
 use thiserror::Error;
 
@@ -44,7 +44,6 @@ fn optional_env(name: &'static str) -> Result<Option<String>, PresetConfigError>
 #[cfg(any(
     feature = "ollama",
     feature = "openrouter",
-    feature = "mistral",
     feature = "together",
     feature = "fireworks",
     feature = "perplexity",
@@ -122,6 +121,11 @@ mod bearer;
 #[macro_use]
 mod local;
 
+#[cfg(any(feature = "openrouter", feature = "mistral", feature = "perplexity"))]
+mod chat;
+#[cfg(any(feature = "azure-openai", feature = "mistral"))]
+mod native;
+
 #[cfg(feature = "azure-openai")]
 pub mod azure_openai;
 #[cfg(feature = "cerebras")]
@@ -151,7 +155,8 @@ pub mod vllm;
 
 #[cfg(feature = "azure-openai")]
 pub use azure_openai::{
-    AzureOpenAiEmbeddingModel, AzureOpenAiProvider, AzureOpenAiProviderBuilder,
+    AzureOpenAiEmbeddingModel, AzureOpenAiImageModel, AzureOpenAiProvider,
+    AzureOpenAiProviderBuilder, AzureOpenAiSpeechModel, AzureOpenAiTranscriptionModel,
 };
 #[cfg(feature = "cerebras")]
 pub use cerebras::{CerebrasProvider, CerebrasProviderBuilder};
@@ -162,15 +167,27 @@ pub use fireworks::{FireworksProvider, FireworksProviderBuilder};
 #[cfg(feature = "lmstudio")]
 pub use lmstudio::{LmStudioProvider, LmStudioProviderBuilder};
 #[cfg(feature = "mistral")]
-pub use mistral::{MistralProvider, MistralProviderBuilder};
+pub use mistral::{
+    MistralEmbeddingDtype, MistralEmbeddingModel, MistralEmbeddingOptions, MistralOptions,
+    MistralPromptMode, MistralProvider, MistralProviderBuilder, MistralTranscriptionModel,
+    MistralTranscriptionOptions,
+};
 #[cfg(feature = "nvidia")]
 pub use nvidia::{NvidiaProvider, NvidiaProviderBuilder};
 #[cfg(feature = "ollama")]
 pub use ollama::{OllamaProvider, OllamaProviderBuilder};
 #[cfg(feature = "openrouter")]
-pub use openrouter::{OpenRouterProvider, OpenRouterProviderBuilder};
+pub use openrouter::{
+    OpenRouterDataCollection, OpenRouterMaxPrice, OpenRouterOptions, OpenRouterProvider,
+    OpenRouterProviderBuilder, OpenRouterProviderPreferences, OpenRouterProviderSort,
+    OpenRouterQuantization, OpenRouterReasoningConfig, OpenRouterSortBy, OpenRouterSortPartition,
+};
 #[cfg(feature = "perplexity")]
-pub use perplexity::{PerplexityProvider, PerplexityProviderBuilder};
+pub use perplexity::{
+    PerplexityOptions, PerplexityProvider, PerplexityProviderBuilder, PerplexitySearchContextSize,
+    PerplexitySearchMode, PerplexitySearchRecency, PerplexityUserLocation,
+    PerplexityWebSearchOptions,
+};
 #[cfg(feature = "siliconflow")]
 pub use siliconflow::{SiliconFlowProvider, SiliconFlowProviderBuilder};
 #[cfg(feature = "together")]

@@ -1,5 +1,24 @@
+#[cfg(any(
+    feature = "together",
+    feature = "fireworks",
+    feature = "perplexity",
+    feature = "cerebras",
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+))]
 macro_rules! bearer_preset {
-    ($(#[$doc:meta])* $provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal $(, $chat_target:literal)?) => {
+    ($(#[$doc:meta])* $provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal $(, $chat_target:literal)? $(; $codec:expr)?) => {
+        preset_provider!($(#[$doc])* $provider, $builder);
+        bearer_preset_builder!(
+            $provider, $builder, $name, $url, $env, $tool_suppression, $provider
+            $(, $chat_target)? $(; $codec)?
+        );
+    };
+}
+
+macro_rules! bearer_preset_builder {
+    ($provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal, $construct:path $(, $chat_target:literal)? $(; $codec:expr)?) => {
         use siumai_transport::ProviderHttpTransportSettings;
 
         use crate::openai_compatible::instance_profile;
@@ -10,8 +29,6 @@ macro_rules! bearer_preset {
         pub const DEFAULT_BASE_URL: &str = $url;
         /// Environment variable containing the provider API key.
         pub const ENV_API_KEY: &str = $env;
-
-        preset_provider!($(#[$doc])* $provider, $builder);
 
         impl $provider {
             pub const DEFAULT_BASE_URL: &str = DEFAULT_BASE_URL;
@@ -70,11 +87,12 @@ macro_rules! bearer_preset {
                     OpenAiCompatibleApiMode::ChatCompletions,
                 )?
                 .with_tool_suppression($tool_suppression && base_url == DEFAULT_BASE_URL);
+                $(let profile = profile.with_chat_codec_policy(std::sync::Arc::new($codec));)?
                 let credential = OpenAiCompatibleCredential::api_key(api_key.expose_secret());
                 let builder = OpenAiCompatibleProvider::builder(profile, credential)
                     .with_http_transport_settings(self.http_transport_settings);
                 $(let builder = builder.with_chat_target($chat_target);)?
-                Ok($provider(builder.build()?))
+                Ok($construct(builder.build()?))
             }
         }
     };
