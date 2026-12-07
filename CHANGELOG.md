@@ -55,7 +55,7 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 - *(facade)* [**breaking**] Kept and upgraded `Siumai::builder()` (`SiumaiProviderBuilder`, 1-line `*_from_env()`, `.ollama()`, `.openai_compatible(name, url)?`), deleting 15 duplicated typestate files and 36 `*Stage` root exports.
 - *(runtime)* [**breaking**] Removed the v8 durable snapshot, CAS `RunStore`, tool journal, and HMAC approval crypto engine (-14,216 lines) from `siumai-runtime`.
 - *(transport)* [**breaking**] Defaulted `HttpTransportRoute` to `SystemProxy` (honoring `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` with CGI `REQUEST_METHOD` httpoxy guard and IPv6 `NO_PROXY` matching, and enforcing full `EndpointConfig` DNS and peer validation whenever connecting directly). Hardened multi-tenant deployments use `ProviderHttpTransportSettings::strict_direct()` (`Direct`) or `TrustedConnect`. Added typed `with_tls_config(HttpClientTlsConfig)` (preserving DNS/redirect/retry guards) and rejected combining unmanaged `with_custom_client(...)` with `Direct` or `TrustedConnect`.
-- *(dependencies)* Upgraded `jsonschema` to `0.64`, `rmcp` to `3.12`, and `schemars` to `1.2`.
+- *(dependencies)* Upgraded `jsonschema` to `0.64`, `rmcp` to `3.12`, `schemars` to `1.2`, and `syn` (in `siumai-macros`) to `3.0`.
 
 ### Fixed
 

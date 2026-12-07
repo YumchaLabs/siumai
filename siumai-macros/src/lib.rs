@@ -260,11 +260,20 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2> {
-    if let Some(unsafety) = func.sig.unsafety {
-        return Err(syn::Error::new_spanned(
-            unsafety,
-            "#[tool] does not support unsafe functions",
-        ));
+    match func.sig.safety {
+        syn::Safety::Unsafe(unsafety) => {
+            return Err(syn::Error::new_spanned(
+                unsafety,
+                "#[tool] does not support unsafe functions",
+            ));
+        }
+        syn::Safety::Safe(safe_token) => {
+            return Err(syn::Error::new_spanned(
+                safe_token,
+                "#[tool] does not support explicit `safe` qualifiers",
+            ));
+        }
+        syn::Safety::Default => {}
     }
     if !func.sig.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
