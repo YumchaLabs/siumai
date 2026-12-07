@@ -1352,7 +1352,7 @@ macro_rules! impl_common_call_methods {
                 self
             }
 
-            /// Register one executable local tool (accepts [`Tool`], [`ToolBinding`], or `#[tool]` fn).
+            /// Register one executable local tool (accepts [`crate::Tool`], [`ToolBinding`], or `#[tool]` fn).
             pub fn tool<T: IntoTool>(mut self, tool: T) -> Self {
                 self.cfg.tools.push(tool.into_tool());
                 self
