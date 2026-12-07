@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Add bidirectional model protocol gateway adapters (inbound decode, JSON, SSE, and Axum helpers) for OpenAI Chat Completions (`openai-sse`), OpenAI Responses (`openai-responses-sse`), Anthropic Messages (`anthropic-sse`, `Strict` and `CrossProtocol`), and Gemini GenerateContent (`gemini-sse`).
+- Add Vercel AI SDK UI Message Stream Protocol v1 (`ui-stream`) with bidirectional tool approval chunks (`tool-approval-request`, `tool-approval-response`, `abort`) and `extract_ui_approval_decisions`.
+
 ### Changed
 
 - Anthropic Messages projections require known input and output usage and reject unsigned reasoning. The framework-independent JSON encoder enforces the default 8 MiB encoded response limit.

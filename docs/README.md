@@ -8,7 +8,7 @@ rules below before relying on it.
 
 | Area | Document | Status |
 |---|---|---|
-| Getting started | [Workspace README](../README.md), [facade guide](../siumai/README.md) | V2 quickstart, six-family selectors, and Cargo features |
+| Getting started | [Workspace README](../README.md), [facade guide](../siumai/README.md) | `0.11.0` quickstart, six-family selectors, and Cargo features |
 | Repository working rules | [AGENTS.md](../AGENTS.md) | Current |
 | Contributor guide | [CONTRIBUTING.md](../CONTRIBUTING.md) | Current provider and validation checklist |
 | Architecture | [Architecture overview](architecture/overview.md) | Current crate ownership and dependency flow |
@@ -26,7 +26,7 @@ rules below before relying on it.
 | Claude on Vertex AI | [Vertex Anthropic guide](providers/google-vertex-anthropic.md) | Project-scoped Anthropic Messages evidence |
 | Amazon Bedrock | [Amazon Bedrock guide](providers/amazon-bedrock.md) | Converse, InvokeModel, credential rotation, and image model lifecycle |
 | Other provider guides | [Cohere](providers/cohere.md), [DeepSeek](providers/deepseek.md), [MiniMax](providers/minimax.md) | Dated provider/API-mode and resource evidence |
-| Breaking API migration | [0.11.x to V2](migration/siumai-next.md) | Construction, family calls, runtime, and transport migration |
+| Breaking API migration | [0.11.0-beta.x to 0.11.0](migration/siumai-next.md) | Construction, family calls, runtime, and transport migration |
 | Migrating from other SDKs | [From Vercel AI SDK, rig, and async-openai](migration/from-other-sdks.md) | Side-by-side API mapping, failover, deferred tools, and gateway patterns |
 | Release process | [Releasing](releasing.md) | Current manual workflow and known release-plz restart limitation |
 

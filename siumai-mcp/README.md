@@ -34,9 +34,10 @@ notification invalidates the active catalog, so rediscover live tools before run
 
 ## Streamable HTTP routing
 
-Streamable HTTP MCP uses `HttpTransportRoute::Direct` by default and ignores environment/system
-proxy configuration. A host may instead select one explicit trusted CONNECT route. Route
-construction validates configuration only and performs no network I/O:
+Streamable HTTP MCP uses `HttpTransportRoute::SystemProxy` by default and delegates ambient proxy
+selection to `reqwest`. A host may instead select `HttpTransportRoute::Direct` to ignore ambient
+proxies, or configure one explicit trusted CONNECT route. Route construction validates
+configuration only and performs no network I/O:
 
 ```rust
 use siumai_mcp::{HttpTransportRoute, McpClientConfig, ProxyEndpoint};
@@ -59,10 +60,10 @@ provider HTTP settings, provider credentials, provider authentication, or provid
 
 ## Trust and credentials
 
-Direct mode validates the MCP origin DNS answers and connected peer locally. Trusted CONNECT mode
-instead validates the proxy endpoint and peer, then trusts that proxy for destination DNS/peer
-selection. The logical MCP URL, inner TLS hostname and certificate, origin authentication, bounds,
-and session lifecycle remain authoritative.
+`SystemProxy` delegates ambient proxy selection to `reqwest`. Direct mode validates the MCP origin
+DNS answers and connected peer locally. Trusted CONNECT mode instead validates the proxy endpoint
+and peer, then trusts that proxy for destination DNS/peer selection. The logical MCP URL, inner TLS
+hostname and certificate, origin authentication, bounds, and session lifecycle remain authoritative.
 
 An optional `ProxyBasicCredential` is bounded, header-safe, and sent only during CONNECT to the
 proxy audience. MCP-origin bearer authentication is sent only inside the tunnel. The proxy
@@ -71,9 +72,10 @@ connecting a new `McpClient`.
 
 ## Deliberate limits
 
-The implemented claim is bounded CONNECT routing for public HTTPS MCP origins. It is not
-certification for a named enterprise proxy product. The crate does not provide environment proxy
-discovery, SOCKS, PAC, opaque or bearer/Negotiate/NTLM/Kerberos proxy authentication, URL-userinfo
+The implemented claim is bounded CONNECT routing for public HTTPS MCP origins alongside default
+`SystemProxy` and strict `Direct` routing. It is not certification for a named enterprise proxy
+product. Environment proxy selection belongs to `SystemProxy`; the explicit CONNECT route does not
+provide SOCKS, PAC, opaque or bearer/Negotiate/NTLM/Kerberos proxy authentication, URL-userinfo
 credentials, raw client/custom-fetch injection, custom proxy CA or mTLS configuration, WebSocket
 proxying, stdio proxying, or arbitrary-URL routing. A public proxy must use HTTPS. An explicitly
 granted local cleartext proxy must be unauthenticated.

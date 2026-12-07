@@ -1,15 +1,15 @@
-# Migrate from Siumai 0.11.x to V2
+# Migrate from Siumai 0.11.0-beta.x to 0.11.0
 
-This guide targets the V2 source tree. It covers upgrading applications built against
-`0.11.0-beta.12`, the earlier 0.11.x typed builders, and the older universal client. Use Rust 1.95
-or later and enable the features for the providers and entry points your application uses. The
-manifest version in the checkout is `0.11.0-beta.12`. Use the V2 checkout as the Cargo source for
-these APIs. See the [workspace quickstart](../../README.md#quickstart).
+This guide targets Siumai `0.11.0` (the V2 architecture release). It covers upgrading applications
+built against `0.11.0-beta.12`, earlier `0.11.0-beta.x` typed builders, and the older universal
+client. Use Rust 1.95 or later and enable the features for the providers and entry points your
+application uses. See the [workspace quickstart](../../README.md#quickstart).
 
 ## 1. Update direct dependencies and feature flags
 
-The workspace now has 15 crates. Applications using only `siumai` can continue to enable a focused
-vendor by its facade feature. Update direct crate dependencies as follows.
+The workspace now has 16 crates (including the new native `siumai-provider-bedrock` crate).
+Applications using only `siumai` can continue to enable a focused vendor by its facade feature.
+Update direct crate dependencies as follows.
 
 | Previous dependency | V2 dependency and Rust module |
 |---|---|

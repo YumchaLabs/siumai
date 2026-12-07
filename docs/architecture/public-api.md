@@ -1,6 +1,6 @@
 # Public API and Ergonomics
 
-Status is current for the V2 source tree. Application code can start with lazy selectors, use a
+Status is current for Siumai `0.11.0`. Application code can start with lazy selectors, use a
 long-lived typed hub for explicit configuration, or call provider-owned models through the six
 family traits. Each entry point preserves the selected provider, model, API mode, and route.
 

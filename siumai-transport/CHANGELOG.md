@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Add `HttpClientTlsConfig` (`with_tls_config`) for custom TLS roots, client identity, and pool settings while preserving DNS, redirect, and retry guards.
+- Add `EndpointConfig::public_or_loopback` covering all loopback ranges (`127.0.0.0/8`, `::1`, `localhost`).
+
+### Changed
+
+- [**breaking**] Default `HttpTransportRoute` to `SystemProxy` (honoring `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` with CGI `REQUEST_METHOD` httpoxy guard, IPv6 `NO_PROXY` matching, and guarded direct fallback); use `ProviderHttpTransportSettings::strict_direct()` for strict `Direct` networking.
+- [**breaking**] Gate `tokio-tungstenite` behind the additive `websocket` feature and reject unmanaged `with_custom_client(...)` under `Direct` or `TrustedConnect`.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Added

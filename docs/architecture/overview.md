@@ -1,6 +1,6 @@
 # Architecture Overview
 
-Status is current for the V2 source tree. The workspace manifest defines crate membership and the
+Status is current for Siumai `0.11.0`. The workspace manifest defines crate membership and the
 minimum supported Rust version. The 16 crates compose provider-neutral contracts, provider-owned
 execution, and application assembly. [Workspace manifest](../../Cargo.toml)
 

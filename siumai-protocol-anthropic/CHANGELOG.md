@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
+### Added
+
+- Add inbound `/v1/messages` request decoding (`decode_messages_request`), `MessagesProjectionMode::{Strict, CrossProtocol}`, and mode-aware outbound JSON and SSE encoders.
+- Support adaptive thinking, effort, compaction replay, portable `ReasoningEffort`, and `CallOptions::with_tools_disabled`.
+
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 
 ### Fixed

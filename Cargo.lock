@@ -2106,7 +2106,7 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "siumai"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-core"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-macros"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-mcp"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2191,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-protocol-anthropic"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-protocol-gemini"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-protocol-openai"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-anthropic"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-bedrock"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-gemini"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-openai"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-providers-compat"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-registry"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "siumai-core",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-runtime"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2379,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-server"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-transport"
-version = "0.11.0-beta.12"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",

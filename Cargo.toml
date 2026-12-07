@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.11.0-beta.12"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
@@ -71,21 +71,21 @@ urlencoding = "2.1"
 infer = "0.22"
 
 # Workspace crates
-siumai-core = { version = "0.11.0-beta.12", path = "siumai-core", default-features = false }
-siumai-transport = { version = "0.11.0-beta.12", path = "siumai-transport", default-features = false }
-siumai-protocol-openai = { version = "0.11.0-beta.12", path = "siumai-protocol-openai", default-features = false }
-siumai-protocol-anthropic = { version = "0.11.0-beta.12", path = "siumai-protocol-anthropic", default-features = false }
-siumai-protocol-gemini = { version = "0.11.0-beta.12", path = "siumai-protocol-gemini", default-features = false }
-siumai-provider-openai = { version = "0.11.0-beta.12", path = "siumai-provider-openai", default-features = false }
-siumai-provider-anthropic = { version = "0.11.0-beta.12", path = "siumai-provider-anthropic", default-features = false }
-siumai-provider-bedrock = { version = "0.11.0-beta.12", path = "siumai-provider-bedrock", default-features = false }
-siumai-provider-gemini = { version = "0.11.0-beta.12", path = "siumai-provider-gemini", default-features = false }
-siumai-providers-compat = { version = "0.11.0-beta.12", path = "siumai-providers-compat", default-features = false }
-siumai-registry = { version = "0.11.0-beta.12", path = "siumai-registry", default-features = false }
-siumai-runtime = { version = "0.11.0-beta.12", path = "siumai-runtime", default-features = false }
-siumai-macros = { version = "0.11.0-beta.12", path = "siumai-macros" }
-siumai-mcp = { version = "0.11.0-beta.12", path = "siumai-mcp", default-features = false }
-siumai-server = { version = "0.11.0-beta.12", path = "siumai-server", default-features = false }
+siumai-core = { version = "0.11.0", path = "siumai-core", default-features = false }
+siumai-transport = { version = "0.11.0", path = "siumai-transport", default-features = false }
+siumai-protocol-openai = { version = "0.11.0", path = "siumai-protocol-openai", default-features = false }
+siumai-protocol-anthropic = { version = "0.11.0", path = "siumai-protocol-anthropic", default-features = false }
+siumai-protocol-gemini = { version = "0.11.0", path = "siumai-protocol-gemini", default-features = false }
+siumai-provider-openai = { version = "0.11.0", path = "siumai-provider-openai", default-features = false }
+siumai-provider-anthropic = { version = "0.11.0", path = "siumai-provider-anthropic", default-features = false }
+siumai-provider-bedrock = { version = "0.11.0", path = "siumai-provider-bedrock", default-features = false }
+siumai-provider-gemini = { version = "0.11.0", path = "siumai-provider-gemini", default-features = false }
+siumai-providers-compat = { version = "0.11.0", path = "siumai-providers-compat", default-features = false }
+siumai-registry = { version = "0.11.0", path = "siumai-registry", default-features = false }
+siumai-runtime = { version = "0.11.0", path = "siumai-runtime", default-features = false }
+siumai-macros = { version = "0.11.0", path = "siumai-macros" }
+siumai-mcp = { version = "0.11.0", path = "siumai-mcp", default-features = false }
+siumai-server = { version = "0.11.0", path = "siumai-server", default-features = false }
 
 # Security
 secrecy = { version = "0.10", features = ["serde"] }

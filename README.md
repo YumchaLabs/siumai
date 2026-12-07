@@ -6,8 +6,8 @@ contracts power hosted providers, local inference servers, and offline tests.
 
 ## Quickstart
 
-The examples below target the V2 source tree and require Rust 1.95 or later. Run a two-turn agent
-with a scripted model and no provider credentials from the workspace root.
+Siumai `0.11.0` requires Rust 1.95 or later. Run a two-turn agent with a scripted model and no
+provider credentials from the workspace root.
 
 ```sh
 cargo run -p siumai --example agent_delegation_and_state --no-default-features --features runtime,macros
@@ -19,12 +19,11 @@ For a live OpenAI quickstart, set `OPENAI_API_KEY` and run the text and streamin
 cargo run -p siumai --example quickstart --no-default-features --features openai,runtime
 ```
 
-To use this version in your application, point the path dependency to the `siumai` crate in your
-V2 checkout.
+Add `siumai` to your application with the provider and runtime features you need.
 
 ```toml
 [dependencies]
-siumai = { path = "../siumai/siumai", default-features = false, features = ["openai", "runtime"] }
+siumai = { version = "0.11.0", default-features = false, features = ["openai", "runtime"] }
 futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -171,7 +170,7 @@ Enable `aws-bedrock` for Amazon Bedrock Converse, InvokeModel, and Rerank. Use
 - [Facade guide and code samples](siumai/README.md)
 - [Architecture and ownership map](docs/architecture/overview.md)
 - [Provider support policy and exact API claims](docs/providers/support-policy.md)
-- [Migration from the 0.11.x public API](docs/migration/siumai-next.md)
+- [Migration from 0.11.0-beta.x to 0.11.0](docs/migration/siumai-next.md)
 - [All 12 examples and their required features](docs/README.md#examples)
 - [Documentation index](docs/README.md)
 

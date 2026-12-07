@@ -22,7 +22,7 @@ doctest = false
 siumai-core = { workspace = true, default-features = false }
 siumai-providers-compat = { workspace = true, default-features = false, features = ["openai-compatible"] }
 siumai-transport = { workspace = true, default-features = false }
-siumai-protocol-openai = { version = "0.11.0-beta.12", path = "../siumai-protocol-openai", default-features = false, features = ["openai-responses"] }
+siumai-protocol-openai = { workspace = true, default-features = false, features = ["openai-responses"] }
 
 async-trait.workspace = true
 serde.workspace = true

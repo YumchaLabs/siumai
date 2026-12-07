@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
 ### Added
 
+- Add unified `generate_text`, `stream_text`, `generate_object`, `stream_object`, `Output::{text, json, object, array, choice}`, two-stage `SchemaDialect` lowering, incremental partial JSON/element streaming, `decide` / `decide_bool` / `decide_typed`, `batch_map` / `batch_map_bounded`, and `DeferredTool` / `DeferredToolSet` / `ToolSearchOptions` dynamic tool search.
 - Delegate to a configured agent with `Agent::as_tool`, including cancellation from the parent run.
 - Configure tool choice, approval, typed provider options, and lifecycle callbacks on `AgentBuilder`.
 - Observe finalized output with `on_finish` and streamed events with `on_chunk`.
@@ -21,12 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [**breaking**] Remove the v8 durable snapshot, CAS `RunStore`, tool journal, and HMAC approval crypto engine in favor of in-memory `Agent` / `ToolLoop` and host-owned state.
 - Delegated runs share the parent run's model-step budget and allow up to eight levels of
   delegation. Only a clean final stop returns text as a successful tool result. Interrupted
   side effects retain the child tool's binding fingerprint and call ID for host inspection.
 - `Conversation::to_json` and `Conversation::from_json` report `ConversationError`. Import defaults
   to 4 MiB and 2,048 messages. To persist URL-backed media deliberately, use
   `Conversation::to_json_allowing_media_urls` with URLs safe to store.
+- Upgrade `jsonschema` to `0.64` and `schemars` to `1.2`.
 
 ## [0.11.0-beta.12](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.11...v0.11.0-beta.12) - 2026-10-25
 

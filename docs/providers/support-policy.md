@@ -68,7 +68,7 @@ deferred`, not implied defects in the implemented slice.
 
 ## Current facade surface
 
-The V2 source tree exposes the provider slices below through typed `Siumai` construction and
+Siumai `0.11.0` exposes the provider slices below through typed `Siumai` construction and
 curated provider namespaces. Every row describes a `claimed slice complete`. The last column
 lists `intentionally deferred` surfaces. Account and model availability remain host inputs.
 

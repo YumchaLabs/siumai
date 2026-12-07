@@ -4,6 +4,8 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
+
 ### Added
 
 - *(providers)* **Wave 10 provider and model advisory refresh (2026-12-07)**

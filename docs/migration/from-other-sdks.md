@@ -26,7 +26,7 @@ and native provider resources first-class. Enable the default features (`runtime
 
 ```toml
 [dependencies]
-siumai = { path = "../siumai/siumai", features = ["openai"] }
+siumai = { version = "0.11.0", features = ["openai"] }
 serde = { version = "1", features = ["derive"] }
 schemars = "1"
 ```

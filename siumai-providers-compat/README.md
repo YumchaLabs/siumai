@@ -5,7 +5,7 @@ both engines, all presets, and all bundled vendor integrations.
 
 ```toml
 [dependencies]
-siumai-providers-compat = { version = "0.11.0-beta.12", features = ["ollama", "openrouter"] }
+siumai-providers-compat = { version = "0.11.0", features = ["ollama", "openrouter"] }
 ```
 
 ## Presets
@@ -54,7 +54,7 @@ builder or environment variable disables that capability.
 | `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | [OpenRouter API and attribution headers](https://openrouter.ai/docs/api_reference/overview) |
 | `azure-openai` | `AZURE_OPENAI_API_KEY` | `<endpoint>/openai/v1` or `/openai/deployments/<deployment>` | [Azure OpenAI v1](https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle), [deployment routes](https://learn.microsoft.com/en-us/azure/ai-foundry/agents/how-to/ai-gateway) |
 | `mistral` | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` | [Mistral Chat API](https://docs.mistral.ai/api/endpoint/chat) |
-| `together` | `TOGETHER_API_KEY` | `https://api.together.xyz/v1` | [Together serverless inference](https://www.together.ai/serverless-inference), [Chat API](https://docs.together.ai/reference/chat-completions) |
+| `together` | `TOGETHER_API_KEY` | `https://api.together.ai/v1` | [Together serverless inference](https://www.together.ai/serverless-inference), [Chat API](https://docs.together.ai/reference/chat-completions) |
 | `fireworks` | `FIREWORKS_API_KEY` | `https://api.fireworks.ai/inference/v1` | [Fireworks Chat API](https://docs.fireworks.ai/api-reference/post-chatcompletions) |
 | `perplexity` | `PERPLEXITY_API_KEY` | `https://api.perplexity.ai/v1/sonar` | [Perplexity Sonar migration and compatibility](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) |
 | `cerebras` | `CEREBRAS_API_KEY` | `https://api.cerebras.ai/v1` | [Cerebras Chat API](https://inference-docs.cerebras.ai/api-reference/chat-completions) |
