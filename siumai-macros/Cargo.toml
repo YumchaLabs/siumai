@@ -25,5 +25,7 @@ syn = { version = "3", features = ["full", "extra-traits"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-siumai-runtime = { workspace = true, features = ["json-schema"] }
+# Path-only workspace dev-dependency so `cargo publish` strips it and does not
+# require `siumai-runtime` to be published before `siumai-macros`.
+siumai-runtime = { path = "../siumai-runtime", features = ["json-schema"] }
 tokio.workspace = true
