@@ -66,8 +66,6 @@ pub use crate::deepseek;
 pub use crate::fireworks;
 #[cfg(feature = "lmstudio")]
 pub use crate::lmstudio;
-#[cfg(feature = "mistral")]
-pub use crate::mistral;
 #[cfg(feature = "moonshotai")]
 pub use crate::moonshotai;
 #[cfg(feature = "nvidia")]
@@ -87,11 +85,14 @@ pub use crate::vllm;
 #[cfg(feature = "alibaba")]
 pub use crate::{alibaba, alibaba_embedding};
 #[cfg(feature = "azure-openai")]
-pub use crate::{azure_openai, azure_openai_embedding};
+pub use crate::{
+    azure_openai, azure_openai_embedding, azure_openai_image, azure_openai_speech,
+    azure_openai_transcription,
+};
 #[cfg(feature = "aws-bedrock")]
-pub use crate::{bedrock, bedrock_embedding, bedrock_image};
+pub use crate::{bedrock, bedrock_embedding, bedrock_image, bedrock_rerank};
 #[cfg(feature = "cohere")]
-pub use crate::{cohere_embedding, cohere_rerank};
+pub use crate::{cohere, cohere_embedding, cohere_rerank};
 #[cfg(feature = "deepgram")]
 pub use crate::{deepgram_speech, deepgram_transcription};
 #[cfg(feature = "elevenlabs")]
@@ -105,6 +106,8 @@ pub use crate::{
 pub use crate::{groq, groq_speech, groq_transcription};
 #[cfg(feature = "minimax")]
 pub use crate::{minimax, minimax_image, minimax_speech};
+#[cfg(feature = "mistral")]
+pub use crate::{mistral, mistral_embedding, mistral_transcription};
 #[cfg(feature = "openai")]
 pub use crate::{openai, openai_embedding, openai_image, openai_speech, openai_transcription};
 #[cfg(feature = "google-vertex-gemini")]

@@ -8,7 +8,9 @@ pub use siumai_provider_openai::{
 pub mod models {
     pub use siumai_provider_openai::{
         GPT_5_5, GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL,
-        GPT_6_ASTRA, GPT_6_LUNA, OpenAiModelClass, classify_model,
+        GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL,
+        GPT_AUDIO_1_5, GPT_LIVE_1_1, GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI,
+        OpenAiModelClass, OpenAiModelShutdown, classify_model, model_shutdown_advisory,
     };
 }
 
@@ -20,7 +22,10 @@ pub mod common {
 
 pub mod chat_completions {
     pub use super::common::{OpenAiReasoningEffort, OpenAiServiceTier, OpenAiTextVerbosity};
-    pub use siumai_provider_openai::{OpenAiChatCompletionsModel, OpenAiChatCompletionsOptions};
+    pub use siumai_provider_openai::{
+        OpenAiApproximateLocation, OpenAiChatCompletionsModel, OpenAiChatCompletionsOptions,
+        OpenAiChatWebSearchOptions, OpenAiWebSearchContextSize,
+    };
 }
 
 pub mod prompt_cache {
@@ -39,10 +44,14 @@ pub mod embeddings {
 
 pub mod images {
     pub use siumai_provider_openai::{
-        CHATGPT_IMAGE_LATEST, DALL_E_2, DALL_E_3, GPT_IMAGE_1, GPT_IMAGE_1_5, GPT_IMAGE_1_MINI,
-        GPT_IMAGE_2, GPT_IMAGE_2_5_SUNBURST, OpenAiImageBackground, OpenAiImageGenerationQuality,
-        OpenAiImageModel, OpenAiImageModeration, OpenAiImageOptions, OpenAiImageOutputFormat,
-        OpenAiImageResponseFormat, OpenAiImageStyle,
+        CHATGPT_IMAGE_LATEST, DALL_E_2, DALL_E_3, GPT_IMAGE_1, GPT_IMAGE_1_5,
+        GPT_IMAGE_1_5_2025_12_16, GPT_IMAGE_1_MINI, GPT_IMAGE_2, GPT_IMAGE_2_5_FLARE,
+        GPT_IMAGE_2_5_FLARE_2026_09_08, GPT_IMAGE_2_5_SUNBURST, GPT_IMAGE_2_5_SUNBURST_2026_09_08,
+        GPT_IMAGE_2_6_FLARE, GPT_IMAGE_2_6_SUNBURST, GPT_IMAGE_2_2026_04_21, OpenAiImageBackground,
+        OpenAiImageComplexity, OpenAiImageGenerationQuality, OpenAiImageModel,
+        OpenAiImageModeration, OpenAiImageOptions, OpenAiImageOutputFormat,
+        OpenAiImageResponseFormat, OpenAiImageStyle, OpenAiImageSvgOptions,
+        OpenAiImageSvgReasoning,
     };
 }
 
@@ -58,8 +67,10 @@ pub mod audio {
         pub use siumai_provider_openai::{
             GPT_4O_MINI_TRANSCRIBE, GPT_4O_MINI_TRANSCRIBE_2025_03_20,
             GPT_4O_MINI_TRANSCRIBE_2025_12_15, GPT_4O_TRANSCRIBE, GPT_4O_TRANSCRIBE_DIARIZE,
-            GPT_TRANSCRIBE, OpenAiTranscriptionModel, OpenAiTranscriptionOptions,
-            OpenAiTranscriptionResponseFormat, OpenAiTranscriptionTimestampGranularity, WHISPER_1,
+            GPT_TRANSCRIBE, OpenAiTranscriptionChunkingStrategy, OpenAiTranscriptionInclude,
+            OpenAiTranscriptionModel, OpenAiTranscriptionOptions,
+            OpenAiTranscriptionResponseFormat, OpenAiTranscriptionSpeakerReference,
+            OpenAiTranscriptionTimestampGranularity, WHISPER_1,
         };
     }
 }
@@ -117,16 +128,16 @@ pub mod responses {
         OpenAiCustomTool, OpenAiCustomToolFormat, OpenAiDomainSecret, OpenAiFileSearchFilter,
         OpenAiFileSearchFilterList, OpenAiFileSearchFilterScalar, OpenAiFileSearchHybridSearch,
         OpenAiFileSearchRankingOptions, OpenAiFileSearchTool, OpenAiGrammarSyntax,
-        OpenAiImageAction, OpenAiImageBackground, OpenAiImageGenerationTool,
+        OpenAiImageAction, OpenAiImageBackground, OpenAiImageComplexity, OpenAiImageGenerationTool,
         OpenAiImageInputFidelity, OpenAiImageInputMask, OpenAiImageModeration,
-        OpenAiImageOutputFormat, OpenAiImageQuality, OpenAiImageSize, OpenAiInlineSkillSource,
-        OpenAiLocalShellSkill, OpenAiMcpAllowedTools, OpenAiMcpApproval, OpenAiMcpApprovalFilter,
-        OpenAiMcpEndpoint, OpenAiMcpTool, OpenAiRawTool, OpenAiResponsesTool,
-        OpenAiShellEnvironment, OpenAiShellSkill, OpenAiShellTool, OpenAiToolNamespace,
-        OpenAiToolSearchExecution, OpenAiToolSearchTool, OpenAiWebSearchContentType,
-        OpenAiWebSearchContextSize, OpenAiWebSearchFilters, OpenAiWebSearchImageSettings,
-        OpenAiWebSearchPreviewTool, OpenAiWebSearchPreviewVersion,
-        OpenAiWebSearchReturnTokenBudget, OpenAiWebSearchTool,
+        OpenAiImageOutputFormat, OpenAiImageQuality, OpenAiImageSize, OpenAiImageSvgOptions,
+        OpenAiImageSvgReasoning, OpenAiInlineSkillSource, OpenAiLocalShellSkill,
+        OpenAiMcpAllowedTools, OpenAiMcpApproval, OpenAiMcpApprovalFilter, OpenAiMcpEndpoint,
+        OpenAiMcpTool, OpenAiRawTool, OpenAiResponsesTool, OpenAiShellEnvironment,
+        OpenAiShellSkill, OpenAiShellTool, OpenAiToolNamespace, OpenAiToolSearchExecution,
+        OpenAiToolSearchTool, OpenAiWebSearchContentType, OpenAiWebSearchContextSize,
+        OpenAiWebSearchFilters, OpenAiWebSearchImageSettings, OpenAiWebSearchPreviewTool,
+        OpenAiWebSearchPreviewVersion, OpenAiWebSearchReturnTokenBudget, OpenAiWebSearchTool,
     };
     pub use siumai_provider_openai::{
         OpenAiBackgroundResponse, OpenAiContextManagement, OpenAiDeletedResponse,

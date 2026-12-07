@@ -1,4 +1,4 @@
-//! Curated Deepgram prerecorded transcription provider facade.
+//! Curated Deepgram prerecorded transcription and Aura speech provider facade.
 
 pub use siumai_providers_compat::deepgram::{
     DeepgramConfigError, DeepgramCredential, DeepgramCredentialError, DeepgramProfile,
@@ -15,7 +15,7 @@ pub mod models {
 
 pub mod options {
     pub use siumai_providers_compat::deepgram::{
-        DeepgramDiarizeModel, DeepgramRedaction, DeepgramSummarizeOption,
+        DeepgramDiarizeModel, DeepgramRedaction, DeepgramSpeechOptions, DeepgramSummarizeOption,
         DeepgramTranscriptionOptions,
     };
 }

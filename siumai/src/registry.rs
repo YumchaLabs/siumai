@@ -103,7 +103,7 @@ impl ProviderRegistrationSource for siumai_provider_bedrock::BedrockProvider {
     fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError> {
         Ok(self
             .registration()
-            .expect("Bedrock language, embedding, and image scopes share one provider ID"))
+            .expect("Bedrock family scopes share one provider ID"))
     }
 }
 impl_direct_registration!(

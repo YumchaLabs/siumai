@@ -1,8 +1,8 @@
 //! Process-shared lazy model selectors (`openai("gpt-5")`, `anthropic(...)`, `ollama(...)`, etc.).
 //!
 //! Each selector initializes its provider from the process environment on first resolution and
-//! caches it in a retryable slot. Calls share the provider's HTTP connection pool and transport
-//! admission semaphores. Standard Vertex Gemini reads the current `GOOGLE_VERTEX_ACCESS_TOKEN`
+//! caches it in a retryable slot. Selectors reuse the provider's configured transports and their
+//! connection pools and admission semaphores. Standard Vertex Gemini reads `GOOGLE_VERTEX_ACCESS_TOKEN`
 //! when authenticating each request. Missing initial credentials return a typed configuration error
 //! without poisoning the cache.
 
@@ -394,9 +394,16 @@ define_env_selector!(
     siumai_providers_compat::MinimaxProvider
 );
 
+define_env_selector!(
+    /// Select a Cohere v2 Chat model using `COHERE_API_KEY` and the shared Cohere provider.
+    "cohere",
+    cohere,
+    "cohere",
+    COHERE_SLOT,
+    siumai_providers_compat::CohereProvider
+);
+
 // These providers expose other model families without a language selector.
-#[cfg(feature = "cohere")]
-static COHERE_SLOT: RetryableSlot<siumai_providers_compat::CohereProvider> = RetryableSlot::new();
 #[cfg(feature = "deepgram")]
 static DEEPGRAM_SLOT: RetryableSlot<siumai_providers_compat::DeepgramProvider> =
     RetryableSlot::new();
@@ -483,6 +490,8 @@ define_family_selectors! {
     "aws-bedrock", bedrock_embedding, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
     /// Select an Azure OpenAI embedding deployment using `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`.
     "azure-openai", azure_openai_embedding, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
+    /// Select a Mistral embedding model using the shared Mistral provider.
+    "mistral", mistral_embedding, MISTRAL_SLOT, siumai_providers_compat::MistralProvider;
     /// Select an Alibaba Model Studio embedding model using `DASHSCOPE_API_KEY` and `DASHSCOPE_BASE_URL`.
     "alibaba", alibaba_embedding, ALIBABA_SLOT, siumai_providers_compat::AlibabaProvider;
     /// Select a Cohere embedding model using `COHERE_API_KEY`.
@@ -506,6 +515,8 @@ define_family_selectors! {
     /// STS credentials, configure a dynamic [`BedrockCredentialSource`](crate::providers::aws_bedrock::BedrockCredentialSource)
     /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
     "aws-bedrock", bedrock_image, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
+    /// Select an Azure OpenAI image deployment using the shared Azure OpenAI provider.
+    "azure-openai", azure_openai_image, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
     /// Select an xAI image model using `XAI_API_KEY`.
     "xai", xai_image, XAI_SLOT, siumai_providers_compat::XaiProvider;
     /// Select a Volcengine ARK image model using `ARK_API_KEY`.
@@ -520,6 +531,8 @@ define_family_selectors! {
 
     /// Select an OpenAI speech model using the shared OpenAI provider.
     "openai", openai_speech, OPENAI_SLOT, siumai_provider_openai::OpenAiProvider;
+    /// Select an Azure OpenAI speech deployment using the shared Azure OpenAI provider.
+    "azure-openai", azure_openai_speech, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
     /// Select a Google Gemini speech model using the shared Gemini provider.
     "google", google_speech, GOOGLE_SLOT, siumai_provider_gemini::GeminiProvider;
     /// Select an ElevenLabs speech model using `ELEVENLABS_API_KEY`.
@@ -541,6 +554,10 @@ define_family_selectors! {
 
     /// Select an OpenAI transcription model using the shared OpenAI provider.
     "openai", openai_transcription, OPENAI_SLOT, siumai_provider_openai::OpenAiProvider;
+    /// Select an Azure OpenAI transcription deployment using the shared Azure OpenAI provider.
+    "azure-openai", azure_openai_transcription, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
+    /// Select a Mistral transcription model using the shared Mistral provider.
+    "mistral", mistral_transcription, MISTRAL_SLOT, siumai_providers_compat::MistralProvider;
     /// Select a Groq transcription model using `GROQ_API_KEY`.
     "groq", groq_transcription, GROQ_SLOT, siumai_providers_compat::GroqProvider;
     /// Select a Deepgram transcription model using `DEEPGRAM_API_KEY`.
@@ -555,6 +572,12 @@ define_family_selectors! {
     /// Lazy rerank model handle using the corresponding process-shared provider.
     RerankSelector, RerankModel, RerankModelProvider, rerank_model, "rerank";
 
+    /// Select an Amazon Bedrock Agent Runtime reranker using the shared Bedrock provider.
+    ///
+    /// Set `AWS_REGION` or `AWS_DEFAULT_REGION` and supply AWS SigV4 keys. A Bedrock bearer
+    /// token takes precedence during environment loading, so leave `AWS_BEARER_TOKEN_BEDROCK`
+    /// unset for Rerank. The slot captures credentials on first successful initialization.
+    "aws-bedrock", bedrock_rerank, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
     /// Select a Cohere rerank model using `COHERE_API_KEY`.
     "cohere", cohere_rerank, COHERE_SLOT, siumai_providers_compat::CohereProvider;
 }

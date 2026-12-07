@@ -1,10 +1,12 @@
 //! Alibaba Cloud Model Studio provider facade.
 
+pub use siumai_providers_compat::alibaba::models;
 pub use siumai_providers_compat::alibaba::{
     AlibabaConfigError, AlibabaContentCache, AlibabaCredential, AlibabaEmbeddingModel,
     AlibabaEmbeddingOptions, AlibabaEmbeddingOutputType, AlibabaEmbeddingTextType,
     AlibabaLanguageApi, AlibabaLanguageModel, AlibabaMessageCache, AlibabaMessagesOptions,
-    AlibabaMessagesThinking, AlibabaPromptCacheBreakpoint, AlibabaProvider, AlibabaProviderBuilder,
+    AlibabaMessagesThinking, AlibabaPromptCacheBreakpoint, AlibabaPromptCacheMode,
+    AlibabaPromptCacheOptions, AlibabaPromptCacheTtl, AlibabaProvider, AlibabaProviderBuilder,
     AlibabaToolCache, AlibabaWorkspaceEndpoint, AlibabaWorkspaceEndpointError, BearerCredential,
     CredentialRequest, CredentialSourceError, DynamicCredentialSource, EMBEDDING_API_MODE_ID,
     EMBEDDING_PROTOCOL_ID, EMBEDDING_SOURCE, EMBEDDING_VERIFIED_ON,
@@ -30,7 +32,8 @@ pub mod experimental {
 pub mod options {
     pub use siumai_providers_compat::alibaba::options::{
         ALIBABA_SESSION_CACHE_HEADER, AlibabaChatOptions, AlibabaMessagesOptions,
-        AlibabaMessagesThinking, AlibabaPromptCacheBreakpoint, AlibabaReasoningEffort,
+        AlibabaMessagesThinking, AlibabaPromptCacheBreakpoint, AlibabaPromptCacheMode,
+        AlibabaPromptCacheOptions, AlibabaPromptCacheTtl, AlibabaReasoningEffort,
         AlibabaResponsesOptions, AlibabaResponsesTool, AlibabaSearchOptions, AlibabaSearchStrategy,
     };
 }

@@ -31,7 +31,8 @@ pub mod metadata {
 
 pub mod tools {
     pub use siumai_providers_compat::groq::tools::{
-        browser_search, responses_browser_search, responses_code_execution, responses_remote_mcp,
+        browser_search, code_execution, responses_browser_search, responses_code_execution,
+        responses_remote_mcp,
     };
     pub use siumai_providers_compat::groq::{GroqMcpApproval, GroqRemoteMcpTool};
 }

@@ -1,8 +1,9 @@
-//! Curated Cohere embedding, rerank, and audio transcription provider facade.
+//! Curated Cohere v2 Chat, embedding, rerank, and audio transcription provider facade.
 
 pub use siumai_providers_compat::cohere::{
-    CohereConfigError, CohereEmbeddingModel, CohereProfile, CohereProfileError, CohereProvider,
-    CohereProviderBuilder, CohereRerankModel, CohereTranscriptionRequest, CohereTranscriptions,
+    CohereConfigError, CohereEmbeddingModel, CohereLanguageModel, CohereProfile,
+    CohereProfileError, CohereProvider, CohereProviderBuilder, CohereRerankModel,
+    CohereTranscriptionRequest, CohereTranscriptions,
 };
 
 pub mod models {
@@ -11,7 +12,8 @@ pub mod models {
 
 pub mod options {
     pub use siumai_providers_compat::cohere::provider_options::{
-        CohereEmbeddingInputType, CohereEmbeddingOptions, CohereEmbeddingTruncate,
-        CohereRerankOptions,
+        CohereChatOptions, CohereDocument, CohereEmbeddingInputType, CohereEmbeddingOptions,
+        CohereEmbeddingTruncate, CohereRerankOptions, CohereResponseFormat, CohereSafetyMode,
+        CohereThinking, CohereToolPlan,
     };
 }

@@ -8,9 +8,10 @@ pub use siumai_providers_compat::volcengine::{
     ArkVideoTaskContent, ArkVideoTaskId, ArkVideoTaskList, ArkVideoTaskListQuery,
     ArkVideoTaskStatus, ArkVideoTasks, ArkVideoUsage, ArkVideoVideoRole, BearerCredential,
     CHAT_SOURCE, CredentialRequest, CredentialSourceError, DEFAULT_BASE_URL,
-    DynamicCredentialSource, MODEL_SOURCE, PLATFORM_ID, PROVIDER_ID, RESPONSES_SOURCE, VERIFIED_ON,
-    VolcengineConfigError, VolcengineCredential, VolcengineLanguageApi, VolcengineLanguageModel,
-    VolcengineProfileError, VolcengineProvider, VolcengineProviderBuilder,
+    DynamicCredentialSource, MODEL_LIFECYCLE_SOURCE, MODEL_SOURCE, PLATFORM_ID, PROVIDER_ID,
+    REASONING_SOURCE, RESPONSES_SOURCE, VERIFIED_ON, VolcengineConfigError, VolcengineCredential,
+    VolcengineLanguageApi, VolcengineLanguageModel, VolcengineProfileError, VolcengineProvider,
+    VolcengineProviderBuilder,
 };
 
 pub mod models {
@@ -21,7 +22,7 @@ pub mod options {
     pub use siumai_providers_compat::volcengine::{
         ARK_BETA_IMAGE_PROCESS_HEADER, ARK_BETA_KNOWLEDGE_SEARCH_HEADER, ARK_BETA_MCP_HEADER,
         ArkCaching, ArkCachingType, ArkChatOptions, ArkImageOptions, ArkImageOutputFormat,
-        ArkMcpApproval, ArkMcpTool, ArkOptimizePromptMode, ArkResponsesOptions, ArkResponsesTool,
-        ArkSequentialImageGeneration, ArkThinking, ArkThinkingType,
+        ArkMcpApproval, ArkMcpTool, ArkOptimizePromptMode, ArkReasoningEffort, ArkResponsesOptions,
+        ArkResponsesTool, ArkSequentialImageGeneration, ArkThinking, ArkThinkingType,
     };
 }
