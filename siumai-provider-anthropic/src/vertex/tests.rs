@@ -7,8 +7,8 @@ use serde_json::json;
 use siumai_core::{
     CallOptions, ContentAnnotationTarget, ContentPart, Error, ErrorKind, LanguageModel,
     LanguageRequest, LanguageStreamEvent, MediaData, MediaPart, Message, MessagePart, MessageRole,
-    Model, ModelId, Provider, ReplayDomain, ReplayDomainId, StreamTerminal, StructuredOutputSpec,
-    ToolSpec, TypedProviderAnnotation, VerifiedFidelity,
+    Model, ModelId, ModelLifecycle, Provider, ReasoningEffort, ReplayDomain, ReplayDomainId,
+    StreamTerminal, StructuredOutputSpec, ToolSpec, TypedProviderAnnotation, VerifiedFidelity,
 };
 use siumai_protocol_anthropic::messages::{
     API_MODE_ID, MessagesRequestOptions, OutputEffort, ServerFallback, ServerFallbacks,
@@ -28,7 +28,12 @@ use super::annotations::{
 };
 use super::auth::{GoogleVertexCredential, GoogleVertexTokenSource};
 use super::endpoint::{endpoint_host, official_endpoint};
-use super::models::{CLAUDE_OPUS_4_1_20250805, CLAUDE_OPUS_5, CLAUDE_SONNET_5, current_models};
+use super::models::{
+    CLAUDE_FABLE_5_2, CLAUDE_MYTHOS_5_1, CLAUDE_MYTHOS_5_2, CLAUDE_OPUS_4_1_20250805,
+    CLAUDE_OPUS_4_5_20251101, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_5_20250929,
+    CLAUDE_SONNET_5, current_models,
+};
+use super::options::GoogleVertexAnthropicMessagesOptions;
 use super::provider::{GOOGLE_VERTEX_ANTHROPIC_REPLAY_AUDIENCE, GoogleVertexAnthropicProvider};
 use super::request_policy::GoogleVertexAnthropicRequestPolicy;
 
@@ -182,7 +187,8 @@ fn provider_identity_catalog_and_custom_profile_are_explicit() {
     assert_eq!(claim.scope().platform().as_str(), "vertex-ai");
     assert_eq!(claim.scope().api_mode().as_str(), "messages");
     assert_eq!(claim.fidelity(), VerifiedFidelity::Compatible);
-    assert_eq!(current_models()[0], CLAUDE_OPUS_5);
+    assert_eq!(current_models()[0], CLAUDE_OPUS_5_5);
+    assert_eq!(current_models()[2], "claude-fable-5-2");
     for model in current_models() {
         assert!(provider.language(model).is_ok());
     }
@@ -202,15 +208,38 @@ fn provider_identity_catalog_and_custom_profile_are_explicit() {
         Some("vertex-test-project")
     );
     assert!(provider.language("claude-future-2030").is_ok());
+    let catalog = provider
+        .profile()
+        .provider_profile()
+        .catalog()
+        .expect("verified catalog");
     assert!(
-        provider
-            .profile()
-            .provider_profile()
-            .catalog()
-            .expect("verified catalog")
+        catalog
             .iter()
             .any(|entry| entry.model().as_str() == CLAUDE_OPUS_4_1_20250805)
     );
+    for (model, lifecycle) in [
+        (CLAUDE_FABLE_5_2, ModelLifecycle::Active),
+        (CLAUDE_MYTHOS_5_1, ModelLifecycle::Active),
+        (CLAUDE_MYTHOS_5_2, ModelLifecycle::Active),
+        (
+            CLAUDE_OPUS_4_5_20251101,
+            ModelLifecycle::Deprecated { replacement: None },
+        ),
+        (
+            CLAUDE_SONNET_4_5_20250929,
+            ModelLifecycle::Retired { replacement: None },
+        ),
+    ] {
+        let id = ModelId::new(model).unwrap();
+        let profile = catalog.get(claim.scope(), &id).unwrap();
+        assert_eq!(profile.lifecycle(), &lifecycle);
+        assert_eq!(
+            profile.evidence().verified_at().value().to_string(),
+            "2026-12-07"
+        );
+        assert!(provider.language(model).is_ok());
+    }
 
     let endpoint =
         EndpointConfig::local_explicit("http://127.0.0.1:9/v1/models/").expect("local endpoint");
@@ -711,8 +740,7 @@ fn request_policy_preserves_structural_and_exact_model_restrictions() {
 
 #[tokio::test]
 async fn unified_reasoning_is_rejected_by_the_same_vertex_model_policy_as_native_effort() {
-    use super::options::GoogleVertexAnthropicMessagesOptions;
-    use siumai_core::{GenerationConfig, ReasoningEffort};
+    use siumai_core::GenerationConfig;
 
     let server = MockServer::start().await;
     let provider = local_provider(&server, Arc::new(NoAuth));
@@ -739,6 +767,173 @@ async fn unified_reasoning_is_rejected_by_the_same_vertex_model_policy_as_native
         unified_error.error().message(),
         native_error.error().message()
     );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn vertex_fable_projects_fast_mode_and_independent_reasoning_without_beta() {
+    use crate::InferenceSpeed;
+
+    let server = MockServer::start().await;
+    let mut body = projected_body(CLAUDE_FABLE_5_2, "think", 4_096, false);
+    body["speed"] = json!("fast");
+    body["thinking"] = json!({"type": "adaptive"});
+    body["output_config"] = json!({"effort": "high"});
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/v1/projects/test-project/locations/us-central1/publishers/anthropic/models/{CLAUDE_FABLE_5_2}:rawPredict"
+        )))
+        .and(body_json(body))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            CLAUDE_FABLE_5_2,
+            "msg_fast",
+            "ok",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = local_provider(&server, Arc::new(NoAuth));
+    let model = provider.language(CLAUDE_FABLE_5_2).unwrap();
+    let options = GoogleVertexAnthropicMessagesOptions::new()
+        .with_speed(InferenceSpeed::Fast)
+        .with_adaptive_thinking();
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    model
+        .generate(
+            request("think", 4_096).with_reasoning(ReasoningEffort::High),
+            call,
+        )
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests[0].headers.contains_key("anthropic-beta"));
+}
+
+#[tokio::test]
+async fn vertex_forwards_verified_beta_headers_and_suppresses_tool_betas() {
+    use crate::{
+        CompactionEdit, ComputerToolOptions, ContextManagement, OnDemandCompaction,
+        TokenTaskBudget, WebSearchToolOptions,
+    };
+
+    let server = MockServer::start().await;
+    let model_id = "claude-future-2030";
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/v1/projects/test-project/locations/us-central1/publishers/anthropic/models/{model_id}:rawPredict"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(model_id, "msg_beta", "ok")))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let model = local_provider(&server, Arc::new(NoAuth))
+        .language(model_id)
+        .unwrap();
+    let compaction = OnDemandCompaction::summarize().with_instructions("summarize privately");
+    let options = GoogleVertexAnthropicMessagesOptions::new()
+        .with_task_budget(TokenTaskBudget::new(20_000).unwrap())
+        .with_compaction(compaction);
+    assert!(!format!("{options:?}").contains("summarize privately"));
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    let search = GoogleVertexAnthropicTool::web_search_20250305(WebSearchToolOptions::default());
+    let computer = GoogleVertexAnthropicTool::computer_20250124(ComputerToolOptions::new(800, 600));
+    let tool_specs = [search, computer].map(|tool| {
+        GoogleVertexAnthropicToolOptions::for_tool(tool)
+            .into_tool_spec()
+            .unwrap()
+    });
+    let input = request("summarize", 64).with_tools(tool_specs);
+    model.generate(input.clone(), call.clone()).await.unwrap();
+    model
+        .generate(input, call.with_tools_disabled(true))
+        .await
+        .unwrap();
+
+    let context = ContextManagement::new().with_edit(CompactionEdit::new());
+    let options = GoogleVertexAnthropicMessagesOptions::new().with_context_management(context);
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    let tool = ToolSpec::new("lookup", None, json!({"type": "object"}))
+        .unwrap()
+        .with_provider_annotation(
+            &GoogleVertexAnthropicToolOptions::new().with_eager_input_streaming(true),
+        )
+        .unwrap();
+    model
+        .generate(request("use a tool", 64).with_tools([tool]), call)
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body["compaction"],
+        json!({"type": "summarize", "instructions": "summarize privately"})
+    );
+    assert_eq!(
+        body["output_config"]["task_budget"],
+        json!({"type": "tokens", "total": 20_000})
+    );
+    assert_eq!(body["tools"][0]["type"], "web_search_20250305");
+    assert_eq!(body["tools"][1]["type"], "computer_20250124");
+    assert_eq!(
+        requests[0].headers["anthropic-beta"],
+        "compact-2026-09-04,computer-use-2025-01-24,task-budgets-2026-03-13"
+    );
+    let suppressed: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert!(suppressed.get("tools").is_none());
+    assert_eq!(
+        requests[1].headers["anthropic-beta"],
+        "compact-2026-09-04,task-budgets-2026-03-13"
+    );
+    let threshold: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(
+        threshold["context_management"]["edits"][0]["type"],
+        "compact_20260112"
+    );
+    assert_eq!(threshold["tools"][0]["eager_input_streaming"], true);
+    assert_eq!(requests[2].headers["anthropic-beta"], "compact-2026-01-12");
+}
+
+#[tokio::test]
+async fn vertex_rejects_anthropic_only_options_before_submission() {
+    let server = MockServer::start().await;
+    let model = local_provider(&server, Arc::new(NoAuth))
+        .language(CLAUDE_FABLE_5_2)
+        .unwrap();
+    for raw in [
+        json!({"service_tier": "auto"}),
+        json!({"inference_geo": "us"}),
+        json!({"fallbacks": "default"}),
+        json!({"mcp_servers": [{"type": "url", "url": "https://mcp.example.test", "name": "remote"}]}),
+    ] {
+        let call = CallOptions::default()
+            .with_raw_provider_options_for(&model, raw)
+            .unwrap();
+        let error = model
+            .generate(request("hello", 64), call)
+            .await
+            .unwrap_err();
+        assert_eq!(error.error().kind(), ErrorKind::Unsupported);
+    }
+    let old_search =
+        GoogleVertexAnthropicTool::web_search_20260318(crate::WebSearchToolOptions::default());
+    let tool = GoogleVertexAnthropicToolOptions::for_tool(old_search)
+        .into_tool_spec()
+        .unwrap();
+    let error = model
+        .generate(
+            request("hello", 64).with_tools([tool]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.error().kind(), ErrorKind::Unsupported);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 

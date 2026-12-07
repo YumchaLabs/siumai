@@ -3,7 +3,8 @@ use siumai_core::{
     ApiModeId, ContentPart, ErrorKind, ExecutionOwner, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageRequest, LanguageStreamDecoder, LanguageStreamEvent,
     LanguageTermination, Message, MessageRole, ModelId, PlatformId, ProtocolId, ProviderId,
-    ProviderScope, ReplayDomain, ReplayDomainId, StreamTerminal, ToolCall, UsageValue,
+    ProviderScope, ReplayDomain, ReplayDomainId, StreamTerminal, ToolCall, ToolOutcome, ToolResult,
+    UsageValue,
 };
 
 use super::*;
@@ -791,6 +792,81 @@ fn caller_linked_tool_use_keeps_one_local_call_and_one_native_replay_block() {
 }
 
 #[test]
+fn streamed_client_toolset_calls_keep_the_toolset_on_replayed_calls_and_results() {
+    let source_scope = scoped_replay_domain("workspace-a");
+    let raw = json!({
+        "type": "tool_use", "id": "tool_capture", "name": "screenshot",
+        "input": {}, "toolset_name": "computer"
+    });
+    let start = json!({
+        "id": "msg_toolset", "type": "message", "role": "assistant", "model": model().as_str(),
+        "content": []
+    });
+    let mut decoder = MessagesStreamDecoder::new(source_scope.clone(), model());
+    let frames = [
+        json!({"type": "message_start", "message": start}),
+        json!({"type": "content_block_start", "index": 0, "content_block": raw}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+        json!({"type": "message_stop"}),
+    ];
+    let events: Vec<_> = frames
+        .iter()
+        .flat_map(|frame| decoder.decode(&frame.to_string()).unwrap())
+        .collect();
+    let [call] = events
+        .iter()
+        .filter_map(|event| match event {
+            LanguageStreamEvent::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one local call expected");
+    };
+    assert_eq!(call.owner(), &ExecutionOwner::Local);
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("completed toolset response expected");
+    };
+    let [ContentPart::ToolCall(_), ContentPart::ProviderOpaque(item)] = response.content() else {
+        panic!("local call and provider-native replay expected");
+    };
+    assert_eq!(
+        item.anthropic_client_toolset_name().unwrap(),
+        Some("computer")
+    );
+    let assistant = response.project_assistant_history().into_message().unwrap();
+    let result = Message::new(
+        MessageRole::Tool,
+        [ContentPart::ToolResult(ToolResult {
+            call_id: call.id().to_string(),
+            name: call.name().to_string(),
+            outcome: ToolOutcome::Success {
+                value: json!("captured"),
+            },
+        })],
+    );
+    let continuation = LanguageRequest::new(vec![Message::user("capture"), assistant, result])
+        .with_max_output_tokens(64);
+    let encoded = encode_request_for_scope(
+        &source_scope,
+        &model(),
+        &continuation,
+        &MessagesRequestOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(encoded["messages"][1]["content"], json!([raw]));
+    assert_eq!(
+        encoded["messages"][2]["content"],
+        json!([{
+            "type": "tool_result", "tool_use_id": "tool_capture",
+            "content": "captured", "toolset_name": "computer"
+        }])
+    );
+}
+
+#[test]
 fn unknown_native_callers_remain_observable_but_are_not_executable_or_replayable() {
     let source_scope = scoped_replay_domain("workspace-a");
     for (raw, stop_reason) in [
@@ -1473,6 +1549,70 @@ fn direct_compaction_is_incomplete_and_replays_only_in_the_same_scope() {
             &MessagesRequestOptions::default(),
         ),
         Err(MessagesCodecError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn streamed_signed_compaction_replays_at_the_start_of_its_source_conversation() {
+    let source_scope = scoped_replay_domain("workspace-a");
+    let raw = json!({
+        "type": "compaction", "content": "verified summary", "signature": "summary-signature"
+    });
+    let direct = decode_response(
+        &response_with_content(json!([raw]), "compaction"),
+        &source_scope,
+        &model(),
+    )
+    .unwrap();
+    let mut decoder = MessagesStreamDecoder::new(source_scope.clone(), model());
+    let events = [
+        json!({"type": "message_start", "message": {
+            "type": "message", "role": "assistant", "model": model().as_str(),
+            "id": "msg_native_tools", "content": []
+        }}),
+        json!({"type": "content_block_start", "index": 0, "content_block": raw}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "compaction"}}),
+        json!({"type": "message_stop"}),
+    ]
+    .iter()
+    .flat_map(|frame| decoder.decode(&frame.to_string()).unwrap())
+    .collect::<Vec<_>>();
+    let terminal_count = events
+        .iter()
+        .filter(|event| matches!(event, LanguageStreamEvent::Terminal(_)))
+        .count();
+    assert_eq!(terminal_count, 1);
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("completed compaction response expected");
+    };
+    assert_eq!(response.content(), direct.content());
+    assert!(decoder.finish().unwrap().is_empty());
+    assert!(!format!("{:?}", response.content()[0]).contains("summary-signature"));
+    let lead = response.project_assistant_history().into_message().unwrap();
+    let mut continuation =
+        LanguageRequest::new(vec![lead, Message::user("continue")]).with_max_output_tokens(64);
+    let options = MessagesRequestOptions::default();
+    let encoded =
+        encode_request_for_scope(&source_scope, &model(), &continuation, &options).unwrap();
+    assert_eq!(encoded["messages"][0]["content"][0], raw);
+    assert!(
+        encode_request_for_scope(
+            &scoped_replay_domain("workspace-b"),
+            &model(),
+            &continuation,
+            &options,
+        )
+        .is_err()
+    );
+    continuation.messages.swap(0, 1);
+    assert!(matches!(
+        encode_request_for_scope(&source_scope, &model(), &continuation, &options),
+        Err(MessagesCodecError::InvalidOption {
+            field: "compaction",
+            ..
+        })
     ));
 }
 

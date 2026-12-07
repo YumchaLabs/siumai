@@ -11,7 +11,9 @@ use siumai_core::{
 
 use super::MessagesCodecError;
 use super::error::classify_stream_failure;
-use super::native_content::{caller_is_replayable, is_hosted_tool_use_kind, validate_caller};
+use super::native_content::{
+    caller_is_replayable, is_hosted_tool_use_kind, toolset_name, validate_caller,
+};
 use super::response::{
     StreamResponseParts, build_stream_response, decode_content_block, decode_refusal_reason,
     decode_usage,
@@ -614,6 +616,7 @@ impl ActiveBlock {
                 let id = required_object_string(&object, "id")?.to_string();
                 let name = required_object_string(&object, "name")?.to_string();
                 let caller_is_local = caller_is_replayable(validate_caller(&object)?);
+                toolset_name(&object)?;
                 let initial_input = object.get("input").cloned();
                 ensure_initial_tool_input_bound(initial_input.as_ref())?;
                 if caller_is_local {

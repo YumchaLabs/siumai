@@ -399,6 +399,7 @@ pub struct ToolNodeOptions {
     anthropic_tool: Option<AnthropicTool>,
     allowed_callers: Vec<ToolCaller>,
     strict: Option<bool>,
+    eager_input_streaming: Option<bool>,
     defer_loading: Option<bool>,
 }
 
@@ -428,6 +429,16 @@ impl ToolNodeOptions {
 
     pub fn allowed_callers(&self) -> &[ToolCaller] {
         &self.allowed_callers
+    }
+
+    /// Control unbuffered input deltas for this custom tool when streaming.
+    pub const fn with_eager_input_streaming(mut self, eager: bool) -> Self {
+        self.eager_input_streaming = Some(eager);
+        self
+    }
+
+    pub const fn eager_input_streaming(&self) -> Option<bool> {
+        self.eager_input_streaming
     }
 
     pub const fn with_strict(mut self, strict: bool) -> Self {

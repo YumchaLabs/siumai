@@ -1,18 +1,15 @@
 use siumai_core::{
     ContentPart, Error, ErrorKind, LanguageRequest, MediaData, MessageRole, ModelId,
 };
-use siumai_protocol_anthropic::messages::{
-    OutputEffort, ThinkingConfig, resolve_effective_reasoning,
-};
+use siumai_protocol_anthropic::messages::{OutputEffort, ThinkingConfig};
 use siumai_providers_compat::anthropic_compatible::{
     MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
 };
 
-use super::models::{
-    CLAUDE_FABLE_5, CLAUDE_HAIKU_4_5_20251001, CLAUDE_OPUS_4_1_20250805, CLAUDE_OPUS_4_5_20251101,
-    CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8, CLAUDE_OPUS_4_20250514, CLAUDE_OPUS_5,
-    CLAUDE_SONNET_4_5_20250929, CLAUDE_SONNET_4_6, CLAUDE_SONNET_4_20250514, CLAUDE_SONNET_5,
-    uses_strict_sampling,
+use super::annotations::{GoogleVertexAnthropicTool, GoogleVertexAnthropicToolOptions};
+use super::models::*;
+use crate::request_policy::{
+    COMPUTER_USE_20250124_BETA, COMPUTER_USE_BETA, context_requirements, prepare_claude_reasoning,
 };
 
 const MAX_OUTPUT_TOKENS_128K: u64 = 128_000;
@@ -29,6 +26,7 @@ impl MessagesRequestPolicy for GoogleVertexAnthropicRequestPolicy {
         request: &LanguageRequest,
         options: &mut MessagesCallOptions,
     ) -> Result<MessagesRequestRequirements, Error> {
+        prepare_claude_reasoning(model, request, options)?;
         validate_model_request(model, request, options)?;
         reject_mid_conversation_system_messages(request)?;
         reject_url_media(request)?;
@@ -44,7 +42,25 @@ impl MessagesRequestPolicy for GoogleVertexAnthropicRequestPolicy {
                 "Claude on Vertex AI requires strict structured output",
             ));
         }
-        Ok(MessagesRequestRequirements::new())
+        let mut requirements = context_requirements(request, options)?;
+        for tool in &request.tools {
+            let annotation = tool
+                .annotations()
+                .decode::<GoogleVertexAnthropicToolOptions>()
+                .map_err(|source| {
+                    invalid("invalid Vertex Claude tool annotation").with_source(source)
+                })?;
+            let beta = match annotation
+                .as_ref()
+                .and_then(GoogleVertexAnthropicToolOptions::anthropic_tool)
+            {
+                Some(GoogleVertexAnthropicTool::Computer20250124(_)) => COMPUTER_USE_20250124_BETA,
+                Some(GoogleVertexAnthropicTool::Computer20251124(_)) => COMPUTER_USE_BETA,
+                _ => continue,
+            };
+            requirements = requirements.with_beta_feature(beta)?;
+        }
+        Ok(requirements)
     }
 }
 
@@ -73,12 +89,7 @@ fn validate_model_request(
         }
     }
 
-    let (thinking, effort) = resolve_effective_reasoning(
-        request.generation.reasoning,
-        options.thinking(),
-        options.output_effort(),
-    )?;
-    validate_model_options(model.as_str(), thinking, effort)?;
+    validate_model_options(model.as_str(), options.thinking(), options.output_effort())?;
     validate_output_limit(model.as_str(), request.generation.max_output_tokens)
 }
 
@@ -88,28 +99,8 @@ fn validate_model_options(
     effort: Option<OutputEffort>,
 ) -> Result<(), Error> {
     match model {
-        CLAUDE_OPUS_5 => {
+        CLAUDE_OPUS_5 | CLAUDE_SONNET_5 | CLAUDE_OPUS_4_8 | CLAUDE_OPUS_4_7 => {
             reject_manual_thinking(thinking)?;
-            if thinking == Some(ThinkingConfig::Disabled)
-                && matches!(effort, Some(OutputEffort::XHigh | OutputEffort::Max))
-            {
-                return Err(invalid(
-                    "Claude Opus 5 cannot disable thinking at xhigh or max effort",
-                ));
-            }
-        }
-        CLAUDE_SONNET_5 | CLAUDE_OPUS_4_8 | CLAUDE_OPUS_4_7 => {
-            reject_manual_thinking(thinking)?;
-        }
-        CLAUDE_FABLE_5 => {
-            if matches!(
-                thinking,
-                Some(ThinkingConfig::Disabled | ThinkingConfig::Enabled { .. })
-            ) {
-                return Err(invalid(
-                    "Claude Fable 5 requires adaptive thinking and cannot use disabled or manual thinking",
-                ));
-            }
         }
         CLAUDE_HAIKU_4_5_20251001
         | CLAUDE_SONNET_4_5_20250929
@@ -149,8 +140,10 @@ fn validate_model_options(
 
 fn validate_output_limit(model: &str, requested: Option<u64>) -> Result<(), Error> {
     let maximum = match model {
-        CLAUDE_OPUS_5 | CLAUDE_SONNET_5 | CLAUDE_FABLE_5 | CLAUDE_OPUS_4_8 | CLAUDE_OPUS_4_7
-        | CLAUDE_OPUS_4_6 | CLAUDE_SONNET_4_6 => Some(MAX_OUTPUT_TOKENS_128K),
+        CLAUDE_FABLE_5_2 | CLAUDE_FABLE_5_1 | CLAUDE_FABLE_5 | CLAUDE_MYTHOS_5_2
+        | CLAUDE_MYTHOS_5_1 | CLAUDE_MYTHOS_5 | CLAUDE_OPUS_5_5 | CLAUDE_OPUS_5
+        | CLAUDE_SONNET_5_5 | CLAUDE_SONNET_5 | CLAUDE_HAIKU_5_5 | CLAUDE_OPUS_4_8
+        | CLAUDE_OPUS_4_7 | CLAUDE_OPUS_4_6 | CLAUDE_SONNET_4_6 => Some(MAX_OUTPUT_TOKENS_128K),
         CLAUDE_HAIKU_4_5_20251001 => Some(MAX_OUTPUT_TOKENS_64K),
         _ => None,
     };

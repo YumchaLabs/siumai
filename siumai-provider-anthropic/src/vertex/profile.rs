@@ -14,11 +14,7 @@ use siumai_providers_compat::anthropic_compatible::{
 use siumai_transport::EndpointConfig;
 use thiserror::Error;
 
-use super::models::{
-    CLAUDE_FABLE_5, CLAUDE_HAIKU_4_5_20251001, CLAUDE_OPUS_4_1_20250805, CLAUDE_OPUS_4_5_20251101,
-    CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8, CLAUDE_OPUS_4_20250514, CLAUDE_OPUS_5,
-    CLAUDE_SONNET_4_5_20250929, CLAUDE_SONNET_4_6, CLAUDE_SONNET_4_20250514, CLAUDE_SONNET_5,
-};
+use super::models::*;
 use super::projection::GoogleVertexAnthropicProjection;
 use super::request_policy::GoogleVertexAnthropicRequestPolicy;
 
@@ -29,13 +25,12 @@ pub(crate) const API_VERSION: &str = "vertex-2023-10-16";
 
 const MESSAGES_SOURCE: &str =
     "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/use-claude";
-const MODEL_SOURCE: &str =
-    "https://platform.claude.com/docs/en/build-with-claude/claude-on-vertex-ai";
+const MODEL_SOURCE: &str = "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed";
 // Feature-specific evidence verified with this profile on 2026-08-14:
 // - https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/prompt-caching
 // - https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/structured-outputs
 const MESSAGES_VERIFIED_ON: &str = "2026-08-14";
-const MODEL_VERIFIED_ON: &str = "2026-08-06";
+const MODEL_VERIFIED_ON: &str = "2026-12-07";
 
 pub(crate) fn profile(
     endpoint: EndpointConfig,
@@ -91,88 +86,54 @@ fn verified_profile(
     let model_evidence = VerificationEvidence::new(
         OfficialSource::new(MODEL_SOURCE)?,
         model_verified_at,
-        ProtocolContractId::new("google-vertex-claude-models-2026-08")?,
+        ProtocolContractId::new("google-vertex-claude-models-2026-12")?,
     );
-    let catalog = ModelCatalog::new([
-        model_profile(
-            CLAUDE_OPUS_5,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_SONNET_5,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
+    let mut models = current_models()
+        .into_iter()
+        .chain([
             CLAUDE_FABLE_5,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_HAIKU_4_5_20251001,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_OPUS_4_8,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_OPUS_4_7,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
+            CLAUDE_MYTHOS_5_2,
+            CLAUDE_MYTHOS_5_1,
+            CLAUDE_MYTHOS_5,
             CLAUDE_OPUS_4_6,
+            CLAUDE_HAIKU_4_5_20251001,
+        ])
+        .map(|model| model_profile(model, &scope, ModelLifecycle::Active, &model_evidence))
+        .collect::<Result<Vec<_>, _>>()?;
+    for model in [
+        CLAUDE_OPUS_4_1_20250805,
+        CLAUDE_OPUS_4_20250514,
+        CLAUDE_SONNET_4_20250514,
+    ] {
+        models.push(model_profile(
+            model,
             &scope,
-            ModelLifecycle::Active,
+            ModelLifecycle::Deprecated { replacement: None },
             &model_evidence,
+        )?);
+    }
+    let retirement_evidence = VerificationEvidence::new(
+        OfficialSource::new(
+            "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/deprecations/partner-models",
         )?,
-        model_profile(
-            CLAUDE_SONNET_4_6,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
+        model_verified_at,
+        ProtocolContractId::new("google-vertex-claude-model-retirements-2026-12")?,
+    );
+    models.extend([
         model_profile(
             CLAUDE_OPUS_4_5_20251101,
             &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
+            ModelLifecycle::Deprecated { replacement: None },
+            &retirement_evidence,
         )?,
         model_profile(
             CLAUDE_SONNET_4_5_20250929,
             &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
+            ModelLifecycle::Retired { replacement: None },
+            &retirement_evidence,
         )?,
-        model_profile(
-            CLAUDE_OPUS_4_1_20250805,
-            &scope,
-            ModelLifecycle::Deprecated { replacement: None },
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_OPUS_4_20250514,
-            &scope,
-            ModelLifecycle::Deprecated { replacement: None },
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_SONNET_4_20250514,
-            &scope,
-            ModelLifecycle::Deprecated { replacement: None },
-            &model_evidence,
-        )?,
-    ])?;
+    ]);
+    let catalog = ModelCatalog::new(models)?;
     let provider_profile = ProviderProfile::verified(
         ProfileId::new(PROFILE_ID)?,
         vec![VerifiedSupportClaim::new(

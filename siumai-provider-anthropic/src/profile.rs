@@ -16,12 +16,8 @@ use siumai_providers_compat::anthropic_compatible::{
 use siumai_transport::EndpointConfig;
 use thiserror::Error;
 
-use crate::models::{
-    CLAUDE_FABLE_5, CLAUDE_FABLE_5_1, CLAUDE_HAIKU_4_5, CLAUDE_HAIKU_4_5_20251001,
-    CLAUDE_HAIKU_5_5, CLAUDE_MYTHOS_5, CLAUDE_MYTHOS_PREVIEW, CLAUDE_OPUS_4_1_20250805,
-    CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5,
-    CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5,
-};
+use crate::models::*;
+use crate::projection::AnthropicRequestProjection;
 use crate::request_policy::AnthropicRequestPolicy;
 
 pub(crate) const PROVIDER_ID: &str = "anthropic";
@@ -33,8 +29,7 @@ pub(crate) const API_VERSION: &str = "2023-06-01";
 
 const MESSAGES_SOURCE: &str = "https://platform.claude.com/docs/en/api/messages";
 const CURRENT_MODELS_SOURCE: &str = "https://platform.claude.com/docs/en/models/overview";
-const CURRENT_MODELS_VERIFIED_ON: &str = "2026-10-25";
-const MODELS_SOURCE: &str = "https://platform.claude.com/docs/en/about-claude/models/overview";
+const MODEL_IDS_SOURCE: &str = "https://platform.claude.com/docs/en/models/haiku-4-5";
 const DEPRECATIONS_SOURCE: &str =
     "https://platform.claude.com/docs/en/about-claude/model-deprecations";
 const VERIFIED_ON: &str = "2026-08-06";
@@ -62,7 +57,8 @@ pub(crate) fn profile(
     }
     .with_annotation_resolver(resolver)
     .with_encoding_rules(MessagesEncodingRules::native())
-    .with_request_policy(Arc::new(AnthropicRequestPolicy));
+    .with_request_policy(Arc::new(AnthropicRequestPolicy))
+    .with_request_projection(Arc::new(AnthropicRequestProjection));
 
     for feature in beta_features {
         profile = profile.with_beta_feature(feature.clone())?;
@@ -91,73 +87,51 @@ fn verified_profile(
         verified_at,
         ProtocolContractId::new("anthropic-messages-2026-08")?,
     );
-    let model_evidence = VerificationEvidence::new(
-        OfficialSource::new(MODELS_SOURCE)?,
+    let alias_evidence = VerificationEvidence::new(
+        OfficialSource::new(MODEL_IDS_SOURCE)?,
         verified_at,
         ProtocolContractId::new("anthropic-model-catalog-2026-08")?,
     );
+    let refreshed_at = VerificationDate::new(
+        NaiveDate::parse_from_str("2026-12-07", "%Y-%m-%d")
+            .map_err(AnthropicProfileError::VerificationDate)?,
+    );
     let current_model_evidence = VerificationEvidence::new(
         OfficialSource::new(CURRENT_MODELS_SOURCE)?,
-        VerificationDate::new(
-            NaiveDate::parse_from_str(CURRENT_MODELS_VERIFIED_ON, "%Y-%m-%d")
-                .map_err(AnthropicProfileError::VerificationDate)?,
-        ),
-        ProtocolContractId::new("anthropic-model-catalog-2026-10")?,
+        refreshed_at,
+        ProtocolContractId::new("anthropic-model-catalog-2026-12")?,
     );
     let retirement_evidence = VerificationEvidence::new(
         OfficialSource::new(DEPRECATIONS_SOURCE)?,
-        verified_at,
-        ProtocolContractId::new("anthropic-model-retirements-2026-08")?,
+        refreshed_at,
+        ProtocolContractId::new("anthropic-model-retirements-2026-12")?,
     );
-    let catalog = ModelCatalog::new([
-        model_profile(
-            CLAUDE_OPUS_5_5,
-            &scope,
-            ModelLifecycle::Active,
-            &current_model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_SONNET_5_5,
-            &scope,
-            ModelLifecycle::Active,
-            &current_model_evidence,
-        )?,
-        model_profile(
+    let mut models = current_models()
+        .into_iter()
+        .chain([
             CLAUDE_FABLE_5_1,
-            &scope,
-            ModelLifecycle::Active,
-            &current_model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_HAIKU_5_5,
-            &scope,
-            ModelLifecycle::Active,
-            &current_model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_OPUS_5,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_SONNET_5,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
             CLAUDE_FABLE_5,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
+            CLAUDE_MYTHOS_5_2,
+            CLAUDE_MYTHOS_5_1,
             CLAUDE_MYTHOS_5,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
+            CLAUDE_OPUS_5,
+            CLAUDE_OPUS_4_8,
+            CLAUDE_OPUS_4_7,
+            CLAUDE_OPUS_4_6,
+            CLAUDE_SONNET_5,
+            CLAUDE_SONNET_4_6,
+            CLAUDE_HAIKU_4_5_20251001,
+        ])
+        .map(|model| {
+            model_profile(
+                model,
+                &scope,
+                ModelLifecycle::Active,
+                &current_model_evidence,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    models.extend([
         model_profile(
             CLAUDE_MYTHOS_PREVIEW,
             &scope,
@@ -170,37 +144,7 @@ fn verified_profile(
             CLAUDE_HAIKU_4_5,
             &scope,
             ModelLifecycle::RollingAlias,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_HAIKU_4_5_20251001,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_OPUS_4_8,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_OPUS_4_7,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_OPUS_4_6,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
-        )?,
-        model_profile(
-            CLAUDE_SONNET_4_6,
-            &scope,
-            ModelLifecycle::Active,
-            &model_evidence,
+            &alias_evidence,
         )?,
         model_profile(
             CLAUDE_OPUS_4_1_20250805,
@@ -210,7 +154,28 @@ fn verified_profile(
             },
             &retirement_evidence,
         )?,
-    ])?;
+    ]);
+    for model in [CLAUDE_OPUS_4_5, CLAUDE_OPUS_4_5_20251101] {
+        models.push(model_profile(
+            model,
+            &scope,
+            ModelLifecycle::Deprecated {
+                replacement: Some(ModelId::new(CLAUDE_OPUS_5_5)?),
+            },
+            &retirement_evidence,
+        )?);
+    }
+    for model in [CLAUDE_SONNET_4_5, CLAUDE_SONNET_4_5_20250929] {
+        models.push(model_profile(
+            model,
+            &scope,
+            ModelLifecycle::Retired {
+                replacement: Some(ModelId::new(CLAUDE_SONNET_5_5)?),
+            },
+            &retirement_evidence,
+        )?);
+    }
+    let catalog = ModelCatalog::new(models)?;
     let provider_profile = ProviderProfile::verified(
         ProfileId::new(PROFILE_ID)?,
         vec![VerifiedSupportClaim::new(

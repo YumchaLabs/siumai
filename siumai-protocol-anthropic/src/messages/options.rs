@@ -10,6 +10,7 @@ use url::Url;
 
 use super::MessagesCodecError;
 use super::annotations::{CacheControl, ToolNodeOptions};
+use super::compaction::{OnDemandCompaction, validate_compaction_option};
 use super::request::is_protected_option_field;
 
 const MAX_EXTRA_DEPTH: usize = 16;
@@ -44,6 +45,8 @@ pub enum ThinkingDisplay {
     Summarized,
     /// Omit thinking text while retaining a replayable signature.
     Omitted,
+    /// Return progress updates while omitting other thinking text (beta).
+    Updates,
 }
 
 impl ThinkingDisplay {
@@ -51,6 +54,7 @@ impl ThinkingDisplay {
         match self {
             Self::Summarized => "summarized",
             Self::Omitted => "omitted",
+            Self::Updates => "updates",
         }
     }
 }
@@ -68,6 +72,9 @@ pub enum ThinkingConfig {
     Adaptive {
         display: Option<ThinkingDisplay>,
     },
+    /// Think only between tool calls on models that support this mode.
+    #[serde(rename = "between_tools")]
+    BetweenTools,
 }
 
 impl ThinkingConfig {
@@ -84,7 +91,7 @@ impl ThinkingConfig {
 
     pub const fn with_display(self, display: ThinkingDisplay) -> Self {
         match self {
-            Self::Disabled => Self::Disabled,
+            Self::Disabled | Self::BetweenTools => self,
             Self::Enabled { budget_tokens, .. } => Self::Enabled {
                 budget_tokens,
                 display: Some(display),
@@ -97,7 +104,7 @@ impl ThinkingConfig {
 
     pub const fn display(self) -> Option<ThinkingDisplay> {
         match self {
-            Self::Disabled => None,
+            Self::Disabled | Self::BetweenTools => None,
             Self::Enabled { display, .. } | Self::Adaptive { display } => display,
         }
     }
@@ -105,7 +112,7 @@ impl ThinkingConfig {
     pub const fn budget_tokens(self) -> Option<u64> {
         match self {
             Self::Enabled { budget_tokens, .. } => Some(budget_tokens),
-            Self::Disabled | Self::Adaptive { .. } => None,
+            Self::Disabled | Self::Adaptive { .. } | Self::BetweenTools => None,
         }
     }
 }
@@ -570,11 +577,22 @@ impl ClearThinkingEdit {
 ///
 /// Its optional input-token trigger follows the versioned edit's current
 /// 50,000-token minimum.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CompactionEdit {
     instructions: Option<String>,
     pause_after_compaction: Option<bool>,
     trigger_input_tokens: Option<u64>,
+}
+
+impl fmt::Debug for CompactionEdit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CompactionEdit")
+            .field("has_instructions", &self.instructions.is_some())
+            .field("pause_after_compaction", &self.pause_after_compaction)
+            .field("trigger_input_tokens", &self.trigger_input_tokens)
+            .finish()
+    }
 }
 
 impl CompactionEdit {
@@ -1926,8 +1944,15 @@ impl Default for TextEditorToolOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum AnthropicTool {
+    WebSearch20250305(WebSearchToolOptions),
+    WebSearch20260209(WebSearchToolOptions),
     WebSearch20260318(WebSearchToolOptions),
+    WebFetch20250910(WebFetchToolOptions),
+    WebFetch20260209(WebFetchToolOptions),
+    WebFetch20260309(WebFetchToolOptions),
     WebFetch20260318(WebFetchToolOptions),
+    CodeExecution20250825,
+    CodeExecution20260120,
     CodeExecution20260521,
     Advisor20260301(AdvisorToolOptions),
     ToolSearchRegex20251119,
@@ -1935,11 +1960,54 @@ pub enum AnthropicTool {
     McpToolset(McpToolsetOptions),
     Memory20250818,
     Bash20250124,
+    TextEditor20250124,
     TextEditor20250728(TextEditorToolOptions),
+    Computer20250124(ComputerToolOptions),
     Computer20251124(ComputerToolOptions),
+    ComputerToolset20260801,
+    BrowserToolset20260801,
 }
 
 impl AnthropicTool {
+    pub const fn web_search_20250305(options: WebSearchToolOptions) -> Self {
+        Self::WebSearch20250305(options)
+    }
+
+    pub const fn web_search_20260209(options: WebSearchToolOptions) -> Self {
+        Self::WebSearch20260209(options)
+    }
+
+    pub const fn web_fetch_20250910(options: WebFetchToolOptions) -> Self {
+        Self::WebFetch20250910(options)
+    }
+
+    pub const fn web_fetch_20260209(options: WebFetchToolOptions) -> Self {
+        Self::WebFetch20260209(options)
+    }
+
+    pub const fn web_fetch_20260309(options: WebFetchToolOptions) -> Self {
+        Self::WebFetch20260309(options)
+    }
+
+    pub const fn computer_20250124(options: ComputerToolOptions) -> Self {
+        Self::Computer20250124(options)
+    }
+
+    pub const fn computer_toolset_20260801() -> Self {
+        Self::ComputerToolset20260801
+    }
+
+    pub const fn browser_toolset_20260801() -> Self {
+        Self::BrowserToolset20260801
+    }
+
+    pub(crate) const fn is_client_toolset(&self) -> bool {
+        matches!(
+            self,
+            Self::ComputerToolset20260801 | Self::BrowserToolset20260801
+        )
+    }
+
     pub const fn web_search_20260318(options: WebSearchToolOptions) -> Self {
         Self::WebSearch20260318(options)
     }
@@ -1966,24 +2034,42 @@ impl AnthropicTool {
 
     pub fn canonical_name(&self) -> &str {
         match self {
-            Self::WebSearch20260318(_) => "web_search",
-            Self::WebFetch20260318(_) => "web_fetch",
-            Self::CodeExecution20260521 => "code_execution",
+            Self::WebSearch20250305(_)
+            | Self::WebSearch20260209(_)
+            | Self::WebSearch20260318(_) => "web_search",
+            Self::WebFetch20250910(_)
+            | Self::WebFetch20260209(_)
+            | Self::WebFetch20260309(_)
+            | Self::WebFetch20260318(_) => "web_fetch",
+            Self::CodeExecution20250825
+            | Self::CodeExecution20260120
+            | Self::CodeExecution20260521 => "code_execution",
             Self::Advisor20260301(_) => "advisor",
             Self::ToolSearchRegex20251119 => "tool_search_tool_regex",
             Self::ToolSearchBm25V20251119 => "tool_search_tool_bm25",
             Self::McpToolset(options) => options.anchor_name(),
             Self::Memory20250818 => "memory",
             Self::Bash20250124 => "bash",
+            Self::TextEditor20250124 => "str_replace_editor",
             Self::TextEditor20250728(_) => "str_replace_based_edit_tool",
-            Self::Computer20251124(_) => "computer",
+            Self::Computer20250124(_)
+            | Self::Computer20251124(_)
+            | Self::ComputerToolset20260801 => "computer",
+            Self::BrowserToolset20260801 => "browser",
         }
     }
 
     pub(crate) const fn wire_type(&self) -> &'static str {
         match self {
+            Self::WebSearch20250305(_) => "web_search_20250305",
+            Self::WebSearch20260209(_) => "web_search_20260209",
             Self::WebSearch20260318(_) => "web_search_20260318",
+            Self::WebFetch20250910(_) => "web_fetch_20250910",
+            Self::WebFetch20260209(_) => "web_fetch_20260209",
+            Self::WebFetch20260309(_) => "web_fetch_20260309",
             Self::WebFetch20260318(_) => "web_fetch_20260318",
+            Self::CodeExecution20250825 => "code_execution_20250825",
+            Self::CodeExecution20260120 => "code_execution_20260120",
             Self::CodeExecution20260521 => "code_execution_20260521",
             Self::Advisor20260301(_) => "advisor_20260301",
             Self::ToolSearchRegex20251119 => "tool_search_tool_regex_20251119",
@@ -1991,15 +2077,47 @@ impl AnthropicTool {
             Self::McpToolset(_) => "mcp_toolset",
             Self::Memory20250818 => "memory_20250818",
             Self::Bash20250124 => "bash_20250124",
+            Self::TextEditor20250124 => "text_editor_20250124",
             Self::TextEditor20250728(_) => "text_editor_20250728",
+            Self::Computer20250124(_) => "computer_20250124",
             Self::Computer20251124(_) => "computer_20251124",
+            Self::ComputerToolset20260801 => "computer_toolset_20260801",
+            Self::BrowserToolset20260801 => "browser_toolset_20260801",
         }
     }
 
     pub(crate) fn validate(&self) -> Result<(), MessagesCodecError> {
         match self {
-            Self::WebSearch20260318(options) => options.validate(),
-            Self::WebFetch20260318(options) => options.validate(),
+            Self::WebSearch20250305(options) | Self::WebSearch20260209(options)
+                if options.response_inclusion().is_some() =>
+            {
+                Err(MessagesCodecError::Unsupported {
+                    feature: "response_inclusion before web_search_20260318",
+                })
+            }
+            Self::WebSearch20250305(options)
+            | Self::WebSearch20260209(options)
+            | Self::WebSearch20260318(options) => options.validate(),
+            Self::WebFetch20250910(options)
+            | Self::WebFetch20260209(options)
+            | Self::WebFetch20260309(options)
+                if options.response_inclusion().is_some() =>
+            {
+                Err(MessagesCodecError::Unsupported {
+                    feature: "response_inclusion before web_fetch_20260318",
+                })
+            }
+            Self::WebFetch20250910(options) | Self::WebFetch20260209(options)
+                if options.use_cache().is_some() =>
+            {
+                Err(MessagesCodecError::Unsupported {
+                    feature: "use_cache before web_fetch_20260309",
+                })
+            }
+            Self::WebFetch20250910(options)
+            | Self::WebFetch20260209(options)
+            | Self::WebFetch20260309(options)
+            | Self::WebFetch20260318(options) => options.validate(),
             Self::Advisor20260301(options) => options.validate(),
             Self::McpToolset(options) => options.validate(),
             Self::TextEditor20250728(options) => {
@@ -2012,8 +2130,18 @@ impl AnthropicTool {
                     Ok(())
                 }
             }
-            Self::Computer20251124(options) => options.validate(),
-            Self::CodeExecution20260521
+            Self::Computer20250124(options) if options.enable_zoom() => {
+                Err(MessagesCodecError::Unsupported {
+                    feature: "enable_zoom on computer_20250124",
+                })
+            }
+            Self::Computer20250124(options) | Self::Computer20251124(options) => options.validate(),
+            Self::CodeExecution20250825
+            | Self::CodeExecution20260120
+            | Self::CodeExecution20260521
+            | Self::TextEditor20250124
+            | Self::ComputerToolset20260801
+            | Self::BrowserToolset20260801
             | Self::ToolSearchRegex20251119
             | Self::ToolSearchBm25V20251119
             | Self::Memory20250818
@@ -2179,6 +2307,7 @@ pub struct MessagesRequestOptions {
     pub(crate) inference_geo: Option<InferenceGeo>,
     pub(crate) container: Option<MessagesContainer>,
     pub(crate) context_management: Option<ContextManagement>,
+    pub(crate) compaction: Option<OnDemandCompaction>,
     pub(crate) mcp_servers: Option<Vec<McpServer>>,
     pub(crate) extra: BTreeMap<String, Value>,
 }
@@ -2200,6 +2329,7 @@ impl fmt::Debug for MessagesRequestOptions {
             .field("has_inference_geo", &self.inference_geo.is_some())
             .field("has_container", &self.container.is_some())
             .field("has_context_management", &self.context_management.is_some())
+            .field("has_compaction", &self.compaction.is_some())
             .field("mcp_server_count", &self.mcp_servers.as_ref().map(Vec::len))
             .field("extra_field_count", &self.extra.len())
             .finish()
@@ -2344,6 +2474,11 @@ impl MessagesRequestOptions {
         self
     }
 
+    pub fn with_compaction(mut self, compaction: OnDemandCompaction) -> Self {
+        self.compaction = Some(compaction);
+        self
+    }
+
     pub fn validate(&self, request: &LanguageRequest) -> Result<(), MessagesCodecError> {
         if let Some(metadata) = &self.metadata {
             metadata.validate()?;
@@ -2357,11 +2492,15 @@ impl MessagesRequestOptions {
             }
             if matches!(
                 self.thinking,
-                Some(ThinkingConfig::Enabled { .. } | ThinkingConfig::Adaptive { .. })
+                Some(
+                    ThinkingConfig::Enabled { .. }
+                        | ThinkingConfig::Adaptive { .. }
+                        | ThinkingConfig::BetweenTools
+                )
             ) {
                 return Err(MessagesCodecError::InvalidOption {
                     field: "thinking",
-                    reason: "enabled or adaptive thinking requires a positive max_tokens value",
+                    reason: "active thinking requires a positive max_tokens value",
                 });
             }
             if request.structured_output.is_some() {
@@ -2396,6 +2535,21 @@ impl MessagesRequestOptions {
         }
         if let Some(context_management) = &self.context_management {
             context_management.validate()?;
+        }
+        if let Some(compaction) = &self.compaction {
+            compaction.validate()?;
+            if self.extra.contains_key("compaction") {
+                return Err(MessagesCodecError::ProtectedOptionField {
+                    path: "compaction".to_string(),
+                });
+            }
+        }
+        if let Some(compaction) = self
+            .extra
+            .get("compaction")
+            .filter(|value| !value.is_null())
+        {
+            validate_compaction_option(compaction)?;
         }
         validate_mcp_servers(self.mcp_servers.as_deref())?;
         if self.top_k == Some(0) {
@@ -2623,6 +2777,20 @@ pub(crate) fn validate_tool_node_options(
         });
     }
     if let Some(anthropic_tool) = anthropic_tool {
+        if options.eager_input_streaming().is_some() {
+            return Err(MessagesCodecError::Unsupported {
+                feature: "eager_input_streaming on Anthropic-defined tools",
+            });
+        }
+        if anthropic_tool.is_client_toolset()
+            && (options.strict().is_some()
+                || options.defer_loading().is_some()
+                || callers.iter().any(|caller| *caller != ToolCaller::Direct))
+        {
+            return Err(MessagesCodecError::Unsupported {
+                feature: "strict, entry-level defer_loading, or non-direct callers on client toolsets",
+            });
+        }
         anthropic_tool.validate()?;
     }
     Ok(())
