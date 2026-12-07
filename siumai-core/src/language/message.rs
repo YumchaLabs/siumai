@@ -479,7 +479,10 @@ fn content_allowed_for_role(role: MessageRole, content: &ContentPart) -> bool {
         MessageRole::System | MessageRole::Developer => {
             matches!(content, ContentPart::Text { .. })
         }
-        MessageRole::User => matches!(content, ContentPart::Text { .. } | ContentPart::Media(_)),
+        MessageRole::User => matches!(
+            content,
+            ContentPart::Text { .. } | ContentPart::Media(_) | ContentPart::ProviderOpaque(_)
+        ),
         MessageRole::Assistant => matches!(
             content,
             ContentPart::Text { .. }

@@ -268,7 +268,8 @@ fn plan_messages<'a>(
                 }
                 ContentPart::ToolResult(result) => Some(tool_result::encode(result, part)?),
                 ContentPart::ProviderOpaque(item)
-                    if item.kind() == REASONING_ITEM
+                    if message.role() == MessageRole::Assistant
+                        && item.kind() == REASONING_ITEM
                         && item.provenance().model() == descriptor.model()
                         && item.provenance().matches_replay_target(descriptor.scope()) =>
                 {
@@ -282,6 +283,11 @@ fn plan_messages<'a>(
                         ));
                     }
                     Some(json!({"reasoningContent": item.data()}))
+                }
+                ContentPart::ProviderOpaque(_) if message.role() != MessageRole::Assistant => {
+                    return Err(Error::unsupported(
+                        "provider-opaque content is unsupported in this Bedrock message role",
+                    ));
                 }
                 // The visible copy is observational; only signed or redacted state can be replayed.
                 ContentPart::Reasoning { .. } | ContentPart::ProviderOpaque(_) => None,
