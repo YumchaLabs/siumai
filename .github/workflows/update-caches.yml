@@ -148,11 +148,11 @@ jobs:
           BUILD_JOBS: ${{ matrix.build_jobs }}
         run: |
           set -euo pipefail
-          job_args=()
           if [ -n "$BUILD_JOBS" ]; then
-            job_args=(-j "$BUILD_JOBS")
+            cargo check --locked -j "$BUILD_JOBS" --workspace --all-targets --all-features
+          else
+            cargo check --locked --workspace --all-targets --all-features
           fi
-          cargo check --locked "${job_args[@]}" --workspace --all-targets --all-features
 
       - name: Warm test profile cache
         if: steps.cache-lookup.outputs.cache-hit != 'true' && matrix.warm_tests
@@ -161,11 +161,11 @@ jobs:
           BUILD_JOBS: ${{ matrix.build_jobs }}
         run: |
           set -euo pipefail
-          job_args=()
           if [ -n "$BUILD_JOBS" ]; then
-            job_args=(-j "$BUILD_JOBS")
+            cargo test --locked --no-run -j "$BUILD_JOBS" --workspace --all-features
+          else
+            cargo test --locked --no-run --workspace --all-features
           fi
-          cargo test --locked --no-run "${job_args[@]}" --workspace --all-features
 
       - name: Prune transient directories before saving cache
         if: steps.cache-lookup.outputs.cache-hit != 'true'

@@ -90,11 +90,11 @@ jobs:
           BUILD_JOBS: ${{ matrix.build_jobs }}
         run: |
           set -euo pipefail
-          job_args=()
           if [ -n "$BUILD_JOBS" ]; then
-            job_args=(--build-jobs "$BUILD_JOBS")
+            cargo nextest run --locked --profile ci --build-jobs "$BUILD_JOBS" --workspace --all-features --no-fail-fast
+          else
+            cargo nextest run --locked --profile ci --workspace --all-features --no-fail-fast
           fi
-          cargo nextest run --locked --profile ci "${job_args[@]}" --workspace --all-features --no-fail-fast
 
   clippy:
     name: Clippy
