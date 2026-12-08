@@ -1,7 +1,7 @@
 # Repository Scripts
 
 All maintained local-development entry points are Python 3 scripts so the same command works on
-Windows, macOS, and Linux. Rust test commands run serially with `-j 1`; when available,
+Windows, macOS, and Linux. Rust builds use Cargo's default multi-core job count; when available,
 `cargo-nextest` is preferred automatically.
 
 The examples below use `python3`; on Windows, use `py -3` if Python is installed through the
@@ -30,7 +30,7 @@ Useful options:
 Provider work should use the owning package directly, for example:
 
 ```text
-cargo nextest run -p siumai-providers-compat --features minimax -j 1
+cargo nextest run -p siumai-providers-compat --features minimax
 ```
 
 Credentialed or live-provider tests remain explicit provider-owned targets and are never part of
@@ -54,24 +54,24 @@ Feature ownership and package contents stay Cargo-native rather than being reimp
 repository script:
 
 ```text
-cargo check -p siumai --no-default-features --lib -j 1
-cargo check -p siumai --no-default-features --features registry --lib -j 1
-cargo check -p siumai --no-default-features --features runtime --lib -j 1
+cargo check -p siumai --no-default-features --lib
+cargo check -p siumai --no-default-features --features registry --lib
+cargo check -p siumai --no-default-features --features runtime --lib
 cargo nextest run -p siumai --all-features --test facade_v2_contract --test-threads 1
 cargo nextest run -p siumai-runtime --all-features --test-threads 1
-cargo check -p siumai --no-default-features --features <provider> --lib -j 1
-cargo check -p siumai --no-default-features --features all-providers --lib -j 1
-cargo check -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib -j 1
-cargo check -p siumai --no-default-features --features openai,runtime --example quickstart -j 1
-cargo check -p siumai --no-default-features --features openai,runtime,json-schema,macros --example structured_and_tools -j 1
-cargo check -p siumai --no-default-features --features ollama,runtime --example ollama_local -j 1
-cargo check -p siumai --no-default-features --features openai,anthropic,google,runtime --example provider_switching -j 1
-cargo check -p siumai --no-default-features --features openai,ollama,registry --example registry_and_builder -j 1
-cargo check -p siumai --no-default-features --features openai,server --example axum_ui_stream -j 1
-cargo check -p siumai --no-default-features --features openai,runtime --example multimodal_and_embeddings -j 1
-cargo test -p siumai --doc --all-features -j 1
+cargo check -p siumai --no-default-features --features <provider> --lib
+cargo check -p siumai --no-default-features --features all-providers --lib
+cargo check -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib
+cargo check -p siumai --no-default-features --features openai,runtime --example quickstart
+cargo check -p siumai --no-default-features --features openai,runtime,json-schema,macros --example structured_and_tools
+cargo check -p siumai --no-default-features --features ollama,runtime --example ollama_local
+cargo check -p siumai --no-default-features --features openai,anthropic,google,runtime --example provider_switching
+cargo check -p siumai --no-default-features --features openai,ollama,registry --example registry_and_builder
+cargo check -p siumai --no-default-features --features openai,server --example axum_ui_stream
+cargo check -p siumai --no-default-features --features openai,runtime --example multimodal_and_embeddings
+cargo test -p siumai --doc --all-features
 cargo metadata --format-version 1 --locked > /dev/null
-cargo doc -p siumai-provider-openai --all-features --no-deps -j 1
+cargo doc -p siumai-provider-openai --all-features --no-deps
 python3 -B scripts/check_package_file_list.py
 ```
 

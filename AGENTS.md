@@ -282,15 +282,16 @@ Other users and agents may edit the same checkout:
 
 ## Testing and validation
 
-Run Cargo commands serially and reuse the workspace `target` directory. Do not run concurrent Cargo
-builds or create alternate target directories without a measured reason.
+Run one Cargo invocation at a time and reuse the workspace `target` directory (using Cargo's
+default multi-core build jobs). Do not run concurrent Cargo builds against the same target directory
+or create alternate target directories without a measured reason.
 
 Start with the smallest meaningful lane:
 
 ```bash
 cargo fmt --all -- --check
 cargo nextest run -p <crate> --all-features --test-threads 1
-cargo clippy -p <crate> --all-targets --all-features -j 1 -- -D warnings
+cargo clippy -p <crate> --all-targets --all-features -- -D warnings
 ```
 
 Expand validation according to the change:

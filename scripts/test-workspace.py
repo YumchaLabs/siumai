@@ -83,16 +83,12 @@ def package_test_command(
             "cargo",
             "nextest",
             "run",
-            "-j",
-            "1",
             "--no-fail-fast",
             *package_args,
         ]
     command = [
         "cargo",
         "test",
-        "-j",
-        "1",
         "--no-fail-fast",
         *package_args,
     ]
@@ -109,8 +105,6 @@ def workspace_test_command(runner: str) -> list[str]:
             "run",
             "--profile",
             "ci",
-            "-j",
-            "1",
             "--workspace",
             "--all-features",
             "--no-fail-fast",
@@ -118,8 +112,6 @@ def workspace_test_command(runner: str) -> list[str]:
     return [
         "cargo",
         "test",
-        "-j",
-        "1",
         "--workspace",
         "--all-features",
         "--no-fail-fast",
@@ -159,8 +151,6 @@ def facade_example_commands() -> list[list[str]]:
         command = [
             "cargo",
             "check",
-            "-j",
-            "1",
             "-p",
             "siumai",
             "--example",

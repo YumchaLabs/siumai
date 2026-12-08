@@ -64,13 +64,13 @@ source/date attached to the provider claim and by deterministic provider fixture
 
 ## Validation
 
-Keep Cargo processes serial and reuse the workspace target directory. Start with the smallest
-meaningful lane:
+Run one Cargo invocation at a time and reuse the workspace target directory (using Cargo's default
+multi-core build jobs). Start with the smallest meaningful lane:
 
 ```bash
 cargo fmt --all -- --check
-cargo nextest run -p <crate> --all-features -j 1 --test-threads 1
-cargo clippy -p <crate> --all-targets --all-features -j 1 -- -D warnings
+cargo nextest run -p <crate> --all-features --test-threads 1
+cargo clippy -p <crate> --all-targets --all-features -- -D warnings
 ```
 
 Expand to dependent crates, facade feature combinations, doctests, MSRV, packaging, and workspace

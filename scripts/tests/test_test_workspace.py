@@ -16,15 +16,14 @@ SPEC.loader.exec_module(WORKSPACE)
 
 
 class WorkspaceTestRunnerTests(unittest.TestCase):
-    def test_fast_suite_uses_serial_cargo_and_current_packages(self) -> None:
+    def test_fast_suite_uses_default_build_jobs_and_current_packages(self) -> None:
         args = SimpleNamespace(suite="fast")
 
         commands = WORKSPACE.commands_for(args, "nextest")
         cargo = commands[-1]
 
         self.assertEqual(cargo[:3], ["cargo", "nextest", "run"])
-        self.assertIn("-j", cargo)
-        self.assertEqual(cargo[cargo.index("-j") + 1], "1")
+        self.assertNotIn("-j", cargo)
         for pkg in (
             "siumai-core",
             "siumai-runtime",
@@ -36,6 +35,7 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
             self.assertIn(pkg, cargo)
 
         cargo_test = WORKSPACE.commands_for(args, "cargo-test")[-1]
+        self.assertNotIn("-j", cargo_test)
         self.assertNotIn("--test-threads=1", cargo_test)
 
     def test_flagship_suite_uses_exact_protocol_provider_packages_with_nextest(
@@ -52,8 +52,6 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
                     "cargo",
                     "nextest",
                     "run",
-                    "-j",
-                    "1",
                     "--no-fail-fast",
                     "-p",
                     "siumai-protocol-openai",
@@ -81,7 +79,8 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
         commands = WORKSPACE.commands_for(args, "cargo-test")
         cargo = commands[0]
 
-        self.assertEqual(cargo[:4], ["cargo", "test", "-j", "1"])
+        self.assertEqual(cargo[:2], ["cargo", "test"])
+        self.assertNotIn("-j", cargo)
         self.assertIn("--no-fail-fast", cargo)
         self.assertEqual(cargo[-2:], ["--", "--test-threads=1"])
         self.assertEqual(
@@ -98,13 +97,13 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
             ],
         )
 
-    def test_full_suite_runs_only_serial_workspace_tests(self) -> None:
+    def test_full_suite_runs_workspace_tests_without_single_job_cap(self) -> None:
         args = SimpleNamespace(suite="full")
 
         commands = WORKSPACE.commands_for(args, "nextest")
 
         self.assertEqual(len(commands), 1)
-        self.assertEqual(commands[-1][commands[-1].index("-j") + 1], "1")
+        self.assertNotIn("-j", commands[-1])
         self.assertEqual(
             commands[-1][commands[-1].index("--profile") + 1],
             "ci",
@@ -135,7 +134,7 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
         ):
             commands = WORKSPACE.facade_example_commands()
 
-        check = ["cargo", "check", "-j", "1", "-p", "siumai", "--example"]
+        check = ["cargo", "check", "-p", "siumai", "--example"]
         self.assertEqual(
             commands,
             [
