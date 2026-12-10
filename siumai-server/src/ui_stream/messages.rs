@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::{fmt, io};
+use std::fmt;
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -12,7 +12,12 @@ use siumai_core::{
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 
-use super::{TOOL_EXECUTION_FAILED_TEXT, json_value_within_limits, write_bounded_json};
+use crate::json::json_size;
+
+use super::{
+    TOOL_EXECUTION_FAILED_TEXT, UiSteeringPart, deserialize_data_type, deserialize_present_json,
+    serialize_data_type,
+};
 
 const MAX_MESSAGES: usize = 1024;
 const MAX_PARTS_PER_MESSAGE: usize = 256;
@@ -20,11 +25,17 @@ const MAX_MESSAGE_ID_BYTES: usize = 512;
 const MAX_INLINE_DATA_BYTES: usize = DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 const TOOL_EXECUTION_DENIED_TEXT: &str = "Tool execution was denied.";
 
-/// A message submitted by `useChat`. Additional UI metadata is ignored.
+/// A message submitted by `useChat`. UI metadata is retained for round trips.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiMessage {
     pub id: String,
     pub role: UiMessageRole,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub metadata: Option<Value>,
     #[serde(default)]
     pub parts: Vec<UiMessagePart>,
     /// Legacy text used when `parts` is empty.
@@ -67,6 +78,8 @@ pub enum UiMessagePart {
         url: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         filename: Option<String>,
+        #[serde(rename = "providerMetadata", skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
     },
     StepStart,
     SourceUrl {
@@ -75,6 +88,47 @@ pub enum UiMessagePart {
         url: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(rename = "providerMetadata", skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    SourceDocument {
+        #[serde(rename = "sourceId")]
+        source_id: String,
+        #[serde(rename = "mediaType")]
+        media_type: String,
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        #[serde(rename = "providerMetadata", skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    ReasoningFile {
+        #[serde(rename = "mediaType")]
+        media_type: String,
+        url: String,
+        #[serde(rename = "providerMetadata", skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    Custom {
+        kind: String,
+        #[serde(rename = "providerMetadata", skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    SteeringMessage {
+        id: String,
+        parts: Vec<UiSteeringPart>,
+    },
+    #[serde(untagged)]
+    Data {
+        #[serde(
+            rename = "type",
+            serialize_with = "serialize_data_type",
+            deserialize_with = "deserialize_data_type"
+        )]
+        data_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        data: Value,
     },
     /// A `tool-<name>` or `dynamic-tool` part with a tool invocation.
     #[serde(untagged)]
@@ -103,6 +157,11 @@ impl fmt::Debug for UiMessagePart {
             Self::File { .. } => "File",
             Self::StepStart => "StepStart",
             Self::SourceUrl { .. } => "SourceUrl",
+            Self::SourceDocument { .. } => "SourceDocument",
+            Self::ReasoningFile { .. } => "ReasoningFile",
+            Self::Custom { .. } => "Custom",
+            Self::SteeringMessage { .. } => "SteeringMessage",
+            Self::Data { .. } => "Data",
             Self::Tool { .. } => "Tool",
         })
     }
@@ -161,9 +220,23 @@ pub enum UiToolState {
     OutputAvailable {
         input: Value,
         output: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preliminary: Option<bool>,
     },
     OutputError {
-        input: Value,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        input: Option<Value>,
+        #[serde(
+            rename = "rawInput",
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        raw_input: Option<Value>,
         #[serde(rename = "errorText")]
         error_text: String,
     },
@@ -194,8 +267,10 @@ impl UiToolState {
             | Self::ApprovalRequested { input }
             | Self::ApprovalResponded { input }
             | Self::OutputAvailable { input, .. }
-            | Self::OutputError { input, .. }
             | Self::OutputDenied { input } => Some(input),
+            Self::OutputError {
+                input, raw_input, ..
+            } => input.as_ref().or(raw_input.as_ref()),
         }
     }
 
@@ -205,7 +280,11 @@ impl UiToolState {
             Self::InputStreaming
             | Self::InputAvailable { .. }
             | Self::ApprovalRequested { .. }
-            | Self::ApprovalResponded { .. } => None,
+            | Self::ApprovalResponded { .. }
+            | Self::OutputAvailable {
+                preliminary: Some(true),
+                ..
+            } => None,
             Self::OutputAvailable { output, .. } => Some(ToolOutcome::Success {
                 value: output.clone(),
             }),
@@ -343,7 +422,8 @@ pub fn extract_ui_approval_decisions(
 /// Assistant steps preserve tool calls and put their results in separate tool messages.
 /// Pending approvals are omitted. Denied approvals produce a tool result
 /// with a fixed public reason.
-/// Citations and in-progress tool inputs are display-only. Provider-executed
+/// Citations, custom data, reasoning files, and in-progress tool calls are display-only.
+/// Provider-executed
 /// tools require provider-native history. The caller decides which client
 /// history it trusts.
 pub fn convert_ui_messages_to_model_messages(
@@ -371,6 +451,9 @@ pub fn convert_ui_messages_to_model_messages(
         if role == MessageRole::System {
             let mut text = String::new();
             for (part_index, part) in message.parts.iter().enumerate() {
+                if matches!(part, UiMessagePart::Data { .. }) {
+                    continue;
+                }
                 let UiMessagePart::Text { text: part_text } = part else {
                     return Err(UiMessageError::InvalidPart {
                         message_index,
@@ -401,6 +484,7 @@ pub fn convert_ui_messages_to_model_messages(
                     media_type,
                     url,
                     filename,
+                    ..
                 } => {
                     let data = parse_ui_file_data(
                         media_type,
@@ -418,7 +502,47 @@ pub fn convert_ui_messages_to_model_messages(
                 UiMessagePart::StepStart if role == MessageRole::Assistant => {
                     append_block(role, &mut content, &mut results, &mut output, message_index)?;
                 }
-                UiMessagePart::SourceUrl { .. } if role == MessageRole::Assistant => {}
+                UiMessagePart::Data { .. } => {}
+                UiMessagePart::SourceUrl { .. }
+                | UiMessagePart::SourceDocument { .. }
+                | UiMessagePart::ReasoningFile { .. }
+                | UiMessagePart::Custom { .. }
+                    if role == MessageRole::Assistant => {}
+                UiMessagePart::SteeringMessage { parts, .. } if role == MessageRole::Assistant => {
+                    append_block(role, &mut content, &mut results, &mut output, message_index)?;
+                    let mut steering = Vec::new();
+                    for part in parts {
+                        steering.push(match part {
+                            UiSteeringPart::Text { text, .. } => ContentPart::text(text),
+                            UiSteeringPart::File {
+                                media_type,
+                                url,
+                                filename,
+                                ..
+                            } => {
+                                let data = parse_ui_file_data(
+                                    media_type,
+                                    url,
+                                    &mut inline_data_remaining,
+                                    message_index,
+                                    part_index,
+                                )?;
+                                ContentPart::Media(MediaPart {
+                                    media_type: media_type.clone(),
+                                    data,
+                                    name: filename.clone(),
+                                })
+                            }
+                        });
+                    }
+                    append_block(
+                        MessageRole::User,
+                        &mut steering,
+                        &mut results,
+                        &mut output,
+                        message_index,
+                    )?;
+                }
                 UiMessagePart::Tool {
                     kind,
                     tool_name,
@@ -430,7 +554,14 @@ pub fn convert_ui_messages_to_model_messages(
                     let name = tool_part_name(kind, tool_name.as_deref()).ok_or(invalid_part)?;
                     let Some(input) = state.input() else { continue };
                     let approved = approval.as_ref().and_then(|approval| approval.approved);
-                    if matches!(state, UiToolState::ApprovalRequested { .. }) {
+                    if matches!(
+                        state,
+                        UiToolState::ApprovalRequested { .. }
+                            | UiToolState::OutputAvailable {
+                                preliminary: Some(true),
+                                ..
+                            }
+                    ) {
                         continue;
                     }
                     if *provider_executed == Some(true) {
@@ -499,7 +630,6 @@ fn validate_history_limits(messages: &[UiMessage]) -> Result<(), UiMessageError>
     }
 
     let mut ids = BTreeSet::new();
-    let mut value_limit = DEFAULT_REQUEST_BODY_LIMIT_BYTES;
     for (message_index, message) in messages.iter().enumerate() {
         let id = &message.id;
         if id.len() > MAX_MESSAGE_ID_BYTES
@@ -546,19 +676,11 @@ fn validate_history_limits(messages: &[UiMessage]) -> Result<(), UiMessageError>
                         part_index,
                     });
                 }
-                let output = match state {
-                    UiToolState::OutputAvailable { output, .. } => Some(output),
-                    _ => None,
-                };
-                for value in state.input().into_iter().chain(output) {
-                    if !json_value_within_limits(value, &mut value_limit, 0) {
-                        return Err(UiMessageError::JsonLimit);
-                    }
-                }
             }
         }
     }
-    write_bounded_json(messages, io::sink(), DEFAULT_REQUEST_BODY_LIMIT_BYTES)
+    json_size(messages, DEFAULT_REQUEST_BODY_LIMIT_BYTES)
+        .map(|_| ())
         .map_err(|_| UiMessageError::JsonLimit)
 }
 
@@ -602,7 +724,7 @@ fn parse_ui_file_data(
     Err(invalid_part())
 }
 
-fn is_valid_media_type(media_type: &str) -> bool {
+pub(super) fn is_valid_media_type(media_type: &str) -> bool {
     let base = media_type.split(';').next().unwrap_or("").trim();
     if media_type.chars().any(char::is_control) {
         return false;

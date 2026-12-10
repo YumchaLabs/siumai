@@ -3,7 +3,7 @@
 
 mod support;
 
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde_json::json;
 use siumai_core::{
     ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
@@ -206,6 +206,49 @@ fn oversized_json() -> LanguageResponse {
         Usage::default(),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn responses_accounts_for_aggregate_terminal_frame_after_small_deltas() {
+    let text = "\n".repeat(DEFAULT_SSE_EVENT_LIMIT_BYTES / 5);
+    let mut events = Vec::new();
+    for index in 0..3 {
+        let id = format!("part-{index}");
+        events.extend([
+            LanguageStreamEvent::TextStart { id: id.clone() },
+            LanguageStreamEvent::TextDelta {
+                id: id.clone(),
+                delta: text.clone(),
+            },
+            LanguageStreamEvent::TextEnd { id },
+        ]);
+    }
+    let response = LanguageResponse::completed(
+        (0..3).map(|_| ContentPart::text(&text)).collect(),
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    events.push(complete(response));
+
+    let mut stream = encode_language_stream_as_openai_responses_sse(source(events), MODEL);
+    let mut deltas = 0;
+    loop {
+        match stream.next().await.unwrap() {
+            Ok(frame) => {
+                assert!(frame.len() <= DEFAULT_SSE_EVENT_LIMIT_BYTES);
+                let event = decode_frame(&frame);
+                assert_ne!(event["type"], "response.completed");
+                deltas += usize::from(event["type"] == "response.output_text.delta");
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+                break;
+            }
+        }
+    }
+    assert_eq!(deltas, 3);
+    assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]

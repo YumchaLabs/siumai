@@ -1,21 +1,24 @@
 //! Bounded gateway codecs for Anthropic Messages.
 
-use std::{io, pin::Pin};
+use std::pin::Pin;
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use siumai_core::{
-    Error, LanguageResponse, LanguageStream, LanguageStreamEvent, ModelId, StreamTerminal,
+    ContentPart, Error, LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse,
+    LanguageStream, LanguageStreamEvent, LanguageTermination, ModelId, StreamTerminal,
 };
 pub use siumai_protocol_anthropic::messages::{DecodedMessagesRequest, MessagesProjectionMode};
 use siumai_protocol_anthropic::messages::{
-    MessagesSseEncoder, decode_messages_request, encode_messages_response_with_mode,
+    MessagesSseEncoder, PROTOCOL_ID, decode_messages_request, encode_messages_response_with_mode,
 };
 
-use crate::protocol::{bounded_frame, bounded_json, check_request_body};
+use crate::DEFAULT_JSON_RESPONSE_LIMIT_BYTES;
+use crate::protocol::{WireBudget, bounded_frame, bounded_json, check_request_body};
 
 const FRAME_LIMIT_MESSAGE: &str = "Anthropic Messages SSE frame exceeded the server byte limit";
+const JSON_LIMIT_MESSAGE: &str = "Anthropic Messages response exceeded the JSON byte limit";
 
 /// Decode a Messages request under the server's default body byte limit.
 pub fn decode_anthropic_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Error> {
@@ -59,8 +62,9 @@ pub fn encode_language_response_as_anthropic_json_with_mode(
 
 /// Encode a canonical stream as named Anthropic Messages SSE frames.
 ///
-/// Upstream failures and cancellations become sanitized Anthropic `error`
-/// frames. Projection failures are returned as errors on this stream.
+/// The Messages encoder applies its 1 MiB limit while writing each complete
+/// frame. Upstream failures and cancellations become sanitized Anthropic
+/// `error` frames. Projection failures are returned as errors on this stream.
 pub fn encode_language_stream_as_anthropic_sse(
     stream: LanguageStream,
     model: impl Into<String>,
@@ -166,7 +170,7 @@ fn messages_json_response(
 
     crate::axum::protocol_json_response(
         model,
-        |model| encode_messages_response_with_mode(response, model, mode),
+        |model| project_messages(response, model, mode),
         |status, message| {
             let kind = if status == StatusCode::BAD_REQUEST {
                 "invalid_request_error"
@@ -184,18 +188,65 @@ fn encode_messages_json(
     mode: MessagesProjectionMode,
 ) -> Result<Value, Error> {
     bounded_json(
-        project_messages(response, model, mode)?,
-        io::sink(),
-        "Anthropic Messages response exceeded the JSON byte limit",
+        project_messages(response, &public_model(model)?, mode)?,
+        JSON_LIMIT_MESSAGE,
     )
 }
 
 fn project_messages(
     response: &LanguageResponse,
-    model: impl Into<String>,
+    model: &ModelId,
     mode: MessagesProjectionMode,
 ) -> Result<Value, Error> {
-    encode_messages_response_with_mode(response, &public_model(model)?, mode)
+    let mut budget = WireBudget::new(DEFAULT_JSON_RESPONSE_LIMIT_BYTES, JSON_LIMIT_MESSAGE);
+    let suppress_content = matches!(
+        response.termination(),
+        LanguageTermination::Completed(LanguageCompletionReason::Refusal)
+            | LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter)
+    );
+    budget.charge(512)?;
+    budget.json(model)?;
+    budget.json(
+        &response
+            .id()
+            .unwrap_or("msg_00000000000000000000000000000000"),
+    )?;
+    if !suppress_content
+        && matches!(
+            response.termination(),
+            LanguageTermination::Completed(LanguageCompletionReason::Stop)
+        )
+        && let Some(sequence) = response
+            .provider_metadata()
+            .get(PROTOCOL_ID)
+            .and_then(|metadata| metadata.get("stop_sequence"))
+            .and_then(Value::as_str)
+    {
+        budget.json(sequence)?;
+    }
+    for part in response.content() {
+        match part {
+            ContentPart::Text { text } if !suppress_content => {
+                budget.charge(br#"{"type":"text","text":},"#.len())?;
+                budget.json(text)?;
+            }
+            ContentPart::ToolCall(call) if !suppress_content => {
+                budget.charge(br#"{"type":"tool_use","id":,"name":,"input":},"#.len())?;
+                budget.json(call.id())?;
+                budget.json(call.name())?;
+                budget.json(call.arguments())?;
+            }
+            ContentPart::Refusal {
+                reason: Some(reason),
+            } => {
+                budget.charge(128)?;
+                budget.json(reason)?;
+                budget.json(reason)?;
+            }
+            _ => {}
+        }
+    }
+    encode_messages_response_with_mode(response, model, mode)
 }
 
 fn public_model(model: impl Into<String>) -> Result<ModelId, Error> {

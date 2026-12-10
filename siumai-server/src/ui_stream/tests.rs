@@ -1,149 +1,133 @@
 use serde_json::json;
-use siumai_core::{ContentPart, MediaData, Message, MessageRole};
+use siumai_core::{ContentPart, MediaData, MediaPart, Message, MessageRole};
 
 use super::*;
 
 #[test]
 fn every_chunk_matches_the_v1_sse_schema() {
-    let id = || "part-1".to_owned();
-    let call_id = || "call-1".to_owned();
-    let tool_name = || "lookup".to_owned();
     let cases = [
-        (
-            UiMessageChunk::Start {
-                message_id: Some("msg-1".to_owned()),
-                message_metadata: Some(json!({"version": 1})),
-            },
-            json!({"type": "start", "messageId": "msg-1", "messageMetadata": {"version": 1}}),
-        ),
-        (UiMessageChunk::StartStep, json!({"type": "start-step"})),
-        (
-            UiMessageChunk::TextStart { id: id() },
-            json!({"type": "text-start", "id": "part-1"}),
-        ),
-        (
-            UiMessageChunk::TextDelta {
-                id: id(),
-                delta: "line one\nline two".to_owned(),
-            },
-            json!({"type": "text-delta", "id": "part-1", "delta": "line one\nline two"}),
-        ),
-        (
-            UiMessageChunk::TextEnd { id: id() },
-            json!({"type": "text-end", "id": "part-1"}),
-        ),
-        (
-            UiMessageChunk::ReasoningStart { id: id() },
-            json!({"type": "reasoning-start", "id": "part-1"}),
-        ),
-        (
-            UiMessageChunk::ReasoningDelta {
-                id: id(),
-                delta: "considering".to_owned(),
-            },
-            json!({"type": "reasoning-delta", "id": "part-1", "delta": "considering"}),
-        ),
-        (
-            UiMessageChunk::ReasoningEnd { id: id() },
-            json!({"type": "reasoning-end", "id": "part-1"}),
-        ),
-        (
-            UiMessageChunk::ToolInputStart {
-                tool_call_id: call_id(),
-                tool_name: tool_name(),
-                provider_executed: Some(true),
-            },
-            json!({"type": "tool-input-start", "toolCallId": "call-1", "toolName": "lookup", "providerExecuted": true}),
-        ),
-        (
-            UiMessageChunk::ToolInputDelta {
-                tool_call_id: call_id(),
-                input_text_delta: "{".to_owned(),
-            },
-            json!({"type": "tool-input-delta", "toolCallId": "call-1", "inputTextDelta": "{"}),
-        ),
-        (
-            UiMessageChunk::ToolInputAvailable {
-                tool_call_id: call_id(),
-                tool_name: tool_name(),
-                input: json!({"city": "Oslo"}),
-                provider_executed: Some(false),
-            },
-            json!({"type": "tool-input-available", "toolCallId": "call-1", "toolName": "lookup", "input": {"city": "Oslo"}, "providerExecuted": false}),
-        ),
-        (
-            UiMessageChunk::ToolApprovalRequest {
-                approval_id: "approval-1".to_owned(),
-                tool_call_id: call_id(),
-                reason: None,
-            },
-            json!({"type": "tool-approval-request", "approvalId": "approval-1", "toolCallId": "call-1"}),
-        ),
-        (
-            UiMessageChunk::ToolApprovalResponse {
-                approval_id: "approval-1".to_owned(),
-                approved: false,
-                reason: Some("Declined".to_owned()),
-            },
-            json!({"type": "tool-approval-response", "approvalId": "approval-1", "approved": false, "reason": "Declined"}),
-        ),
-        (
-            UiMessageChunk::ToolOutputAvailable {
-                tool_call_id: call_id(),
-                output: json!({"found": true}),
-                provider_executed: None,
-            },
-            json!({"type": "tool-output-available", "toolCallId": "call-1", "output": {"found": true}}),
-        ),
-        (
-            UiMessageChunk::ToolOutputError {
-                tool_call_id: call_id(),
-                error_text: "Tool failed".to_owned(),
-                provider_executed: Some(false),
-            },
-            json!({"type": "tool-output-error", "toolCallId": "call-1", "errorText": "Tool failed", "providerExecuted": false}),
-        ),
-        (
-            UiMessageChunk::ToolOutputDenied {
-                tool_call_id: call_id(),
-            },
-            json!({"type": "tool-output-denied", "toolCallId": "call-1"}),
-        ),
-        (
-            UiMessageChunk::SourceUrl {
-                source_id: "source-1".to_owned(),
-                url: "https://example.test/article".to_owned(),
-                title: Some("Article".to_owned()),
-            },
-            json!({"type": "source-url", "sourceId": "source-1", "url": "https://example.test/article", "title": "Article"}),
-        ),
-        (UiMessageChunk::FinishStep, json!({"type": "finish-step"})),
-        (
-            UiMessageChunk::Finish {
-                finish_reason: Some("tool-calls".to_owned()),
-                message_metadata: Some(Value::Null),
-            },
-            json!({"type": "finish", "finishReason": "tool-calls", "messageMetadata": null}),
-        ),
-        (UiMessageChunk::Abort, json!({"type": "abort"})),
-        (
-            UiMessageChunk::Error {
-                error_text: "Stream failed".to_owned(),
-            },
-            json!({"type": "error", "errorText": "Stream failed"}),
-        ),
+        json!({"type":"start","messageId":"msg-1","messageMetadata":{"version":1}}),
+        json!({"type":"start-step"}),
+        json!({"type":"reset-step"}),
+        json!({"type":"text-start","id":"part-1","providerMetadata":{"vendor":{"type":"source"}}}),
+        json!({"type":"text-delta","id":"part-1","delta":"line one\nline two"}),
+        json!({"type":"text-end","id":"part-1","citations":[{"url":"https://example.test/article"}]}),
+        json!({"type":"reasoning-start","id":"part-1"}),
+        json!({"type":"reasoning-delta","id":"part-1","delta":"considering"}),
+        json!({"type":"reasoning-end","id":"part-1"}),
+        json!({"type":"tool-input-start","toolCallId":"call-1","toolName":"lookup","inputEncoding":"text","providerExecuted":true,"title":"Lookup"}),
+        json!({"type":"tool-input-delta","toolCallId":"call-1","inputTextDelta":"{"}),
+        json!({"type":"tool-input-available","toolCallId":"call-1","toolName":"lookup","input":{"city":"Oslo"},"providerExecuted":false}),
+        json!({"type":"tool-input-error","toolCallId":"call-1","toolName":"lookup","input":null,"errorText":"Invalid arguments","providerExecuted":false,"dynamic":true}),
+        json!({"type":"tool-approval-request","approvalId":"approval-1","toolCallId":"call-1","isAutomatic":false}),
+        json!({"type":"tool-approval-response","approvalId":"approval-1","approved":false,"reason":"Declined"}),
+        json!({"type":"tool-output-available","toolCallId":"call-1","output":{"found":true},"preliminary":true}),
+        json!({"type":"tool-output-error","toolCallId":"call-1","errorText":"Tool failed","providerExecuted":false}),
+        json!({"type":"tool-output-denied","toolCallId":"call-1"}),
+        json!({"type":"source-url","sourceId":"source-1","url":"https://example.test/article","title":"Article"}),
+        json!({"type":"source-document","sourceId":"doc-1","mediaType":"application/pdf","title":"Report","filename":"report.pdf","providerMetadata":{"vendor":{"page":1}}}),
+        json!({"type":"file","url":"https://example.test/file","mediaType":"image/png"}),
+        json!({"type":"reasoning-file","url":"https://example.test/file","mediaType":"image/png"}),
+        json!({"type":"custom","kind":"vendor.custom"}),
+        json!({"type":"steering-message","id":"follow-up","parts":[{"type":"text","text":"Continue"}]}),
+        json!({"type":"data-run_status","id":"run-1","data":{"step":1},"transient":true}),
+        json!({"type":"message-metadata","messageMetadata":{"status":"ready"}}),
+        json!({"type":"finish-step"}),
+        json!({"type":"finish","finishReason":"tool-calls","messageMetadata":null}),
+        json!({"type":"abort","reason":"cancelled"}),
+        json!({"type":"error","errorText":"Stream failed"}),
     ];
-
-    for (chunk, expected) in cases {
-        assert_eq!(
-            encode_ui_message_chunk_sse(&chunk).unwrap(),
-            format!("data: {expected}\n\n")
-        );
-        assert_eq!(
-            serde_json::from_value::<UiMessageChunk>(expected).unwrap(),
-            chunk
-        );
+    for expected in cases {
+        let chunk: UiMessageChunk = serde_json::from_value(expected.clone()).unwrap();
+        let frame = encode_ui_message_chunk_sse(&chunk).unwrap();
+        let data = frame
+            .strip_prefix("data: ")
+            .unwrap()
+            .strip_suffix("\n\n")
+            .unwrap();
+        assert!(!data.contains('\n'));
+        assert_eq!(serde_json::from_str::<Value>(data).unwrap(), expected);
     }
+}
+
+#[test]
+fn data_chunk_identifiers_are_validated_in_both_directions() {
+    for invalid in ["", "bad name", "é", "bad\nname", &"a".repeat(65)] {
+        let chunk = UiMessageChunk::Data {
+            data_type: invalid.to_owned(),
+            id: None,
+            data: Value::Null,
+            transient: None,
+        };
+        let error = encode_ui_message_chunk_sse(&chunk).unwrap_err();
+        assert!(matches!(error, JsonEncodingError::Serialization(_)));
+        let wire = json!({"type": format!("data-{invalid}"), "data": null});
+        assert!(serde_json::from_value::<UiMessageChunk>(wire.clone()).is_err());
+        assert!(serde_json::from_value::<UiMessagePart>(wire).is_err());
+    }
+}
+
+#[test]
+fn ui_file_chunks_accept_public_urls_and_inline_bytes_but_reject_credential_urls() {
+    let public = MediaPart::url("image/png", "https://example.test/image.png");
+    assert!(matches!(
+        super::run::file_chunk(&public, DEFAULT_SSE_EVENT_LIMIT_BYTES),
+        Ok(UiMessageChunk::File { .. })
+    ));
+
+    let signed = MediaPart::url("image/png", "https://example.test/image.png?token=private");
+    assert!(super::run::file_chunk(&signed, DEFAULT_SSE_EVENT_LIMIT_BYTES).is_err());
+    let credential = MediaPart::url("image/png", "https://user:secret@example.test/image.png");
+    assert!(super::run::file_chunk(&credential, DEFAULT_SSE_EVENT_LIMIT_BYTES).is_err());
+
+    let inline = MediaPart::bytes("image/png", bytes::Bytes::from_static(b"image"));
+    assert!(
+        matches!(super::run::file_chunk(&inline, DEFAULT_SSE_EVENT_LIMIT_BYTES), Ok(UiMessageChunk::File { url, .. })
+        if url == "data:image/png;base64,aW1hZ2U=")
+    );
+}
+
+#[test]
+fn v7_history_round_trips_wire_parts_and_omits_display_only_data_from_the_model() {
+    let wire = json!([{
+        "id":"assistant-1", "role":"assistant", "metadata":{"state":"ready"}, "parts":[
+            {"type":"file", "mediaType":"image/png", "url":"data:image/png;base64,YQ==", "filename":"image.png", "providerMetadata":{"fixture":{"kind":"attachment"}}},
+            {"type":"source-document", "sourceId":"doc-1", "mediaType":"application/pdf", "title":"Report", "filename":"report.pdf", "providerMetadata":{"fixture":{"page":1}}},
+            {"type":"data-stage", "id":"stage-1", "data":{"state":"ready"}},
+            {"type":"tool-lookup", "toolCallId":"invalid-call", "state":"output-error", "rawInput":null, "errorText":"PRIVATE_INPUT_ERROR", "providerExecuted":false},
+            {"type":"dynamic-tool", "toolName":"lookup", "toolCallId":"denied-call", "state":"output-denied", "input":{}, "approval":{"id":"denied-approval","approved":false}},
+            {"type":"tool-lookup", "toolCallId":"progress-call", "state":"output-available", "input":{}, "output":{"progress":1}, "preliminary":true},
+            {"type":"tool-lookup", "toolCallId":"pending-call", "state":"approval-responded", "input":{}, "approval":{"id":"next-approval","approved":false}}
+        ]
+    }]);
+    let history: Vec<UiMessage> = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&history).unwrap(), wire);
+
+    let decisions = extract_ui_approval_decisions(&history).unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].approval_id, "next-approval");
+    assert_eq!(decisions[0].tool_call_id, "pending-call");
+    assert!(!decisions[0].approved);
+
+    let messages = convert_ui_messages_to_model_messages(&history).unwrap();
+    assert_eq!(messages.len(), 2);
+    let parts = messages[0].content();
+    assert_eq!(parts.len(), 4);
+    assert!(matches!(parts[0].content(), ContentPart::Media(media)
+        if media.data == MediaData::Bytes(bytes::Bytes::from_static(b"a"))));
+    assert!(matches!(parts[1].content(), ContentPart::ToolCall(call)
+        if call.id() == "invalid-call" && call.arguments().is_null()));
+    let results = messages[1].content();
+    assert_eq!(results.len(), 3);
+    assert!(
+        matches!(results[0].content(), ContentPart::ToolResult(result)
+        if matches!(&result.outcome, ToolOutcome::ExecutionFailed { message, .. }
+            if message == TOOL_EXECUTION_FAILED_TEXT))
+    );
+    assert!(
+        matches!(results[1].content(), ContentPart::ToolResult(result)
+        if result.call_id == "denied-call" && matches!(result.outcome, ToolOutcome::Denied { .. }))
+    );
 }
 
 #[test]
@@ -164,18 +148,21 @@ fn ui_chunk_omits_unset_fields_and_bounds_escaped_frames() {
     let oversized = UiMessageChunk::TextDelta {
         id: "part-1".to_owned(),
         delta: "\n".repeat(DEFAULT_SSE_EVENT_LIMIT_BYTES / 2),
+        provider_metadata: None,
     };
-    assert!(encode_ui_message_chunk_sse(&oversized).unwrap_err().is_io());
-    let oversized_approval = UiMessageChunk::ToolApprovalResponse {
-        approval_id: "approval-1".to_owned(),
-        approved: false,
-        reason: Some("\n".repeat(DEFAULT_SSE_EVENT_LIMIT_BYTES / 2)),
-    };
-    assert!(
-        encode_ui_message_chunk_sse(&oversized_approval)
-            .unwrap_err()
-            .is_io()
-    );
+    assert!(matches!(
+        encode_ui_message_chunk_sse(&oversized),
+        Err(JsonEncodingError::LimitExceeded { .. })
+    ));
+    let oversized_approval: UiMessageChunk = serde_json::from_value(json!({
+        "type":"tool-approval-response","approvalId":"approval-1","approved":false,
+        "reason":"\n".repeat(DEFAULT_SSE_EVENT_LIMIT_BYTES / 2),
+    }))
+    .unwrap();
+    assert!(matches!(
+        encode_ui_message_chunk_sse(&oversized_approval),
+        Err(JsonEncodingError::LimitExceeded { .. })
+    ));
 }
 
 #[test]
@@ -187,7 +174,7 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
         outcome,
     };
 
-    let failed = tool_result_chunk(result(ToolOutcome::ExecutionFailed {
+    let failed = tool_result_chunk(&result(ToolOutcome::ExecutionFailed {
         message: marker.to_owned(),
         retryable: false,
         details: Some(json!({"body": marker})),
@@ -197,14 +184,14 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
         json!({"type": "tool-output-error", "toolCallId": "call-1", "errorText": "The tool execution failed."})
     );
     assert_eq!(
-        tool_result_chunk(result(ToolOutcome::Denied {
+        tool_result_chunk(&result(ToolOutcome::Denied {
             reason: marker.to_owned()
         })),
         UiMessageChunk::ToolOutputDenied {
             tool_call_id: "call-1".to_owned()
         }
     );
-    let output = tool_result_chunk(result(ToolOutcome::Success {
+    let output = tool_result_chunk(&result(ToolOutcome::Success {
         value: json!(marker),
     }));
     assert_eq!(format!("{output:?}"), "ToolOutputAvailable");
@@ -212,9 +199,16 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
         approval_id: "approval-1".to_owned(),
         tool_call_id: "call-1".to_owned(),
         reason: Some(marker.to_owned()),
+        approval_descriptor: None,
+        input_schema_input: None,
+        is_automatic: None,
+        signature: None,
     };
     assert_eq!(format!("{approval:?}"), "ToolApprovalRequest");
-    assert_eq!(format!("{:?}", UiMessageChunk::Abort), "Abort");
+    assert_eq!(
+        format!("{:?}", UiMessageChunk::Abort { reason: None }),
+        "Abort"
+    );
 }
 
 #[test]
@@ -338,6 +332,7 @@ fn invalid_ui_history_is_rejected_without_echoing_input() {
     assert!(matches!(
         convert_ui_messages_to_model_messages(&[UiMessage {
             id: "oversize".to_owned(),
+            metadata: None,
             role: UiMessageRole::User,
             parts: Vec::new(),
             content: Some("x".repeat(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES)),

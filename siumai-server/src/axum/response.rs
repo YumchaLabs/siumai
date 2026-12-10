@@ -2,9 +2,14 @@ use axum::body::Body;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
+use serde::Serialize;
+#[cfg(any(feature = "openai-sse", feature = "openai-responses-sse"))]
 use serde_json::json;
 use siumai_core::LanguageResponse;
-use siumai_runtime::RunTerminal;
+use siumai_runtime::{RunOutcome, RunStopReason};
+
+use crate::JsonEncodingError;
+use crate::json::bounded_json_vec;
 
 use crate::{
     GatewayEvent, GatewayPolicy, GatewayProjectionError, ServerGatewayError, ServerTrustContext,
@@ -21,27 +26,41 @@ pub fn language_response(response: LanguageResponse, policy: &GatewayPolicy) -> 
     }
 }
 
-/// Project a trusted tool-run terminal into the canonical server JSON shape.
-pub fn run_response(
-    terminal: RunTerminal,
+/// Project a trusted run outcome into the canonical server JSON shape.
+pub fn run_response<T>(
+    outcome: RunOutcome<T>,
     trust: &ServerTrustContext,
     policy: &GatewayPolicy,
 ) -> Response<Body> {
-    if terminal
-        .report()
-        .and_then(|report| report.initial_target().route())
-        .is_some_and(|route| route != trust.route())
+    let report = outcome.report();
+    let mismatch = |route: &siumai_core::RouteId| route != trust.route();
+    if report.executed_route().is_some_and(mismatch)
+        || report
+            .steps()
+            .iter()
+            .any(|step| step.executed_route().is_some_and(mismatch))
+        || report
+            .model_transitions()
+            .iter()
+            .any(|transition| transition.route.as_ref().is_some_and(mismatch))
     {
-        return error_response(
-            StatusCode::FORBIDDEN,
-            "trust_route_mismatch",
-            "authenticated request is not authorized for this route",
+        return projection_error_response(
+            &GatewayProjectionError::TrustRouteMismatch,
             None,
             policy,
         );
     }
-    let status = run_terminal_status(&terminal);
-    match GatewayEvent::from_run_terminal(terminal, policy) {
+    let status = match &outcome {
+        RunOutcome::Suspended(_) => StatusCode::ACCEPTED,
+        RunOutcome::Stopped(stopped) => match stopped.reason {
+            RunStopReason::Budget(_) => StatusCode::TOO_MANY_REQUESTS,
+            RunStopReason::TimedOut { .. } => StatusCode::GATEWAY_TIMEOUT,
+            _ => StatusCode::OK,
+        },
+        RunOutcome::Completed(_) => StatusCode::OK,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    match GatewayEvent::from_run_outcome(outcome, policy) {
         Ok(event) => event_response(status, event, Some(trust), policy),
         Err(error) => projection_error_response(&error, Some(trust), policy),
     }
@@ -80,28 +99,30 @@ pub fn gateway_error_response(
     error_response(status, code, public_message, None, policy)
 }
 
-fn language_call_error_response(
-    error: &siumai_core::Error,
-    policy: &GatewayPolicy,
-) -> Response<Body> {
-    let body = serde_json::to_vec(&json!({
-        "error": {
-            "code": "language_call_failed",
-            "message": "model language request failed",
-        },
-        "partial": error.partial(),
-    }));
-    match body {
-        Ok(body) if body.len() <= policy.limits().json_response_bytes() => {
-            build_json_response(StatusCode::BAD_GATEWAY, body, None, policy)
-        }
-        _ => error_response(
-            StatusCode::BAD_GATEWAY,
-            "language_call_failed",
-            "model language request failed",
-            None,
-            policy,
-        ),
+#[derive(Serialize)]
+struct PublicError<'a> {
+    code: &'static str,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse<'a> {
+    error: PublicError<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial: Option<&'a siumai_core::PartialLanguageOutput>,
+}
+
+fn language_call_error_response(error: &siumai_core::Error, policy: &GatewayPolicy) -> Response {
+    let status = StatusCode::BAD_GATEWAY;
+    let code = "language_call_failed";
+    let message = "model language request failed";
+    let value = ErrorResponse {
+        error: PublicError { code, message },
+        partial: error.partial(),
+    };
+    match bounded_json_vec(&value, policy.limits().json_response_bytes()) {
+        Ok(body) => build_json_response(status, body, None, policy),
+        Err(_) => error_response(status, code, message, None, policy),
     }
 }
 
@@ -112,15 +133,12 @@ pub(crate) fn error_response(
     trust: Option<&ServerTrustContext>,
     policy: &GatewayPolicy,
 ) -> Response<Body> {
-    let body = serde_json::to_vec(&json!({
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    }))
-    .unwrap_or_else(|_| {
-        b"{\"error\":{\"code\":\"serialization_failed\",\"message\":\"server response serialization failed\"}}"
-            .to_vec()
+    let value = ErrorResponse {
+        error: PublicError { code, message },
+        partial: None,
+    };
+    let body = bounded_json_vec(&value, policy.limits().json_response_bytes()).unwrap_or_else(|_| {
+        br#"{"error":{"code":"serialization_failed","message":"server response serialization failed"}}"#.to_vec()
     });
     build_json_response(status, body, trust, policy)
 }
@@ -191,19 +209,23 @@ pub(crate) fn protocol_json_response(
         return invalid_public_model_response(error_body);
     };
     let policy = GatewayPolicy::default();
-    let mut body = Vec::new();
-    let message = match project(&model).and_then(|value| {
-        crate::protocol::bounded_json(value, &mut body, "response exceeded the JSON byte limit")
-    }) {
-        Ok(_) => return build_json_response(StatusCode::OK, body, None, &policy),
+    let message = match project(&model) {
+        Ok(value) => match bounded_json_vec(&value, policy.limits().json_response_bytes()) {
+            Ok(body) => return build_json_response(StatusCode::OK, body, None, &policy),
+            Err(JsonEncodingError::LimitExceeded { .. } | JsonEncodingError::NestingLimit) => {
+                "response exceeded the JSON byte limit"
+            }
+            Err(JsonEncodingError::Serialization(_)) => "response could not be encoded",
+        },
         Err(error) if error.kind() == ErrorKind::ResponseLimit => {
             "response exceeded the JSON byte limit"
         }
         Err(_) => "response could not be encoded",
     };
-    let status = StatusCode::BAD_GATEWAY;
-    let body = error_body(status, message).to_string().into_bytes();
-    build_json_response(status, body, None, &policy)
+    protocol_error_response(
+        StatusCode::BAD_GATEWAY,
+        error_body(StatusCode::BAD_GATEWAY, message),
+    )
 }
 
 #[cfg(any(
@@ -216,10 +238,27 @@ pub(crate) fn invalid_public_model_response(
     error_body: impl FnOnce(StatusCode, &'static str) -> serde_json::Value,
 ) -> Response<Body> {
     let status = StatusCode::BAD_REQUEST;
-    let body = error_body(status, "invalid public model ID")
-        .to_string()
-        .into_bytes();
-    build_json_response(status, body, None, &GatewayPolicy::default())
+    protocol_error_response(status, error_body(status, "invalid public model ID"))
+}
+
+#[cfg(any(
+    feature = "anthropic-sse",
+    feature = "gemini-sse",
+    feature = "openai-responses-sse",
+    feature = "openai-sse"
+))]
+fn protocol_error_response(status: StatusCode, value: serde_json::Value) -> Response {
+    let policy = GatewayPolicy::default();
+    match bounded_json_vec(&value, policy.limits().json_response_bytes()) {
+        Ok(body) => build_json_response(status, body, None, &policy),
+        Err(_) => error_response(
+            status,
+            "serialization_failed",
+            "server response serialization failed",
+            None,
+            &policy,
+        ),
+    }
 }
 
 fn event_response(
@@ -228,17 +267,17 @@ fn event_response(
     trust: Option<&ServerTrustContext>,
     policy: &GatewayPolicy,
 ) -> Response<Body> {
-    match serde_json::to_vec(&event) {
-        Ok(body) if body.len() <= policy.limits().json_response_bytes() => {
-            build_json_response(status, body, trust, policy)
+    match bounded_json_vec(&event, policy.limits().json_response_bytes()) {
+        Ok(body) => build_json_response(status, body, trust, policy),
+        Err(JsonEncodingError::LimitExceeded { .. } | JsonEncodingError::NestingLimit) => {
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "response_body_too_large",
+                "server response exceeded its configured byte limit",
+                trust,
+                policy,
+            )
         }
-        Ok(_) => error_response(
-            StatusCode::BAD_GATEWAY,
-            "response_body_too_large",
-            "server response exceeded its configured byte limit",
-            trust,
-            policy,
-        ),
         Err(_) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "response_serialization_failed",
@@ -258,6 +297,10 @@ fn projection_error_response(
         GatewayProjectionError::TrustRouteMismatch => (
             StatusCode::FORBIDDEN,
             "authenticated request is not authorized for this route",
+        ),
+        GatewayProjectionError::ResponseLimit(_) => (
+            StatusCode::BAD_GATEWAY,
+            "server response exceeded its configured byte limit",
         ),
         _ => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -288,22 +331,6 @@ fn insert_header(response: &mut Response<Body>, name: &'static str, value: &str)
         return;
     };
     response.headers_mut().insert(name, value);
-}
-
-fn run_terminal_status(terminal: &RunTerminal) -> StatusCode {
-    match terminal {
-        RunTerminal::Completed { .. } | RunTerminal::Stopped { .. } => StatusCode::OK,
-        RunTerminal::Suspended { .. } => StatusCode::ACCEPTED,
-        RunTerminal::BudgetExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
-        RunTerminal::TimedOut { .. } => StatusCode::GATEWAY_TIMEOUT,
-        RunTerminal::Indeterminate { .. } | RunTerminal::ResumeConflict { .. } => {
-            StatusCode::CONFLICT
-        }
-        RunTerminal::HistoryProjectionRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-        RunTerminal::Failed { .. } => StatusCode::BAD_GATEWAY,
-        RunTerminal::Cancelled { .. } => StatusCode::REQUEST_TIMEOUT,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
 }
 
 #[cfg(test)]

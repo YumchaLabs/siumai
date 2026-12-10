@@ -6,7 +6,7 @@ use siumai_core::{
 use siumai_runtime::tool::{
     ApprovalDecider, ApprovalDecisionFuture, ApprovalPolicyFingerprint, ApprovalRequest, ToolSet,
 };
-use siumai_runtime::{RunStream, RunTerminal, Runtime, StepOptions, ToolLoop, ToolOutcomePolicy};
+use siumai_runtime::{Agent, RunOutcome, RunStream, StepOptions, ToolOutcomePolicy};
 use thiserror::Error;
 
 use crate::ServerTrustContext;
@@ -65,7 +65,6 @@ impl ApprovalDecider for BoundApprovalDecider {
 /// enter the explicit tool-loop surface.
 #[derive(Clone)]
 pub struct ServerGateway {
-    runtime: Runtime,
     model: Arc<dyn LanguageModel>,
     step_options: StepOptions,
     local_tools: Option<LocalToolRoute>,
@@ -76,10 +75,8 @@ impl std::fmt::Debug for ServerGateway {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ServerGateway")
-            .field(
-                "target",
-                &siumai_runtime::ModelTarget::from_model(&self.model),
-            )
+            .field("descriptor", self.model.descriptor())
+            .field("route", &self.model.route_id())
             .field("local_tools_enabled", &self.local_tools.is_some())
             .field(
                 "local_tool_route",
@@ -92,7 +89,6 @@ impl std::fmt::Debug for ServerGateway {
 impl ServerGateway {
     pub fn new(model: Arc<dyn LanguageModel>) -> Self {
         Self {
-            runtime: Runtime::default(),
             model,
             step_options: StepOptions::default(),
             local_tools: None,
@@ -100,11 +96,7 @@ impl ServerGateway {
         }
     }
 
-    pub fn with_runtime(mut self, runtime: Runtime) -> Self {
-        self.runtime = runtime;
-        self
-    }
-
+    /// Set provider defaults for trusted runs. Single model calls use their supplied `CallOptions`.
     pub fn with_step_options(mut self, options: StepOptions) -> Self {
         self.step_options = options;
         self
@@ -147,14 +139,9 @@ impl ServerGateway {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageResponse, ServerGatewayError> {
-        let options = resolve_options(options)?;
-        self.runtime
-            .generate(
-                self.model.as_ref(),
-                request,
-                self.step_options.clone(),
-                options,
-            )
+        let options = self.prepare_single_call(&request, options)?;
+        self.model
+            .generate(request, options)
             .await
             .map_err(Into::into)
     }
@@ -165,33 +152,29 @@ impl ServerGateway {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageStream, ServerGatewayError> {
-        let options = resolve_options(options)?;
-        self.runtime
-            .stream(
-                self.model.as_ref(),
-                request,
-                self.step_options.clone(),
-                options,
-            )
+        let options = self.prepare_single_call(&request, options)?;
+        self.model
+            .stream(request, options)
             .await
             .map_err(Into::into)
     }
 
-    /// Run the shared runtime's explicit tool loop for an enabled route.
+    /// Run an enabled tool route to settlement, including a possible approval suspension.
     pub async fn run(
         &self,
         trust: &ServerTrustContext,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<RunTerminal, ServerGatewayError> {
+    ) -> Result<RunOutcome<String>, ServerGatewayError> {
         let options = resolve_options(options)?;
-        self.tool_loop(trust)?
-            .run(request, options)
+        self.trusted_agent(trust)?
+            .generate(request)
+            .call_options(options)
             .await
             .map_err(Into::into)
     }
 
-    /// Stream the shared runtime's explicit tool loop for an enabled route.
+    /// Stream a trusted run. [`RunStream::finish`] yields any pending approval suspension.
     pub async fn run_stream(
         &self,
         trust: &ServerTrustContext,
@@ -199,13 +182,31 @@ impl ServerGateway {
         options: CallOptions,
     ) -> Result<RunStream, ServerGatewayError> {
         let options = resolve_options(options)?;
-        self.tool_loop(trust)?
-            .stream(request, options)
+        self.trusted_agent(trust)?
+            .stream(request)
+            .call_options(options)
             .await
             .map_err(Into::into)
     }
 
-    fn tool_loop(&self, trust: &ServerTrustContext) -> Result<ToolLoop, ServerGatewayError> {
+    fn prepare_single_call(
+        &self,
+        request: &LanguageRequest,
+        options: CallOptions,
+    ) -> Result<CallOptions, ServerGatewayError> {
+        let options = resolve_options(options)?;
+        request.validate().map_err(|source| {
+            Error::invalid_input("invalid language request").with_source(source)
+        })?;
+        if options.tools_disabled() && !self.model.supports_tool_suppression() {
+            return Err(
+                Error::unsupported("selected model does not enforce tool suppression").into(),
+            );
+        }
+        Ok(options)
+    }
+
+    fn trusted_agent(&self, trust: &ServerTrustContext) -> Result<Agent, ServerGatewayError> {
         let route = self
             .local_tools
             .as_ref()
@@ -213,9 +214,17 @@ impl ServerGateway {
         if trust.route() != &route.route {
             return Err(ServerGatewayError::TrustRouteMismatch);
         }
-        if siumai_runtime::ModelTarget::from_model(&self.model)
-            .route()
-            .is_some_and(|model_route| model_route != &route.route)
+        let matches_route = |model: &dyn LanguageModel| {
+            model
+                .route_id()
+                .is_none_or(|model_route| model_route == &route.route)
+        };
+        if !matches_route(self.model.as_ref())
+            || self.model.fallback_plan().is_some_and(|plan| {
+                plan.candidates()
+                    .iter()
+                    .any(|model| !matches_route(model.as_ref()))
+            })
         {
             return Err(ServerGatewayError::ModelRouteMismatch);
         }
@@ -224,12 +233,12 @@ impl ServerGateway {
             trust: trust.clone(),
             inner: Arc::clone(&route.approvals),
         });
-        Ok(self
-            .runtime
-            .tool_loop(self.model.clone(), route.tools.clone())
-            .with_step_options(self.step_options.clone())
-            .with_approval_decider(approvals)
-            .with_outcome_policy(self.tool_outcome_policy))
+        Ok(Agent::builder(self.model.clone())
+            .tool_set(route.tools.clone())
+            .step_options(self.step_options.clone())
+            .approval_decider(approvals)
+            .tool_outcome_policy(self.tool_outcome_policy)
+            .build()?)
     }
 }
 
@@ -466,13 +475,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(terminal, RunTerminal::Completed { .. }));
-        let stream_options = model.stream_options.lock().unwrap();
-        assert_eq!(stream_options.len(), 1);
-        assert_eq!(stream_options[0].timeout(), None);
-        assert_eq!(stream_options[0].retry().maximum_attempts(), Some(2));
+        assert!(matches!(terminal, RunOutcome::Completed(_)));
+        let generate_options = model.generate_options.lock().unwrap();
+        assert_eq!(generate_options.len(), 2);
+        assert_eq!(generate_options[1].timeout(), None);
+        assert_eq!(generate_options[1].retry().maximum_attempts(), Some(2));
         assert!(
-            stream_options[0].deadline().unwrap() >= run_invoked_at + Duration::from_millis(925)
+            generate_options[1].deadline().unwrap() >= run_invoked_at + Duration::from_millis(925)
         );
     }
 
