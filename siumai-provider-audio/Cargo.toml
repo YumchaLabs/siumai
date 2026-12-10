@@ -1,0 +1,40 @@
+[package]
+name = "siumai-provider-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Native Deepgram and ElevenLabs audio providers for Siumai"
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/siumai-provider-audio"
+keywords = ["ai", "audio", "deepgram", "elevenlabs"]
+categories = ["api-bindings"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+deepgram = ["dep:siumai-core", "dep:siumai-transport", "dep:siumai-compat-core", "dep:async-trait", "dep:http", "dep:secrecy", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:url"]
+elevenlabs = ["dep:siumai-core", "dep:siumai-transport", "dep:siumai-compat-core", "dep:async-trait", "dep:http", "dep:jiff", "dep:secrecy", "dep:serde", "dep:serde_json", "dep:thiserror"]
+all-audio = ["deepgram", "elevenlabs"]
+
+[dependencies]
+siumai-core = { workspace = true, optional = true }
+siumai-transport = { workspace = true, optional = true }
+siumai-compat-core = { workspace = true, optional = true, features = ["support"] }
+async-trait = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+bytes.workspace = true
+mockito.workspace = true
+tokio.workspace = true
+wiremock.workspace = true

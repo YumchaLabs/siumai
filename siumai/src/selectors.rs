@@ -423,15 +423,15 @@ define_env_selector!(
     cohere,
     "cohere",
     COHERE_SLOT,
-    siumai_providers_compat::CohereProvider
+    siumai_provider_cohere::CohereProvider
 );
 
 // These providers expose other model families without a language selector.
 #[cfg(feature = "deepgram")]
-static DEEPGRAM_SLOT: RetryableSlot<siumai_providers_compat::DeepgramProvider> =
+static DEEPGRAM_SLOT: RetryableSlot<siumai_provider_audio::deepgram::DeepgramProvider> =
     RetryableSlot::new();
 #[cfg(feature = "elevenlabs")]
-static ELEVENLABS_SLOT: RetryableSlot<siumai_providers_compat::ElevenLabsProvider> =
+static ELEVENLABS_SLOT: RetryableSlot<siumai_provider_audio::elevenlabs::ElevenLabsProvider> =
     RetryableSlot::new();
 
 type FamilyResolver<M> = Box<dyn FnOnce(ModelId) -> Result<Arc<M>, Error> + Send>;
@@ -522,7 +522,7 @@ define_family_selectors! {
     /// Select an Alibaba Model Studio embedding model using `DASHSCOPE_API_KEY` and `DASHSCOPE_BASE_URL`.
     "alibaba", alibaba_embedding, ALIBABA_SLOT, siumai_providers_compat::AlibabaProvider;
     /// Select a Cohere embedding model using `COHERE_API_KEY`.
-    "cohere", cohere_embedding, COHERE_SLOT, siumai_providers_compat::CohereProvider;
+    "cohere", cohere_embedding, COHERE_SLOT, siumai_provider_cohere::CohereProvider;
 }
 
 define_family_selectors! {
@@ -563,9 +563,9 @@ define_family_selectors! {
     /// Select a Google Gemini speech model using the shared Gemini provider.
     "google", google_speech, GOOGLE_SLOT, siumai_provider_gemini::GeminiProvider;
     /// Select an ElevenLabs speech model using `ELEVENLABS_API_KEY`.
-    "elevenlabs", elevenlabs_speech, ELEVENLABS_SLOT, siumai_providers_compat::ElevenLabsProvider;
+    "elevenlabs", elevenlabs_speech, ELEVENLABS_SLOT, siumai_provider_audio::elevenlabs::ElevenLabsProvider;
     /// Select a Deepgram speech model using `DEEPGRAM_API_KEY`.
-    "deepgram", deepgram_speech, DEEPGRAM_SLOT, siumai_providers_compat::DeepgramProvider;
+    "deepgram", deepgram_speech, DEEPGRAM_SLOT, siumai_provider_audio::deepgram::DeepgramProvider;
     /// Select a Groq speech model using `GROQ_API_KEY`.
     "groq", groq_speech, GROQ_SLOT, siumai_providers_compat::GroqProvider;
     /// Select an xAI speech model using `XAI_API_KEY`.
@@ -588,9 +588,9 @@ define_family_selectors! {
     /// Select a Groq transcription model using `GROQ_API_KEY`.
     "groq", groq_transcription, GROQ_SLOT, siumai_providers_compat::GroqProvider;
     /// Select a Deepgram transcription model using `DEEPGRAM_API_KEY`.
-    "deepgram", deepgram_transcription, DEEPGRAM_SLOT, siumai_providers_compat::DeepgramProvider;
+    "deepgram", deepgram_transcription, DEEPGRAM_SLOT, siumai_provider_audio::deepgram::DeepgramProvider;
     /// Select an ElevenLabs transcription model using `ELEVENLABS_API_KEY`.
-    "elevenlabs", elevenlabs_transcription, ELEVENLABS_SLOT, siumai_providers_compat::ElevenLabsProvider;
+    "elevenlabs", elevenlabs_transcription, ELEVENLABS_SLOT, siumai_provider_audio::elevenlabs::ElevenLabsProvider;
     /// Select an xAI transcription model using `XAI_API_KEY`.
     "xai", xai_transcription, XAI_SLOT, siumai_providers_compat::XaiProvider;
 }
@@ -606,7 +606,7 @@ define_family_selectors! {
     /// unset for Rerank. The slot captures credentials on first successful initialization.
     "aws-bedrock", bedrock_rerank, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
     /// Select a Cohere rerank model using `COHERE_API_KEY`.
-    "cohere", cohere_rerank, COHERE_SLOT, siumai_providers_compat::CohereProvider;
+    "cohere", cohere_rerank, COHERE_SLOT, siumai_provider_cohere::CohereProvider;
 }
 
 /// Alias for [`google_embedding`] selecting a Google Gemini embedding model from the environment.

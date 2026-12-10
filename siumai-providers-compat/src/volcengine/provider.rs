@@ -7,11 +7,12 @@ use crate::internal::compat_delegate::{
     branded_credential, delegate_language_model, resolve_replay_domain,
     with_chat_and_responses_defaults,
 };
-use crate::internal::support::{native_claim, verification_date};
+use crate::internal::support::native_claim;
 use crate::openai_compatible::{
     CredentialSourceError, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
     OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider,
 };
+use siumai_compat_core::support::verification_date;
 use siumai_core::{
     ApiModeId, ApiStability, GenericSupportClaim, ImageModelProvider, InvalidId,
     LanguageModelProvider, Model, ModelCatalog, ModelFamily, ModelId, ModelLookupError,
@@ -81,7 +82,7 @@ pub struct VolcengineProvider {
 impl VolcengineProvider {
     /// Construct the default provider using `ARK_API_KEY`.
     pub fn from_env() -> Result<Self, VolcengineConfigError> {
-        let key = crate::internal::env::nonblank("ARK_API_KEY")
+        let key = siumai_compat_core::env::nonblank("ARK_API_KEY")
             .ok_or(VolcengineConfigError::MissingApiKey)?;
         Self::from_api_key(key)
     }

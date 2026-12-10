@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use siumai_compat_core::openai_compatible::extension::v2::{execute_direct, execute_sse};
 use siumai_core::stream::established_stream;
 use siumai_core::{
     CallOptions, Error, ErrorKind, LanguageModel, LanguageRequest, LanguageResponse,
@@ -16,7 +17,6 @@ use siumai_protocol_openai::chat_completions::{
 use siumai_protocol_openai::responses::{
     RequestEncodingOptions, encode_request_with_options_and_resolver as encode_request_with_options,
 };
-use siumai_providers_compat::openai_compatible::extension::v2::{execute_direct, execute_sse};
 
 use super::annotations::OpenAiAnnotationResolver;
 use super::catalog::{GPT_6_2_ASTRA, GPT_6_2_SOL};

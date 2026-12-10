@@ -1025,6 +1025,42 @@ mod mistral {
     }
 
     #[tokio::test]
+    async fn multipart_transcription_error_preserves_param_and_retry_after() {
+        let server = MockServer::start().await;
+        post(
+            "/v1/audio/transcriptions",
+            "authorization",
+            &format!("Bearer {KEY}"),
+        )
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT")
+                .set_body_json(json!({"error": {
+                    "code": "rate_limit_exceeded",
+                    "type": "rate_limit_error",
+                    "param": "file"
+                }})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        let model = provider(&server)
+            .transcription_model("future-voxtral")
+            .unwrap();
+        let input = TranscriptionRequest::new(b"fixture".to_vec(), "audio/wav").unwrap();
+        let error = model
+            .transcribe(input, CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::RateLimited);
+        let diagnostics = error.diagnostics().unwrap();
+        assert_eq!(diagnostics.provider_param(), Some("file"));
+        assert_eq!(diagnostics.provider_type(), Some("rate_limit_error"));
+        assert_eq!(diagnostics.provider_code(), Some("rate_limit_exceeded"));
+        assert_eq!(diagnostics.retry_after(), Some(std::time::Duration::ZERO));
+    }
+
+    #[tokio::test]
     async fn transcription_accepts_explicit_language_and_preserves_mime_parameters() {
         let server = MockServer::start().await;
         post(

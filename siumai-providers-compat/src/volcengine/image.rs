@@ -15,8 +15,9 @@ use siumai_core::{
 };
 use siumai_transport::{ReplaySafety, RequestBody};
 
-use crate::internal::media::{contextualize, decode_base64, is_trimmed_text};
+use crate::internal::media::{decode_base64, is_trimmed_text};
 use crate::volcengine::native::{SharedArkNativeRuntime, execute_json, target};
+use siumai_compat_core::media::contextualize;
 
 pub const ARK_IMAGE_API_MODE: &str = "images-generations";
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -483,7 +484,7 @@ impl ArkImageModel {
     }
 }
 
-crate::internal::media::impl_model_descriptor!(ArkImageModel);
+siumai_compat_core::media::impl_model_descriptor!(ArkImageModel);
 
 #[async_trait]
 impl ImageModel for ArkImageModel {

@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures_util::{Stream, StreamExt};
+use siumai_compat_core::openai_compatible::extension::v2::SseStream;
 use siumai_core::stream::established_stream;
 use siumai_core::{
     Cancellation, Error, ErrorKind, LanguageResponse, LanguageStream, LanguageStreamEvent,
@@ -13,7 +14,6 @@ use siumai_core::{
 use siumai_protocol_openai::responses::{
     ResponseWire, ResponsesReplayStatus, ResponsesStreamEvent,
 };
-use siumai_providers_compat::openai_compatible::extension::v2::SseStream;
 
 /// A native OpenAI Responses result paired with its portable projection.
 pub struct OpenAiResponsesResponse {

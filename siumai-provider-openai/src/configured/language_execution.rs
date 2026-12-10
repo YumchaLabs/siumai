@@ -3,6 +3,10 @@
 use std::sync::Arc;
 
 use serde_json::Value;
+use siumai_compat_core::openai_compatible::extension::v2::{
+    DirectDecoder, DirectResponse, ExecutionContext, PreparedCall, PreparedJsonBody,
+    SseStreamDecoder, StreamResponseContext,
+};
 use siumai_core::{
     Error, ErrorContext, ErrorKind, LanguageResponse, LanguageStreamDecoder, LanguageStreamEvent,
     Model, ModelId, ModelOperation, ProviderScope, StreamTerminal,
@@ -13,10 +17,6 @@ use siumai_protocol_openai::chat_completions::{
 use siumai_protocol_openai::responses::{
     ResponsesStreamDecoder, ResponsesWireDialect, decode_response as decode_responses_response,
     decode_response_resource,
-};
-use siumai_providers_compat::openai_compatible::extension::v2::{
-    DirectDecoder, DirectResponse, ExecutionContext, PreparedCall, PreparedJsonBody,
-    SseStreamDecoder, StreamResponseContext,
 };
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestBuildError, RequestTarget};
 

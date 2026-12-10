@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
 use jiff::civil::Date;
+use siumai_compat_core::anthropic_compatible::{
+    AnthropicCompatibleConfigError, AnthropicCompatibleProfile,
+};
 use siumai_core::{
     ApiModeId, ApiStability, CatalogError, InvalidId, ModelCatalog, ModelFamily, ModelId,
     ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError,
@@ -8,9 +11,6 @@ use siumai_core::{
     SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim,
 };
 use siumai_protocol_anthropic::messages::{API_MODE_ID, MessagesAnnotationResolver, PROTOCOL_ID};
-use siumai_providers_compat::anthropic_compatible::{
-    AnthropicCompatibleConfigError, AnthropicCompatibleProfile,
-};
 use siumai_transport::EndpointConfig;
 use thiserror::Error;
 

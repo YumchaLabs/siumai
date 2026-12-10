@@ -12,11 +12,9 @@ use siumai_transport::{
 };
 
 use super::files::XaiFileId;
-use crate::internal::http::decode_json;
-use crate::internal::media::{
-    execute, is_https_without_credentials, post_json, status_error_kind, status_response_error,
-    validate_ascii_id, validate_text,
-};
+use crate::internal::media::{is_https_without_credentials, validate_ascii_id, validate_text};
+use siumai_compat_core::http::decode_json;
+use siumai_compat_core::media::{execute, post_json, status_error_kind, status_response_error};
 
 pub const VIDEO_SOURCE: &str =
     "https://docs.grok.com/developers/model-capabilities/video/generation";

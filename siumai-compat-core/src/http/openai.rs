@@ -1,0 +1,140 @@
+//! HTTP rejection handling for calls using OpenAI-family error envelopes.
+
+use siumai_core::{Error, PublicDiagnosticText, ResponseDiagnostics};
+use siumai_protocol_openai::openai_error::{classify_http_error, decode_error_metadata};
+use siumai_transport::{TransportResponse, TransportStreamResponse};
+
+use super::{CapturedResponse, diagnostic_header, public_provider_identifier, status_diagnostics};
+
+/// Decode and classify a rejected buffered OpenAI-family response.
+pub fn response_error(response: TransportResponse, message: &'static str) -> Error {
+    let response = CapturedResponse::from_response(response);
+    let diagnostics = response.diagnostics();
+    decode(response, message, diagnostics, public_provider_identifier)
+}
+
+/// Decode and classify a rejected stream setup response.
+pub async fn stream_response_error(
+    response: TransportStreamResponse,
+    message: &'static str,
+) -> Error {
+    match CapturedResponse::from_stream(response).await {
+        Ok(response) => {
+            let diagnostics = response.diagnostics();
+            decode(response, message, diagnostics, public_provider_identifier)
+        }
+        Err(error) => error,
+    }
+}
+
+/// Decode a compatible resource's rejected response using bounded public metadata.
+pub fn resource_error(response: TransportResponse, message: &'static str) -> Error {
+    let response = CapturedResponse::from_response(response);
+    let headers = response.headers();
+    let mut diagnostics = status_diagnostics(response.status(), headers);
+    if let Some(request_id) = diagnostic_header(headers, "x-request-id")
+        .or_else(|| diagnostic_header(headers, "request-id"))
+    {
+        diagnostics = diagnostics.with_request_id(request_id);
+    }
+    decode(response, message, diagnostics, |value| {
+        PublicDiagnosticText::new(value).ok()
+    })
+}
+
+fn decode(
+    response: CapturedResponse,
+    message: &'static str,
+    mut diagnostics: ResponseDiagnostics,
+    public: fn(&str) -> Option<PublicDiagnosticText>,
+) -> Error {
+    let metadata = decode_error_metadata(response.body());
+    let code = metadata
+        .as_ref()
+        .and_then(|value| value.code())
+        .and_then(public);
+    let error_type = metadata
+        .as_ref()
+        .and_then(|value| value.error_type())
+        .and_then(public);
+    let param = metadata
+        .as_ref()
+        .and_then(|value| value.param())
+        .and_then(|value| PublicDiagnosticText::new(value).ok());
+    let kind = classify_http_error(
+        response.status().as_u16(),
+        code.as_ref().map(PublicDiagnosticText::as_str),
+        error_type.as_ref().map(PublicDiagnosticText::as_str),
+    );
+    if let Some(code) = code {
+        diagnostics = diagnostics.with_provider_code(code);
+    }
+    if let Some(error_type) = error_type {
+        diagnostics = diagnostics.with_provider_type(error_type);
+    }
+    if let Some(param) = param {
+        diagnostics = diagnostics.with_provider_param(param);
+    }
+    response.into_error(kind, message, diagnostics)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use http::Method;
+    use serde_json::json;
+    use siumai_core::{CallOptions, ErrorKind};
+    use siumai_transport::{EndpointConfig, ProviderTransport, RequestPlan, RequestTarget};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn http_error_preserves_metadata_and_both_retry_after_formats() {
+        let server = MockServer::start().await;
+        let transport =
+            ProviderTransport::builder(EndpointConfig::local_explicit(server.uri()).unwrap())
+                .build()
+                .unwrap();
+        let retry_at = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(60));
+        for (target, retry_after) in [("seconds", "7"), ("date", retry_at.as_str())] {
+            Mock::given(method("GET"))
+                .and(path(format!("/{target}")))
+                .respond_with(
+                    ResponseTemplate::new(429)
+                        .insert_header("retry-after", retry_after)
+                        .set_body_json(json!({"error": {
+                            "code": "rate_limit_exceeded",
+                            "type": "rate_limit_error",
+                            "param": "messages[0].content",
+                            "message": "private response details"
+                        }})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let plan = RequestPlan::new(Method::GET, RequestTarget::new(target).unwrap());
+            let response = transport
+                .execute(plan, CallOptions::default().without_retry())
+                .await
+                .unwrap();
+            let error = response_error(response, "provider rejected the request");
+            let diagnostics = error.diagnostics().unwrap();
+            assert_eq!(error.kind(), ErrorKind::RateLimited);
+            assert_eq!(diagnostics.status(), Some(429));
+            assert_eq!(diagnostics.provider_code(), Some("rate_limit_exceeded"));
+            assert_eq!(diagnostics.provider_type(), Some("rate_limit_error"));
+            assert_eq!(diagnostics.provider_param(), Some("messages[0].content"));
+            let delay = diagnostics.retry_after().unwrap();
+            if target == "seconds" {
+                assert_eq!(delay, Duration::from_secs(7));
+            } else {
+                assert!((Duration::ZERO..=Duration::from_secs(60)).contains(&delay));
+                assert!(delay > Duration::ZERO);
+            }
+            assert!(!format!("{error:?}").contains("private response details"));
+        }
+    }
+}

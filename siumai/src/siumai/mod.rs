@@ -700,8 +700,8 @@ impl_vendor_from_env!(
 impl_vendor_from_env!(
     "cohere",
     cohere_from_env,
-    siumai_providers_compat::CohereProvider,
-    siumai_providers_compat::CohereConfigError
+    siumai_provider_cohere::CohereProvider,
+    siumai_provider_cohere::CohereConfigError
 );
 
 #[cfg(feature = "cohere")]
@@ -711,13 +711,13 @@ impl SiumaiBuilder {
         self,
         api_key: impl Into<String>,
     ) -> SiumaiProviderBuilder<
-        siumai_providers_compat::CohereProviderBuilder,
-        siumai_providers_compat::CohereProvider,
-        siumai_providers_compat::CohereConfigError,
+        siumai_provider_cohere::CohereProviderBuilder,
+        siumai_provider_cohere::CohereProvider,
+        siumai_provider_cohere::CohereConfigError,
     > {
         SiumaiProviderBuilder::new(
-            siumai_providers_compat::CohereProvider::builder(api_key),
-            siumai_providers_compat::CohereProviderBuilder::build,
+            siumai_provider_cohere::CohereProvider::builder(api_key),
+            siumai_provider_cohere::CohereProviderBuilder::build,
         )
     }
 }
@@ -725,12 +725,12 @@ impl SiumaiBuilder {
 impl_vendor_from_env!(
     "deepgram",
     deepgram_from_env,
-    siumai_providers_compat::DeepgramProvider,
-    siumai_providers_compat::DeepgramConfigError
+    siumai_provider_audio::deepgram::DeepgramProvider,
+    siumai_provider_audio::deepgram::DeepgramConfigError
 );
 impl_vendor_from_env!(
     "elevenlabs",
     elevenlabs_from_env,
-    siumai_providers_compat::ElevenLabsProvider,
-    siumai_providers_compat::ElevenLabsConfigError
+    siumai_provider_audio::elevenlabs::ElevenLabsProvider,
+    siumai_provider_audio::elevenlabs::ElevenLabsConfigError
 );

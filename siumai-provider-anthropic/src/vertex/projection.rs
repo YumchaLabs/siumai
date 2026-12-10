@@ -1,9 +1,9 @@
 use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
-use siumai_core::{Error, ErrorKind};
-use siumai_providers_compat::anthropic_compatible::{
+use siumai_compat_core::anthropic_compatible::{
     MessagesRequestProjection, MessagesRequestProjectionContext, ProjectedMessagesRequest,
 };
+use siumai_core::{Error, ErrorKind};
 use siumai_transport::RequestHeaders;
 
 use super::request_policy::{validate_model_options, validate_speed};

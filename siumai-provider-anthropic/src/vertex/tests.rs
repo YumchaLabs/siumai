@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use siumai_compat_core::anthropic_compatible::{MessagesCallOptions, MessagesRequestPolicy};
 use siumai_core::{
     CallOptions, ContentAnnotationTarget, ContentPart, Error, ErrorKind, LanguageModel,
     LanguageRequest, LanguageStreamEvent, MediaData, MediaPart, Message, MessagePart, MessageRole,
@@ -14,7 +15,6 @@ use siumai_protocol_anthropic::messages::{
     API_MODE_ID, MessagesRequestOptions, OutputEffort, ServerFallback, ServerFallbacks,
     ThinkingConfig, encode_request_with_resolver,
 };
-use siumai_providers_compat::anthropic_compatible::{MessagesCallOptions, MessagesRequestPolicy};
 use siumai_transport::{
     EndpointConfig, NoAuth, OfficialOrigin, ProviderHttpTransportSettings, TransportLimits,
 };

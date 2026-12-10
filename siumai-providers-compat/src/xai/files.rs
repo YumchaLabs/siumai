@@ -11,11 +11,11 @@ use siumai_transport::{
     RequestTarget, TransportResponse,
 };
 
-use crate::internal::http::decode_json;
-use crate::internal::media::{
+use crate::internal::media::{validate_ascii_id, validate_text};
+use siumai_compat_core::http::decode_json;
+use siumai_compat_core::media::{
     accept_headers, execute, multipart_content_type, multipart_text, post_multipart,
     response_media_type, response_request_id, status_error_kind, status_response_error,
-    validate_ascii_id, validate_text,
 };
 
 pub const FILES_SOURCE: &str = "https://docs.x.ai/developers/files/managing-files";

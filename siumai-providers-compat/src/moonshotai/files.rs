@@ -14,11 +14,10 @@ use siumai_transport::{
     RequestTarget, TransportResponse,
 };
 
-use crate::internal::http::{decode_json, request_plan};
-use crate::internal::media::{
-    accept_headers, execute, is_trimmed_text, multipart_content_type, multipart_text,
-    openai_resource_error, validate_resource_id,
-};
+use crate::internal::media::{is_trimmed_text, validate_resource_id};
+use siumai_compat_core::http::openai::resource_error as openai_resource_error;
+use siumai_compat_core::http::{decode_json, request_plan};
+use siumai_compat_core::media::{accept_headers, execute, multipart_content_type, multipart_text};
 
 const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
 const MAX_FILE_NAME_BYTES: usize = 1_024;

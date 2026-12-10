@@ -148,7 +148,7 @@ impl AlibabaProvider {
     /// on the same origin under `/api/v1`. Set `DASHSCOPE_NATIVE_BASE_URL` to supply an explicit
     /// HTTPS native base for this provider, including when the language endpoint is custom.
     pub fn from_env() -> Result<Self, AlibabaConfigError> {
-        Self::from_env_lookup(crate::internal::env::nonblank)
+        Self::from_env_lookup(siumai_compat_core::env::nonblank)
     }
 
     fn from_env_lookup(
@@ -1025,7 +1025,7 @@ mod tests {
                 format!("{origin}/api/v1")
             );
             assert!(matches!(embedding.policy(), EndpointPolicy::Official(_)));
-            let configured_language = provider.language.as_ref().unwrap().profile().endpoint();
+            let configured_language = provider.language.as_ref().unwrap().transport().endpoint();
             assert_eq!(configured_language.expose_base_url().as_str(), language);
         }
     }

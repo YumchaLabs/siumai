@@ -17,9 +17,9 @@ use siumai_core::{
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestBuildError};
 
 use crate::alibaba::native_error::{self, response_request_id};
-use crate::internal::http::decode_json;
-use crate::internal::media::{accept_headers, contextualize, execute, post_json};
-use crate::internal::support::{active_models, protocol_evidence, verified_profile};
+use siumai_compat_core::http::decode_json;
+use siumai_compat_core::media::{accept_headers, contextualize, execute, post_json};
+use siumai_compat_core::support::{active_models, protocol_evidence, verified_profile};
 
 pub const LEGACY_SINGAPORE_EMBEDDING_BASE_URL: &str = "https://dashscope-intl.aliyuncs.com/api/v1";
 pub const EMBEDDING_SOURCE: &str =
@@ -220,7 +220,7 @@ impl AlibabaEmbeddingModel {
     }
 }
 
-crate::internal::media::impl_model_descriptor!(AlibabaEmbeddingModel);
+siumai_compat_core::media::impl_model_descriptor!(AlibabaEmbeddingModel);
 
 #[async_trait]
 impl EmbeddingModel for AlibabaEmbeddingModel {

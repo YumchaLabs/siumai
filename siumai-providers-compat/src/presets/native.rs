@@ -6,9 +6,8 @@ use http::{
 };
 use siumai_core::{
     ApiModeId, CallOptions, Error, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
-    ProtocolId, ProviderOptionSelection, ProviderScope, SensitiveResponse, TranscriptionRequest,
+    ProtocolId, ProviderOptionSelection, ProviderScope, TranscriptionRequest,
 };
-use siumai_protocol_openai::openai_error::{classify_http_error, decode_error_metadata};
 use siumai_transport::{
     MultipartPart, ProviderTransport, ReplaySafety, RequestBody, RequestBuildError, RequestHeaders,
     RequestPlan, RequestTarget, ResponseHeaders, TransportResponse,
@@ -18,10 +17,7 @@ use crate::OpenAiCompatibleProvider;
 use crate::extension::v2::{
     DirectDecoder, DirectResponse, ExecutionContext, PreparedCall, PreparedJsonBody, execute_direct,
 };
-use crate::internal::http::language::{
-    CapturedResponse, model_error_context, public_provider_identifier,
-};
-use crate::internal::http::raw_response_headers;
+use siumai_compat_core::http::{model_error_context, openai};
 
 const INVALID_REQUEST: &str = "preset model request violates the transport contract";
 const REJECTED_REQUEST: &str = "provider rejected the preset model request";
@@ -48,12 +44,12 @@ impl NativeModel {
         family: ModelFamily,
     ) -> Self {
         Self {
-            transport: provider.runtime.transport.clone(),
+            transport: provider.transport().clone(),
             descriptor: ModelDescriptor::from_scope(
                 scope.clone(),
                 model,
                 family,
-                provider.runtime.instance_id.clone(),
+                provider.instance_id().clone(),
             ),
         }
     }
@@ -149,39 +145,7 @@ impl NativeModel {
         if response.status().is_success() {
             return Ok(response);
         }
-        let CapturedResponse {
-            status,
-            headers,
-            body,
-            truncated,
-        } = CapturedResponse::from_response(response);
-        let metadata = decode_error_metadata(&body);
-        let code = metadata
-            .as_ref()
-            .and_then(|item| item.code())
-            .and_then(public_provider_identifier);
-        let kind = metadata
-            .as_ref()
-            .and_then(|item| item.error_type())
-            .and_then(public_provider_identifier);
-        let mut diagnostics = headers
-            .diagnostics()
-            .with_status(status.as_u16())
-            .with_body_truncated(truncated);
-        let error_kind = classify_http_error(
-            status.as_u16(),
-            code.as_ref().map(|code| code.as_str()),
-            kind.as_ref().map(|kind| kind.as_str()),
-        );
-        if let Some(code) = code {
-            diagnostics = diagnostics.with_provider_code(code);
-        }
-        if let Some(kind) = kind {
-            diagnostics = diagnostics.with_provider_type(kind);
-        }
-        Err(Error::new(error_kind, REJECTED_REQUEST)
-            .with_diagnostics(diagnostics)
-            .with_sensitive_response(SensitiveResponse::new(raw_response_headers(&headers), body)))
+        Err(openai::response_error(response, REJECTED_REQUEST))
     }
 }
 

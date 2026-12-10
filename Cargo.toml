@@ -4,6 +4,7 @@ members = [
     "siumai",
     "siumai-core",
     "siumai-transport",
+    "siumai-compat-core",
     "siumai-protocol-openai",
     "siumai-protocol-anthropic",
     "siumai-protocol-gemini",
@@ -11,6 +12,8 @@ members = [
     "siumai-provider-anthropic",
     "siumai-provider-bedrock",
     "siumai-provider-gemini",
+    "siumai-provider-cohere",
+    "siumai-provider-audio",
     "siumai-providers-compat",
     "siumai-registry",
     "siumai-runtime",
@@ -73,6 +76,7 @@ infer = "0.22"
 # Workspace crates
 siumai-core = { version = "0.12.0", path = "siumai-core", default-features = false }
 siumai-transport = { version = "0.12.0", path = "siumai-transport", default-features = false }
+siumai-compat-core = { version = "0.12.0", path = "siumai-compat-core", default-features = false }
 siumai-protocol-openai = { version = "0.12.0", path = "siumai-protocol-openai", default-features = false }
 siumai-protocol-anthropic = { version = "0.12.0", path = "siumai-protocol-anthropic", default-features = false }
 siumai-protocol-gemini = { version = "0.12.0", path = "siumai-protocol-gemini", default-features = false }
@@ -80,6 +84,8 @@ siumai-provider-openai = { version = "0.12.0", path = "siumai-provider-openai", 
 siumai-provider-anthropic = { version = "0.12.0", path = "siumai-provider-anthropic", default-features = false }
 siumai-provider-bedrock = { version = "0.12.0", path = "siumai-provider-bedrock", default-features = false }
 siumai-provider-gemini = { version = "0.12.0", path = "siumai-provider-gemini", default-features = false }
+siumai-provider-cohere = { version = "0.12.0", path = "siumai-provider-cohere", default-features = false }
+siumai-provider-audio = { version = "0.12.0", path = "siumai-provider-audio", default-features = false }
 siumai-providers-compat = { version = "0.12.0", path = "siumai-providers-compat", default-features = false }
 siumai-registry = { version = "0.12.0", path = "siumai-registry", default-features = false }
 siumai-runtime = { version = "0.12.0", path = "siumai-runtime", default-features = false }

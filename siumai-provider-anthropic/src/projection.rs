@@ -1,12 +1,12 @@
 use http::header::HeaderValue;
 use serde_json::Value;
+use siumai_compat_core::anthropic_compatible::{
+    MessagesRequestProjection, MessagesRequestProjectionContext, NativeMessagesRequestProjection,
+    ProjectedMessagesRequest,
+};
 use siumai_core::{CallOptions, Error, Model};
 use siumai_protocol_anthropic::messages::{
     OutputEffort, ThinkingConfig, validate_compaction_request,
-};
-use siumai_providers_compat::anthropic_compatible::{
-    MessagesRequestProjection, MessagesRequestProjectionContext, NativeMessagesRequestProjection,
-    ProjectedMessagesRequest,
 };
 
 use crate::request_policy::{

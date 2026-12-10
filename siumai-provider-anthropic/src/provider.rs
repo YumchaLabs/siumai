@@ -5,6 +5,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jiff::civil::Date;
 use rand::{TryRng, rngs::SysRng};
+use siumai_compat_core::anthropic_compatible::{
+    AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProfile,
+    AnthropicCompatibleProvider,
+};
 use siumai_core::{
     ApiStability, CallOptions, Error, InvalidId, LanguageModel, LanguageModelProvider,
     LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelId,
@@ -13,10 +17,6 @@ use siumai_core::{
     ProviderOptionError, ProviderRegistration, ProviderSupportManifest, ReplayDomain,
     ReplayDomainId, SupportManifestError, TypedProviderOptions, VerificationDate, VerifiedFidelity,
     VerifiedNativeSupportClaim,
-};
-use siumai_providers_compat::anthropic_compatible::{
-    AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProfile,
-    AnthropicCompatibleProvider,
 };
 use siumai_transport::{
     AuthApplier, EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,

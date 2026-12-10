@@ -7,12 +7,12 @@ use crate::internal::compat_delegate::{
     branded_credential, delegate_language_model, resolve_replay_domain,
     with_chat_and_responses_defaults,
 };
-use crate::internal::media::MediaRuntime;
 use crate::internal::support::{MediaProfile, media_scope, native_claim};
 use crate::openai_compatible::{
     CredentialSourceError, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
     OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider,
 };
+use siumai_compat_core::media::MediaRuntime;
 use siumai_core::{
     ApiStability, CatalogError, ImageModel, ImageModelProvider, InvalidId, LanguageModelProvider,
     Model, ModelId, ModelLookupError, ModelOperation, NativeSurfaceKind, ProfileError, Provider,
@@ -83,8 +83,8 @@ pub struct XaiProvider {
 impl XaiProvider {
     /// Construct the default provider using `XAI_API_KEY`.
     pub fn from_env() -> Result<Self, XaiConfigError> {
-        let key =
-            crate::internal::env::nonblank("XAI_API_KEY").ok_or(XaiConfigError::MissingApiKey)?;
+        let key = siumai_compat_core::env::nonblank("XAI_API_KEY")
+            .ok_or(XaiConfigError::MissingApiKey)?;
         Self::builder(XaiCredential::api_key(key)).build()
     }
 

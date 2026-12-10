@@ -120,7 +120,7 @@ impl MinimaxImageModel {
     }
 }
 
-crate::internal::media::impl_model_descriptor!(MinimaxImageModel);
+siumai_compat_core::media::impl_model_descriptor!(MinimaxImageModel);
 
 #[async_trait]
 impl ImageModel for MinimaxImageModel {
@@ -274,7 +274,7 @@ impl MinimaxSpeechModel {
     }
 }
 
-crate::internal::media::impl_model_descriptor!(MinimaxSpeechModel);
+siumai_compat_core::media::impl_model_descriptor!(MinimaxSpeechModel);
 
 #[async_trait]
 impl SpeechModel for MinimaxSpeechModel {

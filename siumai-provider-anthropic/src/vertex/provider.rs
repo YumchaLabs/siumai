@@ -2,15 +2,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use siumai_compat_core::anthropic_compatible::{
+    AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProfile,
+    AnthropicCompatibleProvider,
+};
 use siumai_core::{
     CallOptions, Error, LanguageModel, LanguageModelProvider, LanguageRequest, LanguageResponse,
     LanguageStream, Model, ModelDescriptor, ModelId, ModelLookupError, Provider,
     ProviderInstanceId, ProviderOptionError, ProviderRegistration, ReplayDomain,
     TypedProviderOptions,
-};
-use siumai_providers_compat::anthropic_compatible::{
-    AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProfile,
-    AnthropicCompatibleProvider,
 };
 use siumai_transport::{AuthApplier, EndpointConfig, ProviderHttpTransportSettings};
 use thiserror::Error as ThisError;

@@ -8,8 +8,9 @@ use serde::de::DeserializeOwned;
 use siumai_core::{CallOptions, Error, ErrorKind, ProviderInstanceId, ResponseDiagnostics};
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestBody, RequestTarget};
 
-use crate::internal::http::{decode_json, request_plan};
-use crate::internal::media::{accept_headers, capture_response, execute, openai_resource_error};
+use siumai_compat_core::http::openai::resource_error as openai_resource_error;
+use siumai_compat_core::http::{decode_json, request_plan};
+use siumai_compat_core::media::{accept_headers, capture_response, execute};
 
 #[derive(Clone)]
 pub(crate) struct ArkNativeRuntime {

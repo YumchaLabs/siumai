@@ -9,11 +9,11 @@ use siumai_transport::{
     ProviderTransport, ReplaySafety, RequestBody, RequestTarget, TransportResponse,
 };
 
-use crate::internal::http::{
+use siumai_compat_core::http::{
     decode_json, diagnostic_header, request_plan, retry_delay, sensitive_response,
 };
 
-use crate::internal::media::{accept_headers, execute};
+use siumai_compat_core::media::{accept_headers, execute};
 
 use super::validation::{invalid_input, protocol_error};
 

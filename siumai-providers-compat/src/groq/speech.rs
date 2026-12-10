@@ -11,7 +11,7 @@ use siumai_core::{
 };
 use siumai_transport::{ReplaySafety, RequestBuildError, RequestPlan};
 
-use crate::internal::media::{
+use siumai_compat_core::media::{
     MediaRuntime, accept_headers, buffered_speech_response, contextualize, execute, post_json,
     response_request_id, status_error_kind, status_response_error,
 };
@@ -82,7 +82,7 @@ impl GroqSpeechModel {
     }
 }
 
-crate::internal::media::impl_model_descriptor!(GroqSpeechModel);
+siumai_compat_core::media::impl_model_descriptor!(GroqSpeechModel);
 
 #[async_trait]
 impl SpeechModel for GroqSpeechModel {

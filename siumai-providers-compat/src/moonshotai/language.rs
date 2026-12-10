@@ -18,12 +18,12 @@ use siumai_transport::EndpointConfig;
 use crate::internal::language_codec::{
     AssistantPrefill, chat_call, invalid, media_parts, parse_options,
 };
-use crate::internal::support::{
-    language_model_profile, protocol_evidence, scope as support_scope,
-    verified_profile as build_verified_profile,
-};
+use crate::internal::support::language_model_profile;
 use crate::openai_compatible::OpenAiCompatibleProfile;
 use crate::openai_compatible::extension::v1::{ChatCodecPolicy, PreparedChatCall};
+use siumai_compat_core::support::{
+    protocol_evidence, scope as support_scope, verified_profile as build_verified_profile,
+};
 
 use super::provider::MoonshotConfigError;
 

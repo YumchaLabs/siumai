@@ -18,11 +18,12 @@ use siumai_transport::{
 };
 
 use super::models;
-use crate::internal::http::decode_json;
-use crate::internal::media::{
+use crate::internal::media::{decode_base64, validate_text};
+use siumai_compat_core::http::decode_json;
+use siumai_compat_core::media::{
     MediaRuntime, accept_headers, audio_file_part, buffered_speech_response, contextualize,
-    decode_base64, execute, extended_status_error_kind, multipart_text, post_json, post_multipart,
-    response_request_id, status_response_error, validate_text,
+    execute, extended_status_error_kind, multipart_text, post_json, post_multipart,
+    response_request_id, status_response_error,
 };
 
 pub const IMAGE_PROTOCOL_ID: &str = "xai-images";
@@ -93,7 +94,7 @@ impl XaiImageModel {
     }
 }
 
-crate::internal::media::impl_model_descriptor!(XaiImageModel);
+siumai_compat_core::media::impl_model_descriptor!(XaiImageModel);
 
 #[async_trait]
 impl ImageModel for XaiImageModel {
@@ -191,7 +192,7 @@ impl XaiSpeechModel {
     }
 }
 
-crate::internal::media::impl_model_descriptor!(XaiSpeechModel);
+siumai_compat_core::media::impl_model_descriptor!(XaiSpeechModel);
 
 #[async_trait]
 impl SpeechModel for XaiSpeechModel {
@@ -285,12 +286,12 @@ impl XaiTranscriptionModel {
     }
 }
 
-crate::internal::media::impl_model_descriptor!(XaiTranscriptionModel);
+siumai_compat_core::media::impl_model_descriptor!(XaiTranscriptionModel);
 
 #[async_trait]
 impl TranscriptionModel for XaiTranscriptionModel {
     fn limits(&self) -> TranscriptionLimits {
-        crate::internal::media::transcription_limits(&self.runtime.transport)
+        siumai_compat_core::media::transcription_limits(&self.runtime.transport)
     }
 
     async fn transcribe(

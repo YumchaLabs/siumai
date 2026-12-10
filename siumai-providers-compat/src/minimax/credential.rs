@@ -7,7 +7,7 @@ use siumai_core::ErrorKind;
 use siumai_transport::{AuthApplier, NoAuth};
 use thiserror::Error as ThisError;
 
-use crate::internal::auth::{HeaderAuth, MAX_CREDENTIAL_BYTES};
+use siumai_compat_core::auth::{HeaderAuth, MAX_CREDENTIAL_BYTES};
 
 const BEARER_HEADER: HeaderAuth = HeaderAuth {
     name: AUTHORIZATION,

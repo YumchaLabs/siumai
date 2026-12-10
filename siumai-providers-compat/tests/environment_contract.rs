@@ -6,10 +6,10 @@ use std::process::Command;
 use siumai_core::LanguageModel;
 use siumai_providers_compat::{
     AlibabaProvider, AzureOpenAiProvider, AzureOpenAiProviderBuilder, CerebrasProvider,
-    CohereProvider, DeepSeekProvider, DeepgramProvider, ElevenLabsProvider, FireworksProvider,
-    GroqProvider, MinimaxProvider, MistralProvider, MoonshotProvider, OllamaProvider,
-    OllamaProviderBuilder, OpenRouterProvider, OpenRouterProviderBuilder, PerplexityProvider,
-    TogetherProvider, VolcengineProvider, XaiProvider,
+    DeepSeekProvider, FireworksProvider, GroqProvider, MinimaxProvider, MistralProvider,
+    MoonshotProvider, OllamaProvider, OllamaProviderBuilder, OpenRouterProvider,
+    OpenRouterProviderBuilder, PerplexityProvider, TogetherProvider, VolcengineProvider,
+    XaiProvider,
 };
 
 fn assert_verified_tool_suppression() {
@@ -48,12 +48,7 @@ fn environment_constructors_accept_configured_keys_and_reject_missing_keys() {
             AzureOpenAiProvider::from_env().is_ok()
         }),
         ("CEREBRAS_API_KEY", || CerebrasProvider::from_env().is_ok()),
-        ("COHERE_API_KEY", || CohereProvider::from_env().is_ok()),
-        ("DEEPGRAM_API_KEY", || DeepgramProvider::from_env().is_ok()),
         ("DEEPSEEK_API_KEY", || DeepSeekProvider::from_env().is_ok()),
-        ("ELEVENLABS_API_KEY", || {
-            ElevenLabsProvider::from_env().is_ok()
-        }),
         ("FIREWORKS_API_KEY", || {
             FireworksProvider::from_env().is_ok()
         }),

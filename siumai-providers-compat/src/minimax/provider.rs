@@ -6,8 +6,8 @@ use crate::internal::compat_delegate::{
     DualLanguageModel, delegate_language_model, with_chat_and_responses_defaults,
 };
 use crate::internal::configured::SharedTransports;
-use crate::internal::support::{model_profile, protocol_evidence, verification_date};
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProvider};
+use siumai_compat_core::support::{model_profile, protocol_evidence, verification_date};
 use siumai_core::{
     ApiModeId, ApiStability, CatalogError, GenericSupportClaim, ImageModelProvider, InvalidId,
     LanguageModelProvider, Model, ModelCatalog, ModelFamily, ModelId, ModelLifecycle,
@@ -92,7 +92,7 @@ pub struct MinimaxProvider {
 impl MinimaxProvider {
     /// Construct the default provider using `MINIMAX_API_KEY`.
     pub fn from_env() -> Result<Self, MinimaxConfigError> {
-        let key = crate::internal::env::nonblank("MINIMAX_API_KEY")
+        let key = siumai_compat_core::env::nonblank("MINIMAX_API_KEY")
             .ok_or(MinimaxConfigError::MissingApiKey)?;
         Self::builder(MinimaxCredential::api_key(key)).build()
     }

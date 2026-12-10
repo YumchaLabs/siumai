@@ -48,6 +48,8 @@ siumai-provider-openai = { workspace = true, default-features = false, optional 
 siumai-provider-anthropic = { workspace = true, default-features = false, optional = true }
 siumai-provider-gemini = { workspace = true, default-features = false, optional = true }
 siumai-provider-bedrock = { workspace = true, default-features = false, optional = true }
+siumai-provider-cohere = { workspace = true, optional = true }
+siumai-provider-audio = { workspace = true, optional = true }
 siumai-providers-compat = { workspace = true, default-features = false, optional = true }
 
 [features]
@@ -102,9 +104,11 @@ alibaba = ["dep:siumai-providers-compat", "siumai-providers-compat/alibaba", "tr
 moonshotai = ["dep:siumai-providers-compat", "siumai-providers-compat/moonshotai", "transport"]
 volcengine = ["dep:siumai-providers-compat", "siumai-providers-compat/volcengine", "transport"]
 minimax = ["dep:siumai-providers-compat", "siumai-providers-compat/minimax", "transport"]
-cohere = ["dep:siumai-providers-compat", "siumai-providers-compat/cohere", "transport"]
-deepgram = ["dep:siumai-providers-compat", "siumai-providers-compat/deepgram", "transport"]
-elevenlabs = ["dep:siumai-providers-compat", "siumai-providers-compat/elevenlabs", "transport"]
+
+# Native Cohere and audio providers
+cohere = ["dep:siumai-provider-cohere"]
+deepgram = ["dep:siumai-provider-audio", "siumai-provider-audio/deepgram"]
+elevenlabs = ["dep:siumai-provider-audio", "siumai-provider-audio/elevenlabs"]
 
 all-providers = [
     "openai",

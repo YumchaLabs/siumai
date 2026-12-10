@@ -17,7 +17,7 @@ doctest = false
 
 [dependencies]
 siumai-core = { workspace = true, default-features = false }
-siumai-providers-compat = { workspace = true, default-features = false, features = ["anthropic-compatible"] }
+siumai-compat-core = { workspace = true, default-features = false, features = ["anthropic-compatible"] }
 siumai-protocol-anthropic = { workspace = true, default-features = false }
 siumai-transport = { workspace = true, default-features = false }
 

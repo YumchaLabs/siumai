@@ -10,10 +10,11 @@ use siumai_transport::{
     ProviderTransport, ReplaySafety, RequestBuildError, RequestPlan, TransportResponse,
 };
 
-use crate::internal::http::decode_json;
-use crate::internal::media::{
-    accept_headers, execute, extended_status_error_kind, is_https_without_credentials, post_json,
-    response_request_id, status_response_error, validate_text,
+use crate::internal::media::{is_https_without_credentials, validate_text};
+use siumai_compat_core::http::decode_json;
+use siumai_compat_core::media::{
+    accept_headers, execute, extended_status_error_kind, post_json, response_request_id,
+    status_response_error,
 };
 
 const TRANSCRIPTIONS_TARGET: &str = "audio/transcriptions";

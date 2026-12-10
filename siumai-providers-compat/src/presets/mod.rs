@@ -37,7 +37,7 @@ pub enum PresetConfigError {
 }
 
 fn optional_env(name: &'static str) -> Result<Option<String>, PresetConfigError> {
-    crate::internal::env::read_nonblank(name)
+    siumai_compat_core::env::read_nonblank(name)
         .map_err(|_| PresetConfigError::InvalidEnvironmentVariable(name))
 }
 

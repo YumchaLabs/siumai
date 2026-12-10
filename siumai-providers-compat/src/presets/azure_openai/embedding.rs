@@ -23,14 +23,14 @@ pub struct AzureOpenAiEmbeddingModel {
 
 impl AzureOpenAiEmbeddingModel {
     pub(super) fn new(provider: &AzureOpenAiProvider, model: ModelId) -> Self {
-        let runtime = &provider.inner.runtime;
+        let configured = &provider.inner;
         Self {
-            transport: runtime.transport.clone(),
+            transport: configured.transport().clone(),
             descriptor: ModelDescriptor::from_scope(
                 provider.embedding_scope.clone(),
                 model,
                 ModelFamily::Embedding,
-                runtime.instance_id.clone(),
+                configured.instance_id().clone(),
             ),
         }
     }

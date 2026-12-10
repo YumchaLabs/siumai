@@ -16,8 +16,8 @@ use siumai_transport::{
 use thiserror::Error as ThisError;
 
 use crate::alibaba::native_error::{self, response_request_id};
-use crate::internal::http::decode_json;
-use crate::internal::media::{accept_headers, execute, post_json};
+use siumai_compat_core::http::decode_json;
+use siumai_compat_core::media::{accept_headers, execute, post_json};
 
 pub const LEGACY_SINGAPORE_VIDEO_BASE_URL: &str = "https://dashscope-intl.aliyuncs.com/api/v1";
 pub const VIDEO_API_MODE_ID: &str = "video-job";

@@ -5,7 +5,7 @@ both engines, all presets, and all bundled vendor integrations.
 
 ```toml
 [dependencies]
-siumai-providers-compat = { version = "0.11.0", features = ["ollama", "openrouter"] }
+siumai-providers-compat = { version = "0.12.0", features = ["ollama", "openrouter"] }
 ```
 
 ## Presets
@@ -92,13 +92,14 @@ Other endpoints require public HTTPS. Use `.with_api_key(...)` for bearer authen
 Each construction creates a distinct non-secret replay domain. Generic profiles report that tool
 suppression is unavailable and reject `CallOptions::with_tools_disabled(true)`. For replay across
 independently configured instances, configure an explicit [`OpenAiCompatibleProfile`](https://docs.rs/siumai-providers-compat/latest/siumai_providers_compat/struct.OpenAiCompatibleProfile.html)
-with the intended replay domain. The OpenAI-compatible engine exposes `extension::v1` and
-`extension::v2`. The Anthropic-compatible engine exposes `anthropic_compatible`.
+with the intended replay domain. This crate re-exports both engines from `siumai-compat-core`.
+The OpenAI-compatible engine exposes `extension::v1` and `extension::v2`. The
+Anthropic-compatible engine exposes `anthropic_compatible`.
 
 ## Bundled vendor APIs
 
-Enable `alibaba`, `cohere`, `deepgram`, `deepseek`, `elevenlabs`, `groq`, `minimax`, `moonshotai`,
-`volcengine`, or `xai` for its provider module. Each module carries its original typed options,
+Enable `alibaba`, `deepseek`, `groq`, `minimax`, `moonshotai`, `volcengine`, or `xai` for its
+provider module. Each module carries its typed options,
 model advisories, and native resources. `from_env()` loads the module's provider API key and
 constructs a provider. Alibaba also requires `DASHSCOPE_BASE_URL` with the full
 OpenAI-compatible base URL for the selected Model Studio workspace or regional endpoint. The
@@ -106,3 +107,6 @@ shared DashScope `/compatible-mode/v1` URLs also configure the native embedding 
 on the same origin. Set `DASHSCOPE_NATIVE_BASE_URL` to supply a separate full HTTPS base URL for
 embeddings. Its builder exposes other Model Studio API modes and native resources.
 [DashScope base URLs](https://www.alibabacloud.com/help/en/model-studio/base-url)
+
+Use `siumai-provider-cohere` for native Cohere APIs. Enable `deepgram` or `elevenlabs` on
+`siumai-provider-audio` for the respective native audio provider, or enable `all-audio` for both.

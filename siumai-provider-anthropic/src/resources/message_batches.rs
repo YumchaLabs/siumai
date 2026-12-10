@@ -12,9 +12,9 @@ use http::header::HeaderValue;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
+use siumai_compat_core::anthropic_compatible::MessagesRequestPolicy;
 use siumai_core::{CallOptions, Error, ErrorKind, LanguageRequest, ModelId};
 use siumai_protocol_anthropic::messages::encode_request_for_scope_with_resolver;
-use siumai_providers_compat::anthropic_compatible::MessagesRequestPolicy;
 use siumai_transport::{
     ReplaySafety, RequestBody, RequestPlan, RequestTarget, TransportByteStream, TransportLimits,
 };
