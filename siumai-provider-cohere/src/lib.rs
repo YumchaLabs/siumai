@@ -22,10 +22,16 @@ mod transcription;
 mod wire;
 
 pub use chat::CohereLanguageModel;
-pub use model::{CohereEmbeddingModel, CohereRerankModel};
+pub use model::{
+    CohereEmbeddingInput, CohereEmbeddingModel, CohereEmbeddingPart, CohereEmbeddingResponse,
+    CohereEmbeddingVectors, CohereRerankModel,
+};
 pub use profile::{CohereProfile, CohereProfileError};
 pub use provider::{CohereConfigError, CohereProvider, CohereProviderBuilder};
-pub use transcription::{CohereTranscriptionRequest, CohereTranscriptions};
+pub use transcription::{
+    CohereTranscriptionModel, CohereTranscriptionOptions, CohereTranscriptionRequest,
+    CohereTranscriptions,
+};
 
 #[cfg(test)]
 mod tests;

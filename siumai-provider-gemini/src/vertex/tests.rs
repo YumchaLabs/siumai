@@ -38,6 +38,65 @@ fn standard(project: &str, location: &str) -> VertexGeminiProviderBuilder {
         .with_bearer_token(TOKEN)
 }
 
+#[tokio::test]
+async fn vertex_veo_polls_the_publisher_model_and_decodes_cloud_storage_video() {
+    use siumai_core::{ImageEditInput, VideoJobState, VideoModel, VideoRequest};
+
+    let mut server = Server::new_async().await;
+    let model_id = crate::VEO_3_1_GENERATE_001;
+    let name = format!(
+        "projects/{PROJECT}/locations/{REGION}/publishers/google/models/{model_id}/operations/op-1"
+    );
+    let submit = server.mock("POST", format!("{PUBLISHER}/models/{model_id}:predictLongRunning").as_str())
+        .match_body(Matcher::Json(json!({"instances": [{
+            "prompt": "A paper boat", "image": {"gcsUri": "gs://test-bucket/boat.png", "mimeType": "image/png"}
+        }], "parameters": {"generateAudio": false}})))
+        .with_body(json!({"name": name, "done": false}).to_string()).expect(1).create_async().await;
+    let poll = server
+        .mock(
+            "POST",
+            format!("{PUBLISHER}/models/{model_id}:fetchPredictOperation").as_str(),
+        )
+        .match_body(Matcher::Json(json!({"operationName": name})))
+        .with_body(
+            json!({"name": name, "done": true, "response": {
+                "videos": [{"gcsUri": "gs://test-bucket/boat.mp4", "mimeType": "video/mp4"}]
+            }})
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider.video(model_id).unwrap();
+    let config = VertexVeoOptions(crate::GeminiVeoConfig::new().with_generate_audio(false));
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &config)
+        .unwrap();
+    let request = VideoRequest::new("A paper boat")
+        .unwrap()
+        .with_reference_image(
+            ImageEditInput::from_url("image/png", "gs://test-bucket/boat.png").unwrap(),
+        );
+    let running = model.submit_video(request, call).await.unwrap();
+    assert_eq!(running.state, VideoJobState::Running);
+    let finished = model
+        .video_status(&running.id, CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(finished.state, VideoJobState::Succeeded);
+    assert_eq!(
+        finished.videos[0].data,
+        MediaData::Url("gs://test-bucket/boat.mp4".to_string())
+    );
+    submit.assert_async().await;
+    poll.assert_async().await;
+}
+
 #[test]
 fn vertex_model_lifecycle_uses_the_cloud_catalog() {
     use siumai_core::ModelLifecycle;
@@ -67,7 +126,7 @@ fn vertex_model_lifecycle_uses_the_cloud_catalog() {
         assert_eq!(row.lifecycle(), &expected);
         assert_eq!(
             row.evidence().verified_at().value().to_string(),
-            "2026-12-07"
+            "2026-12-10"
         );
     }
     assert!(provider.language(FUTURE_MODEL).is_ok());
@@ -144,7 +203,7 @@ fn official_endpoints_and_profiles_follow_vertex_addressing() {
             format!("https://{host}/v1/projects/{PROJECT}/locations/{location}/publishers/google")
         );
         let claims = provider.profile().verified_claims().unwrap();
-        assert_eq!(claims.len(), 3);
+        assert_eq!(claims.len(), 4);
         assert!(
             claims
                 .iter()
@@ -376,7 +435,7 @@ fn endpoint_modes_enforce_credential_and_replay_provenance() {
         .unwrap();
     assert!(custom.endpoint().policy().requires_tls());
     assert!(custom.profile().verified_claims().is_none());
-    assert_eq!(custom.profile().generic_claims().unwrap().len(), 3);
+    assert_eq!(custom.profile().generic_claims().unwrap().len(), 4);
 }
 
 #[test]
@@ -446,7 +505,8 @@ fn registry_registration_preserves_identity_and_future_model_ids() {
         [
             ModelFamily::Language,
             ModelFamily::Embedding,
-            ModelFamily::Image
+            ModelFamily::Image,
+            ModelFamily::Video,
         ]
     );
     let future_id = ModelId::new("private-Future_3.9@20261206").unwrap();

@@ -236,7 +236,7 @@ fn provider_identity_catalog_and_custom_profile_are_explicit() {
         assert_eq!(profile.lifecycle(), &lifecycle);
         assert_eq!(
             profile.evidence().verified_at().value().to_string(),
-            "2026-12-07"
+            "2026-12-10"
         );
         assert!(provider.language(model).is_ok());
     }

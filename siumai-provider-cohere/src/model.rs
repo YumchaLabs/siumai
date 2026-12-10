@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use siumai_core::{
     CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
     ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
@@ -11,8 +13,10 @@ use siumai_core::{
 };
 use siumai_transport::{ReplaySafety, RequestBuildError, RequestPlan, TransportResponse};
 
-use crate::provider_options::CohereEmbeddingInputType;
 use crate::provider_options::cohere::VALID_OUTPUT_DIMENSIONS;
+use crate::provider_options::{
+    CohereEmbeddingInputType, CohereEmbeddingOptions, CohereEmbeddingType,
+};
 use siumai_compat_core::http::{CapturedResponse, decode_json, diagnostic_header};
 use siumai_compat_core::media::{accept_headers, contextualize, execute, post_json};
 
@@ -21,12 +25,83 @@ pub(crate) use siumai_compat_core::http::nonempty_request_id as response_request
 use super::options::{embedding_options, rerank_options};
 use super::provider::CohereRuntime;
 use super::wire::{
+    EmbeddingWireImageUrl, EmbeddingWireInput, EmbeddingWireInputs, EmbeddingWirePart,
     EmbeddingWireRequest, EmbeddingWireResponse, RerankWireRequest, RerankWireResponse,
 };
 
 const EMBEDDING_TARGET: &str = "embed";
 const RERANK_TARGET: &str = "rerank";
 const MAX_EMBEDDING_INPUTS: usize = 96;
+const MAX_EMBEDDING_PARTS_PER_INPUT: usize = 128;
+const MAX_EMBEDDING_IMAGE_BYTES: usize = 20_000_000;
+const DEFAULT_EMBEDDING_TYPES: &[CohereEmbeddingType] = &[CohereEmbeddingType::Float];
+
+/// One text or base64 image part of a Cohere embedding input.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CohereEmbeddingPart {
+    Text(String),
+    /// An image data URL such as `data:image/png;base64,...`.
+    ImageUrl(String),
+}
+
+impl fmt::Debug for CohereEmbeddingPart {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => formatter.debug_tuple("Text").field(&text.len()).finish(),
+            Self::ImageUrl(url) => formatter.debug_tuple("ImageUrl").field(&url.len()).finish(),
+        }
+    }
+}
+
+/// Ordered parts combined into one embedding by Cohere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CohereEmbeddingInput {
+    pub content: Vec<CohereEmbeddingPart>,
+}
+
+impl CohereEmbeddingInput {
+    pub fn new(content: impl IntoIterator<Item = CohereEmbeddingPart>) -> Self {
+        Self {
+            content: content.into_iter().collect(),
+        }
+    }
+}
+
+/// Cohere vectors grouped by representation. Each populated group follows input order.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CohereEmbeddingVectors {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub float: Option<Vec<Vec<f32>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub int8: Option<Vec<Vec<i8>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uint8: Option<Vec<Vec<u8>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<Vec<Vec<i8>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ubinary: Option<Vec<Vec<u8>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base64: Option<Vec<String>>,
+}
+
+/// Result of a native multimodal embedding call.
+#[derive(Clone, PartialEq)]
+pub struct CohereEmbeddingResponse {
+    pub embeddings: CohereEmbeddingVectors,
+    pub metadata: ResponseMetadata,
+    pub usage: Usage,
+    pub provider: BTreeMap<String, serde_json::Value>,
+}
+
+impl fmt::Debug for CohereEmbeddingResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CohereEmbeddingResponse")
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
+}
 const MAX_RERANK_CANDIDATES: usize = 1000;
 
 /// Lightweight Cohere v2 embedding model handle.
@@ -48,6 +123,81 @@ impl CohereEmbeddingModel {
             runtime,
             descriptor,
         }
+    }
+
+    /// Embed images, text, or mixed content using the native `inputs` field.
+    /// Set dimensions and representations with [`CohereEmbeddingOptions`].
+    pub async fn embed_multimodal(
+        &self,
+        inputs: &[CohereEmbeddingInput],
+        options: CallOptions,
+    ) -> Result<CohereEmbeddingResponse, Error> {
+        let with_context = |error| contextualize(error, ModelOperation::Embed, &self.descriptor);
+        let settings = embedding_options(&options, self)
+            .map_err(option_error)
+            .map_err(with_context)?;
+        let wire_inputs = encode_multimodal_inputs(inputs).map_err(with_context)?;
+        self.execute_embedding(
+            EmbeddingWireInputs::Multimodal {
+                inputs: wire_inputs,
+            },
+            inputs.len(),
+            &settings,
+            settings.output_dimension,
+            options,
+        )
+        .await
+        .map_err(with_context)
+    }
+
+    async fn execute_embedding(
+        &self,
+        inputs: EmbeddingWireInputs<'_>,
+        input_count: usize,
+        settings: &CohereEmbeddingOptions,
+        output_dimension: Option<u32>,
+        options: CallOptions,
+    ) -> Result<CohereEmbeddingResponse, Error> {
+        let options = options.resolve_deadline().map_err(Error::from)?;
+        let embedding_types = settings
+            .embedding_types
+            .as_deref()
+            .unwrap_or(DEFAULT_EMBEDDING_TYPES);
+        let wire = EmbeddingWireRequest {
+            model: self.model_id().as_str(),
+            embedding_types,
+            inputs,
+            input_type: settings
+                .input_type
+                .unwrap_or(CohereEmbeddingInputType::SearchQuery),
+            truncate: settings.truncate,
+            output_dimension,
+        };
+        let plan = json_plan(EMBEDDING_TARGET, &wire, self.runtime.replay_safety.clone())?;
+        let response = execute(
+            &self.runtime.transport,
+            plan,
+            options,
+            provider_status_error,
+        )
+        .await?;
+        let decoded: EmbeddingWireResponse = decode_json(
+            response.body(),
+            "Cohere returned an invalid embedding response",
+        )?;
+        decoded
+            .embeddings
+            .validate(embedding_types, input_count, output_dimension)?;
+        Ok(CohereEmbeddingResponse {
+            embeddings: decoded.embeddings,
+            metadata: ResponseMetadata {
+                response_id: decoded.id,
+                request_id: response_request_id(response.headers()),
+                model: Some(self.model_id().clone()),
+            },
+            usage: embedding_usage(&decoded.meta),
+            provider: provider_metadata(&decoded.meta),
+        })
     }
 }
 
@@ -75,44 +225,48 @@ impl EmbeddingModel for CohereEmbeddingModel {
             .map_err(with_context)?;
         let dimensions = resolve_dimensions(&request, provider_options.output_dimension)
             .map_err(with_context)?;
-        let wire = EmbeddingWireRequest {
-            model: self.model_id().as_str(),
-            embedding_types: ["float"],
-            texts: request.inputs(),
-            input_type: provider_options
-                .input_type
-                .unwrap_or(CohereEmbeddingInputType::SearchQuery),
-            truncate: provider_options.truncate,
-            output_dimension: dimensions,
-        };
-        let plan = json_plan(EMBEDDING_TARGET, &wire, self.runtime.replay_safety.clone())
+        if provider_options
+            .embedding_types
+            .as_deref()
+            .is_some_and(|types| !types.contains(&CohereEmbeddingType::Float))
+        {
+            return Err(with_context(Error::invalid_input(
+                "portable Cohere embedding requires float vectors",
+            )));
+        }
+        let mut response = self
+            .execute_embedding(
+                EmbeddingWireInputs::Texts {
+                    texts: request.inputs(),
+                },
+                request.inputs().len(),
+                &provider_options,
+                dimensions,
+                options,
+            )
+            .await
             .map_err(with_context)?;
-        let response = execute(
-            &self.runtime.transport,
-            plan,
-            options,
-            provider_status_error,
-        )
-        .await
-        .map_err(with_context)?;
-        let request_id = response_request_id(response.headers());
-        let decoded: EmbeddingWireResponse = decode_json(
-            response.body(),
-            "Cohere returned an invalid embedding response",
-        )
-        .map_err(with_context)?;
+        let embeddings = response.embeddings.float.take().ok_or_else(|| {
+            with_context(Error::protocol_violation("Cohere omitted float embeddings"))
+        })?;
+        let other = serde_json::to_value(response.embeddings).map_err(|_| {
+            with_context(Error::protocol_violation(
+                "Cohere embedding representations could not be retained",
+            ))
+        })?;
+        if other.as_object().is_some_and(|values| !values.is_empty()) {
+            response
+                .provider
+                .insert("cohere.embedding_vectors".to_string(), other);
+        }
         let result = EmbeddingResponse {
-            embeddings: decoded.embeddings.float,
-            metadata: ResponseMetadata {
-                response_id: decoded.id,
-                request_id,
-                model: Some(self.model_id().clone()),
-            },
-            usage: embedding_usage(&decoded.meta),
+            embeddings,
+            metadata: response.metadata,
+            usage: response.usage,
             warnings: Vec::new(),
-            provider: provider_metadata(&decoded.meta),
+            provider: response.provider,
         };
-        validate_embedding_response(&result, &request, dimensions).map_err(with_context)?;
+        result.validate(&request).map_err(with_context)?;
         Ok(result)
     }
 }
@@ -250,31 +404,153 @@ fn resolve_dimensions(
     Ok(dimensions)
 }
 
-fn validate_embedding_response(
-    response: &EmbeddingResponse,
-    request: &EmbeddingRequest,
-    expected_dimensions: Option<u32>,
-) -> Result<(), Error> {
-    response.validate(request)?;
-    if let Some(expected_dimensions) = expected_dimensions
-        && response
-            .embeddings
-            .iter()
-            .any(|embedding| embedding.len() != expected_dimensions as usize)
-    {
-        return Err(Error::protocol_violation(
-            "Cohere embedding response does not match the requested output dimension",
+fn encode_multimodal_inputs(
+    inputs: &[CohereEmbeddingInput],
+) -> Result<Vec<EmbeddingWireInput<'_>>, Error> {
+    if inputs.is_empty() || inputs.len() > MAX_EMBEDDING_INPUTS {
+        return Err(Error::invalid_input(
+            "Cohere requires 1 to 96 embedding inputs",
         ));
     }
-    Ok(())
+    let mut image_bytes = 0_usize;
+    inputs
+        .iter()
+        .map(|input| {
+            if input.content.is_empty() || input.content.len() > MAX_EMBEDDING_PARTS_PER_INPUT {
+                return Err(Error::invalid_input(
+                    "Cohere embedding inputs require a bounded non-empty content list",
+                ));
+            }
+            let content = input
+                .content
+                .iter()
+                .map(|part| match part {
+                    CohereEmbeddingPart::Text(text) if !text.trim().is_empty() => {
+                        Ok(EmbeddingWirePart::Text { text })
+                    }
+                    CohereEmbeddingPart::Text(_) => Err(Error::invalid_input(
+                        "Cohere embedding text must not be empty",
+                    )),
+                    CohereEmbeddingPart::ImageUrl(url) => {
+                        let bytes = image_data_length(url).ok_or_else(|| {
+                            Error::invalid_input(
+                                "Cohere embedding images require a base64 image data URL",
+                            )
+                        })?;
+                        image_bytes = image_bytes.saturating_add(bytes);
+                        if image_bytes > MAX_EMBEDDING_IMAGE_BYTES {
+                            return Err(Error::invalid_input(
+                                "Cohere embedding images exceed the 20 MB aggregate limit",
+                            ));
+                        }
+                        Ok(EmbeddingWirePart::ImageUrl {
+                            image_url: EmbeddingWireImageUrl { url },
+                        })
+                    }
+                })
+                .collect::<Result<_, Error>>()?;
+            Ok(EmbeddingWireInput { content })
+        })
+        .collect()
+}
+
+fn image_data_length(data_url: &str) -> Option<usize> {
+    let (media_type, data) = data_url
+        .strip_prefix("data:image/")?
+        .split_once(";base64,")?;
+    let raw = data.trim_end_matches('=');
+    let padding = data.len() - raw.len();
+    if media_type.is_empty()
+        || media_type.len() > 128
+        || !media_type
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        || data.is_empty()
+        || data.len() % 4 != 0
+        || padding > 2
+        || !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+    {
+        return None;
+    }
+    Some(data.len() / 4 * 3 - padding)
+}
+
+impl CohereEmbeddingVectors {
+    fn validate(
+        &self,
+        types: &[CohereEmbeddingType],
+        inputs: usize,
+        dimensions: Option<u32>,
+    ) -> Result<(), Error> {
+        let dimensions = dimensions.map(|value| value as usize);
+        let packed_dimensions = dimensions.map(|value| value / 8);
+        for kind in types {
+            let valid = match kind {
+                CohereEmbeddingType::Float => {
+                    validates_vectors(&self.float, inputs, dimensions)
+                        && self
+                            .float
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .all(|value| value.is_finite())
+                }
+                CohereEmbeddingType::Int8 => validates_vectors(&self.int8, inputs, dimensions),
+                CohereEmbeddingType::Uint8 => validates_vectors(&self.uint8, inputs, dimensions),
+                CohereEmbeddingType::Binary => {
+                    validates_vectors(&self.binary, inputs, packed_dimensions)
+                }
+                CohereEmbeddingType::Ubinary => {
+                    validates_vectors(&self.ubinary, inputs, packed_dimensions)
+                }
+                CohereEmbeddingType::Base64 => self.base64.as_ref().is_some_and(|vectors| {
+                    vectors.len() == inputs && vectors.iter().all(|vector| !vector.is_empty())
+                }),
+            };
+            if !valid {
+                return Err(Error::protocol_violation(
+                    "Cohere embedding vectors do not match the requested inputs or representation",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validates_vectors<T>(
+    vectors: &Option<Vec<Vec<T>>>,
+    inputs: usize,
+    dimensions: Option<usize>,
+) -> bool {
+    vectors.as_ref().is_some_and(|vectors| {
+        let width = dimensions.or_else(|| vectors.first().map(Vec::len));
+        vectors.len() == inputs
+            && width != Some(0)
+            && vectors.iter().all(|vector| Some(vector.len()) == width)
+    })
 }
 
 fn embedding_usage(meta: &serde_json::Value) -> Usage {
-    Usage::default().with_input_tokens(usage_value(
+    let get_tokens = |key| {
         meta.get("billed_units")
-            .and_then(|units| units.get("input_tokens"))
-            .and_then(serde_json::Value::as_u64),
-    ))
+            .and_then(|units| units.get(key))
+            .and_then(serde_json::Value::as_u64)
+    };
+    let text = get_tokens("input_tokens");
+    let image = get_tokens("image_tokens");
+    let input = match (text, image) {
+        (Some(text), Some(image)) => text.checked_add(image),
+        _ => text.or(image),
+    };
+    let mut usage = Usage::default().with_input_tokens(usage_value(input));
+    if let Some(image) = image {
+        usage
+            .provider
+            .insert("image_tokens".to_string(), image.into());
+    }
+    usage
 }
 
 fn rerank_usage(meta: &serde_json::Value) -> Usage {

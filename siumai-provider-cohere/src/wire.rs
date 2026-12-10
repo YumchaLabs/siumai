@@ -1,13 +1,18 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::provider_options::{CohereEmbeddingInputType, CohereEmbeddingTruncate};
+use crate::model::CohereEmbeddingVectors;
+
+use crate::provider_options::{
+    CohereEmbeddingInputType, CohereEmbeddingTruncate, CohereEmbeddingType,
+};
 
 #[derive(Serialize)]
 pub(crate) struct EmbeddingWireRequest<'a> {
     pub(crate) model: &'a str,
-    pub(crate) embedding_types: [&'static str; 1],
-    pub(crate) texts: &'a [String],
+    pub(crate) embedding_types: &'a [CohereEmbeddingType],
+    #[serde(flatten)]
+    pub(crate) inputs: EmbeddingWireInputs<'a>,
     pub(crate) input_type: CohereEmbeddingInputType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) truncate: Option<CohereEmbeddingTruncate>,
@@ -15,18 +20,41 @@ pub(crate) struct EmbeddingWireRequest<'a> {
     pub(crate) output_dimension: Option<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum EmbeddingWireInputs<'a> {
+    Texts { texts: &'a [String] },
+    Multimodal { inputs: Vec<EmbeddingWireInput<'a>> },
+}
+
+#[derive(Serialize)]
+pub(crate) struct EmbeddingWireInput<'a> {
+    pub(crate) content: Vec<EmbeddingWirePart<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum EmbeddingWirePart<'a> {
+    Text {
+        text: &'a str,
+    },
+    ImageUrl {
+        image_url: EmbeddingWireImageUrl<'a>,
+    },
+}
+
+#[derive(Serialize)]
+pub(crate) struct EmbeddingWireImageUrl<'a> {
+    pub(crate) url: &'a str,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct EmbeddingWireResponse {
     #[serde(default)]
     pub(crate) id: Option<String>,
-    pub(crate) embeddings: EmbeddingVectors,
+    pub(crate) embeddings: CohereEmbeddingVectors,
     #[serde(default)]
     pub(crate) meta: Value,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct EmbeddingVectors {
-    pub(crate) float: Vec<Vec<f32>>,
 }
 
 #[derive(Serialize)]

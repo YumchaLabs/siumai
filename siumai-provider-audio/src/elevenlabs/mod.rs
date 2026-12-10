@@ -43,7 +43,7 @@ pub mod configured {
         ElevenLabsTranscriptionModel, ElevenLabsTranscriptionOptions,
     };
 
-    /// Evidence-backed ElevenLabs Text-to-Speech model identifiers.
+    /// Evidence-backed ElevenLabs model identifiers, grouped by their documented API.
     pub mod models {
         pub use super::super::models::*;
     }

@@ -9,5 +9,8 @@ pub use chat::{
 };
 
 pub use cohere::{
-    CohereEmbeddingInputType, CohereEmbeddingOptions, CohereEmbeddingTruncate, CohereRerankOptions,
+    CohereEmbeddingInputType, CohereEmbeddingOptions, CohereEmbeddingTruncate, CohereEmbeddingType,
+    CohereRerankOptions,
 };
+
+pub use crate::CohereTranscriptionOptions;

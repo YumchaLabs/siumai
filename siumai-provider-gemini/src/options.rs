@@ -49,7 +49,7 @@ pub enum GeminiInteractionStorage {
     /// Send `store: false`; this is Siumai's privacy-preserving default.
     #[default]
     Disabled,
-    /// Send `store: true`; retrieval and background lifecycle APIs remain provider-owned.
+    /// Send `store: true` to retain the interaction for retrieval and continuation.
     Enabled,
 }
 
@@ -94,6 +94,11 @@ pub struct GeminiInteractionsOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<GeminiInteractionStorage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_interaction_id: Option<String>,
+    /// Run on the server. When storage is unset, background calls enable it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<GeminiThinkingLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_summaries: Option<GeminiThinkingSummaries>,
@@ -103,6 +108,8 @@ impl GeminiInteractionsOptions {
     pub const fn new() -> Self {
         Self {
             storage: None,
+            previous_interaction_id: None,
+            background: None,
             thinking_level: None,
             thinking_summaries: None,
         }
@@ -110,6 +117,16 @@ impl GeminiInteractionsOptions {
 
     pub const fn with_storage(mut self, storage: GeminiInteractionStorage) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    pub fn with_previous_interaction_id(mut self, interaction_id: impl Into<String>) -> Self {
+        self.previous_interaction_id = Some(interaction_id.into());
+        self
+    }
+
+    pub const fn with_background(mut self, background: bool) -> Self {
+        self.background = Some(background);
         self
     }
 
@@ -128,6 +145,27 @@ impl TypedProviderOptions for GeminiInteractionsOptions {
     const NAMESPACE: &'static str = "google";
     const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
     const API_MODE: Option<&'static str> = Some("interactions");
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        if self
+            .previous_interaction_id
+            .as_deref()
+            .is_some_and(|value| !siumai_protocol_gemini::interactions::valid_interaction_id(value))
+        {
+            return Err(ProviderOptionError::Rejected {
+                path: "previousInteractionId".to_string(),
+                reason: "must be a non-empty, bounded interaction ID".to_string(),
+            });
+        }
+        if self.background == Some(true) && self.storage == Some(GeminiInteractionStorage::Disabled)
+        {
+            return Err(ProviderOptionError::Rejected {
+                path: "background".to_string(),
+                reason: "requires storage to be enabled".to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Service tier and hosted tools for stable Gemini Interactions language calls.
@@ -226,6 +264,8 @@ pub enum GeminiImageSize {
     TwoK,
     #[serde(rename = "4K")]
     FourK,
+    #[serde(rename = "8K")]
+    EightK,
 }
 
 /// Provider-owned options for Gemini image generation through Interactions.
@@ -236,6 +276,8 @@ pub struct GeminiImageOptions {
     pub aspect_ratio: Option<GeminiImageAspectRatio>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_size: Option<GeminiImageSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<siumai_protocol_gemini::interactions::ImageBackground>,
 }
 
 impl GeminiImageOptions {
@@ -243,6 +285,7 @@ impl GeminiImageOptions {
         Self {
             aspect_ratio: None,
             image_size: None,
+            background: None,
         }
     }
 
@@ -253,6 +296,14 @@ impl GeminiImageOptions {
 
     pub const fn with_image_size(mut self, image_size: GeminiImageSize) -> Self {
         self.image_size = Some(image_size);
+        self
+    }
+
+    pub const fn with_background(
+        mut self,
+        background: siumai_protocol_gemini::interactions::ImageBackground,
+    ) -> Self {
+        self.background = Some(background);
         self
     }
 }

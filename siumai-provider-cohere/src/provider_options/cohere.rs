@@ -24,6 +24,19 @@ pub enum CohereEmbeddingTruncate {
     End,
 }
 
+/// Vector representations returned by Cohere Embed v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum CohereEmbeddingType {
+    Float,
+    Int8,
+    Uint8,
+    Binary,
+    Ubinary,
+    Base64,
+}
+
 /// Typed embedding options stored under `provider_options_map["cohere"]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CohereEmbeddingOptions {
@@ -46,6 +59,14 @@ pub struct CohereEmbeddingOptions {
         alias = "output_dimension"
     )]
     pub output_dimension: Option<u32>,
+    /// Defaults to float vectors. Portable embedding calls require `Float` in this list.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "embeddingTypes",
+        alias = "embedding_types"
+    )]
+    pub embedding_types: Option<Vec<CohereEmbeddingType>>,
 }
 
 impl CohereEmbeddingOptions {
@@ -71,6 +92,14 @@ impl CohereEmbeddingOptions {
         self.output_dimension = Some(output_dimension);
         self
     }
+
+    pub fn with_embedding_types(
+        mut self,
+        embedding_types: impl IntoIterator<Item = CohereEmbeddingType>,
+    ) -> Self {
+        self.embedding_types = Some(embedding_types.into_iter().collect());
+        self
+    }
 }
 
 impl TypedProviderOptions for CohereEmbeddingOptions {
@@ -85,6 +114,19 @@ impl TypedProviderOptions for CohereEmbeddingOptions {
             return Err(ProviderOptionError::Rejected {
                 path: "outputDimension".to_string(),
                 reason: "must be one of 256, 512, 768, 1024, 1536, or 2048".to_string(),
+            });
+        }
+        if let Some(types) = &self.embedding_types
+            && (types.is_empty()
+                || types.len() > 6
+                || types
+                    .iter()
+                    .enumerate()
+                    .any(|(index, item)| types[..index].contains(item)))
+        {
+            return Err(ProviderOptionError::Rejected {
+                path: "embeddingTypes".to_string(),
+                reason: "must contain one or more distinct representations".to_string(),
             });
         }
         Ok(())

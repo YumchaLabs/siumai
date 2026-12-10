@@ -59,6 +59,9 @@ pub use sse::{
     encode_messages_response_with_mode,
 };
 pub use stream::MessagesStreamDecoder;
+pub use wire::{
+    MessagesIterationCacheCreation, MessagesUsageIteration, MessagesUsageIterationKind,
+};
 
 /// Stable protocol identity used for native replay provenance.
 pub const PROTOCOL_ID: &str = "anthropic-messages";

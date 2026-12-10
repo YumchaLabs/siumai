@@ -99,6 +99,9 @@ pub struct CohereChatOptions {
     /// Experimental schema-constrained tool calling.
     #[serde(skip_serializing_if = "Option::is_none", alias = "strict_tools")]
     pub strict_tools: Option<bool>,
+    /// Include token log probabilities in Cohere response metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<bool>,
 }
 
 impl fmt::Debug for CohereChatOptions {
@@ -113,6 +116,7 @@ impl fmt::Debug for CohereChatOptions {
             .field("document_count", &self.documents.as_ref().map(Vec::len))
             .field("response_format", &self.response_format)
             .field("strict_tools", &self.strict_tools)
+            .field("logprobs", &self.logprobs)
             .finish()
     }
 }
@@ -159,6 +163,11 @@ impl CohereChatOptions {
 
     pub const fn with_strict_tools(mut self, value: bool) -> Self {
         self.strict_tools = Some(value);
+        self
+    }
+
+    pub const fn with_logprobs(mut self, enabled: bool) -> Self {
+        self.logprobs = Some(enabled);
         self
     }
 }

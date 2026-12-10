@@ -1,20 +1,20 @@
 //! Dated ergonomic hints for Claude models exposed through Vertex AI.
 
-/// Claude Fable 5.2 on Vertex AI, verified on 2026-12-07.
+/// Claude Fable 5.2 on Vertex AI, verified on 2026-12-10.
 pub const CLAUDE_FABLE_5_2: &str = "claude-fable-5-2";
-/// Claude Fable 5.1 on Vertex AI, verified on 2026-12-07.
+/// Claude Fable 5.1 on Vertex AI, verified on 2026-12-10.
 pub const CLAUDE_FABLE_5_1: &str = "claude-fable-5-1";
-/// Claude Opus 5.5 on Vertex AI, verified on 2026-12-07.
+/// Claude Opus 5.5 on Vertex AI, verified on 2026-12-10.
 pub const CLAUDE_OPUS_5_5: &str = "claude-opus-5-5";
-/// Claude Sonnet 5.5 on Vertex AI, verified on 2026-12-07.
+/// Claude Sonnet 5.5 on Vertex AI, verified on 2026-12-10.
 pub const CLAUDE_SONNET_5_5: &str = "claude-sonnet-5-5";
-/// Claude Haiku 5.5 on Vertex AI, verified on 2026-12-07.
+/// Claude Haiku 5.5 on Vertex AI, verified on 2026-12-10.
 pub const CLAUDE_HAIKU_5_5: &str = "claude-haiku-5-5";
-/// Claude Mythos 5.2 on Vertex AI, verified on 2026-12-07.
+/// Claude Mythos 5.2 on Vertex AI, verified on 2026-12-10.
 pub const CLAUDE_MYTHOS_5_2: &str = "claude-mythos-5-2";
-/// Claude Mythos 5.1 on Vertex AI, verified on 2026-12-07.
+/// Claude Mythos 5.1 on Vertex AI, verified on 2026-12-10.
 pub const CLAUDE_MYTHOS_5_1: &str = "claude-mythos-5-1";
-/// Claude Mythos 5 on Vertex AI, verified on 2026-12-07.
+/// Claude Mythos 5 on Vertex AI, verified on 2026-12-10.
 pub const CLAUDE_MYTHOS_5: &str = "claude-mythos-5";
 
 /// Claude Opus 5 on Vertex AI.
@@ -42,7 +42,7 @@ pub(crate) const CLAUDE_OPUS_4_1_20250805: &str = "claude-opus-4-1@20250805";
 pub(crate) const CLAUDE_OPUS_4_20250514: &str = "claude-opus-4@20250514";
 pub(crate) const CLAUDE_SONNET_4_20250514: &str = "claude-sonnet-4@20250514";
 
-/// Current model hints verified from Google and Anthropic documentation on 2026-12-07.
+/// Current model hints verified from Google and Anthropic documentation on 2026-12-10.
 ///
 /// The list is advisory. Callers may still select future or pinned model IDs.
 pub const fn current_models() -> [&'static str; 10] {

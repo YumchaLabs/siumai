@@ -8,8 +8,8 @@ use siumai_core::{
     ModelLookupError, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
     NativeVerificationEvidence, OfficialSource, Provider, ProviderInstanceId, ProviderRegistration,
     ProviderRegistrationError, ProviderScope, ProviderSupportManifest, RerankModelProvider,
-    SupportManifestError, UpstreamLifecycle, UpstreamMaturity, UpstreamSupportStatus,
-    VerificationDate, VerifiedFidelity, VerifiedNativeSupportClaim,
+    SupportManifestError, TranscriptionModelProvider, UpstreamLifecycle, UpstreamMaturity,
+    UpstreamSupportStatus, VerificationDate, VerifiedFidelity, VerifiedNativeSupportClaim,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
@@ -22,12 +22,11 @@ use siumai_compat_core::env;
 
 use super::chat::CohereLanguageModel;
 use super::model::{CohereEmbeddingModel, CohereRerankModel};
-use super::profile::{CohereProfile, CohereProfileError};
-use super::transcription::CohereTranscriptions;
+use super::profile::{CohereProfile, CohereProfileError, TRANSCRIPTION_SOURCE};
+use super::transcription::{CohereTranscriptionModel, CohereTranscriptions};
 
 const COHERE_ORIGIN: &str = "https://api.cohere.com";
 const COHERE_V2_BASE_URL: &str = "https://api.cohere.com/v2";
-const TRANSCRIPTION_SOURCE: &str = "https://docs.cohere.com/reference/create-audio-transcription";
 
 /// A synchronously configured Cohere v2 provider.
 #[derive(Clone)]
@@ -94,6 +93,21 @@ impl CohereProvider {
         Ok(self.create_rerank_model(model))
     }
 
+    /// Acquire a modeled v2 transcription handle locally.
+    pub fn transcription(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<CohereTranscriptionModel, ModelLookupError> {
+        self.transcription_model(parse_model_id(model)?)
+    }
+
+    pub fn transcription_model(
+        &self,
+        model: ModelId,
+    ) -> Result<CohereTranscriptionModel, ModelLookupError> {
+        Ok(CohereTranscriptionModel::new(self.runtime.clone(), model))
+    }
+
     /// Access Cohere's model-less v2 audio transcription operation.
     pub fn transcriptions(&self) -> CohereTranscriptions {
         CohereTranscriptions::new(self.runtime.clone())
@@ -110,6 +124,7 @@ impl CohereProvider {
         let language_runtime = runtime.clone();
         let embedding_runtime = runtime.clone();
         let rerank_runtime = runtime.clone();
+        let transcription_runtime = runtime.clone();
         ProviderRegistration::from_language(
             runtime.language_scope.clone(),
             Arc::new(move |model| {
@@ -133,6 +148,15 @@ impl CohereProvider {
             Arc::new(move |model| {
                 Ok(Arc::new(CohereRerankModel::new(
                     rerank_runtime.clone(),
+                    model,
+                )))
+            }),
+        )?
+        .bind_transcription(
+            runtime.transcription_scope.clone(),
+            Arc::new(move |model| {
+                Ok(Arc::new(CohereTranscriptionModel::new(
+                    transcription_runtime.clone(),
                     model,
                 )))
             }),
@@ -184,6 +208,14 @@ impl RerankModelProvider for CohereProvider {
 
     fn rerank_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         Ok(self.create_rerank_model(model))
+    }
+}
+
+impl TranscriptionModelProvider for CohereProvider {
+    type Model = CohereTranscriptionModel;
+
+    fn transcription_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        CohereProvider::transcription_model(self, model)
     }
 }
 
@@ -269,6 +301,7 @@ impl CohereProviderBuilder {
         let runtime = Arc::new(CohereRuntime {
             scope,
             language_scope: profile.language_scope(),
+            transcription_scope: profile.transcription_scope(),
             instance_id: ProviderInstanceId::new(),
             transport,
             replay_safety: ReplaySafety::Never,
@@ -297,6 +330,7 @@ impl fmt::Debug for CohereProviderBuilder {
 pub(crate) struct CohereRuntime {
     pub(crate) scope: Arc<ProviderScope>,
     pub(crate) language_scope: Arc<ProviderScope>,
+    pub(crate) transcription_scope: Arc<ProviderScope>,
     pub(crate) instance_id: ProviderInstanceId,
     pub(crate) transport: ProviderTransport,
     pub(crate) replay_safety: ReplaySafety,
@@ -347,7 +381,7 @@ pub enum CohereConfigError {
 }
 
 fn transcription_support_claim() -> Result<VerifiedNativeSupportClaim, CohereConfigError> {
-    let verified_at = jiff::civil::Date::new(2026, 8, 15)
+    let verified_at = jiff::civil::Date::new(2026, 12, 10)
         .ok()
         .ok_or(CohereConfigError::SupportVerificationDate)?;
     Ok(VerifiedNativeSupportClaim::new(

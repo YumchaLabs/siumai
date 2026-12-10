@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use siumai_core::LanguageResponse;
-use siumai_protocol_anthropic::messages::PROTOCOL_ID;
+use siumai_core::{LanguageResponse, Usage};
+use siumai_protocol_anthropic::messages::{MessagesUsageIteration, PROTOCOL_ID};
 use thiserror::Error;
 
 /// Service tier actually assigned to an Anthropic Messages response.
@@ -39,10 +39,20 @@ pub struct AnthropicResponseUsage {
     assigned_service_tier: Option<AnthropicAssignedServiceTier>,
     speed: Option<AnthropicAssignedSpeed>,
     inference_geo: Option<AnthropicAssignedInferenceGeo>,
+    iterations: Option<Vec<MessagesUsageIteration>>,
     raw: BTreeMap<String, Value>,
 }
 
 impl AnthropicResponseUsage {
+    /// Inspect native Anthropic usage on a response or a stream usage snapshot.
+    pub fn from_usage(usage: &Usage) -> Result<Option<Self>, AnthropicResponseMetadataError> {
+        usage
+            .provider
+            .get(PROTOCOL_ID)
+            .map(|value| decode_usage(object(value, "usage.provider.anthropic-messages")?))
+            .transpose()
+    }
+
     pub fn assigned_service_tier(&self) -> Option<&AnthropicAssignedServiceTier> {
         self.assigned_service_tier.as_ref()
     }
@@ -53,6 +63,11 @@ impl AnthropicResponseUsage {
 
     pub fn inference_geo(&self) -> Option<&AnthropicAssignedInferenceGeo> {
         self.inference_geo.as_ref()
+    }
+
+    /// Retrieve the per-iteration attribution reported by Anthropic.
+    pub fn iterations(&self) -> Option<&[MessagesUsageIteration]> {
+        self.iterations.as_deref()
     }
 
     /// Inspect the bounded provider usage object retained by the protocol codec.
@@ -152,6 +167,17 @@ fn decode_usage(
                 other => AnthropicAssignedInferenceGeo::Other(other.to_string()),
             },
         )?,
+        iterations: raw
+            .get("iterations")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                serde_json::from_value(value.clone()).map_err(|_| {
+                    AnthropicResponseMetadataError::InvalidField {
+                        path: "provider_metadata.anthropic-messages.usage.iterations",
+                    }
+                })
+            })
+            .transpose()?,
         raw,
     })
 }

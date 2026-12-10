@@ -8,21 +8,25 @@ use siumai_core::{
     ErrorDetail, ErrorKind, LanguageCompletionReason, LanguageModel, LanguageRequest,
     LanguageStreamEvent, LanguageTermination, Message, Model, ModelFamily, ModelId, ModelOperation,
     ReasoningEffort, RerankCandidate, RerankModel, RerankRequest, ResourceKind, StreamTerminal,
-    StructuredOutputSpec, ToolChoice, ToolOutcome, ToolResult, ToolSpec, UsageValue,
-    VerifiedFidelity,
+    StructuredOutputSpec, ToolChoice, ToolOutcome, ToolResult, ToolSpec, TranscriptionRequest,
+    UsageValue, VerifiedFidelity,
 };
 use siumai_transport::{
     EndpointConfig, ProviderHttpTransportSettings, RetryPolicy, TransportEvent, TransportObserver,
 };
-use wiremock::matchers::{body_json, header, method, path};
+use wiremock::matchers::{body_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::provider_options::{
     CohereChatOptions, CohereDocument, CohereEmbeddingInputType, CohereEmbeddingOptions,
-    CohereEmbeddingTruncate, CohereRerankOptions, CohereSafetyMode, CohereThinking, CohereToolPlan,
+    CohereEmbeddingTruncate, CohereEmbeddingType, CohereRerankOptions, CohereSafetyMode,
+    CohereThinking, CohereToolPlan,
 };
 
-use super::{CohereProvider, CohereTranscriptionRequest};
+use super::{
+    CohereEmbeddingInput, CohereEmbeddingPart, CohereProvider, CohereTranscriptionOptions,
+    CohereTranscriptionRequest,
+};
 
 #[derive(Default)]
 struct RecordingObserver {
@@ -80,7 +84,7 @@ fn official_profile_covers_current_native_models() {
         .expect("configured Cohere provider");
     let profile = provider.profile().provider_profile();
     let claims = profile.verified_claims().expect("verified claims");
-    assert_eq!(claims.len(), 3);
+    assert_eq!(claims.len(), 4);
     assert!(claims.iter().all(|claim| {
         claim.fidelity() == VerifiedFidelity::Native && claim.stability() == ApiStability::Stable
     }));
@@ -92,12 +96,14 @@ fn official_profile_covers_current_native_models() {
     assert_eq!(language.scope().api_mode().as_str(), "v2-chat");
     assert_eq!(
         language.evidence().verified_at().value().to_string(),
-        "2026-12-07"
+        "2026-12-10"
     );
     assert_eq!(
         profile.catalog().expect("model catalog").iter().count(),
         crate::models::CURRENT_LANGUAGE_MODELS.len()
             + crate::models::language::DEPRECATED.len()
+            + crate::models::language::RETIRED.len()
+            + crate::models::CURRENT_TRANSCRIPTION_MODELS.len()
             + crate::models::CURRENT_EMBEDDING_MODELS.len()
             + crate::models::CURRENT_RERANK_MODELS.len()
     );
@@ -112,6 +118,115 @@ fn official_profile_covers_current_native_models() {
             .as_str(),
         "audio-transcriptions"
     );
+}
+
+#[test]
+fn retired_command_ids_are_advisory_and_remain_callable() {
+    let provider = CohereProvider::builder("test-api-key").build().unwrap();
+    let catalog = provider.profile().provider_profile().catalog().unwrap();
+    for id in ["command", "command-r", "command-r-plus"] {
+        let model = provider.language(id).unwrap();
+        let row = catalog
+            .iter()
+            .find(|row| row.model() == model.model_id())
+            .unwrap();
+        assert!(matches!(
+            row.lifecycle(),
+            siumai_core::ModelLifecycle::Retired { .. }
+        ));
+        assert_eq!(
+            row.evidence().verified_at().value().to_string(),
+            "2026-12-10"
+        );
+    }
+}
+
+#[tokio::test]
+async fn modeled_transcription_sends_multipart_and_decodes_word_timestamps() {
+    let server = MockServer::start().await;
+    let model_id = crate::models::transcription::TRANSCRIBE_2;
+    Mock::given(method("POST"))
+        .and(path("/v2/audio/transcriptions"))
+        .and(body_string_contains(format!("name=\"model\"\r\n\r\n{model_id}\r\n")))
+        .and(body_string_contains("name=\"language\"\r\n\r\nen\r\n"))
+        .and(body_string_contains("name=\"temperature\"\r\n\r\n0.25\r\n"))
+        .and(body_string_contains("name=\"response_format\"\r\n\r\nverbose_json\r\n"))
+        .and(body_string_contains("name=\"timestamp_granularities[]\"\r\n\r\nword\r\n"))
+        .and(body_string_contains("name=\"file\"; filename=\"audio.wav\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "text": "hello world", "duration": 1.5, "language": "en",
+            "words": [{"word": "hello", "start": 0.1, "end": 0.5}, {"word": "world", "start": 0.58, "end": 1.1}]
+        }))).expect(1).mount(&server).await;
+    let model = test_provider(&server)
+        .registration()
+        .transcription_model(ModelId::new(model_id).unwrap())
+        .unwrap();
+    let options = CohereTranscriptionOptions::new()
+        .with_temperature(0.25)
+        .with_word_timestamps(true);
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    let request = TranscriptionRequest::new(vec![1_u8, 2, 3], "audio/wav")
+        .unwrap()
+        .with_language("en")
+        .unwrap();
+    let result = model.transcribe(request, call).await.unwrap();
+    let received = server.received_requests().await.unwrap();
+    let body = std::str::from_utf8(&received[0].body).unwrap();
+    let (_, last_part) = body
+        .rsplit_once("form-data; name=\"")
+        .expect("multipart form-data disposition");
+    assert!(last_part.starts_with("file\"; filename=\"audio.wav\"\r\n"));
+    assert_eq!(result.text, "hello world");
+    assert_eq!(result.language.as_deref(), Some("en"));
+    assert_eq!(result.duration_seconds, Some(1.5));
+    assert_eq!(result.metadata.model, Some(ModelId::new(model_id).unwrap()));
+    assert_eq!(result.segments.len(), 2);
+    assert_eq!(result.segments[1].text, "world");
+    assert_eq!(result.segments[1].start_seconds, 0.58);
+    assert_eq!(result.segments[1].end_seconds, 1.1);
+    assert_eq!(result.usage.input_tokens, UsageValue::Unknown);
+}
+
+#[tokio::test]
+async fn modeled_transcription_defaults_to_auto_only_for_transcribe_2() {
+    use siumai_core::TranscriptionModel;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/audio/transcriptions"))
+        .and(body_string_contains("name=\"language\"\r\n\r\nauto\r\n"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"text": "hello", "language": "auto"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = test_provider(&server);
+    let request = TranscriptionRequest::new(vec![1_u8], "audio/wav").unwrap();
+    let nano = provider
+        .transcription(crate::models::transcription::TRANSCRIBE_2_NANO)
+        .unwrap();
+    assert_eq!(
+        nano.transcribe(request.clone(), CallOptions::default())
+            .await
+            .unwrap()
+            .language,
+        None
+    );
+    let earlier = provider
+        .transcription(crate::models::transcription::TRANSCRIBE_MARCH_2026)
+        .unwrap();
+    assert_eq!(
+        earlier
+            .transcribe(request, CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(provider.transcription("private-audio-next").is_ok());
 }
 
 #[tokio::test]
@@ -278,7 +393,8 @@ fn models_share_one_runtime_and_registration_exposes_only_native_families() {
         vec![
             ModelFamily::Language,
             ModelFamily::Embedding,
-            ModelFamily::Rerank
+            ModelFamily::Rerank,
+            ModelFamily::Transcription,
         ]
     );
     let erased_embedding = registration
@@ -443,6 +559,83 @@ async fn direct_and_erased_models_share_embedding_and_rerank_wire_contracts() {
         Some(&serde_json::json!(1))
     );
     assert_eq!(direct_rerank.usage.input_tokens, UsageValue::Unknown);
+}
+
+#[tokio::test]
+async fn embed_v2_mixes_ordered_image_and_text_inputs_and_preserves_vector_types() {
+    const MODEL: &str = crate::models::embedding::EMBED_V5_PRO;
+    const IMAGE: &str = "data:image/png;base64,AQID";
+    let server = MockServer::start().await;
+    let image = json!({"type": "image_url", "image_url": {"url": IMAGE}});
+    Mock::given(method("POST"))
+        .and(path("/v2/embed"))
+        .and(body_json(json!({
+            "model": MODEL, "input_type": "search_query", "output_dimension": 256,
+            "embedding_types": ["float", "int8", "ubinary"],
+            "inputs": [{"content": [image.clone()]}, {"content": [{"type": "text", "text": "caption"}, image]}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "mixed", "embeddings": {"float": [vec![0.5; 256], vec![0.25; 256]],
+                "int8": [vec![-1; 256], vec![2; 256]], "ubinary": [vec![255; 32], vec![127; 32]]},
+            "meta": {"billed_units": {"input_tokens": 2, "image_tokens": 18}}
+        }))).expect(1).mount(&server).await;
+    let model = test_provider(&server).embedding(MODEL).unwrap();
+    let options = CohereEmbeddingOptions::new()
+        .with_output_dimension(256)
+        .with_embedding_types([
+            CohereEmbeddingType::Float,
+            CohereEmbeddingType::Int8,
+            CohereEmbeddingType::Ubinary,
+        ]);
+    let inputs = [
+        CohereEmbeddingInput::new([CohereEmbeddingPart::ImageUrl(IMAGE.to_string())]),
+        CohereEmbeddingInput::new([
+            CohereEmbeddingPart::Text("caption".to_string()),
+            CohereEmbeddingPart::ImageUrl(IMAGE.to_string()),
+        ]),
+    ];
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    let response = model.embed_multimodal(&inputs, call).await.unwrap();
+    assert_eq!(response.embeddings.float.unwrap()[1], vec![0.25; 256]);
+    assert_eq!(response.embeddings.int8.unwrap()[0], vec![-1; 256]);
+    assert_eq!(response.embeddings.ubinary.unwrap()[0], vec![255; 32]);
+    assert_eq!(response.usage.input_tokens, UsageValue::Known(20));
+    assert_eq!(response.usage.provider["image_tokens"], 18);
+}
+
+#[tokio::test]
+async fn portable_embeddings_forward_dimensions_and_keep_quantized_vectors() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/embed"))
+        .and(body_json(json!({
+            "model": "future-embed", "texts": ["hello"], "input_type": "search_query",
+            "embedding_types": ["float", "uint8"], "output_dimension": 256
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "embeddings": {"float": [vec![0.25; 256]], "uint8": [vec![200; 256]]}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let model = test_provider(&server).embedding("future-embed").unwrap();
+    let settings = CohereEmbeddingOptions::new()
+        .with_embedding_types([CohereEmbeddingType::Float, CohereEmbeddingType::Uint8]);
+    let request = EmbeddingRequest::single("hello")
+        .unwrap()
+        .with_dimensions(256)
+        .unwrap();
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &settings)
+        .unwrap();
+    let response = model.embed(request, call).await.unwrap();
+    assert_eq!(response.embeddings[0], vec![0.25; 256]);
+    assert_eq!(
+        response.provider["cohere.embedding_vectors"]["uint8"],
+        json!([vec![200; 256]])
+    );
 }
 
 #[tokio::test]
@@ -1028,6 +1221,64 @@ async fn native_chat_encodes_tools_and_suppresses_declarations_on_replay() {
         if citation.source_id == "doc-1" && citation.title.as_deref() == Some("Forecast")
         && citation.start == Some(0) && citation.end == Some(5)))
     );
+}
+
+#[tokio::test]
+async fn chat_logprobs_reach_both_wire_modes_and_keep_only_documented_metadata() {
+    let server = MockServer::start().await;
+    let first = json!({"text": "hello", "token_ids": [31], "logprobs": [-0.25]});
+    let second = json!({"text": "!", "token_ids": [32], "logprobs": [-0.5]});
+    let mut wire_first = first.clone();
+    wire_first["unknown"] = json!({"authorization": "private fixture"});
+    let body = |stream| {
+        json!({"model": "future-command", "stream": stream, "logprobs": true,
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]})
+    };
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .and(body_json(body(false)))
+        .respond_with(chat_response(
+            json!({"id": "resp-sync", "finish_reason": "COMPLETE",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "hello!"}]},
+                "logprobs": [wire_first, second]
+            }),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/v2/chat")).and(body_json(body(true)))
+        .respond_with(chat_sse([
+            json!({"type": "message-start", "id": "resp-sse"}),
+            json!({"type": "content-start", "index": 0, "delta": {"message": {"content": {"type": "text"}}}}),
+            json!({"type": "content-delta", "index": 0, "logprobs": wire_first,
+                "delta": {"message": {"content": {"text": "hello"}}}}),
+            json!({"type": "content-delta", "index": 0, "logprobs": second,
+                "delta": {"message": {"content": {"text": "!"}}}}),
+            json!({"type": "content-end", "index": 0}),
+            json!({"type": "message-end", "delta": {"finish_reason": "COMPLETE"}}),
+        ])).expect(1).mount(&server).await;
+    let model = test_provider(&server).language("future-command").unwrap();
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &CohereChatOptions::new().with_logprobs(true))
+        .unwrap();
+    let request = LanguageRequest::new(vec![Message::user("hello")]);
+    let direct = model.generate(request.clone(), call.clone()).await.unwrap();
+    let stream = model
+        .stream(request, call)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = stream.last()
+    else {
+        panic!("expected successful Cohere stream");
+    };
+    for response in [&direct, response.as_ref()] {
+        assert_eq!(
+            response.provider_metadata()["cohere"]["logprobs"],
+            json!([first, second])
+        );
+    }
 }
 
 #[tokio::test]

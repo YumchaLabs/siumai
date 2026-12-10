@@ -42,6 +42,7 @@ pub(super) struct VertexGeminiProfile {
 }
 
 pub(super) struct PredictScopes {
+    pub(super) video: Arc<ProviderScope>,
     pub(super) embedding: Arc<ProviderScope>,
     pub(super) image: Arc<ProviderScope>,
 }
@@ -105,6 +106,13 @@ impl VertexGeminiProfile {
                     "vertex-text-embedding-predict-v1",
                     EMBEDDING_SOURCE,
                 )?,
+                video: add_family(
+                    ModelFamily::Video,
+                    crate::veo::VEO_PROTOCOL_ID,
+                    crate::veo::VERTEX_VEO_API_MODE_ID,
+                    "vertex-veo-predict-long-running-v1",
+                    "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/veo/3-1-generate",
+                )?,
                 image: add_family(
                     ModelFamily::Image,
                     PREDICT_PROTOCOL_ID,
@@ -124,7 +132,7 @@ impl VertexGeminiProfile {
             )?
         } else {
             let verified_at = VerificationDate::new(
-                Date::new(2026, 12, 6)
+                Date::new(2026, 12, 10)
                     .ok()
                     .ok_or(VertexGeminiProfileError::VerificationDate)?,
             );
@@ -160,7 +168,19 @@ impl VertexGeminiProfile {
                 })
                 .collect::<Result<Vec<_>, VertexGeminiProfileError>>()?;
             let catalog = if mode == EndpointMode::Standard {
-                language_catalog(claims[0].scope(), language_contract)?
+                let video = claims
+                    .iter()
+                    .find(|claim| claim.scope().family() == ModelFamily::Video)
+                    .expect("standard Vertex Gemini has a video scope");
+                let mut models = language_catalog(claims[0].scope(), language_contract)?;
+                models.push(ModelProfile::new(
+                    ModelId::new(crate::VEO_3_1_GENERATE_001)?,
+                    video.scope().clone(),
+                    [ModelOperation::SubmitVideo, ModelOperation::GetVideoStatus],
+                    ModelLifecycle::Active,
+                    video.evidence().clone(),
+                )?);
+                ModelCatalog::new(models)?
             } else {
                 ModelCatalog::default()
             };
@@ -177,9 +197,9 @@ impl VertexGeminiProfile {
 fn language_catalog(
     scope: &SupportScope,
     contract: &str,
-) -> Result<ModelCatalog, VertexGeminiProfileError> {
+) -> Result<Vec<ModelProfile>, VertexGeminiProfileError> {
     let date = VerificationDate::new(
-        Date::new(2026, 12, 7)
+        Date::new(2026, 12, 10)
             .ok()
             .ok_or(VertexGeminiProfileError::VerificationDate)?,
     );
@@ -216,7 +236,7 @@ fn language_catalog(
         )?)
     })
     .collect::<Result<Vec<_>, VertexGeminiProfileError>>()?;
-    Ok(ModelCatalog::new(entries)?)
+    Ok(entries)
 }
 
 /// Failure to assemble the Vertex Gemini support profile.

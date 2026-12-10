@@ -13,7 +13,7 @@ use siumai_transport::framing::SseEvent;
 
 use super::chat_limits::{CitationBudget, validate_tool_plan};
 use super::chat_wire::{
-    WireCitation, WireToolCall, build_response, decode_usage, protocol, termination,
+    ChatLogprobs, WireCitation, WireToolCall, build_response, decode_usage, protocol, termination,
 };
 use siumai_compat_core::http::decode_json;
 
@@ -100,6 +100,7 @@ pub(super) struct ChatStreamDecoder {
     active_citations: ActiveBlocks,
     citation_budget: CitationBudget,
     tool_plan: Option<String>,
+    logprobs: ChatLogprobs,
 }
 
 impl ChatStreamDecoder {
@@ -120,6 +121,7 @@ impl ChatStreamDecoder {
             active_citations: ActiveBlocks::default(),
             citation_budget: CitationBudget::default(),
             tool_plan: None,
+            logprobs: ChatLogprobs::default(),
         }
     }
 
@@ -216,6 +218,9 @@ impl ChatStreamDecoder {
             .ok_or_else(|| {
                 protocol("Cohere Chat SSE content delta does not match its content block")
             })?;
+        if let Some(entry) = wire.get("logprobs").filter(|value| !value.is_null()) {
+            self.logprobs.push_wire(entry)?;
+        }
         block.text.push_str(delta);
         Ok(vec![
             block
@@ -411,6 +416,7 @@ impl ChatStreamDecoder {
             content,
             usage,
             self.tool_plan.take(),
+            std::mem::take(&mut self.logprobs),
         )?;
         events.push(Event::Terminal(StreamTerminal::Completed {
             response: Box::new(response),

@@ -51,10 +51,11 @@ pub use siumai_protocol_anthropic::messages::{
     ContainerSkill, ContainerSkillType, ContextManagement, ContextManagementEdit,
     ContextManagementTrigger, FallbackOutputConfig, InferenceGeo, InferenceSpeed,
     McpAuthorizationToken, McpServer, McpToolConfig, McpToolsetOptions, MessagesCodecError,
-    MessagesContainer, MessagesMetadata, MessagesServiceTierPreference, MidConversationToolChange,
-    OnDemandCompaction, OutputEffort, ResponseInclusion, ServerFallback, ServerFallbacks,
-    TextEditorToolOptions, ThinkingDisplay, TokenTaskBudget, ToolCaller, UserLocation,
-    WebFetchToolOptions, WebSearchToolOptions,
+    MessagesContainer, MessagesIterationCacheCreation, MessagesMetadata,
+    MessagesServiceTierPreference, MessagesUsageIteration, MessagesUsageIterationKind,
+    MidConversationToolChange, OnDemandCompaction, OutputEffort, ResponseInclusion, ServerFallback,
+    ServerFallbacks, TextEditorToolOptions, ThinkingDisplay, TokenTaskBudget, ToolCaller,
+    UserLocation, WebFetchToolOptions, WebSearchToolOptions,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
     Citation, ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
@@ -172,6 +172,7 @@ pub(super) fn encode_request(
     if has_tools {
         insert_optional(&mut body, "strict_tools", options.strict_tools);
     }
+    insert_optional(&mut body, "logprobs", options.logprobs);
     Ok(body)
 }
 
@@ -402,6 +403,52 @@ struct ChatResponse {
     finish_reason: String,
     message: AssistantMessage,
     usage: Option<Value>,
+    logprobs: Option<Vec<WireLogprobs>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct WireLogprobs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_ids: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<Vec<f64>>,
+}
+
+pub(super) struct ChatLogprobs {
+    entries: Vec<Value>,
+    budget: JsonBudget,
+}
+
+impl Default for ChatLogprobs {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            budget: JsonBudget::new(1024 * 1024),
+        }
+    }
+}
+
+impl ChatLogprobs {
+    pub(super) fn push_wire(&mut self, wire: &Value) -> Result<(), Error> {
+        let entry = WireLogprobs::deserialize(wire)
+            .map_err(|_| protocol("Cohere Chat returned invalid token log probabilities"))?;
+        self.push(entry)
+    }
+
+    fn push(&mut self, entry: WireLogprobs) -> Result<(), Error> {
+        let entry = serde_json::to_value(entry)
+            .map_err(|_| protocol("Cohere Chat token log probabilities could not be retained"))?;
+        self.budget.charge_value(&entry, 4).map_err(|_| {
+            Error::new(
+                ErrorKind::ResponseLimit,
+                "Cohere Chat token log probabilities exceed their byte limit",
+            )
+        })?;
+        self.entries.push(entry);
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -614,6 +661,10 @@ pub(super) fn decode_response(body: &[u8], model: &ModelId) -> Result<LanguageRe
                 .map(ContentPart::Citation),
         );
     }
+    let mut logprobs = ChatLogprobs::default();
+    for entry in response.logprobs.into_iter().flatten() {
+        logprobs.push(entry)?;
+    }
     build_response(
         Some(response.id),
         model,
@@ -621,6 +672,7 @@ pub(super) fn decode_response(body: &[u8], model: &ModelId) -> Result<LanguageRe
         content,
         usage,
         response.message.tool_plan,
+        logprobs,
     )
 }
 
@@ -631,6 +683,7 @@ pub(super) fn build_response(
     content: Vec<ContentPart>,
     usage: Usage,
     tool_plan: Option<String>,
+    logprobs: ChatLogprobs,
 ) -> Result<LanguageResponse, Error> {
     let mut response = LanguageResponse::new(termination, content, usage)
         .map_err(|source| protocol("invalid canonical Cohere Chat response").with_source(source))?
@@ -638,10 +691,17 @@ pub(super) fn build_response(
     if let Some(id) = id {
         response = response.with_id(id);
     }
+    let mut metadata = Map::new();
     if let Some(plan) = tool_plan {
+        metadata.insert("tool_plan".to_string(), Value::String(plan));
+    }
+    if !logprobs.entries.is_empty() {
+        metadata.insert("logprobs".to_string(), Value::Array(logprobs.entries));
+    }
+    if !metadata.is_empty() {
         response = response.with_provider_metadata(BTreeMap::from([(
             "cohere".to_owned(),
-            json!({"tool_plan": plan}),
+            Value::Object(metadata),
         )]));
     }
     Ok(response)
