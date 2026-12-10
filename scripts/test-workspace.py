@@ -47,7 +47,10 @@ def parse_args() -> argparse.Namespace:
         "--runner",
         choices=("auto", "nextest", "cargo-test"),
         default="auto",
-        help="Rust test runner for fast, flagship, and full (default: auto-detect nextest)",
+        help=(
+            "Rust test runner for fast, flagship, and full "
+            "(default: auto-detect nextest; cargo-test runs --lib --tests in-process in parallel)"
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -74,12 +77,7 @@ def resolve_runner(requested: str) -> str:
     return requested
 
 
-def package_test_command(
-    runner: str,
-    packages: tuple[str, ...],
-    *,
-    single_threaded_tests: bool = False,
-) -> list[str]:
+def package_test_command(runner: str, packages: tuple[str, ...]) -> list[str]:
     package_args = [argument for package in packages for argument in ("-p", package)]
     if runner == "nextest":
         return [
@@ -89,15 +87,14 @@ def package_test_command(
             "--no-fail-fast",
             *package_args,
         ]
-    command = [
+    return [
         "cargo",
         "test",
+        "--lib",
+        "--tests",
         "--no-fail-fast",
         *package_args,
     ]
-    if single_threaded_tests:
-        command.extend(("--", "--test-threads=1"))
-    return command
 
 
 def workspace_test_command(runner: str) -> list[str]:
@@ -115,11 +112,11 @@ def workspace_test_command(runner: str) -> list[str]:
     return [
         "cargo",
         "test",
+        "--lib",
+        "--tests",
         "--workspace",
         "--all-features",
         "--no-fail-fast",
-        "--",
-        "--test-threads=1",
     ]
 
 
@@ -128,13 +125,7 @@ def commands_for(args: argparse.Namespace, runner: str) -> list[list[str]]:
         return [package_test_command(runner, FAST_PACKAGES)]
 
     if args.suite == "flagship":
-        return [
-            package_test_command(
-                runner,
-                FLAGSHIP_PACKAGES,
-                single_threaded_tests=True,
-            )
-        ]
+        return [package_test_command(runner, FLAGSHIP_PACKAGES)]
 
     return [workspace_test_command(runner)]
 

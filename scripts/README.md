@@ -24,7 +24,7 @@ python3 scripts/test-workspace.py full
 
 Useful options:
 
-- `--runner auto|nextest|cargo-test` selects the Rust test runner.
+- `--runner auto|nextest|cargo-test` selects the Rust test runner (`cargo-test` runs `--lib --tests` in parallel in-process, which is significantly faster on Windows local loops; `nextest` runs each test in its own process).
 - `--dry-run` prints the exact commands without executing them.
 
 Provider work should use the owning package directly, for example:
@@ -61,8 +61,8 @@ repository script:
 cargo check -p siumai --no-default-features --lib
 cargo check -p siumai --no-default-features --features registry --lib
 cargo check -p siumai --no-default-features --features runtime --lib
-cargo nextest run -p siumai --all-features --test facade_v2_contract --test-threads 1
-cargo nextest run -p siumai-runtime --all-features --test-threads 1
+cargo nextest run -p siumai --all-features --test facade_v2_contract
+cargo nextest run -p siumai-runtime --all-features
 cargo check -p siumai --no-default-features --features <provider> --lib
 cargo check -p siumai --no-default-features --features all-providers --lib
 cargo check -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib

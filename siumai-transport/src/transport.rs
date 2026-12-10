@@ -2774,7 +2774,11 @@ mod trusted_connect_tls_tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
         let transport = ProviderTransport::builder(
             EndpointConfig::local_explicit(format!("http://{address}")).unwrap(),
         )
@@ -2788,6 +2792,9 @@ mod trusted_connect_tls_tests {
             )
             .await
             .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(error.kind(), ErrorKind::Transport);
+        assert!(error.source().is_some());
         let rendered = format!("{error:?} {error}");
         assert!(!rendered.contains("query-secret-canary"));
         let mut cursor = error.source();

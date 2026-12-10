@@ -35,6 +35,7 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
             self.assertIn(pkg, cargo)
 
         cargo_test = WORKSPACE.commands_for(args, "cargo-test")[-1]
+        self.assertEqual(cargo_test[:4], ["cargo", "test", "--lib", "--tests"])
         self.assertNotIn("-j", cargo_test)
         self.assertNotIn("--test-threads=1", cargo_test)
 
@@ -79,16 +80,18 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
             ],
         )
 
-    def test_flagship_suite_keeps_cargo_test_single_threaded(self) -> None:
+    def test_flagship_suite_runs_cargo_test_in_process_parallel_without_thread_cap(
+        self,
+    ) -> None:
         args = SimpleNamespace(suite="flagship")
 
         commands = WORKSPACE.commands_for(args, "cargo-test")
         cargo = commands[0]
 
-        self.assertEqual(cargo[:2], ["cargo", "test"])
+        self.assertEqual(cargo[:4], ["cargo", "test", "--lib", "--tests"])
         self.assertNotIn("-j", cargo)
         self.assertIn("--no-fail-fast", cargo)
-        self.assertEqual(cargo[-2:], ["--", "--test-threads=1"])
+        self.assertNotIn("--test-threads=1", cargo)
         self.assertEqual(
             [cargo[index + 1] for index, value in enumerate(cargo) if value == "-p"],
             [
@@ -119,6 +122,12 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
         )
         self.assertIn("--workspace", commands[-1])
         self.assertIn("--all-features", commands[-1])
+
+        cargo_test = WORKSPACE.commands_for(args, "cargo-test")[0]
+        self.assertEqual(cargo_test[:4], ["cargo", "test", "--lib", "--tests"])
+        self.assertIn("--workspace", cargo_test)
+        self.assertIn("--all-features", cargo_test)
+        self.assertNotIn("--test-threads=1", cargo_test)
 
     def test_facade_examples_use_only_the_features_declared_by_cargo(self) -> None:
         metadata = {
