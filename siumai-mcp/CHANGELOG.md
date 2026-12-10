@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-mcp-v0.11.0...siumai-mcp-v0.12.0) - 2026-12-10
+
+### Fixed
+
+- resolve round-3 four-lane audit findings across workspace
+- resolve round-2 v0.12 audit findings across mcp, registry, protocols, and providers
+
+### Other
+
+- *(packaging)* include LICENSE-MIT and LICENSE-APACHE in all workspace crates
+- *(mcp)* [**breaking**] separate McpSession with resources/prompts/roots/elicitation, composable HTTP auth, pre-approval schema validation, and 3-way outcomes
+- *(core)* unify Error by removing LanguageCallError, track fallback execution identity, and add schema rules & media traits
+- *(v0.12)* bump workspace to 0.12.0, upgrade deps, split server-ui, and fix P1 MCP/UI bugs
+
+### Security
+
+- *(auth)* zeroize temporary secret buffers and mark auth headers sensitive
+
 ### Changed
 
 - **Breaking:** Replace `McpClient` with `McpSession` and export runtime bindings through

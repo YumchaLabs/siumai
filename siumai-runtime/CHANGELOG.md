@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-runtime-v0.11.0...siumai-runtime-v0.12.0) - 2026-12-10
+
+### Fixed
+
+- *(test)* resolve final 3-lane audit findings in mocks, transport, and fixtures
+- resolve round-3 four-lane audit findings across workspace
+- resolve round-2 v0.12 audit findings across mcp, registry, protocols, and providers
+- resolve final v0.12 audit findings across core, runtime, server, and transport
+
+### Other
+
+- remove redundant explicit rustdoc links for -D warnings
+- *(packaging)* include LICENSE-MIT and LICENSE-APACHE in all workspace crates
+- *(ci,docs)* tighten release gates, package checks, and v0.12 docs
+- consolidate integration binaries, drop mockito, and reuse MockLanguageModel
+- *(v0.12)* [**breaking**] update examples, architecture docs, scripts, Cargo.lock, and add v0.12 migration guide
+- *(runtime,macros)* [**breaking**] unify single RunEngine, RunOutcome, RunStream, history compaction, and callable #[tool] macro
+- *(core)* unify Error by removing LanguageCallError, track fallback execution identity, and add schema rules & media traits
+- *(v0.12)* bump workspace to 0.12.0, upgrade deps, split server-ui, and fix P1 MCP/UI bugs
+
 ### Changed
 
 - [**breaking**] Use `Agent::generate` and `Agent::stream` or the free call builders for all runs. Both return the same `RunOutcome<T>` directly or via `RunStream<T>::finish`. Configure `Output<T>` on the agent or per call. `RunBudget` owns hard limits, and `StopWhen` owns semantic stops.
