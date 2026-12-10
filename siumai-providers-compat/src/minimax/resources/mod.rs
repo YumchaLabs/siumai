@@ -54,10 +54,10 @@ pub use speech::{
 };
 pub use video::{
     MinimaxVideo, MinimaxVideoCreateResult, MinimaxVideoDeleteAction, MinimaxVideoDeleteResult,
-    MinimaxVideoInput, MinimaxVideoListQuery, MinimaxVideoMediaSource, MinimaxVideoRatio,
-    MinimaxVideoRequest, MinimaxVideoResolution, MinimaxVideoTask, MinimaxVideoTaskContent,
-    MinimaxVideoTaskFailure, MinimaxVideoTaskId, MinimaxVideoTaskList, MinimaxVideoTaskStatus,
-    MinimaxVideoTaskType, MinimaxVideoUsage,
+    MinimaxVideoInput, MinimaxVideoListQuery, MinimaxVideoMediaSource, MinimaxVideoModel,
+    MinimaxVideoRatio, MinimaxVideoRequest, MinimaxVideoResolution, MinimaxVideoTask,
+    MinimaxVideoTaskContent, MinimaxVideoTaskFailure, MinimaxVideoTaskId, MinimaxVideoTaskList,
+    MinimaxVideoTaskStatus, MinimaxVideoTaskType, MinimaxVideoUsage,
 };
 pub use voice::{
     MinimaxCustomVoiceId, MinimaxCustomVoiceIdError, MinimaxCustomVoiceKind,

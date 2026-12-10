@@ -15,14 +15,15 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use siumai_core::{
-    ApiStability, CallOptions, CatalogError, EmbeddingModel, EmbeddingModelProvider, ImageModel,
-    ImageModelProvider, InvalidId, LanguageModel, LanguageModelProvider, Model, ModelFamily,
-    ModelId, ModelLookupError, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
-    NativeVerificationEvidence, OfficialSource, ProfileError, Provider, ProviderInstanceId,
-    ProviderOptionError, ProviderOptionSelection, ProviderRegistration, ProviderScope,
-    ProviderSupportManifest, ReplayDomain, ReplayDomainId, SpeechModel, SpeechModelProvider,
-    SupportManifestError, TranscriptionModel, TranscriptionModelProvider, TypedProviderOptions,
-    VerificationDate, VerifiedFidelity, VerifiedNativeSupportClaim,
+    ApiStability, CallOptions, CatalogError, EmbeddingModel, EmbeddingModelProvider,
+    ImageEditModel, ImageEditModelProvider, ImageModel, ImageModelProvider, InvalidId,
+    LanguageModel, LanguageModelProvider, Model, ModelFamily, ModelId, ModelLookupError,
+    NativeSupportScope, NativeSurfaceId, NativeSurfaceKind, NativeVerificationEvidence,
+    OfficialSource, ProfileError, Provider, ProviderInstanceId, ProviderOptionError,
+    ProviderOptionSelection, ProviderRegistration, ProviderScope, ProviderSupportManifest,
+    ReplayDomain, ReplayDomainId, SpeechModel, SpeechModelProvider, SupportManifestError,
+    TranscriptionModel, TranscriptionModelProvider, TypedProviderOptions, VerificationDate,
+    VerifiedFidelity, VerifiedNativeSupportClaim,
 };
 use siumai_protocol_openai::responses::{FunctionToolEncodingOptions, ResponsesWireDialect};
 #[cfg(any(
@@ -42,6 +43,7 @@ use thiserror::Error;
 use super::credential::{OpenAiCredential, OpenAiCredentialError};
 use super::embedding::{OpenAiEmbeddingModel, OpenAiEmbeddingOptions};
 use super::image::{OpenAiImageModel, OpenAiImageOptions};
+use super::image_edit::{OpenAiImageEditModel, OpenAiImageEditOptions};
 use super::mode::OpenAiApiMode;
 use super::model::{OpenAiChatCompletionsModel, OpenAiResponsesModel};
 use super::options::{OpenAiChatCompletionsOptions, OpenAiResponsesOptions};
@@ -153,6 +155,22 @@ impl OpenAiProvider {
     /// Create a portable image generation handle from an open model identifier.
     pub fn image(&self, model: impl Into<String>) -> Result<OpenAiImageModel, ModelLookupError> {
         self.image_model(parse_model_id(model)?)
+    }
+
+    /// Create a lightweight portable image-editing handle.
+    pub fn image_edit_model(
+        &self,
+        model: ModelId,
+    ) -> Result<OpenAiImageEditModel, ModelLookupError> {
+        Ok(self.create_image_edit_model(model))
+    }
+
+    /// Create a portable image-editing handle from an open model identifier.
+    pub fn image_edit(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<OpenAiImageEditModel, ModelLookupError> {
+        self.image_edit_model(parse_model_id(model)?)
     }
 
     /// Create a lightweight portable buffered speech handle.
@@ -326,6 +344,18 @@ impl OpenAiProvider {
             )
             .expect("OpenAI family scopes share one canonical provider identity");
         registration = registration
+            .bind_image_edit(
+                self.runtime.family_scope_arc(ModelFamily::ImageEdit),
+                Arc::new({
+                    let provider = provider.clone();
+                    move |model| {
+                        Ok(Arc::new(provider.create_image_edit_model(model))
+                            as Arc<dyn ImageEditModel>)
+                    }
+                }),
+            )
+            .expect("OpenAI family scopes share one canonical provider identity");
+        registration = registration
             .bind_speech(
                 self.runtime.family_scope_arc(ModelFamily::Speech),
                 Arc::new({
@@ -412,6 +442,15 @@ impl OpenAiProvider {
         )
     }
 
+    fn create_image_edit_model(&self, model: ModelId) -> OpenAiImageEditModel {
+        OpenAiImageEditModel::new(
+            self.runtime.clone(),
+            self.runtime.family_scope_arc(ModelFamily::ImageEdit),
+            model,
+            self.runtime.image_edit_options.clone(),
+        )
+    }
+
     fn create_speech_model(&self, model: ModelId) -> OpenAiSpeechModel {
         OpenAiSpeechModel::new(
             self.runtime.clone(),
@@ -458,6 +497,14 @@ impl ImageModelProvider for OpenAiProvider {
 
     fn image_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         Ok(self.create_image_model(model))
+    }
+}
+
+impl ImageEditModelProvider for OpenAiProvider {
+    type Model = OpenAiImageEditModel;
+
+    fn image_edit_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        Ok(self.create_image_edit_model(model))
     }
 }
 
@@ -525,6 +572,7 @@ pub struct OpenAiProviderBuilder {
     chat_completions_defaults: OpenAiChatCompletionsOptions,
     embedding_defaults: OpenAiEmbeddingOptions,
     image_defaults: OpenAiImageOptions,
+    image_edit_defaults: OpenAiImageEditOptions,
     speech_defaults: OpenAiSpeechOptions,
     transcription_defaults: OpenAiTranscriptionOptions,
 }
@@ -618,6 +666,7 @@ impl OpenAiProviderBuilder {
             chat_completions_defaults: OpenAiChatCompletionsOptions::default(),
             embedding_defaults: OpenAiEmbeddingOptions::default(),
             image_defaults: OpenAiImageOptions::default(),
+            image_edit_defaults: OpenAiImageEditOptions::default(),
             speech_defaults: OpenAiSpeechOptions::default(),
             transcription_defaults: OpenAiTranscriptionOptions::default(),
         }
@@ -764,6 +813,11 @@ impl OpenAiProviderBuilder {
         self
     }
 
+    pub fn with_image_edit_defaults(mut self, defaults: OpenAiImageEditOptions) -> Self {
+        self.image_edit_defaults = defaults;
+        self
+    }
+
     pub fn with_speech_defaults(mut self, defaults: OpenAiSpeechOptions) -> Self {
         self.speech_defaults = defaults;
         self
@@ -777,6 +831,9 @@ impl OpenAiProviderBuilder {
     /// Validate static configuration and build one shared provider runtime.
     pub fn build(self) -> Result<OpenAiProvider, OpenAiConfigError> {
         self.credential.validate()?;
+        self.image_edit_defaults
+            .validate()
+            .map_err(OpenAiConfigError::InvalidImageEditDefaults)?;
         self.responses_defaults
             .validate_values()
             .map_err(OpenAiConfigError::InvalidResponsesDefaults)?;
@@ -1007,6 +1064,7 @@ impl OpenAiProviderBuilder {
                 )?,
                 embedding_options: self.embedding_defaults,
                 image_options: self.image_defaults,
+                image_edit_options: self.image_edit_defaults,
                 speech_options: self.speech_defaults,
                 transcription_options: Arc::new(
                     TranscriptionDefaults::new(self.transcription_defaults).map_err(|_| {
@@ -1101,6 +1159,7 @@ pub(crate) struct OpenAiRuntime {
     chat_completions_options: OpenAiOptionMerger,
     embedding_options: OpenAiEmbeddingOptions,
     image_options: OpenAiImageOptions,
+    image_edit_options: OpenAiImageEditOptions,
     speech_options: OpenAiSpeechOptions,
     transcription_options: Arc<TranscriptionDefaults>,
     pub(crate) replay_safety: ReplaySafety,
@@ -1819,6 +1878,8 @@ pub enum OpenAiConfigError {
     InvalidEmbeddingDefaults(ProviderOptionError),
     #[error("invalid default image-generation options: {0}")]
     InvalidImageDefaults(ProviderOptionError),
+    #[error("invalid default image-edit options: {0}")]
+    InvalidImageEditDefaults(ProviderOptionError),
     #[error("invalid default speech options: {0}")]
     InvalidSpeechDefaults(ProviderOptionError),
     #[error("invalid default transcription options: {0}")]
@@ -2103,6 +2164,7 @@ mod tests {
                 ModelFamily::Language,
                 ModelFamily::Embedding,
                 ModelFamily::Image,
+                ModelFamily::ImageEdit,
                 ModelFamily::Speech,
                 ModelFamily::Transcription,
             ]

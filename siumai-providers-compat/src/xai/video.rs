@@ -1,11 +1,16 @@
 //! Provider-owned typed xAI video-generation jobs.
 
 use std::fmt;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use http::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use siumai_core::{CallOptions, Error, ErrorKind, ModelId, PublicDiagnosticText};
+use siumai_core::{
+    CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    PublicDiagnosticText, VideoJobId, VideoJobState, VideoJobStatus, VideoModel, VideoRequest,
+};
 use siumai_transport::{
     ProviderTransport, ReplaySafety, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
     TransportResponse,
@@ -13,8 +18,11 @@ use siumai_transport::{
 
 use super::files::XaiFileId;
 use crate::internal::media::{is_https_without_credentials, validate_ascii_id, validate_text};
+use crate::internal::video as portable;
 use siumai_compat_core::http::decode_json;
-use siumai_compat_core::media::{execute, post_json, status_error_kind, status_response_error};
+use siumai_compat_core::media::{
+    MediaRuntime, contextualize, execute, post_json, status_error_kind, status_response_error,
+};
 
 pub const VIDEO_SOURCE: &str =
     "https://docs.grok.com/developers/model-capabilities/video/generation";
@@ -41,6 +49,35 @@ pub enum XaiVideoAspectRatio {
     Portrait3By4,
     Landscape3By2,
     Portrait2By3,
+}
+
+impl XaiVideoAspectRatio {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Landscape16By9 => "16:9",
+            Self::Portrait9By16 => "9:16",
+            Self::Square => "1:1",
+            Self::Standard4By3 => "4:3",
+            Self::Portrait3By4 => "3:4",
+            Self::Landscape3By2 => "3:2",
+            Self::Portrait2By3 => "2:3",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, Error> {
+        [
+            Self::Landscape16By9,
+            Self::Portrait9By16,
+            Self::Square,
+            Self::Standard4By3,
+            Self::Portrait3By4,
+            Self::Landscape3By2,
+            Self::Portrait2By3,
+        ]
+        .into_iter()
+        .find(|ratio| ratio.as_str() == value)
+        .ok_or_else(|| Error::invalid_input("xAI video aspect ratio is unsupported"))
+    }
 }
 
 /// Optional first-frame input for video generation.
@@ -242,6 +279,127 @@ impl fmt::Debug for XaiVideoJobs {
     }
 }
 
+/// A portable Grok Video model backed by xAI's native video jobs.
+///
+/// Portable image input uses an HTTPS URL for the first frame.
+#[derive(Debug, Clone)]
+pub struct XaiVideoModel {
+    jobs: XaiVideoJobs,
+    descriptor: ModelDescriptor,
+}
+
+impl XaiVideoModel {
+    pub(crate) fn new(runtime: Arc<MediaRuntime>, model: ModelId) -> Self {
+        let descriptor = ModelDescriptor::from_scope(
+            runtime.scope.clone(),
+            model,
+            ModelFamily::Video,
+            runtime.instance_id.clone(),
+        );
+        Self {
+            jobs: XaiVideoJobs::new(runtime.transport.clone()),
+            descriptor,
+        }
+    }
+}
+
+impl Model for XaiVideoModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+}
+
+#[async_trait]
+impl VideoModel for XaiVideoModel {
+    async fn submit_video(
+        &self,
+        request: VideoRequest,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            portable::validate_call(&options)?;
+            let mut native =
+                XaiVideoCreateRequest::new(self.model_id().as_str(), request.prompt())?;
+            if let Some(ratio) = request.aspect_ratio() {
+                native = native.with_aspect_ratio(XaiVideoAspectRatio::parse(ratio)?);
+            }
+            if let Some(seconds) = request.duration_seconds() {
+                let seconds = u8::try_from(seconds).map_err(|_| {
+                    Error::invalid_input("xAI video duration must be between one and 15 seconds")
+                })?;
+                native = native.with_duration_seconds(seconds)?;
+            }
+            if let Some(image) = request.reference_image() {
+                let url = portable::reference_url(image, 4_096)?;
+                native = native.with_image_url(url).map_err(|source| {
+                    Error::invalid_input("xAI video reference image must be an HTTPS URL")
+                        .with_source(source)
+                })?;
+            }
+            let job = self.jobs.create(native, options).await?;
+            portable::status(self, job.id.as_str(), VideoJobState::Queued)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::SubmitVideo, self.descriptor()))
+    }
+
+    async fn video_status(
+        &self,
+        id: &VideoJobId,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            portable::validate_call(&options)?;
+            let job = self
+                .jobs
+                .get(&XaiVideoJobId::new(id.as_str())?, options)
+                .await?;
+            let state = match &job {
+                XaiVideoJobState::Pending { progress }
+                    if progress.is_some_and(|value| value > 0.0) =>
+                {
+                    VideoJobState::Running
+                }
+                XaiVideoJobState::Pending { .. } => VideoJobState::Queued,
+                XaiVideoJobState::Completed { .. } => VideoJobState::Succeeded,
+                XaiVideoJobState::Failed { .. } | XaiVideoJobState::Expired => {
+                    VideoJobState::Failed
+                }
+            };
+            let mut status = portable::status(self, id.as_str(), state)?;
+            match job {
+                XaiVideoJobState::Pending { progress } => {
+                    status.progress_percent = percent(progress)
+                }
+                XaiVideoJobState::Completed {
+                    video, progress, ..
+                } => {
+                    status.progress_percent = percent(progress);
+                    status.videos.push(portable::artifact(
+                        Some(&video.url),
+                        video.duration_seconds.and_then(portable::whole_seconds),
+                    )?);
+                }
+                XaiVideoJobState::Failed { .. } => {
+                    status.failure_message = Some("xAI video generation failed".to_owned())
+                }
+                XaiVideoJobState::Expired => {
+                    status.failure_message = Some("xAI video job expired".to_owned())
+                }
+            }
+            Ok(status)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::GetVideoStatus, self.descriptor()))
+    }
+}
+
+fn percent(progress: Option<f64>) -> Option<u8> {
+    progress
+        .filter(|value| *value <= 1.0)
+        .map(|value| (value * 100.0).round() as u8)
+}
+
 fn create_plan(request: XaiVideoCreateRequest) -> Result<RequestPlan, Error> {
     let mut body = Map::from_iter([
         (
@@ -256,18 +414,7 @@ fn create_plan(request: XaiVideoCreateRequest) -> Result<RequestPlan, Error> {
     if let Some(aspect_ratio) = request.aspect_ratio {
         body.insert(
             "aspect_ratio".to_string(),
-            Value::String(
-                match aspect_ratio {
-                    XaiVideoAspectRatio::Landscape16By9 => "16:9",
-                    XaiVideoAspectRatio::Portrait9By16 => "9:16",
-                    XaiVideoAspectRatio::Square => "1:1",
-                    XaiVideoAspectRatio::Standard4By3 => "4:3",
-                    XaiVideoAspectRatio::Portrait3By4 => "3:4",
-                    XaiVideoAspectRatio::Landscape3By2 => "3:2",
-                    XaiVideoAspectRatio::Portrait2By3 => "2:3",
-                }
-                .to_string(),
-            ),
+            Value::String(aspect_ratio.as_str().to_owned()),
         );
     }
     if let Some(resolution) = request.resolution {

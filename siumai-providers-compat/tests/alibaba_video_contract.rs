@@ -1,4 +1,5 @@
 #![cfg(feature = "alibaba")]
+#![deny(unsafe_code)]
 
 use serde_json::{Value, json};
 use siumai_core::{CallOptions, ErrorKind, ReplayDomain, ReplayDomainId};
@@ -25,7 +26,7 @@ fn provider(server: &MockServer, download_policy: AlibabaVideoDownloadPolicy) ->
 }
 
 #[test]
-fn video_models_share_the_alibaba_identity_without_entering_stable_registry_families() {
+fn native_video_models_share_the_alibaba_identity() {
     let endpoint = EndpointConfig::local_explicit("http://127.0.0.1:9/api/v1").unwrap();
     let provider = AlibabaProvider::builder(AlibabaCredential::unauthenticated())
         .with_video_endpoint(endpoint)

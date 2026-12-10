@@ -23,6 +23,8 @@ mod endpoint;
 mod eventstream;
 mod http;
 mod image;
+mod image_edit;
+mod image_mask;
 pub mod models;
 mod options;
 mod profile;
@@ -40,6 +42,7 @@ pub use embedding::{
     BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
 };
 pub use image::{BedrockImageModel, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle};
+pub use image_edit::{BedrockImageEditModel, BedrockImageEditOptions, BedrockOutpaintingMode};
 pub use options::{
     BedrockConverseOptions, BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode,
     BedrockGuardrailTrace, BedrockPerformanceLatency, BedrockReasoningConfig,

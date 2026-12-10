@@ -17,9 +17,9 @@ use crate::{
     options::{rejected, typed_options},
 };
 
-const PNG: &str = "image/png";
-const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const PNG: &str = "image/png";
+pub(crate) const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_SEED: u32 = 2_147_483_646;
 // Historical Titan Image Generator G1 TEXT_IMAGE resolutions from AWS.
 const TITAN_IMAGE_SIZES: &[(u32, u32)] = &[
@@ -80,32 +80,7 @@ impl TypedProviderOptions for BedrockImageOptions {
     const MODEL_FAMILY: ModelFamily = ModelFamily::Image;
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
-        if self
-            .cfg_scale
-            .is_some_and(|scale| !(1.1..=10.0).contains(&scale))
-        {
-            return Err(rejected(
-                "cfg_scale",
-                "expected a finite value between 1.1 and 10",
-            ));
-        }
-        if self.seed.is_some_and(|seed| seed > MAX_SEED) {
-            return Err(rejected(
-                "seed",
-                "the seed exceeds the Bedrock image model range",
-            ));
-        }
-        if self
-            .negative_text
-            .as_ref()
-            .is_some_and(|text| !valid_prompt(text, 1024))
-        {
-            return Err(rejected(
-                "negative_text",
-                "expected nonempty negative text up to 1024 characters",
-            ));
-        }
-        Ok(())
+        validate_options(self.cfg_scale, self.seed, self.negative_text.as_deref())
     }
 
     fn binding_requirement(&self) -> ProviderOptionBindingRequirement {
@@ -163,50 +138,7 @@ impl BedrockImageModel {
         self.limits().validate(&request)?;
         let native: BedrockImageOptions = typed_options(&options, self)?;
         let body = encode(self.model_id().as_str(), &request, native)?;
-        let plan = http::plan(
-            self,
-            "invoke",
-            "application/json",
-            &body,
-            ReplaySafety::Never,
-        )?;
-        let (status, headers, bytes) = self.transport.execute(plan, options).await?.into_parts();
-        if !status.is_success() {
-            return Err(http::response_error(status, &headers, &bytes));
-        }
-        let wire: ImageOutput = http::decode_json(&bytes)?;
-        if wire.images.len() > request.count() as usize {
-            return Err(Error::protocol_violation(
-                "Bedrock returned more images than requested",
-            ));
-        }
-        if wire.error.is_some() {
-            if wire.images.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::Provider,
-                    "Bedrock image generation reported an in-band failure",
-                ));
-            }
-            if wire.images.len() == request.count() as usize {
-                return Err(Error::protocol_violation(
-                    "Bedrock reported an image generation error alongside all requested images",
-                ));
-            }
-        }
-        let images = wire
-            .images
-            .into_iter()
-            .map(decode_image)
-            .collect::<Result<_, _>>()?;
-        let response = ImageResponse {
-            images,
-            metadata: http::metadata(self, &headers),
-            usage: Usage::default(),
-            warnings: Vec::new(),
-            provider: Default::default(),
-        };
-        response.validate(&request)?;
-        Ok(response)
+        invoke_image(&self.transport, self, &request, &body, options).await
     }
 }
 
@@ -235,8 +167,87 @@ impl ImageModel for BedrockImageModel {
     }
 }
 
-fn valid_prompt(text: &str, limit: usize) -> bool {
+pub(crate) async fn invoke_image(
+    transport: &ProviderTransport,
+    model: &impl Model,
+    request: &ImageRequest,
+    body: &Value,
+    options: CallOptions,
+) -> Result<ImageResponse, Error> {
+    let plan = http::plan(
+        model,
+        "invoke",
+        "application/json",
+        body,
+        ReplaySafety::Never,
+    )?;
+    let (status, headers, bytes) = transport.execute(plan, options).await?.into_parts();
+    if !status.is_success() {
+        return Err(http::response_error(status, &headers, &bytes));
+    }
+    let wire: ImageOutput = http::decode_json(&bytes)?;
+    if wire.images.len() > request.count() as usize {
+        return Err(Error::protocol_violation(
+            "Bedrock returned more images than requested",
+        ));
+    }
+    if wire.error.is_some() {
+        if wire.images.is_empty() {
+            return Err(Error::new(
+                ErrorKind::Provider,
+                "Bedrock image generation reported an in-band failure",
+            ));
+        }
+        if wire.images.len() == request.count() as usize {
+            return Err(Error::protocol_violation(
+                "Bedrock reported an image generation error alongside all requested images",
+            ));
+        }
+    }
+    let images = wire
+        .images
+        .into_iter()
+        .map(decode_image)
+        .collect::<Result<_, _>>()?;
+    let response = ImageResponse {
+        images,
+        metadata: http::metadata(model, &headers),
+        usage: Usage::default(),
+        warnings: Vec::new(),
+        provider: Default::default(),
+    };
+    response.validate(request)?;
+    Ok(response)
+}
+
+pub(crate) fn valid_prompt(text: &str, limit: usize) -> bool {
     !text.trim().is_empty() && text.chars().take(limit + 1).count() <= limit
+}
+
+pub(crate) fn validate_options(
+    cfg_scale: Option<f64>,
+    seed: Option<u32>,
+    negative_text: Option<&str>,
+) -> Result<(), ProviderOptionError> {
+    if cfg_scale.is_some_and(|scale| !(1.1..=10.0).contains(&scale)) {
+        return Err(rejected(
+            "cfg_scale",
+            "expected a finite value between 1.1 and 10",
+        ));
+    }
+    if seed.is_some_and(|seed| seed > MAX_SEED) {
+        return Err(rejected(
+            "seed",
+            "the seed exceeds the Bedrock image model range",
+        ));
+    }
+    if negative_text.is_some_and(|text| !valid_prompt(text, 1024)) {
+        return Err(rejected(
+            "negative_text",
+            "expected nonempty negative text up to 1024 characters",
+        ));
+    }
+    Ok(())
 }
 
 fn encode(
@@ -274,7 +285,12 @@ fn encode(
         }
         params["style"] = json!(style);
     }
-    let mut config = json!({"numberOfImages": request.count()});
+    let mut config = generation_config(
+        request.count(),
+        options.quality,
+        options.cfg_scale,
+        options.seed,
+    );
     if let Some(size) = request.size() {
         let (width, height) = (size.width(), size.height());
         if model == AMAZON_NOVA_CANVAS {
@@ -300,18 +316,28 @@ fn encode(
         config["width"] = json!(width);
         config["height"] = json!(height);
     }
-    if let Some(quality) = options.quality {
-        config["quality"] = json!(quality);
-    }
-    if let Some(cfg_scale) = options.cfg_scale {
-        config["cfgScale"] = json!(cfg_scale);
-    }
-    if let Some(seed) = options.seed {
-        config["seed"] = json!(seed);
-    }
     Ok(
         json!({"taskType": "TEXT_IMAGE", "textToImageParams": params, "imageGenerationConfig": config}),
     )
+}
+
+pub(crate) fn generation_config(
+    count: u32,
+    quality: Option<BedrockImageQuality>,
+    cfg_scale: Option<f64>,
+    seed: Option<u32>,
+) -> Value {
+    let mut config = json!({"numberOfImages": count});
+    if let Some(quality) = quality {
+        config["quality"] = json!(quality);
+    }
+    if let Some(cfg_scale) = cfg_scale {
+        config["cfgScale"] = json!(cfg_scale);
+    }
+    if let Some(seed) = seed {
+        config["seed"] = json!(seed);
+    }
+    config
 }
 
 fn decode_image(encoded: String) -> Result<ImageArtifact, Error> {

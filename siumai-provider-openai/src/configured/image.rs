@@ -813,7 +813,7 @@ fn protocol_moderation(value: OpenAiImageModeration) -> ImageModeration {
     }
 }
 
-fn protocol_output_format(value: OpenAiImageOutputFormat) -> ImageOutputFormat {
+pub(super) fn protocol_output_format(value: OpenAiImageOutputFormat) -> ImageOutputFormat {
     match value {
         OpenAiImageOutputFormat::Png => ImageOutputFormat::Png,
         OpenAiImageOutputFormat::Jpeg => ImageOutputFormat::Jpeg,
@@ -859,7 +859,7 @@ fn request_plan_error(source: siumai_transport::RequestBuildError) -> Error {
     )
 }
 
-fn response_request_id(headers: &siumai_transport::ResponseHeaders) -> Option<String> {
+pub(super) fn response_request_id(headers: &siumai_transport::ResponseHeaders) -> Option<String> {
     ["x-request-id", "request-id"].into_iter().find_map(|name| {
         headers
             .get(&HeaderName::from_static(name))

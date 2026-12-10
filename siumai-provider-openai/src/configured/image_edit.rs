@@ -1,0 +1,440 @@
+//! OpenAI portable `/v1/images/edits` implementation.
+
+use std::{fmt, sync::Arc};
+
+use async_trait::async_trait;
+use http::Method;
+use http::header::{ACCEPT, HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use siumai_core::{
+    CallOptions, Error, ErrorContext, ErrorKind, ImageEditInput, ImageEditModel, ImageEditRequest,
+    ImageLimits, ImageRequest, ImageResponse, MaskSemantics, MediaData, Model, ModelDescriptor,
+    ModelFamily, ModelId, ModelOperation, ProviderOptionError, ProviderScope, TypedProviderOptions,
+};
+use siumai_protocol_openai::image::decode_image_response;
+use siumai_transport::{
+    MultipartBody, MultipartPart, ReplaySafety, RequestBody, RequestHeaders, RequestPlan,
+    RequestTarget,
+};
+
+use super::http_error::{request_build_error, response_error};
+use super::image::{protocol_output_format, response_request_id};
+use super::provider::OpenAiRuntime;
+use super::tools::{
+    OpenAiImageBackground, OpenAiImageInputFidelity, OpenAiImageOutputFormat,
+    validate_image_background,
+};
+
+pub(crate) const API_MODE_ID: &str = "image-edits";
+const TARGET: &str = "/images/edits";
+const MAX_USER_BYTES: usize = 2_048;
+
+/// Quality controls for OpenAI image edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum OpenAiImageEditQuality {
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+/// Typed controls for OpenAI image-edit calls.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct OpenAiImageEditOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<OpenAiImageInputFidelity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<OpenAiImageBackground>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality: Option<OpenAiImageEditQuality>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<OpenAiImageOutputFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_compression: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+impl fmt::Debug for OpenAiImageEditOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiImageEditOptions")
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenAiImageEditOptions {
+    pub const fn with_input_fidelity(mut self, value: OpenAiImageInputFidelity) -> Self {
+        self.input_fidelity = Some(value);
+        self
+    }
+
+    pub const fn with_background(mut self, value: OpenAiImageBackground) -> Self {
+        self.background = Some(value);
+        self
+    }
+
+    pub const fn with_quality(mut self, value: OpenAiImageEditQuality) -> Self {
+        self.quality = Some(value);
+        self
+    }
+
+    pub const fn with_output_format(mut self, value: OpenAiImageOutputFormat) -> Self {
+        self.output_format = Some(value);
+        self
+    }
+
+    pub fn with_output_compression(mut self, value: u8) -> Result<Self, ProviderOptionError> {
+        self.output_compression = Some(value);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn with_user(mut self, value: impl Into<String>) -> Result<Self, ProviderOptionError> {
+        self.user = Some(value.into());
+        self.validate()?;
+        Ok(self)
+    }
+
+    fn validate_output(&self, format: OpenAiImageOutputFormat) -> Result<(), ProviderOptionError> {
+        if self.output_compression.is_some()
+            && !matches!(
+                format,
+                OpenAiImageOutputFormat::Jpeg | OpenAiImageOutputFormat::Webp
+            )
+        {
+            return Err(rejected(
+                "output_compression",
+                "compression requires jpeg or webp output",
+            ));
+        }
+        validate_image_background(format, self.background)
+    }
+}
+
+impl TypedProviderOptions for OpenAiImageEditOptions {
+    const NAMESPACE: &'static str = "openai";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::ImageEdit;
+    const API_MODE: Option<&'static str> = Some(API_MODE_ID);
+
+    fn validate(&self) -> Result<(), ProviderOptionError> {
+        if self.output_compression.is_some_and(|value| value > 100) {
+            return Err(rejected("output_compression", "must be between 0 and 100"));
+        }
+        if let Some(format) = self.output_format {
+            if !matches!(
+                format,
+                OpenAiImageOutputFormat::Png
+                    | OpenAiImageOutputFormat::Jpeg
+                    | OpenAiImageOutputFormat::Webp
+            ) {
+                return Err(rejected(
+                    "output_format",
+                    "image edits support png, jpeg, or webp output",
+                ));
+            }
+            self.validate_output(format)?;
+        }
+        if self.user.as_deref().is_some_and(|value| {
+            value.trim().is_empty()
+                || value.len() > MAX_USER_BYTES
+                || value.chars().any(char::is_control)
+        }) {
+            return Err(rejected(
+                "user",
+                "must be non-empty, contain no control characters, and be at most 2048 bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A lightweight handle for the multipart Images edit endpoint.
+#[derive(Clone)]
+pub struct OpenAiImageEditModel {
+    runtime: Arc<OpenAiRuntime>,
+    descriptor: ModelDescriptor,
+    defaults: OpenAiImageEditOptions,
+}
+
+impl OpenAiImageEditModel {
+    pub(crate) fn new(
+        runtime: Arc<OpenAiRuntime>,
+        scope: Arc<ProviderScope>,
+        model: ModelId,
+        defaults: OpenAiImageEditOptions,
+    ) -> Self {
+        let instance_id = runtime.instance_id.clone();
+        Self {
+            runtime,
+            descriptor: ModelDescriptor::from_scope(
+                scope,
+                model,
+                ModelFamily::ImageEdit,
+                instance_id,
+            ),
+            defaults,
+        }
+    }
+
+    fn options(
+        &self,
+        request: &ImageEditRequest,
+        call: &CallOptions,
+    ) -> Result<OpenAiImageEditOptions, Error> {
+        let selection = call.provider_options_for(self).map_err(option_error)?;
+        if selection.raw_override().is_some() {
+            return Err(Error::invalid_input(
+                "OpenAI image edits accept only typed provider options",
+            ));
+        }
+        let mut options = self.defaults.clone();
+        for entry in selection.typed() {
+            let layer: OpenAiImageEditOptions =
+                serde_json::from_value(Value::Object(entry.value().clone()))
+                    .map_err(|_| Error::invalid_input("OpenAI image edit options are invalid"))?;
+            options.input_fidelity = layer.input_fidelity.or(options.input_fidelity);
+            options.background = layer.background.or(options.background);
+            options.quality = layer.quality.or(options.quality);
+            options.output_format = layer.output_format.or(options.output_format);
+            options.output_compression = layer.output_compression.or(options.output_compression);
+            options.user = layer.user.or(options.user);
+        }
+        if let Some(format) = request.format().map(parse_output_format).transpose()? {
+            if options.output_format.is_some_and(|native| native != format) {
+                return Err(Error::invalid_input(
+                    "portable image edit format conflicts with OpenAI output_format",
+                ));
+            }
+            options.output_format = Some(format);
+        }
+        options.validate().map_err(option_error)?;
+        if options.output_format.is_none() {
+            options
+                .validate_output(OpenAiImageOutputFormat::Png)
+                .map_err(option_error)?;
+        }
+        Ok(options)
+    }
+
+    fn plan(
+        &self,
+        request: &ImageEditRequest,
+        options: &OpenAiImageEditOptions,
+    ) -> Result<RequestPlan, Error> {
+        if !(1..=16).contains(&request.images().len()) {
+            return Err(Error::invalid_input(
+                "OpenAI image edits require one to 16 input images",
+            ));
+        }
+        let mut parts = vec![
+            multipart_text("model", self.model_id().as_str())?,
+            multipart_text("prompt", request.prompt())?,
+        ];
+        let image_name = if request.images().len() > 1 {
+            "image[]"
+        } else {
+            "image"
+        };
+        for image in request.images() {
+            parts.push(image_part(
+                image_name,
+                image,
+                default_filename(&image.media_type),
+            )?);
+        }
+        if let Some(mask) = request.mask() {
+            if mask.semantics != MaskSemantics::TransparentIsEditable {
+                return Err(Error::invalid_input(
+                    "OpenAI image edits require transparent-is-editable mask semantics",
+                ));
+            }
+            if !mask.input.media_type.eq_ignore_ascii_case("image/png") {
+                return Err(Error::invalid_input(
+                    "OpenAI image edit masks must use image/png",
+                ));
+            }
+            parts.push(image_part("mask", &mask.input, "mask.png")?);
+        }
+        let size = request
+            .size()
+            .map(|size| format!("{}x{}", size.width(), size.height()));
+        if let Some(size) = size.as_deref() {
+            parts.push(multipart_text("size", size)?);
+        }
+        if request.count() > 1 {
+            parts.push(multipart_text("n", &request.count().to_string())?);
+        }
+        let fields = serde_json::to_value(options).map_err(serialize_error)?;
+        for (name, value) in fields.as_object().into_iter().flatten() {
+            match value {
+                Value::String(value) => parts.push(multipart_text(name, value)?),
+                Value::Number(value) => parts.push(multipart_text(name, &value.to_string())?),
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::Internal,
+                        "invalid OpenAI image edit form field",
+                    ));
+                }
+            }
+        }
+        let headers = RequestHeaders::new()
+            .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
+            .map_err(request_plan_error)?;
+        RequestPlan::new(
+            Method::POST,
+            RequestTarget::new(TARGET).map_err(request_plan_error)?,
+        )
+        .with_headers(headers)
+        .with_body(RequestBody::multipart(MultipartBody::new(parts)))
+        .with_replay_safety(ReplaySafety::Never)
+        .map_err(request_plan_error)
+    }
+
+    fn contextualize(&self, error: Error) -> Error {
+        error.with_context(ErrorContext {
+            operation: Some(ModelOperation::EditImage),
+            provider: Some(self.provider_id().clone()),
+            model: Some(self.model_id().clone()),
+            ..Default::default()
+        })
+    }
+}
+
+impl Model for OpenAiImageEditModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+}
+
+impl fmt::Debug for OpenAiImageEditModel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiImageEditModel")
+            .field("descriptor", &self.descriptor)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl ImageEditModel for OpenAiImageEditModel {
+    fn limits(&self) -> ImageLimits {
+        ImageLimits {
+            max_outputs_per_call: Some(10),
+        }
+    }
+
+    fn supported_mask_semantics(&self) -> Option<MaskSemantics> {
+        Some(MaskSemantics::TransparentIsEditable)
+    }
+
+    async fn edit_image(
+        &self,
+        request: ImageEditRequest,
+        call: CallOptions,
+    ) -> Result<ImageResponse, Error> {
+        async {
+            let call = call.resolve_deadline()?;
+            let image_request = ImageRequest::new(request.prompt())?.with_count(request.count())?;
+            self.limits().validate(&image_request)?;
+            let options = self.options(&request, &call)?;
+            let plan = self.plan(&request, &options)?;
+            let response = self.runtime.transport.execute(plan, call).await?;
+            if !response.status().is_success() {
+                return Err(response_error(
+                    "OpenAI rejected the image edit request",
+                    response,
+                ));
+            }
+            let (_, headers, body) = response.into_parts();
+            let format = options.output_format.map(protocol_output_format);
+            let mut decoded =
+                decode_image_response(&body, &image_request, self.model_id(), format)?;
+            decoded.metadata.request_id = response_request_id(&headers);
+            Ok(decoded)
+        }
+        .await
+        .map_err(|error| self.contextualize(error))
+    }
+}
+
+fn multipart_text(name: &str, value: &str) -> Result<MultipartPart, Error> {
+    MultipartPart::field(name, value.as_bytes().to_vec()).map_err(request_plan_error)
+}
+
+fn image_part(
+    name: &str,
+    input: &ImageEditInput,
+    default_filename: &str,
+) -> Result<MultipartPart, Error> {
+    let MediaData::Bytes(bytes) = &input.data else {
+        return Err(Error::invalid_input(
+            "OpenAI image edits require image and mask bytes",
+        ));
+    };
+    if bytes.is_empty() {
+        return Err(Error::invalid_input(
+            "OpenAI image edit files must not be empty",
+        ));
+    }
+    let content_type = HeaderValue::from_str(&input.media_type).map_err(|source| {
+        Error::invalid_input("OpenAI image media type is invalid").with_source(source)
+    })?;
+    MultipartPart::file(
+        name,
+        input.filename.as_deref().unwrap_or(default_filename),
+        content_type,
+        bytes.clone(),
+    )
+    .map_err(request_plan_error)
+}
+
+fn default_filename(media_type: &str) -> &'static str {
+    match media_type.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "image.jpg",
+        "image/webp" => "image.webp",
+        _ => "image.png",
+    }
+}
+
+fn parse_output_format(value: &str) -> Result<OpenAiImageOutputFormat, Error> {
+    match value.to_ascii_lowercase().as_str() {
+        "png" | "image/png" => Ok(OpenAiImageOutputFormat::Png),
+        "jpeg" | "jpg" | "image/jpeg" => Ok(OpenAiImageOutputFormat::Jpeg),
+        "webp" | "image/webp" => Ok(OpenAiImageOutputFormat::Webp),
+        _ => Err(Error::invalid_input(
+            "OpenAI image edit output format must be png, jpeg, or webp",
+        )),
+    }
+}
+
+fn serialize_error(source: serde_json::Error) -> Error {
+    Error::new(
+        ErrorKind::Internal,
+        "OpenAI image edit option could not be encoded",
+    )
+    .with_source(source)
+}
+
+fn request_plan_error(source: siumai_transport::RequestBuildError) -> Error {
+    request_build_error(
+        "OpenAI image edit request violates the transport contract",
+        source,
+    )
+}
+
+fn rejected(path: &str, reason: &str) -> ProviderOptionError {
+    ProviderOptionError::Rejected {
+        path: path.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+fn option_error(source: ProviderOptionError) -> Error {
+    Error::invalid_input("provider options are invalid for OpenAI image edits").with_source(source)
+}

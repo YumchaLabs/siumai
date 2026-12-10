@@ -1,4 +1,5 @@
-//! Bedrock model identifiers checked against AWS model cards and Rerank support on 2026-12-07.
+//! Bedrock model identifiers from AWS model cards and Rerank documentation.
+//! The Claude and image lifecycle advisories are dated 2026-12-10.
 //!
 //! These identifiers are advisory. Availability and inference profile selection
 //! belong to the caller. For model cards, see AWS's [model documentation].
@@ -28,7 +29,9 @@ pub const COHERE_EMBED_MULTILINGUAL_V3: &str = "cohere.embed-multilingual-v3";
 pub const COHERE_EMBED_V4: &str = "cohere.embed-v4:0";
 pub const AMAZON_RERANK_1_0: &str = "amazon.rerank-v1:0";
 pub const COHERE_RERANK_3_5: &str = "cohere.rerank-v3-5:0";
+/// Historical Nova Canvas model ID. AWS retired it on 2026-09-30.
 pub const AMAZON_NOVA_CANVAS: &str = "amazon.nova-canvas-v1:0";
+/// Historical Titan Image Generator G1 v2 model ID. AWS ended its lifecycle on 2026-06-30.
 pub const AMAZON_TITAN_IMAGE_GENERATOR_V2: &str = "amazon.titan-image-generator-v2:0";
 
 pub(crate) fn is_known_non_anthropic(model: &str) -> bool {

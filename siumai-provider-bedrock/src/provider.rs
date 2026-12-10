@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use siumai_core::{
-    EmbeddingModelProvider, ImageModelProvider, InvalidId, LanguageModelProvider, ModelDescriptor,
-    ModelFamily, ModelId, ModelLookupError, ProfileError, Provider, ProviderId, ProviderInstanceId,
-    ProviderProfile, ProviderRegistration, ProviderRegistrationError, ProviderScope, ReplayDomain,
-    ReplayDomainId, RerankModelProvider,
+    EmbeddingModelProvider, ImageEditModelProvider, ImageModelProvider, InvalidId,
+    LanguageModelProvider, ModelDescriptor, ModelFamily, ModelId, ModelLookupError, ProfileError,
+    Provider, ProviderId, ProviderInstanceId, ProviderProfile, ProviderRegistration,
+    ProviderRegistrationError, ProviderScope, ReplayDomain, ReplayDomainId, RerankModelProvider,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, ProviderHttpTransportSettings, ProviderTransport,
@@ -24,7 +24,7 @@ use crate::http::BedrockRetryClassifier;
 use crate::profile::BedrockProfile;
 use crate::{
     BedrockCredential, BedrockCredentialError, BedrockEmbeddingDialect, BedrockEmbeddingModel,
-    BedrockImageModel, BedrockLanguageModel, BedrockRerankModel,
+    BedrockImageEditModel, BedrockImageModel, BedrockLanguageModel, BedrockRerankModel,
 };
 
 /// Configured Amazon Bedrock client. Clones share the transport and provider identity.
@@ -102,6 +102,22 @@ impl BedrockProvider {
         self.image_model(ModelId::new(model)?)
     }
 
+    /// Acquire an inpainting or outpainting model using InvokeModel.
+    pub fn image_edit(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<BedrockImageEditModel, ModelLookupError> {
+        self.image_edit_model(ModelId::new(model)?)
+    }
+
+    /// Acquire an image-edit model for an open Bedrock model ID.
+    pub fn image_edit_model(
+        &self,
+        model: ModelId,
+    ) -> Result<BedrockImageEditModel, ModelLookupError> {
+        ImageEditModelProvider::image_edit_model(self, model)
+    }
+
     /// Acquire a text reranker by foundation model ID or explicit model ARN.
     ///
     /// AWS Agent Runtime uses SigV4. A caller-selected compatible gateway can
@@ -115,6 +131,7 @@ impl BedrockProvider {
         let language = self.clone();
         let embedding = self.clone();
         let image = self.clone();
+        let image_edit = self.clone();
         let registration = ProviderRegistration::from_language(
             self.0.profile.language.clone(),
             Arc::new(move |model| Ok(Arc::new(language.language_model(model)?))),
@@ -126,6 +143,10 @@ impl BedrockProvider {
         .bind_image(
             self.0.profile.invoke.clone(),
             Arc::new(move |model| Ok(Arc::new(image.image_model(model)?))),
+        )?
+        .bind_image_edit(
+            self.0.profile.invoke.clone(),
+            Arc::new(move |model| Ok(Arc::new(image_edit.image_edit_model(model)?))),
         )?;
         if self.0.rerank_transport.is_some() {
             let rerank = self.clone();
@@ -194,6 +215,18 @@ impl ImageModelProvider for BedrockProvider {
     fn image_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         let descriptor = self.descriptor(&self.0.profile.invoke, model, ModelFamily::Image)?;
         Ok(BedrockImageModel::new(self.0.transport.clone(), descriptor))
+    }
+}
+
+impl ImageEditModelProvider for BedrockProvider {
+    type Model = BedrockImageEditModel;
+
+    fn image_edit_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        let descriptor = self.descriptor(&self.0.profile.invoke, model, ModelFamily::ImageEdit)?;
+        Ok(BedrockImageEditModel::new(
+            self.0.transport.clone(),
+            descriptor,
+        ))
     }
 }
 

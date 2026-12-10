@@ -17,6 +17,7 @@ use siumai_core::{
 use super::native::family_scope;
 
 mod embedding;
+pub mod models;
 mod options;
 mod transcription;
 
