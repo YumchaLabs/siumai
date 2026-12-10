@@ -8,7 +8,7 @@ rules below before relying on it.
 
 | Area | Document | Status |
 |---|---|---|
-| Getting started | [Workspace README](../README.md), [facade guide](../siumai/README.md) | `0.11.0` quickstart, six-family selectors, and Cargo features |
+| Getting started | [Workspace README](../README.md), [facade guide](../siumai/README.md) | `0.12.0` quickstart, eight-family dual-namespace selectors, and Cargo features |
 | Repository working rules | [AGENTS.md](../AGENTS.md) | Current |
 | Contributor guide | [CONTRIBUTING.md](../CONTRIBUTING.md) | Current provider and validation checklist |
 | Architecture | [Architecture overview](architecture/overview.md) | Current crate ownership and dependency flow |
@@ -26,7 +26,7 @@ rules below before relying on it.
 | Claude on Vertex AI | [Vertex Anthropic guide](providers/google-vertex-anthropic.md) | Project-scoped Anthropic Messages evidence |
 | Amazon Bedrock | [Amazon Bedrock guide](providers/amazon-bedrock.md) | Converse, InvokeModel, credential rotation, and image model lifecycle |
 | Other provider guides | [Cohere](providers/cohere.md), [DeepSeek](providers/deepseek.md), [MiniMax](providers/minimax.md) | Dated provider/API-mode and resource evidence |
-| Breaking API migration | [0.11.0-beta.x to 0.11.0](migration/siumai-next.md) | Construction, family calls, runtime, and transport migration |
+| Breaking API migration | [0.11.0 to 0.12.0](migration/v0.12.md), [0.11.0-beta.x to 0.11.0](migration/siumai-next.md) | `0.12.0` breaking architecture, runtime, facade, server, and MCP migration |
 | Migrating from other SDKs | [From Vercel AI SDK, rig, and async-openai](migration/from-other-sdks.md) | Side-by-side API mapping, failover, deferred tools, and gateway patterns |
 | Release process | [Releasing](releasing.md) | Current manual workflow and known release-plz restart limitation |
 
@@ -44,7 +44,7 @@ to compile every facade example with its declared feature set.
 | [`ollama_local`](../siumai/examples/ollama_local.rs) | `ollama,runtime` | A language call to a local Ollama server |
 | [`provider_switching`](../siumai/examples/provider_switching.rs) | `openai,anthropic,google,runtime` | Shared call shape for three providers |
 | [`registry_and_builder`](../siumai/examples/registry_and_builder.rs) | `openai,ollama,registry` | Typed provider hubs and local route lookup |
-| [`axum_ui_stream`](../siumai/examples/axum_ui_stream.rs) | `openai,server` | Axum chat endpoint for Vercel AI SDK `useChat` |
+| [`axum_ui_stream`](../siumai/examples/axum_ui_stream.rs) | `openai,server-ui` | Axum chat endpoint for Vercel AI SDK `useChat` (zero downstream protocol codecs) |
 | [`multimodal_and_embeddings`](../siumai/examples/multimodal_and_embeddings.rs) | `openai,runtime` | Media input, embeddings, and cosine similarity |
 | [`all_modalities`](../siumai/examples/all_modalities.rs) | `openai,cohere` | Live OpenAI `gpt-image-2` generation, speech, transcription, and Cohere reranking |
 | [`agent_delegation_and_state`](../siumai/examples/agent_delegation_and_state.rs) | `runtime,macros` | Offline state injection, specialist delegation, and conversation history |

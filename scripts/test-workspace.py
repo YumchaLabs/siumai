@@ -20,6 +20,7 @@ FAST_PACKAGES = (
     "siumai",
 )
 FLAGSHIP_PACKAGES = (
+    "siumai-compat-core",
     "siumai-protocol-openai",
     "siumai-provider-openai",
     "siumai-protocol-anthropic",
@@ -27,6 +28,8 @@ FLAGSHIP_PACKAGES = (
     "siumai-provider-bedrock",
     "siumai-protocol-gemini",
     "siumai-provider-gemini",
+    "siumai-provider-cohere",
+    "siumai-provider-audio",
     "siumai-providers-compat",
 )
 

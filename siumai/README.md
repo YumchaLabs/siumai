@@ -180,23 +180,21 @@ client submits `approval-responded` parts, `extract_ui_approval_decisions` decod
 The host authenticates the actor and matches each approval ID to the pending run, step, and frozen
 call before honoring it. See the [offline Axum gateway](https://github.com/YumchaLabs/siumai/blob/main/siumai/examples/anthropic_and_ui_approval_gateway.rs).
 
-With `mcp`, use `McpClient::stdio_trusted` for a trusted local command, `McpClient::http` for
-Streamable HTTP, or `McpClient::http_with_bearer` for bearer authentication. HTTP quickstarts
-require host approval for tool execution. `.into_tools()` discovers tools that retain their session
-and reject stale catalog dispatch.
+With `mcp`, use `McpSession::connect_stdio` for a local stdio server or
+`McpSession::connect_http(McpHttpConfig::new(...))` for Streamable HTTP with composable Bearer /
+custom auth headers, routes, endpoint policy, limits, and three-stage deadlines. Tools require host
+approval by default, validate arguments against bounded local JSON Schemas before approval, and
+retain their session via `session.discover_tools().await?.into_tool_set()`.
 
 ```rust,no_run
 # #[cfg(feature = "mcp")]
 # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-use siumai::mcp::McpClient;
+use siumai::mcp::{McpHttpConfig, McpSession};
 
-let tools = McpClient::http_with_bearer(
-    "https://mcp.example/mcp",
-    std::env::var("MCP_ACCESS_TOKEN")?,
-)
-.await?
-.into_tools()
-.await?;
+let config = McpHttpConfig::new("https://mcp.example/mcp")
+    .with_bearer_token(std::env::var("MCP_ACCESS_TOKEN")?)?;
+let session = McpSession::connect_http(config).await?;
+let tools = session.discover_tools().await?.into_tool_set();
 # let _ = tools;
 # Ok(())
 # }

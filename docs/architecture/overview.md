@@ -1,53 +1,38 @@
 # Architecture Overview
 
-Status is current for Siumai `0.11.0`. The workspace manifest defines crate membership and the
-minimum supported Rust version. The 16 crates compose provider-neutral contracts, provider-owned
-execution, and application assembly. [Workspace manifest](../../Cargo.toml)
+Status is current for Siumai `0.12.0`. The workspace manifest defines crate membership and the
+minimum supported Rust version. The 19 crates compose provider-neutral contracts, lower-layer
+reusable execution kernels, provider-owned implementations, and application assembly with strictly
+acyclic downward dependencies. [Workspace manifest](../../Cargo.toml)
 
 ## Layer map
 
 | Layer | Crates | Ownership |
 |---|---|---|
-| Shared contracts | `siumai-core` | The object-safe `LanguageModel`, `EmbeddingModel`, `ImageModel`, `SpeechModel`, `TranscriptionModel`, and `RerankModel` traits. Canonical messages, stream events and terminal outcomes, model identity, typed options, redacted errors and partial output, `GenerationConfig` with portable `ReasoningEffort`, and `Usage` with explicit unknown counts. Includes `FallbackLanguageModel` ordered failover, language middleware, and all six offline model mocks. Core has no production Tokio dependency. |
-| Transport | `siumai-transport` | Endpoints and credential audiences, HTTP framing and bounds, cancellation, admission, authenticated submission, and replay-aware retries. `SystemProxy` is the default HTTP route. `strict_direct()` and explicit trusted CONNECT provide other routing policies. WebSocket support is opt-in through `websocket`. |
-| Wire protocols | `siumai-protocol-openai`, `siumai-protocol-anthropic`, `siumai-protocol-gemini` | HTTP-independent wire codecs and stream state machines: bidirectional inbound request decoding and outbound JSON/SSE encoding for OpenAI Chat Completions, OpenAI Responses, Anthropic Messages (`Strict` and `CrossProtocol` projection modes), and Gemini GenerateContent, plus provider-side client/stream codecs for Gemini Interactions. |
-| Native providers | `siumai-provider-openai`, `siumai-provider-anthropic`, `siumai-provider-gemini`, `siumai-provider-bedrock` | Configured credentials and endpoints, typed options and annotations, dated model advice, model handles, and native resources (OpenAI Responses/Files/Vector Stores/Conversations/Batches, Anthropic Messages/Files/Batches/Vertex Claude, Gemini Interactions/GenerateContent/Files/CachedContents/Veo/Vertex Gemini, and Amazon Bedrock Converse/ConverseStream, InvokeModel embeddings and images, and SigV4 Agent Runtime Rerank). |
-| Compatibility engines and vendor integrations | `siumai-providers-compat` | OpenAI-compatible and Anthropic-compatible execution engines, 13 compatible presets, and 10 focused vendor modules, all behind additive features with an empty default set. |
-| Runtime and macros | `siumai-runtime`, `siumai-macros` | In-memory text and tool loops, typed output with local validation and wire schema lowering, bounded partial JSON and array element streaming, `decide` / `decide_bool` / `decide_typed`, `batch_map` bounded concurrency, `DeferredTool` dynamic tool discovery, `Agent`, delegation, `Conversation`, SmoothStream, and `#[siumai::tool]` with host-injected `#[state]`. |
-| Registry | `siumai-registry` | Immutable `route:model` lookup over configured registrations, with one binding per family in each registration and canonical route identity on the resolved handle. |
-| Integrations | `siumai-mcp`, `siumai-server` | Lifecycle-safe MCP discovery and catalog fingerprinting, bounded server trust and ingress, four bidirectional model protocol adapters (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, Gemini GenerateContent: inbound request decode + JSON/SSE/Axum), and Vercel UI Message Stream Protocol v1 (UI history/approval decoding + UI SSE). |
-| Facade | `siumai` | Curated exports, typed `Siumai::builder()` hubs, process-shared lazy selectors, and the six family entry points. The facade exposes optional runtime, Registry, MCP, and server namespaces. |
-
-The 13 compatible presets are `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`,
-`together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, and `nvidia`. The 10
-focused vendor features are `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`,
-`minimax`, `cohere`, `deepgram`, and `elevenlabs`. Cohere implements native v2 Chat, embedding,
-reranking, and model-less transcription. [Provider support policy](../providers/support-policy.md)
-
-Azure OpenAI's resource v1 preset binds Language, Embedding, Image, Speech, and Transcription to
-Azure deployments and offers an explicit Responses mode. Mistral adds text embeddings and
-final-result transcription alongside Chat Completions. OpenRouter owns typed routing, reasoning,
-and usage options, while the Perplexity preset owns Sonar search controls and citation projection.
-[Compatible endpoints](../providers/openai-compatible.md)
+| Shared contracts | `siumai-core` | Zero-workspace-dependency contracts: the 8 object-safe family traits (`LanguageModel`, `EmbeddingModel`, `ImageModel`, `ImageEditModel`, `SpeechModel`, `TranscriptionModel`, `RerankModel`, `VideoModel`), canonical messages, stream events and terminal outcomes, execution identity (`executed_descriptor`, `executed_route`), `FallbackPlan`, `StructuredOutputSchemaRules`, `MaskSemantics`, unified `Error` owning optional `PartialLanguageOutput` and diagnostic helpers, `Usage` preserving unknown counts, `FallbackLanguageModel`, middleware (`LanguageModelMiddleware`, `EmbeddingModelMiddleware`, `ImageModelMiddleware`), and offline mocks. Core has no production Tokio dependency. |
+| Transport | `siumai-transport` | Endpoints and credential audiences, HTTP framing and bounds (including aggregate in-flight `max_total_buffered_response_bytes` and `max_idle_connections_per_host`), cancellation, admission, authenticated submission, replay-aware retries, `TrustedHttpClient`, `parse_retry_after`, and opt-in `websocket`. `SystemProxy` is the default HTTP route; `strict_direct()` and explicit `TrustedConnect` provide hardened policies. |
+| Wire protocols | `siumai-protocol-openai`, `siumai-protocol-anthropic`, `siumai-protocol-gemini` | HTTP-independent wire codecs and stream state machines: bidirectional inbound request decoding and outbound JSON/SSE encoding for OpenAI Chat Completions, OpenAI Responses, Anthropic Messages (including `usage.iterations` attribution and `Strict`/`CrossProtocol` modes), and Gemini GenerateContent, plus Gemini Interactions client/stream codecs (`previous_interaction_id`, `background`). |
+| Reusable compat kernel | `siumai-compat-core` | Zero-brand lower-layer execution engines (`openai-compatible` and `anthropic-compatible`) plus shared bounded SSE lifecycle framing (`SseFrames`), HTTP error/diagnostic decoding (`param`, `code`, `type`, delta-seconds and HTTP-date `Retry-After`), and bounded async job polling (`poll_until_ready`). Depends on no branded provider crate or preset crate. |
+| Native providers | `siumai-provider-openai`, `siumai-provider-anthropic`, `siumai-provider-gemini`, `siumai-provider-bedrock`, `siumai-provider-cohere`, `siumai-provider-audio` | Configured credentials and endpoints, typed options and annotations, dated model advisories, concrete model handles, and native resources. Includes OpenAI Responses/Chat/Images/`/v1/images/edits`/Audio/Files/Batches, Anthropic & Vertex Claude Messages/Batches/Files, Gemini Interactions/GenerateContent/Nano Banana 3/Files/CachedContents/Veo `VideoModel`/Vertex Gemini, Bedrock Converse/InvokeModel/Rerank/`ImageEditModel` (with palette-based PNG mask inversion), native Cohere v2 Chat (`logprobs`)/Multimodal Embeddings/Rerank/Modeled Transcription, and Deepgram + ElevenLabs audio (`siumai-provider-audio`). No native provider crate depends on `siumai-providers-compat`. |
+| Presets and compat vendors | `siumai-providers-compat` | 13 OpenAI-compatible presets and 7 multi-mode OpenAI/Anthropic-compatible vendors (`deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, including portable `VideoModel` adapters for Alibaba Wan, Volcengine ARK, xAI Grok Video, and MiniMax), built over `siumai-compat-core` behind additive features with an empty default set. |
+| Runtime and macros | `siumai-runtime`, `siumai-macros` | Single canonical `RunEngine`, `Agent<T>`, `RunOutcome<T>`, and `RunStream<T>`; strict separation of `StopWhen` (business predicates) and `RunBudget` (hard caps); reversible wire schema lowering driven by `StructuredOutputSchemaRules` with bounded-buffered streaming and observable repair steps; per-candidate fallback history projection; async fallible `prepare_step` and full lifecycle callbacks; `history` compaction primitives and `Conversation::commit(&outcome)`; `decide`/`batch_map`/`DeferredTool`/SmoothStream; and `#[siumai::tool]` keeping the original Rust function directly callable while generating `<fn>_tool(state...) -> Tool`. |
+| Registry | `siumai-registry` | Immutable `route:model` lookup over configured registrations across all 8 model families, accepting `impl TryIntoModelReference` and stamping canonical route identity onto resolved handles. |
+| Integrations | `siumai-mcp`, `siumai-server` | `McpSession` (stdio and composable `McpHttpConfig` Streamable HTTP, resources, prompts, roots, elicitation, pre-approval local JSON Schema validation, 3-way execution outcomes, live progress forwarding); `siumai-server` single `RunStream<T>` UI Message Stream v1 projection (AI SDK v7.1.4 chunks), pre-allocation bounded JSON/SSE framing, composable Axum `BoundedJson<T>`, and four bidirectional model wire protocols. |
+| Facade | `siumai` | Curated exports, upgraded `Siumai::builder()`/`Siumai<P>` (`Deref<Target = P>`, returning concrete `P::Model` directly without wrapper structs), dual-namespace vendor selectors (`openai("...")` + `openai::embedding(...)`), consistent `IntoFuture` family builders with deferred env resolution, granular `server-ui`/`server-*` features, and a slim curated `prelude`. |
 
 ## Call and dependency flow
 
-1. The application selects a configured provider model through a lazy selector, typed hub,
-   provider crate, or Registry. Provider construction and model acquisition are synchronous and
-   network-free. `siumai::testing` supplies fixture models at this same boundary.
-2. Direct calls use the corresponding family traits. High-level language calls add runtime-owned
-   execution policy such as `StopWhen`, `PrepareStep`, approvals, tool dispatch, and schema
-   validation. Composable language middleware wraps the model call. The host owns persistence,
-   approval authorization, and business routing.
-3. The provider binds its exact API mode and credentials. Protocol codecs map canonical contracts
-   to wire data. Transport enforces delivery, authentication, and resource bounds. Protocol
-   decoders settle provider streams before the runtime consumes their terminal outcome.
-4. The server can project canonical responses or runtime streams into downstream JSON and SSE.
-   MCP enters through runtime tool bindings. Its session and catalog lifecycles belong to the
-   integration, independently of model calls.
+1. The application selects a configured provider model through a dual-namespace lazy selector,
+   `Siumai::builder()`, direct provider crate, or `Registry`. Provider construction and model
+   acquisition are synchronous and network-free.
+2. Direct calls use the 8 family traits. High-level language calls enter the single `RunEngine`
+   through `Agent<T>`, `generate_text`, `stream_text`, `generate_object`, or `stream_object`,
+   settling to `RunOutcome<T>`.
+3. Native providers compose `siumai-core`, `siumai-transport`, protocol codecs, and (where needed)
+   `siumai-compat-core` — never `siumai-providers-compat`, `siumai-registry`, or `siumai`.
+4. `siumai-server` projects canonical responses or `RunStream<T>` into pre-allocation bounded JSON
+   and SSE; `server-ui` requires zero downstream model-protocol codec crates. `siumai-mcp` enters
+   through `McpSession` and runtime tool bindings.
 
-The protocol and transport crates both depend on core. Providers compose these lower layers,
-while Registry and runtime depend on provider-neutral contracts. The server depends on the
-protocol codecs for downstream wire fidelity and on runtime for run events. The facade assembles
-feature combinations over those owners. See the [public API guide](public-api.md),
-[Registry contract](registry.md), and [transport contract](transport-contract.md).
+See the [public API guide](public-api.md), [Registry contract](registry.md),
+[transport contract](transport-contract.md), and [v0.12 migration guide](../migration/v0.12.md).

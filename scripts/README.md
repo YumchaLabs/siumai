@@ -38,12 +38,16 @@ the default local suite.
 
 The `flagship` suite is the deterministic PR gate for these exact packages:
 
+- `siumai-compat-core`
 - `siumai-protocol-openai`
 - `siumai-provider-openai`
 - `siumai-protocol-anthropic`
 - `siumai-provider-anthropic`
+- `siumai-provider-bedrock`
 - `siumai-protocol-gemini`
 - `siumai-provider-gemini`
+- `siumai-provider-cohere`
+- `siumai-provider-audio`
 - `siumai-providers-compat`
 
 It does not run live tests or read provider credentials.

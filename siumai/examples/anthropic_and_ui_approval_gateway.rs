@@ -22,22 +22,24 @@
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
-use axum::{Json, Router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use siumai::prelude::*;
+use siumai::server::axum::BoundedJson;
 use siumai::server::{
     ServerGateway, UiMessage, UiStreamOptions, convert_ui_messages_to_model_messages,
     extract_ui_approval_decisions, into_anthropic_messages_json_response,
-    into_anthropic_messages_sse_response, into_run_ui_message_sse_response,
-    into_ui_message_sse_response,
+    into_anthropic_messages_sse_response, into_ui_message_sse_response,
+    into_ui_message_sse_response_with_options,
 };
 use siumai::testing::MockLanguageModel;
+use siumai::{LanguageCompletionReason, LanguageRequest, LanguageResponse};
 
 const PUBLIC_MODEL: &str = "demo-model";
 
@@ -59,7 +61,7 @@ enum TextMessage {
 
 async fn anthropic_messages(
     State(gateway): State<ServerGateway>,
-    Json(input): Json<MessagesRequest>,
+    BoundedJson(input): BoundedJson<MessagesRequest>,
 ) -> Result<Response, StatusCode> {
     if input.model != PUBLIC_MODEL || input.max_tokens == 0 || input.messages.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
@@ -97,7 +99,7 @@ struct Lookup {
     branch: String,
 }
 
-async fn ui_chat(Json(input): Json<ChatRequest>) -> Result<Response, StatusCode> {
+async fn ui_chat(BoundedJson(input): BoundedJson<ChatRequest>) -> Result<Response, StatusCode> {
     let decisions =
         extract_ui_approval_decisions(&input.messages).map_err(|_| StatusCode::BAD_REQUEST)?;
     if !decisions.is_empty() {
@@ -140,7 +142,7 @@ async fn ui_chat(Json(input): Json<ChatRequest>) -> Result<Response, StatusCode>
         .stream(messages)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    Ok(into_run_ui_message_sse_response(
+    Ok(into_ui_message_sse_response_with_options(
         stream,
         UiStreamOptions::default(),
     ))

@@ -107,9 +107,9 @@ volcengine = ["dep:siumai-providers-compat", "siumai-providers-compat/volcengine
 minimax = ["dep:siumai-providers-compat", "siumai-providers-compat/minimax", "transport"]
 
 # Native Cohere and audio providers
-cohere = ["dep:siumai-provider-cohere"]
-deepgram = ["dep:siumai-provider-audio", "siumai-provider-audio/deepgram"]
-elevenlabs = ["dep:siumai-provider-audio", "siumai-provider-audio/elevenlabs"]
+cohere = ["dep:siumai-provider-cohere", "transport"]
+deepgram = ["dep:siumai-provider-audio", "siumai-provider-audio/deepgram", "transport"]
+elevenlabs = ["dep:siumai-provider-audio", "siumai-provider-audio/elevenlabs", "transport"]
 
 all-providers = [
     "openai",
@@ -181,7 +181,7 @@ required-features = ["openai", "ollama", "registry"]
 [[example]]
 name = "axum_ui_stream"
 path = "examples/axum_ui_stream.rs"
-required-features = ["openai", "server"]
+required-features = ["openai", "server-ui"]
 
 [[example]]
 name = "multimodal_and_embeddings"

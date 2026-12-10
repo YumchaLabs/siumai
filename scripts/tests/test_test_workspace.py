@@ -54,6 +54,8 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
                     "run",
                     "--no-fail-fast",
                     "-p",
+                    "siumai-compat-core",
+                    "-p",
                     "siumai-protocol-openai",
                     "-p",
                     "siumai-provider-openai",
@@ -67,6 +69,10 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
                     "siumai-protocol-gemini",
                     "-p",
                     "siumai-provider-gemini",
+                    "-p",
+                    "siumai-provider-cohere",
+                    "-p",
+                    "siumai-provider-audio",
                     "-p",
                     "siumai-providers-compat",
                 ]
@@ -86,6 +92,7 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
         self.assertEqual(
             [cargo[index + 1] for index, value in enumerate(cargo) if value == "-p"],
             [
+                "siumai-compat-core",
                 "siumai-protocol-openai",
                 "siumai-provider-openai",
                 "siumai-protocol-anthropic",
@@ -93,6 +100,8 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
                 "siumai-provider-bedrock",
                 "siumai-protocol-gemini",
                 "siumai-provider-gemini",
+                "siumai-provider-cohere",
+                "siumai-provider-audio",
                 "siumai-providers-compat",
             ],
         )

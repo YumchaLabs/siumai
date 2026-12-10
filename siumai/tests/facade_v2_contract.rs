@@ -2786,7 +2786,7 @@ async fn five_protocol_server_surface_works_through_facade() {
         encode_language_stream_as_openai_responses_sse,
     };
     use siumai::testing::MockLanguageModel;
-    use siumai::{LanguageModel, LanguageResponse, LanguageTermination};
+    use siumai::{LanguageCompletionReason, LanguageModel, LanguageResponse, LanguageTermination};
 
     // Inbound decoding across all 4 model wire protocols
     let chat = decode_openai_chat_request(

@@ -1,12 +1,13 @@
 # Siumai
 
 Siumai is a provider-faithful AI SDK and agent runtime for Rust. Generate and stream text, build
-typed tools and agents, or work directly with a provider's native APIs. The same six model-family
-contracts power hosted providers, local inference servers, and offline tests.
+typed tools and agents, or work directly with a provider's native APIs. Eight portable model-family
+contracts (`Language`, `Embedding`, `Image`, `ImageEdit`, `Speech`, `Transcription`, `Rerank`, and
+`Video`) power hosted providers, local inference servers, and offline tests.
 
 ## Quickstart
 
-Siumai `0.11.0` requires Rust 1.95 or later. Run a two-turn agent with a scripted model and no
+Siumai `0.12.0` requires Rust 1.95 or later. Run a two-turn agent with a scripted model and no
 provider credentials from the workspace root.
 
 ```sh
@@ -23,7 +24,7 @@ Add `siumai` to your application with the provider and runtime features you need
 
 ```toml
 [dependencies]
-siumai = { version = "0.11.0", default-features = false, features = ["openai", "runtime"] }
+siumai = { version = "0.12.0", default-features = false, features = ["openai", "runtime"] }
 futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -34,11 +35,13 @@ use siumai::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let reply = generate_text(openai("gpt-6.2-sol"))
+    let outcome = generate_text(openai("gpt-6.2-sol"))
         .system("You are a concise Rust tutor.")
         .prompt("Explain ownership in one sentence.")
         .await?;
-    println!("{}", reply.text());
+    if let RunOutcome::Completed(reply) = outcome {
+        println!("{}", reply.text);
+    }
 
     let mut stream = stream_text(openai("gpt-6.2-sol"))
         .prompt("Write a haiku about Rust.")
@@ -49,128 +52,137 @@ async fn main() -> Result<(), Error> {
             print!("{}", delta?);
         }
     }
-    println!("\nUsage: {:?}", stream.finish().await?.total_usage());
+    if let RunOutcome::Completed(reply) = stream.finish().await? {
+        println!("\nUsage: {:?}", reply.total_usage);
+    }
     Ok(())
 }
 ```
 
 ## Choose a model family
 
-Import the facade prelude and pick a selector for the family you need. On first resolution, the
-selector loads the provider's environment configuration into a process-shared pool. An initial
-configuration error can be retried. Model identifiers are caller-supplied strings.
+Import `siumai::prelude::*` and pick a selector for the family you need. Language selectors live in
+the value namespace (`openai("gpt-6.2-sol")`) while non-language family selectors live under the
+same vendor module (`openai::embedding(...)`, `openai::image(...)`, `openai::image_edit(...)`,
+`google::video(...)`). On first execution, selectors lazily load environment configuration into a
+process-shared provider pool; chaining `.with_provider_option(...)` does not trigger eager env
+resolution. Model identifiers remain open caller-supplied strings.
 
 | Family | Facade calls | Lazy selectors |
 |---|---|---|
-| Language | `generate_text`, `stream_text` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
-| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai_embedding`, `google_embedding` / `gemini_embedding`, `vertex_gemini_embedding`, `bedrock_embedding`, `azure_openai_embedding`, `mistral_embedding`, `alibaba_embedding`, `cohere_embedding` |
-| Image | `generate_image` | `openai_image`, `google_image` / `gemini_image`, `vertex_gemini_image`, `bedrock_image`, `azure_openai_image`, `volcengine_image`, `xai_image`, `minimax_image` |
-| Speech | `generate_speech` | `openai_speech`, `google_speech` / `gemini_speech`, `azure_openai_speech`, `groq_speech`, `deepgram_speech`, `elevenlabs_speech`, `xai_speech`, `minimax_speech` |
-| Transcription | `transcribe` | `openai_transcription`, `azure_openai_transcription`, `mistral_transcription`, `groq_transcription`, `deepgram_transcription`, `elevenlabs_transcription`, `xai_transcription` |
-| Rerank | `rerank` | `bedrock_rerank`, `cohere_rerank` |
+| Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
+| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `alibaba::embedding`, `cohere::embedding` |
+| Image | `generate_image` | `openai::image`, `google::image` / `gemini::image`, `vertex_gemini::image`, `bedrock::image`, `azure_openai::image`, `volcengine::image`, `xai::image`, `minimax::image` |
+| Image Edit | `edit_image` | `openai::image_edit`, `bedrock::image_edit` |
+| Speech | `generate_speech` | `openai::speech`, `google::speech` / `gemini::speech`, `azure_openai::speech`, `groq::speech`, `deepgram::speech`, `elevenlabs::speech`, `xai::speech`, `minimax::speech` |
+| Transcription | `transcribe` | `openai::transcription`, `azure_openai::transcription`, `mistral::transcription`, `groq::transcription`, `cohere::transcription`, `deepgram::transcription`, `elevenlabs::transcription`, `xai::transcription` |
+| Rerank | `rerank` | `bedrock::rerank`, `cohere::rerank` |
+| Video | `start_video`, `video_status` | `google::video` / `gemini::video`, `vertex_gemini::video`, `alibaba::video`, `volcengine::video`, `xai::video`, `minimax::video` |
 
-Language, image, speech, transcription, and rerank return owned `IntoFuture` builders. Await a
-builder directly or call `.send()` for a sendable future. `embed_text` and `embed_many` are async
-helpers. For a request with explicit dimensions or call options, use `embedding::call` with a
-resolved model. See the [multimodal and embedding example](siumai/examples/multimodal_and_embeddings.rs)
-and the [image, speech, transcription, and reranking example](siumai/examples/all_modalities.rs).
+All eight families return owned `IntoFuture` builders that support direct `.await` and `.send()`.
+See the [multimodal and embedding example](siumai/examples/multimodal_and_embeddings.rs) and the
+[all modalities example](siumai/examples/all_modalities.rs).
 
 ## Build an agent
 
-`Agent::builder(model)` composes instructions, `Tool`s, and `StopWhen` conditions. The
-`#[siumai::tool]` macro derives the input schema from a Rust function. `#[state]` arguments inject
-host dependencies and stay outside the model's schema. Async and synchronous functions are
-supported, with `#[siumai::tool(blocking)]` for blocking synchronous work and `revision = "..."`
-for versioning the tool binding.
+One unified execution engine powers `Agent<T>`, `generate_text`, `stream_text`, `generate_object`,
+and `stream_object`, returning a single canonical `RunOutcome<T>` (`Completed`, `Suspended`, or
+`Stopped`) and `RunStream<T>`:
 
-Use `.output(Output::object::<T>().repair_once())` for a typed final result with one tool-free
-repair attempt. Use `decide` / `decide_bool` (plus `decide_typed` when `json-schema` is enabled)
-for classification and routing, `batch_map_bounded` for bounded order-preserving concurrency, and
-`.deferred_tool(DeferredTool::new(...))` to keep large tool catalogs off the wire until discovered
-through the built-in `search_tools` tool.
-`Agent::as_tool` delegates a prompt to a specialist, and `Conversation` commits
-canonical tool and message history after each successful turn. Stream several kinds of events
-through one `StreamText` cursor, or use SmoothStream (`smooth_text_stream`) for word, line, or
-character display chunks. See [structured output](siumai/examples/structured_and_tools.rs),
+- `Agent::builder(model)` composes `instructions`, `Tool`s, `DeferredTool` discovery,
+  `with_provider_option`, `RunBudget` (hard step/tool/token/timeout caps), `StopWhen` (business
+  stop predicates strictly separated from hard budgets), async fallible `prepare_step` (for dynamic
+  model switching, tool narrowing, and `siumai::runtime::history` compaction), and full lifecycle
+  callbacks (`on_start`, `on_step_start`, `on_tool_start`, `on_tool_end`, `on_step_finish`,
+  `on_finish`).
+- `#[siumai::tool]` keeps your original Rust function directly callable and unit-testable (with
+  `#[state]` attributes stripped) and generates an explicit `<fn_name>_tool(state...) -> Tool`
+  factory (configurable via `factory = "..."`). Distinguish recoverable model feedback from fatal
+  host failures with `ToolError::recoverable(...)` vs `ToolError::fatal(...)`, emit live progress
+  via `ToolContext::report_progress(...)`, and configure `needs_approval`, `to_model_output`,
+  `strict`, `input_examples`, and `allowed_callers`.
+- Structured output (`Output::object::<T>().repair_once()`) uses model-declared
+  `StructuredOutputSchemaRules` for reversible wire schema lowering, buffers candidate JSON within
+  strict byte bounds during streaming, runs repair as an observable budget-consuming step with tool
+  suppression before terminal settlement, and supports opt-in attempt-scoped provisional previews.
+- `Conversation::commit(&outcome)` commits canonical grouped tool-result history after settlement;
+  `siumai::runtime::history` provides composable compaction primitives (`group_exchanges`,
+  `split_messages`, `prune_messages`, `map_tool_results`, `validate_messages`).
+
+See [structured output](siumai/examples/structured_and_tools.rs),
 [offline delegation and state](siumai/examples/agent_delegation_and_state.rs), and
-[migrating from Vercel AI SDK, rig, and async-openai](docs/migration/from-other-sdks.md).
+[migrating from 0.11 to 0.12](docs/migration/v0.12.md).
 
 ## Compose middleware, failover, and test offline
 
-Wrap a language model with `wrap_language_model(model).layer(...)` or attach a layer to a language
-selector with `.with_middleware(...)`. Layers compose in registration order, outermost first. Use
-`FallbackLanguageModel::builder(primary).fallback(secondary).build()?` for ordered cross-provider
-failover on transient errors without mid-stream switching.
+Wrap a language model with `siumai::middleware::wrap_language_model(model).layer(...)` or attach a
+layer to a selector with `.with_middleware(...)`. Use
+`siumai::fallback::FallbackLanguageModel::builder(primary).fallback(secondary).build()?` for
+ordered cross-provider failover; the runtime inspects `FallbackPlan` to re-project history and
+re-lower structured wire schemas per candidate while stamping `executed_descriptor` and
+`executed_route`.
 
-| Use | Middleware |
-|---|---|
-| Trace calls with OpenTelemetry GenAI semantic attributes or collect host metrics | `TracingMiddleware`, `TelemetryMiddleware` |
-| Apply request and output policy and cache eligible responses | `GuardrailMiddleware`, `CacheMiddleware`, `InMemoryResponseCache` |
-| Supply defaults, extract tagged reasoning or JSON, or simulate a stream from a buffered call | `DefaultSettingsMiddleware`, `ExtractReasoningMiddleware`, `ExtractJsonMiddleware`, `SimulateStreamingMiddleware` |
-
-`siumai::testing` provides `MockLanguageModel`, `MockEmbeddingModel`, `MockImageModel`,
-`MockSpeechModel`, `MockTranscriptionModel`, and `MockRerankModel` for scripted, zero-network
-calls. Inspect recorded requests and call counts with the same facade APIs your application uses.
-See the [offline middleware example](siumai/examples/middleware_and_testing.rs).
+`siumai::testing` provides offline mocks for testing without network calls or credentials. See the
+[offline middleware example](siumai/examples/middleware_and_testing.rs).
 
 ## Serve streams and connect MCP tools
 
+Enable only the server protocol slices you need: `server-ui` (Vercel AI SDK UI Message Stream v1
+with **zero** downstream provider protocol codec crates), `server-openai`,
+`server-openai-responses`, `server-anthropic`, `server-gemini`, or `server` for all of them.
+
 | Downstream client | `siumai::server` projection |
 |---|---|
-| Vercel AI SDK `useChat` | UI Message Stream Protocol v1 with `x-vercel-ai-ui-message-stream: v1`. It carries `tool-approval-request`, `tool-approval-response`, and `abort` chunks. Decode submitted approval decisions from UI history with `extract_ui_approval_decisions` and authorize them in the host. |
-| OpenAI Chat Completions | Inbound decoding, JSON, and SSE for `/v1/chat/completions` (`decode_openai_chat_request`, `into_openai_chat_json_response`, `into_openai_chat_sse_response`). |
-| OpenAI Responses | Inbound decoding, JSON, and SSE for `/v1/responses` (`decode_openai_responses_request`, `into_openai_responses_json_response`, `into_openai_responses_sse_response`). |
-| Anthropic Messages | Inbound decoding, JSON, and SSE for `/v1/messages` (`decode_anthropic_messages_request`, strict and `MessagesProjectionMode::CrossProtocol` JSON/SSE helpers). |
-| Gemini GenerateContent | Inbound decoding, JSON, and SSE for `:generateContent` / `:streamGenerateContent?alt=sse` (`decode_gemini_generate_content_request`, `into_gemini_json_response`, `into_gemini_sse_response`). |
+| Vercel AI SDK `useChat` | Single unified `into_ui_message_sse_response` / `project_run_stream_to_ui_chunks` over `RunStream<T>` with `x-vercel-ai-ui-message-stream: v1`, buffered structured validation + observable repair, live preliminary tool progress, `file`, `source-document`, `data-*`, `message-metadata`, `tool-input-error`, `tool-approval-request`, `tool-output-denied`, and `abort`. |
+| OpenAI Chat Completions | Inbound decoding, pre-allocation bounded JSON, and SSE for `/v1/chat/completions`. |
+| OpenAI Responses | Inbound decoding, pre-allocation bounded JSON, and SSE for `/v1/responses`. |
+| Anthropic Messages | Inbound decoding, strict and `CrossProtocol` bounded JSON and named SSE for `/v1/messages`. |
+| Gemini GenerateContent | Inbound decoding, bounded JSON, and SSE for `:generateContent` / `:streamGenerateContent?alt=sse`. |
 
-The [Axum gateway example](siumai/examples/anthropic_and_ui_approval_gateway.rs) runs both the
-Anthropic and UI routes with an offline model. See the [public API guide](docs/architecture/public-api.md#server-and-mcp-integrations).
+Use `siumai::server::axum::BoundedJson<T>` for bounded, content-type-validated Axum JSON ingress.
+See [Axum UI stream](siumai/examples/axum_ui_stream.rs) and the
+[Axum approval gateway example](siumai/examples/anthropic_and_ui_approval_gateway.rs).
 
-Enable `mcp` for `McpClient::stdio_trusted`, `McpClient::http`, or `McpClient::http_with_bearer`.
-Each constructor can hand off discovered tools with `.into_tools().await?`. Use trusted stdio for
-host-controlled commands and configure a host approval policy for HTTP tools. The tools retain the
-session, and discovery invalidation prevents dispatch through a stale catalog. See the
-[MCP transport contract](docs/architecture/transport-contract.md#mcp-transport).
+Enable `mcp` for `McpSession` (stdio and composable `McpHttpConfig` Streamable HTTP with Bearer,
+custom headers, `HttpTransportRoute`, endpoint policy, limits, and connect/discovery/call timeouts).
+`McpSession` exposes server capabilities, resources, resource templates, prompts, Roots,
+Elicitation, and `.discover_tools().await?.into_tool_set()` with pre-approval local JSON Schema
+validation, 3-way execution outcomes (`NotDispatched`, `RemoteError`, `Indeterminate`), and live
+progress forwarding to `ToolContext::report_progress`.
 
 ## Configure providers and routes
 
-Use `Siumai::builder().openai_from_env()?`, `Siumai::builder().ollama().build()?`, or a provider
-builder with `.configure(|builder| ...)` when the application needs explicit credentials,
-endpoints, or transport settings. Bind a family client with `hub.language(model)?` and access its
-concrete handles through `client.provider()` and `client.model()`. Use immutable `Registry`
-when the host needs local `route:model` lookup across configured providers. See the
+Use `Siumai::builder().openai_from_env()?`, `Siumai::builder().ollama().build()?`, or any provider
+builder with `.configure(|builder| ...)` when explicit credentials, endpoints, or transport settings
+are needed. `Siumai<P>` implements `Deref<Target = P>` (calling `hub.files()` or `hub.batches()`
+directly) and returns concrete `P::Model` handles directly from `hub.language(...)`,
+`hub.embedding(...)`, `hub.image(...)`, `hub.image_edit(...)`, `hub.speech(...)`,
+`hub.transcription(...)`, `hub.rerank(...)`, and `hub.video(...)`. Use immutable `Registry`
+(accepting `impl TryIntoModelReference` across all 8 families) when the host needs deterministic
+local `route:model` lookup. See the
 [typed hub and Registry example](siumai/examples/registry_and_builder.rs).
-
-For self-hosted models, start with an Ollama, LM Studio, or vLLM preset, or provide a compatible
-endpoint explicitly. Google Vertex AI Gemini has its own feature, builders, and selectors for the
-project-scoped and Express modes. See [compatible endpoints](docs/providers/openai-compatible.md)
-and the [Vertex Gemini guide](docs/providers/google-vertex-gemini.md).
-
-Enable `aws-bedrock` for Amazon Bedrock Converse, InvokeModel, and Rerank. Use
-`Siumai::builder().aws_bedrock()` to configure an explicit credential source. See the
-[Amazon Bedrock guide](docs/providers/amazon-bedrock.md).
 
 ## Cargo features
 
 | Feature | What it enables |
 |---|---|
 | Default set | `runtime`, `json-schema`, `macros`, `registry`. Enable a provider separately. |
-| `runtime`, `json-schema`, `macros` | High-level language builders and agents, local JSON Schema validation, and `#[siumai::tool]`, respectively. The latter two enable `runtime`. |
-| `registry`, `transport` | Local route lookup and shared HTTP configuration, respectively. Provider features enable `transport`. |
-| Native provider features | `openai`, `anthropic`, `google`, `google-vertex-anthropic`, `google-vertex-gemini`, `aws-bedrock` |
+| `runtime`, `json-schema`, `macros` | Unified `RunEngine`, `Agent<T>`, `Conversation`, local JSON Schema validation, and `#[siumai::tool]`. |
+| `registry`, `transport` | Local 8-family route lookup and shared bounded HTTP configuration. Every provider feature enables `transport`. |
+| Native provider features | `openai`, `anthropic`, `google`, `google-vertex-anthropic`, `google-vertex-gemini`, `aws-bedrock`, `cohere`, `deepgram`, `elevenlabs` |
 | OpenAI session features | `openai-realtime`, `openai-responses-websocket`. Each enables `openai`. |
-| Compatible engines | `openai-compatible`, `anthropic-compatible` |
-| Compatible presets | `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` |
-| Focused vendor features | `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs` |
-| `all-providers` | Native providers, compatible engines, compatible presets, and focused vendors. Enable the optional OpenAI sessions and application integrations separately. |
-| `server`, `mcp` | Axum with four bidirectional model wire protocols (OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini GenerateContent) plus Vercel UI Message Stream v1 (history/approval decoding and UI SSE), or MCP stdio and Streamable HTTP. Both enable `runtime`. |
+| Compatible engines & presets | `openai-compatible`, `anthropic-compatible`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` |
+| Multi-mode compatible vendors | `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax` |
+| `all-providers` | All native providers, compatible engines, presets, and compatible vendors. |
+| `server-ui`, `server-openai`, `server-openai-responses`, `server-anthropic`, `server-gemini`, `server`, `mcp` | Granular Axum server protocol projections (or `server` for all) and `McpSession` stdio/Streamable HTTP integration. |
 
 ## Documentation
 
 - [Facade guide and code samples](siumai/README.md)
+- [Migrating from 0.11.0 to 0.12.0](docs/migration/v0.12.md)
 - [Architecture and ownership map](docs/architecture/overview.md)
+- [Public API and ergonomics](docs/architecture/public-api.md)
 - [Provider support policy and exact API claims](docs/providers/support-policy.md)
-- [Migration from 0.11.0-beta.x to 0.11.0](docs/migration/siumai-next.md)
 - [All 12 examples and their required features](docs/README.md#examples)
 - [Documentation index](docs/README.md)
 

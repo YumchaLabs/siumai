@@ -2074,7 +2074,9 @@ dependencies = [
  "siumai-mcp",
  "siumai-protocol-openai",
  "siumai-provider-anthropic",
+ "siumai-provider-audio",
  "siumai-provider-bedrock",
+ "siumai-provider-cohere",
  "siumai-provider-gemini",
  "siumai-provider-openai",
  "siumai-providers-compat",
@@ -2083,6 +2085,31 @@ dependencies = [
  "siumai-server",
  "siumai-transport",
  "tokio",
+ "wiremock",
+]
+
+[[package]]
+name = "siumai-compat-core"
+version = "0.12.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "futures-util",
+ "http",
+ "httpdate",
+ "jiff",
+ "mockito",
+ "rand 0.10.5",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "siumai-core",
+ "siumai-protocol-anthropic",
+ "siumai-protocol-openai",
+ "siumai-transport",
+ "thiserror",
+ "tokio",
+ "tokio-util",
  "wiremock",
 ]
 
@@ -2127,8 +2154,10 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "http",
+ "jsonschema",
  "reqwest",
  "rmcp",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2",
@@ -2139,7 +2168,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
- "tokio-test",
  "tokio-util",
  "url",
 ]
@@ -2194,13 +2222,34 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "siumai-compat-core",
  "siumai-core",
  "siumai-protocol-anthropic",
- "siumai-providers-compat",
  "siumai-transport",
  "thiserror",
  "tokio",
  "unicode-normalization",
+ "url",
+ "wiremock",
+]
+
+[[package]]
+name = "siumai-provider-audio"
+version = "0.12.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http",
+ "jiff",
+ "mockito",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "siumai-compat-core",
+ "siumai-core",
+ "siumai-transport",
+ "thiserror",
+ "tokio",
  "url",
  "wiremock",
 ]
@@ -2225,6 +2274,27 @@ dependencies = [
  "tokio",
  "url",
  "urlencoding",
+ "wiremock",
+]
+
+[[package]]
+name = "siumai-provider-cohere"
+version = "0.12.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "http",
+ "jiff",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "siumai-compat-core",
+ "siumai-core",
+ "siumai-transport",
+ "thiserror",
+ "tokio",
  "wiremock",
 ]
 
@@ -2265,9 +2335,9 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "siumai-compat-core",
  "siumai-core",
  "siumai-protocol-openai",
- "siumai-providers-compat",
  "siumai-transport",
  "thiserror",
  "tokio",
@@ -2281,7 +2351,6 @@ dependencies = [
 name = "siumai-providers-compat"
 version = "0.12.0"
 dependencies = [
- "async-stream",
  "async-trait",
  "base64 0.23.1",
  "bytes",
@@ -2289,17 +2358,16 @@ dependencies = [
  "http",
  "jiff",
  "mockito",
- "rand 0.10.5",
  "secrecy",
  "serde",
  "serde_json",
+ "siumai-compat-core",
  "siumai-core",
  "siumai-protocol-anthropic",
  "siumai-protocol-openai",
  "siumai-transport",
  "thiserror",
  "tokio",
- "tokio-util",
  "url",
  "wiremock",
 ]
@@ -2343,6 +2411,7 @@ dependencies = [
  "bytes",
  "futures",
  "http-body-util",
+ "mime",
  "serde",
  "serde_json",
  "siumai-core",
@@ -2572,17 +2641,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
-]
-
-[[package]]
-name = "tokio-test"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12bc5db7778a8e08ee255090861e0e7aac55e784300077e7ed293c7be36168b2"
-dependencies = [
- "futures-core",
- "tokio",
- "tokio-stream",
 ]
 
 [[package]]
