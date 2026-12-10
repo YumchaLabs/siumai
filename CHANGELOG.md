@@ -4,6 +4,48 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0...v0.12.0) - 2026-12-10
+
+> Migration guide: [docs/migration/v0.12.md](docs/migration/v0.12.md)
+
+### Breaking Changes
+
+- *(core)* **Unified error and model contracts**:
+  - Removed `LanguageCallError`; `LanguageModel::generate` now returns `Result<LanguageResponse, Error>` with partial output on `Error::partial()` plus `status()`, `retry_after()`, `provider_code()`, and `is_retryable()` helpers.
+  - Replaced provider-name string matching for structured output with provider-owned `LanguageModel::structured_output_schema_rules()`.
+- *(facade)* **Dual-namespace selectors, upgraded `Siumai<P>`, and slimmed prelude**:
+  - Removed the 6 redundant `*Client` wrappers (`LanguageClient`, `EmbeddingClient`, `ImageClient`, `SpeechClient`, `TranscriptionClient`, `RerankClient`); `Siumai<P>` now implements `Deref<Target = P>` and returns concrete model handles directly.
+  - Replaced 36+ flat root `*_embedding` / `*_image` / `*_speech` / `*_transcription` / `*_rerank` selectors with vendor module selectors (`openai::embedding`, `bedrock::rerank`, `deepgram::transcription`, etc.).
+  - Converted `embed_text` and `embed_many` to fluent `IntoFuture` builders and moved middleware/fallback/low-level error types out of `siumai::prelude` into dedicated modules.
+  - Split server features into granular `server-ui` (zero downstream `siumai-protocol-*` dependencies), `server-openai`, `server-openai-responses`, `server-anthropic`, `server-gemini`, and `server`.
+- *(runtime/macros)* **Single unified execution engine & callable `#[siumai::tool]`**:
+  - Removed obsolete duplicate types (`ToolLoop`, `StructuredOutputRunner`, `OutputDescriptor`, `Runtime`, `SchemaDialect`, `GenerateTextResult`, `StreamText`, `StreamPart`, `RunTerminal`, `SuspensionReason`); all agent and fluent runs settle to `RunOutcome<T>` and stream via `RunStream<T>`.
+  - Removed `StopWhen::step_count` in favor of `.max_steps(n)` / `RunBudget`, and made `.prepare_step(...)` async and fallible.
+  - Kept `#[siumai::tool]` functions directly callable in unit tests while generating `<fn_name>_tool(...) -> Tool` factories.
+- *(workspace)* **19-crate dependency topology**:
+  - Extracted `siumai-compat-core`, `siumai-provider-cohere`, and `siumai-provider-audio` so flagship providers no longer depend on `siumai-providers-compat`.
+- *(transport/registry)* Renamed `TransportLimits::max_connections` to `max_idle_connections_per_host` and `with_custom_client` to `with_trusted_client(TrustedHttpClient::new(...))`; `Registry` lookups now accept `impl TryIntoModelReference`.
+- *(server/mcp)* Replaced `project_stream_text_to_ui_chunks` / `into_run_ui_message_sse_response` with `project_run_stream_to_ui_chunks` / `into_ui_message_sse_response` over `RunStream<T>`; separated `McpSession` + composable `McpHttpConfig` from `McpClient`.
+
+### Added
+
+- *(core/facade/registry)* **Eight-family multimodal surface**: added portable `ImageEditModel` (`edit_image`, `MaskSemantics`, `openai::image_edit`, `bedrock::image_edit`) and `VideoModel` (`start_video`, `video_status`, `VideoPollOptions`, `google::video`, `vertex_gemini::video`, `alibaba::video`, `volcengine::video`, `xai::video`, `minimax::video`), plus `EmbeddingModelMiddleware`, `ImageModelMiddleware`, and fallback execution provenance (`executed_descriptor()`, `executed_route()`).
+- *(providers)* **December 2026 provider parity**:
+  - Added OpenAI & Amazon Bedrock `ImageEditModel`, 4 compatible `VideoModel` adapters, Gemini Interactions/Veo/Nano Banana 3, Cohere v2 transcription (`cohere::transcription`), multimodal & logprobs support, Anthropic usage iterations, and refreshed December 2026 model advisory catalogs.
+- *(runtime)* Added history compaction utilities (`group_exchanges`, `split_messages`, `prune_messages`, `map_tool_results`, `validate_messages`) and `Conversation::commit(&outcome)`.
+- *(transport/server/mcp)* Added aggregate buffered response cap (`max_total_buffered_response_bytes`), public `parse_retry_after`, AI SDK v7.1.4 UI stream chunks with pre-allocation bounded framing and `BoundedJson<T>`, and MCP resources/prompts/roots/elicitation with pre-approval JSON Schema validation and 3-way outcomes.
+- *(testing)* Enhanced `siumai_core::testing::MockLanguageModel` with `with_route_id`, `with_structured_output_schema_rules`, `recorded_options`, `stream_only`, and byte-bounded call-option recording.
+
+### Security
+
+- *(auth)* Zeroized temporary bearer/API-key header buffers (`Zeroizing<String>`) and marked credential `HeaderValue`s `set_sensitive(true)` across OpenAI, Anthropic, Google Gemini/Vertex, Bedrock SigV4, Cohere, MCP, and compatible providers.
+- *(packaging/ci)* Added `LICENSE-MIT` and `LICENSE-APACHE` to all 19 publishable workspace crates with automated presence and drift verification in `scripts/check_package_file_list.py`, and enforced a same-SHA CI success gate and fail-closed tag check in `.github/workflows/release-plz.yml`.
+
+### Changed
+
+- *(tests)* Consolidated 54 → 13 integration test binaries (73 → 32 total binaries, -56%), unified all HTTP test mocking on `wiremock` (removing `mockito` and 6 unused transitive crates from `Cargo.lock`), eliminated all `>= 1s` slow tests, and removed stale `--test-threads=1` caps in `scripts/test-workspace.py` (with `--with-doctests` support).
+- *(deps)* Upgraded workspace dependencies across major versions (`reqwest 0.13`, `rmcp 3.13`, `jsonschema 0.65`, `axum 0.8`, `schemars 1.2`, `jiff 1.1`, etc.).
+
 ## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
 
 ### Added
