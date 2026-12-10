@@ -36,9 +36,10 @@ use crate::{
     Error, ErrorKind, ImageArtifact, ImageLimits, ImageModel, ImageRequest, ImageResponse,
     LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
     LanguageStreamEvent, MediaData, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId,
-    ProviderId, RerankLimits, RerankModel, RerankRequest, RerankResponse, RerankResult,
-    SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, StreamTerminal, ToolCall,
-    TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse, Usage,
+    ProviderId, RerankLimits, RerankModel, RerankRequest, RerankResponse, RerankResult, RouteId,
+    SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, StreamTerminal,
+    StructuredOutputSchemaRules, ToolCall, TranscriptionLimits, TranscriptionModel,
+    TranscriptionRequest, TranscriptionResponse, Usage,
 };
 
 const MAX_RECORDED_CALLS: usize = 1_024;
@@ -131,11 +132,12 @@ fn mock_descriptor(family: ModelFamily) -> Arc<ModelDescriptor> {
     ))
 }
 
-/// One recorded language call. Request contents are available for explicit
-/// assertions and are redacted in `Debug`.
+/// One recorded language call. Request contents and call options are available
+/// for explicit assertions and are redacted in `Debug`.
 #[derive(Clone)]
 pub struct RecordedCall {
     pub request: LanguageRequest,
+    pub options: CallOptions,
     pub tools_disabled: bool,
     pub is_stream: bool,
     /// Whether the caller supplied an absolute deadline or a relative timeout.
@@ -185,6 +187,8 @@ enum LanguageTurnOutput {
 #[derive(Clone)]
 pub struct MockLanguageModel {
     descriptor: Arc<ModelDescriptor>,
+    route_id: Option<RouteId>,
+    structured_output_schema_rules: StructuredOutputSchemaRules,
     invalid_provider: bool,
     invalid_model: bool,
     supports_tool_suppression: bool,
@@ -234,6 +238,21 @@ impl MockLanguageModel {
         self.descriptor = Arc::new(descriptor);
         self.invalid_provider = false;
         self.invalid_model = false;
+        self
+    }
+
+    /// Attach an explicit route identity reported by `Model::route_id`.
+    pub fn with_route_id(mut self, route_id: RouteId) -> Self {
+        self.route_id = Some(route_id);
+        self
+    }
+
+    /// Override the structured-output schema rules advertised by this mock model.
+    pub fn with_structured_output_schema_rules(
+        mut self,
+        rules: StructuredOutputSchemaRules,
+    ) -> Self {
+        self.structured_output_schema_rules = rules;
         self
     }
 
@@ -392,6 +411,14 @@ impl MockLanguageModel {
             .collect()
     }
 
+    pub fn recorded_options(&self) -> Vec<CallOptions> {
+        lock(&self.script)
+            .steps
+            .recorded_calls()
+            .map(|call| call.options.clone())
+            .collect()
+    }
+
     pub fn last_request(&self) -> Option<LanguageRequest> {
         lock(&self.script)
             .steps
@@ -434,11 +461,13 @@ impl MockLanguageModel {
     ) -> Result<LanguageTurnOutput, Error> {
         let tools_disabled = options.tools_disabled();
         let has_deadline = options.deadline().is_some() || options.timeout().is_some();
+        let recorded_options = options.clone();
         let options = options.resolve_deadline();
         let (turn, options) = {
             let mut script = lock(&self.script);
             script.steps.record(request, || RecordedCall {
                 request: request.clone(),
+                options: recorded_options,
                 tools_disabled,
                 is_stream,
                 has_deadline,
@@ -533,6 +562,8 @@ impl Default for MockLanguageModel {
     fn default() -> Self {
         Self {
             descriptor: mock_descriptor(ModelFamily::Language),
+            route_id: None,
+            structured_output_schema_rules: StructuredOutputSchemaRules::default(),
             invalid_provider: false,
             invalid_model: false,
             supports_tool_suppression: true,
@@ -556,6 +587,10 @@ impl fmt::Debug for MockLanguageModel {
 impl Model for MockLanguageModel {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    fn route_id(&self) -> Option<&RouteId> {
+        self.route_id.as_ref()
     }
 }
 
@@ -613,6 +648,10 @@ impl LanguageModel for MockLanguageModel {
     fn supports_tool_suppression(&self) -> bool {
         self.supports_tool_suppression
     }
+
+    fn structured_output_schema_rules(&self) -> StructuredOutputSchemaRules {
+        self.structured_output_schema_rules
+    }
 }
 
 type FamilyScript<Request, Response> = Arc<Mutex<Script<Request, Result<Response, Error>>>>;
@@ -624,6 +663,7 @@ macro_rules! mock_family {
         #[derive(Clone)]
         pub struct $model {
             descriptor: Arc<ModelDescriptor>,
+            route_id: Option<RouteId>,
             limits: $limits,
             script: FamilyScript<$request, $response>,
         }
@@ -631,6 +671,16 @@ macro_rules! mock_family {
         impl $model {
             pub fn new() -> Self {
                 Self::default()
+            }
+
+            pub fn with_descriptor(mut self, descriptor: ModelDescriptor) -> Self {
+                self.descriptor = Arc::new(descriptor);
+                self
+            }
+
+            pub fn with_route_id(mut self, route_id: RouteId) -> Self {
+                self.route_id = Some(route_id);
+                self
             }
 
             pub fn with_response(self, response: $response) -> Self {
@@ -667,6 +717,7 @@ macro_rules! mock_family {
             fn default() -> Self {
                 Self {
                     descriptor: mock_descriptor(ModelFamily::$family),
+                    route_id: None,
                     limits: $limits::default(),
                     script: Arc::default(),
                 }
@@ -688,6 +739,10 @@ macro_rules! mock_family {
             fn descriptor(&self) -> &ModelDescriptor {
                 &self.descriptor
             }
+
+            fn route_id(&self) -> Option<&RouteId> {
+                self.route_id.as_ref()
+            }
         }
 
         #[async_trait]
@@ -705,6 +760,13 @@ macro_rules! mock_family {
                 let mut script = lock(&self.script);
                 script.record(&request, || request.clone());
                 ensure_active(&options.map_err(Error::from)?)?;
+                if self.family() != ModelFamily::$family {
+                    return Err(Error::invalid_input(concat!(
+                        "invalid mock ",
+                        $name,
+                        " model descriptor"
+                    )));
+                }
                 self.limits.validate(&request)?;
                 script.turns.pop_front().unwrap_or_else(|| {
                     Err(Error::invalid_input(concat!(

@@ -1112,21 +1112,17 @@ async fn content_transform_middlewares_preserve_fallback_execution_identity() {
     let backup_route = RouteId::new("route-backup").unwrap();
 
     let make_fallback = |text: &str| {
-        let primary = RoutedMock {
-            inner: MockLanguageModel::new()
-                .with_provider_id("primary")
-                .with_model_id("primary-model")
-                .with_error(Error::new(ErrorKind::Unavailable, "primary down")),
-            route: primary_route.clone(),
-        };
-        let backup = RoutedMock {
-            inner: MockLanguageModel::new()
-                .with_provider_id("backup")
-                .with_model_id("backup-model")
-                .with_text(text)
-                .with_text(text),
-            route: backup_route.clone(),
-        };
+        let primary = MockLanguageModel::new()
+            .with_provider_id("primary")
+            .with_model_id("primary-model")
+            .with_route_id(primary_route.clone())
+            .with_error(Error::new(ErrorKind::Unavailable, "primary down"));
+        let backup = MockLanguageModel::new()
+            .with_provider_id("backup")
+            .with_model_id("backup-model")
+            .with_route_id(backup_route.clone())
+            .with_text(text)
+            .with_text(text);
         let expected_descriptor = backup.descriptor().clone();
         let fallback = FallbackLanguageModel::builder(primary)
             .fallback(backup)
@@ -1207,14 +1203,12 @@ async fn content_transform_middlewares_preserve_fallback_execution_identity() {
 #[tokio::test]
 async fn nested_fallback_does_not_graft_outer_route_onto_unrouted_inner_candidate() {
     let route_a = RouteId::new("route-a").unwrap();
-    let routed_a = RoutedMock {
-        inner: MockLanguageModel::new()
-            .with_provider_id("provider-a")
-            .with_model_id("model-a")
-            .with_error(Error::new(ErrorKind::Unavailable, "a down"))
-            .with_error(Error::new(ErrorKind::Unavailable, "a down")),
-        route: route_a,
-    };
+    let routed_a = MockLanguageModel::new()
+        .with_provider_id("provider-a")
+        .with_model_id("model-a")
+        .with_route_id(route_a)
+        .with_error(Error::new(ErrorKind::Unavailable, "a down"))
+        .with_error(Error::new(ErrorKind::Unavailable, "a down"));
     let direct_b = MockLanguageModel::new()
         .with_provider_id("provider-b")
         .with_model_id("model-b")
@@ -1248,38 +1242,4 @@ async fn nested_fallback_does_not_graft_outer_route_onto_unrouted_inner_candidat
         .unwrap();
     assert_eq!(stream.executed_descriptor(), Some(&direct_b_desc));
     assert_eq!(stream.executed_route(), None);
-}
-
-struct RoutedMock {
-    inner: MockLanguageModel,
-    route: RouteId,
-}
-
-impl Model for RoutedMock {
-    fn descriptor(&self) -> &ModelDescriptor {
-        self.inner.descriptor()
-    }
-
-    fn route_id(&self) -> Option<&RouteId> {
-        Some(&self.route)
-    }
-}
-
-#[async_trait::async_trait]
-impl LanguageModel for RoutedMock {
-    async fn generate(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageResponse, Error> {
-        self.inner.generate(request, options).await
-    }
-
-    async fn stream(
-        &self,
-        request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<siumai_core::LanguageStream, Error> {
-        self.inner.stream(request, options).await
-    }
 }

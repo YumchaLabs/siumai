@@ -476,3 +476,72 @@ async fn non_language_models_record_calls_validate_limits_and_exhaust_the_script
     assert_eq!(rerank.recorded_requests(), vec![request]);
     assert_eq!(rerank.call_count(), 1);
 }
+
+#[tokio::test]
+async fn mock_models_expose_route_id_schema_rules_and_recorded_options() {
+    use std::time::Duration;
+
+    use siumai_core::{
+        ModelDescriptor, ModelFamily, ModelId, ProviderId, RouteId, StructuredOutputSchemaRules,
+    };
+
+    let route = RouteId::new("primary-route").unwrap();
+    let rules = StructuredOutputSchemaRules {
+        close_objects: true,
+        all_properties_required_nullable: true,
+        ..StructuredOutputSchemaRules::default()
+    };
+    let mock = MockLanguageModel::new()
+        .with_route_id(route.clone())
+        .with_structured_output_schema_rules(rules)
+        .with_text("ok");
+    assert_eq!(mock.route_id(), Some(&route));
+    assert_eq!(mock.structured_output_schema_rules(), rules);
+
+    let options = CallOptions::default()
+        .with_timeout(Duration::from_secs(5))
+        .unwrap()
+        .with_tools_disabled(true);
+    mock.generate(prompt(), options).await.unwrap();
+
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].options.tools_disabled());
+    assert_eq!(calls[0].options.timeout(), Some(Duration::from_secs(5)));
+    assert_eq!(mock.recorded_options().len(), 1);
+    assert_eq!(
+        mock.recorded_options()[0].timeout(),
+        Some(Duration::from_secs(5))
+    );
+
+    let embed_route = RouteId::new("embed-route").unwrap();
+    let embed = MockEmbeddingModel::new()
+        .with_descriptor(ModelDescriptor::new(
+            ProviderId::new("custom").unwrap(),
+            ModelId::new("embed-v1").unwrap(),
+            ModelFamily::Embedding,
+        ))
+        .with_route_id(embed_route.clone())
+        .with_embedding(vec![0.5]);
+    assert_eq!(embed.route_id(), Some(&embed_route));
+    assert_eq!(embed.provider_id().as_str(), "custom");
+    assert_eq!(embed.model_id().as_str(), "embed-v1");
+    let invalid_embed = MockEmbeddingModel::new()
+        .with_descriptor(ModelDescriptor::new(
+            ProviderId::new("custom").unwrap(),
+            ModelId::new("wrong-family").unwrap(),
+            ModelFamily::Language,
+        ))
+        .with_embedding(vec![0.5]);
+    assert_eq!(
+        invalid_embed
+            .embed(
+                EmbeddingRequest::new(["a"]).unwrap(),
+                CallOptions::default()
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
