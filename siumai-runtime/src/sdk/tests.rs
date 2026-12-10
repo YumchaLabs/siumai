@@ -7,10 +7,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    ErrorContext, ErrorDetail, LanguageCallError, LanguageCompletionReason,
-    LanguageIncompleteReason, Model, ModelDescriptor, ModelFamily, ModelId, PartialLanguageOutput,
-    PartialLanguageOutputPart, ProtocolId, ProviderId, ProviderProvenance, ProviderScope,
-    ReplayDomain, ReplayDomainId, ResourceKind, ResponseDiagnostics, ToolSpec, UsageValue,
+    ErrorContext, ErrorDetail, LanguageCompletionReason, LanguageIncompleteReason, Model,
+    ModelDescriptor, ModelFamily, ModelId, PartialLanguageOutput, PartialLanguageOutputPart,
+    ProtocolId, ProviderId, ProviderProvenance, ProviderScope, ReplayDomain, ReplayDomainId,
+    ResourceKind, ResponseDiagnostics, ToolSpec, UsageValue,
 };
 use tokio::sync::Notify;
 
@@ -85,7 +85,7 @@ impl LanguageModel for MockLanguageModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.recorded.lock().unwrap().push((request, options));
         let step = self
             .steps
@@ -567,7 +567,7 @@ impl LanguageModel for DefaultSuppressionModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.0.generate(request, options).await
     }
 
@@ -1403,7 +1403,7 @@ impl LanguageModel for StreamFixture {
         &self,
         _: LanguageRequest,
         _: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         panic!("fixture supports streaming only")
     }
 
@@ -1441,7 +1441,7 @@ impl LanguageModel for PendingHandshake {
         &self,
         _: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.wait(options).await
     }
 

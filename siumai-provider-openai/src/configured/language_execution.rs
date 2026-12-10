@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use siumai_core::{
-    Error, ErrorContext, ErrorKind, LanguageCallError, LanguageResponse, LanguageStreamDecoder,
-    LanguageStreamEvent, Model, ModelId, ModelOperation, ProviderScope, StreamTerminal,
+    Error, ErrorContext, ErrorKind, LanguageResponse, LanguageStreamDecoder, LanguageStreamEvent,
+    Model, ModelId, ModelOperation, ProviderScope, StreamTerminal,
 };
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsDialect, ChatCompletionsStreamDecoder, decode_response as decode_chat_response,
@@ -307,9 +307,8 @@ pub(crate) fn contextualize_terminal_error(
     *error = original.with_context(context.clone());
 }
 
-fn contextualize_call_error(error: LanguageCallError, context: ErrorContext) -> LanguageCallError {
-    let (error, partial) = error.into_parts();
-    LanguageCallError::new(error.with_context(context), partial)
+fn contextualize_call_error(error: Error, context: ErrorContext) -> Error {
+    error.with_context(context)
 }
 
 pub(crate) fn model_error_context(model: &impl Model, operation: ModelOperation) -> ErrorContext {

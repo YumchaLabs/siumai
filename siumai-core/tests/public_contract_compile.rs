@@ -11,9 +11,9 @@ use siumai_core::stream::{StreamTerminal, established_stream};
 use siumai_core::{
     ApiModeId, CallOptions, ContentAnnotationTarget, EmbeddingLimits, EmbeddingModel,
     EmbeddingRequest, EmbeddingResponse, Error, ImageArtifact, ImageLimits, ImageModel,
-    ImageRequest, ImageResponse, LanguageCallError, LanguageCompletionReason, LanguageInput,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, Message,
-    MessagePart, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, PartialLanguageOutput,
+    ImageRequest, ImageResponse, LanguageCompletionReason, LanguageInput, LanguageModel,
+    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, Message, MessagePart,
+    MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, PartialLanguageOutput,
     PartialLanguageOutputPart, ProtocolId, ProviderId, ProviderOptionBindingRequirement,
     ProviderOptionPatch, ProviderRegistration, ProviderScope, RerankCandidate, RerankLimits,
     RerankModel, RerankRequest, RerankResponse, RerankResult, ResponseMetadata, SpeechLimits,
@@ -76,11 +76,8 @@ impl LanguageModel for FakeLanguage {
         &self,
         _request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        let _options = options
-            .resolve_deadline()
-            .map_err(Error::from)
-            .map_err(LanguageCallError::from)?;
+    ) -> Result<LanguageResponse, Error> {
+        let _options = options.resolve_deadline().map_err(Error::from)?;
         Ok(language_response(self.model_id().as_str()))
     }
 

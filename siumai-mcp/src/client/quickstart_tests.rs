@@ -4,9 +4,9 @@ use async_trait::async_trait;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use serde_json::{Value, json};
 use siumai_core::{
-    CallOptions, ContentPart, Error, LanguageCallError, LanguageCompletionReason, LanguageModel,
-    LanguageRequest, LanguageResponse, LanguageStream, Message, MessageRole, Model,
-    ModelDescriptor, ModelFamily, ModelId, ProviderId, ToolCall, ToolOutcome, Usage,
+    CallOptions, ContentPart, Error, LanguageCompletionReason, LanguageModel, LanguageRequest,
+    LanguageResponse, LanguageStream, Message, MessageRole, Model, ModelDescriptor, ModelFamily,
+    ModelId, ProviderId, ToolCall, ToolOutcome, Usage,
 };
 use siumai_runtime::tool::{ApprovalPolicy, EffectCertainty, ToolExecutionError};
 use siumai_runtime::{Tool, generate_text};
@@ -133,7 +133,7 @@ impl LanguageModel for LookupModel {
         &self,
         request: LanguageRequest,
         _options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let [tool] = request.tools.as_slice() else {
             panic!("expected one model-visible tool");
         };

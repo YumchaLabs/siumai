@@ -22,11 +22,10 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use serde_json::{Map, Value};
 use siumai_core::{
-    ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageCallError, LanguageRequest,
-    LanguageResponse, LanguageStreamEvent, ModelCatalog, ModelId, ModelLifecycle, ModelProfile,
-    PlatformId, ProfileError, ProfileId, ProviderId, ProviderScope, PublicDiagnosticText,
-    ReplayDomain, StreamTerminal, SupportScope, VerificationDate, VerificationEvidence,
-    VerifiedFidelity,
+    ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, LanguageResponse,
+    LanguageStreamEvent, ModelCatalog, ModelId, ModelLifecycle, ModelProfile, PlatformId,
+    ProfileError, ProfileId, ProviderId, ProviderScope, PublicDiagnosticText, ReplayDomain,
+    StreamTerminal, SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity,
 };
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsDialect, ChatCompletionsStreamDecoder, DialectError, WireFieldName,
@@ -443,7 +442,7 @@ impl ResponsesCodecPolicy for GroqResponsesCodecPolicy {
         model: &ModelId,
         headers: &ResponseHeaders,
         body: &[u8],
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         decode_groq_responses_response(scope, model, Some(headers), body)
     }
 
@@ -465,7 +464,7 @@ fn decode_groq_responses_response(
     model: &ModelId,
     headers: Option<&ResponseHeaders>,
     body: &[u8],
-) -> Result<LanguageResponse, LanguageCallError> {
+) -> Result<LanguageResponse, Error> {
     let value = serde_json::from_slice::<Value>(body).map_err(|source| {
         Error::new(
             ErrorKind::Protocol,

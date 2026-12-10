@@ -689,7 +689,7 @@ fn partial_language_output_cannot_deserialize_executable_content() {
 }
 
 #[test]
-fn language_call_error_keeps_partial_output_out_of_default_diagnostics() {
+fn error_keeps_partial_output_out_of_default_diagnostics() {
     let partial = PartialLanguageOutput::new(
         vec![PartialLanguageOutputPart::Text {
             text: "private generated text".to_string(),
@@ -697,12 +697,10 @@ fn language_call_error_keeps_partial_output_out_of_default_diagnostics() {
         Usage::default(),
     )
     .unwrap();
-    let error = LanguageCallError::new(
-        SiumaiError::new(crate::ErrorKind::Provider, "generation failed"),
-        Some(partial),
-    );
+    let error =
+        SiumaiError::new(crate::ErrorKind::Provider, "generation failed").with_partial(partial);
 
-    assert_eq!(error.error().kind(), crate::ErrorKind::Provider);
+    assert_eq!(error.kind(), crate::ErrorKind::Provider);
     assert!(error.partial().is_some());
     assert!(
         !format!("{:?}", error.partial().unwrap().content()[0]).contains("private generated text")

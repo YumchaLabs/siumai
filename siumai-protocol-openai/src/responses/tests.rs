@@ -800,7 +800,7 @@ fn failed_and_cancelled_non_streaming_resources_return_bounded_partial_call_erro
         assert_eq!(decoded.status().as_str(), status);
         let error = decoded.into_result().unwrap_err();
         assert_eq!(
-            error.error().kind(),
+            error.kind(),
             if status == "failed" {
                 ErrorKind::Unavailable
             } else {

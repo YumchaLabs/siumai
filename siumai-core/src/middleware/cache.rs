@@ -11,9 +11,9 @@ use serde_json::Value;
 use crate::json_budget::{BoundedWriter, encoded_size};
 use crate::stream::{established_stream, replay_response_events};
 use crate::{
-    CallOptions, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent,
-    LanguageTermination, MediaData, MessagePart, StreamTerminal, ToolOutcome, Usage,
+    CallOptions, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageModel,
+    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, LanguageTermination,
+    MediaData, MessagePart, StreamTerminal, ToolOutcome, Usage,
 };
 
 use super::{LanguageModelMiddleware, NextGenerate, NextStream, requires_uncached_response};
@@ -341,7 +341,7 @@ impl LanguageModelMiddleware for CacheMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         if requires_uncached_response(next.model, next.rest) {
             return next.run(request, options).await;
         }

@@ -6,10 +6,10 @@ use futures::StreamExt;
 use serde_json::json;
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, Message,
-    Model, ModelDescriptor, ModelFamily, ModelId, ProviderId, ReasoningEffort, StreamTerminal,
-    ToolCall, ToolChoice, ToolOutcome, ToolSpec, Usage,
+    CallOptions, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageModel,
+    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, Message, Model,
+    ModelDescriptor, ModelFamily, ModelId, ProviderId, ReasoningEffort, StreamTerminal, ToolCall,
+    ToolChoice, ToolOutcome, ToolSpec, Usage,
 };
 use siumai_runtime::tool::{
     ApprovalDecider, ApprovalDecision, ApprovalDecisionFuture, ApprovalPolicy,
@@ -66,7 +66,7 @@ impl LanguageModel for RecordingModel {
         &self,
         request: LanguageRequest,
         _options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         Ok(self.respond(request))
     }
 

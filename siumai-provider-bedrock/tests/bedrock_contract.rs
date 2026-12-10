@@ -187,7 +187,7 @@ async fn bearer_targets_the_encoded_arn_and_provider_errors_stay_redacted() {
     assert_eq!(error.diagnostics().unwrap().status(), Some(429));
     for output in [
         format!("{provider:?} {model:?} {error:?} {error}"),
-        serde_json::to_string(error.error()).unwrap(),
+        serde_json::to_string(&error).unwrap(),
     ] {
         assert!(!output.contains("canary"));
         assert!(!output.contains("fixture prompt"));

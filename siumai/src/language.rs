@@ -2,8 +2,8 @@
 
 use crate::call::define_call_wrapper;
 use crate::{
-    CallOptions, Error, ErrorKind, LanguageCallError, LanguageInput, LanguageModel,
-    LanguageRequest, LanguageResponse, LanguageStream,
+    CallOptions, Error, ErrorKind, LanguageInput, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream,
 };
 define_call_wrapper!(
     /// A single-use language call bound to one live model handle.
@@ -44,7 +44,7 @@ where
     }
 
     /// Generate one complete language response.
-    pub async fn generate(self) -> Result<LanguageResponse, LanguageCallError> {
+    pub async fn generate(self) -> Result<LanguageResponse, Error> {
         let options = self.preflight()?;
         let (model, request) = self.state.into_target();
         model.generate(request, options).await
@@ -71,7 +71,7 @@ where
 }
 
 /// Generate one complete response with default call options.
-pub async fn generate<M, I>(model: &M, input: I) -> Result<LanguageResponse, LanguageCallError>
+pub async fn generate<M, I>(model: &M, input: I) -> Result<LanguageResponse, Error>
 where
     M: LanguageModel + ?Sized,
     I: Into<LanguageInput>,

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use siumai_core::{
-    CallOptions, Error, LanguageCallError, LanguageModel, LanguageRequest, LanguageResponse,
-    LanguageStream, Model, ModelDescriptor, ModelOperation,
+    CallOptions, Error, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, Model,
+    ModelDescriptor, ModelOperation,
 };
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestPlan};
 
@@ -74,7 +74,7 @@ impl LanguageModel for BedrockLanguageModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let result = async {
             let options = options.resolve_deadline().map_err(Error::from)?;
             let plan = self.plan(request, &options, false)?;
@@ -86,7 +86,7 @@ impl LanguageModel for BedrockLanguageModel {
             response::decode(&self.descriptor, http::request_id(&headers), &body)
         }
         .await;
-        result.map_err(|error| http::with_context(error, self, ModelOperation::Generate).into())
+        result.map_err(|error| http::with_context(error, self, ModelOperation::Generate))
     }
 
     async fn stream(

@@ -1765,7 +1765,7 @@ fn facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot() {
             invalid_call,
         ))
         .expect_err("Cohere must reject documents combined with response_format before submission");
-    assert_eq!(err.error().kind(), ErrorKind::Unsupported);
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
 
     let plan = CohereToolPlan::new("Look up the source document");
     let tool_call = ToolCall::local("call_1", "lookup", serde_json::json!({"id": 1})).unwrap();

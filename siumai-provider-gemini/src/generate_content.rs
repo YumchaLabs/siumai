@@ -7,9 +7,9 @@ use http::header::{ACCEPT, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, LanguageCallError, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, LanguageStreamDecoder, Model, ModelDescriptor, ModelFamily,
-    ModelId, ModelOperation, ProviderOptionError, ProviderOptionSelection, ProviderOptions,
+    CallOptions, Error, ErrorContext, ErrorKind, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream, LanguageStreamDecoder, Model, ModelDescriptor, ModelFamily, ModelId,
+    ModelOperation, ProviderOptionError, ProviderOptionSelection, ProviderOptions,
     TypedProviderOptions,
 };
 use siumai_protocol_gemini::generate_content::{
@@ -410,13 +410,8 @@ impl GeminiGenerateContentModel {
         })
     }
 
-    fn contextualize_call_error(
-        &self,
-        operation: ModelOperation,
-        error: LanguageCallError,
-    ) -> LanguageCallError {
-        let (error, partial) = error.into_parts();
-        LanguageCallError::new(self.contextualize(operation, error), partial)
+    fn contextualize_call_error(&self, operation: ModelOperation, error: Error) -> Error {
+        self.contextualize(operation, error)
     }
 }
 
@@ -441,11 +436,15 @@ impl LanguageModel for GeminiGenerateContentModel {
         true
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        siumai_core::StructuredOutputSchemaRules::const_as_enum()
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let operation = ModelOperation::Generate;
         let options = options
             .resolve_deadline()

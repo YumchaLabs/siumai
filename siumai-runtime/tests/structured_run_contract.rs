@@ -8,11 +8,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, Cancellation, ContentPart, Error, ErrorKind, LanguageCallError,
-    LanguageCompletionReason, LanguageIncompleteReason, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, LanguageStreamEvent, Message, MessageRole, Model,
-    ModelDescriptor, ModelFamily, ModelId, PartialLanguageOutput, PartialLanguageOutputPart,
-    ProviderId, StreamTerminal, ToolCall, Usage,
+    CallOptions, Cancellation, ContentPart, Error, ErrorKind, LanguageCompletionReason,
+    LanguageIncompleteReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
+    LanguageStreamEvent, Message, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId,
+    PartialLanguageOutput, PartialLanguageOutputPart, ProviderId, StreamTerminal, ToolCall, Usage,
 };
 use siumai_runtime::{
     OutputDescriptor, OutputSchemaValidator, RepairPolicy, RunBudget, RunTerminal, Runtime,
@@ -104,13 +103,12 @@ impl LanguageModel for ScriptedModel {
         &self,
         _request: LanguageRequest,
         _options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.generate_calls.fetch_add(1, Ordering::SeqCst);
         Err(Error::new(
             ErrorKind::Internal,
             "structured-output execution must not call generate",
-        )
-        .into())
+        ))
     }
 
     async fn stream(

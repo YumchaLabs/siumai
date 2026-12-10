@@ -1550,7 +1550,7 @@ async fn dynamic_auth_failure_is_sanitized_before_submission() {
     for diagnostic in [
         format!("{error:?}"),
         error.to_string(),
-        serde_json::to_string(error.error()).unwrap(),
+        serde_json::to_string(&error).unwrap(),
     ] {
         assert!(!diagnostic.contains("canary-dynamic-credential"));
     }

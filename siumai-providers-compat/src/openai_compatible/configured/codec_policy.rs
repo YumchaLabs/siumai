@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use siumai_core::{
-    Error, LanguageCallError, LanguageRequest, LanguageResponse, LanguageStreamDecoder, ModelId,
-    ProviderOptionError, ProviderScope, Warning,
+    Error, LanguageRequest, LanguageResponse, LanguageStreamDecoder, ModelId, ProviderOptionError,
+    ProviderScope, Warning,
 };
 use siumai_protocol_openai::PromptCacheAnnotationResolver;
 use siumai_protocol_openai::chat_completions::{
@@ -192,10 +192,8 @@ pub trait ResponsesCodecPolicy: Send + Sync {
         model: &ModelId,
         _headers: &ResponseHeaders,
         body: &[u8],
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        decode_responses_response(body, scope, model)
-            .map_err(LanguageCallError::from)?
-            .into_result()
+    ) -> Result<LanguageResponse, Error> {
+        decode_responses_response(body, scope, model)?.into_result()
     }
 
     fn stream_decoder(

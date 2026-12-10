@@ -1290,7 +1290,7 @@ async fn native_chat_citations_bound_fanout_and_carry_shared_text_once() {
             1
         );
         if limited {
-            let error: siumai_core::Error = sync.unwrap_err().into();
+            let error: siumai_core::Error = sync.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ResponseLimit);
             assert!(
                 matches!(events.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. })) if error.kind() == ErrorKind::ResponseLimit)
@@ -1370,8 +1370,7 @@ async fn native_chat_limits_tool_plans_in_sync_stream_and_history() {
                 CallOptions::default(),
             )
             .await
-            .unwrap_err()
-            .into();
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
     assert!(server.received_requests().await.unwrap().is_empty());
@@ -1401,8 +1400,7 @@ async fn native_chat_limits_tool_plans_in_sync_stream_and_history() {
     let error: siumai_core::Error = model
         .generate(request.clone(), CallOptions::default())
         .await
-        .unwrap_err()
-        .into();
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ResponseLimit);
     let events = model
         .stream(request, CallOptions::default())
@@ -1518,8 +1516,7 @@ async fn native_chat_bounds_portable_and_typed_output_schemas_before_encoding() 
         let error: siumai_core::Error = model
             .generate(request, CallOptions::default())
             .await
-            .unwrap_err()
-            .into();
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
     assert!(server.received_requests().await.unwrap().is_empty());

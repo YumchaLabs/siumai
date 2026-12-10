@@ -274,8 +274,8 @@ impl LanguageModel for FailingModel {
         &self,
         _: LanguageRequest,
         _: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
-        Err((self.error)().into())
+    ) -> Result<LanguageResponse, Error> {
+        Err((self.error)())
     }
 
     async fn stream(&self, _: LanguageRequest, _: CallOptions) -> Result<LanguageStream, Error> {

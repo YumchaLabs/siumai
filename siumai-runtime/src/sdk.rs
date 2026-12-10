@@ -2402,8 +2402,7 @@ async fn execute_generate<O>(
                     )
                     .instrument(span),
             )
-            .await?
-            .map_err(Error::from)?;
+            .await??;
         let usage = response.usage().clone();
         if !resolved
             .complete_step(&prepared, &mut history, response, usage)
@@ -2603,8 +2602,7 @@ async fn finalize_result<O>(
                     seed.model
                         .generate(repair_request, control.model_options(deadline)),
                 )
-                .await?
-                .map_err(Error::from)?;
+                .await??;
 
             let usage = response.usage().clone();
             if let Some(budget) = budget {

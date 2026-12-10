@@ -8,10 +8,10 @@ use serde::Serialize;
 use serde_json::json;
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    ApiModeId, CallOptions, ContentPart, Error, LanguageCallError, LanguageCompletionReason,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, Message,
-    MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, ProviderId, ProviderOptionError,
-    ProviderOptions, RouteId, StreamTerminal, ToolCall, TypedProviderOptions, Usage,
+    ApiModeId, CallOptions, ContentPart, Error, LanguageCompletionReason, LanguageModel,
+    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, Message, MessageRole,
+    Model, ModelDescriptor, ModelFamily, ModelId, ProviderId, ProviderOptionError, ProviderOptions,
+    RouteId, StreamTerminal, ToolCall, TypedProviderOptions, Usage,
 };
 use siumai_runtime::{Runtime, RuntimeConfigError, StepOptions};
 
@@ -71,7 +71,7 @@ impl LanguageModel for ScriptedModel {
         &self,
         _request: LanguageRequest,
         call: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.observed_calls.lock().unwrap().push(call.clone());
         let selection = call
@@ -98,7 +98,6 @@ impl LanguageModel for ScriptedModel {
             )
             .with_source(source)
         })
-        .map_err(LanguageCallError::from)
     }
 
     async fn stream(

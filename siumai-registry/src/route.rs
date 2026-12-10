@@ -4,10 +4,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use siumai_core::{
     CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
-    ImageLimits, ImageModel, ImageRequest, ImageResponse, LanguageCallError, LanguageModel,
-    LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelLookupError,
-    RerankLimits, RerankModel, RerankRequest, RerankResponse, RouteId, SpeechLimits, SpeechModel,
-    SpeechRequest, SpeechResponse, TranscriptionLimits, TranscriptionModel, TranscriptionRequest,
+    ImageLimits, ImageModel, ImageRequest, ImageResponse, LanguageModel, LanguageRequest,
+    LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelLookupError, RerankLimits,
+    RerankModel, RerankRequest, RerankResponse, RouteId, SpeechLimits, SpeechModel, SpeechRequest,
+    SpeechResponse, TranscriptionLimits, TranscriptionModel, TranscriptionRequest,
     TranscriptionResponse,
 };
 
@@ -136,7 +136,7 @@ impl LanguageModel for RouteLanguageModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let options = resolve_options(options, &self.route)?;
         self.inner
             .generate(
@@ -144,6 +144,12 @@ impl LanguageModel for RouteLanguageModel {
                 options.with_selected_route_context(self.route.clone()),
             )
             .await
+            .map(|response| {
+                response.ensure_execution_identity(
+                    self.inner.descriptor().clone(),
+                    Some(self.route.clone()),
+                )
+            })
             .map_err(|error| error.with_route(self.route.clone()))
     }
 
@@ -159,12 +165,23 @@ impl LanguageModel for RouteLanguageModel {
                 options.with_selected_route_context(self.route.clone()),
             )
             .await
-            .map(|stream| stream.with_route_context(self.route.clone()))
+            .map(|stream| {
+                stream
+                    .ensure_execution_identity(
+                        self.inner.descriptor().clone(),
+                        Some(self.route.clone()),
+                    )
+                    .with_route_context(self.route.clone())
+            })
             .map_err(|error| error.with_route(self.route.clone()))
     }
 
     fn supports_tool_suppression(&self) -> bool {
         self.inner.supports_tool_suppression()
+    }
+
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        self.inner.structured_output_schema_rules()
     }
 
     fn requires_uncached_response(&self) -> bool {

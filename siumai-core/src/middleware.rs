@@ -13,10 +13,13 @@ use futures::StreamExt;
 
 use crate::error::Error;
 use crate::language::{
-    ContentPart, GenerationConfig, LanguageCallError, LanguageRequest, LanguageResponse, Message,
+    ContentPart, GenerationConfig, LanguageRequest, LanguageResponse, Message,
     PartialLanguageOutput, PartialLanguageOutputPart,
 };
-use crate::model::{LanguageModel, Model, ModelDescriptor};
+use crate::model::{
+    EmbeddingModel, EmbeddingRequest, EmbeddingResponse, ImageModel, ImageRequest, ImageResponse,
+    LanguageModel, Model, ModelDescriptor, StructuredOutputSchemaRules,
+};
 use crate::options::CallOptions;
 use crate::provider::RouteId;
 use crate::stream::{
@@ -29,7 +32,7 @@ mod observer;
 
 pub use crate::fallback::{
     FallbackConfigError, FallbackEvent, FallbackLanguageModel, FallbackLanguageModelBuilder,
-    FallbackObserver, FallbackPolicy,
+    FallbackObserver, FallbackPlan, FallbackPolicy,
 };
 pub use cache::{CacheMiddleware, InMemoryResponseCache, ResponseCache};
 pub use guardrail::{GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder};
@@ -50,15 +53,14 @@ impl<'a> NextGenerate<'a> {
         self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let tools_disabled = self.tools_disabled || options.tools_disabled();
         let options = options.with_tools_disabled(tools_disabled);
         let Some((first, tail)) = self.rest.split_first() else {
             return self.model.generate(request, options).await;
         };
-        let (request, options) = first
-            .transform_request(request, options, self.model.descriptor())
-            .map_err(LanguageCallError::from)?;
+        let (request, options) =
+            first.transform_request(request, options, self.model.descriptor())?;
         let tools_disabled = tools_disabled || options.tools_disabled();
         let options = options.with_tools_disabled(tools_disabled);
         let next = NextGenerate {
@@ -119,7 +121,7 @@ impl<'a> NextStream<'a> {
         self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let tools_disabled = self.tools_disabled || options.tools_disabled();
         let options = options.with_tools_disabled(tools_disabled);
         let next = NextGenerate {
@@ -168,7 +170,7 @@ pub trait LanguageModelMiddleware: Send + Sync {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         next.run(request, options).await
     }
 
@@ -293,7 +295,7 @@ impl LanguageModel for WrappedLanguageModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let next = NextGenerate {
             model: self.inner.as_ref(),
             rest: &self.middlewares,
@@ -320,8 +322,92 @@ impl LanguageModel for WrappedLanguageModel {
         self.inner.supports_tool_suppression()
     }
 
+    fn structured_output_schema_rules(&self) -> StructuredOutputSchemaRules {
+        self.inner.structured_output_schema_rules()
+    }
+
     fn requires_uncached_response(&self) -> bool {
         requires_uncached_response(self.inner.as_ref(), &self.middlewares)
+    }
+}
+
+/// Continuation for [`EmbeddingModelMiddleware`].
+pub struct NextEmbed<'a> {
+    model: &'a dyn EmbeddingModel,
+    rest: &'a [Arc<dyn EmbeddingModelMiddleware>],
+}
+
+impl<'a> NextEmbed<'a> {
+    pub async fn run(
+        self,
+        request: EmbeddingRequest,
+        options: CallOptions,
+    ) -> Result<EmbeddingResponse, Error> {
+        let Some((first, tail)) = self.rest.split_first() else {
+            return self.model.embed(request, options).await;
+        };
+        let next = NextEmbed {
+            model: self.model,
+            rest: tail,
+        };
+        first.wrap_embed(request, options, next).await
+    }
+
+    pub fn descriptor(&self) -> &ModelDescriptor {
+        self.model.descriptor()
+    }
+}
+
+/// Composable interceptor around [`EmbeddingModel`] calls.
+#[async_trait]
+pub trait EmbeddingModelMiddleware: Send + Sync {
+    async fn wrap_embed<'a>(
+        &'a self,
+        request: EmbeddingRequest,
+        options: CallOptions,
+        next: NextEmbed<'a>,
+    ) -> Result<EmbeddingResponse, Error> {
+        next.run(request, options).await
+    }
+}
+
+/// Continuation for [`ImageModelMiddleware`].
+pub struct NextGenerateImage<'a> {
+    model: &'a dyn ImageModel,
+    rest: &'a [Arc<dyn ImageModelMiddleware>],
+}
+
+impl<'a> NextGenerateImage<'a> {
+    pub async fn run(
+        self,
+        request: ImageRequest,
+        options: CallOptions,
+    ) -> Result<ImageResponse, Error> {
+        let Some((first, tail)) = self.rest.split_first() else {
+            return self.model.generate_image(request, options).await;
+        };
+        let next = NextGenerateImage {
+            model: self.model,
+            rest: tail,
+        };
+        first.wrap_generate_image(request, options, next).await
+    }
+
+    pub fn descriptor(&self) -> &ModelDescriptor {
+        self.model.descriptor()
+    }
+}
+
+/// Composable interceptor around [`ImageModel`] generation calls.
+#[async_trait]
+pub trait ImageModelMiddleware: Send + Sync {
+    async fn wrap_generate_image<'a>(
+        &'a self,
+        request: ImageRequest,
+        options: CallOptions,
+        next: NextGenerateImage<'a>,
+    ) -> Result<ImageResponse, Error> {
+        next.run(request, options).await
     }
 }
 
@@ -590,13 +676,16 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         match next.run(request, options).await {
             Ok(response) => Ok(self.transform_response(response)),
-            Err(call_err) => {
-                let (error, partial) = call_err.into_parts();
-                let partial = partial.and_then(|p| self.transform_partial(p));
-                Err(LanguageCallError::new(error, partial))
+            Err(mut error) => {
+                if let Some(partial) = error.take_partial()
+                    && let Some(transformed) = self.transform_partial(partial)
+                {
+                    error = error.with_partial(transformed);
+                }
+                Err(error)
             }
         }
     }
@@ -787,13 +876,16 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         match next.run(request, options).await {
             Ok(response) => Ok(Self::transform_response(response)),
-            Err(call_err) => {
-                let (error, partial) = call_err.into_parts();
-                let partial = partial.and_then(Self::transform_partial);
-                Err(LanguageCallError::new(error, partial))
+            Err(mut error) => {
+                if let Some(partial) = error.take_partial()
+                    && let Some(transformed) = Self::transform_partial(partial)
+                {
+                    error = error.with_partial(transformed);
+                }
+                Err(error)
             }
         }
     }
@@ -983,10 +1075,7 @@ impl LanguageModelMiddleware for SimulateStreamingMiddleware {
         next: NextStream<'a>,
     ) -> Result<LanguageStream, Error> {
         let cancellation = options.cancellation().clone();
-        let response = next
-            .run_generate(request, options)
-            .await
-            .map_err(Error::from)?;
+        let response = next.run_generate(request, options).await?;
         Ok(established_stream(cancellation, move |_| {
             replay_response_events(response, None, false)
         }))
@@ -1450,7 +1539,7 @@ mod tests {
             &self,
             request: LanguageRequest,
             _options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
+        ) -> Result<LanguageResponse, Error> {
             let mut text = self.response_text.clone();
             if let Some(temp) = request.generation.temperature {
                 text.push_str(&format!("|temp={temp}"));
@@ -1680,7 +1769,7 @@ mod tests {
                 &self,
                 _request: LanguageRequest,
                 _options: CallOptions,
-            ) -> Result<LanguageResponse, LanguageCallError> {
+            ) -> Result<LanguageResponse, Error> {
                 unreachable!()
             }
             async fn stream(
@@ -1840,7 +1929,7 @@ mod tests {
                 &self,
                 _request: LanguageRequest,
                 options: CallOptions,
-            ) -> Result<LanguageResponse, LanguageCallError> {
+            ) -> Result<LanguageResponse, Error> {
                 self.saw_disabled
                     .store(options.tools_disabled(), Ordering::SeqCst);
                 Ok(LanguageResponse::new(
@@ -1957,7 +2046,7 @@ mod tests {
                 &self,
                 _request: LanguageRequest,
                 _options: CallOptions,
-            ) -> Result<LanguageResponse, LanguageCallError> {
+            ) -> Result<LanguageResponse, Error> {
                 let partial = PartialLanguageOutput::new(
                     vec![PartialLanguageOutputPart::Text {
                         text: "<think>hidden</think>shown".to_string(),
@@ -1965,10 +2054,7 @@ mod tests {
                     Usage::default(),
                 )
                 .unwrap();
-                Err(LanguageCallError::new(
-                    Error::new(ErrorKind::Unavailable, "boom"),
-                    Some(partial),
-                ))
+                Err(Error::new(ErrorKind::Unavailable, "boom").with_partial(partial))
             }
             async fn stream(
                 &self,

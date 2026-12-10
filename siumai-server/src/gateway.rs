@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use siumai_core::{
-    CallOptions, Error, LanguageCallError, LanguageModel, LanguageRequest, LanguageResponse,
-    LanguageStream, RouteId,
+    CallOptions, Error, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, RouteId,
 };
 use siumai_runtime::tool::{
     ApprovalDecider, ApprovalDecisionFuture, ApprovalPolicyFingerprint, ApprovalRequest, ToolSet,
@@ -33,8 +32,6 @@ pub enum ServerGatewayError {
     TrustRouteMismatch,
     #[error("configured tool route does not match the model's Registry route")]
     ModelRouteMismatch,
-    #[error(transparent)]
-    LanguageCall(#[from] LanguageCallError),
     #[error(transparent)]
     Runtime(#[from] Error),
 }
@@ -342,7 +339,7 @@ mod tests {
             &self,
             _request: LanguageRequest,
             options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
+        ) -> Result<LanguageResponse, Error> {
             self.generate_options.lock().unwrap().push(options);
             Ok(LanguageResponse::completed(
                 vec![ContentPart::Text {
@@ -385,7 +382,7 @@ mod tests {
             &self,
             _request: LanguageRequest,
             _options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
+        ) -> Result<LanguageResponse, Error> {
             panic!("disabled route must not invoke the model")
         }
 

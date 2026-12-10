@@ -6,13 +6,13 @@ use async_trait::async_trait;
 use jiff::civil::Date;
 use rand::{TryRng, rngs::SysRng};
 use siumai_core::{
-    ApiStability, CallOptions, Error, InvalidId, LanguageCallError, LanguageModel,
-    LanguageModelProvider, LanguageRequest, LanguageResponse, LanguageStream, Model,
-    ModelDescriptor, ModelId, ModelLookupError, NativeSupportScope, NativeSurfaceId,
-    NativeSurfaceKind, NativeVerificationEvidence, OfficialSource, ProfileError, Provider,
-    ProviderInstanceId, ProviderOptionError, ProviderRegistration, ProviderSupportManifest,
-    ReplayDomain, ReplayDomainId, SupportManifestError, TypedProviderOptions, VerificationDate,
-    VerifiedFidelity, VerifiedNativeSupportClaim,
+    ApiStability, CallOptions, Error, InvalidId, LanguageModel, LanguageModelProvider,
+    LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelId,
+    ModelLookupError, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
+    NativeVerificationEvidence, OfficialSource, ProfileError, Provider, ProviderInstanceId,
+    ProviderOptionError, ProviderRegistration, ProviderSupportManifest, ReplayDomain,
+    ReplayDomainId, SupportManifestError, TypedProviderOptions, VerificationDate, VerifiedFidelity,
+    VerifiedNativeSupportClaim,
 };
 use siumai_providers_compat::anthropic_compatible::{
     AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProfile,
@@ -358,7 +358,7 @@ impl AnthropicLanguageModel {
         &self,
         request: LanguageRequest,
         options: AnthropicMessagesOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.prewarm_cache_with_call_options(request, options, CallOptions::default())
             .await
     }
@@ -368,21 +368,19 @@ impl AnthropicLanguageModel {
         mut request: LanguageRequest,
         options: AnthropicMessagesOptions,
         call_options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let call_options = call_options.resolve_deadline().map_err(Error::from)?;
         if call_options.has_provider_options() {
             return Err(Error::new(
                 siumai_core::ErrorKind::InvalidInput,
                 "Anthropic cache prewarming accepts one explicit provider-option layer",
-            )
-            .into());
+            ));
         }
         if options.automatic_cache_ttl().is_none() && !has_explicit_cache_marker(&request)? {
             return Err(Error::new(
                 siumai_core::ErrorKind::InvalidInput,
                 "Anthropic cache prewarming requires automatic caching or an explicit cache annotation",
-            )
-            .into());
+            ));
         }
         request.generation.max_output_tokens = Some(0);
         let call_options = call_options
@@ -410,11 +408,15 @@ impl LanguageModel for AnthropicLanguageModel {
         true
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        siumai_core::StructuredOutputSchemaRules::closed_object()
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
         crate::projection::validate_compaction_call_options(self, &options)?;
         let mut request = request;

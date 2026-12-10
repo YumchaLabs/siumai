@@ -287,7 +287,7 @@ impl fmt::Debug for DirectResponse<'_> {
 /// Provider-owned decoder for one successful buffered response.
 ///
 /// A provider-specific failure carrier may be preserved as part of `Output`; for example, a
-/// decoder can use `Result<LanguageResponse, LanguageCallError>` as its associated output without
+/// decoder can use `Result<LanguageResponse, Error>` as its associated output without
 /// teaching the execution kernel about portable language semantics.
 pub trait DirectDecoder: Send + 'static {
     type Output: Send + 'static;

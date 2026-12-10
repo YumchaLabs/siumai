@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use siumai_core::{
-    ApiModeId, CallOptions, Error, LanguageCallError, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, Model, ModelId, PlatformId, ProtocolId, ProviderId,
+    ApiModeId, CallOptions, Error, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream, Model, ModelId, PlatformId, ProtocolId, ProviderId,
     ProviderOptionBindingRequirement, ProviderOptionError, ProviderOptionPatch, ProviderOptions,
     ProviderScope, ReplayDomain, RouteId, TypedProviderOptions,
 };
@@ -300,7 +300,7 @@ impl Runtime {
         request: LanguageRequest,
         step: StepOptions,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError>
+    ) -> Result<LanguageResponse, Error>
     where
         M: LanguageModel + ?Sized,
     {

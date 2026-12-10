@@ -5,9 +5,9 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, Error, ErrorKind, LanguageCallError, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, LanguageStreamDecoder, LanguageStreamEvent, Model,
-    ModelDescriptor, ModelFamily, ModelId, ModelOperation, StreamTerminal,
+    CallOptions, Error, ErrorKind, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream, LanguageStreamDecoder, LanguageStreamEvent, Model, ModelDescriptor,
+    ModelFamily, ModelId, ModelOperation, StreamTerminal,
 };
 use siumai_transport::framing::{SseDecoder, SseFrameError};
 use siumai_transport::{RequestPlan, TransportStreamResponse};
@@ -82,7 +82,7 @@ impl LanguageModel for CohereLanguageModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let with_context = |error| contextualize(error, ModelOperation::Generate, &self.descriptor);
         let options = options
             .resolve_deadline()

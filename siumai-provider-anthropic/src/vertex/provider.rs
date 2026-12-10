@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use siumai_core::{
-    CallOptions, Error, LanguageCallError, LanguageModel, LanguageModelProvider, LanguageRequest,
-    LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelId, ModelLookupError, Provider,
+    CallOptions, Error, LanguageModel, LanguageModelProvider, LanguageRequest, LanguageResponse,
+    LanguageStream, Model, ModelDescriptor, ModelId, ModelLookupError, Provider,
     ProviderInstanceId, ProviderOptionError, ProviderRegistration, ReplayDomain,
     TypedProviderOptions,
 };
@@ -239,11 +239,15 @@ impl LanguageModel for GoogleVertexAnthropicLanguageModel {
         true
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        siumai_core::StructuredOutputSchemaRules::closed_object()
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
         crate::projection::validate_compaction_call_options(self, &options)?;
         self.inner.generate(request, options).await

@@ -324,12 +324,11 @@ mod tests {
     use siumai_core::{
         ApiModeId, CacheMiddleware, CallOptions, EmbeddingLimits, EmbeddingRequest,
         EmbeddingResponse, Error, ErrorContext, ErrorKind, GuardrailDecision, GuardrailMiddleware,
-        ImageRequest, ImageResponse, LanguageCallError, LanguageCompletionReason, LanguageRequest,
-        LanguageResponse, LanguageStream, Message, Model, ModelDescriptor, ModelFamily,
-        ModelLookupError, ModelOperation, ProtocolId, ProviderId, ProviderInstanceId,
-        ProviderScope, RerankRequest, RerankResponse, SpeechRequest, SpeechResponse,
-        TranscriptionRequest, TranscriptionResponse, Usage, wrap_language_model,
-        wrap_shared_language_model,
+        ImageRequest, ImageResponse, LanguageCompletionReason, LanguageRequest, LanguageResponse,
+        LanguageStream, Message, Model, ModelDescriptor, ModelFamily, ModelLookupError,
+        ModelOperation, ProtocolId, ProviderId, ProviderInstanceId, ProviderScope, RerankRequest,
+        RerankResponse, SpeechRequest, SpeechResponse, TranscriptionRequest, TranscriptionResponse,
+        Usage, wrap_language_model, wrap_shared_language_model,
     };
 
     use super::*;
@@ -364,7 +363,7 @@ mod tests {
             &self,
             _request: LanguageRequest,
             options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
+        ) -> Result<LanguageResponse, Error> {
             self.observed.lock().unwrap().push(options);
             Ok(LanguageResponse::completed(
                 Vec::new(),
@@ -389,7 +388,7 @@ mod tests {
             &self,
             _request: LanguageRequest,
             _options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
+        ) -> Result<LanguageResponse, Error> {
             Ok(LanguageResponse::completed(
                 Vec::new(),
                 LanguageCompletionReason::Stop,
@@ -528,15 +527,17 @@ mod tests {
             &self,
             _request: LanguageRequest,
             _options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
-            Err(Error::new(ErrorKind::Provider, "scripted language failure")
-                .with_context(ErrorContext {
-                    operation: Some(ModelOperation::Generate),
-                    provider: Some(self.provider_id().clone()),
-                    route: None,
-                    model: Some(self.model_id().clone()),
-                })
-                .into())
+        ) -> Result<LanguageResponse, Error> {
+            Err(
+                Error::new(ErrorKind::Provider, "scripted language failure").with_context(
+                    ErrorContext {
+                        operation: Some(ModelOperation::Generate),
+                        provider: Some(self.provider_id().clone()),
+                        route: None,
+                        model: Some(self.model_id().clone()),
+                    },
+                ),
+            )
         }
 
         async fn stream(

@@ -34,7 +34,7 @@ pub use error::{
 };
 pub use fallback::{
     FallbackConfigError, FallbackEvent, FallbackLanguageModel, FallbackLanguageModelBuilder,
-    FallbackObserver, FallbackPolicy, MAX_FALLBACK_CANDIDATES,
+    FallbackObserver, FallbackPlan, FallbackPolicy, MAX_FALLBACK_CANDIDATES,
 };
 pub use language::{
     AssistantHistoryOmission, AssistantHistoryOmissionKind, AssistantHistoryProjection, Citation,
@@ -42,29 +42,32 @@ pub use language::{
     DEFAULT_OPAQUE_ITEM_LIMIT, DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT,
     DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_COUNT_LIMIT,
     DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT, GenerationConfig, GenerationConfigError,
-    LanguageCallError, LanguageCompletionReason, LanguageIncompleteReason, LanguageInput,
-    LanguageRequest, LanguageRequestBudget, LanguageRequestError, LanguageResponse,
-    LanguageResponseError, LanguageTermination, MediaData, MediaPart, Message, MessagePart,
-    MessageRole, MessageValidationError, OpaqueProviderBudget, OpaqueProviderItem,
-    OpaqueProviderItemBuilder, OpaqueProviderItemError, PartialLanguageOutput,
-    PartialLanguageOutputBudget, PartialLanguageOutputError, PartialLanguageOutputPart,
-    PartialStructuredOutput, ProviderItemRelation, ProviderProvenance, ProviderProvenanceError,
-    ReasoningEffort, StructuredOutputSpec, ToolChoice, Warning, WarningKind,
+    LanguageCompletionReason, LanguageIncompleteReason, LanguageInput, LanguageRequest,
+    LanguageRequestBudget, LanguageRequestError, LanguageResponse, LanguageResponseError,
+    LanguageTermination, MediaData, MediaPart, Message, MessagePart, MessageRole,
+    MessageValidationError, OpaqueProviderBudget, OpaqueProviderItem, OpaqueProviderItemBuilder,
+    OpaqueProviderItemError, PartialLanguageOutput, PartialLanguageOutputBudget,
+    PartialLanguageOutputError, PartialLanguageOutputPart, PartialStructuredOutput,
+    ProviderItemRelation, ProviderProvenance, ProviderProvenanceError, ReasoningEffort,
+    StructuredOutputSpec, ToolChoice, Warning, WarningKind,
 };
 pub use middleware::{
-    CacheMiddleware, DefaultSettingsMiddleware, ExtractJsonMiddleware, ExtractReasoningMiddleware,
-    GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder, InMemoryResponseCache,
-    LanguageModelMiddleware, NextGenerate, NextStream, ResponseCache, SimulateStreamingMiddleware,
-    TelemetryEvent, TelemetryMiddleware, TracingMiddleware, WrappedLanguageModel,
-    wrap_language_model, wrap_shared_language_model,
+    CacheMiddleware, DefaultSettingsMiddleware, EmbeddingModelMiddleware, ExtractJsonMiddleware,
+    ExtractReasoningMiddleware, GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder,
+    ImageModelMiddleware, InMemoryResponseCache, LanguageModelMiddleware, NextEmbed, NextGenerate,
+    NextGenerateImage, NextStream, ResponseCache, SimulateStreamingMiddleware, TelemetryEvent,
+    TelemetryMiddleware, TracingMiddleware, WrappedLanguageModel, wrap_language_model,
+    wrap_shared_language_model,
 };
 pub use model::{
     EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, ImageArtifact,
-    ImageLimits, ImageModel, ImageRequest, ImageResponse, ImageSize, LanguageModel, Model,
-    ModelDescriptor, ModelFamily, RerankCandidate, RerankLimits, RerankModel, RerankRequest,
-    RerankResponse, RerankResult, ResponseMetadata, SpeechLimits, SpeechModel, SpeechRequest,
-    SpeechResponse, TranscriptSegment, TranscriptionLimits, TranscriptionModel,
-    TranscriptionRequest, TranscriptionResponse, cosine_similarity,
+    ImageEditInput, ImageEditMask, ImageEditModel, ImageEditRequest, ImageLimits, ImageModel,
+    ImageRequest, ImageResponse, ImageSize, LanguageModel, MaskSemantics, Model, ModelDescriptor,
+    ModelFamily, RerankCandidate, RerankLimits, RerankModel, RerankRequest, RerankResponse,
+    RerankResult, ResponseMetadata, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse,
+    StructuredOutputSchemaRules, TranscriptSegment, TranscriptionLimits, TranscriptionModel,
+    TranscriptionRequest, TranscriptionResponse, VideoArtifact, VideoJobId, VideoJobState,
+    VideoJobStatus, VideoModel, VideoPollOptions, VideoRequest, cosine_similarity,
 };
 pub use options::{
     CallOptions, CallOptionsError, Cancellation, MAX_PROVIDER_OPTION_ENTRIES,
@@ -82,11 +85,12 @@ pub use profile::{
     VerifiedSupportClaim,
 };
 pub use provider::{
-    ApiModeId, EmbeddingModelProvider, ImageModelProvider, InvalidId, LanguageModelProvider,
-    ModelFactory, ModelId, ModelLookupError, ModelOperation, NativeSurfaceId, PlatformId,
-    ProfileId, ProtocolContractId, ProtocolId, Provider, ProviderId, ProviderInstanceId,
-    ProviderRegistration, ProviderRegistrationError, ProviderScope, ReplayAudience, ReplayDomain,
-    ReplayDomainId, RerankModelProvider, RouteId, SpeechModelProvider, TranscriptionModelProvider,
+    ApiModeId, EmbeddingModelProvider, ImageEditModelProvider, ImageModelProvider, InvalidId,
+    LanguageModelProvider, ModelFactory, ModelId, ModelLookupError, ModelOperation,
+    NativeSurfaceId, PlatformId, ProfileId, ProtocolContractId, ProtocolId, Provider, ProviderId,
+    ProviderInstanceId, ProviderRegistration, ProviderRegistrationError, ProviderScope,
+    ReplayAudience, ReplayDomain, ReplayDomainId, RerankModelProvider, RouteId,
+    SpeechModelProvider, TranscriptionModelProvider, VideoModelProvider,
 };
 pub use stream::{
     DecoderLifecycle, LanguageStream, LanguageStreamDecoder, LanguageStreamEvent,

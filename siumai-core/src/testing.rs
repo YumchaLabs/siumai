@@ -7,7 +7,7 @@
 //! use siumai_core::{CallOptions, LanguageModel, LanguageRequest, Message};
 //! use siumai_core::testing::MockLanguageModel;
 //!
-//! # async fn example() -> Result<(), siumai_core::LanguageCallError> {
+//! # async fn example() -> Result<(), siumai_core::Error> {
 //! let mock = MockLanguageModel::new().with_text("ready");
 //! let model = mock.clone();
 //! let request = LanguageRequest::new(vec![Message::user("status")]);
@@ -34,12 +34,11 @@ use crate::stream::{established_stream, replay_response_events};
 use crate::{
     CallOptions, ContentPart, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse,
     Error, ErrorKind, ImageArtifact, ImageLimits, ImageModel, ImageRequest, ImageResponse,
-    LanguageCallError, LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse,
-    LanguageStream, LanguageStreamEvent, MediaData, MessageRole, Model, ModelDescriptor,
-    ModelFamily, ModelId, ProviderId, RerankLimits, RerankModel, RerankRequest, RerankResponse,
-    RerankResult, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, StreamTerminal,
-    ToolCall, TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse,
-    Usage,
+    LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
+    LanguageStreamEvent, MediaData, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId,
+    ProviderId, RerankLimits, RerankModel, RerankRequest, RerankResponse, RerankResult,
+    SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, StreamTerminal, ToolCall,
+    TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse, Usage,
 };
 
 const MAX_RECORDED_CALLS: usize = 1_024;
@@ -154,9 +153,8 @@ impl fmt::Debug for RecordedCall {
     }
 }
 
-type Handler = dyn Fn(&LanguageRequest, &CallOptions) -> Result<LanguageResponse, LanguageCallError>
-    + Send
-    + Sync;
+type Handler =
+    dyn Fn(&LanguageRequest, &CallOptions) -> Result<LanguageResponse, Error> + Send + Sync;
 
 #[derive(Default)]
 struct LanguageScript {
@@ -342,7 +340,7 @@ impl MockLanguageModel {
     /// the recording lock and receives the original request and options.
     pub fn with_handler(
         mut self,
-        handler: impl Fn(&LanguageRequest, &CallOptions) -> Result<LanguageResponse, LanguageCallError>
+        handler: impl Fn(&LanguageRequest, &CallOptions) -> Result<LanguageResponse, Error>
         + Send
         + Sync
         + 'static,
@@ -369,7 +367,6 @@ impl MockLanguageModel {
                 vec![ContentPart::text(text)],
                 LanguageCompletionReason::Stop,
             )
-            .map_err(LanguageCallError::from)
         })
     }
 
@@ -434,7 +431,7 @@ impl MockLanguageModel {
         request: &LanguageRequest,
         options: CallOptions,
         is_stream: bool,
-    ) -> Result<LanguageTurnOutput, LanguageCallError> {
+    ) -> Result<LanguageTurnOutput, Error> {
         let tools_disabled = options.tools_disabled();
         let has_deadline = options.deadline().is_some() || options.timeout().is_some();
         let options = options.resolve_deadline();
@@ -450,7 +447,9 @@ impl MockLanguageModel {
             ensure_active(&options)?;
             if self.invalid_provider || self.invalid_model || self.family() != ModelFamily::Language
             {
-                return Err(Error::invalid_input("invalid mock language model descriptor").into());
+                return Err(Error::invalid_input(
+                    "invalid mock language model descriptor",
+                ));
             }
             (script.steps.turns.pop_front(), options)
         };
@@ -504,7 +503,7 @@ impl MockLanguageModel {
                     },
                 )))
             }
-            LanguageTurn::Error(error) => Err(error.into()),
+            LanguageTurn::Error(error) => Err(error),
         }
     }
 }
@@ -566,7 +565,7 @@ impl LanguageModel for MockLanguageModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let mut stream = match self.start_turn(&request, options, false)? {
             LanguageTurnOutput::Response(response, _) => return Ok(*response),
             LanguageTurnOutput::Stream(stream) => stream,
@@ -577,18 +576,22 @@ impl LanguageModel for MockLanguageModel {
                     return Ok(*response);
                 }
                 LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
-                    return Err(LanguageCallError::new(error, partial));
+                    return Err(match partial {
+                        Some(partial) => error.with_partial(partial),
+                        None => error,
+                    });
                 }
                 LanguageStreamEvent::Terminal(StreamTerminal::Cancelled { partial, .. }) => {
-                    return Err(LanguageCallError::new(
-                        Error::cancelled("mock language call cancelled"),
-                        partial,
-                    ));
+                    let mut error = Error::cancelled("mock language call cancelled");
+                    if let Some(partial) = partial {
+                        error = error.with_partial(partial);
+                    }
+                    return Err(error);
                 }
                 _ => {}
             }
         }
-        Err(Error::unexpected_eof().into())
+        Err(Error::unexpected_eof())
     }
 
     async fn stream(

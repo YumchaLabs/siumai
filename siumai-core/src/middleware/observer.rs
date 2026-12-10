@@ -6,10 +6,9 @@ use async_trait::async_trait;
 use tracing::{Instrument, Level, Span, field};
 
 use crate::{
-    CallOptions, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
-    LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageStream,
-    LanguageStreamEvent, LanguageTermination, ModelDescriptor, ModelId, PartialLanguageOutput,
-    StreamTerminal, Usage,
+    CallOptions, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, LanguageTermination,
+    ModelDescriptor, ModelId, PartialLanguageOutput, StreamTerminal, Usage,
 };
 
 use super::{LanguageModelMiddleware, NextGenerate, NextStream};
@@ -101,7 +100,7 @@ impl LanguageModelMiddleware for TelemetryMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let mut observer = self.observe(next.descriptor().clone(), false);
         let result = next.run(request, options).await;
         observer.observe_generate(&result);
@@ -141,7 +140,7 @@ impl LanguageModelMiddleware for TracingMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let (span, mut observer) = trace_call(next.descriptor().clone(), false);
         let result = next.run(request, options).instrument(span).await;
         observer.observe_generate(&result);
@@ -307,7 +306,7 @@ impl<F: FnOnce(CallOutcome<'_>)> CallObserver<F> {
         }
     }
 
-    fn observe_generate(&mut self, result: &Result<LanguageResponse, LanguageCallError>) {
+    fn observe_generate(&mut self, result: &Result<LanguageResponse, Error>) {
         self.finish(
             result
                 .as_ref()

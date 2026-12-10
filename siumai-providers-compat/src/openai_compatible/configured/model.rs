@@ -3,9 +3,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, LanguageCallError, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, LanguageStreamEvent, Model, ModelDescriptor, ModelFamily,
-    ModelId, ModelOperation, ProviderOptionError, ProviderScope, StreamTerminal, Warning,
+    CallOptions, Error, ErrorContext, ErrorKind, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream, LanguageStreamEvent, Model, ModelDescriptor, ModelFamily, ModelId,
+    ModelOperation, ProviderOptionError, ProviderScope, StreamTerminal, Warning,
 };
 use siumai_protocol_openai::chat_completions::ChatCompletionsDialect;
 use siumai_protocol_openai::responses::{
@@ -208,18 +208,24 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
             .is_none()
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        if self.descriptor.provider().as_str() == "azure-openai" {
+            siumai_core::StructuredOutputSchemaRules::strict_object()
+        } else {
+            siumai_core::StructuredOutputSchemaRules::generic()
+        }
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let (call, options) =
             self.prepare(request, options, ModelOperation::Generate, |decoder| {
                 decoder
             })?;
-        execute_direct(&self.runtime.transport, call, options)
-            .await
-            .map_err(LanguageCallError::from)?
+        execute_direct(&self.runtime.transport, call, options).await?
     }
 
     async fn stream(
@@ -304,7 +310,7 @@ impl CompatibleDecoder {
 }
 
 impl DirectDecoder for CompatibleDecoder {
-    type Output = Result<LanguageResponse, LanguageCallError>;
+    type Output = Result<LanguageResponse, Error>;
 
     fn decode(self, response: DirectResponse<'_>) -> Result<Self::Output, Error> {
         match self {
@@ -415,9 +421,8 @@ fn attach_warnings(event: &mut LanguageStreamEvent, warnings: &[Warning]) {
     }
 }
 
-fn contextualize_call_error(error: LanguageCallError, context: ErrorContext) -> LanguageCallError {
-    let (error, partial) = error.into_parts();
-    LanguageCallError::new(error.with_context(context), partial)
+fn contextualize_call_error(error: Error, context: ErrorContext) -> Error {
+    error.with_context(context)
 }
 
 fn option_error(mode: OpenAiCompatibleApiMode, source: ProviderOptionError) -> Error {

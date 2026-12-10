@@ -5,11 +5,11 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    Citation, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
-    LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageTermination, MediaData,
-    MediaPart, Message, MessageRole, ModelId, OpaqueProviderItem, PartialLanguageOutput,
-    PartialLanguageOutputPart, ProviderItemRelation, ProviderProvenance, ProviderScope, ToolCall,
-    ToolChoice, ToolOutcome, ToolResult, ToolSpec, Usage, UsageValue, Warning, WarningKind,
+    Citation, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageRequest, LanguageResponse, LanguageTermination, MediaData, MediaPart, Message,
+    MessageRole, ModelId, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart,
+    ProviderItemRelation, ProviderProvenance, ProviderScope, ToolCall, ToolChoice, ToolOutcome,
+    ToolResult, ToolSpec, Usage, UsageValue, Warning, WarningKind,
 };
 
 use super::controls::{
@@ -277,7 +277,7 @@ impl GenerateContentLanguageConfig {
 /// Lossless direct Generate Content response plus its portable projection.
 pub struct DecodedGenerateContent {
     native: Value,
-    portable: Result<LanguageResponse, LanguageCallError>,
+    portable: Result<LanguageResponse, Error>,
 }
 
 impl std::fmt::Debug for DecodedGenerateContent {
@@ -295,11 +295,11 @@ impl DecodedGenerateContent {
         &self.native
     }
 
-    pub fn portable(&self) -> Result<&LanguageResponse, &LanguageCallError> {
+    pub fn portable(&self) -> Result<&LanguageResponse, &Error> {
         self.portable.as_ref()
     }
 
-    pub fn into_parts(self) -> (Value, Result<LanguageResponse, LanguageCallError>) {
+    pub fn into_parts(self) -> (Value, Result<LanguageResponse, Error>) {
         (self.native, self.portable)
     }
 
@@ -308,7 +308,7 @@ impl DecodedGenerateContent {
         self
     }
 
-    pub fn into_result(self) -> Result<LanguageResponse, LanguageCallError> {
+    pub fn into_result(self) -> Result<LanguageResponse, Error> {
         self.portable
     }
 }
@@ -1255,7 +1255,7 @@ pub(crate) fn project_response_value(
     native: &Value,
     scope: &ProviderScope,
     requested_model: &ModelId,
-) -> Result<Result<LanguageResponse, LanguageCallError>, Error> {
+) -> Result<Result<LanguageResponse, Error>, Error> {
     let wire = serde_json::from_value::<GenerateContentResponseWire>(native.clone()).map_err(
         |source| {
             Error::protocol_violation("Gemini Generate Content response is malformed")
@@ -1371,10 +1371,9 @@ pub(crate) fn project_response_value(
                 ErrorKind::Provider,
                 "Gemini Generate Content failed to produce a valid result",
             );
-            return Ok(Err(LanguageCallError::new(
-                error,
-                partial_output(&content, &usage),
-            )));
+            return Ok(Err(
+                error.with_optional_partial(partial_output(&content, &usage))
+            ));
         }
     };
 

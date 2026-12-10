@@ -4,11 +4,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use siumai_core::{
     CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
-    ImageLimits, ImageModel, ImageRequest, ImageResponse, LanguageCallError, LanguageInput,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor,
-    Provider, RerankLimits, RerankModel, RerankRequest, RerankResponse, RouteId, SpeechLimits,
-    SpeechModel, SpeechRequest, SpeechResponse, TranscriptionLimits, TranscriptionModel,
-    TranscriptionRequest, TranscriptionResponse,
+    ImageLimits, ImageModel, ImageRequest, ImageResponse, LanguageInput, LanguageModel,
+    LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor, Provider,
+    RerankLimits, RerankModel, RerankRequest, RerankResponse, RouteId, SpeechLimits, SpeechModel,
+    SpeechRequest, SpeechResponse, TranscriptionLimits, TranscriptionModel, TranscriptionRequest,
+    TranscriptionResponse,
 };
 
 struct ModelBinding<P, M> {
@@ -164,7 +164,7 @@ where
     }
 
     /// Generate one complete language response with default call options.
-    pub async fn generate<I>(&self, input: I) -> Result<LanguageResponse, LanguageCallError>
+    pub async fn generate<I>(&self, input: I) -> Result<LanguageResponse, Error>
     where
         I: Into<LanguageInput>,
     {
@@ -276,7 +276,7 @@ where
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         LanguageModel::generate(self.model(), request, options).await
     }
 

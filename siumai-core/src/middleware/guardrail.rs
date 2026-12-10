@@ -4,9 +4,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::{
-    CallOptions, ContentPart, Error, ErrorKind, LanguageCallError, LanguageIncompleteReason,
-    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, ModelDescriptor,
-    PartialLanguageOutput, PartialLanguageOutputPart, StreamTerminal, Usage,
+    CallOptions, ContentPart, Error, ErrorKind, LanguageIncompleteReason, LanguageRequest,
+    LanguageResponse, LanguageStream, LanguageStreamEvent, ModelDescriptor, PartialLanguageOutput,
+    PartialLanguageOutputPart, StreamTerminal, Usage,
 };
 
 use super::{LanguageModelMiddleware, NextGenerate, NextStream};
@@ -145,21 +145,27 @@ impl LanguageModelMiddleware for GuardrailMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let output = self.output_policy(next.model.descriptor(), next.is_simulated_stream());
         let response = match next.run(request, options).await {
             Ok(response) => response,
-            Err(error) if self.has_output_policy() && error.partial().is_some() => {
-                let (error, partial) = error.into_parts();
-                let partial = output.filter_partial(partial, Some(""), None);
-                return Err(LanguageCallError::new(error, partial));
+            Err(mut error) if self.has_output_policy() && error.partial().is_some() => {
+                let partial = output.filter_partial(error.take_partial(), Some(""), None);
+                if let Some(partial) = partial {
+                    error = error.with_partial(partial);
+                }
+                return Err(error);
             }
             Err(error) => return Err(error),
         };
         output
             .check_response(&response, Some(""))
             .map_err(|error| {
-                LanguageCallError::new(error, usage_only(reconciled_usage(None, response.usage())))
+                if let Some(partial) = usage_only(reconciled_usage(None, response.usage())) {
+                    error.with_partial(partial)
+                } else {
+                    error
+                }
             })?;
         Ok(response)
     }

@@ -5,9 +5,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use siumai_macros::tool;
 use siumai_runtime::__private::siumai_core::{
-    CallOptions, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor,
-    ModelFamily, ModelId, ProviderId, ToolCall, ToolOutcome, Usage,
+    CallOptions, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageModel,
+    LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelFamily,
+    ModelId, ProviderId, ToolCall, ToolOutcome, Usage,
 };
 use siumai_runtime::tool::{ApprovalPolicy, ToolConcurrency, ToolEffect, ToolSet};
 use siumai_runtime::{IntoTool, Tool, ToolContext, ToolOutput, generate_text};
@@ -72,7 +72,7 @@ impl LanguageModel for SingleResponseModel {
         &'a self,
         _request: LanguageRequest,
         _options: CallOptions,
-    ) -> ModelFuture<'async_trait, LanguageResponse, LanguageCallError>
+    ) -> ModelFuture<'async_trait, LanguageResponse, Error>
     where
         'a: 'async_trait,
         Self: 'async_trait,

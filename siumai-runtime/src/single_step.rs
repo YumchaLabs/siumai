@@ -4,8 +4,7 @@
 //! smallest execution boundary shared by direct calls and [`StepEngine`].
 
 use siumai_core::{
-    CallOptions, Error, LanguageCallError, LanguageModel, LanguageRequest, LanguageResponse,
-    LanguageStream,
+    CallOptions, Error, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
 };
 
 use crate::call::{validate_request, validate_tool_suppression};
@@ -38,13 +37,12 @@ where
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
-        validate_request(&request).map_err(LanguageCallError::from)?;
+        validate_request(&request)?;
         let options = self
             .runtime
-            .prepare_options(self.model, self.step_options, options)
-            .map_err(LanguageCallError::from)?;
+            .prepare_options(self.model, self.step_options, options)?;
         validate_tool_suppression(self.model, &options)?;
         self.model.generate(request, options).await
     }

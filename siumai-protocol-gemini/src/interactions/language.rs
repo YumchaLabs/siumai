@@ -4,11 +4,10 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    Citation, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
-    LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageTermination, MediaData,
-    MediaPart, Message, MessageRole, ModelId, OpaqueProviderItem, ProviderItemRelation,
-    ProviderProvenance, ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, Usage,
-    Warning, WarningKind,
+    Citation, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageRequest, LanguageResponse, LanguageTermination, MediaData, MediaPart, Message,
+    MessageRole, ModelId, OpaqueProviderItem, ProviderItemRelation, ProviderProvenance,
+    ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, Usage, Warning, WarningKind,
 };
 
 use super::controls::{InteractionHostedTool, InteractionServiceTier, validate_hosted_tools};
@@ -155,7 +154,7 @@ impl InteractionLanguageConfig {
 /// Lossless direct Interactions resource plus its portable terminal projection.
 pub struct DecodedInteraction {
     native: Value,
-    portable: Result<LanguageResponse, LanguageCallError>,
+    portable: Result<LanguageResponse, Error>,
 }
 
 impl std::fmt::Debug for DecodedInteraction {
@@ -173,11 +172,11 @@ impl DecodedInteraction {
         &self.native
     }
 
-    pub fn portable(&self) -> Result<&LanguageResponse, &LanguageCallError> {
+    pub fn portable(&self) -> Result<&LanguageResponse, &Error> {
         self.portable.as_ref()
     }
 
-    pub fn into_parts(self) -> (Value, Result<LanguageResponse, LanguageCallError>) {
+    pub fn into_parts(self) -> (Value, Result<LanguageResponse, Error>) {
         (self.native, self.portable)
     }
 
@@ -186,7 +185,7 @@ impl DecodedInteraction {
         self
     }
 
-    pub fn into_result(self) -> Result<LanguageResponse, LanguageCallError> {
+    pub fn into_result(self) -> Result<LanguageResponse, Error> {
         self.portable
     }
 }
@@ -363,7 +362,7 @@ pub(crate) fn project_interaction(
     wire: InteractionWire,
     scope: &ProviderScope,
     requested_model: &ModelId,
-) -> Result<Result<LanguageResponse, LanguageCallError>, Error> {
+) -> Result<Result<LanguageResponse, Error>, Error> {
     if wire.steps.len() > MAX_STEPS {
         return Err(Error::new(
             ErrorKind::ResponseLimit,
@@ -413,8 +412,7 @@ pub(crate) fn project_interaction(
                 }
                 InteractionTerminal::Success(_) => unreachable!(),
             };
-            return Ok(Err(LanguageCallError::new(
-                error,
+            return Ok(Err(error.with_optional_partial(
                 crate::generate_content::partial_output(&content, &usage),
             )));
         }

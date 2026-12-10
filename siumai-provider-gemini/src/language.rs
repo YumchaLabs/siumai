@@ -8,10 +8,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, LanguageCallError, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, LanguageStreamDecoder, LanguageStreamEvent, Model,
-    ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
-    ProviderOptionSelection, ProviderOptions, StreamTerminal,
+    CallOptions, Error, ErrorContext, ErrorKind, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream, LanguageStreamDecoder, LanguageStreamEvent, Model, ModelDescriptor,
+    ModelFamily, ModelId, ModelOperation, ProviderOptionError, ProviderOptionSelection,
+    ProviderOptions, StreamTerminal,
 };
 use siumai_protocol_gemini::interactions::{
     DecodedInteraction, InteractionLanguageConfig, InteractionStorage, InteractionThinkingLevel,
@@ -208,11 +208,15 @@ impl LanguageModel for GeminiLanguageModel {
         true
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        siumai_core::StructuredOutputSchemaRules::const_as_enum()
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let operation = ModelOperation::Generate;
         let options = options
             .resolve_deadline()
@@ -281,13 +285,8 @@ impl LanguageModel for GeminiLanguageModel {
 }
 
 impl GeminiLanguageModel {
-    fn contextualize_call_error(
-        &self,
-        operation: ModelOperation,
-        error: LanguageCallError,
-    ) -> LanguageCallError {
-        let (error, partial) = error.into_parts();
-        LanguageCallError::new(self.contextualize(operation, error), partial)
+    fn contextualize_call_error(&self, operation: ModelOperation, error: Error) -> Error {
+        self.contextualize(operation, error)
     }
 }
 

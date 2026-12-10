@@ -68,7 +68,7 @@ pub fn gateway_error_response(
             "model_route_mismatch",
             "server route configuration is inconsistent",
         ),
-        ServerGatewayError::LanguageCall(error) => {
+        ServerGatewayError::Runtime(error) if error.partial().is_some() => {
             return language_call_error_response(error, policy);
         }
         ServerGatewayError::Runtime(_) => (
@@ -81,7 +81,7 @@ pub fn gateway_error_response(
 }
 
 fn language_call_error_response(
-    error: &siumai_core::LanguageCallError,
+    error: &siumai_core::Error,
     policy: &GatewayPolicy,
 ) -> Response<Body> {
     let body = serde_json::to_vec(&json!({

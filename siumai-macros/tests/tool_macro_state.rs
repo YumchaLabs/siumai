@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use siumai_macros::tool;
 use siumai_runtime::__private::siumai_core::{
-    CallOptions, Cancellation, ContentPart, Error, ErrorKind, LanguageCallError,
-    LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
-    Model, ModelDescriptor, ModelFamily, ModelId, ProviderId, ToolCall, ToolOutcome, Usage,
+    CallOptions, Cancellation, ContentPart, Error, ErrorKind, LanguageCompletionReason,
+    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor,
+    ModelFamily, ModelId, ProviderId, ToolCall, ToolOutcome, Usage,
 };
 use siumai_runtime::tool::{ToolExecutionError, ToolSet};
 use siumai_runtime::{
@@ -117,7 +117,7 @@ impl LanguageModel for ToolCallModel {
         &'a self,
         _: LanguageRequest,
         _: CallOptions,
-    ) -> ModelFuture<'async_trait, LanguageResponse, LanguageCallError>
+    ) -> ModelFuture<'async_trait, LanguageResponse, Error>
     where
         'a: 'async_trait,
         Self: 'async_trait,

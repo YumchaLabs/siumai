@@ -159,7 +159,7 @@ async fn portable_effort_and_native_thinking_are_independent() {
         .with_provider_options_for(&sonnet, &options)
         .unwrap();
     let error = sonnet.generate(input.clone(), call).await.unwrap_err();
-    assert_eq!(error.error().kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
     let call = CallOptions::default()
         .with_provider_options_for(&sonnet, &options.with_output_effort(OutputEffort::Low))
         .unwrap();
@@ -250,7 +250,7 @@ async fn on_demand_compaction_is_typed_redacted_and_checked_after_projection() {
         raw_replacement,
     ] {
         let error = model.generate(input.clone(), invalid).await.unwrap_err();
-        assert_eq!(error.error().kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(!format!("{error:?}").contains(INSTRUCTIONS));
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -748,7 +748,7 @@ async fn client_toolsets_reject_the_legacy_fine_grained_streaming_beta() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.error().kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 

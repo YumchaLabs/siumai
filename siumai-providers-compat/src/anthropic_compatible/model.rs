@@ -7,10 +7,10 @@ use http::{Method, StatusCode};
 use serde::Deserialize;
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, ContentPart, Error, ErrorContext, ErrorKind, LanguageCallError, LanguageModel,
-    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamDecoder, MessageRole, Model,
-    ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
-    PublicDiagnosticText, SensitiveResponse,
+    CallOptions, ContentPart, Error, ErrorContext, ErrorKind, LanguageModel, LanguageRequest,
+    LanguageResponse, LanguageStream, LanguageStreamDecoder, MessageRole, Model, ModelDescriptor,
+    ModelFamily, ModelId, ModelOperation, ProviderOptionError, PublicDiagnosticText,
+    SensitiveResponse,
 };
 use siumai_protocol_anthropic::messages::{
     MessagesStreamDecoder, decode_response, encode_request_for_scope_with_resolver_and_rules,
@@ -189,11 +189,15 @@ impl LanguageModel for AnthropicCompatibleLanguageModel {
         true
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        siumai_core::StructuredOutputSchemaRules::closed_object()
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let operation = ModelOperation::Generate;
         let options = options
             .resolve_deadline()
@@ -209,9 +213,7 @@ impl LanguageModel for AnthropicCompatibleLanguageModel {
             .await
             .map_err(|error| self.contextualize(operation, error))?;
         if !response.status().is_success() {
-            return Err(self
-                .contextualize(operation, response_error(response))
-                .into());
+            return Err(self.contextualize(operation, response_error(response)));
         }
         let response = decode_response(response.body(), &self.runtime.scope, self.model_id())
             .map_err(Error::from)

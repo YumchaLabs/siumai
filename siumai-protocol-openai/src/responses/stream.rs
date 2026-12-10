@@ -1872,7 +1872,7 @@ impl ResponsesStreamDecoder {
         let (_, portable) = decoded.into_parts();
         let terminal = match &projected.status {
             ResponseStatus::Completed | ResponseStatus::Incomplete => {
-                let response = portable.map_err(|error| error.into_error())?;
+                let response = portable?;
                 events.extend(response.content().iter().filter_map(|part| match part {
                     ContentPart::ToolCall(call) => {
                         Some(LanguageStreamEvent::ToolCall(call.clone()))
@@ -1884,8 +1884,8 @@ impl ResponsesStreamDecoder {
                 }
             }
             ResponseStatus::Cancelled => {
-                let (_, partial) = match portable {
-                    Err(error) => error.into_parts(),
+                let partial = match portable {
+                    Err(mut error) => error.take_partial(),
                     Ok(_) => {
                         return Err(protocol_error(
                             "cancelled Responses resource produced a successful portable response",
@@ -1898,8 +1898,8 @@ impl ResponsesStreamDecoder {
                 }
             }
             ResponseStatus::Failed => {
-                let (_, partial) = match portable {
-                    Err(error) => error.into_parts(),
+                let partial = match portable {
+                    Err(mut error) => error.take_partial(),
                     Ok(_) => {
                         return Err(protocol_error(
                             "failed Responses resource produced a successful portable response",

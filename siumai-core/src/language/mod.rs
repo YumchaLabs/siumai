@@ -34,6 +34,4 @@ pub use request::{
     GenerationConfig, GenerationConfigError, LanguageInput, LanguageRequest, LanguageRequestBudget,
     LanguageRequestError, ReasoningEffort, StructuredOutputSpec, ToolChoice,
 };
-pub use response::{
-    LanguageCallError, LanguageResponse, LanguageResponseError, Warning, WarningKind,
-};
+pub use response::{LanguageResponse, LanguageResponseError, Warning, WarningKind};

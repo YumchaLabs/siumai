@@ -16,8 +16,9 @@ use crate::language::{
     DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT, LanguageResponse, OpaqueProviderItem,
     PartialLanguageOutput, PartialLanguageOutputPart,
 };
+use crate::model::ModelDescriptor;
 use crate::options::Cancellation;
-use crate::provider::ModelId;
+use crate::provider::{ModelId, RouteId};
 use crate::tool::{ExecutionOwner, ToolCall, ToolResult};
 use crate::usage::Usage;
 
@@ -29,6 +30,8 @@ use crate::usage::Usage;
 pub struct LanguageStream {
     inner: Pin<Box<dyn Stream<Item = LanguageStreamEvent> + Send + 'static>>,
     cancellation: Cancellation,
+    executed_descriptor: Option<ModelDescriptor>,
+    executed_route: Option<RouteId>,
 }
 
 impl fmt::Debug for LanguageStream {
@@ -36,6 +39,8 @@ impl fmt::Debug for LanguageStream {
         formatter
             .debug_struct("LanguageStream")
             .field("is_cancelled", &self.cancellation.is_cancelled())
+            .field("executed_descriptor", &self.executed_descriptor)
+            .field("executed_route", &self.executed_route)
             .finish_non_exhaustive()
     }
 }
@@ -49,12 +54,55 @@ impl Stream for LanguageStream {
 }
 
 impl LanguageStream {
+    /// Record the concrete executing model descriptor and optional Registry route
+    /// that established this stream.
+    pub fn with_execution_identity(
+        mut self,
+        descriptor: ModelDescriptor,
+        route: Option<RouteId>,
+    ) -> Self {
+        self.executed_descriptor = Some(descriptor);
+        self.executed_route = route;
+        self
+    }
+
+    /// Record the executing identity only when an inner candidate has not already
+    /// stamped one.
+    pub fn ensure_execution_identity(
+        mut self,
+        descriptor: ModelDescriptor,
+        route: Option<RouteId>,
+    ) -> Self {
+        if self.executed_descriptor.is_none() {
+            self.executed_descriptor = Some(descriptor);
+        }
+        if self.executed_route.is_none() {
+            self.executed_route = route;
+        }
+        self
+    }
+
+    /// Return the actual executing model descriptor when recorded.
+    pub fn executed_descriptor(&self) -> Option<&ModelDescriptor> {
+        self.executed_descriptor.as_ref()
+    }
+
+    /// Return the actual executing Registry route when recorded.
+    pub fn executed_route(&self) -> Option<&RouteId> {
+        self.executed_route.as_ref()
+    }
+
     /// Preserve the established stream lifecycle while adding outer route
     /// context to provider failures.
     pub fn with_route_context(self, route: crate::RouteId) -> Self {
-        established_stream(Cancellation::new(), move |_| {
+        let executed_descriptor = self.executed_descriptor.clone();
+        let executed_route = self.executed_route.clone().or_else(|| Some(route.clone()));
+        let mut mapped = established_stream(Cancellation::new(), move |_| {
             self.map(move |event| Ok(with_route_context(event, &route)))
-        })
+        });
+        mapped.executed_descriptor = executed_descriptor;
+        mapped.executed_route = executed_route;
+        mapped
     }
 
     /// Map canonical events without introducing a second cancellation boundary.
@@ -63,9 +111,14 @@ impl LanguageStream {
         self,
         map: impl FnMut(LanguageStreamEvent) -> LanguageStreamEvent + Send + 'static,
     ) -> Self {
+        let cancellation = self.cancellation.clone();
+        let executed_descriptor = self.executed_descriptor.clone();
+        let executed_route = self.executed_route.clone();
         Self {
-            cancellation: self.cancellation.clone(),
+            cancellation,
             inner: Box::pin(self.map(map)),
+            executed_descriptor,
+            executed_route,
         }
     }
 }
@@ -499,6 +552,8 @@ where
     LanguageStream {
         inner,
         cancellation: stream_cancellation,
+        executed_descriptor: None,
+        executed_route: None,
     }
 }
 

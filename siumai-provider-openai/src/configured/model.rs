@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, Error, ErrorKind, LanguageCallError, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    CallOptions, Error, ErrorKind, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
     ProviderOptionError, ProviderScope,
 };
 use siumai_protocol_openai::chat_completions::{
@@ -337,11 +337,15 @@ impl LanguageModel for OpenAiResponsesModel {
         true
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        siumai_core::StructuredOutputSchemaRules::strict_object()
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let operation = ModelOperation::Generate;
         let options = options
             .resolve_deadline()
@@ -435,11 +439,15 @@ impl LanguageModel for OpenAiChatCompletionsModel {
         !is_official_chat_search_model(self)
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        siumai_core::StructuredOutputSchemaRules::strict_object()
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let operation = ModelOperation::Generate;
         let options = options
             .resolve_deadline()
@@ -469,9 +477,7 @@ impl LanguageModel for OpenAiChatCompletionsModel {
             ),
             model_error_context(self, operation),
         )?;
-        execute_direct(&self.runtime.transport, call, options)
-            .await
-            .map_err(LanguageCallError::from)
+        execute_direct(&self.runtime.transport, call, options).await
     }
 
     async fn stream(

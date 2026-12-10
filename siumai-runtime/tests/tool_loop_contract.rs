@@ -9,12 +9,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, Cancellation, ContentPart, Error, ErrorKind, LanguageCallError,
-    LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
-    LanguageStreamEvent, Message, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId,
-    OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart, ProtocolId, ProviderId,
-    ProviderProvenance, ReplayDomain, ReplayDomainId, StreamTerminal, ToolAnnotationTarget,
-    ToolCall, ToolOutcome, ToolSpec, TypedProviderAnnotation, Usage, UsageUpdate, UsageValue,
+    CallOptions, Cancellation, ContentPart, Error, ErrorKind, LanguageCompletionReason,
+    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, Message,
+    MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, OpaqueProviderItem,
+    PartialLanguageOutput, PartialLanguageOutputPart, ProtocolId, ProviderId, ProviderProvenance,
+    ReplayDomain, ReplayDomainId, StreamTerminal, ToolAnnotationTarget, ToolCall, ToolOutcome,
+    ToolSpec, TypedProviderAnnotation, Usage, UsageUpdate, UsageValue,
 };
 use siumai_runtime::tool::{
     ApprovalDecider, ApprovalDecision, ApprovalDecisionError, ApprovalDecisionFuture,
@@ -112,9 +112,12 @@ impl LanguageModel for ScriptedModel {
         &self,
         _request: LanguageRequest,
         _options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.generate_calls.fetch_add(1, Ordering::SeqCst);
-        Err(Error::new(ErrorKind::Internal, "tool loop must not call generate").into())
+        Err(Error::new(
+            ErrorKind::Internal,
+            "tool loop must not call generate",
+        ))
     }
 
     async fn stream(

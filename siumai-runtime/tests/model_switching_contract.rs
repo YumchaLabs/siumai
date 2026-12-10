@@ -9,12 +9,11 @@ use serde_json::json;
 use siumai_core::stream::established_stream;
 use siumai_core::{
     CallOptions, ContentAnnotationTarget, ContentPart, Error, ErrorKind, GenerationConfig,
-    LanguageCallError, LanguageCompletionReason, LanguageInput, LanguageModel, LanguageRequest,
-    LanguageRequestError, LanguageResponse, LanguageStream, LanguageStreamEvent, Message,
-    MessagePart, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, OpaqueProviderItem,
-    ProtocolId, ProviderId, ProviderProvenance, ReplayDomain, ReplayDomainId, StreamTerminal,
-    StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome, ToolSpec, TypedProviderAnnotation,
-    Usage,
+    LanguageCompletionReason, LanguageInput, LanguageModel, LanguageRequest, LanguageRequestError,
+    LanguageResponse, LanguageStream, LanguageStreamEvent, Message, MessagePart, MessageRole,
+    Model, ModelDescriptor, ModelFamily, ModelId, OpaqueProviderItem, ProtocolId, ProviderId,
+    ProviderProvenance, ReplayDomain, ReplayDomainId, StreamTerminal, StructuredOutputSpec,
+    ToolCall, ToolChoice, ToolOutcome, ToolSpec, TypedProviderAnnotation, Usage,
 };
 use siumai_runtime::tool::{ApprovalPolicy, ToolBinding, ToolSet};
 use siumai_runtime::{
@@ -71,13 +70,12 @@ impl LanguageModel for ScriptedModel {
         &self,
         _request: LanguageRequest,
         _options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.generate_calls.fetch_add(1, Ordering::SeqCst);
         Err(Error::new(
             ErrorKind::Internal,
             "step engine must use streaming model calls",
-        )
-        .into())
+        ))
     }
 
     async fn stream(

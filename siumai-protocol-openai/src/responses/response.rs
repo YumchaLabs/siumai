@@ -6,10 +6,10 @@ use std::fmt;
 use serde_json::{Value, json};
 use siumai_core::{
     Citation, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorContext, ErrorKind,
-    LanguageCallError, LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse,
-    LanguageTermination, ModelId, OpaqueProviderItem, PartialLanguageOutput,
-    PartialLanguageOutputPart, ProviderItemRelation, ProviderProvenance, ProviderScope,
-    ResponseDiagnostics, ToolCall, Usage, Warning, WarningKind,
+    LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageTermination,
+    ModelId, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart,
+    ProviderItemRelation, ProviderProvenance, ProviderScope, ResponseDiagnostics, ToolCall, Usage,
+    Warning, WarningKind,
 };
 
 use crate::openai_error::classify_stream_error;
@@ -23,7 +23,7 @@ use super::{OPENAI_RESPONSES_OPAQUE_KIND, OPENAI_RESPONSES_PROTOCOL};
 /// A lossless native response paired with its portable call outcome.
 pub struct DecodedResponse {
     native: ResponseWire,
-    portable: Result<LanguageResponse, LanguageCallError>,
+    portable: Result<LanguageResponse, Error>,
 }
 
 impl fmt::Debug for DecodedResponse {
@@ -40,7 +40,7 @@ impl fmt::Debug for DecodedResponse {
                         LanguageTermination::Incomplete(_) => "incomplete",
                         _ => "other",
                     },
-                    Err(error) if error.error().kind() == ErrorKind::Cancelled => "cancelled",
+                    Err(error) if error.kind() == ErrorKind::Cancelled => "cancelled",
                     Err(_) => "failed",
                 },
             )
@@ -69,7 +69,7 @@ impl DecodedResponse {
         &self.native
     }
 
-    pub fn portable(&self) -> Result<&LanguageResponse, &LanguageCallError> {
+    pub fn portable(&self) -> Result<&LanguageResponse, &Error> {
         self.portable.as_ref()
     }
 
@@ -77,14 +77,14 @@ impl DecodedResponse {
         &self.native.status
     }
 
-    pub fn into_parts(self) -> (ResponseWire, Result<LanguageResponse, LanguageCallError>) {
+    pub fn into_parts(self) -> (ResponseWire, Result<LanguageResponse, Error>) {
         (self.native, self.portable)
     }
 
     /// Convert a decoded terminal resource into the stable call result contract.
     ///
     /// Convert a decoded terminal resource into the portable language-call outcome.
-    pub fn into_result(self) -> Result<LanguageResponse, LanguageCallError> {
+    pub fn into_result(self) -> Result<LanguageResponse, Error> {
         self.portable
     }
 }
@@ -643,21 +643,21 @@ fn failed_call_error(
     scope: &ProviderScope,
     requested_model: &ModelId,
     diagnostics: ResponseDiagnostics,
-) -> LanguageCallError {
+) -> Error {
     let error = failed_response_error(response, scope, requested_model, diagnostics);
     let (error, partial) = partial_or_source(error, response);
-    LanguageCallError::new(error, partial)
+    error.with_optional_partial(partial)
 }
 
 fn cancelled_call_error(
     response: &ResponseWire,
     scope: &ProviderScope,
     requested_model: &ModelId,
-) -> LanguageCallError {
+) -> Error {
     let error = Error::cancelled("OpenAI cancelled the Responses generation")
         .with_context(error_context(scope, requested_model));
     let (error, partial) = partial_or_source(error, response);
-    LanguageCallError::new(error, partial)
+    error.with_optional_partial(partial)
 }
 
 pub(crate) fn failed_response_error(

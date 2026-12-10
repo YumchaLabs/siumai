@@ -4,9 +4,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error, ErrorKind, ExecutionOwner,
-    LanguageCallError, LanguageResponse, LanguageStreamDecoder, LanguageStreamEvent, ModelId,
-    OpaqueProviderItem, PartialLanguageOutput, ProviderScope, PublicDiagnosticText,
-    ResponseDiagnostics, StreamTerminal, ToolCall, Usage, UsageUpdate,
+    LanguageResponse, LanguageStreamDecoder, LanguageStreamEvent, ModelId, OpaqueProviderItem,
+    PartialLanguageOutput, ProviderScope, PublicDiagnosticText, ResponseDiagnostics,
+    StreamTerminal, ToolCall, Usage, UsageUpdate,
 };
 
 use super::language::{
@@ -966,28 +966,28 @@ impl OpenStep {
     }
 }
 
-fn terminal_event(response: Result<LanguageResponse, LanguageCallError>) -> StreamTerminal {
+fn terminal_event(response: Result<LanguageResponse, Error>) -> StreamTerminal {
     match response {
         Ok(response) => StreamTerminal::Completed {
             response: Box::new(response),
         },
-        Err(error) if error.kind() == ErrorKind::Cancelled => {
-            let (error, partial) = error.into_parts();
+        Err(mut error) if error.kind() == ErrorKind::Cancelled => {
+            let partial = error.take_partial();
             StreamTerminal::Cancelled {
                 reason: error.message().to_string(),
                 partial,
             }
         }
-        Err(error) => {
-            let (error, partial) = error.into_parts();
+        Err(mut error) => {
+            let partial = error.take_partial();
             StreamTerminal::Failed { error, partial }
         }
     }
 }
 
 fn outcomes_match(
-    streamed: &Result<LanguageResponse, LanguageCallError>,
-    terminal: &Result<LanguageResponse, LanguageCallError>,
+    streamed: &Result<LanguageResponse, Error>,
+    terminal: &Result<LanguageResponse, Error>,
 ) -> bool {
     match (streamed, terminal) {
         (Ok(streamed), Ok(terminal)) => {
@@ -1043,18 +1043,17 @@ fn replace_usage(response: LanguageResponse, usage: Usage) -> Result<LanguageRes
 }
 
 fn replace_outcome_usage(
-    outcome: Result<LanguageResponse, LanguageCallError>,
+    outcome: Result<LanguageResponse, Error>,
     usage: Usage,
-) -> Result<Result<LanguageResponse, LanguageCallError>, Error> {
+) -> Result<Result<LanguageResponse, Error>, Error> {
     match outcome {
         Ok(response) => replace_usage(response, usage).map(Ok),
-        Err(error) => {
-            let (error, partial) = error.into_parts();
-            let partial = partial.and_then(|partial| {
+        Err(mut error) => {
+            let partial = error.take_partial().and_then(|partial| {
                 let (content, _) = partial.into_parts();
                 PartialLanguageOutput::new(content, usage).ok()
             });
-            Ok(Err(LanguageCallError::new(error, partial)))
+            Ok(Err(error.with_optional_partial(partial)))
         }
     }
 }

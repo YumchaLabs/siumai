@@ -9,8 +9,8 @@ use thiserror::Error;
 
 use crate::error::Error;
 use crate::model::{
-    EmbeddingModel, ImageModel, LanguageModel, Model, ModelDescriptor, ModelFamily, RerankModel,
-    SpeechModel, TranscriptionModel,
+    EmbeddingModel, ImageEditModel, ImageModel, LanguageModel, Model, ModelDescriptor, ModelFamily,
+    RerankModel, SpeechModel, TranscriptionModel, VideoModel,
 };
 
 /// Identity shared by all configured provider instances.
@@ -59,11 +59,25 @@ pub trait SpeechModelProvider: Provider {
     fn speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
+/// A configured provider that constructs lightweight image editing model handles.
+pub trait ImageEditModelProvider: Provider {
+    type Model: ImageEditModel;
+
+    fn image_edit_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
+}
+
 /// A configured provider that constructs lightweight transcription model handles.
 pub trait TranscriptionModelProvider: Provider {
     type Model: TranscriptionModel;
 
     fn transcription_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
+}
+
+/// A configured provider that constructs lightweight asynchronous video model handles.
+pub trait VideoModelProvider: Provider {
+    type Model: VideoModel;
+
+    fn video_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// Error returned when an identifier is empty or contains reserved characters.
@@ -468,8 +482,11 @@ pub enum ModelOperation {
     Embed,
     Rerank,
     GenerateImage,
+    EditImage,
     SynthesizeSpeech,
     Transcribe,
+    SubmitVideo,
+    GetVideoStatus,
 }
 
 impl ModelOperation {
@@ -480,8 +497,10 @@ impl ModelOperation {
             Self::Embed => ModelFamily::Embedding,
             Self::Rerank => ModelFamily::Rerank,
             Self::GenerateImage => ModelFamily::Image,
+            Self::EditImage => ModelFamily::ImageEdit,
             Self::SynthesizeSpeech => ModelFamily::Speech,
             Self::Transcribe => ModelFamily::Transcription,
+            Self::SubmitVideo | Self::GetVideoStatus => ModelFamily::Video,
         }
     }
 }
@@ -573,8 +592,10 @@ pub struct ProviderRegistration {
     embedding: Option<FamilyRegistration<dyn EmbeddingModel>>,
     rerank: Option<FamilyRegistration<dyn RerankModel>>,
     image: Option<FamilyRegistration<dyn ImageModel>>,
+    image_edit: Option<FamilyRegistration<dyn ImageEditModel>>,
     speech: Option<FamilyRegistration<dyn SpeechModel>>,
     transcription: Option<FamilyRegistration<dyn TranscriptionModel>>,
+    video: Option<FamilyRegistration<dyn VideoModel>>,
 }
 
 impl fmt::Debug for ProviderRegistration {
@@ -599,12 +620,20 @@ impl fmt::Debug for ProviderRegistration {
                 &self.image.as_ref().map(|binding| &binding.scope),
             )
             .field(
+                "image_edit_scope",
+                &self.image_edit.as_ref().map(|binding| &binding.scope),
+            )
+            .field(
                 "speech_scope",
                 &self.speech.as_ref().map(|binding| &binding.scope),
             )
             .field(
                 "transcription_scope",
                 &self.transcription.as_ref().map(|binding| &binding.scope),
+            )
+            .field(
+                "video_scope",
+                &self.video.as_ref().map(|binding| &binding.scope),
             )
             .finish()
     }
@@ -618,8 +647,10 @@ impl ProviderRegistration {
             embedding: None,
             rerank: None,
             image: None,
+            image_edit: None,
             speech: None,
             transcription: None,
+            video: None,
         }
     }
 
@@ -703,8 +734,10 @@ impl ProviderRegistration {
             ModelFamily::Embedding => self.embedding.as_ref().map(|binding| &binding.scope),
             ModelFamily::Rerank => self.rerank.as_ref().map(|binding| &binding.scope),
             ModelFamily::Image => self.image.as_ref().map(|binding| &binding.scope),
+            ModelFamily::ImageEdit => self.image_edit.as_ref().map(|binding| &binding.scope),
             ModelFamily::Speech => self.speech.as_ref().map(|binding| &binding.scope),
             ModelFamily::Transcription => self.transcription.as_ref().map(|binding| &binding.scope),
+            ModelFamily::Video => self.video.as_ref().map(|binding| &binding.scope),
         }
     }
 
@@ -730,8 +763,10 @@ impl ProviderRegistration {
             ModelFamily::Embedding => self.embedding.is_some(),
             ModelFamily::Rerank => self.rerank.is_some(),
             ModelFamily::Image => self.image.is_some(),
+            ModelFamily::ImageEdit => self.image_edit.is_some(),
             ModelFamily::Speech => self.speech.is_some(),
             ModelFamily::Transcription => self.transcription.is_some(),
+            ModelFamily::Video => self.video.is_some(),
         }
     }
 
@@ -742,8 +777,10 @@ impl ProviderRegistration {
             ModelFamily::Embedding,
             ModelFamily::Rerank,
             ModelFamily::Image,
+            ModelFamily::ImageEdit,
             ModelFamily::Speech,
             ModelFamily::Transcription,
+            ModelFamily::Video,
         ]
         .into_iter()
         .filter(|family| self.supports_family(*family))
@@ -760,10 +797,12 @@ impl ProviderRegistration {
             ModelFamily::Embedding => registration.embedding = self.embedding.clone(),
             ModelFamily::Rerank => registration.rerank = self.rerank.clone(),
             ModelFamily::Image => registration.image = self.image.clone(),
+            ModelFamily::ImageEdit => registration.image_edit = self.image_edit.clone(),
             ModelFamily::Speech => registration.speech = self.speech.clone(),
             ModelFamily::Transcription => {
                 registration.transcription = self.transcription.clone();
             }
+            ModelFamily::Video => registration.video = self.video.clone(),
         }
         registration.supports_family(family).then_some(registration)
     }
@@ -812,6 +851,17 @@ impl ProviderRegistration {
         Ok(self)
     }
 
+    pub fn bind_image_edit(
+        mut self,
+        scope: impl Into<Arc<ProviderScope>>,
+        factory: ModelFactory<dyn ImageEditModel>,
+    ) -> Result<Self, ProviderRegistrationError> {
+        let scope = scope.into();
+        self.validate_binding(ModelFamily::ImageEdit, &scope)?;
+        self.image_edit = Some(FamilyRegistration::new(scope, factory));
+        Ok(self)
+    }
+
     pub fn bind_speech(
         mut self,
         scope: impl Into<Arc<ProviderScope>>,
@@ -831,6 +881,17 @@ impl ProviderRegistration {
         let scope = scope.into();
         self.validate_binding(ModelFamily::Transcription, &scope)?;
         self.transcription = Some(FamilyRegistration::new(scope, factory));
+        Ok(self)
+    }
+
+    pub fn bind_video(
+        mut self,
+        scope: impl Into<Arc<ProviderScope>>,
+        factory: ModelFactory<dyn VideoModel>,
+    ) -> Result<Self, ProviderRegistrationError> {
+        let scope = scope.into();
+        self.validate_binding(ModelFamily::Video, &scope)?;
+        self.video = Some(FamilyRegistration::new(scope, factory));
         Ok(self)
     }
 
@@ -854,12 +915,18 @@ impl ProviderRegistration {
         )?;
         merge_family(ModelFamily::Rerank, &mut self.rerank, &mut other.rerank)?;
         merge_family(ModelFamily::Image, &mut self.image, &mut other.image)?;
+        merge_family(
+            ModelFamily::ImageEdit,
+            &mut self.image_edit,
+            &mut other.image_edit,
+        )?;
         merge_family(ModelFamily::Speech, &mut self.speech, &mut other.speech)?;
         merge_family(
             ModelFamily::Transcription,
             &mut self.transcription,
             &mut other.transcription,
         )?;
+        merge_family(ModelFamily::Video, &mut self.video, &mut other.video)?;
         Ok(self)
     }
 
@@ -921,6 +988,37 @@ impl ProviderRegistration {
             &binding.scope,
             requested,
             ModelFamily::Image,
+            (binding.factory)(model)?,
+        )
+    }
+
+    pub fn image_edit_model(
+        &self,
+        model: ModelId,
+    ) -> Result<Arc<dyn ImageEditModel>, ModelLookupError> {
+        let binding = self
+            .image_edit
+            .as_ref()
+            .ok_or_else(|| self.unsupported(ModelFamily::ImageEdit))?;
+        let requested = model.clone();
+        Self::validate_model(
+            &binding.scope,
+            requested,
+            ModelFamily::ImageEdit,
+            (binding.factory)(model)?,
+        )
+    }
+
+    pub fn video_model(&self, model: ModelId) -> Result<Arc<dyn VideoModel>, ModelLookupError> {
+        let binding = self
+            .video
+            .as_ref()
+            .ok_or_else(|| self.unsupported(ModelFamily::Video))?;
+        let requested = model.clone();
+        Self::validate_model(
+            &binding.scope,
+            requested,
+            ModelFamily::Video,
             (binding.factory)(model)?,
         )
     }

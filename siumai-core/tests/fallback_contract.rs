@@ -8,12 +8,12 @@ use siumai_core::middleware::{CacheMiddleware, FallbackPolicy, SimulateStreaming
 use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
     CallOptions, Cancellation, ContentPart, Error, ErrorContext, ErrorKind, FallbackConfigError,
-    FallbackEvent, FallbackLanguageModel, FallbackObserver, LanguageCallError,
-    LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse,
-    LanguageStreamEvent, MAX_FALLBACK_CANDIDATES, Message, Model, ModelDescriptor, ModelFamily,
-    ModelId, ModelOperation, PartialLanguageOutput, PartialLanguageOutputPart, PlatformId,
-    ProviderId, ProviderOptionError, ProviderOptionSelection, ResponseDiagnostics, RouteId,
-    StreamTerminal, TypedProviderOptions, Usage, wrap_language_model,
+    FallbackEvent, FallbackLanguageModel, FallbackObserver, LanguageCompletionReason,
+    LanguageModel, LanguageRequest, LanguageResponse, LanguageStreamEvent, MAX_FALLBACK_CANDIDATES,
+    Message, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation, PartialLanguageOutput,
+    PartialLanguageOutputPart, PlatformId, ProviderId, ProviderOptionError,
+    ProviderOptionSelection, ResponseDiagnostics, RouteId, StreamTerminal, TypedProviderOptions,
+    Usage, wrap_language_model,
 };
 
 fn prompt() -> LanguageRequest {
@@ -87,6 +87,8 @@ async fn transient_failures_advance_in_order() {
         .await
         .unwrap();
     assert_eq!(response.output_text().as_deref(), Some("third"));
+    assert_eq!(response.executed_descriptor(), Some(tertiary.descriptor()));
+    assert_eq!(response.executed_route(), None);
     for candidate in [&primary, &secondary, &tertiary] {
         assert_eq!(candidate.recorded_requests(), [prompt()]);
         assert_eq!(candidate.recorded_tools_disabled(), [true]);
@@ -290,10 +292,7 @@ fn partial_output() -> PartialLanguageOutput {
 #[tokio::test]
 async fn partial_generation_is_replayed_only_after_explicit_opt_in() {
     let primary = MockLanguageModel::new().with_handler(|_, _| {
-        Err(LanguageCallError::new(
-            Error::new(ErrorKind::Transport, "primary failed"),
-            Some(partial_output()),
-        ))
+        Err(Error::new(ErrorKind::Transport, "primary failed").with_partial(partial_output()))
     });
     let secondary = MockLanguageModel::new().with_text("second");
     let model = FallbackLanguageModel::builder(primary.clone())
@@ -383,7 +382,7 @@ async fn call_error(model: &FallbackLanguageModel, options: CallOptions, stream:
     if stream {
         model.stream(prompt(), options).await.unwrap_err()
     } else {
-        model.generate(prompt(), options).await.unwrap_err().into()
+        model.generate(prompt(), options).await.unwrap_err()
     }
 }
 
@@ -491,7 +490,7 @@ async fn relative_timeout_is_resolved_once_and_other_controls_survive() {
         let observed = Arc::clone(&observed);
         move |request, options| {
             observed.lock().unwrap().push(inspect(request, options));
-            Err(Error::new(ErrorKind::Timeout, "primary timed out locally").into())
+            Err(Error::new(ErrorKind::Timeout, "primary timed out locally"))
         }
     });
     let secondary = MockLanguageModel::new().with_handler({
@@ -697,7 +696,7 @@ fn selecting_options(
         let selection = options.provider_options_for(&identity).map_err(|source| {
             Error::invalid_input("options did not match candidate").with_source(source)
         })?;
-        handler(selection).map_err(LanguageCallError::from)
+        handler(selection)
     })
 }
 
@@ -770,7 +769,7 @@ async fn required_provider_options_are_checked_even_when_candidates_ignore_them(
     for stream in [false, true] {
         let primary = MockLanguageModel::new()
             .with_provider_id("openai")
-            .with_handler(|_, _| Err(Error::new(ErrorKind::Unavailable, "first failed").into()));
+            .with_handler(|_, _| Err(Error::new(ErrorKind::Unavailable, "first failed")));
         let secondary = MockLanguageModel::new()
             .with_provider_id("anthropic")
             .with_handler(|_, _| Ok(text_response("second")));
@@ -858,7 +857,7 @@ async fn option_stripping_uses_configured_instance_not_just_provider_name() {
     let primary = MockLanguageModel::new()
         .with_provider_id("openai")
         .with_model_id("first")
-        .with_handler(|_, _| Err(Error::new(ErrorKind::Unavailable, "first failed").into()));
+        .with_handler(|_, _| Err(Error::new(ErrorKind::Unavailable, "first failed")));
     for same_instance in [true, false] {
         let mut alternate = MockLanguageModel::new()
             .with_provider_id("openai")

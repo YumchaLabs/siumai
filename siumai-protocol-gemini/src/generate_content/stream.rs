@@ -1,9 +1,9 @@
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    ContentPart, DecoderLifecycle, Error, ErrorKind, LanguageCallError, LanguageResponse,
-    LanguageStreamDecoder, LanguageStreamEvent, ModelId, PartialLanguageOutput, ProviderScope,
-    PublicDiagnosticText, ResponseDiagnostics, StreamTerminal, UsageUpdate,
+    ContentPart, DecoderLifecycle, Error, ErrorKind, LanguageResponse, LanguageStreamDecoder,
+    LanguageStreamEvent, ModelId, PartialLanguageOutput, ProviderScope, PublicDiagnosticText,
+    ResponseDiagnostics, StreamTerminal, UsageUpdate,
 };
 
 use super::language::{
@@ -478,7 +478,7 @@ impl GenerateContentStreamDecoder {
         });
     }
 
-    fn terminal_response(&self) -> Result<Result<LanguageResponse, LanguageCallError>, Error> {
+    fn terminal_response(&self) -> Result<Result<LanguageResponse, Error>, Error> {
         let mut root = Map::new();
         if let Some(response_id) = &self.response_id {
             root.insert("responseId".to_string(), Value::String(response_id.clone()));
@@ -697,20 +697,20 @@ impl GroundingMetadata {
     }
 }
 
-fn terminal_event(response: Result<LanguageResponse, LanguageCallError>) -> StreamTerminal {
+fn terminal_event(response: Result<LanguageResponse, Error>) -> StreamTerminal {
     match response {
         Ok(response) => StreamTerminal::Completed {
             response: Box::new(response),
         },
-        Err(error) if error.kind() == ErrorKind::Cancelled => {
-            let (error, partial) = error.into_parts();
+        Err(mut error) if error.kind() == ErrorKind::Cancelled => {
+            let partial = error.take_partial();
             StreamTerminal::Cancelled {
                 reason: error.message().to_string(),
                 partial,
             }
         }
-        Err(error) => {
-            let (error, partial) = error.into_parts();
+        Err(mut error) => {
+            let partial = error.take_partial();
             StreamTerminal::Failed { error, partial }
         }
     }

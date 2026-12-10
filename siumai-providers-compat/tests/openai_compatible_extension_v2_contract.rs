@@ -6,9 +6,8 @@ use futures_util::StreamExt;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use siumai_core::{
-    CallOptions, Cancellation, Error, ErrorContext, ErrorKind, LanguageCallError,
-    LanguageStreamEvent, PartialLanguageOutput, PartialLanguageOutputPart, Usage, Warning,
-    WarningKind,
+    CallOptions, Cancellation, Error, ErrorContext, ErrorKind, LanguageStreamEvent,
+    PartialLanguageOutput, PartialLanguageOutputPart, Usage, Warning, WarningKind,
 };
 use siumai_providers_compat::openai_compatible::extension::v2::{
     DirectDecoder, DirectResponse, ExecutionContext, PreparedCall, PreparedJsonBody, SseStream,
@@ -51,7 +50,7 @@ impl DirectDecoder for NativeDirectDecoder {
 struct PartialFailureDecoder;
 
 impl DirectDecoder for PartialFailureDecoder {
-    type Output = Result<(), LanguageCallError>;
+    type Output = Result<(), Error>;
 
     fn decode(self, _response: DirectResponse<'_>) -> Result<Self::Output, Error> {
         let partial = PartialLanguageOutput::new(
@@ -61,10 +60,11 @@ impl DirectDecoder for PartialFailureDecoder {
             Usage::default(),
         )
         .unwrap();
-        Ok(Err(LanguageCallError::new(
-            Error::new(ErrorKind::Provider, "provider resource failed"),
-            Some(partial),
-        )))
+        Ok(Err(Error::new(
+            ErrorKind::Provider,
+            "provider resource failed",
+        )
+        .with_partial(partial)))
     }
 }
 

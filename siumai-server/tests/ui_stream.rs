@@ -11,11 +11,10 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, Citation, ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCallError,
-    LanguageCompletionReason, LanguageIncompleteReason, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, LanguageStreamEvent, Model, ModelDescriptor, ModelFamily,
-    ModelId, ProviderId, SensitiveResponse, StreamTerminal, ToolCall, ToolOutcome, ToolResult,
-    Usage,
+    CallOptions, Citation, ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
+    LanguageIncompleteReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
+    LanguageStreamEvent, Model, ModelDescriptor, ModelFamily, ModelId, ProviderId,
+    SensitiveResponse, StreamTerminal, ToolCall, ToolOutcome, ToolResult, Usage,
 };
 use siumai_runtime::{Agent, RunStream, StopWhen, Tool, ToolOutput, stream_text};
 use siumai_server::{
@@ -27,7 +26,7 @@ use siumai_server::{
 struct ScriptedModel {
     descriptor: ModelDescriptor,
     steps: Mutex<VecDeque<Vec<Result<LanguageStreamEvent, Error>>>>,
-    generates: Mutex<VecDeque<Result<LanguageResponse, LanguageCallError>>>,
+    generates: Mutex<VecDeque<Result<LanguageResponse, Error>>>,
 }
 
 impl ScriptedModel {
@@ -45,7 +44,7 @@ impl ScriptedModel {
 
     fn with_generate_responses(
         mut self,
-        generates: impl Into<VecDeque<Result<LanguageResponse, LanguageCallError>>>,
+        generates: impl Into<VecDeque<Result<LanguageResponse, Error>>>,
     ) -> Self {
         self.generates = Mutex::new(generates.into());
         self
@@ -68,7 +67,7 @@ impl LanguageModel for ScriptedModel {
         &self,
         _request: LanguageRequest,
         _options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.generates
             .lock()
             .unwrap()
