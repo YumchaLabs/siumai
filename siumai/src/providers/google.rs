@@ -1,5 +1,15 @@
 //! Curated Google Gemini provider facade.
 
+crate::selectors::vendor_selectors! {
+    GOOGLE_SLOT;
+    /// Select a Google Gemini embedding model using the shared Gemini provider.
+    embedding: EmbeddingSelector,
+    /// Select a Google Gemini image model using the shared Gemini provider.
+    image: ImageSelector,
+    /// Select a Google Gemini speech model using the shared Gemini provider.
+    speech: SpeechSelector,
+}
+
 pub use siumai_provider_gemini::{
     GEMINI_EMBEDDING_API_MODE_ID, GEMINI_GENERATE_CONTENT_API_MODE_ID,
     GEMINI_MULTIMODAL_EMBEDDING_API_MODE_ID, GEMINI_SPEECH_API_MODE_ID, GeminiCachedContent,

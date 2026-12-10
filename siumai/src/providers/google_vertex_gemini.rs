@@ -1,5 +1,13 @@
 //! Curated Google Vertex AI Gemini provider facade.
 
+crate::selectors::vendor_selectors! {
+    VERTEX_GEMINI_SLOT;
+    /// Select a Google Vertex AI Gemini text embedding model using the shared Vertex Gemini provider.
+    embedding: EmbeddingSelector,
+    /// Select a Google Vertex AI Imagen model using the shared Vertex Gemini provider.
+    image: ImageSelector,
+}
+
 pub use siumai_provider_gemini::vertex::{
     GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockMethod,
     GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,

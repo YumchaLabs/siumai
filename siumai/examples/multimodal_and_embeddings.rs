@@ -2,6 +2,8 @@
 //!
 //! Run with: `OPENAI_API_KEY=... cargo run --example multimodal_and_embeddings --features openai,runtime`
 
+#![deny(unsafe_code)]
+
 use siumai::prelude::*;
 
 #[tokio::main]
@@ -15,15 +17,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let vision_reply = generate_text(openai("gpt-5"))
         .messages([multimodal_message])
-        .await?;
-    println!("Vision reply: {}", vision_reply.text);
+        .await?
+        .into_completed()?;
+    println!("Vision reply: {}", vision_reply.text());
 
     // 2. Embed texts with one line and compare semantic similarity.
-    let rust_vec = embed_text(openai_embedding("text-embedding-3-small"), "Rust async SDK").await?;
+    let rust_vec = embed_text(
+        openai::embedding("text-embedding-3-small"),
+        "Rust async SDK",
+    )
+    .dimensions(256)
+    .await?;
     let batch = embed_many(
-        openai_embedding("text-embedding-3-small"),
+        openai::embedding("text-embedding-3-small"),
         ["Tokio HTTP client", "Banana bread recipe"],
     )
+    .dimensions(256)
     .await?;
 
     for (label, candidate) in ["Tokio HTTP client", "Banana bread recipe"]

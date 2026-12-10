@@ -1,5 +1,13 @@
 //! Curated ElevenLabs speech synthesis and batch transcription provider facade.
 
+crate::selectors::vendor_selectors! {
+    ELEVENLABS_SLOT;
+    /// Select an ElevenLabs speech model using `ELEVENLABS_API_KEY`.
+    speech: SpeechSelector,
+    /// Select an ElevenLabs transcription model using `ELEVENLABS_API_KEY`.
+    transcription: TranscriptionSelector,
+}
+
 pub use siumai_provider_audio::elevenlabs::configured::{
     ElevenLabsApiKey, ElevenLabsConfigError, ElevenLabsCredential, ElevenLabsCredentialError,
     ElevenLabsNumbersFormat, ElevenLabsProfile, ElevenLabsProvider, ElevenLabsProviderBuilder,

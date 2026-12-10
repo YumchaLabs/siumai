@@ -2,13 +2,15 @@
 //!
 //! `cargo run -p siumai --example agent_delegation_and_state --no-default-features --features runtime,macros`
 
+#![deny(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::json;
-use siumai::ToolOutcome;
 use siumai::prelude::*;
 use siumai::testing::MockLanguageModel;
+use siumai::{MessageRole, ToolOutcome};
 
 /// Look up the closing time for a library branch.
 #[siumai::tool(read_only, revision = "branch-hours-v1")]
@@ -24,7 +26,7 @@ async fn main() -> Result<(), Error> {
         .with_text("Central closes at 18:00.");
     let specialist = Agent::builder(lookup.clone())
         .instructions("Check the branch directory for closing times.")
-        .tool(closing_time(hours))
+        .tool(closing_time_tool(hours))
         .build()?;
 
     let desk_model = MockLanguageModel::new()
@@ -37,7 +39,7 @@ async fn main() -> Result<(), Error> {
     let desk = Agent::builder(desk_model.clone())
         .instructions("Delegate branch-hours questions to the librarian.")
         .tool(specialist.as_tool("ask_librarian", "Look up library branch hours"))
-        .stop_when(StopWhen::step_count(4))
+        .max_steps(4)
         .build()?;
 
     let mut conversation = Conversation::new();

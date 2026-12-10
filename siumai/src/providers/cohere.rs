@@ -1,5 +1,13 @@
 //! Curated Cohere v2 Chat, embedding, rerank, and audio transcription provider facade.
 
+crate::selectors::vendor_selectors! {
+    COHERE_SLOT;
+    /// Select a Cohere embedding model using `COHERE_API_KEY`.
+    embedding: EmbeddingSelector,
+    /// Select a Cohere rerank model using `COHERE_API_KEY`.
+    rerank: RerankSelector,
+}
+
 pub use siumai_provider_cohere::{
     CohereConfigError, CohereEmbeddingModel, CohereLanguageModel, CohereProfile,
     CohereProfileError, CohereProvider, CohereProviderBuilder, CohereRerankModel,

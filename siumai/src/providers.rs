@@ -17,6 +17,18 @@ pub mod aws_bedrock;
 pub mod azure_openai {
     pub use siumai_providers_compat::presets::PresetConfigError;
     pub use siumai_providers_compat::presets::azure_openai::*;
+
+    crate::selectors::vendor_selectors! {
+        AZURE_OPENAI_SLOT;
+        /// Select an Azure OpenAI embedding deployment using `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`.
+        embedding: EmbeddingSelector,
+        /// Select an Azure OpenAI image deployment using the shared Azure OpenAI provider.
+        image: ImageSelector,
+        /// Select an Azure OpenAI speech deployment using the shared Azure OpenAI provider.
+        speech: SpeechSelector,
+        /// Select an Azure OpenAI transcription deployment using the shared Azure OpenAI provider.
+        transcription: TranscriptionSelector,
+    }
 }
 #[cfg(feature = "cerebras")]
 pub mod cerebras {
@@ -60,6 +72,14 @@ pub mod minimax;
 pub mod mistral {
     pub use siumai_providers_compat::presets::PresetConfigError;
     pub use siumai_providers_compat::presets::mistral::*;
+
+    crate::selectors::vendor_selectors! {
+        MISTRAL_SLOT;
+        /// Select a Mistral embedding model using the shared Mistral provider.
+        embedding: EmbeddingSelector,
+        /// Select a Mistral transcription model using the shared Mistral provider.
+        transcription: TranscriptionSelector,
+    }
 }
 #[cfg(feature = "moonshotai")]
 pub mod moonshotai;

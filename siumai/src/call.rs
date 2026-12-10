@@ -1,11 +1,13 @@
 use std::future::Future;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use siumai_core::{
-    CallOptions, CallOptionsError, Cancellation, Error, ErrorKind, Model, ProviderOptionError,
-    ProviderOptionPatch, TypedProviderOptions,
+    CallOptions, CallOptionsError, Cancellation, Error, ErrorKind, MAX_PROVIDER_OPTION_ENTRIES,
+    MAX_PROVIDER_OPTION_TOTAL_BYTES, Model, ProviderOptionBindingRequirement, ProviderOptionError,
+    ProviderOptionPatch, ProviderOptions, TypedProviderOptions,
 };
 
 pub(crate) struct CallState<'a, M: ?Sized, R> {
@@ -188,24 +190,55 @@ macro_rules! define_call_wrapper {
 pub(crate) use define_call_wrapper;
 
 type ModelResolver<M> = Box<dyn FnOnce() -> Result<Arc<M>, Error> + Send>;
+type BindProviderOption<M> =
+    fn(&M, ProviderOptions) -> Result<ProviderOptionPatch, ProviderOptionError>;
 
-enum FluentModel<M: ?Sized> {
-    Pending(ModelResolver<M>),
-    Bound(Arc<M>),
+struct PendingProviderOption<M: ?Sized> {
+    options: ProviderOptions,
+    bind: BindProviderOption<M>,
 }
 
-impl<M: ?Sized> FluentModel<M> {
-    fn resolve(self) -> Result<Arc<M>, Error> {
-        match self {
-            Self::Pending(resolve) => resolve(),
-            Self::Bound(model) => Ok(model),
+impl<M: Model + ?Sized> PendingProviderOption<M> {
+    fn new<T: TypedProviderOptions>(value: &T) -> Result<Self, ProviderOptionError> {
+        Ok(Self {
+            options: ProviderOptions::typed(value)?,
+            bind: |model, options| {
+                ProviderOptionPatch::typed_for_model(
+                    model,
+                    &SerializedProviderOption::<T>(options, PhantomData),
+                )
+            },
+        })
+    }
+}
+
+// Preserve the typed binding contract without borrowing or revalidating the original value.
+struct SerializedProviderOption<T>(ProviderOptions, PhantomData<fn() -> T>);
+
+impl<T> serde::Serialize for SerializedProviderOption<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.value().serialize(serializer)
+    }
+}
+
+impl<T: TypedProviderOptions> TypedProviderOptions for SerializedProviderOption<T> {
+    const NAMESPACE: &'static str = T::NAMESPACE;
+    const MODEL_FAMILY: siumai_core::ModelFamily = T::MODEL_FAMILY;
+    const API_MODE: Option<&'static str> = T::API_MODE;
+
+    fn binding_requirement(&self) -> ProviderOptionBindingRequirement {
+        if self.0.is_instance_sensitive() {
+            ProviderOptionBindingRequirement::ConfiguredInstance
+        } else {
+            ProviderOptionBindingRequirement::Reusable
         }
     }
 }
 
 struct FluentCallState<M: ?Sized> {
-    model: FluentModel<M>,
+    resolve_model: ModelResolver<M>,
     options: CallOptions,
+    provider_options: Vec<PendingProviderOption<M>>,
 }
 
 /// Common model and option state for the owned family builders.
@@ -214,41 +247,53 @@ pub(crate) struct FluentCall<M: ?Sized>(Result<FluentCallState<M>, Error>);
 impl<M: Model + ?Sized> FluentCall<M> {
     pub(crate) fn new(resolve: impl FnOnce() -> Result<Arc<M>, Error> + Send + 'static) -> Self {
         Self(Ok(FluentCallState {
-            model: FluentModel::Pending(Box::new(resolve)),
+            resolve_model: Box::new(resolve),
             options: CallOptions::default(),
+            provider_options: Vec::new(),
         }))
     }
 
     fn with_options(self, update: impl FnOnce(CallOptions) -> Result<CallOptions, Error>) -> Self {
-        Self(self.0.and_then(|state| {
-            Ok(FluentCallState {
-                model: state.model,
-                options: update(state.options)?,
-            })
+        Self(self.0.and_then(|mut state| {
+            state.options = update(state.options)?;
+            Ok(state)
         }))
     }
 
     pub(crate) fn with_provider_option<T: TypedProviderOptions>(self, value: &T) -> Self {
-        Self(self.0.and_then(|state| {
-            let model = state.model.resolve()?;
-            let options = state
-                .options
-                .with_provider_options_for(model.as_ref(), value)
-                .map_err(|source| {
-                    contextualize_error(
-                        model.as_ref(),
-                        Error::invalid_input("invalid provider option").with_source(source),
-                    )
-                })?;
-            Ok(FluentCallState {
-                model: FluentModel::Bound(model),
-                options,
-            })
+        Self(self.0.and_then(|mut state| {
+            if state.provider_options.len() >= MAX_PROVIDER_OPTION_ENTRIES {
+                return Err(invalid_provider_option(
+                    ProviderOptionError::TooManyEntries {
+                        maximum: MAX_PROVIDER_OPTION_ENTRIES,
+                    },
+                ));
+            }
+            let option = PendingProviderOption::new(value).map_err(invalid_provider_option)?;
+            let retained_bytes = option.options.retained_bytes()
+                + state
+                    .provider_options
+                    .iter()
+                    .map(|entry| entry.options.retained_bytes())
+                    .sum::<usize>();
+            if retained_bytes > MAX_PROVIDER_OPTION_TOTAL_BYTES {
+                return Err(invalid_provider_option(
+                    ProviderOptionError::AggregateTooLarge {
+                        maximum: MAX_PROVIDER_OPTION_TOTAL_BYTES,
+                    },
+                ));
+            }
+            state.provider_options.push(option);
+            Ok(state)
         }))
     }
 
     pub(crate) fn replace_options(self, options: CallOptions) -> Self {
-        self.with_options(|_| Ok(options))
+        Self(self.0.map(|mut state| {
+            state.options = options;
+            state.provider_options.clear();
+            state
+        }))
     }
 
     pub(crate) fn with_timeout(self, timeout: Duration) -> Self {
@@ -265,8 +310,38 @@ impl<M: Model + ?Sized> FluentCall<M> {
 
     pub(crate) fn resolve(self) -> Result<(Arc<M>, CallOptions), Error> {
         let state = self.0?;
-        Ok((state.model.resolve()?, state.options))
+        let model = (state.resolve_model)()?;
+        let mut options = state.options;
+        if !state.provider_options.is_empty() {
+            let patches = state
+                .provider_options
+                .into_iter()
+                .map(|option| (option.bind)(model.as_ref(), option.options))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|source| {
+                    contextualize_error(model.as_ref(), invalid_provider_option(source))
+                })?;
+            options.append_provider_options(patches).map_err(|source| {
+                contextualize_error(model.as_ref(), invalid_provider_option(source))
+            })?;
+        }
+        Ok((model, options))
     }
+
+    pub(crate) fn resolve_for_dispatch(self) -> Result<(Arc<M>, CallOptions), Error> {
+        let (model, options) = self.anchor_deadline().resolve()?;
+        options
+            .provider_options_for(model.as_ref())
+            .map_err(|source| {
+                contextualize_error(model.as_ref(), invalid_provider_option(source))
+            })?;
+        check_deadline(&options).map_err(|error| contextualize_error(model.as_ref(), error))?;
+        Ok((model, options))
+    }
+}
+
+fn invalid_provider_option(source: ProviderOptionError) -> Error {
+    Error::invalid_input("invalid provider option").with_source(source)
 }
 
 pub(crate) type CallFuture<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send>>;
@@ -276,8 +351,8 @@ macro_rules! impl_fluent_call {
         impl $name {
             /// Bind a typed provider option to the exact model used by this call.
             ///
-            /// This resolves a lazy selector locally if needed. Any error is returned when the
-            /// call is sent.
+            /// The builder validates and stores the value. Execution resolves the model and binds
+            /// the option before dispatch.
             pub fn with_provider_option<T: $crate::TypedProviderOptions>(
                 mut self,
                 value: &T,
@@ -299,9 +374,14 @@ macro_rules! impl_fluent_call {
             }
 
             /// Replace the call options, including any previously attached provider options.
-            pub fn call_options(mut self, options: $crate::CallOptions) -> Self {
+            pub fn with_options(mut self, options: $crate::CallOptions) -> Self {
                 self.call = self.call.replace_options(options);
                 self
+            }
+
+            /// Replace the call options. See [`Self::with_options`].
+            pub fn call_options(self, options: $crate::CallOptions) -> Self {
+                self.with_options(options)
             }
 
             /// Execute the call as an owned, sendable future.
@@ -322,32 +402,15 @@ macro_rules! impl_fluent_call {
 }
 
 macro_rules! impl_model_sources {
-    ($source:ident, $resolve:ident, $selector:ident, $model:ident, $client:ident, $mock:ident) => {
+    ($source:ident, $resolve:ident, $selector:ident, $model:ident) => {
         impl $source for $crate::$selector {
             fn $resolve(self) -> Result<Arc<dyn $model>, $crate::Error> {
                 self.resolve()
             }
         }
 
-        impl $source for Arc<dyn $model> {
-            fn $resolve(self) -> Result<Arc<dyn $model>, $crate::Error> {
-                Ok(self)
-            }
-        }
-
-        impl<M: $model + 'static> $source for Arc<M> {
-            fn $resolve(self) -> Result<Arc<dyn $model>, $crate::Error> {
-                Ok(self)
-            }
-        }
-
-        impl<P: $crate::Provider + 'static, M: $model + 'static> $source for $crate::$client<P, M> {
-            fn $resolve(self) -> Result<Arc<dyn $model>, $crate::Error> {
-                Ok(Arc::new(self))
-            }
-        }
-
-        impl $source for $crate::testing::$mock {
+        // The core family traits already forward through Arc, including Arc<dyn Model>.
+        impl<M: $model + 'static> $source for M {
             fn $resolve(self) -> Result<Arc<dyn $model>, $crate::Error> {
                 Ok(Arc::new(self))
             }

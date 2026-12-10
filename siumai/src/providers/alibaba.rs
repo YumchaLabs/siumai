@@ -1,5 +1,11 @@
 //! Alibaba Cloud Model Studio provider facade.
 
+crate::selectors::vendor_selectors! {
+    ALIBABA_SLOT;
+    /// Select an Alibaba Model Studio embedding model using `DASHSCOPE_API_KEY` and `DASHSCOPE_BASE_URL`.
+    embedding: EmbeddingSelector,
+}
+
 pub use siumai_providers_compat::alibaba::models;
 pub use siumai_providers_compat::alibaba::{
     AlibabaConfigError, AlibabaContentCache, AlibabaCredential, AlibabaEmbeddingModel,

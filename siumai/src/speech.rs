@@ -77,9 +77,7 @@ impl_model_sources!(
     SpeechModelSource,
     resolve_speech_model,
     SpeechSelector,
-    SpeechModel,
-    SpeechClient,
-    MockSpeechModel
+    SpeechModel
 );
 
 /// Build one speech synthesis request from a lazy selector or a configured model.

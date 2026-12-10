@@ -1,5 +1,13 @@
 //! Curated Deepgram prerecorded transcription and Aura speech provider facade.
 
+crate::selectors::vendor_selectors! {
+    DEEPGRAM_SLOT;
+    /// Select a Deepgram speech model using `DEEPGRAM_API_KEY`.
+    speech: SpeechSelector,
+    /// Select a Deepgram transcription model using `DEEPGRAM_API_KEY`.
+    transcription: TranscriptionSelector,
+}
+
 pub use siumai_provider_audio::deepgram::{
     DeepgramConfigError, DeepgramCredential, DeepgramCredentialError, DeepgramProfile,
     DeepgramProfileError, DeepgramProvider, DeepgramProviderBuilder, DeepgramSpeechModel,

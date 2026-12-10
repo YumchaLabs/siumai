@@ -2,15 +2,19 @@
 //!
 //! Run with: `cargo check --example provider_switching --features openai,anthropic,google`
 
-use siumai::prelude::*;
+#![deny(unsafe_code)]
 
-async fn summarize(model: ModelSelector, topic: &str) -> Result<String, Error> {
+use siumai::ReasoningEffort;
+use siumai::prelude::*;
+use siumai::runtime::ModelSource;
+
+async fn summarize(model: impl ModelSource, topic: &str) -> Result<String, Error> {
     let result = generate_text(model)
         .system("Answer in one crisp sentence.")
         .prompt(format!("What makes {topic} interesting?"))
         .reasoning(ReasoningEffort::Low)
         .await?;
-    Ok(result.text)
+    Ok(result.into_completed()?.into_output())
 }
 
 #[tokio::main]

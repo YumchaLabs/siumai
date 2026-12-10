@@ -36,6 +36,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 async-trait.workspace = true
+serde.workspace = true
 siumai-core = { workspace = true, default-features = false }
 siumai-transport = { workspace = true, default-features = false, optional = true }
 siumai-runtime = { workspace = true, default-features = false, optional = true }
@@ -160,7 +161,7 @@ required-features = ["openai", "runtime"]
 [[example]]
 name = "structured_and_tools"
 path = "examples/structured_and_tools.rs"
-required-features = ["openai", "runtime", "json-schema", "macros"]
+required-features = ["openai", "runtime", "macros"]
 
 [[example]]
 name = "ollama_local"
@@ -216,7 +217,6 @@ required-features = ["google-vertex-gemini", "runtime"]
 axum.workspace = true
 futures.workspace = true
 schemars.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 siumai-protocol-openai = { workspace = true, default-features = false }

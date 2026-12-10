@@ -2,6 +2,9 @@
 //!
 //! Run with: `cargo run --example ollama_local --features ollama`
 
+#![deny(unsafe_code)]
+
+use siumai::middleware::ExtractReasoningMiddleware;
 use siumai::prelude::*;
 
 #[tokio::main]
@@ -10,10 +13,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let res =
         generate_text(ollama("llama3.3").with_middleware(ExtractReasoningMiddleware::think()))
             .prompt("List three reasons systems engineers like Rust.")
-            .await?;
+            .await?
+            .into_completed()?;
 
-    if let Some(thinking) = res.reasoning() {
-        println!("[thinking]\n{thinking}\n");
+    for part in res.response().content() {
+        if let ContentPart::Reasoning { text } = part {
+            println!("[thinking]\n{text}\n");
+        }
     }
     println!("{}", res.text());
     Ok(())

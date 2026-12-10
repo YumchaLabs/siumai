@@ -1,5 +1,13 @@
 //! Curated MiniMax provider facade.
 
+crate::selectors::vendor_selectors! {
+    MINIMAX_SLOT;
+    /// Select a MiniMax image model using `MINIMAX_API_KEY`.
+    image: ImageSelector,
+    /// Select a MiniMax speech model using `MINIMAX_API_KEY`.
+    speech: SpeechSelector,
+}
+
 pub use siumai_providers_compat::minimax::{
     MinimaxAnnotationResolver, MinimaxChatCompletionsOptions, MinimaxConfigError,
     MinimaxContentCache, MinimaxCredential, MinimaxCredentialError, MinimaxImageModel,

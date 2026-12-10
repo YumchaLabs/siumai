@@ -13,22 +13,23 @@ use siumai_core::middleware::{LanguageModelMiddleware, wrap_shared_language_mode
 use siumai_core::{Error, LanguageModel, LanguageModelProvider, ModelId, ModelLookupError};
 
 #[allow(dead_code)]
-struct RetryableSlot<P> {
+pub(crate) struct RetryableSlot<P> {
+    provider_name: &'static str,
+    init: fn() -> Result<P, Error>,
     inner: Mutex<Option<Arc<P>>>,
 }
 
 #[allow(dead_code)]
 impl<P> RetryableSlot<P> {
-    const fn new() -> Self {
+    const fn new(provider_name: &'static str, init: fn() -> Result<P, Error>) -> Self {
         Self {
+            provider_name,
+            init,
             inner: Mutex::new(None),
         }
     }
 
-    fn get_or_init<E>(&self, init: impl FnOnce() -> Result<P, E>) -> Result<Arc<P>, Error>
-    where
-        E: std::error::Error + Send + Sync + 'static,
-    {
+    fn get_or_init(&self) -> Result<Arc<P>, Error> {
         let mut guard = self
             .inner
             .lock()
@@ -36,10 +37,7 @@ impl<P> RetryableSlot<P> {
         if let Some(existing) = guard.as_ref() {
             return Ok(Arc::clone(existing));
         }
-        let provider = init().map_err(|err| {
-            Error::configuration("failed to initialize provider from environment").with_source(err)
-        })?;
-        let shared = Arc::new(provider);
+        let shared = Arc::new((self.init)()?);
         *guard = Some(Arc::clone(&shared));
         Ok(shared)
     }
@@ -49,7 +47,7 @@ type SelectorResolver = Box<dyn FnOnce(ModelId) -> Result<Arc<dyn LanguageModel>
 
 /// Owned lazy model handle returned by ergonomic selectors such as `openai("gpt-6.2-sol")`.
 ///
-/// Implements [`siumai_runtime::ModelSource`] when the `runtime` feature is enabled so it can
+/// Implements `ModelSource` when the `runtime` feature is enabled so it can
 /// be passed directly to `generate_text(...)`, `stream_text(...)`, `generate_object(...)`,
 /// `stream_object(...)`, and `Agent::builder(...)`.
 pub struct ModelSelector {
@@ -147,33 +145,44 @@ fn map_model_lookup_error(construction_message: &'static str, err: ModelLookupEr
 }
 
 #[allow(dead_code)]
-fn resolve_from_slot<P, E>(
+fn resolve_from_slot<P>(
     slot: &'static RetryableSlot<P>,
-    init: fn() -> Result<P, E>,
     model_id: ModelId,
 ) -> Result<Arc<dyn LanguageModel>, Error>
 where
     P: LanguageModelProvider + Send + Sync + 'static,
     P::Model: LanguageModel + 'static,
-    E: std::error::Error + Send + Sync + 'static,
 {
-    let provider = slot.get_or_init(init)?;
+    let provider = slot.get_or_init()?;
     let model = provider.language_model(model_id).map_err(|err| {
         map_model_lookup_error("provider could not construct requested language model", err)
     })?;
     Ok(Arc::new(model))
 }
 
+#[allow(unused_macros)]
+macro_rules! env_slot {
+    ($provider_label:literal, $slot_name:ident, $provider_ty:path) => {
+        pub(crate) static $slot_name: RetryableSlot<$provider_ty> =
+            RetryableSlot::new($provider_label, || {
+                <$provider_ty>::from_env().map_err(|source| {
+                    Error::configuration("failed to initialize provider from environment")
+                        .with_source(source)
+                })
+            });
+    };
+}
+
 macro_rules! define_env_selector {
     ($(#[$meta:meta])* $feature:literal, $fn_name:ident, $provider_label:literal, $slot_name:ident, $provider_ty:path) => {
         #[cfg(feature = $feature)]
-        static $slot_name: RetryableSlot<$provider_ty> = RetryableSlot::new();
+        env_slot!($provider_label, $slot_name, $provider_ty);
 
         #[cfg(feature = $feature)]
         $(#[$meta])*
         pub fn $fn_name(model: impl Into<String>) -> ModelSelector {
             ModelSelector::new($provider_label, model.into(), |model_id| {
-                resolve_from_slot(&$slot_name, <$provider_ty>::from_env, model_id)
+                resolve_from_slot(&$slot_name, model_id)
             })
         }
     };
@@ -426,23 +435,28 @@ define_env_selector!(
     siumai_provider_cohere::CohereProvider
 );
 
-// These providers expose other model families without a language selector.
+// Audio-only providers share a slot across speech and transcription.
 #[cfg(feature = "deepgram")]
-static DEEPGRAM_SLOT: RetryableSlot<siumai_provider_audio::deepgram::DeepgramProvider> =
-    RetryableSlot::new();
+env_slot!(
+    "deepgram",
+    DEEPGRAM_SLOT,
+    siumai_provider_audio::deepgram::DeepgramProvider
+);
 #[cfg(feature = "elevenlabs")]
-static ELEVENLABS_SLOT: RetryableSlot<siumai_provider_audio::elevenlabs::ElevenLabsProvider> =
-    RetryableSlot::new();
+env_slot!(
+    "elevenlabs",
+    ELEVENLABS_SLOT,
+    siumai_provider_audio::elevenlabs::ElevenLabsProvider
+);
 
 type FamilyResolver<M> = Box<dyn FnOnce(ModelId) -> Result<Arc<M>, Error> + Send>;
 
-macro_rules! define_family_selectors {
+macro_rules! define_family_selector {
     (
-        $(#[$selector_doc:meta])* $selector:ident, $model:ident, $provider_trait:ident,
-        $lookup:ident, $family:literal;
-        $($(#[$doc:meta])* $feature:literal, $function:ident, $slot:ident, $provider:path;)+
+        $(#[$doc:meta])* $selector:ident, $model:ident, $provider_trait:ident,
+        $lookup:ident, $family:literal, $constructor:vis
     ) => {
-        $(#[$selector_doc])*
+        $(#[$doc])*
         pub struct $selector {
             provider_name: &'static str,
             model_id: String,
@@ -460,7 +474,20 @@ macro_rules! define_family_selectors {
         }
 
         impl $selector {
-            /// Resolve the cached provider and bind the requested model ID.
+            /// Create a lazy selector with a caller-supplied model resolver.
+            $constructor fn new(
+                provider_name: &'static str,
+                model: impl Into<String>,
+                resolver: impl FnOnce(ModelId) -> Result<Arc<dyn siumai_core::$model>, Error> + Send + 'static,
+            ) -> Self {
+                Self {
+                    provider_name,
+                    model_id: model.into(),
+                    resolver: Box::new(resolver),
+                }
+            }
+
+            /// Resolve the provider and bind the requested model ID.
             pub fn resolve(self) -> Result<Arc<dyn siumai_core::$model>, Error> {
                 let model_id = ModelId::new(self.model_id).map_err(|err| {
                     Error::invalid_input(concat!("invalid ", $family, " model identifier for selector"))
@@ -468,161 +495,79 @@ macro_rules! define_family_selectors {
                 })?;
                 (self.resolver)(model_id)
             }
-        }
 
+            #[allow(dead_code)]
+            pub(crate) fn from_slot<P>(slot: &'static RetryableSlot<P>, model: impl Into<String>) -> Self
+            where
+                P: siumai_core::$provider_trait + 'static,
+                P::Model: 'static,
+            {
+                Self::new(slot.provider_name, model, |model_id| {
+                    let provider = slot.get_or_init()?;
+                    let model = provider.$lookup(model_id).map_err(|err| {
+                        map_model_lookup_error(
+                            concat!("provider could not construct requested ", $family, " model"),
+                            err,
+                        )
+                    })?;
+                    Ok(Arc::new(model))
+                })
+            }
+        }
+    };
+}
+
+define_family_selector!(
+    /// Lazy embedding handle using its process-shared provider.
+    EmbeddingSelector, EmbeddingModel, EmbeddingModelProvider, embedding_model, "embedding", pub(crate)
+);
+define_family_selector!(
+    /// Lazy image generation handle using its process-shared provider.
+    ImageSelector, ImageModel, ImageModelProvider, image_model, "image", pub(crate)
+);
+define_family_selector!(
+    /// Lazy speech synthesis handle using its process-shared provider.
+    SpeechSelector, SpeechModel, SpeechModelProvider, speech_model, "speech", pub(crate)
+);
+define_family_selector!(
+    /// Lazy transcription handle using its process-shared provider.
+    TranscriptionSelector, TranscriptionModel, TranscriptionModelProvider, transcription_model,
+    "transcription", pub(crate)
+);
+define_family_selector!(
+    /// Lazy rerank handle using its process-shared provider.
+    RerankSelector, RerankModel, RerankModelProvider, rerank_model, "rerank", pub(crate)
+);
+define_family_selector!(
+    /// Lazy handle for an image editing model.
+    ImageEditSelector,
+    ImageEditModel,
+    ImageEditModelProvider,
+    image_edit_model,
+    "image edit",
+    pub
+);
+define_family_selector!(
+    /// Lazy handle for a video generation model.
+    VideoSelector,
+    VideoModel,
+    VideoModelProvider,
+    video_model,
+    "video",
+    pub
+);
+
+#[allow(unused_macros)]
+macro_rules! vendor_selectors {
+    ($slot:ident; $($(#[$doc:meta])* $function:ident: $selector:ident),+ $(,)?) => {
         $(
-            #[cfg(feature = $feature)]
             $(#[$doc])*
-            pub fn $function(model: impl Into<String>) -> $selector {
-                $selector {
-                    provider_name: $feature,
-                    model_id: model.into(),
-                    resolver: Box::new(|model_id| {
-                        let provider = $slot.get_or_init(<$provider>::from_env)?;
-                        let model = siumai_core::$provider_trait::$lookup(provider.as_ref(), model_id)
-                            .map_err(|err| {
-                                map_model_lookup_error(
-                                    concat!(
-                                        "provider could not construct requested ",
-                                        $family,
-                                        " model"
-                                    ),
-                                    err,
-                                )
-                            })?;
-                        Ok(Arc::new(model))
-                    }),
-                }
+            pub fn $function(model: impl Into<String>) -> $crate::selectors::$selector {
+                $crate::selectors::$selector::from_slot(&$crate::selectors::$slot, model)
             }
         )+
     };
 }
 
-define_family_selectors! {
-    /// Lazy embedding model handle using the corresponding process-shared provider.
-    EmbeddingSelector, EmbeddingModel, EmbeddingModelProvider, embedding_model, "embedding";
-
-    /// Select an OpenAI embedding model using the shared OpenAI provider.
-    "openai", openai_embedding, OPENAI_SLOT, siumai_provider_openai::OpenAiProvider;
-    /// Select a Google Gemini embedding model using the shared Gemini provider.
-    "google", google_embedding, GOOGLE_SLOT, siumai_provider_gemini::GeminiProvider;
-    /// Select a Google Vertex AI Gemini text embedding model using the shared Vertex Gemini provider.
-    "google-vertex-gemini", vertex_gemini_embedding, VERTEX_GEMINI_SLOT, siumai_provider_gemini::vertex::VertexGeminiProvider;
-    /// Select an Amazon Bedrock text embedding model using the shared Bedrock provider.
-    ///
-    /// On first resolution that initializes the shared provider, the environment slot captures a
-    /// static snapshot of `AWS_*` credentials. For long-lived services with rotating temporary
-    /// STS credentials, configure a dynamic [`BedrockCredentialSource`](crate::providers::aws_bedrock::BedrockCredentialSource)
-    /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
-    "aws-bedrock", bedrock_embedding, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
-    /// Select an Azure OpenAI embedding deployment using `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`.
-    "azure-openai", azure_openai_embedding, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
-    /// Select a Mistral embedding model using the shared Mistral provider.
-    "mistral", mistral_embedding, MISTRAL_SLOT, siumai_providers_compat::MistralProvider;
-    /// Select an Alibaba Model Studio embedding model using `DASHSCOPE_API_KEY` and `DASHSCOPE_BASE_URL`.
-    "alibaba", alibaba_embedding, ALIBABA_SLOT, siumai_providers_compat::AlibabaProvider;
-    /// Select a Cohere embedding model using `COHERE_API_KEY`.
-    "cohere", cohere_embedding, COHERE_SLOT, siumai_provider_cohere::CohereProvider;
-}
-
-define_family_selectors! {
-    /// Lazy image-generation model handle using the corresponding process-shared provider.
-    ImageSelector, ImageModel, ImageModelProvider, image_model, "image";
-
-    /// Select an OpenAI image model using the shared OpenAI provider.
-    "openai", openai_image, OPENAI_SLOT, siumai_provider_openai::OpenAiProvider;
-    /// Select a Google Gemini image model using the shared Gemini provider.
-    "google", google_image, GOOGLE_SLOT, siumai_provider_gemini::GeminiProvider;
-    /// Select a Google Vertex AI Imagen model using the shared Vertex Gemini provider.
-    "google-vertex-gemini", vertex_gemini_image, VERTEX_GEMINI_SLOT, siumai_provider_gemini::vertex::VertexGeminiProvider;
-    /// Select an Amazon Bedrock image generation model using the shared Bedrock provider.
-    ///
-    /// On first resolution that initializes the shared provider, the environment slot captures a
-    /// static snapshot of `AWS_*` credentials. For long-lived services with rotating temporary
-    /// STS credentials, configure a dynamic [`BedrockCredentialSource`](crate::providers::aws_bedrock::BedrockCredentialSource)
-    /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
-    "aws-bedrock", bedrock_image, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
-    /// Select an Azure OpenAI image deployment using the shared Azure OpenAI provider.
-    "azure-openai", azure_openai_image, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
-    /// Select an xAI image model using `XAI_API_KEY`.
-    "xai", xai_image, XAI_SLOT, siumai_providers_compat::XaiProvider;
-    /// Select a Volcengine ARK image model using `ARK_API_KEY`.
-    "volcengine", volcengine_image, VOLCENGINE_SLOT, siumai_providers_compat::VolcengineProvider;
-    /// Select a MiniMax image model using `MINIMAX_API_KEY`.
-    "minimax", minimax_image, MINIMAX_SLOT, siumai_providers_compat::MinimaxProvider;
-}
-
-define_family_selectors! {
-    /// Lazy speech-synthesis model handle using the corresponding process-shared provider.
-    SpeechSelector, SpeechModel, SpeechModelProvider, speech_model, "speech";
-
-    /// Select an OpenAI speech model using the shared OpenAI provider.
-    "openai", openai_speech, OPENAI_SLOT, siumai_provider_openai::OpenAiProvider;
-    /// Select an Azure OpenAI speech deployment using the shared Azure OpenAI provider.
-    "azure-openai", azure_openai_speech, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
-    /// Select a Google Gemini speech model using the shared Gemini provider.
-    "google", google_speech, GOOGLE_SLOT, siumai_provider_gemini::GeminiProvider;
-    /// Select an ElevenLabs speech model using `ELEVENLABS_API_KEY`.
-    "elevenlabs", elevenlabs_speech, ELEVENLABS_SLOT, siumai_provider_audio::elevenlabs::ElevenLabsProvider;
-    /// Select a Deepgram speech model using `DEEPGRAM_API_KEY`.
-    "deepgram", deepgram_speech, DEEPGRAM_SLOT, siumai_provider_audio::deepgram::DeepgramProvider;
-    /// Select a Groq speech model using `GROQ_API_KEY`.
-    "groq", groq_speech, GROQ_SLOT, siumai_providers_compat::GroqProvider;
-    /// Select an xAI speech model using `XAI_API_KEY`.
-    "xai", xai_speech, XAI_SLOT, siumai_providers_compat::XaiProvider;
-    /// Select a MiniMax speech model using `MINIMAX_API_KEY`.
-    "minimax", minimax_speech, MINIMAX_SLOT, siumai_providers_compat::MinimaxProvider;
-}
-
-define_family_selectors! {
-    /// Lazy transcription model handle using the corresponding process-shared provider.
-    TranscriptionSelector, TranscriptionModel, TranscriptionModelProvider, transcription_model,
-    "transcription";
-
-    /// Select an OpenAI transcription model using the shared OpenAI provider.
-    "openai", openai_transcription, OPENAI_SLOT, siumai_provider_openai::OpenAiProvider;
-    /// Select an Azure OpenAI transcription deployment using the shared Azure OpenAI provider.
-    "azure-openai", azure_openai_transcription, AZURE_OPENAI_SLOT, siumai_providers_compat::AzureOpenAiProvider;
-    /// Select a Mistral transcription model using the shared Mistral provider.
-    "mistral", mistral_transcription, MISTRAL_SLOT, siumai_providers_compat::MistralProvider;
-    /// Select a Groq transcription model using `GROQ_API_KEY`.
-    "groq", groq_transcription, GROQ_SLOT, siumai_providers_compat::GroqProvider;
-    /// Select a Deepgram transcription model using `DEEPGRAM_API_KEY`.
-    "deepgram", deepgram_transcription, DEEPGRAM_SLOT, siumai_provider_audio::deepgram::DeepgramProvider;
-    /// Select an ElevenLabs transcription model using `ELEVENLABS_API_KEY`.
-    "elevenlabs", elevenlabs_transcription, ELEVENLABS_SLOT, siumai_provider_audio::elevenlabs::ElevenLabsProvider;
-    /// Select an xAI transcription model using `XAI_API_KEY`.
-    "xai", xai_transcription, XAI_SLOT, siumai_providers_compat::XaiProvider;
-}
-
-define_family_selectors! {
-    /// Lazy rerank model handle using the corresponding process-shared provider.
-    RerankSelector, RerankModel, RerankModelProvider, rerank_model, "rerank";
-
-    /// Select an Amazon Bedrock Agent Runtime reranker using the shared Bedrock provider.
-    ///
-    /// Set `AWS_REGION` or `AWS_DEFAULT_REGION` and supply AWS SigV4 keys. A Bedrock bearer
-    /// token takes precedence during environment loading, so leave `AWS_BEARER_TOKEN_BEDROCK`
-    /// unset for Rerank. The slot captures credentials on first successful initialization.
-    "aws-bedrock", bedrock_rerank, AWS_BEDROCK_SLOT, siumai_provider_bedrock::BedrockProvider;
-    /// Select a Cohere rerank model using `COHERE_API_KEY`.
-    "cohere", cohere_rerank, COHERE_SLOT, siumai_provider_cohere::CohereProvider;
-}
-
-/// Alias for [`google_embedding`] selecting a Google Gemini embedding model from the environment.
-#[cfg(feature = "google")]
-pub fn gemini_embedding(model: impl Into<String>) -> EmbeddingSelector {
-    google_embedding(model)
-}
-
-/// Alias for [`google_image`] selecting a Google Gemini image model from the environment.
-#[cfg(feature = "google")]
-pub fn gemini_image(model: impl Into<String>) -> ImageSelector {
-    google_image(model)
-}
-
-/// Alias for [`google_speech`] selecting a Google Gemini speech model from the environment.
-#[cfg(feature = "google")]
-pub fn gemini_speech(model: impl Into<String>) -> SpeechSelector {
-    google_speech(model)
-}
+#[allow(unused_imports)]
+pub(crate) use vendor_selectors;

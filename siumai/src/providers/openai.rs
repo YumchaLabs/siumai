@@ -1,5 +1,17 @@
 //! Curated OpenAI provider facade.
 
+crate::selectors::vendor_selectors! {
+    OPENAI_SLOT;
+    /// Select an OpenAI embedding model using the shared OpenAI provider.
+    embedding: EmbeddingSelector,
+    /// Select an OpenAI image model using the shared OpenAI provider.
+    image: ImageSelector,
+    /// Select an OpenAI speech model using the shared OpenAI provider.
+    speech: SpeechSelector,
+    /// Select an OpenAI transcription model using the shared OpenAI provider.
+    transcription: TranscriptionSelector,
+}
+
 pub use siumai_provider_openai::{
     OpenAiApiMode, OpenAiConfigError, OpenAiCredential, OpenAiCredentialError, OpenAiProfile,
     OpenAiProvider, OpenAiProviderBuilder,

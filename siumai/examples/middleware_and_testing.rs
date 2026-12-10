@@ -2,10 +2,17 @@
 //!
 //! `cargo run -p siumai --example middleware_and_testing --no-default-features --features runtime`
 
+#![deny(unsafe_code)]
+
 use std::sync::Arc;
 
 use futures::TryStreamExt;
+use siumai::middleware::{
+    CacheMiddleware, GuardrailDecision, GuardrailMiddleware, InMemoryResponseCache,
+    TelemetryMiddleware, TracingMiddleware, wrap_language_model,
+};
 use siumai::prelude::*;
+use siumai::runtime::SmoothStreamOptions;
 use siumai::testing::MockLanguageModel;
 
 #[tokio::main]
@@ -41,7 +48,8 @@ async fn main() -> Result<(), Error> {
         let result = generate_text(model.clone())
             .prompt("Report service status.")
             .temperature(0.0)
-            .await?;
+            .await?
+            .into_completed()?;
         assert_eq!(result.text(), "The service is ready.");
     }
     // Policy and telemetry run on both logical calls. The mock handled only the cache miss.
@@ -56,7 +64,10 @@ async fn main() -> Result<(), Error> {
         .try_collect()
         .await?;
     assert_eq!(chunks, ["Rust ", "rewards ", "careful ", "design."]);
-    assert_eq!(chunks.concat(), stream.finish().await?.text());
+    assert_eq!(
+        chunks.concat(),
+        stream.finish().await?.into_completed()?.text()
+    );
     println!("Display chunks: {chunks:?}");
     Ok(())
 }

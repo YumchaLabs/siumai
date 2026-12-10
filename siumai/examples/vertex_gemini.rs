@@ -6,10 +6,13 @@
 //!
 //! `cargo run -p siumai --example vertex_gemini --no-default-features --features google-vertex-gemini,runtime`
 
+#![deny(unsafe_code)]
+
 use std::sync::Arc;
 
+use siumai::Model;
 use siumai::prelude::*;
-use siumai::providers::google_vertex_gemini::{
+use siumai::vertex_gemini::{
     VertexGeminiAccessToken, VertexGeminiProvider, VertexGeminiTokenSource,
 };
 use tokio::sync::watch;
@@ -55,10 +58,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // These calls would read the Vertex environment when awaited. Keep them unpolled here.
     let _language = generate_text(vertex_gemini("gemini-3.6-flash")).prompt("Describe a redwood.");
     let _embedding = embed_text(
-        vertex_gemini_embedding("gemini-embedding-001"),
+        vertex_gemini::embedding("gemini-embedding-001"),
         "Redwood forest",
     );
-    let _image = generate_image(vertex_gemini_image("your-imagen-predict-model"))
+    let _image = generate_image(vertex_gemini::image("your-imagen-predict-model"))
         .prompt("A redwood forest at dawn");
     Ok(())
 }

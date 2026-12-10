@@ -3,7 +3,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::call::{define_call_wrapper, impl_model_sources};
+use crate::call::{
+    CallState, FluentCall, check_deadline, define_call_wrapper, impl_fluent_call,
+    impl_model_sources,
+};
 use crate::{
     CallOptions, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error, ErrorKind,
     ResponseMetadata, Usage, Warning,
@@ -43,6 +46,7 @@ where
                 .with_source(source)
             })
             .map_err(|error| self.state.contextualize_error(error))?;
+        check_deadline(&options).map_err(|error| self.state.contextualize_error(error))?;
         Ok(options)
     }
 
@@ -71,7 +75,7 @@ where
 }
 
 /// Source that resolves into a shared [`EmbeddingModel`] handle for [`embed_text`] and [`embed_many`].
-pub trait EmbeddingModelSource {
+pub trait EmbeddingModelSource: Send + 'static {
     fn resolve_embedding_model(self) -> Result<Arc<dyn EmbeddingModel>, Error>;
 }
 
@@ -79,9 +83,7 @@ impl_model_sources!(
     EmbeddingModelSource,
     resolve_embedding_model,
     EmbeddingSelector,
-    EmbeddingModel,
-    EmbeddingClient,
-    MockEmbeddingModel
+    EmbeddingModel
 );
 
 /// Result returned by [`embed_text`] for a single embedded text input.
@@ -106,38 +108,95 @@ impl fmt::Debug for EmbedResult {
     }
 }
 
-/// Embed a single text value using either a lazy selector (such as `openai_embedding(...)`)
-/// or a concrete shared [`EmbeddingModel`] handle.
-pub async fn embed_text<M: EmbeddingModelSource>(
-    model: M,
-    value: impl Into<String>,
-) -> Result<EmbedResult, Error> {
-    let model = model.resolve_embedding_model()?;
-    let request = EmbeddingRequest::single(value)?;
-    let response = embed(model.as_ref(), request).await?;
-    let mut embeddings = response.embeddings;
-    let Some(embedding) = embeddings.pop().filter(|_| embeddings.is_empty()) else {
-        return Err(Error::protocol_violation(
-            "embedding model did not return exactly one vector for a single input",
-        ));
-    };
-    Ok(EmbedResult {
-        embedding,
-        usage: response.usage,
-        metadata: response.metadata,
-        warnings: response.warnings,
-    })
+/// Build an embedding call for one text using a configured model or a lazy selector such as
+/// `openai::embedding(...)`.
+pub fn embed_text(model: impl EmbeddingModelSource, value: impl Into<String>) -> EmbedTextCall {
+    EmbedTextCall {
+        call: FluentCall::new(move || model.resolve_embedding_model()),
+        value: value.into(),
+        dimensions: None,
+    }
 }
 
-/// Embed a batch of text values in one provider request using either a lazy selector
-/// or a concrete shared [`EmbeddingModel`] handle.
-pub async fn embed_many<M, I, S>(model: M, values: I) -> Result<EmbeddingResponse, Error>
-where
-    M: EmbeddingModelSource,
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let model = model.resolve_embedding_model()?;
-    let request = EmbeddingRequest::new(values)?;
-    embed(model.as_ref(), request).await
+/// Owned single-text embedding call. Await it directly or execute it with [`Self::send`].
+#[must_use = "embedding calls must be awaited or sent"]
+pub struct EmbedTextCall {
+    call: FluentCall<dyn EmbeddingModel>,
+    value: String,
+    dimensions: Option<u32>,
+}
+
+impl EmbedTextCall {
+    /// Request a provider-supported vector size.
+    pub fn dimensions(mut self, dimensions: u32) -> Self {
+        self.dimensions = Some(dimensions);
+        self
+    }
+
+    async fn execute(self) -> Result<EmbedResult, Error> {
+        let response = embed_values(self.call, [self.value], self.dimensions).await?;
+        let mut embeddings = response.embeddings;
+        let Some(embedding) = embeddings.pop().filter(|_| embeddings.is_empty()) else {
+            return Err(Error::protocol_violation(
+                "embedding model did not return exactly one vector for a single input",
+            ));
+        };
+        Ok(EmbedResult {
+            embedding,
+            usage: response.usage,
+            metadata: response.metadata,
+            warnings: response.warnings,
+        })
+    }
+}
+
+impl_fluent_call!(EmbedTextCall, EmbedResult);
+
+/// Build one embedding request for a batch of text values in input order.
+pub fn embed_many(
+    model: impl EmbeddingModelSource,
+    values: impl IntoIterator<Item = impl Into<String>>,
+) -> EmbedManyCall {
+    EmbedManyCall {
+        call: FluentCall::new(move || model.resolve_embedding_model()),
+        values: values.into_iter().map(Into::into).collect(),
+        dimensions: None,
+    }
+}
+
+/// Owned batch embedding call. Await it directly or execute it with [`Self::send`].
+#[must_use = "embedding calls must be awaited or sent"]
+pub struct EmbedManyCall {
+    call: FluentCall<dyn EmbeddingModel>,
+    values: Vec<String>,
+    dimensions: Option<u32>,
+}
+
+impl EmbedManyCall {
+    /// Request a provider-supported vector size for every input.
+    pub fn dimensions(mut self, dimensions: u32) -> Self {
+        self.dimensions = Some(dimensions);
+        self
+    }
+
+    async fn execute(self) -> Result<EmbeddingResponse, Error> {
+        embed_values(self.call, self.values, self.dimensions).await
+    }
+}
+
+impl_fluent_call!(EmbedManyCall, EmbeddingResponse);
+
+async fn embed_values(
+    call: FluentCall<dyn EmbeddingModel>,
+    values: impl IntoIterator<Item = String>,
+    dimensions: Option<u32>,
+) -> Result<EmbeddingResponse, Error> {
+    let call = call.anchor_deadline();
+    let mut request = EmbeddingRequest::new(values)?;
+    if let Some(dimensions) = dimensions {
+        request = request.with_dimensions(dimensions)?;
+    }
+    let (model, options) = call.resolve()?;
+    let state = CallState::with_base_options(model.as_ref(), request, options);
+    EmbeddingCall { state }.embed().await
 }

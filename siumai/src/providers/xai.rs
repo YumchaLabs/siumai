@@ -1,5 +1,15 @@
 //! Curated xAI provider facade.
 
+crate::selectors::vendor_selectors! {
+    XAI_SLOT;
+    /// Select an xAI image model using `XAI_API_KEY`.
+    image: ImageSelector,
+    /// Select an xAI speech model using `XAI_API_KEY`.
+    speech: SpeechSelector,
+    /// Select an xAI transcription model using `XAI_API_KEY`.
+    transcription: TranscriptionSelector,
+}
+
 pub use siumai_providers_compat::xai::providers::xai::{
     MEDIA_VERIFIED_ON, SPEECH_SOURCE, TRANSCRIPTION_SOURCE, VIDEO_SOURCE, VIDEO_VERIFIED_ON,
 };
