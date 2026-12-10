@@ -1146,22 +1146,20 @@ fn conversation_truncation_keeps_parallel_tool_messages_as_one_group() {
         result("two"),
         Message::assistant("answer"),
     ];
-    for truncate in [Conversation::truncate, Conversation::truncate_keep_system] {
-        for cap in [4, 5] {
-            let mut conversation = Conversation::from_messages(history.clone());
-            truncate(&mut conversation, cap);
-            assert_eq!(
-                conversation.messages(),
-                [&history[..2], &history[6..]].concat()
-            );
-        }
+    for cap in [4, 5] {
         let mut conversation = Conversation::from_messages(history.clone());
-        truncate(&mut conversation, 6);
+        conversation.truncate(cap);
         assert_eq!(
             conversation.messages(),
-            [&history[..2], &history[3..]].concat()
+            [&history[..2], &history[6..]].concat()
         );
     }
+    let mut conversation = Conversation::from_messages(history.clone());
+    conversation.truncate(6);
+    assert_eq!(
+        conversation.messages(),
+        [&history[..2], &history[3..]].concat()
+    );
 }
 
 #[test]

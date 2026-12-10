@@ -45,6 +45,11 @@ pub(crate) enum McpHttpClientError {
         endpoint: Arc<str>,
         body: Arc<[u8]>,
     },
+    InvalidJsonRpc {
+        endpoint: Arc<str>,
+        body: Arc<[u8]>,
+        source: serde_json::Error,
+    },
 }
 
 impl fmt::Debug for McpHttpClientError {
@@ -72,6 +77,11 @@ impl fmt::Debug for McpHttpClientError {
                 .field("endpoint", &"[REDACTED]")
                 .field("body_bytes", &body.len())
                 .finish(),
+            Self::InvalidJsonRpc { body, .. } => formatter
+                .debug_struct("McpHttpClientError::InvalidJsonRpc")
+                .field("endpoint", &"[REDACTED]")
+                .field("body_bytes", &body.len())
+                .finish(),
         }
     }
 }
@@ -89,6 +99,9 @@ impl fmt::Display for McpHttpClientError {
             Self::HttpStatus { status, .. } => {
                 write!(formatter, "MCP HTTP server returned status {status}")
             }
+            Self::InvalidJsonRpc { .. } => {
+                formatter.write_str("MCP HTTP server returned an invalid JSON-RPC payload")
+            }
         }
     }
 }
@@ -100,6 +113,7 @@ impl std::error::Error for McpHttpClientError {
             Self::InvalidBearerToken(error) => Some(error),
             Self::Route(error) => Some(error),
             Self::Peer(error) => Some(error),
+            Self::InvalidJsonRpc { source, .. } => Some(source),
             Self::MessageTooLarge { .. } | Self::HttpStatus { .. } => None,
         }
     }
@@ -130,7 +144,8 @@ fn collect_sensitive_details(
             | McpHttpClientError::Route(_)
             | McpHttpClientError::Peer(_) => {}
             McpHttpClientError::MessageTooLarge { .. } => {}
-            McpHttpClientError::HttpStatus { endpoint, body, .. } => {
+            McpHttpClientError::HttpStatus { endpoint, body, .. }
+            | McpHttpClientError::InvalidJsonRpc { endpoint, body, .. } => {
                 details.endpoint.get_or_insert_with(|| endpoint.clone());
                 details.response_body.get_or_insert_with(|| body.clone());
             }
@@ -457,7 +472,13 @@ impl StreamableHttpClient for BoundedHttpClient {
                         message,
                         response_session_id,
                     )),
-                    Err(_) => Ok(StreamableHttpPostResponse::Accepted),
+                    Err(source) => Err(StreamableHttpError::Client(
+                        McpHttpClientError::InvalidJsonRpc {
+                            endpoint: uri,
+                            body: body.into(),
+                            source,
+                        },
+                    )),
                 }
             }
             _ => Err(StreamableHttpError::UnexpectedContentType(content_type)),
@@ -1460,5 +1481,45 @@ mod tests {
             error.sensitive_auth_challenge(),
             Some("Bearer realm=\"auth-challenge-canary\"")
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_200_json_response_fails_instead_of_returning_accepted() {
+        let raw_body = br#"{"secret":"malformed-jsonrpc-canary"}"#;
+        let uri = serve_once(fixed_response(200, JSON_MIME_TYPE, raw_body)).await;
+        let expected_endpoint = format!("{uri}?token=decode-query-canary");
+        let source = BoundedHttpClient::new(1024)
+            .unwrap()
+            .post_message(
+                Arc::from(expected_endpoint.clone()),
+                ping(),
+                None,
+                None,
+                HashMap::new(),
+            )
+            .await
+            .expect_err("invalid JSON-RPC on HTTP 200 must not be mapped to Accepted");
+
+        assert!(matches!(
+            source,
+            StreamableHttpError::Client(McpHttpClientError::InvalidJsonRpc { .. })
+        ));
+        let details = sensitive_details(&source);
+        let error = crate::McpError::ListTools(
+            siumai_core::Error::new(
+                siumai_core::ErrorKind::Protocol,
+                "MCP HTTP response decoding failed",
+            )
+            .with_source(crate::error::McpBackendSource::new(source, details)),
+        );
+
+        let debug = format!("{error:?}");
+        let display = error.to_string();
+        assert!(!debug.contains("decode-query-canary"));
+        assert!(!debug.contains("malformed-jsonrpc-canary"));
+        assert!(!display.contains("decode-query-canary"));
+        assert!(!display.contains("malformed-jsonrpc-canary"));
+        assert_eq!(error.sensitive_endpoint(), Some(expected_endpoint.as_str()));
+        assert_eq!(error.sensitive_response_body(), Some(raw_body.as_slice()));
     }
 }

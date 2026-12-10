@@ -171,11 +171,6 @@ impl Conversation {
         }
     }
 
-    /// Truncate using the same instruction priority and tool-group boundaries as [`Self::truncate`].
-    pub fn truncate_keep_system(&mut self, max_messages: usize) {
-        self.truncate(max_messages);
-    }
-
     /// Serialize the entire message history to JSON, rejecting all URL-backed media.
     pub fn to_json(&self) -> Result<String, ConversationError> {
         self.check_media_urls()?;

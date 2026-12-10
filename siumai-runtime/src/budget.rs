@@ -172,7 +172,6 @@ pub struct RunBudget {
     max_argument_bytes_total: usize,
     max_result_bytes_per_call: usize,
     max_result_bytes_total: usize,
-    max_snapshot_bytes: usize,
     max_pending_approvals: u32,
     max_known_tokens: Option<u64>,
     max_known_cost_microunits: Option<u64>,
@@ -210,10 +209,6 @@ impl RunBudget {
 
     pub fn max_result_bytes_total(&self) -> usize {
         self.max_result_bytes_total
-    }
-
-    pub fn max_snapshot_bytes(&self) -> usize {
-        self.max_snapshot_bytes
     }
 
     pub fn max_pending_approvals(&self) -> u32 {
@@ -268,7 +263,6 @@ impl Default for RunBudgetBuilder {
                 max_argument_bytes_total: 2 * 1024 * 1024,
                 max_result_bytes_per_call: 1024 * 1024,
                 max_result_bytes_total: 8 * 1024 * 1024,
-                max_snapshot_bytes: 16 * 1024 * 1024,
                 max_pending_approvals: 32,
                 max_known_tokens: None,
                 max_known_cost_microunits: None,
@@ -303,11 +297,6 @@ impl RunBudgetBuilder {
     pub fn max_result_bytes(mut self, per_call: usize, total: usize) -> Self {
         self.budget.max_result_bytes_per_call = per_call;
         self.budget.max_result_bytes_total = total;
-        self
-    }
-
-    pub fn max_snapshot_bytes(mut self, value: usize) -> Self {
-        self.budget.max_snapshot_bytes = value;
         self
     }
 
@@ -354,7 +343,6 @@ impl RunBudgetBuilder {
             "max_result_bytes_total",
             self.budget.max_result_bytes_total as u64,
         )?;
-        validate_nonzero("max_snapshot_bytes", self.budget.max_snapshot_bytes as u64)?;
         validate_nonzero(
             "max_pending_approvals",
             self.budget.max_pending_approvals as u64,

@@ -249,58 +249,74 @@ pub fn project_stream_text_to_ui_chunks<O: Send + 'static>(
         };
         let mut saw_error = false;
         let mut refusal_seq: usize = 0;
+        let mut step = run::UiStep::default();
         {
             let mut parts = std::pin::pin!(stream.full_stream());
 
             while let Some(part) = parts.next().await {
-                match part {
+                let chunks: Result<Vec<UiMessageChunk>, run::InvalidStep> = match part {
+                    StreamPart::StepStart { step_index, .. } => {
+                        step = run::UiStep::with_index(step_index);
+                        Ok(vec![UiMessageChunk::StartStep])
+                    }
                     StreamPart::Refusal { reason } => {
                         let id = format!("refusal-{refusal_seq}");
                         refusal_seq += 1;
-                        for chunk in refusal_chunks(id, reason) {
-                            yield chunk;
-                        }
-                        continue;
+                        step.observe_refusal(id, reason)
                     }
                     StreamPart::Error(_) => {
                         saw_error = true;
                         yield stream_error_chunk();
                         break;
                     }
-                    other => {
-                        let chunk = match other {
-                            StreamPart::StepStart { .. } => UiMessageChunk::StartStep,
-                            StreamPart::TextStart { id } => UiMessageChunk::TextStart { id },
-                            StreamPart::TextDelta { id, delta } => {
-                                UiMessageChunk::TextDelta { id, delta }
-                            }
-                            StreamPart::TextEnd { id } => UiMessageChunk::TextEnd { id },
-                            StreamPart::ReasoningStart { id } => {
-                                UiMessageChunk::ReasoningStart { id }
-                            }
-                            StreamPart::ReasoningDelta { id, delta } => {
-                                UiMessageChunk::ReasoningDelta { id, delta }
-                            }
-                            StreamPart::ReasoningEnd { id } => UiMessageChunk::ReasoningEnd { id },
-                            StreamPart::ToolInputStart { id, name, owner } => {
-                                tool_input_start_chunk(id, name, &owner)
-                            }
-                            StreamPart::ToolInputDelta { id, delta } => {
-                                UiMessageChunk::ToolInputDelta {
-                                    tool_call_id: id,
-                                    input_text_delta: delta,
-                                }
-                            }
-                            StreamPart::ToolCall(call) => tool_input_chunk(call),
-                            StreamPart::ToolResult(result) => tool_result_chunk(result),
-                            StreamPart::Citation(citation) => {
-                                let Some(chunk) = citation_chunk(citation) else { continue };
-                                chunk
-                            }
-                            StreamPart::StepFinish { .. } => UiMessageChunk::FinishStep,
-                            _ => continue,
-                        };
-                        yield chunk;
+                    StreamPart::TextStart { id } => {
+                        step.model_chunks(siumai_core::LanguageStreamEvent::TextStart { id })
+                    }
+                    StreamPart::TextDelta { id, delta } => {
+                        step.model_chunks(siumai_core::LanguageStreamEvent::TextDelta { id, delta })
+                    }
+                    StreamPart::TextEnd { id } => {
+                        step.model_chunks(siumai_core::LanguageStreamEvent::TextEnd { id })
+                    }
+                    StreamPart::ReasoningStart { id } => {
+                        step.model_chunks(siumai_core::LanguageStreamEvent::ReasoningStart { id })
+                    }
+                    StreamPart::ReasoningDelta { id, delta } => step
+                        .model_chunks(siumai_core::LanguageStreamEvent::ReasoningDelta { id, delta }),
+                    StreamPart::ReasoningEnd { id } => {
+                        step.model_chunks(siumai_core::LanguageStreamEvent::ReasoningEnd { id })
+                    }
+                    StreamPart::ToolInputStart { id, name, owner } => step.model_chunks(
+                        siumai_core::LanguageStreamEvent::ToolInputStart { id, name, owner },
+                    ),
+                    StreamPart::ToolInputDelta { id, delta } => step
+                        .model_chunks(siumai_core::LanguageStreamEvent::ToolInputDelta { id, delta }),
+                    StreamPart::ToolCall(call) => {
+                        let mut chunks = Vec::new();
+                        step.publish_call(call, &mut chunks).map(|()| chunks)
+                    }
+                    StreamPart::ToolResult(result) => {
+                        step.record_or_publish_result(result, run::ResultSource::Local)
+                    }
+                    StreamPart::Citation(citation) => {
+                        step.model_chunks(siumai_core::LanguageStreamEvent::Citation(citation))
+                    }
+                    StreamPart::StepFinish { record, .. } => step.finish(&record).map(|mut chunks| {
+                        chunks.push(UiMessageChunk::FinishStep);
+                        chunks
+                    }),
+                    _ => continue,
+                };
+                match chunks {
+                    Ok(chunks) => {
+                        for chunk in chunks {
+                            yield chunk;
+                        }
+                    }
+                    Err(_) => {
+                        saw_error = true;
+                        yield stream_error_chunk();
+                        break;
                     }
                 }
             }

@@ -32,7 +32,14 @@ pub mod transport;
 
 #[cfg(feature = "mcp")]
 pub use siumai_mcp as mcp;
-#[cfg(feature = "server")]
+#[cfg(any(
+    feature = "server",
+    feature = "server-ui",
+    feature = "server-openai",
+    feature = "server-openai-responses",
+    feature = "server-anthropic",
+    feature = "server-gemini",
+))]
 pub use siumai_server as server;
 
 /// Internal re-exports consumed by `#[siumai::tool]` macro expansion.

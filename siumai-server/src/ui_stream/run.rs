@@ -124,8 +124,8 @@ pub fn project_run_stream_to_ui_chunks(
 }
 
 #[derive(Default)]
-struct UiStep {
-    index: u32,
+pub(super) struct UiStep {
+    pub(super) index: u32,
     tools: BTreeMap<String, StepTool>,
     prepared: Vec<String>,
     tool_input_bytes: usize,
@@ -138,6 +138,7 @@ struct UiStep {
 struct StepTool {
     started: bool,
     published: bool,
+    result_published: bool,
     local_output: bool,
     input_bytes: usize,
     prepared: Option<ToolCall>,
@@ -152,16 +153,36 @@ struct BufferedResult {
 }
 
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
-enum ResultSource {
+pub(super) enum ResultSource {
     Model,
     Response,
     Local,
 }
 
-struct InvalidStep;
+pub(super) struct InvalidStep;
+
+fn push_result_chunks(chunk: UiMessageChunk, chunks: &mut Vec<UiMessageChunk>) {
+    if let UiMessageChunk::ToolOutputDenied { tool_call_id } = &chunk {
+        let approval_id = new_approval_id();
+        chunks.push(approval_request(tool_call_id.clone(), approval_id.clone()));
+        chunks.push(UiMessageChunk::ToolApprovalResponse {
+            approval_id,
+            approved: false,
+            reason: None,
+        });
+    }
+    chunks.push(chunk);
+}
 
 impl UiStep {
-    fn model_chunks(
+    pub(super) fn with_index(index: u32) -> Self {
+        Self {
+            index,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn model_chunks(
         &mut self,
         event: LanguageStreamEvent,
     ) -> Result<Vec<UiMessageChunk>, InvalidStep> {
@@ -281,13 +302,60 @@ impl UiStep {
         Ok(())
     }
 
-    fn publish_call(
+    pub(super) fn observe_refusal(
+        &mut self,
+        id: String,
+        reason: Option<String>,
+    ) -> Result<Vec<UiMessageChunk>, InvalidStep> {
+        self.observe(
+            ObservedPart::Refusal(reason.clone()),
+            reason.as_ref().map_or(0, String::len),
+        )?;
+        Ok(refusal_chunks(id, reason).into())
+    }
+
+    pub(super) fn record_or_publish_result(
+        &mut self,
+        result: ToolResult,
+        source: ResultSource,
+    ) -> Result<Vec<UiMessageChunk>, InvalidStep> {
+        let call_id = result.call_id.clone();
+        self.record_result(result, source)?;
+        let Some(tool) = self.tools.get_mut(&call_id) else {
+            return Ok(Vec::new());
+        };
+        if tool.published
+            && !tool.result_published
+            && let Some(buffered) = tool.result.take()
+        {
+            self.tool_result_bytes -= buffered.bytes;
+            tool.result_published = true;
+            tool.local_output = buffered.source == ResultSource::Local;
+            let mut chunks = Vec::new();
+            push_result_chunks(buffered.chunk, &mut chunks);
+            return Ok(chunks);
+        }
+        Ok(Vec::new())
+    }
+
+    pub(super) fn publish_call(
         &mut self,
         call: ToolCall,
         chunks: &mut Vec<UiMessageChunk>,
     ) -> Result<(), InvalidStep> {
         let tool = self.reserve_call(&call)?;
         if tool.published {
+            if !tool.result_published
+                && let Some(result) = tool.result.take()
+            {
+                if result.name != call.name() {
+                    return Err(InvalidStep);
+                }
+                tool.result_published = true;
+                tool.local_output = result.source == ResultSource::Local;
+                self.tool_result_bytes -= result.bytes;
+                push_result_chunks(result.chunk, chunks);
+            }
             return Ok(());
         }
         let result = tool.result.take();
@@ -303,19 +371,13 @@ impl UiStep {
         tool.local_output = result
             .as_ref()
             .is_some_and(|result| result.source == ResultSource::Local);
+        if result.is_some() {
+            tool.result_published = true;
+        }
         chunks.push(chunk);
         if let Some(result) = result {
             self.tool_result_bytes -= result.bytes;
-            if let UiMessageChunk::ToolOutputDenied { tool_call_id } = &result.chunk {
-                let approval_id = new_approval_id();
-                chunks.push(approval_request(tool_call_id.clone(), approval_id.clone()));
-                chunks.push(UiMessageChunk::ToolApprovalResponse {
-                    approval_id,
-                    approved: false,
-                    reason: None,
-                });
-            }
-            chunks.push(result.chunk);
+            push_result_chunks(result.chunk, chunks);
         }
         Ok(())
     }
@@ -334,7 +396,10 @@ impl UiStep {
         Ok(chunks)
     }
 
-    fn finish(&mut self, record: &StepRecord) -> Result<Vec<UiMessageChunk>, InvalidStep> {
+    pub(super) fn finish(
+        &mut self,
+        record: &StepRecord,
+    ) -> Result<Vec<UiMessageChunk>, InvalidStep> {
         let content = record.response().content();
         // Local outcomes are authoritative for calls executed by the runtime.
         for result in record.tool_results() {

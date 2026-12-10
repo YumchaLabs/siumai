@@ -979,3 +979,66 @@ async fn cancelled_run_projects_one_abort_without_private_reason() {
         ]
     );
 }
+
+#[tokio::test]
+async fn stream_text_ui_projection_flushes_final_response_only_text_and_tool_calls() {
+    let call = ToolCall::local("call-final-only", "lookup", json!({"city":"Oslo"})).unwrap();
+    let step_one = LanguageResponse::completed(
+        vec![ContentPart::ToolCall(call.clone())],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    let step_two = LanguageResponse::completed(
+        vec![ContentPart::text("Final response only answer")],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+
+    // Neither step emits incremental text or tool-call deltas before Terminal::Completed.
+    let model = ScriptedModel::new([vec![Ok(completed(step_one))], vec![Ok(completed(step_two))]]);
+    let tool = Tool::dynamic_with_validator(
+        "lookup",
+        "Look up a city",
+        json!({"type":"object"}),
+        |_| Ok(()),
+        |_, _| async { Ok(ToolOutput::value(json!({"found":true}))) },
+    );
+
+    let stream = stream_text(model)
+        .prompt("Find Oslo")
+        .tool(tool)
+        .await
+        .unwrap();
+    let http = into_ui_message_sse_response(stream);
+    let bytes = http.into_body().collect().await.unwrap().to_bytes();
+    let chunks = decode_body(std::str::from_utf8(&bytes).unwrap());
+
+    assert_eq!(
+        chunks,
+        [
+            json!({"type":"start"}),
+            json!({"type":"start-step"}),
+            json!({
+                "type":"tool-input-available",
+                "toolCallId":"call-final-only",
+                "toolName":"lookup",
+                "input":{"city":"Oslo"},
+                "providerExecuted":false
+            }),
+            json!({
+                "type":"tool-output-available",
+                "toolCallId":"call-final-only",
+                "output":{"found":true}
+            }),
+            json!({"type":"finish-step"}),
+            json!({"type":"start-step"}),
+            json!({"type":"text-start", "id":"step-1-part-0"}),
+            json!({"type":"text-delta", "id":"step-1-part-0", "delta":"Final response only answer"}),
+            json!({"type":"text-end", "id":"step-1-part-0"}),
+            json!({"type":"finish-step"}),
+            json!({"type":"finish", "finishReason":"stop"}),
+        ]
+    );
+}
