@@ -4,11 +4,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use siumai_core::{
     CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
-    ImageLimits, ImageModel, ImageRequest, ImageResponse, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelLookupError, RerankLimits,
-    RerankModel, RerankRequest, RerankResponse, RouteId, SpeechLimits, SpeechModel, SpeechRequest,
-    SpeechResponse, TranscriptionLimits, TranscriptionModel, TranscriptionRequest,
-    TranscriptionResponse,
+    ImageEditModel, ImageEditRequest, ImageLimits, ImageModel, ImageRequest, ImageResponse,
+    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, MaskSemantics, Model,
+    ModelDescriptor, ModelLookupError, RerankLimits, RerankModel, RerankRequest, RerankResponse,
+    RouteId, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, TranscriptionLimits,
+    TranscriptionModel, TranscriptionRequest, TranscriptionResponse, VideoJobId, VideoJobStatus,
+    VideoModel, VideoRequest,
 };
 
 /// Route identity available while one model handle is resolved.
@@ -95,6 +96,13 @@ pub(crate) fn with_image_route(
     Arc::new(RouteImageModel::new(model, context.route.clone()))
 }
 
+pub(crate) fn with_image_edit_route(
+    context: &RegistryModelContext,
+    model: Arc<dyn ImageEditModel>,
+) -> Arc<dyn ImageEditModel> {
+    Arc::new(RouteImageEditModel::new(model, context.route.clone()))
+}
+
 pub(crate) fn with_speech_route(
     context: &RegistryModelContext,
     model: Arc<dyn SpeechModel>,
@@ -107,6 +115,13 @@ pub(crate) fn with_transcription_route(
     model: Arc<dyn TranscriptionModel>,
 ) -> Arc<dyn TranscriptionModel> {
     Arc::new(RouteTranscriptionModel::new(model, context.route.clone()))
+}
+
+pub(crate) fn with_video_route(
+    context: &RegistryModelContext,
+    model: Arc<dyn VideoModel>,
+) -> Arc<dyn VideoModel> {
+    Arc::new(RouteVideoModel::new(model, context.route.clone()))
 }
 
 struct RouteLanguageModel {
@@ -276,3 +291,104 @@ route_model_wrapper!(
     TranscriptionResponse,
     transcribe
 );
+
+struct RouteImageEditModel {
+    inner: Arc<dyn ImageEditModel>,
+    route: RouteId,
+}
+
+impl RouteImageEditModel {
+    fn new(inner: Arc<dyn ImageEditModel>, route: RouteId) -> Self {
+        Self { inner, route }
+    }
+}
+
+impl Model for RouteImageEditModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn route_id(&self) -> Option<&RouteId> {
+        Some(&self.route)
+    }
+}
+
+#[async_trait]
+impl ImageEditModel for RouteImageEditModel {
+    fn limits(&self) -> ImageLimits {
+        self.inner.limits()
+    }
+
+    fn supported_mask_semantics(&self) -> Option<MaskSemantics> {
+        self.inner.supported_mask_semantics()
+    }
+
+    async fn edit_image(
+        &self,
+        request: ImageEditRequest,
+        options: CallOptions,
+    ) -> Result<ImageResponse, Error> {
+        let options = resolve_options(options, &self.route)?;
+        self.inner
+            .edit_image(
+                request,
+                options.with_selected_route_context(self.route.clone()),
+            )
+            .await
+            .map_err(|error| error.with_route(self.route.clone()))
+    }
+}
+
+struct RouteVideoModel {
+    inner: Arc<dyn VideoModel>,
+    route: RouteId,
+}
+
+impl RouteVideoModel {
+    fn new(inner: Arc<dyn VideoModel>, route: RouteId) -> Self {
+        Self { inner, route }
+    }
+}
+
+impl Model for RouteVideoModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn route_id(&self) -> Option<&RouteId> {
+        Some(&self.route)
+    }
+}
+
+#[async_trait]
+impl VideoModel for RouteVideoModel {
+    async fn submit_video(
+        &self,
+        request: VideoRequest,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        let options = resolve_options(options, &self.route)?;
+        self.inner
+            .submit_video(
+                request,
+                options.with_selected_route_context(self.route.clone()),
+            )
+            .await
+            .map_err(|error| error.with_route(self.route.clone()))
+    }
+
+    async fn video_status(
+        &self,
+        job_id: &VideoJobId,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        let options = resolve_options(options, &self.route)?;
+        self.inner
+            .video_status(
+                job_id,
+                options.with_selected_route_context(self.route.clone()),
+            )
+            .await
+            .map_err(|error| error.with_route(self.route.clone()))
+    }
+}

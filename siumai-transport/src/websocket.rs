@@ -1019,7 +1019,7 @@ mod tests {
             }
         });
         let limits = TransportLimits {
-            max_connections: 1,
+            max_idle_connections_per_host: 1,
             max_in_flight_requests: 1,
             max_queued_requests: 1,
             ..TransportLimits::default()

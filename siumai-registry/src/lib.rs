@@ -12,7 +12,7 @@ mod registry;
 mod route;
 
 pub use error::{RegistryBuildError, RegistryResolveError};
-pub use reference::{ModelReference, ModelReferenceError};
+pub use reference::{ModelReference, ModelReferenceError, TryIntoModelReference};
 pub use registry::{Registry, RegistryBuilder, RegistrySnapshot};
 pub use route::RegistryModelContext;
 pub use siumai_core::{ModelFamily, ProviderRegistration, RouteId};

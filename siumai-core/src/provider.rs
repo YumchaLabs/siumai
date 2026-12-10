@@ -698,6 +698,17 @@ impl ProviderRegistration {
             .expect("initial family scope defines the registration provider")
     }
 
+    pub fn from_image_edit(
+        scope: impl Into<Arc<ProviderScope>>,
+        factory: ModelFactory<dyn ImageEditModel>,
+    ) -> Self {
+        let scope = scope.into();
+        let provider_id = scope.provider_id().clone();
+        Self::empty(provider_id)
+            .bind_image_edit(scope, factory)
+            .expect("initial family scope defines the registration provider")
+    }
+
     pub fn from_speech(
         scope: impl Into<Arc<ProviderScope>>,
         factory: ModelFactory<dyn SpeechModel>,
@@ -717,6 +728,17 @@ impl ProviderRegistration {
         let provider_id = scope.provider_id().clone();
         Self::empty(provider_id)
             .bind_transcription(scope, factory)
+            .expect("initial family scope defines the registration provider")
+    }
+
+    pub fn from_video(
+        scope: impl Into<Arc<ProviderScope>>,
+        factory: ModelFactory<dyn VideoModel>,
+    ) -> Self {
+        let scope = scope.into();
+        let provider_id = scope.provider_id().clone();
+        Self::empty(provider_id)
+            .bind_video(scope, factory)
             .expect("initial family scope defines the registration provider")
     }
 

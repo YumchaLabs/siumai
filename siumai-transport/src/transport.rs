@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -265,6 +266,7 @@ impl ProviderTransportBuilder {
                 client,
                 admission: Arc::new(Semaphore::new(admission_capacity)),
                 in_flight: Arc::new(Semaphore::new(maximum_in_flight)),
+                buffered_response_bytes: Arc::new(AtomicUsize::new(0)),
             }),
         })
     }
@@ -315,17 +317,34 @@ impl ProviderTransport {
                 ResponseHeaders::checked(response.headers().clone(), limits).map_err(|error| {
                     response_limit_error(status, response.headers(), Vec::new(), error)
                 })?;
-            if let Some(length) = response.content_length()
-                && length > limits.max_response_bytes as u64
-            {
-                return Err(response_limit_error(
-                    status,
-                    response.headers(),
-                    Vec::new(),
-                    "response Content-Length exceeds the configured limit",
-                ));
+            if let Some(length) = response.content_length() {
+                if length > limits.max_response_bytes as u64 {
+                    return Err(response_limit_error(
+                        status,
+                        response.headers(),
+                        Vec::new(),
+                        "response Content-Length exceeds the configured limit",
+                    ));
+                }
+                let exceeds_aggregate = usize::try_from(length).ok().is_none_or(|len| {
+                    self.inner
+                        .buffered_response_bytes
+                        .load(Ordering::Acquire)
+                        .saturating_add(len)
+                        > limits.max_total_buffered_response_bytes
+                });
+                if exceeds_aggregate {
+                    return Err(response_limit_error(
+                        status,
+                        response.headers(),
+                        Vec::new(),
+                        "aggregate buffered response bytes exceed the configured limit",
+                    ));
+                }
             }
 
+            let mut buffered_guard =
+                BufferedBytesGuard::new(self.inner.buffered_response_bytes.clone());
             let mut body = BytesMut::new();
             let mut stream = response.bytes_stream();
             loop {
@@ -341,6 +360,16 @@ impl ProviderTransport {
                         headers.expose(),
                         bounded_body_prefix(&body, Some(&chunk), limits.max_response_bytes),
                         "response body exceeds the configured limit",
+                    ));
+                }
+                if !buffered_guard
+                    .try_reserve(chunk.len(), limits.max_total_buffered_response_bytes)
+                {
+                    return Err(response_limit_error(
+                        status,
+                        headers.expose(),
+                        Vec::new(),
+                        "aggregate buffered response bytes exceed the configured limit",
                     ));
                 }
                 body.extend_from_slice(&chunk);
@@ -962,6 +991,56 @@ struct TransportInner {
     client: HttpRouteReqwestClient,
     admission: Arc<Semaphore>,
     in_flight: Arc<Semaphore>,
+    buffered_response_bytes: Arc<AtomicUsize>,
+}
+
+struct BufferedBytesGuard {
+    counter: Arc<AtomicUsize>,
+    reserved: usize,
+}
+
+impl BufferedBytesGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        Self {
+            counter,
+            reserved: 0,
+        }
+    }
+
+    fn try_reserve(&mut self, additional: usize, maximum: usize) -> bool {
+        if additional == 0 {
+            return true;
+        }
+        let mut current = self.counter.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(additional) else {
+                return false;
+            };
+            if next > maximum {
+                return false;
+            }
+            match self.counter.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.reserved = self.reserved.saturating_add(additional);
+                    return true;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for BufferedBytesGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.counter.fetch_sub(self.reserved, Ordering::Release);
+        }
+    }
 }
 
 struct GuardedDnsResolver {
@@ -1179,7 +1258,7 @@ fn guarded_client_builder(
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         .http2_max_header_list_size(maximum_header_bytes)
-        .pool_max_idle_per_host(limits.max_connections)
+        .pool_max_idle_per_host(limits.max_idle_connections_per_host)
         .tcp_nodelay(true)
         .user_agent(concat!("siumai-transport/", env!("CARGO_PKG_VERSION")))
 }
@@ -1730,17 +1809,28 @@ fn standard_retry_reason(status: StatusCode) -> Option<RetryReason> {
     }
 }
 
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
-    if let Ok(seconds) = value.parse::<u64>() {
+/// Parse a standard HTTP `Retry-After` header value (delta-seconds or IMF-fixdate / HTTP-date).
+///
+/// Past HTTP-dates normalize to [`Duration::ZERO`]. Malformed or empty values return `None`.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
     }
-    let retry_at = httpdate::parse_http_date(value).ok()?;
+    let retry_at = httpdate::parse_http_date(trimmed).ok()?;
     Some(
         retry_at
             .duration_since(SystemTime::now())
             .unwrap_or_default(),
     )
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after(value)
 }
 
 pub(crate) fn effective_deadline(
@@ -1825,18 +1915,21 @@ mod retry_after_tests {
 
     #[test]
     fn retry_after_accepts_seconds_and_http_dates() {
+        assert_eq!(parse_retry_after(" 3 "), Some(Duration::from_secs(3)));
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("not-a-date"), None);
+
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_static("3"));
         assert_eq!(retry_after(&headers), Some(Duration::from_secs(3)));
 
         let future = SystemTime::now() + Duration::from_secs(30);
-        headers.insert(
-            RETRY_AFTER,
-            HeaderValue::from_str(&httpdate::fmt_http_date(future)).unwrap(),
-        );
+        let formatted = httpdate::fmt_http_date(future);
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(&formatted).unwrap());
         let parsed = retry_after(&headers).unwrap();
         assert!(parsed <= Duration::from_secs(30));
         assert!(parsed >= Duration::from_secs(28));
+        assert!(parse_retry_after(&formatted).unwrap() >= Duration::from_secs(28));
     }
 
     #[test]
@@ -2057,7 +2150,7 @@ mod trusted_connect_tls_tests {
         ))
         .unwrap();
         let limits = TransportLimits {
-            max_connections: 1,
+            max_idle_connections_per_host: 1,
             max_in_flight_requests: 1,
             max_queued_requests: 1,
             ..TransportLimits::default()
@@ -2208,6 +2301,7 @@ mod trusted_connect_tls_tests {
                     limits.max_in_flight_requests + limits.max_queued_requests,
                 )),
                 in_flight: Arc::new(Semaphore::new(limits.max_in_flight_requests)),
+                buffered_response_bytes: Arc::new(AtomicUsize::new(0)),
             }),
         }
     }
@@ -2299,6 +2393,7 @@ mod trusted_connect_tls_tests {
                 client,
                 admission: Arc::new(Semaphore::new(4)),
                 in_flight: Arc::new(Semaphore::new(4)),
+                buffered_response_bytes: Arc::new(AtomicUsize::new(0)),
             }),
         };
 
@@ -2354,6 +2449,7 @@ mod trusted_connect_tls_tests {
                     client,
                     admission: Arc::new(Semaphore::new(4)),
                     in_flight: Arc::new(Semaphore::new(4)),
+                    buffered_response_bytes: Arc::new(AtomicUsize::new(0)),
                 }),
             };
             let error = transport
@@ -2374,13 +2470,13 @@ mod trusted_connect_tls_tests {
         // Both setter orders reject combining custom_client with Direct / strict_direct.
         assert_eq!(
             ProviderHttpTransportSettings::strict_direct()
-                .with_custom_client(raw_client.clone())
+                .with_trusted_client(crate::TrustedHttpClient::new(raw_client.clone()))
                 .unwrap_err(),
             TransportConfigError::CustomClientConflictsWithDirectRoute
         );
         assert_eq!(
             ProviderHttpTransportSettings::default()
-                .with_custom_client(raw_client.clone())
+                .with_trusted_client(crate::TrustedHttpClient::new(raw_client.clone()))
                 .unwrap()
                 .with_route(HttpTransportRoute::Direct)
                 .unwrap_err(),
@@ -2390,7 +2486,7 @@ mod trusted_connect_tls_tests {
             ProviderHttpTransportSettings::strict_direct()
                 .with_tls_config(crate::HttpClientTlsConfig::new())
                 .unwrap()
-                .with_custom_client(raw_client)
+                .with_trusted_client(crate::TrustedHttpClient::new(raw_client))
                 .unwrap_err(),
             TransportConfigError::CustomClientConflictsWithTlsConfig
         );
@@ -2528,5 +2624,132 @@ mod trusted_connect_tls_tests {
             wrong_port.resolve_proxy_for(&ipv6_target),
             Some("http://127.0.0.1:10809")
         );
+    }
+
+    #[tokio::test]
+    async fn aggregate_buffered_response_limit_blocks_concurrent_overflow_and_releases_on_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (first_chunk_sent, first_chunk_ready) = oneshot::channel();
+        let (release_first_tx, release_first_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: send 80 bytes chunked and pause so bytes stay buffered in flight.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&mut s1).await;
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n50\r\n",
+            )
+            .await
+            .unwrap();
+            s1.write_all(&[b'a'; 80]).await.unwrap();
+            s1.write_all(b"\r\n").await.unwrap();
+            let _ = first_chunk_sent.send(());
+
+            // Connection 2: immediately send 50 bytes, exceeding aggregate cap (100 bytes).
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&mut s2).await;
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = s2.write_all(&[b'b'; 50]).await;
+
+            let _ = release_first_rx.await;
+
+            // Connection 3: after cancellation frees the 80 bytes, a 90-byte response succeeds.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&mut s3).await;
+            s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 90\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            s3.write_all(&[b'c'; 90]).await.unwrap();
+        });
+
+        let limits = TransportLimits {
+            max_response_bytes: 100,
+            max_total_buffered_response_bytes: 100,
+            max_idle_connections_per_host: 4,
+            max_in_flight_requests: 4,
+            max_queued_requests: 4,
+            ..TransportLimits::default()
+        };
+        let endpoint =
+            EndpointConfig::local_explicit(format!("http://127.0.0.1:{}/v1", address.port()))
+                .unwrap();
+        let transport = ProviderTransport::builder(endpoint)
+            .with_http_transport_settings(
+                ProviderHttpTransportSettings::strict_direct()
+                    .with_limits(limits)
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+
+        let first_cancel = Cancellation::new();
+        let first_handle = tokio::spawn({
+            let transport = transport.clone();
+            let cancel = first_cancel.clone();
+            async move {
+                transport
+                    .execute(
+                        RequestPlan::new(Method::GET, crate::RequestTarget::new("one").unwrap()),
+                        CallOptions::default().with_cancellation(cancel),
+                    )
+                    .await
+            }
+        });
+        first_chunk_ready.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while transport
+                .inner
+                .buffered_response_bytes
+                .load(Ordering::Acquire)
+                < 80
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first call must reserve 80 buffered bytes");
+
+        let second_error = transport
+            .execute(
+                RequestPlan::new(Method::GET, crate::RequestTarget::new("two").unwrap()),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(second_error.kind(), ErrorKind::ResponseLimit);
+
+        first_cancel.cancel();
+        assert_eq!(
+            first_handle.await.unwrap().unwrap_err().kind(),
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            transport
+                .inner
+                .buffered_response_bytes
+                .load(Ordering::Acquire),
+            0
+        );
+        let _ = release_first_tx.send(());
+
+        let third = transport
+            .execute(
+                RequestPlan::new(Method::GET, crate::RequestTarget::new("three").unwrap()),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(third.body().len(), 90);
+        assert_eq!(
+            transport
+                .inner
+                .buffered_response_bytes
+                .load(Ordering::Acquire),
+            0
+        );
+        server.await.unwrap();
     }
 }

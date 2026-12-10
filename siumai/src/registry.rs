@@ -5,6 +5,7 @@ use std::fmt;
 pub use siumai_registry::{
     ModelReference, ModelReferenceError, ProviderRegistration, Registry, RegistryBuildError,
     RegistryBuilder, RegistryModelContext, RegistryResolveError, RegistrySnapshot, RouteId,
+    TryIntoModelReference,
 };
 
 /// A configured provider that exposes one recommended Registry registration.

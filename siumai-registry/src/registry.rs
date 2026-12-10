@@ -2,15 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use siumai_core::{
-    EmbeddingModel, ImageModel, LanguageModel, ModelId, ProviderRegistration, RerankModel, RouteId,
-    SpeechModel, TranscriptionModel,
+    EmbeddingModel, ImageEditModel, ImageModel, LanguageModel, ModelId, ProviderRegistration,
+    RerankModel, RouteId, SpeechModel, TranscriptionModel, VideoModel,
 };
 
 use crate::route::{
-    RegistryModelContext, contextualize_lookup, with_embedding_route, with_image_route,
-    with_language_route, with_rerank_route, with_speech_route, with_transcription_route,
+    RegistryModelContext, contextualize_lookup, with_embedding_route, with_image_edit_route,
+    with_image_route, with_language_route, with_rerank_route, with_speech_route,
+    with_transcription_route, with_video_route,
 };
-use crate::{ModelReference, RegistryBuildError, RegistryResolveError};
+use crate::{RegistryBuildError, RegistryResolveError, TryIntoModelReference};
 
 /// Immutable route table shared by cheap [`Registry`] handles.
 #[derive(Debug, Clone, Default)]
@@ -76,7 +77,7 @@ impl Registry {
 
     pub fn language_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn LanguageModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -91,7 +92,7 @@ impl Registry {
 
     pub fn embedding_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn EmbeddingModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -106,7 +107,7 @@ impl Registry {
 
     pub fn rerank_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn RerankModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -121,7 +122,7 @@ impl Registry {
 
     pub fn image_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn ImageModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -134,9 +135,24 @@ impl Registry {
         Ok(with_image_route(&context, model))
     }
 
+    pub fn image_edit_model(
+        &self,
+        reference: impl TryIntoModelReference,
+    ) -> Result<Arc<dyn ImageEditModel>, RegistryResolveError> {
+        let (registration, model, context) = self.resolve(reference)?;
+        let model =
+            registration
+                .image_edit_model(model)
+                .map_err(|error| RegistryResolveError::Model {
+                    context: context.clone(),
+                    source: Box::new(contextualize_lookup(error, context.route())),
+                })?;
+        Ok(with_image_edit_route(&context, model))
+    }
+
     pub fn speech_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn SpeechModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -151,7 +167,7 @@ impl Registry {
 
     pub fn transcription_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn TranscriptionModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model = registration.transcription_model(model).map_err(|error| {
@@ -163,11 +179,26 @@ impl Registry {
         Ok(with_transcription_route(&context, model))
     }
 
+    pub fn video_model(
+        &self,
+        reference: impl TryIntoModelReference,
+    ) -> Result<Arc<dyn VideoModel>, RegistryResolveError> {
+        let (registration, model, context) = self.resolve(reference)?;
+        let model =
+            registration
+                .video_model(model)
+                .map_err(|error| RegistryResolveError::Model {
+                    context: context.clone(),
+                    source: Box::new(contextualize_lookup(error, context.route())),
+                })?;
+        Ok(with_video_route(&context, model))
+    }
+
     fn resolve(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<(&ProviderRegistration, ModelId, RegistryModelContext), RegistryResolveError> {
-        let reference = ModelReference::parse(reference)?;
+        let reference = reference.try_into_model_reference()?;
         let (route, model) = reference.into_parts();
         let canonical_route = self
             .snapshot
@@ -1196,5 +1227,118 @@ mod tests {
             let _ = handle.join().unwrap();
         }
         assert_eq!(constructions.load(Ordering::SeqCst), 64);
+    }
+
+    #[test]
+    fn resolves_typed_model_reference_and_new_families() {
+        use siumai_core::{
+            ImageEditModel, ImageEditRequest, MaskSemantics, VideoJobId, VideoJobStatus,
+            VideoModel, VideoRequest,
+        };
+
+        #[derive(Debug)]
+        struct FakeImageEditModel {
+            descriptor: ModelDescriptor,
+        }
+        impl Model for FakeImageEditModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.descriptor
+            }
+        }
+        #[async_trait]
+        impl ImageEditModel for FakeImageEditModel {
+            fn supported_mask_semantics(&self) -> Option<MaskSemantics> {
+                Some(MaskSemantics::TransparentIsEditable)
+            }
+            async fn edit_image(
+                &self,
+                _request: ImageEditRequest,
+                _options: CallOptions,
+            ) -> Result<ImageResponse, Error> {
+                unreachable!("only testing registration and routing")
+            }
+        }
+
+        #[derive(Debug)]
+        struct FakeVideoModel {
+            descriptor: ModelDescriptor,
+        }
+        impl Model for FakeVideoModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.descriptor
+            }
+        }
+        #[async_trait]
+        impl VideoModel for FakeVideoModel {
+            async fn submit_video(
+                &self,
+                _request: VideoRequest,
+                _options: CallOptions,
+            ) -> Result<VideoJobStatus, Error> {
+                unreachable!("only testing registration and routing")
+            }
+            async fn video_status(
+                &self,
+                _job_id: &VideoJobId,
+                _options: CallOptions,
+            ) -> Result<VideoJobStatus, Error> {
+                unreachable!("only testing registration and routing")
+            }
+        }
+
+        let provider = ProviderId::new("openai").unwrap();
+        let image_edit_scope = ProviderScope::new(provider.clone());
+        let video_scope = ProviderScope::new(provider.clone());
+        let edit_provider = provider.clone();
+        let video_provider = provider.clone();
+        let registration = ProviderRegistration::from_image_edit(
+            image_edit_scope,
+            Arc::new(move |model| {
+                Ok(Arc::new(FakeImageEditModel {
+                    descriptor: ModelDescriptor::new(
+                        edit_provider.clone(),
+                        model,
+                        ModelFamily::ImageEdit,
+                    ),
+                }) as Arc<dyn ImageEditModel>)
+            }),
+        )
+        .bind_video(
+            video_scope,
+            Arc::new(move |model| {
+                Ok(Arc::new(FakeVideoModel {
+                    descriptor: ModelDescriptor::new(
+                        video_provider.clone(),
+                        model,
+                        ModelFamily::Video,
+                    ),
+                }) as Arc<dyn VideoModel>)
+            }),
+        )
+        .unwrap();
+
+        let mut builder = Registry::builder();
+        builder.register_named("media", registration).unwrap();
+        let registry = builder.build().unwrap();
+
+        let parsed_edit = crate::ModelReference::parse("media:gpt-image-1.5").unwrap();
+        let edit_by_ref = registry.image_edit_model(&parsed_edit).unwrap();
+        assert_eq!(edit_by_ref.route_id(), Some(&route("media")));
+        assert_eq!(
+            edit_by_ref.supported_mask_semantics(),
+            Some(MaskSemantics::TransparentIsEditable)
+        );
+        let edit_by_owned = registry.image_edit_model(parsed_edit).unwrap();
+        assert_eq!(edit_by_owned.model_id().as_str(), "gpt-image-1.5");
+
+        let video = registry.video_model("media:veo-3.1".to_owned()).unwrap();
+        assert_eq!(video.route_id(), Some(&route("media")));
+        assert_eq!(video.model_id().as_str(), "veo-3.1");
+
+        let Err(resolve_err) = registry.video_model("missing:model") else {
+            panic!("expected missing route resolution error");
+        };
+        let err: Error = resolve_err.into();
+        assert_eq!(err.kind(), ErrorKind::Configuration);
     }
 }

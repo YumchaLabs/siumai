@@ -3,6 +3,7 @@
 use crate::TransportConfigError;
 
 const MAX_BODY_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_TOTAL_BUFFERED_RESPONSE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_HEADER_COUNT: usize = 1_024;
 const MAX_HEADER_VALUE_BYTES: usize = 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -11,7 +12,7 @@ const MAX_EVENTS_PER_STREAM: usize = 10_000_000;
 const MAX_MULTIPART_PARTS: usize = 1_024;
 const MAX_REDIRECTS: usize = 32;
 const MAX_QUEUED_REQUESTS: usize = 100_000;
-const MAX_CONNECTIONS: usize = 10_000;
+const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 10_000;
 const MAX_IN_FLIGHT_REQUESTS: usize = 10_000;
 
 /// Hard limits for one configured provider transport.
@@ -19,6 +20,8 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 10_000;
 pub struct TransportLimits {
     pub max_request_bytes: usize,
     pub max_response_bytes: usize,
+    /// Aggregate in-flight buffered response byte budget across concurrent `execute` calls.
+    pub max_total_buffered_response_bytes: usize,
     pub max_header_count: usize,
     pub max_header_value_bytes: usize,
     pub max_frame_bytes: usize,
@@ -27,7 +30,8 @@ pub struct TransportLimits {
     pub max_multipart_parts: usize,
     pub max_redirects: usize,
     pub max_queued_requests: usize,
-    pub max_connections: usize,
+    /// Maximum idle pooled connections retained per host by the HTTP client.
+    pub max_idle_connections_per_host: usize,
     pub max_in_flight_requests: usize,
 }
 
@@ -36,6 +40,7 @@ impl Default for TransportLimits {
         Self {
             max_request_bytes: 64 * 1024 * 1024,
             max_response_bytes: 128 * 1024 * 1024,
+            max_total_buffered_response_bytes: 512 * 1024 * 1024,
             max_header_count: 128,
             max_header_value_bytes: 16 * 1024,
             max_frame_bytes: 2 * 1024 * 1024,
@@ -44,7 +49,7 @@ impl Default for TransportLimits {
             max_multipart_parts: 64,
             max_redirects: 4,
             max_queued_requests: 256,
-            max_connections: 64,
+            max_idle_connections_per_host: 64,
             max_in_flight_requests: 64,
         }
     }
@@ -59,6 +64,11 @@ impl TransportLimits {
                 "max_response_bytes",
                 self.max_response_bytes,
                 MAX_BODY_BYTES,
+            ),
+            (
+                "max_total_buffered_response_bytes",
+                self.max_total_buffered_response_bytes,
+                MAX_TOTAL_BUFFERED_RESPONSE_BYTES,
             ),
             ("max_header_count", self.max_header_count, MAX_HEADER_COUNT),
             (
@@ -83,7 +93,11 @@ impl TransportLimits {
                 self.max_queued_requests,
                 MAX_QUEUED_REQUESTS,
             ),
-            ("max_connections", self.max_connections, MAX_CONNECTIONS),
+            (
+                "max_idle_connections_per_host",
+                self.max_idle_connections_per_host,
+                MAX_IDLE_CONNECTIONS_PER_HOST,
+            ),
             (
                 "max_in_flight_requests",
                 self.max_in_flight_requests,
@@ -103,7 +117,10 @@ impl TransportLimits {
                 maximum: MAX_REDIRECTS,
             });
         }
-        if self.max_in_flight_requests > self.max_connections {
+        if self.max_total_buffered_response_bytes < self.max_response_bytes {
+            return Err(TransportConfigError::TotalBufferedBytesBelowResponseLimit);
+        }
+        if self.max_in_flight_requests > self.max_idle_connections_per_host {
             return Err(TransportConfigError::InFlightExceedsConnections);
         }
         let admission_capacity = self
@@ -161,7 +178,7 @@ mod tests {
     fn excessive_semaphore_capacity_is_rejected_without_panicking() {
         let limits = TransportLimits {
             max_queued_requests: usize::MAX,
-            max_connections: usize::MAX,
+            max_idle_connections_per_host: usize::MAX,
             max_in_flight_requests: usize::MAX,
             ..TransportLimits::default()
         };
@@ -192,6 +209,19 @@ mod tests {
                 name: "max_redirects",
                 maximum: MAX_REDIRECTS,
             })
+        );
+    }
+
+    #[test]
+    fn aggregate_buffered_limit_below_single_response_limit_is_rejected() {
+        let limits = TransportLimits {
+            max_response_bytes: 1024,
+            max_total_buffered_response_bytes: 512,
+            ..TransportLimits::default()
+        };
+        assert_eq!(
+            limits.validate(),
+            Err(TransportConfigError::TotalBufferedBytesBelowResponseLimit)
         );
     }
 }

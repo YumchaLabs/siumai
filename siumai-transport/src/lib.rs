@@ -47,11 +47,11 @@ pub use resource::{
     DownloadedResource, ResourceDownloadOptions, ResourceDownloader, ResourceDownloaderBuilder,
     ResourceProvenance, ResourceUrl, ResourceUrlError,
 };
-pub use settings::{HttpClientTlsConfig, ProviderHttpTransportSettings};
+pub use settings::{HttpClientTlsConfig, ProviderHttpTransportSettings, TrustedHttpClient};
 pub use transport::{
     AttemptLoopOutcome, ProviderTransport, ProviderTransportBuilder, ResponseHeaders,
     RetryClassifier, RetryLimit, RetryReason, TransportByteStream, TransportCallId, TransportEvent,
-    TransportObserver, TransportResponse, TransportStreamResponse,
+    TransportObserver, TransportResponse, TransportStreamResponse, parse_retry_after,
 };
 #[cfg(feature = "websocket")]
 pub use websocket::{
