@@ -26,7 +26,7 @@ body:
         - File: README.md, line 123
         - Section: "Getting Started"
         - URL: https://docs.rs/siumai
-        - Example: examples/01_getting_started/quick_start.rs
+        - Example: siumai/examples/quickstart.rs
     validations:
       required: true
 

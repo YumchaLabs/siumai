@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -142,11 +142,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         max_attempts = positive_env_int("RELEASE_PLZ_MAX_ATTEMPTS", 10)
         minimum_sleep = positive_env_int("RELEASE_PLZ_MIN_SLEEP_SECONDS", 60)
+        max_total_wait = positive_env_int("RELEASE_PLZ_MAX_TOTAL_WAIT_SECONDS", 1800)
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
 
     operation = "release-plz release --dry-run" if args.dry_run else "release-plz release"
+    waited_seconds = 0
     for attempt in range(1, max_attempts + 1):
         print(f"::group::{operation} attempt {attempt}/{max_attempts}")
         status, output = run_release(github_token, dry_run=args.dry_run)
@@ -161,13 +163,21 @@ def main(argv: list[str] | None = None) -> int:
         if attempt == max_attempts:
             break
 
-        delay = retry_delay_seconds(
-            output,
-            datetime.now(timezone.utc),
-            minimum_sleep,
-        )
+        now = datetime.now(timezone.utc)
+        delay = retry_delay_seconds(output, now, minimum_sleep)
+        remaining_wait = max_total_wait - waited_seconds
+        if delay > remaining_wait:
+            earliest = (now + timedelta(seconds=delay)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            print(
+                f"Hit crates.io rate limit (429), but required wait ({delay}s) exceeds "
+                f"remaining retry wait budget ({remaining_wait}s). "
+                f"Re-dispatch after {earliest}.",
+                file=sys.stderr,
+            )
+            return 1
         print(f"Hit crates.io rate limit (429). Sleeping {delay}s before retry.")
         time.sleep(delay)
+        waited_seconds += delay
 
     print(
         f"{operation} kept hitting crates.io 429 after {max_attempts} attempts.",

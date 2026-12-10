@@ -12,15 +12,16 @@ python3 -B -m unittest discover -s scripts/tests -p "test_*.py"
 python3 -B scripts/test-workspace.py fast --runner nextest
 python3 -B scripts/test-workspace.py flagship --runner nextest
 python3 -B scripts/test-workspace.py full --runner nextest
-cargo clippy --locked --workspace --all-targets --all-features -j 1 -- -D warnings
-cargo check --locked -p siumai --no-default-features --lib -j 1
-cargo check --locked -p siumai --no-default-features --features registry --lib -j 1
-cargo check --locked -p siumai --no-default-features --features all-providers --lib -j 1
-cargo check --locked -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib -j 1
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo check --locked -p siumai --no-default-features --lib
+cargo check --locked -p siumai --no-default-features --features registry --lib
+cargo check --locked -p siumai --no-default-features --features all-providers --lib
+cargo check --locked -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib
 python3 -B scripts/test-workspace.py examples
-cargo nextest run --locked -p siumai --no-default-features --features openai,anthropic,registry --test facade_v2_contract --test-threads 1
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps -j 1
-cargo test --locked --doc --workspace --all-features -j 1
+cargo nextest run --locked -p siumai --no-default-features --features openai,anthropic,registry --test facade_v2_contract
+# Set RUSTDOCFLAGS="-D warnings" in your shell environment, then run:
+cargo doc --locked --workspace --all-features --no-deps
+cargo test --locked --doc --workspace --all-features
 python3 -B scripts/check_package_file_list.py
 ```
 
@@ -54,7 +55,7 @@ or infer publication order; Cargo and release-plz remain the authorities. For a 
 candidate, add `--allow-dirty` to the checker command; this changes only Cargo's local cleanliness
 check and never authorizes publishing.
 
-Run `cargo package --workspace --locked --allow-dirty -j 1` as the local package dry run where
+Run `cargo package --workspace --locked --allow-dirty` as the local package dry run where
 crates.io dependency resolution permits it. New unpublished workspace dependencies can make this
 command fail even when package contents and the workspace graph are correct; record that bootstrap
 limitation separately and use the manual release-plz dry-run to exercise the maintained
@@ -90,8 +91,8 @@ canonical rename or ownership move that lacks any item above.
 
 ### Publishing to crates.io
 
-- **GitHub OIDC Trusted Publishing** (default): all 16 workspace crates are configured on crates.io to trust `YumchaLabs/siumai` workflow `release-plz.yml`. The `release-plz-release` job requests `id-token: write` and lets `release-plz` exchange the GitHub OIDC token for short-lived publish tokens automatically—no long-lived `CARGO_REGISTRY_TOKEN` secret is required.
-- **Bootstrap note for future net-new crates**: crates.io requires a crate to exist before Trusted Publishing can be attached. If a future workspace change introduces a brand-new crate, publish its initial version with a crates.io API token first and register Trusted Publishing (`YumchaLabs/siumai`, `release-plz.yml`) for that crate before the next OIDC release.
+- **GitHub OIDC Trusted Publishing** (default): all 19 workspace crates (derived from root `Cargo.toml`) are configured on crates.io to trust `YumchaLabs/siumai` workflow `release-plz.yml`. The `release-plz-release` job requests `id-token: write` and lets `release-plz` exchange the GitHub OIDC token for short-lived publish tokens automatically—no long-lived `CARGO_REGISTRY_TOKEN` secret is required.
+- **Bootstrap note for future net-new crates**: crates.io requires a crate to exist before Trusted Publishing can be attached. If a workspace change introduces a brand-new crate, publish its initial version with a crates.io API token first and register Trusted Publishing (`YumchaLabs/siumai`, `release-plz.yml`) for that crate before running the OIDC release workflow.
 
 ### Creating PRs / tags / GitHub Releases
 
@@ -123,8 +124,10 @@ rerunning or wrapping the command. Do not pre-create, move, or delete release ta
 workaround.
 
 The manual job therefore runs only from `refs/heads/main`, verifies that the checkout still equals
-the current remote `main` commit, and rejects any pre-existing tag for the workspace version before
-installing release tooling or using publish credentials. Partially published crates can converge on
+the current remote `main` commit, confirms that a completed successful `CI` workflow run exists for
+that exact commit (for real publishes), and rejects any pre-existing tag (failing closed on non-404
+API errors) for the workspace version before installing release tooling or using publish
+credentials. Partially published crates can converge on
 a later run while that tag is absent. A tag-only state is intentionally a visible manual stop, not
 an automated recovery path.
 
@@ -170,7 +173,8 @@ This maps to `cargo publish --dry-run`. It does **not** upload any crates or cre
 If the workspace contains crates that are not yet present on crates.io (e.g. new crates introduced by a workspace split),
 `--dry-run` can fail because Cargo still needs to resolve workspace dependencies from crates.io.
 
-In that bootstrap scenario, run the release with `dry_run = false` to publish the dependency crates first.
+In that bootstrap scenario, follow the API-token first-publish and Trusted Publishing registration
+note above for each brand-new crate before running the OIDC release workflow with `dry_run = false`.
 
 Note: the workflow passes the `dry_run` input to the action only when it is explicitly set to `true`,
 to avoid accidentally enabling dry-run due to string input handling.

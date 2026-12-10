@@ -66,7 +66,7 @@ these settings in order.
    fallback `GOOGLE_CLOUD_PROJECT`.
 3. `GOOGLE_VERTEX_LOCATION` falls back to `GOOGLE_CLOUD_LOCATION`, then to `global`.
 
-`vertex_gemini`, `vertex_gemini_embedding`, and `vertex_gemini_image` share a retryable,
+`vertex_gemini`, `vertex_gemini::embedding`, `vertex_gemini::image`, and `vertex_gemini::video` share a retryable,
 process-wide provider slot. The slot retains the endpoint, mode, and client after successful
 initialization. Standard environment configuration validates the initial token and reads the
 current `GOOGLE_VERTEX_ACCESS_TOKEN` at each request's authentication step, including calls
@@ -82,18 +82,20 @@ use siumai::{generate_text, vertex_gemini};
 # async fn ask() -> Result<(), siumai::Error> {
 let reply = generate_text(vertex_gemini("gemini-4-hydrogen"))
     .prompt("Explain how a redwood grows.")
-    .await?;
-println!("{}", reply.text());
+    .await?
+    .into_completed()?;
+println!("{}", reply.text);
 # Ok(())
 # }
 ```
 
-Use `embed_text(vertex_gemini_embedding(model), text)`
-for a single text embedding and `generate_image(vertex_gemini_image(model)).prompt(text)` for a
-compatible Imagen `predict` deployment. `VertexGeminiGenerateContentOptions` supplies typed
+Use `embed_text(vertex_gemini::embedding(model), text)`
+for a single text embedding, `generate_image(vertex_gemini::image(model)).prompt(text)` for a
+compatible Imagen `predict` deployment, and `start_video(vertex_gemini::video(model))` for
+Veo video generation. `VertexGeminiGenerateContentOptions` supplies typed
 `top_k`, thinking, hosted tools, safety settings, media resolution, and cached-content references
-for Generate Content. Standard mode registers all three families through `provider.registration()`.
-Express registers language.
+for Generate Content. Standard mode registers Language, Embedding, Image, and Video through
+`provider.registration()`. Express registers language.
 
 ## Model advisories
 

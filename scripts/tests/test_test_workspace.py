@@ -54,6 +54,7 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
                     "nextest",
                     "run",
                     "--no-fail-fast",
+                    "--all-features",
                     "-p",
                     "siumai-compat-core",
                     "-p",
@@ -91,6 +92,7 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
         self.assertEqual(cargo[:4], ["cargo", "test", "--lib", "--tests"])
         self.assertNotIn("-j", cargo)
         self.assertIn("--no-fail-fast", cargo)
+        self.assertIn("--all-features", cargo)
         self.assertNotIn("--test-threads=1", cargo)
         self.assertEqual(
             [cargo[index + 1] for index, value in enumerate(cargo) if value == "-p"],
@@ -128,6 +130,15 @@ class WorkspaceTestRunnerTests(unittest.TestCase):
         self.assertIn("--workspace", cargo_test)
         self.assertIn("--all-features", cargo_test)
         self.assertNotIn("--test-threads=1", cargo_test)
+
+        with_docs = WORKSPACE.commands_for(
+            SimpleNamespace(suite="full", with_doctests=True), "cargo-test"
+        )
+        self.assertEqual(len(with_docs), 2)
+        self.assertEqual(
+            with_docs[1],
+            ["cargo", "test", "--doc", "--workspace", "--all-features", "--no-fail-fast"],
+        )
 
     def test_facade_examples_use_only_the_features_declared_by_cargo(self) -> None:
         metadata = {

@@ -53,6 +53,11 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--with-doctests",
+        action="store_true",
+        help="also run `cargo test --doc` after the selected unit and integration test suite",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print test or check commands without executing them",
@@ -77,14 +82,21 @@ def resolve_runner(requested: str) -> str:
     return requested
 
 
-def package_test_command(runner: str, packages: tuple[str, ...]) -> list[str]:
+def package_test_command(
+    runner: str,
+    packages: tuple[str, ...],
+    *,
+    all_features: bool = False,
+) -> list[str]:
     package_args = [argument for package in packages for argument in ("-p", package)]
+    feature_args = ["--all-features"] if all_features else []
     if runner == "nextest":
         return [
             "cargo",
             "nextest",
             "run",
             "--no-fail-fast",
+            *feature_args,
             *package_args,
         ]
     return [
@@ -93,8 +105,19 @@ def package_test_command(runner: str, packages: tuple[str, ...]) -> list[str]:
         "--lib",
         "--tests",
         "--no-fail-fast",
+        *feature_args,
         *package_args,
     ]
+
+
+def package_doctest_command(
+    packages: tuple[str, ...],
+    *,
+    all_features: bool = False,
+) -> list[str]:
+    package_args = [argument for package in packages for argument in ("-p", package)]
+    feature_args = ["--all-features"] if all_features else []
+    return ["cargo", "test", "--doc", "--no-fail-fast", *feature_args, *package_args]
 
 
 def workspace_test_command(runner: str) -> list[str]:
@@ -121,13 +144,23 @@ def workspace_test_command(runner: str) -> list[str]:
 
 
 def commands_for(args: argparse.Namespace, runner: str) -> list[list[str]]:
+    include_doctests = getattr(args, "with_doctests", False)
     if args.suite == "fast":
-        return [package_test_command(runner, FAST_PACKAGES)]
+        commands = [package_test_command(runner, FAST_PACKAGES)]
+        if include_doctests:
+            commands.append(package_doctest_command(FAST_PACKAGES))
+        return commands
 
     if args.suite == "flagship":
-        return [package_test_command(runner, FLAGSHIP_PACKAGES)]
+        commands = [package_test_command(runner, FLAGSHIP_PACKAGES, all_features=True)]
+        if include_doctests:
+            commands.append(package_doctest_command(FLAGSHIP_PACKAGES, all_features=True))
+        return commands
 
-    return [workspace_test_command(runner)]
+    commands = [workspace_test_command(runner)]
+    if include_doctests:
+        commands.append(["cargo", "test", "--doc", "--workspace", "--all-features", "--no-fail-fast"])
+    return commands
 
 
 def facade_example_commands() -> list[list[str]]:

@@ -25,6 +25,7 @@ python3 scripts/test-workspace.py full
 Useful options:
 
 - `--runner auto|nextest|cargo-test` selects the Rust test runner (`cargo-test` runs `--lib --tests` in parallel in-process, which is significantly faster on Windows local loops; `nextest` runs each test in its own process).
+- `--with-doctests` appends `cargo test --doc` after the selected unit and integration test suite.
 - `--dry-run` prints the exact commands without executing them.
 
 Provider work should use the owning package directly, for example:
@@ -74,7 +75,7 @@ cargo check -p siumai --no-default-features --features openai,ollama,registry --
 cargo check -p siumai --no-default-features --features openai,server --example axum_ui_stream
 cargo check -p siumai --no-default-features --features openai,runtime --example multimodal_and_embeddings
 cargo test -p siumai --doc --all-features
-cargo metadata --format-version 1 --locked > /dev/null
+cargo metadata --format-version 1 --locked --no-deps
 cargo doc -p siumai-provider-openai --all-features --no-deps
 python3 -B scripts/check_package_file_list.py
 ```

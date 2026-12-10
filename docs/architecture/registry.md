@@ -20,8 +20,8 @@ protocol to the whole provider or making mutable model advice part of execution.
 A registration contains at most one binding per family. Providers with multiple API modes for the
 same family expose mode-specific registrations; the facade's `ProviderRegistrationSource` selects
 only the provider's documented ergonomic default, and the host may register alternate modes under
-separate route IDs. A Vertex Gemini Standard registration supplies language, embedding, and
-image bindings. An Express registration supplies language. Both can be registered with
+separate route IDs. A Vertex Gemini Standard registration supplies language, embedding,
+image, and video bindings. An Express registration supplies language. Both can be registered with
 `RegistryBuilderExt::register_provider`. See the
 [Vertex Gemini guide](../providers/google-vertex-gemini.md#families-and-support-evidence).
 

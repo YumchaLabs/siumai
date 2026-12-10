@@ -53,7 +53,7 @@ async fn main() -> Result<(), Error> {
         }
     }
     if let RunOutcome::Completed(reply) = stream.finish().await? {
-        println!("\nUsage: {:?}", reply.total_usage);
+        println!("\nUsage: {:?}", reply.total_usage());
     }
     Ok(())
 }

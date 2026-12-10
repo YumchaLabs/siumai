@@ -2,12 +2,11 @@
 
 - Provider identity: `cohere`
 - Technical platform: `public-api`
-- Portable families: Language, Embedding, and Rerank
-- Provider-native surface: model-less v2 audio transcription
+- Portable families: Language, Embedding, Rerank, and Transcription
 - Protocol: `cohere-native`
-- API modes: `v2-chat` for Language and `v2` for Embedding and Rerank
+- API modes: `v2-chat` for Language and `v2` for Embedding, Rerank, and Transcription
 - Chat, embedding, and rerank evidence verified: 2026-12-07
-- Owning crate: `siumai-providers-compat` (feature `cohere`, facade feature `cohere`)
+- Owning crate: `siumai-provider-cohere` (facade feature `cohere`)
 
 Known model constants and the provider profile catalog are dated ergonomic hints, not execution
 allowlists. Private, proxied, and future model identifiers remain valid when their requests can be
@@ -16,11 +15,12 @@ encoded by the v2 wire contract.
 ## v2 Chat
 
 Use `CohereProvider::language(model)` for buffered generation and SSE streaming through
-`POST /v2/chat`. The configured provider's registration includes Language, Embedding, and Rerank.
+`POST /v2/chat`. The configured provider's registration includes Language, Embedding, Rerank, and
+Transcription.
 Current Chat model hints include `command-a-plus-05-2026` and `command-a-03-2025`.
 [Model advisories](model-advisories.md)
 
-Bind `CohereChatOptions` from `siumai_providers_compat::cohere::provider_options` with
+Bind `CohereChatOptions` from `siumai_provider_cohere::provider_options` with
 `CallOptions::with_provider_options_for`. The codec supports function tools and tool results,
 thinking with an optional token budget, document grounding, and JSON object output with an
 optional object schema. Calls that supply tools or documents must omit `response_format` and

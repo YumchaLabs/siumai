@@ -25,9 +25,9 @@ workspace suite covers every retained package before release.
 Run the facade contract with no default features, one provider feature, or all features:
 
 ```text
-cargo nextest run -p siumai --no-default-features --test facade_v2_contract --test-threads 1
-cargo nextest run -p siumai --no-default-features --features openai --test facade_v2_contract --test-threads 1
-cargo nextest run -p siumai --all-features --test facade_v2_contract --test-threads 1
+cargo nextest run -p siumai --no-default-features --test facade_v2_contract
+cargo nextest run -p siumai --no-default-features --features openai --test facade_v2_contract
+cargo nextest run -p siumai --all-features --test facade_v2_contract
 ```
 
 The multimodal example's argument tests are offline and do not invoke its `main` or read media

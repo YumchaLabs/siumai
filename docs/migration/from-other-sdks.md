@@ -130,10 +130,12 @@ If you use `async-openai` for OpenAI endpoints, Siumai offers both:
 
 ## Opt-in live verification
 
-Default workspace tests are deterministic and offline. To smoke-test live credentials and
-cross-protocol streaming against your configured environment variables (`OPENAI_API_KEY`,
-`GEMINI_API_KEY` / `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`):
+Default workspace tests are deterministic and offline. The opt-in `live_smoke` suite exercises
+live credentials for every provider whose API key is set in the environment (`OPENAI_API_KEY`,
+`GEMINI_API_KEY` / `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `XAI_API_KEY`,
+`GROQ_API_KEY`, `MOONSHOT_API_KEY`, `ELEVENLABS_API_KEY`). To run only one provider's billable
+smoke test, pass a nextest filter (or omit the filter to run every configured provider):
 
 ```sh
-cargo nextest run -p siumai --test live_smoke --all-features --run-ignored only --no-capture
+cargo nextest run -p siumai --test live_smoke --all-features --run-ignored only -E 'test(openai)' --no-capture
 ```

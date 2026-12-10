@@ -28,6 +28,9 @@ FORBIDDEN_COMPONENTS = frozenset(
         ".vs",
         ".vscode",
         ".zed",
+        "credentials",
+        "live-canary",
+        "live_canary",
         "repo-ref",
         "target",
     }
