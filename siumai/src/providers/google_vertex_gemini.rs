@@ -6,6 +6,8 @@ crate::selectors::vendor_selectors! {
     embedding: EmbeddingSelector,
     /// Select a Google Vertex AI Imagen model using the shared Vertex Gemini provider.
     image: ImageSelector,
+    /// Select a Google Vertex AI Veo video generation model using the shared Vertex Gemini provider.
+    video: VideoSelector,
 }
 
 pub use siumai_provider_gemini::vertex::{
@@ -18,7 +20,7 @@ pub use siumai_provider_gemini::vertex::{
     VertexGeminiConfigError, VertexGeminiCredential, VertexGeminiCredentialError,
     VertexGeminiEmbeddingModel, VertexGeminiEndpointError, VertexGeminiGenerateContentOptions,
     VertexGeminiImageModel, VertexGeminiLanguageModel, VertexGeminiProfileError,
-    VertexGeminiProvider, VertexGeminiProviderBuilder, VertexGeminiTokenSource,
+    VertexGeminiProvider, VertexGeminiProviderBuilder, VertexGeminiTokenSource, VertexVeoOptions,
 };
 
 /// Model identifiers from the Vertex Gemini language catalog.
@@ -36,6 +38,6 @@ pub mod options {
         GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
         GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
         GeminiGenerateContentSearchTypes, GeminiGenerateContentThinking,
-        GeminiGenerateContentThinkingLevel, VertexGeminiGenerateContentOptions,
+        GeminiGenerateContentThinkingLevel, VertexGeminiGenerateContentOptions, VertexVeoOptions,
     };
 }

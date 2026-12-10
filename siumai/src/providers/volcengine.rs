@@ -4,6 +4,8 @@ crate::selectors::vendor_selectors! {
     VOLCENGINE_SLOT;
     /// Select a Volcengine ARK image model using `ARK_API_KEY`.
     image: ImageSelector,
+    /// Select a Volcengine ARK video generation model using `ARK_API_KEY`.
+    video: VideoSelector,
 }
 
 pub use siumai_providers_compat::volcengine::{

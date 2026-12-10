@@ -16,6 +16,8 @@ crate::selectors::vendor_selectors! {
     /// STS credentials, configure a dynamic [`BedrockCredentialSource`](crate::providers::aws_bedrock::BedrockCredentialSource)
     /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
     image: ImageSelector,
+    /// Select an Amazon Bedrock image editing model using the shared Bedrock provider.
+    image_edit: ImageEditSelector,
     /// Select an Amazon Bedrock Agent Runtime reranker using the shared Bedrock provider.
     ///
     /// Set `AWS_REGION` or `AWS_DEFAULT_REGION` and supply AWS SigV4 keys. A Bedrock bearer
@@ -32,10 +34,11 @@ pub use siumai_provider_bedrock::{
     BedrockEmbeddingDialect, BedrockEmbeddingInputType, BedrockEmbeddingModel,
     BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
     BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
-    BedrockImageModel, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle,
-    BedrockLanguageModel, BedrockPerformanceLatency, BedrockProvider, BedrockProviderBuilder,
-    BedrockReasoningConfig, BedrockReasoningEffort, BedrockRerankModel, BedrockRerankOptions,
-    BedrockRerankPage, BedrockServiceTier, BedrockSigV4Credentials, BedrockToolResultContent,
+    BedrockImageEditModel, BedrockImageEditOptions, BedrockImageModel, BedrockImageOptions,
+    BedrockImageQuality, BedrockImageStyle, BedrockLanguageModel, BedrockOutpaintingMode,
+    BedrockPerformanceLatency, BedrockProvider, BedrockProviderBuilder, BedrockReasoningConfig,
+    BedrockReasoningEffort, BedrockRerankModel, BedrockRerankOptions, BedrockRerankPage,
+    BedrockServiceTier, BedrockSigV4Credentials, BedrockToolResultContent,
 };
 
 pub mod models {
@@ -47,8 +50,9 @@ pub mod options {
         BedrockConverseOptions, BedrockEmbeddingDialect, BedrockEmbeddingInputType,
         BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
         BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
-        BedrockImageOptions, BedrockImageQuality, BedrockImageStyle, BedrockPerformanceLatency,
-        BedrockReasoningConfig, BedrockReasoningEffort, BedrockRerankOptions, BedrockServiceTier,
+        BedrockImageEditOptions, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle,
+        BedrockOutpaintingMode, BedrockPerformanceLatency, BedrockReasoningConfig,
+        BedrockReasoningEffort, BedrockRerankOptions, BedrockServiceTier,
     };
 }
 

@@ -6,6 +6,8 @@ crate::selectors::vendor_selectors! {
     embedding: EmbeddingSelector,
     /// Select an OpenAI image model using the shared OpenAI provider.
     image: ImageSelector,
+    /// Select an OpenAI image editing model using the shared OpenAI provider.
+    image_edit: ImageEditSelector,
     /// Select an OpenAI speech model using the shared OpenAI provider.
     speech: SpeechSelector,
     /// Select an OpenAI transcription model using the shared OpenAI provider.
@@ -60,8 +62,9 @@ pub mod images {
         GPT_IMAGE_1_5_2025_12_16, GPT_IMAGE_1_MINI, GPT_IMAGE_2, GPT_IMAGE_2_5_FLARE,
         GPT_IMAGE_2_5_FLARE_2026_09_08, GPT_IMAGE_2_5_SUNBURST, GPT_IMAGE_2_5_SUNBURST_2026_09_08,
         GPT_IMAGE_2_6_FLARE, GPT_IMAGE_2_6_SUNBURST, GPT_IMAGE_2_2026_04_21, OpenAiImageBackground,
-        OpenAiImageComplexity, OpenAiImageGenerationQuality, OpenAiImageModel,
-        OpenAiImageModeration, OpenAiImageOptions, OpenAiImageOutputFormat,
+        OpenAiImageComplexity, OpenAiImageEditModel, OpenAiImageEditOptions,
+        OpenAiImageEditQuality, OpenAiImageGenerationQuality, OpenAiImageInputFidelity,
+        OpenAiImageModel, OpenAiImageModeration, OpenAiImageOptions, OpenAiImageOutputFormat,
         OpenAiImageResponseFormat, OpenAiImageStyle, OpenAiImageSvgOptions,
         OpenAiImageSvgReasoning,
     };

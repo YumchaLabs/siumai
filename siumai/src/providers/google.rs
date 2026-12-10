@@ -8,6 +8,8 @@ crate::selectors::vendor_selectors! {
     image: ImageSelector,
     /// Select a Google Gemini speech model using the shared Gemini provider.
     speech: SpeechSelector,
+    /// Select a Google Veo video generation model using the shared Gemini provider.
+    video: VideoSelector,
 }
 
 pub use siumai_provider_gemini::{
@@ -27,13 +29,14 @@ pub use siumai_provider_gemini::{
     GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
     GeminiGenerateContentSearchTypes, GeminiGenerateContentServiceTier,
     GeminiGenerateContentThinking, GeminiGenerateContentThinkingLevel, GeminiGeneratedVideo,
-    GeminiGeneratedVideoUri, GeminiImageModel, GeminiLanguageModel, GeminiMultimodalEmbeddingModel,
-    GeminiMultimodalEmbeddingRequest, GeminiMultimodalEmbeddingResponse, GeminiProfile,
-    GeminiProfileError, GeminiProvider, GeminiProviderBuilder, GeminiSpeechModel,
-    GeminiSpeechOptions, GeminiSpeechStyle, GeminiVeo, GeminiVeoAspectRatio, GeminiVeoConfig,
-    GeminiVeoFailure, GeminiVeoImage, GeminiVeoOperation, GeminiVeoOperationMetadata,
-    GeminiVeoOperationRef, GeminiVeoOperationState, GeminiVeoPersonGeneration, GeminiVeoRequest,
-    GeminiVeoResolution, GeminiVeoResult, GeminiVeoSource,
+    GeminiGeneratedVideoUri, GeminiImageBackground, GeminiImageModel, GeminiInteractionStatus,
+    GeminiLanguageModel, GeminiMultimodalEmbeddingModel, GeminiMultimodalEmbeddingRequest,
+    GeminiMultimodalEmbeddingResponse, GeminiProfile, GeminiProfileError, GeminiProvider,
+    GeminiProviderBuilder, GeminiSpeechModel, GeminiSpeechOptions, GeminiSpeechStyle, GeminiVeo,
+    GeminiVeoAspectRatio, GeminiVeoConfig, GeminiVeoFailure, GeminiVeoImage, GeminiVeoOperation,
+    GeminiVeoOperationMetadata, GeminiVeoOperationRef, GeminiVeoOperationState,
+    GeminiVeoPersonGeneration, GeminiVeoRequest, GeminiVeoResolution, GeminiVeoResult,
+    GeminiVeoSource, GeminiVideoModel,
 };
 
 pub mod models {
@@ -43,9 +46,11 @@ pub mod models {
         GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
         GEMINI_3_8_FLASH_LITE_TTS, GEMINI_3_8_FLASH_TTS, GEMINI_3_PRO_IMAGE, GEMINI_4_ARGON,
         GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON, GEMINI_EMBEDDING_001,
-        GEMINI_EMBEDDING_2, GEMINI_NANO_BANANA_2_1, VEO_3_1_FAST_GENERATE_PREVIEW,
-        VEO_3_1_GENERATE_PREVIEW, VEO_3_1_LITE_GENERATE_PREVIEW, current_image_models,
-        current_interactions_models,
+        GEMINI_EMBEDDING_2, GEMINI_EMBEDDING_2_PREVIEW, GEMINI_NANO_BANANA_2_1,
+        GEMINI_NANO_BANANA_3, VEO_2_0_GENERATE_001, VEO_3_0_FAST_GENERATE_001,
+        VEO_3_0_GENERATE_001, VEO_3_1_FAST_GENERATE_PREVIEW, VEO_3_1_GENERATE,
+        VEO_3_1_GENERATE_001, VEO_3_1_GENERATE_PREVIEW, VEO_3_1_LITE_GENERATE_PREVIEW,
+        current_image_models, current_interactions_models,
     };
 }
 

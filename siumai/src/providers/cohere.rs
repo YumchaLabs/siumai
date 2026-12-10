@@ -6,12 +6,16 @@ crate::selectors::vendor_selectors! {
     embedding: EmbeddingSelector,
     /// Select a Cohere rerank model using `COHERE_API_KEY`.
     rerank: RerankSelector,
+    /// Select a Cohere transcription model using `COHERE_API_KEY`.
+    transcription: TranscriptionSelector,
 }
 
 pub use siumai_provider_cohere::{
-    CohereConfigError, CohereEmbeddingModel, CohereLanguageModel, CohereProfile,
+    CohereConfigError, CohereEmbeddingInput, CohereEmbeddingModel, CohereEmbeddingPart,
+    CohereEmbeddingResponse, CohereEmbeddingVectors, CohereLanguageModel, CohereProfile,
     CohereProfileError, CohereProvider, CohereProviderBuilder, CohereRerankModel,
-    CohereTranscriptionRequest, CohereTranscriptions,
+    CohereTranscriptionModel, CohereTranscriptionOptions, CohereTranscriptionRequest,
+    CohereTranscriptions,
 };
 
 pub mod models {
@@ -21,7 +25,7 @@ pub mod models {
 pub mod options {
     pub use siumai_provider_cohere::provider_options::{
         CohereChatOptions, CohereDocument, CohereEmbeddingInputType, CohereEmbeddingOptions,
-        CohereEmbeddingTruncate, CohereRerankOptions, CohereResponseFormat, CohereSafetyMode,
-        CohereThinking, CohereToolPlan,
+        CohereEmbeddingTruncate, CohereEmbeddingType, CohereRerankOptions, CohereResponseFormat,
+        CohereSafetyMode, CohereThinking, CohereToolPlan, CohereTranscriptionOptions,
     };
 }

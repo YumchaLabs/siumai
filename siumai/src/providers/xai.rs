@@ -8,6 +8,8 @@ crate::selectors::vendor_selectors! {
     speech: SpeechSelector,
     /// Select an xAI transcription model using `XAI_API_KEY`.
     transcription: TranscriptionSelector,
+    /// Select an xAI Grok video generation model using `XAI_API_KEY`.
+    video: VideoSelector,
 }
 
 pub use siumai_providers_compat::xai::providers::xai::{

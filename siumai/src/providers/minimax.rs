@@ -6,6 +6,8 @@ crate::selectors::vendor_selectors! {
     image: ImageSelector,
     /// Select a MiniMax speech model using `MINIMAX_API_KEY`.
     speech: SpeechSelector,
+    /// Select a MiniMax video generation model using `MINIMAX_API_KEY`.
+    video: VideoSelector,
 }
 
 pub use siumai_providers_compat::minimax::{
