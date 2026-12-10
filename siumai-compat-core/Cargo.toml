@@ -41,6 +41,5 @@ tokio-util = { workspace = true, optional = true }
 [dev-dependencies]
 httpdate.workspace = true
 jiff.workspace = true
-mockito.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true

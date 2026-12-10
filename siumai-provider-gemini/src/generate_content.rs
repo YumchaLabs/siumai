@@ -726,6 +726,7 @@ fn request_build_error(source: RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use crate::request_target;
     use futures::StreamExt;
     use serde_json::json;
     use siumai_core::{
@@ -733,6 +734,8 @@ mod tests {
         ReplayDomainId, StreamTerminal,
     };
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, body_string_contains, header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::{GeminiCredential, GeminiProvider, GeminiProviderBuilder};
@@ -751,8 +754,8 @@ mod tests {
 
     #[tokio::test]
     async fn generate_and_stream_replay_each_image_with_its_original_signature() {
-        let mut server = mockito::Server::new_async().await;
-        let model = provider(server.url())
+        let server = MockServer::start().await;
+        let model = provider(server.uri())
             .generate_content("gemini-3.6-flash")
             .unwrap();
         let media = json!({"mimeType": "image/png", "data": "aW1hZ2U="});
@@ -764,32 +767,47 @@ mod tests {
             "candidates": [{"content": model_turn, "finishReason": "STOP"}]
         });
         let user_turn = json!({"role": "user", "parts": [{"text": "draw"}]});
-        let direct = server
-            .mock("POST", "/v1/models/gemini-3.6-flash:generateContent")
-            .match_body(mockito::Matcher::Json(json!({"contents": [user_turn]})))
-            .with_header("content-type", "application/json")
-            .with_body(native.to_string())
-            .create_async()
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1/models/gemini-3.6-flash:generateContent",
+            ))
+            .and(body_json(json!({"contents": [user_turn]})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(native.to_string()),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
-        let stream = server
-            .mock("POST", "/v1/models/gemini-3.6-flash:streamGenerateContent")
-            .match_query("alt=sse")
-            .match_body(mockito::Matcher::Json(json!({"contents": [user_turn]})))
-            .with_header("content-type", "text/event-stream")
-            .with_body(format!("data: {native}\n\n"))
-            .create_async()
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1/models/gemini-3.6-flash:streamGenerateContent?alt=sse",
+            ))
+            .and(body_json(json!({"contents": [user_turn]})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(format!("data: {native}\n\n")),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
-        let replay = server
-            .mock("POST", "/v1/models/gemini-3.6-flash:generateContent")
-            .match_body(mockito::Matcher::Json(json!({
+        Mock::given(method("POST"))
+            .and(request_target("/v1/models/gemini-3.6-flash:generateContent"))
+            .and(body_json(json!({
                 "contents": [user_turn, model_turn, {"role": "user", "parts": [{"text": "continue"}]}]
             })))
-            .with_header("content-type", "application/json")
-            .with_body(json!({"candidates": [{
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(json!({"candidates": [{
                 "content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"
-            }]}).to_string())
+            }]}).to_string()),
+            )
             .expect(2)
-            .create_async().await;
+            .mount(&server)
+            .await;
 
         let request = LanguageRequest::new(vec![Message::user("draw")]);
         let generated = model
@@ -825,38 +843,41 @@ mod tests {
                 .await
                 .unwrap();
         }
-        direct.assert_async().await;
-        stream.assert_async().await;
-        replay.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn generate_content_omits_tools_and_choice_when_disabled() {
         use siumai_core::{ToolChoice, ToolSpec};
 
-        let mut server = mockito::Server::new_async().await;
-        let direct = server
-            .mock("POST", "/v1/models/gemini-3.6-flash:generateContent")
-            .match_body(mockito::Matcher::Json(json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1/models/gemini-3.6-flash:generateContent",
+            ))
+            .and(body_json(json!({
                 "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
                 "serviceTier": "priority"
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                json!({
-                    "responseId": "generate-no-tools",
-                    "candidates": [{
-                        "index": 0,
-                        "content": {"role": "model", "parts": [{"text": "ok"}]},
-                        "finishReason": "STOP"
-                    }]
-                })
-                .to_string(),
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        json!({
+                            "responseId": "generate-no-tools",
+                            "candidates": [{
+                                "index": 0,
+                                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                                "finishReason": "STOP"
+                            }]
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
-        let provider = provider_builder(server.url())
+        let provider = provider_builder(server.uri())
             .with_generate_content_defaults(
                 GeminiGenerateContentOptions::new()
                     .with_google_search()
@@ -893,24 +914,30 @@ mod tests {
             });
         let response = model.generate(request, call).await.unwrap();
         assert_eq!(response.output_text().as_deref(), Some("ok"));
-        direct.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn developer_defaults_and_call_options_reach_the_v1_wire() {
         use siumai_core::ToolSpec;
-        let mut server = mockito::Server::new_async().await;
-        let direct = server.mock("POST", "/v1/models/future-model:generateContent")
-            .match_body(mockito::Matcher::Json(json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/models/future-model:generateContent"))
+            .and(body_json(json!({
                 "contents":[{"role":"user","parts":[{"text":"hello"}]}],
                 "tools":[{"functionDeclarations":[{"name":"local","parametersJsonSchema":{"type":"object"}}]},{"googleSearch":{"searchTypes":{"webSearch":{},"imageSearch":{}}}}],
                 "toolConfig":{"includeServerSideToolInvocations":true},
                 "generationConfig":{"topK":20,"mediaResolution":"MEDIA_RESOLUTION_MEDIUM"},
                 "safetySettings":[{"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_ONLY_HIGH"}]
             })))
-            .with_body(r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"#)
-            .create_async().await;
-        let provider = provider_builder(server.url())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = provider_builder(server.uri())
             .with_generate_content_defaults(
                 GeminiGenerateContentOptions::new()
                     .with_code_execution()
@@ -940,28 +967,33 @@ mod tests {
                 .as_deref(),
             Some("ok")
         );
-        direct.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn developer_cache_references_use_v1beta_after_clearing_default_tools() {
-        let mut server = mockito::Server::new_async().await;
+        let server = MockServer::start().await;
         let body = json!({"contents":[{"role":"user","parts":[{"text":"question"}]}],"cachedContent":"cachedContents/example"});
         let native = json!({"candidates":[{"index":0,"finishReason":"STOP","content":{"parts":[{"text":"answer"}]}}],"usageMetadata":{"cachedContentTokenCount":12}});
-        let direct = server
-            .mock("POST", "/v1beta/models/future-model:generateContent")
-            .match_body(mockito::Matcher::Json(body.clone()))
-            .with_body(native.to_string())
-            .create_async()
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1beta/models/future-model:generateContent",
+            ))
+            .and(body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(native.to_string()))
+            .expect(1)
+            .mount(&server)
             .await;
-        let stream = server
-            .mock("POST", "/v1beta/models/future-model:streamGenerateContent")
-            .match_query("alt=sse")
-            .match_body(mockito::Matcher::Json(body))
-            .with_body(format!("data: {native}\n\n"))
-            .create_async()
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1beta/models/future-model:streamGenerateContent?alt=sse",
+            ))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(format!("data: {native}\n\n")))
+            .expect(1)
+            .mount(&server)
             .await;
-        let model = provider_builder(server.url())
+        let model = provider_builder(server.uri())
             .with_generate_content_defaults(
                 GeminiGenerateContentOptions::new().with_google_search(),
             )
@@ -1003,8 +1035,7 @@ mod tests {
         assert!(
             matches!(events.last().and_then(LanguageStreamEvent::terminal), Some(StreamTerminal::Completed { response: streamed }) if streamed.as_ref() == &response)
         );
-        direct.assert_async().await;
-        stream.assert_async().await;
+        server.verify().await;
     }
 
     #[test]
@@ -1072,68 +1103,75 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_mode_uses_stable_v1_direct_and_stream_targets() {
-        let mut server = mockito::Server::new_async().await;
-        let direct = server
-            .mock("POST", "/v1/models/gemini-3.6-flash:generateContent")
-            .match_header("x-goog-api-key", "test-key")
-            .match_header("accept", "application/json")
-            .match_body(mockito::Matcher::Regex(
-                "\\\"serviceTier\\\":\\\"priority\\\"".to_string(),
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1/models/gemini-3.6-flash:generateContent",
             ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
-                    "responseId": "generate-direct",
-                    "modelVersion": "gemini-3.6-flash",
-                    "candidates": [{
-                        "index": 0,
-                        "content": {"role": "model", "parts": [{"text": "hello"}]},
-                        "finishReason": "STOP"
-                    }],
-                    "usageMetadata": {
-                        "promptTokenCount": 2,
-                        "candidatesTokenCount": 1,
-                        "totalTokenCount": 3
-                    }
-                })
-                .to_string(),
+            .and(header("x-goog-api-key", "test-key"))
+            .and(header("accept", "application/json"))
+            .and(body_string_contains(r#""serviceTier":"priority""#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        serde_json::json!({
+                            "responseId": "generate-direct",
+                            "modelVersion": "gemini-3.6-flash",
+                            "candidates": [{
+                                "index": 0,
+                                "content": {"role": "model", "parts": [{"text": "hello"}]},
+                                "finishReason": "STOP"
+                            }],
+                            "usageMetadata": {
+                                "promptTokenCount": 2,
+                                "candidatesTokenCount": 1,
+                                "totalTokenCount": 3
+                            }
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
-        let stream = server
-            .mock("POST", "/v1/models/gemini-3.6-flash:streamGenerateContent")
-            .match_query("alt=sse")
-            .match_header("accept", "text/event-stream")
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(
-                [
-                    serde_json::json!({
-                        "responseId": "generate-stream",
-                        "modelVersion": "gemini-3.6-flash",
-                        "candidates": [{
-                            "index": 0,
-                            "content": {"role": "model", "parts": [{"text": "hello"}]},
-                            "finishReason": "STOP"
-                        }]
-                    }),
-                    serde_json::json!({
-                        "responseId": "generate-stream",
-                        "usageMetadata": {
-                            "promptTokenCount": 2,
-                            "candidatesTokenCount": 1,
-                            "totalTokenCount": 3
-                        }
-                    }),
-                ]
-                .into_iter()
-                .map(|value| format!("data: {value}\n\n"))
-                .collect::<String>(),
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1/models/gemini-3.6-flash:streamGenerateContent?alt=sse",
+            ))
+            .and(header("accept", "text/event-stream"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(
+                        [
+                            serde_json::json!({
+                                "responseId": "generate-stream",
+                                "modelVersion": "gemini-3.6-flash",
+                                "candidates": [{
+                                    "index": 0,
+                                    "content": {"role": "model", "parts": [{"text": "hello"}]},
+                                    "finishReason": "STOP"
+                                }]
+                            }),
+                            serde_json::json!({
+                                "responseId": "generate-stream",
+                                "usageMetadata": {
+                                    "promptTokenCount": 2,
+                                    "candidatesTokenCount": 1,
+                                    "totalTokenCount": 3
+                                }
+                            }),
+                        ]
+                        .into_iter()
+                        .map(|value| format!("data: {value}\n\n"))
+                        .collect::<String>(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
-        let provider = provider(server.url());
+        let provider = provider(server.uri());
         let model = provider.generate_content("gemini-3.6-flash").unwrap();
         assert_eq!(model.descriptor().api_mode(), Some("generate-content"));
         assert_eq!(
@@ -1175,7 +1213,6 @@ mod tests {
             &response.content()[0],
             ContentPart::Text { text } if text == "hello"
         ));
-        direct.assert_async().await;
-        stream.assert_async().await;
+        server.verify().await;
     }
 }

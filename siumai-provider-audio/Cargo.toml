@@ -35,6 +35,5 @@ url = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes.workspace = true
-mockito.workspace = true
 tokio.workspace = true
 wiremock.workspace = true

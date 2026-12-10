@@ -140,34 +140,37 @@ fn request_build_error(source: RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use mockito::Matcher;
     use siumai_core::{SpeechRequest, UsageValue};
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::groq::{GroqCredential, GroqProvider};
 
     #[tokio::test]
     async fn synthesizes_orpheus_wav_and_preserves_unknown_usage() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/openai/v1/audio/speech")
-            .match_header("accept", "audio/wav")
-            .match_body(Matcher::Json(serde_json::json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/audio/speech"))
+            .and(header("accept", "audio/wav"))
+            .and(body_json(serde_json::json!({
                 "model": crate::groq::models::speech::ORPHEUS_V1_ENGLISH,
                 "input": "hello",
                 "voice": "autumn",
                 "response_format": "wav"
             })))
-            .with_status(200)
-            .with_header("content-type", "audio/wav")
-            .with_header("x-request-id", "request-1")
-            .with_body(*b"RIFF")
-            .create_async()
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-request-id", "request-1")
+                    .set_body_raw(*b"RIFF", "audio/wav"),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = GroqProvider::builder(GroqCredential::unauthenticated())
             .with_endpoint(
-                EndpointConfig::local_explicit(format!("{}/openai/v1", server.url())).unwrap(),
+                EndpointConfig::local_explicit(format!("{}/openai/v1", server.uri())).unwrap(),
             )
             .with_replay_domain(siumai_core::ReplayDomain::custom(
                 siumai_core::ReplayDomainId::new("test-groq").unwrap(),
@@ -187,7 +190,7 @@ mod tests {
             .await
             .unwrap();
 
-        mock.assert_async().await;
+        server.verify().await;
         assert_eq!(response.media_type, "audio/wav");
         assert_eq!(response.audio.as_ref(), b"RIFF");
         assert_eq!(response.metadata.request_id.as_deref(), Some("request-1"));

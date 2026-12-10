@@ -448,10 +448,12 @@ fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::request_target;
     use std::time::Instant;
+    use wiremock::matchers::{body_string, header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use bytes::Bytes;
-    use mockito::Matcher;
     use siumai_core::{Cancellation, ErrorDetail, ResourceKind, UsageValue};
     use siumai_transport::{EndpointConfig, TransportLimits};
 
@@ -492,21 +494,24 @@ mod tests {
 
     #[tokio::test]
     async fn direct_and_registered_models_share_the_authenticated_wire_contract() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/listen")
-            .match_header("authorization", "Token test-key")
-            .match_header("content-type", "audio/wav")
-            .match_header("accept", "application/json")
-            .match_query("model=nova-3&language=en&smart_format=true&diarize_model=latest")
-            .match_body("owned-audio")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_fixture(Some(0.8)))
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1/listen?model=nova-3&language=en&smart_format=true&diarize_model=latest",
+            ))
+            .and(header("authorization", "Token test-key"))
+            .and(header("content-type", "audio/wav"))
+            .and(header("accept", "application/json"))
+            .and(body_string("owned-audio"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(response_fixture(Some(0.8))),
+            )
             .expect(2)
-            .create_async()
+            .mount(&server)
             .await;
-        let provider = provider_at(&server.url());
+        let provider = provider_at(&server.uri());
         let provider_options = DeepgramTranscriptionOptions::new()
             .with_smart_format(true)
             .with_diarize_model(DeepgramDiarizeModel::Latest);
@@ -540,20 +545,24 @@ mod tests {
             direct_response.usage.provider["audio_duration_seconds"],
             serde_json::json!(0.8)
         );
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn nova_3_sends_repeated_keyterms_and_language_hints() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server.mock("POST", "/v1/listen")
-            .match_query(concat!("model=nova-3&language=multi&keyterm=coffee+shop&keyterm=tea+house",
-                "&language_hint=en&language_hint=es&redact_usage=true&mip_opt_out=true&diarize_model=v2"))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_fixture(None))
-            .create_async().await;
-        let model = provider_at(&server.url())
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target(concat!("/v1/listen?model=nova-3&language=multi&keyterm=coffee+shop&keyterm=tea+house",
+                "&language_hint=en&language_hint=es&redact_usage=true&mip_opt_out=true&diarize_model=v2")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(response_fixture(None)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let model = provider_at(&server.uri())
             .default_transcription_model()
             .unwrap();
         let options = DeepgramTranscriptionOptions::new()
@@ -571,7 +580,7 @@ mod tests {
             .unwrap();
         let response = model.transcribe(audio, call).await.unwrap();
         assert_eq!(response.text, "hello world");
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -648,17 +657,18 @@ mod tests {
 
     #[tokio::test]
     async fn absent_duration_preserves_unknown_usage() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/listen")
-            .match_query("model=nova-3")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_fixture(None))
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/listen?model=nova-3"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(response_fixture(None)),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let response = provider_at(&server.url())
+        let response = provider_at(&server.uri())
             .transcription("nova-3")
             .unwrap()
             .transcribe(
@@ -676,7 +686,7 @@ mod tests {
                 .provider
                 .contains_key("audio_duration_seconds")
         );
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -711,22 +721,21 @@ mod tests {
 
     #[tokio::test]
     async fn provider_errors_are_typed_bounded_and_redacted_by_default() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/listen")
-            .match_query("model=nova-3")
-            .with_status(400)
-            .with_header("content-type", "application/json")
-            .with_header("x-request-id", "request-400")
-            .with_header("retry-after", "7")
-            .with_header("x-secret", "canary-header-secret")
-            .with_body(
-                r#"{"err_code":"INVALID_AUDIO","err_msg":"canary-body-secret","request_id":"request-400"}"#,
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/listen?model=nova-3"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("x-request-id", "request-400")
+                    .insert_header("retry-after", "7")
+                    .insert_header("x-secret", "canary-header-secret")
+                    .set_body_bytes(r#"{"err_code":"INVALID_AUDIO","err_msg":"canary-body-secret","request_id":"request-400"}"#),
             )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let error = provider_at(&server.url())
+        let error = provider_at(&server.uri())
             .transcription("nova-3")
             .unwrap()
             .transcribe(
@@ -753,22 +762,23 @@ mod tests {
                 .unwrap()
                 .contains("canary-body-secret")
         );
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn non_idempotent_audio_post_is_never_replayed() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/listen")
-            .match_query("model=nova-3")
-            .with_status(500)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"err_code":"UNAVAILABLE"}"#)
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/listen?model=nova-3"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(r#"{"err_code":"UNAVAILABLE"}"#),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let error = provider_at(&server.url())
+        let error = provider_at(&server.uri())
             .transcription("nova-3")
             .unwrap()
             .transcribe(
@@ -779,26 +789,27 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::Provider);
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn request_bytes_outlive_the_source_buffer_and_cross_a_task_boundary() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/listen")
-            .match_query("model=future-model")
-            .match_body(Matcher::Exact("owned-copy".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(response_fixture(Some(0.8)))
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/listen?model=future-model"))
+            .and(body_string("owned-copy"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(response_fixture(Some(0.8))),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
         let source = b"owned-copy".to_vec();
         let audio = Bytes::copy_from_slice(&source);
         drop(source);
-        let model = provider_at(&server.url())
+        let model = provider_at(&server.uri())
             .transcription("future-model")
             .unwrap();
         let response = tokio::spawn(async move {
@@ -814,22 +825,23 @@ mod tests {
         .unwrap();
 
         assert!(response.warnings.is_empty());
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn malformed_success_is_a_protocol_error() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/listen")
-            .match_query("model=nova-3")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"results":{"channels":[]}}"#)
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/listen?model=nova-3"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(r#"{"results":{"channels":[]}}"#),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let error = provider_at(&server.url())
+        let error = provider_at(&server.uri())
             .transcription("nova-3")
             .unwrap()
             .transcribe(
@@ -839,7 +851,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[test]

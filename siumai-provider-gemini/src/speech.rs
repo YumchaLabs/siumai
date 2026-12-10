@@ -380,9 +380,12 @@ fn request_build_error(source: RequestBuildError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request_target;
     use serde_json::json;
     use siumai_core::{ReplayDomain, ReplayDomainId};
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn options_require_a_bounded_voice() {
@@ -405,17 +408,17 @@ mod tests {
         use crate::{GeminiCredential, GeminiProvider};
         use base64::Engine as _;
 
-        let mut server = mockito::Server::new_async().await;
+        let server = MockServer::start().await;
         let wav = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
         let wav_response = json!({"id":"fixture-tts", "status":"completed", "steps":[
             {"type":"model_output", "content":[{"type":"audio", "mime_type":"audio/wav",
                 "data":base64::engine::general_purpose::STANDARD.encode(wav)}]}
         ]})
         .to_string();
-        let mock = server
-            .mock("POST", "/v1beta/interactions")
-            .match_header("x-goog-api-key", "fixture")
-            .match_body(mockito::Matcher::Json(json!({
+        Mock::given(method("POST"))
+            .and(request_target("/v1beta/interactions"))
+            .and(header("x-goog-api-key", "fixture"))
+            .and(body_json(json!({
                 "model": GEMINI_3_8_FLASH_TTS,
                 "store": false,
                 "input": [{"type":"user_input", "content":[{
@@ -426,12 +429,12 @@ mod tests {
                 "response_format": {"type":"audio"},
                 "generation_config":{"speech_config":[{"voice":"Kore"}]}
             })))
-            .with_status(200)
-            .with_body(wav_response.clone())
-            .create_async()
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wav_response.clone()))
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = GeminiProvider::builder(GeminiCredential::api_key("fixture"))
-            .with_endpoint(EndpointConfig::local_explicit(server.url()).unwrap())
+            .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
             .with_replay_domain(ReplayDomain::custom(
                 ReplayDomainId::new("tts-fixture").unwrap(),
             ))
@@ -449,7 +452,7 @@ mod tests {
         assert_eq!(response.media_type, "audio/wav");
         assert_eq!(response.audio.as_ref(), wav);
         assert_eq!(response.sample_rate_hz, Some(24_000));
-        mock.assert_async().await;
+        server.verify().await;
 
         let request = request.with_format("pcm").unwrap();
         let lite = provider.speech(GEMINI_3_8_FLASH_LITE_TTS).unwrap();
@@ -464,13 +467,12 @@ mod tests {
             json!({"type":"audio", "mime_type":"audio/l16"})
         );
         assert_eq!(wire["store"], false);
-        let matcher = mockito::Matcher::Json(wire);
-        let mismatch = server
-            .mock("POST", "/v1beta/interactions")
-            .match_body(matcher.clone())
-            .with_status(200)
-            .with_body(wav_response)
-            .create_async()
+        let mismatch = Mock::given(method("POST"))
+            .and(request_target("/v1beta/interactions"))
+            .and(body_json(&wire))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wav_response))
+            .expect(1)
+            .mount_as_scoped(&server)
             .await;
         assert_eq!(
             lite.synthesize(request.clone(), CallOptions::default())
@@ -479,20 +481,21 @@ mod tests {
                 .kind(),
             ErrorKind::ProtocolViolation
         );
-        mismatch.assert_async().await;
-        mismatch.remove_async().await;
+        drop(mismatch);
 
-        let pcm = server
-            .mock("POST", "/v1beta/interactions")
-            .match_body(matcher)
-            .with_status(200)
-            .with_body(
-                json!({"status":"completed", "steps":[{"type":"model_output", "content":[
-                    {"type":"audio", "mime_type":"Audio/L16; rate=24000", "data":"AAECAw=="}
-                ]}]})
-                .to_string(),
+        Mock::given(method("POST"))
+            .and(request_target("/v1beta/interactions"))
+            .and(body_json(wire))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(
+                    json!({"status":"completed", "steps":[{"type":"model_output", "content":[
+                        {"type":"audio", "mime_type":"Audio/L16; rate=24000", "data":"AAECAw=="}
+                    ]}]})
+                    .to_string(),
+                ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
         let response = lite
             .synthesize(request.clone(), CallOptions::default())
@@ -500,7 +503,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.media_type, "audio/pcm");
         assert_eq!(response.audio.as_ref(), &[0, 1, 2, 3]);
-        pcm.assert_async().await;
+        server.verify().await;
         let preview = provider.speech(GEMINI_3_1_FLASH_TTS_PREVIEW).unwrap();
         assert_eq!(
             preview.plan(&request, &options).unwrap_err().kind(),

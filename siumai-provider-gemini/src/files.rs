@@ -613,9 +613,12 @@ struct EmptyWire {}
 
 #[cfg(test)]
 mod tests {
+    use crate::request_target;
     use serde_json::json;
     use siumai_core::{ReplayDomain, ReplayDomainId};
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::{GeminiCredential, GeminiProvider};
@@ -694,48 +697,56 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_lifecycle_uses_stable_v1_shared_transport() {
-        let mut server = mockito::Server::new_async().await;
-        let get = server
-            .mock("GET", "/v1/files/abc-123")
-            .match_header("x-goog-api-key", "test-key")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                json!({
-                    "name": "files/abc-123",
-                    "state": "ACTIVE",
-                    "source": "UPLOADED"
-                })
-                .to_string(),
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(request_target("/v1/files/abc-123"))
+            .and(header("x-goog-api-key", "test-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        json!({
+                            "name": "files/abc-123",
+                            "state": "ACTIVE",
+                            "source": "UPLOADED"
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
-        let list = server
-            .mock("GET", "/v1/files")
-            .match_query("pageSize=1")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                json!({
-                    "files": [{
-                        "name": "files/abc-123",
-                        "state": "ACTIVE",
-                        "source": "UPLOADED"
-                    }],
-                    "nextPageToken": "next"
-                })
-                .to_string(),
+        Mock::given(method("GET"))
+            .and(request_target("/v1/files?pageSize=1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        json!({
+                            "files": [{
+                                "name": "files/abc-123",
+                                "state": "ACTIVE",
+                                "source": "UPLOADED"
+                            }],
+                            "nextPageToken": "next"
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
-        let delete = server
-            .mock("DELETE", "/v1/files/abc-123")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body("{}")
-            .create_async()
+        Mock::given(method("DELETE"))
+            .and(request_target("/v1/files/abc-123"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes("{}"),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
-        let files = provider(server.url()).files();
+        let files = provider(server.uri()).files();
         let name = GeminiFileName::new("files/abc-123").unwrap();
 
         assert_eq!(files.get(&name).await.unwrap().name, name);
@@ -747,9 +758,7 @@ mod tests {
         assert_eq!(page.next_page_token.as_deref(), Some("next"));
         files.delete(&name).await.unwrap();
 
-        get.assert_async().await;
-        list.assert_async().await;
-        delete.assert_async().await;
+        server.verify().await;
     }
 
     #[test]

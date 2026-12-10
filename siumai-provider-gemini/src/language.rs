@@ -674,12 +674,15 @@ fn request_build_error(source: siumai_transport::RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use crate::request_target;
     use futures::StreamExt;
     use siumai_core::{
         CallOptions, ContentPart, LanguageModel, Message, ProviderOptions, ReplayDomain,
         ReplayDomainId, ToolSpec,
     };
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, body_partial_json, body_string_contains, header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::{GeminiCredential, GeminiProvider};
@@ -697,34 +700,44 @@ mod tests {
     #[tokio::test]
     async fn stored_interaction_can_continue_in_background_and_be_polled_or_cancelled() {
         use crate::GeminiInteractionStatus;
-        use mockito::Matcher;
         use serde_json::json;
 
-        let mut server = mockito::Server::new_async().await;
+        let server = MockServer::start().await;
         let id = "interaction/next";
-        let submit = server
-            .mock("POST", "/v1/interactions")
-            .match_body(Matcher::PartialJson(json!({
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(body_partial_json(json!({
                 "previous_interaction_id": "interaction-first", "background": true, "store": true,
             })))
-            .with_status(200)
-            .with_body(json!({"id": id, "status": "in_progress"}).to_string())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({"id": id, "status": "in_progress"}).to_string()),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let poll = server.mock("GET", "/v1/interactions/interaction%2Fnext")
-            .with_status(200).with_body(json!({
+        Mock::given(method("GET"))
+            .and(request_target("/v1/interactions/interaction%2Fnext"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({
                 "id": id, "status": "completed",
                 "steps": [{"type": "model_output", "content": [{"type": "text", "text": "done"}]}],
-            }).to_string()).expect(1).create_async().await;
-        let cancel = server
-            .mock("POST", "/v1/interactions/interaction%2Fnext/cancel")
-            .with_status(200)
-            .with_body(json!({"id": id, "status": "cancelled"}).to_string())
+            }).to_string()),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let model = provider(server.url()).language(GEMINI_4_NEON).unwrap();
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions/interaction%2Fnext/cancel"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({"id": id, "status": "cancelled"}).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let model = provider(server.uri()).language(GEMINI_4_NEON).unwrap();
         let typed = GeminiInteractionsOptions::new()
             .with_previous_interaction_id("interaction-first")
             .with_background(true);
@@ -766,9 +779,7 @@ mod tests {
             cancelled.into_result().unwrap_err().kind(),
             ErrorKind::Cancelled
         );
-        submit.assert_async().await;
-        poll.assert_async().await;
-        cancel.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -816,8 +827,8 @@ mod tests {
         };
         use serde_json::json;
 
-        let mut server = mockito::Server::new_async().await;
-        let provider = provider(server.url());
+        let server = MockServer::start().await;
+        let provider = provider(server.uri());
         let model = provider.language(GEMINI_4_HYDROGEN).unwrap();
         let tools = vec![
             GeminiInteractionsHostedTool::GoogleSearch {
@@ -861,20 +872,22 @@ mod tests {
             (call.clone(), enabled),
             (call.with_tools_disabled(true), body),
         ] {
-            let mock = server
-                .mock("POST", "/v1/interactions")
-                .match_body(mockito::Matcher::Json(expected))
-                .with_status(200)
-                .with_body(
-                    json!({"id":"fixture", "status":"completed", "steps":[
-                        {"type":"model_output", "content":[{"type":"text", "text":"hello"}]}
-                    ]})
-                    .to_string(),
+            let mock = Mock::given(method("POST"))
+                .and(request_target("/v1/interactions"))
+                .and(body_json(expected))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_bytes(
+                        json!({"id":"fixture", "status":"completed", "steps":[
+                            {"type":"model_output", "content":[{"type":"text", "text":"hello"}]}
+                        ]})
+                        .to_string(),
+                    ),
                 )
-                .create_async()
+                .expect(1)
+                .mount_as_scoped(&server)
                 .await;
             model.generate(request.clone(), options).await.unwrap();
-            mock.assert_async().await;
+            drop(mock);
         }
         for tools in [
             vec![GeminiInteractionsHostedTool::GoogleMaps {
@@ -901,8 +914,8 @@ mod tests {
         use crate::GeminiInteractionsControls;
         use serde_json::json;
 
-        let mut server = mockito::Server::new_async().await;
-        let model = provider(server.url()).language(GEMINI_4_HYDROGEN).unwrap();
+        let server = MockServer::start().await;
+        let model = provider(server.uri()).language(GEMINI_4_HYDROGEN).unwrap();
         let file_search = GeminiInteractionsHostedTool::FileSearch {
             file_search_store_names: vec!["fileSearchStores/fixture-store".into()],
             top_k: Some(3),
@@ -916,11 +929,16 @@ mod tests {
             .with_provider_options_for(&model, &controls)
             .unwrap();
         for (request, count) in [(request.clone(), 1), (request.with_tools([function]), 2)] {
-            let response = server.mock("POST", "/v1/interactions")
-                .match_body(mockito::Matcher::Regex(r#""type":"file_search""#.to_owned()))
-                .with_status(200)
-                .with_body(json!({"status":"completed", "steps":[{"type":"model_output", "content":[{"type":"text","text":"hello"}]}]}).to_string())
-                .create_async().await;
+            let response = Mock::given(method("POST"))
+                .and(request_target("/v1/interactions"))
+                .and(body_string_contains(r#""type":"file_search""#))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(json!({"status":"completed", "steps":[{"type":"model_output", "content":[{"type":"text","text":"hello"}]}]}).to_string()),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
             let provider_options = model.options(&options).unwrap();
             let plan = model
                 .plan(request.clone(), &provider_options, false, false)
@@ -937,8 +955,7 @@ mod tests {
                 count == 2
             );
             model.generate(request, options.clone()).await.unwrap();
-            response.assert_async().await;
-            response.remove_async().await;
+            drop(response);
         }
         for conflicting in [
             GeminiInteractionsHostedTool::GoogleSearch {
@@ -1042,74 +1059,79 @@ mod tests {
 
     #[tokio::test]
     async fn direct_and_stream_paths_share_the_interactions_contract() {
-        let mut server = mockito::Server::new_async().await;
-        let direct = server
-            .mock("POST", "/v1/interactions")
-            .match_header("x-goog-api-key", "test-key")
-            .match_header("accept", "application/json")
-            .match_body(mockito::Matcher::Regex("\\\"store\\\":false".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
-                    "id": "interaction-direct",
-                    "status": "completed",
-                    "model": "gemini-3.6-flash",
-                    "steps": [{
-                        "type": "model_output",
-                        "content": [{"type": "text", "text": "hello"}]
-                    }],
-                    "usage": {"total_input_tokens": 2, "total_output_tokens": 1}
-                })
-                .to_string(),
-            )
-            .expect(2)
-            .create_async()
-            .await;
-        let stream = server
-            .mock("POST", "/v1/interactions")
-            .match_header("accept", "text/event-stream")
-            .match_body(mockito::Matcher::Regex("\\\"stream\\\":true".to_string()))
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(
-                [
-                    serde_json::json!({
-                        "event_type": "interaction.created",
-                        "interaction": {
-                            "id": "interaction-stream",
-                            "status": "in_progress",
-                            "model": "gemini-3.6-flash"
-                        }
-                    }),
-                    serde_json::json!({
-                        "event_type": "step.start",
-                        "index": 0,
-                        "step": {"type": "model_output"}
-                    }),
-                    serde_json::json!({
-                        "event_type": "step.delta",
-                        "index": 0,
-                        "delta": {"type": "text", "text": "hello"}
-                    }),
-                    serde_json::json!({"event_type": "step.stop", "index": 0}),
-                    serde_json::json!({
-                        "event_type": "interaction.completed",
-                        "interaction": {
-                            "id": "interaction-stream",
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("x-goog-api-key", "test-key"))
+            .and(header("accept", "application/json"))
+            .and(body_string_contains(r#""store":false"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        serde_json::json!({
+                            "id": "interaction-direct",
                             "status": "completed",
                             "model": "gemini-3.6-flash",
+                            "steps": [{
+                                "type": "model_output",
+                                "content": [{"type": "text", "text": "hello"}]
+                            }],
                             "usage": {"total_input_tokens": 2, "total_output_tokens": 1}
-                        }
-                    }),
-                ]
-                .into_iter()
-                .map(|value| format!("data: {value}\n\n"))
-                .collect::<String>(),
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(2)
+            .mount(&server)
             .await;
-        let provider = provider(server.url());
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("accept", "text/event-stream"))
+            .and(body_string_contains(r#""stream":true"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(
+                        [
+                            serde_json::json!({
+                                "event_type": "interaction.created",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "in_progress",
+                                    "model": "gemini-3.6-flash"
+                                }
+                            }),
+                            serde_json::json!({
+                                "event_type": "step.start",
+                                "index": 0,
+                                "step": {"type": "model_output"}
+                            }),
+                            serde_json::json!({
+                                "event_type": "step.delta",
+                                "index": 0,
+                                "delta": {"type": "text", "text": "hello"}
+                            }),
+                            serde_json::json!({"event_type": "step.stop", "index": 0}),
+                            serde_json::json!({
+                                "event_type": "interaction.completed",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "completed",
+                                    "model": "gemini-3.6-flash",
+                                    "usage": {"total_input_tokens": 2, "total_output_tokens": 1}
+                                }
+                            }),
+                        ]
+                        .into_iter()
+                        .map(|value| format!("data: {value}\n\n"))
+                        .collect::<String>(),
+                    ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = provider(server.uri());
         let model = provider.language("gemini-3.6-flash").unwrap();
         let options =
             GeminiInteractionsOptions::new().with_thinking_summaries(GeminiThinkingSummaries::Auto);
@@ -1147,28 +1169,30 @@ mod tests {
             &response.content()[0],
             ContentPart::Text { text } if text == "hello"
         ));
-        direct.assert_async().await;
-        stream.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn generate_and_stream_project_google_search_and_maps_citations() {
         use serde_json::json;
 
-        let mut server = mockito::Server::new_async().await;
-        let model = provider(server.url()).language(GEMINI_3_8_FLASH).unwrap();
+        let server = MockServer::start().await;
+        let model = provider(server.uri()).language(GEMINI_3_8_FLASH).unwrap();
         let request = LanguageRequest::new(vec![Message::user("Find a museum")]);
         let url = json!({"type":"url_citation", "url":"https://example.com/reference", "title":"Museum guide", "start_index":0, "end_index":5});
         let place = json!({"type":"place_citation", "url":"https://maps.example.com/museum", "place_id":"fixture-place-id", "place_name":"Museum", "start_index":6, "end_index":12});
         let steps = json!([{"type":"model_output", "content":[
             {"type":"text", "text":"Visit Museum", "annotations":[url, place]}
         ]}]);
-        let direct = server
-            .mock("POST", "/v1/interactions")
-            .match_header("accept", "application/json")
-            .with_status(200)
-            .with_body(json!({"status":"completed", "steps":steps}).to_string())
-            .create_async()
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("accept", "application/json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({"status":"completed", "steps":steps}).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
         let response = model
             .generate(request.clone(), CallOptions::default())
@@ -1194,7 +1218,7 @@ mod tests {
             citations[1].provider["google.interactions.annotation"]["place_id"],
             "fixture-place-id"
         );
-        direct.assert_async().await;
+        server.verify().await;
 
         for terminal_steps in [false, true] {
             let mut completed = json!({"status":"completed"});
@@ -1210,18 +1234,21 @@ mod tests {
                 json!({"event_type":"step.stop", "index":0}),
                 json!({"event_type":"interaction.completed", "interaction":completed}),
             ];
-            let stream = server
-                .mock("POST", "/v1/interactions")
-                .match_header("accept", "text/event-stream")
-                .with_status(200)
-                .with_header("content-type", "text/event-stream")
-                .with_body(
-                    frames
-                        .into_iter()
-                        .map(|frame| format!("data: {frame}\n\n"))
-                        .collect::<String>(),
+            let stream = Mock::given(method("POST"))
+                .and(request_target("/v1/interactions"))
+                .and(header("accept", "text/event-stream"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_bytes(
+                            frames
+                                .into_iter()
+                                .map(|frame| format!("data: {frame}\n\n"))
+                                .collect::<String>(),
+                        ),
                 )
-                .create_async()
+                .expect(1)
+                .mount_as_scoped(&server)
                 .await;
             let events = model
                 .stream(request.clone(), CallOptions::default())
@@ -1245,65 +1272,67 @@ mod tests {
                 panic!("expected one completed stream, got {terminals:?}");
             };
             assert_eq!(terminal.content(), response.content());
-            stream.assert_async().await;
-            stream.remove_async().await;
+            drop(stream);
         }
     }
 
     #[tokio::test]
     async fn stream_rejects_frames_after_terminal_in_one_sse_batch() {
-        let mut server = mockito::Server::new_async().await;
-        server
-            .mock("POST", "/v1/interactions")
-            .match_header("accept", "text/event-stream")
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(
-                [
-                    serde_json::json!({
-                        "event_type": "interaction.created",
-                        "interaction": {
-                            "id": "interaction-stream",
-                            "status": "in_progress",
-                            "model": "gemini-3.6-flash"
-                        }
-                    }),
-                    serde_json::json!({
-                        "event_type": "step.start",
-                        "index": 0,
-                        "step": {"type": "model_output"}
-                    }),
-                    serde_json::json!({
-                        "event_type": "step.delta",
-                        "index": 0,
-                        "delta": {"type": "text", "text": "hello"}
-                    }),
-                    serde_json::json!({"event_type": "step.stop", "index": 0}),
-                    serde_json::json!({
-                        "event_type": "interaction.completed",
-                        "interaction": {
-                            "id": "interaction-stream",
-                            "status": "completed",
-                            "model": "gemini-3.6-flash"
-                        }
-                    }),
-                    serde_json::json!({
-                        "event_type": "interaction.completed",
-                        "interaction": {
-                            "id": "interaction-stream",
-                            "status": "completed",
-                            "model": "gemini-3.6-flash"
-                        }
-                    }),
-                ]
-                .into_iter()
-                .map(|value| format!("data: {value}\n\n"))
-                .collect::<String>(),
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("accept", "text/event-stream"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(
+                        [
+                            serde_json::json!({
+                                "event_type": "interaction.created",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "in_progress",
+                                    "model": "gemini-3.6-flash"
+                                }
+                            }),
+                            serde_json::json!({
+                                "event_type": "step.start",
+                                "index": 0,
+                                "step": {"type": "model_output"}
+                            }),
+                            serde_json::json!({
+                                "event_type": "step.delta",
+                                "index": 0,
+                                "delta": {"type": "text", "text": "hello"}
+                            }),
+                            serde_json::json!({"event_type": "step.stop", "index": 0}),
+                            serde_json::json!({
+                                "event_type": "interaction.completed",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "completed",
+                                    "model": "gemini-3.6-flash"
+                                }
+                            }),
+                            serde_json::json!({
+                                "event_type": "interaction.completed",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "completed",
+                                    "model": "gemini-3.6-flash"
+                                }
+                            }),
+                        ]
+                        .into_iter()
+                        .map(|value| format!("data: {value}\n\n"))
+                        .collect::<String>(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
 
-        let model = provider(server.url()).language("gemini-3.6-flash").unwrap();
+        let model = provider(server.uri()).language("gemini-3.6-flash").unwrap();
         let events = model
             .stream(
                 LanguageRequest::new(vec![Message::user("hello")]),

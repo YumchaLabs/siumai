@@ -1349,11 +1349,14 @@ struct GeneratedVideoWire {
 
 #[cfg(test)]
 mod tests {
+    use crate::request_target;
     use serde_json::json;
     use siumai_core::{
         ApiModeId, PlatformId, ProtocolId, ProviderId, ReplayDomain, ReplayDomainId,
     };
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, body_string_contains, header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::{GeminiCredential, GeminiProvider};
@@ -1446,14 +1449,13 @@ mod tests {
     async fn known_and_future_model_configs_reach_the_exact_veo_wire() {
         const FUTURE_MODEL: &str = "private-veo-next";
 
-        let mut server = mockito::Server::new_async().await;
+        let server = MockServer::start().await;
         let known_operation = format!("models/{VEO_3_1_LITE_GENERATE_PREVIEW}/operations/known-op");
-        let known = server
-            .mock(
-                "POST",
+        Mock::given(method("POST"))
+            .and(request_target(
                 "/v1beta/models/veo-3.1-lite-generate-preview:predictLongRunning",
-            )
-            .match_body(mockito::Matcher::Json(json!({
+            ))
+            .and(body_json(json!({
                 "instances": [{"prompt": "A paper boat"}],
                 "parameters": {
                     "aspectRatio": "9:16",
@@ -1461,16 +1463,20 @@ mod tests {
                     "durationSeconds": 8
                 }
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(json!({"name": known_operation, "done": false}).to_string())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(json!({"name": known_operation, "done": false}).to_string()),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
         let future_operation = format!("models/{FUTURE_MODEL}/operations/future-op");
-        let future = server
-            .mock("POST", "/v1beta/models/private-veo-next:predictLongRunning")
-            .match_body(mockito::Matcher::Json(json!({
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1beta/models/private-veo-next:predictLongRunning",
+            ))
+            .and(body_json(json!({
                 "instances": [{"prompt": "A paper boat"}],
                 "parameters": {
                     "resolution": "1080p",
@@ -1478,13 +1484,15 @@ mod tests {
                     "enhancePrompt": true
                 }
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(json!({"name": future_operation, "done": false}).to_string())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(json!({"name": future_operation, "done": false}).to_string()),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let veo = provider(server.url()).veo();
+        let veo = provider(server.uri()).veo();
 
         let known_request = GeminiVeoRequest::text(
             ModelId::new(VEO_3_1_LITE_GENERATE_PREVIEW).expect("known model ID"),
@@ -1527,8 +1535,7 @@ mod tests {
             GeminiVeoOperationState::Pending
         ));
 
-        known.assert_async().await;
-        future.assert_async().await;
+        server.verify().await;
     }
 
     #[test]
@@ -1605,33 +1612,40 @@ mod tests {
     async fn registered_veo_returns_running_then_uri_and_inline_video_artifacts() {
         use siumai_core::{ImageEditInput, UsageValue};
 
-        let mut server = mockito::Server::new_async().await;
+        let server = MockServer::start().await;
         let model_id = ModelId::new("private-veo-model").unwrap();
         let name = "models/private-veo-model/operations/video-1";
-        let submit = server.mock("POST", "/v1beta/models/private-veo-model:predictLongRunning")
-            .match_body(mockito::Matcher::Json(json!({
+        Mock::given(method("POST"))
+            .and(request_target("/v1beta/models/private-veo-model:predictLongRunning"))
+            .and(body_json(json!({
                 "instances": [{"prompt": "A paper boat", "image": {"mimeType": "image/png", "bytesBase64Encoded": "AQID"}}],
                 "parameters": {"aspectRatio": "16:9", "durationSeconds": 8, "resolution": "1080p",
                     "personGeneration": "allow_adult", "negativePrompt": "blur", "seed": 42, "generateAudio": true}
-            }))).with_status(200)
-            .with_body(json!({"name": name, "done": false}).to_string())
-            .expect(1).create_async().await;
-        let poll = server
-            .mock("GET", format!("/v1beta/{name}").as_str())
-            .with_status(200)
-            .with_body(
-                json!({"name": name, "done": true, "response": {
-                    "generateVideoResponse": {"generatedSamples": [
-                        {"video": {"uri": "https://example.invalid/video?signature=fixture"}},
-                        {"video": {"bytesBase64Encoded": "AQID", "mimeType": "video/mp4"}}
-                    ]}
-                }})
-                .to_string(),
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({"name": name, "done": false}).to_string()),
             )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let provider = provider(server.url());
+        Mock::given(method("GET"))
+            .and(request_target(format!("/v1beta/{name}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(
+                    json!({"name": name, "done": true, "response": {
+                        "generateVideoResponse": {"generatedSamples": [
+                            {"video": {"uri": "https://example.invalid/video?signature=fixture"}},
+                            {"video": {"bytesBase64Encoded": "AQID", "mimeType": "video/mp4"}}
+                        ]}
+                    }})
+                    .to_string(),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = provider(server.uri());
         let model = provider
             .registration()
             .video_model(model_id.clone())
@@ -1676,29 +1690,35 @@ mod tests {
             MediaData::Bytes(Bytes::from_static(&[1, 2, 3]))
         );
         assert!(!format!("{status:?}").contains("signature=fixture"));
-        submit.assert_async().await;
-        poll.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn veo_done_with_error_returns_sanitized_failed_state() {
-        let mut server = mockito::Server::new_async().await;
+        let server = MockServer::start().await;
         let name = "models/private-veo-model/operations/failure";
-        let submit = server
-            .mock(
-                "POST",
+        Mock::given(method("POST"))
+            .and(request_target(
                 "/v1beta/models/private-veo-model:predictLongRunning",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(json!({"name": name}).to_string()),
             )
-            .with_status(200)
-            .with_body(json!({"name": name}).to_string())
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let poll = server.mock("GET", format!("/v1beta/{name}").as_str())
-            .with_status(200).with_body(json!({"name": name, "done": true,
+        Mock::given(method("GET"))
+            .and(request_target(format!("/v1beta/{name}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({"name": name, "done": true,
                 "error": {"code": 8, "message": "private sentinel", "details": [{"secret": "details sentinel"}]}
-            }).to_string()).expect(1).create_async().await;
-        let model = provider(server.url()).video("private-veo-model").unwrap();
+            }).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let model = provider(server.uri()).video("private-veo-model").unwrap();
         let running = model
             .submit_video(
                 VideoRequest::new("A paper boat").unwrap(),
@@ -1718,55 +1738,56 @@ mod tests {
         );
         assert_eq!(failed.provider["google.video_error_code"], 8);
         assert!(!serde_json::to_string(&failed).unwrap().contains("sentinel"));
-        submit.assert_async().await;
-        poll.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn submit_and_get_preserve_the_typed_operation_lifecycle() {
-        let mut server = mockito::Server::new_async().await;
+        let server = MockServer::start().await;
         let operation_name = format!("models/{VEO_3_1_GENERATE_PREVIEW}/operations/op-1");
-        let submit = server
-            .mock(
-                "POST",
+        Mock::given(method("POST"))
+            .and(request_target(
                 "/v1beta/models/veo-3.1-generate-preview:predictLongRunning",
-            )
-            .match_header("x-goog-api-key", "test-key")
-            .match_body(mockito::Matcher::Regex(
-                "\\\"prompt\\\":\\\"A paper boat\\\"".to_string(),
             ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(json!({"name": operation_name, "done": false}).to_string())
-            .create_async()
+            .and(header("x-goog-api-key", "test-key"))
+            .and(body_string_contains(r#""prompt":"A paper boat""#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(json!({"name": operation_name, "done": false}).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
-        let get = server
-            .mock(
-                "GET",
+        Mock::given(method("GET"))
+            .and(request_target(
                 "/v1beta/models/veo-3.1-generate-preview/operations/op-1",
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                json!({
-                    "name": operation_name,
-                    "done": true,
-                    "response": {
-                        "generateVideoResponse": {
-                            "generatedSamples": [{
-                                "video": {
-                                    "uri": "https://example.invalid/video",
-                                    "encoding": "video/mp4"
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        json!({
+                            "name": operation_name,
+                            "done": true,
+                            "response": {
+                                "generateVideoResponse": {
+                                    "generatedSamples": [{
+                                        "video": {
+                                            "uri": "https://example.invalid/video",
+                                            "encoding": "video/mp4"
+                                        }
+                                    }]
                                 }
-                            }]
-                        }
-                    }
-                })
-                .to_string(),
+                            }
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
-        let veo = provider(server.url()).veo();
+        let veo = provider(server.uri()).veo();
         let request = GeminiVeoRequest::text(
             ModelId::new(VEO_3_1_GENERATE_PREVIEW).unwrap(),
             "A paper boat",
@@ -1781,33 +1802,34 @@ mod tests {
             GeminiVeoOperationState::Succeeded(_)
         ));
 
-        submit.assert_async().await;
-        get.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn cancelled_lro_error_code_maps_to_portable_cancelled_state() {
-        let mut server = mockito::Server::new_async().await;
+        let server = MockServer::start().await;
         let operation_name = format!("models/{VEO_3_1_GENERATE_PREVIEW}/operations/op-cancel");
-        let poll = server
-            .mock(
-                "GET",
+        let portable_poll = Mock::given(method("GET"))
+            .and(request_target(
                 "/v1beta/models/veo-3.1-generate-preview/operations/op-cancel",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        json!({
+                            "name": operation_name,
+                            "done": true,
+                            "error": {"code": 1, "message": "Operation cancelled"}
+                        })
+                        .to_string(),
+                    ),
             )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                json!({
-                    "name": operation_name,
-                    "done": true,
-                    "error": {"code": 1, "message": "Operation cancelled"}
-                })
-                .to_string(),
-            )
-            .create_async()
+            .expect(1)
+            .mount_as_scoped(&server)
             .await;
 
-        let model = provider(server.url())
+        let model = provider(server.uri())
             .video(VEO_3_1_GENERATE_PREVIEW)
             .unwrap();
         let status = model
@@ -1819,26 +1841,24 @@ mod tests {
             .unwrap();
         assert_eq!(status.state, VideoJobState::Cancelled);
         assert_eq!(status.provider["google.video_error_code"], 1);
-        poll.assert_async().await;
+        drop(portable_poll);
 
-        let native_poll = server
-            .mock(
-                "GET",
-                "/v1beta/models/veo-3.1-generate-preview/operations/op-cancel",
-            )
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                json!({
+        Mock::given(method("GET"))
+            .and(request_target("/v1beta/models/veo-3.1-generate-preview/operations/op-cancel"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(json!({
                     "name": format!("models/{VEO_3_1_GENERATE_PREVIEW}/operations/op-cancel"),
                     "done": true,
                     "error": {"code": 1, "message": "Operation cancelled"}
                 })
-                .to_string(),
+                .to_string()),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
-        let provider = provider(server.url());
+        let provider = provider(server.uri());
         let reference = GeminiVeoOperationRef::from_parts(
             &provider.profile().veo_scope(),
             ModelId::new(VEO_3_1_GENERATE_PREVIEW).unwrap(),
@@ -1850,6 +1870,6 @@ mod tests {
             op.state,
             GeminiVeoOperationState::Cancelled(GeminiVeoFailure { code: Some(1), .. })
         ));
-        native_poll.assert_async().await;
+        server.verify().await;
     }
 }

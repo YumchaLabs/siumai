@@ -658,6 +658,8 @@ pub enum OpenAiCompatibleConfigError {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use wiremock::matchers::{body_json, body_string_contains, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use futures_util::StreamExt;
     use http::header::{HeaderName, HeaderValue};
@@ -771,8 +773,8 @@ mod tests {
 
     #[tokio::test]
     async fn generic_profiles_do_not_guarantee_tool_suppression() {
-        let server = mockito::Server::new_async().await;
-        let local_url = format!("{}/v1", server.url());
+        let server = MockServer::start().await;
+        let local_url = format!("{}/v1", server.uri());
         let mode = OpenAiCompatibleApiMode::ChatCompletions;
         let id = ProviderId::new("relay").unwrap();
         let domain = ReplayDomainId::new("test-relay").unwrap();
@@ -815,18 +817,25 @@ mod tests {
 
     #[tokio::test]
     async fn compatible_chat_omits_tools_after_merging_defaults_and_raw_options() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server.mock("POST", "/v1/chat/completions")
-            .match_body(mockito::Matcher::Json(json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(body_json(json!({
                 "model": "future-model", "messages": [{"role": "user", "content": "hello"}],
                 "stream": false, "store": false
             })))
-            .with_status(200).with_header("content-type", "application/json")
-            .with_body(r#"{"id":"chat-no-tools","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
-            .create_async().await;
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(r#"{"id":"chat-no-tools","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
         let mode = OpenAiCompatibleApiMode::ChatCompletions;
         let provider = OpenAiCompatibleProvider::builder(
-            dual_mode_profile(&format!("{}/v1", server.url())),
+            dual_mode_profile(&format!("{}/v1", server.uri())),
             OpenAiCompatibleCredential::unauthenticated(),
         )
         .with_default_option(mode, "parallel_tool_calls", json!(true))
@@ -850,7 +859,7 @@ mod tests {
             .with_tool_choice(siumai_core::ToolChoice::Required);
         let response = model.generate(request, options).await.unwrap();
         assert_eq!(response.output_text().as_deref(), Some("ok"));
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[derive(Debug)]
@@ -1275,19 +1284,20 @@ mod tests {
 
     #[tokio::test]
     async fn chat_codec_can_add_non_credential_protocol_headers() {
-        let mut server = mockito::Server::new_async().await;
-        let chat_mock = server
-            .mock("POST", "/v1/chat/completions")
-            .match_header("x-provider-beta", "enabled")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"id":"chat-header","model":"dual-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(header("x-provider-beta", "enabled"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(r#"{"id":"chat-header","model":"dual-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#),
             )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let profile = dual_mode_profile(&format!("{}/v1", server.url()))
+        let profile = dual_mode_profile(&format!("{}/v1", server.uri()))
             .with_chat_codec_policy(Arc::new(ProtocolHeaderPolicy));
         let provider = OpenAiCompatibleProvider::builder(
             profile,
@@ -1307,7 +1317,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.id(), Some("chat-header"));
-        chat_mock.assert_async().await;
+        server.verify().await;
     }
 
     #[test]
@@ -1429,23 +1439,22 @@ mod tests {
 
     #[tokio::test]
     async fn identity_codec_applies_raw_only_to_the_final_request_body() {
-        let mut server = mockito::Server::new_async().await;
-        let chat_mock = server
-            .mock("POST", "/v1/chat/completions")
-            .match_body(mockito::Matcher::Regex(
-                r#"\"future_compatible_field\":\"enabled\""#.to_string(),
-            ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"id":"chat-raw","model":"future:model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(body_string_contains(r#""future_compatible_field":"enabled""#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(r#"{"id":"chat-raw","model":"future:model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#),
             )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
         let profile = OpenAiCompatibleProfile::local_explicit(
             ProviderId::new("local-test").unwrap(),
-            format!("{}/v1", server.url()),
+            format!("{}/v1", server.uri()),
             ReplayDomainId::new("local-test").unwrap(),
             OpenAiCompatibleApiMode::ChatCompletions,
         )
@@ -1470,7 +1479,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.id(), Some("chat-raw"));
-        chat_mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -1519,37 +1528,35 @@ mod tests {
 
     #[tokio::test]
     async fn dual_mode_profile_routes_exact_registrations_through_one_runtime() {
-        let mut server = mockito::Server::new_async().await;
-        let responses_mock = server
-            .mock("POST", "/v1/responses")
-            .match_body(mockito::Matcher::AllOf(vec![
-                mockito::Matcher::Regex(r#"\"model\":\"dual-model\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"input\":"#.to_string()),
-            ]))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"id":"resp-dual","object":"response","created_at":1785811200,"model":"dual-model","status":"completed","output":[{"id":"msg-dual","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"responses-ok","annotations":[]}]}],"usage":{"input_tokens":1,"input_tokens_details":{"cached_tokens":0},"output_tokens":1,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":2},"error":null,"incomplete_details":null,"reasoning":null}"#,
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(body_string_contains(r#""model":"dual-model""#))
+            .and(body_string_contains(r#""input":"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(r#"{"id":"resp-dual","object":"response","created_at":1785811200,"model":"dual-model","status":"completed","output":[{"id":"msg-dual","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"responses-ok","annotations":[]}]}],"usage":{"input_tokens":1,"input_tokens_details":{"cached_tokens":0},"output_tokens":1,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":2},"error":null,"incomplete_details":null,"reasoning":null}"#),
             )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let chat_mock = server
-            .mock("POST", "/v1/chat/completions")
-            .match_body(mockito::Matcher::AllOf(vec![
-                mockito::Matcher::Regex(r#"\"model\":\"dual-model\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"messages\":"#.to_string()),
-            ]))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"id":"chat-dual","model":"dual-model","choices":[{"index":0,"message":{"role":"assistant","content":"chat-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(body_string_contains(r#""model":"dual-model""#))
+            .and(body_string_contains(r#""messages":"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(r#"{"id":"chat-dual","model":"dual-model","choices":[{"index":0,"message":{"role":"assistant","content":"chat-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#),
             )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
         let provider = OpenAiCompatibleProvider::builder(
-            dual_mode_profile(&format!("{}/v1", server.url())),
+            dual_mode_profile(&format!("{}/v1", server.uri())),
             OpenAiCompatibleCredential::unauthenticated(),
         )
         .build()
@@ -1649,45 +1656,44 @@ mod tests {
         for registration in [&responses_registration, &chat_registration] {
             assert!(registration.language_model(future.clone()).is_ok());
         }
-        responses_mock.assert_async().await;
-        chat_mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn responses_stream_has_one_terminal_and_incomplete_eof_fails() {
-        let mut server = mockito::Server::new_async().await;
-        let completed = server
-            .mock("POST", "/v1/responses")
-            .match_body(mockito::Matcher::AllOf(vec![
-                mockito::Matcher::Regex(r#"\"model\":\"dual-model\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"stream\":true"#.to_string()),
-            ]))
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(concat!(
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(body_string_contains(r#""model":"dual-model""#))
+            .and(body_string_contains(r#""stream":true"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(concat!(
                 "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp-stream\",\"created_at\":1785811200,\"model\":\"dual-model\",\"status\":\"in_progress\",\"output\":[],\"usage\":null,\"error\":null,\"incomplete_details\":null,\"reasoning\":null}}\n\n",
                 "data: {\"type\":\"response.output_item.added\",\"sequence_number\":1,\"output_index\":0,\"item\":{\"id\":\"msg-compatible\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
                 "data: {\"type\":\"response.output_item.done\",\"sequence_number\":2,\"output_index\":0,\"item\":{\"id\":\"msg-compatible\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"compatible\",\"annotations\":[]}]}}\n\n",
                 "data: {\"type\":\"response.completed\",\"sequence_number\":3,\"response\":{\"id\":\"resp-stream\",\"created_at\":1785811200,\"model\":\"dual-model\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"compatible\",\"annotations\":[]}]}],\"usage\":{\"input_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":0,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":0},\"error\":null,\"incomplete_details\":null,\"reasoning\":null}}\n\n",
-            ))
-            .expect(1)
-            .create_async()
-            .await;
-        let incomplete = server
-            .mock("POST", "/v1/responses")
-            .match_body(mockito::Matcher::AllOf(vec![
-                mockito::Matcher::Regex(r#"\"model\":\"future:eof\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"stream\":true"#.to_string()),
-            ]))
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(
-                "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp-eof\",\"created_at\":1785811200,\"model\":\"future:eof\",\"status\":\"in_progress\",\"output\":[],\"usage\":null,\"error\":null,\"incomplete_details\":null,\"reasoning\":null}}\n\n",
+            )),
             )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let profile = dual_mode_profile(&format!("{}/v1", server.url()))
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(body_string_contains(r#""model":"future:eof""#))
+            .and(body_string_contains(r#""stream":true"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes("data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp-eof\",\"created_at\":1785811200,\"model\":\"future:eof\",\"status\":\"in_progress\",\"output\":[],\"usage\":null,\"error\":null,\"incomplete_details\":null,\"reasoning\":null}}\n\n"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let profile = dual_mode_profile(&format!("{}/v1", server.uri()))
             .with_responses_codec_policy(Arc::new(CompatibleResponsesPolicy))
             .with_responses_wire_dialect(ResponsesWireDialect::compatible());
         let provider = OpenAiCompatibleProvider::builder(
@@ -1744,33 +1750,31 @@ mod tests {
                 siumai_core::StreamTerminal::Failed { error, .. }
             )) if error.kind() == siumai_core::ErrorKind::UnexpectedEof
         ));
-        completed.assert_async().await;
-        incomplete.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn direct_and_erased_models_use_the_same_authenticated_wire_contract() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/chat/completions")
-            .match_header("authorization", "Bearer test-key")
-            .match_header("accept", "application/json")
-            .match_body(mockito::Matcher::AllOf(vec![
-                mockito::Matcher::Regex(r#"\"model\":\"future:model\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"content\":\"hello\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"stream\":false"#.to_string()),
-            ]))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"id":"chat-1","model":"future:model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(header("authorization", "Bearer test-key"))
+            .and(header("accept", "application/json"))
+            .and(body_string_contains(r#""model":"future:model""#))
+            .and(body_string_contains(r#""content":"hello""#))
+            .and(body_string_contains(r#""stream":false"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(r#"{"id":"chat-1","model":"future:model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#),
             )
             .expect(2)
-            .create_async()
+            .mount(&server)
             .await;
         let profile = OpenAiCompatibleProfile::local_explicit(
             ProviderId::new("local-test").unwrap(),
-            format!("{}/v1", server.url()),
+            format!("{}/v1", server.uri()),
             ReplayDomainId::new("local-test").unwrap(),
             OpenAiCompatibleApiMode::ChatCompletions,
         )
@@ -1799,28 +1803,31 @@ mod tests {
 
         assert_eq!(direct_response, erased_response);
         assert!(direct_response.warnings().is_empty());
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn stream_has_one_completed_terminal_and_preserves_usage_only_chunk() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/chat/completions")
-            .match_body(mockito::Matcher::Regex(r#"\"stream\":true"#.to_string()))
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(concat!(
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(body_string_contains(r#""stream":true"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(concat!(
                 "data: {\"id\":\"chat-1\",\"model\":\"future:model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":1,\"total_tokens\":1}}\n\n",
                 "data: [DONE]\n\n"
-            ))
+            )),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
         let profile = OpenAiCompatibleProfile::local_explicit(
             ProviderId::new("local-test").unwrap(),
-            format!("{}/v1", server.url()),
+            format!("{}/v1", server.uri()),
             ReplayDomainId::new("local-test").unwrap(),
             OpenAiCompatibleApiMode::ChatCompletions,
         )
@@ -1854,23 +1861,27 @@ mod tests {
             siumai_core::LanguageStreamEvent::Usage(usage)
                 if usage.usage().input_tokens == siumai_core::UsageValue::Known(0)
         )));
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn provider_error_keeps_remote_canaries_off_default_diagnostics() {
-        let mut server = mockito::Server::new_async().await;
-        let _mock = server
-            .mock("POST", "/v1/chat/completions")
-            .with_status(400)
-            .with_header("x-request-id", "safe-request-id")
-            .with_header("x-private-canary", "canary-header-secret")
-            .with_body("canary-body-secret")
-            .create_async()
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .insert_header("x-request-id", "safe-request-id")
+                    .insert_header("x-private-canary", "canary-header-secret")
+                    .set_body_bytes("canary-body-secret"),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
         let profile = OpenAiCompatibleProfile::local_explicit(
             ProviderId::new("local-test").unwrap(),
-            format!("{}/v1", server.url()),
+            format!("{}/v1", server.uri()),
             ReplayDomainId::new("local-test").unwrap(),
             OpenAiCompatibleApiMode::ChatCompletions,
         )

@@ -19,6 +19,17 @@ mod veo;
 #[cfg(feature = "vertex")]
 pub mod vertex;
 
+#[cfg(test)]
+fn request_target(target: impl Into<String>) -> impl wiremock::Match {
+    let target = target.into();
+    move |request: &wiremock::Request| {
+        let (path, query) = target
+            .split_once('?')
+            .map_or((target.as_str(), None), |(path, query)| (path, Some(query)));
+        request.url.path() == path && request.url.query() == query
+    }
+}
+
 pub use cached_contents::{
     GeminiCachedContent, GeminiCachedContentExpiration, GeminiCachedContentListQuery,
     GeminiCachedContentName, GeminiCachedContentNameError, GeminiCachedContentPage,

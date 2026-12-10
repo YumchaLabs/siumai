@@ -367,25 +367,28 @@ fn request_build_error(source: RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use mockito::Matcher;
+    use regex::Regex;
     use siumai_core::{ReplayDomain, ReplayDomainId};
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     use super::*;
     use crate::xai::{XaiCredential, XaiProvider};
 
     #[tokio::test]
     async fn upload_orders_ttl_before_file_and_lifecycle_is_typed() {
-        let mut server = mockito::Server::new_async().await;
-        let upload = server
-            .mock("POST", "/v1/files")
-            .match_body(Matcher::Regex(
-                "name=\"purpose\"[\\s\\S]*assistants[\\s\\S]*name=\"expires_after\"[\\s\\S]*7200[\\s\\S]*name=\"file\"".to_string(),
-            ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
+        let server = MockServer::start().await;
+        let multipart = Regex::new(
+            r#"name="purpose"[\s\S]*assistants[\s\S]*name="expires_after"[\s\S]*7200[\s\S]*name="file""#,
+        )
+        .unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/files"))
+            .and(move |request: &Request| {
+                multipart.is_match(&String::from_utf8_lossy(&request.body))
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id":"file_123",
                     "object":"file",
                     "bytes":4,
@@ -393,34 +396,31 @@ mod tests {
                     "expires_at":7201,
                     "filename":"doc.txt",
                     "purpose":"assistants"
-                })
-                .to_string(),
-            )
-            .create_async()
+            })))
+            .expect(1)
+            .mount(&server)
             .await;
-        let retrieve = server
-            .mock("GET", "/v1/files/file_123")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
+        Mock::given(method("GET"))
+            .and(path("/v1/files/file_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id":"file_123",
                     "bytes":4,
                     "filename":"doc.txt"
-                })
-                .to_string(),
-            )
-            .create_async()
+            })))
+            .expect(1)
+            .mount(&server)
             .await;
-        let delete = server
-            .mock("DELETE", "/v1/files/file_123")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(serde_json::json!({"id":"file_123","deleted":true}).to_string())
-            .create_async()
+        Mock::given(method("DELETE"))
+            .and(path("/v1/files/file_123"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id":"file_123","deleted":true})),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = XaiProvider::builder(XaiCredential::unauthenticated())
-            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.url())).unwrap())
+            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.uri())).unwrap())
             .with_replay_domain(ReplayDomain::custom(
                 ReplayDomainId::new("test-xai-files").unwrap(),
             ))
@@ -446,9 +446,7 @@ mod tests {
             .await
             .unwrap();
 
-        upload.assert_async().await;
-        retrieve.assert_async().await;
-        delete.assert_async().await;
+        server.verify().await;
         assert_eq!(retrieved.filename.as_deref(), Some("doc.txt"));
         assert!(deleted.deleted);
         assert!(serde_json::from_str::<XaiFileId>(r#""../escape""#).is_err());

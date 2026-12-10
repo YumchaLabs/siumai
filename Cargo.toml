@@ -113,7 +113,6 @@ axum = "0.8"
 http-body-util = "0.1"
 
 # Dev dependencies
-mockito = "1.0"
 wiremock = "0.6"
 tokio-rustls = { version = "0.26.6", default-features = false }
 

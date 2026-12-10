@@ -287,32 +287,34 @@ fn request_build_error(source: RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use mockito::Matcher;
+    use crate::request_target;
     use siumai_core::{SpeechRequest, UsageValue};
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::deepgram::{DeepgramCredential, DeepgramProvider};
 
     #[tokio::test]
     async fn synthesizes_buffered_aura_audio_with_unknown_usage() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock(
-                "POST",
-                "/v1/speak?model=aura-2-thalia-en&encoding=mp3&bit_rate=48000&mip_opt_out=true&speed=1.2",
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/speak?model=aura-2-thalia-en&encoding=mp3&bit_rate=48000&mip_opt_out=true&speed=1.2"))
+            .and(header("accept", "audio/*"))
+            .and(body_json(serde_json::json!({ "text": "hello" })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "audio/mpeg")
+                    .insert_header("dg-request-id", "request-1")
+                    .insert_header("dg-char-count", "5")
+                    .set_body_bytes([b'I', b'D', b'3', 4]),
             )
-            .match_header("accept", "audio/*")
-            .match_body(Matcher::Json(serde_json::json!({ "text": "hello" })))
-            .with_status(200)
-            .with_header("content-type", "audio/mpeg")
-            .with_header("dg-request-id", "request-1")
-            .with_header("dg-char-count", "5")
-            .with_body([b'I', b'D', b'3', 4])
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = DeepgramProvider::builder(DeepgramCredential::unauthenticated())
-            .with_endpoint(EndpointConfig::local_explicit(server.url()).unwrap())
+            .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
             .build()
             .unwrap();
         let model = provider.default_speech_model().unwrap();
@@ -333,7 +335,7 @@ mod tests {
             .await
             .unwrap();
 
-        mock.assert_async().await;
+        server.verify().await;
         assert_eq!(response.media_type, "audio/mpeg");
         assert_eq!(response.audio.as_ref(), [b'I', b'D', b'3', 4]);
         assert_eq!(response.metadata.request_id.as_deref(), Some("request-1"));

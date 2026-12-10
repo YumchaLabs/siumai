@@ -323,7 +323,10 @@ fn request_build_error(source: siumai_transport::RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use crate::request_target;
     use std::time::Duration;
+    use wiremock::matchers::{body_json, body_string_contains, header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use base64::Engine as _;
     use siumai_core::{
@@ -348,23 +351,36 @@ mod tests {
             .unwrap()
     }
 
+    fn body_regex(pattern: &str) -> impl wiremock::Match {
+        let pattern = regex::Regex::new(pattern).unwrap();
+        move |request: &wiremock::Request| {
+            std::str::from_utf8(&request.body).is_ok_and(|body| pattern.is_match(body))
+        }
+    }
+
     #[tokio::test]
     async fn nano_banana_3_encodes_8k_transparent_png_and_decodes_image_bytes() {
         use serde_json::json;
 
-        let mut server = mockito::Server::new_async().await;
-        let mock = server.mock("POST", "/v1/interactions")
-            .match_body(mockito::Matcher::Json(json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(body_json(json!({
                 "model": GEMINI_NANO_BANANA_3,
                 "input": "A paper boat",
                 "response_format": {"type": "image", "image_size": "8K", "background": "transparent", "mime_type": "image/png"}
             })))
-            .with_status(200)
-            .with_body(json!({
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({
                 "id": "nano-3", "status": "completed", "model": GEMINI_NANO_BANANA_3,
                 "steps": [{"type": "model_output", "content": [{"type": "image", "data": "AQID", "mime_type": "image/png"}]}]
-            }).to_string()).create_async().await;
-        let model = provider(server.url()).image(GEMINI_NANO_BANANA_3).unwrap();
+            }).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let model = provider(server.uri()).image(GEMINI_NANO_BANANA_3).unwrap();
         let settings = GeminiImageOptions::new()
             .with_image_size(GeminiImageSize::EightK)
             .with_background(ImageBackground::Transparent);
@@ -381,7 +397,7 @@ mod tests {
             response.images[0].data,
             MediaData::Bytes(vec![1_u8, 2, 3].into())
         );
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     fn success_body() -> String {
@@ -521,27 +537,27 @@ mod tests {
 
     #[tokio::test]
     async fn direct_and_registration_paths_share_the_interactions_contract() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/interactions")
-            .match_header("x-goog-api-key", "test-key")
-            .match_header("accept", "application/json")
-            .match_body(mockito::Matcher::AllOf(vec![
-                mockito::Matcher::Regex(r#"\"model\":\"gemini-3.1-flash-image\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"input\":\"mountains\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"type\":\"image\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"mime_type\":\"image/jpeg\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"aspect_ratio\":\"16:9\""#.to_string()),
-                mockito::Matcher::Regex(r#"\"image_size\":\"2K\""#.to_string()),
-            ]))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_header("x-request-id", "request-1")
-            .with_body(success_body())
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("x-goog-api-key", "test-key"))
+            .and(header("accept", "application/json"))
+            .and(body_regex(r#"\"model\":\"gemini-3.1-flash-image\""#))
+            .and(body_string_contains(r#""input":"mountains""#))
+            .and(body_string_contains(r#""type":"image""#))
+            .and(body_string_contains(r#""mime_type":"image/jpeg""#))
+            .and(body_string_contains(r#""aspect_ratio":"16:9""#))
+            .and(body_string_contains(r#""image_size":"2K""#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("x-request-id", "request-1")
+                    .set_body_bytes(success_body()),
+            )
             .expect(2)
-            .create_async()
+            .mount(&server)
             .await;
-        let provider = provider(server.url());
+        let provider = provider(server.uri());
         let request = ImageRequest::new("mountains")
             .unwrap()
             .with_format("jpeg")
@@ -575,7 +591,7 @@ mod tests {
             &direct_response.images[0].data,
             MediaData::Bytes(bytes) if bytes.as_ref() == b"image-0"
         ));
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[test]
@@ -707,30 +723,32 @@ mod tests {
 
     #[tokio::test]
     async fn uri_output_and_unknown_usage_remain_representable() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/interactions")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
-                    "id": "interaction-uri",
-                    "status": "completed",
-                    "steps": [{
-                        "type": "model_output",
-                        "content": [{
-                            "type": "image",
-                            "uri": "https://example.invalid/image.png",
-                            "mime_type": "image/png"
-                        }]
-                    }]
-                })
-                .to_string(),
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        serde_json::json!({
+                            "id": "interaction-uri",
+                            "status": "completed",
+                            "steps": [{
+                                "type": "model_output",
+                                "content": [{
+                                    "type": "image",
+                                    "uri": "https://example.invalid/image.png",
+                                    "mime_type": "image/png"
+                                }]
+                            }]
+                        })
+                        .to_string(),
+                    ),
             )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let response = provider(server.url())
+        let response = provider(server.uri())
             .image(MODEL)
             .unwrap()
             .generate_image(
@@ -744,7 +762,7 @@ mod tests {
             MediaData::Url(uri) if uri == "https://example.invalid/image.png"
         ));
         assert_eq!(response.usage.input_tokens, UsageValue::Unknown);
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -769,16 +787,18 @@ mod tests {
 
     #[tokio::test]
     async fn provider_errors_are_sanitized_and_never_replayed() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/v1/interactions")
-            .with_status(500)
-            .with_header("x-request-id", "canary-header-secret")
-            .with_body("canary-body-secret")
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .insert_header("x-request-id", "canary-header-secret")
+                    .set_body_bytes("canary-body-secret"),
+            )
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let error = provider(server.url())
+        let error = provider(server.uri())
             .image(MODEL)
             .unwrap()
             .generate_image(
@@ -795,7 +815,7 @@ mod tests {
         let debug = format!("{error:?}");
         assert!(!debug.contains("canary-header-secret"));
         assert!(!debug.contains("canary-body-secret"));
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[test]

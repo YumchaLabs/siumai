@@ -277,16 +277,14 @@ fn resolve_options(options: CallOptions) -> Result<CallOptions, ServerGatewayErr
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
-    use siumai_core::stream::established_stream;
+    use siumai_core::testing::MockLanguageModel;
     use siumai_core::{
-        ContentPart, FallbackPlan, FallbackPolicy, LanguageCompletionReason, LanguageStream,
-        LanguageStreamEvent, Message, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId,
-        ProviderId, StreamTerminal, Usage,
+        FallbackPlan, FallbackPolicy, Message, MessageRole, Model, ModelDescriptor, ModelFamily,
+        ModelId, ProviderId,
     };
     use siumai_runtime::approval::TrustIdentity;
     use siumai_runtime::tool::{ApprovalDecision, ApprovalDecisionError};
@@ -295,12 +293,6 @@ mod tests {
 
     struct NeverCalledModel {
         descriptor: ModelDescriptor,
-    }
-
-    struct RecordingModel {
-        descriptor: ModelDescriptor,
-        generate_options: Mutex<Vec<CallOptions>>,
-        stream_options: Mutex<Vec<CallOptions>>,
     }
 
     struct AwaitExternal {
@@ -343,72 +335,9 @@ mod tests {
         }
     }
 
-    impl RecordingModel {
-        fn new() -> Self {
-            Self {
-                descriptor: ModelDescriptor::new(
-                    ProviderId::new("test").unwrap(),
-                    ModelId::new("recording").unwrap(),
-                    ModelFamily::Language,
-                ),
-                generate_options: Mutex::new(Vec::new()),
-                stream_options: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
     impl Model for NeverCalledModel {
         fn descriptor(&self) -> &ModelDescriptor {
             &self.descriptor
-        }
-    }
-
-    impl Model for RecordingModel {
-        fn descriptor(&self) -> &ModelDescriptor {
-            &self.descriptor
-        }
-    }
-
-    #[async_trait]
-    impl LanguageModel for RecordingModel {
-        async fn generate(
-            &self,
-            _request: LanguageRequest,
-            options: CallOptions,
-        ) -> Result<LanguageResponse, Error> {
-            self.generate_options.lock().unwrap().push(options);
-            Ok(LanguageResponse::completed(
-                vec![ContentPart::Text {
-                    text: "ok".to_string(),
-                }],
-                LanguageCompletionReason::Stop,
-                Usage::default(),
-            )
-            .unwrap())
-        }
-
-        async fn stream(
-            &self,
-            _request: LanguageRequest,
-            options: CallOptions,
-        ) -> Result<LanguageStream, Error> {
-            self.stream_options.lock().unwrap().push(options.clone());
-            let cancellation = options.cancellation().clone();
-            let response = LanguageResponse::completed(
-                vec![ContentPart::Text {
-                    text: "done".to_string(),
-                }],
-                LanguageCompletionReason::Stop,
-                Usage::default(),
-            )
-            .unwrap();
-            Ok(established_stream(cancellation, |_| {
-                futures::stream::iter([Ok(LanguageStreamEvent::Terminal(
-                    StreamTerminal::Completed {
-                        response: Box::new(response),
-                    },
-                ))])
-            }))
         }
     }
 
@@ -450,7 +379,13 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_preserves_resolved_call_intent_for_single_and_runtime_routes() {
-        let model = Arc::new(RecordingModel::new());
+        let model = Arc::new(
+            MockLanguageModel::new()
+                .with_provider_id("test")
+                .with_model_id("recording")
+                .with_text("ok")
+                .with_text("ok"),
+        );
         let route = RouteId::new("tools").unwrap();
         let gateway = ServerGateway::new(model.clone()).enable_local_tools(
             route.clone(),
@@ -481,13 +416,14 @@ mod tests {
             .unwrap();
 
         {
-            let generate_options = model.generate_options.lock().unwrap();
-            assert_eq!(generate_options.len(), 1);
-            assert_eq!(generate_options[0].timeout(), None);
-            assert_eq!(generate_options[0].retry().maximum_attempts(), Some(2));
+            let calls = model.recorded_calls();
+            assert_eq!(calls.len(), 1);
+            assert!(!calls[0].is_stream);
+            let options = &calls[0].options;
+            assert_eq!(options.timeout(), None);
+            assert_eq!(options.retry().maximum_attempts(), Some(2));
             assert!(
-                generate_options[0].deadline().unwrap()
-                    >= generate_invoked_at + Duration::from_millis(925)
+                options.deadline().unwrap() >= generate_invoked_at + Duration::from_millis(925)
             );
         }
 
@@ -503,13 +439,13 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(terminal, RunOutcome::Completed(_)));
-        let generate_options = model.generate_options.lock().unwrap();
-        assert_eq!(generate_options.len(), 2);
-        assert_eq!(generate_options[1].timeout(), None);
-        assert_eq!(generate_options[1].retry().maximum_attempts(), Some(2));
-        assert!(
-            generate_options[1].deadline().unwrap() >= run_invoked_at + Duration::from_millis(925)
-        );
+        let calls = model.recorded_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[1].is_stream);
+        let options = &calls[1].options;
+        assert_eq!(options.timeout(), None);
+        assert_eq!(options.retry().maximum_attempts(), Some(2));
+        assert!(options.deadline().unwrap() >= run_invoked_at + Duration::from_millis(925));
     }
 
     #[tokio::test]
@@ -560,38 +496,12 @@ mod tests {
         assert!(matches!(error, ServerGatewayError::TrustRouteMismatch));
     }
 
-    struct RoutedGatewayModel {
-        descriptor: ModelDescriptor,
-        route: RouteId,
-    }
-
-    impl Model for RoutedGatewayModel {
-        fn descriptor(&self) -> &ModelDescriptor {
-            &self.descriptor
-        }
-
-        fn route_id(&self) -> Option<&RouteId> {
-            Some(&self.route)
-        }
-    }
-
-    #[async_trait]
-    impl LanguageModel for RoutedGatewayModel {
-        async fn generate(
-            &self,
-            _request: LanguageRequest,
-            _options: CallOptions,
-        ) -> Result<LanguageResponse, Error> {
-            panic!("model must not be called when route check fails")
-        }
-
-        async fn stream(
-            &self,
-            _request: LanguageRequest,
-            _options: CallOptions,
-        ) -> Result<LanguageStream, Error> {
-            panic!("model must not be called when route check fails")
-        }
+    fn routed_model(model: &str, route: RouteId) -> MockLanguageModel {
+        MockLanguageModel::new()
+            .with_provider_id("test")
+            .with_model_id(model)
+            .with_route_id(route)
+            .with_handler(|_, _| panic!("model must not be called when route check fails"))
     }
 
     #[tokio::test]
@@ -602,14 +512,7 @@ mod tests {
 
         let route_a = RouteId::new("route-a").unwrap();
         let route_b = RouteId::new("route-b").unwrap();
-        let make_model = |route: RouteId| RoutedGatewayModel {
-            descriptor: ModelDescriptor::new(
-                ProviderId::new("test").unwrap(),
-                ModelId::new("model").unwrap(),
-                ModelFamily::Language,
-            ),
-            route,
-        };
+        let make_model = |route| routed_model("model", route);
 
         let inner = FallbackLanguageModel::builder(make_model(route_a.clone()))
             .fallback(make_model(route_b))
@@ -646,7 +549,7 @@ mod tests {
     }
 
     struct RouteGraphModel {
-        model: RoutedGatewayModel,
+        model: MockLanguageModel,
         candidates: Vec<Arc<dyn LanguageModel>>,
         policy: FallbackPolicy,
         checks: Arc<AtomicUsize>,
@@ -693,10 +596,7 @@ mod tests {
         candidates: Vec<Arc<dyn LanguageModel>>,
     ) -> Arc<dyn LanguageModel> {
         Arc::new(RouteGraphModel {
-            model: RoutedGatewayModel {
-                descriptor: NeverCalledModel::new().descriptor,
-                route: route.clone(),
-            },
+            model: routed_model("never-called", route.clone()),
             candidates,
             policy: FallbackPolicy::default(),
             checks: Arc::clone(checks),

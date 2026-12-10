@@ -593,9 +593,10 @@ fn request_build_error(source: RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use mockito::Matcher;
     use siumai_core::{ReplayDomain, ReplayDomainId};
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::xai::{XaiCredential, XaiProvider};
@@ -614,27 +615,26 @@ mod tests {
 
     #[tokio::test]
     async fn create_and_retrieve_typed_video_job() {
-        let mut server = mockito::Server::new_async().await;
-        let create = server
-            .mock("POST", "/v1/videos/generations")
-            .match_body(Matcher::Json(serde_json::json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/videos/generations"))
+            .and(body_json(serde_json::json!({
                 "model":"grok-imagine-video-1.5",
                 "prompt":"a crab walking through tokyo",
                 "duration":5,
                 "aspect_ratio":"4:3",
                 "resolution":"1080p"
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(serde_json::json!({"request_id":"video_job_1"}).to_string())
-            .create_async()
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"request_id":"video_job_1"})),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
-        let status = server
-            .mock("GET", "/v1/videos/video_job_1")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
+        Mock::given(method("GET"))
+            .and(path("/v1/videos/video_job_1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "status":"done",
                     "progress":1.0,
                     "video":{
@@ -643,13 +643,12 @@ mod tests {
                         "respect_moderation":true
                     },
                     "usage":{"cost_in_usd_ticks":25}
-                })
-                .to_string(),
-            )
-            .create_async()
+            })))
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = XaiProvider::builder(XaiCredential::unauthenticated())
-            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.url())).unwrap())
+            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.uri())).unwrap())
             .with_replay_domain(ReplayDomain::custom(
                 ReplayDomainId::new("test-xai-video").unwrap(),
             ))
@@ -673,8 +672,7 @@ mod tests {
             .await
             .unwrap();
 
-        create.assert_async().await;
-        status.assert_async().await;
+        server.verify().await;
         let XaiVideoJobState::Completed { video, .. } = state else {
             panic!("expected completed video");
         };

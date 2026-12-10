@@ -72,6 +72,6 @@ url = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
-mockito.workspace = true
+regex = "1"
 tokio.workspace = true
 wiremock.workspace = true

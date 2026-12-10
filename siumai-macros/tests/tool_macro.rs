@@ -1,5 +1,8 @@
 #![deny(unsafe_code)]
 
+#[path = "tool_macro/state.rs"]
+mod state;
+
 use std::sync::Arc;
 use std::time::Duration;
 

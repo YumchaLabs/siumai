@@ -528,16 +528,18 @@ fn request_build_error(source: RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use mockito::Matcher;
+    use regex::Regex;
     use siumai_core::{TranscriptionModelProvider, UsageValue};
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     use super::*;
     use crate::xai::{XaiCredential, XaiProvider};
 
-    fn provider(server: &mockito::ServerGuard) -> XaiProvider {
+    fn provider(server: &MockServer) -> XaiProvider {
         XaiProvider::builder(XaiCredential::unauthenticated())
-            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.url())).unwrap())
+            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.uri())).unwrap())
             .with_replay_domain(siumai_core::ReplayDomain::custom(
                 siumai_core::ReplayDomainId::new("test-xai-media").unwrap(),
             ))
@@ -547,60 +549,52 @@ mod tests {
 
     #[tokio::test]
     async fn portable_image_speech_and_transcription_use_native_endpoints() {
-        let mut server = mockito::Server::new_async().await;
-        let image = server
-            .mock("POST", "/v1/images/generations")
-            .match_body(Matcher::Json(serde_json::json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/images/generations"))
+            .and(body_json(serde_json::json!({
                 "model": models::image::GROK_IMAGINE_IMAGE_2_0,
                 "prompt": "a rust crab",
                 "n": 1,
                 "response_format": "url"
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "data":[{
                         "url":"https://cdn.example.com/image.png",
                         "mime_type":"image/png",
                         "revised_prompt":"a polished rust crab"
                     }],
                     "usage":{"cost_in_usd_ticks":12}
-                })
-                .to_string(),
-            )
-            .create_async()
+            })))
+            .expect(1)
+            .mount(&server)
             .await;
-        let speech = server
-            .mock("POST", "/v1/tts")
-            .match_body(Matcher::Json(serde_json::json!({
+        Mock::given(method("POST"))
+            .and(path("/v1/tts"))
+            .and(body_json(serde_json::json!({
                 "text":"hello",
                 "voice_id":"eve",
                 "language":"auto",
                 "output_format":{"codec":"mp3"}
             })))
-            .with_status(200)
-            .with_header("content-type", "audio/mpeg")
-            .with_body(*b"ID3")
-            .create_async()
+            .respond_with(ResponseTemplate::new(200).set_body_raw(*b"ID3", "audio/mpeg"))
+            .expect(1)
+            .mount(&server)
             .await;
-        let transcription = server
-            .mock("POST", "/v1/stt")
-            .match_body(Matcher::Regex(
-                "name=\"language\"[\\s\\S]*english[\\s\\S]*name=\"file\"".to_string(),
-            ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
+        let multipart = Regex::new(r#"name="language"[\s\S]*english[\s\S]*name="file""#).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/stt"))
+            .and(move |request: &Request| {
+                multipart.is_match(&String::from_utf8_lossy(&request.body))
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "text":"hello",
                     "language":"english",
                     "duration":0.5,
                     "words":[{"text":"hello","start":0.0,"end":0.5}]
-                })
-                .to_string(),
-            )
-            .create_async()
+            })))
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = provider(&server);
 
@@ -630,9 +624,7 @@ mod tests {
             .await
             .unwrap();
 
-        image.assert_async().await;
-        speech.assert_async().await;
-        transcription.assert_async().await;
+        server.verify().await;
         assert!(matches!(image_response.images[0].data, MediaData::Url(_)));
         assert_eq!(speech_response.audio.as_ref(), b"ID3");
         assert_eq!(transcription_response.segments.len(), 1);
@@ -664,21 +656,27 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_transcription_models_precede_the_audio_file() {
-        let mut server = mockito::Server::new_async().await;
+        let server = MockServer::start().await;
         let provider = provider(&server);
         for model in [
             models::transcription::GROK_VOICE_TRANSCRIBE_2_0,
             "future-stt",
         ] {
-            let fixture = server
-                .mock("POST", "/v1/stt")
-                .match_body(Matcher::Regex(format!(
-                    r#"name="model"[\s\S]*\r\n\r\n{model}\r\n[\s\S]*name="language"[\s\S]*name="file"[\s\S]*\r\n\r\nRIFF\r\n--[^\r\n]+--\r\n$"#
-                )))
-                .with_status(200)
-                .with_header("content-type", "application/json")
-                .with_body(r#"{"text":"hello"}"#)
-                .create_async()
+            let multipart = Regex::new(&format!(
+                r#"name="model"[\s\S]*\r\n\r\n{model}\r\n[\s\S]*name="language"[\s\S]*name="file"[\s\S]*\r\n\r\nRIFF\r\n--[^\r\n]+--\r\n$"#
+            ))
+            .unwrap();
+            Mock::given(method("POST"))
+                .and(path("/v1/stt"))
+                .and(move |request: &Request| {
+                    multipart.is_match(&String::from_utf8_lossy(&request.body))
+                })
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(r#"{"text":"hello"}"#, "application/json"),
+                )
+                .expect(1)
+                .mount(&server)
                 .await;
             let model = ModelId::new(model).unwrap();
             let response = provider
@@ -694,7 +692,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.metadata.model.as_ref(), Some(&model));
-            fixture.assert_async().await;
+            server.verify().await;
         }
     }
 }

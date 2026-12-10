@@ -23,6 +23,9 @@ use siumai_transport::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "transport_contract/provider_transport_source_contract.rs"]
+mod provider_transport_source_contract;
+
 #[derive(Clone)]
 enum ServerAction {
     DropAfterRead,
