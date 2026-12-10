@@ -865,6 +865,16 @@ mod popular_presets {
             let mut child = tokio::process::Command::new(env::current_exe().unwrap());
             child.args(["--exact", "preset_contract::popular_presets::presets_read_credentials_and_local_base_urls_from_the_environment"])
                 .env(TEST_MODE, mode);
+            for proxy_var in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                child.env_remove(proxy_var);
+            }
             for key in cloud_keys
                 .into_iter()
                 .chain(["LMSTUDIO_API_KEY", "VLLM_API_KEY"])

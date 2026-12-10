@@ -1173,7 +1173,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(request_target(PATH))
-            .respond_with(ResponseTemplate::new(503))
+            .respond_with(ResponseTemplate::new(503).insert_header("connection", "close"))
             .expect(2)
             .mount(&server)
             .await;
@@ -1185,7 +1185,7 @@ mod tests {
             .await;
         Mock::given(method("PATCH"))
             .and(request_target(format!("{PATH}?updateMask=expireTime")))
-            .respond_with(ResponseTemplate::new(503))
+            .respond_with(ResponseTemplate::new(503).insert_header("connection", "close"))
             .expect(2)
             .mount(&server)
             .await;

@@ -26,6 +26,7 @@ async fn portable_image_adapter_projects_one_bounded_seedream_call() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v3/images/generations"))
+        .and(|request: &Request| request.url.query().is_none())
         .and(body_string_contains(format!(
             r#""model":"{SEEDREAM_5_0_260128}""#
         )))
@@ -74,6 +75,7 @@ async fn native_video_tasks_cover_create_retrieve_list_and_delete() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v3/contents/generations/tasks"))
+        .and(|request: &Request| request.url.query().is_none())
         .and(body_string_contains(format!(
             r#""model":"{DREAMINA_SEEDANCE_2_0_260128}""#
         )))
@@ -87,6 +89,7 @@ async fn native_video_tasks_cover_create_retrieve_list_and_delete() {
         .await;
     Mock::given(method("GET"))
         .and(path("/api/v3/contents/generations/tasks/cgt-media-1"))
+        .and(|request: &Request| request.url.query().is_none())
         .respond_with(ResponseTemplate::new(200).set_body_raw(format!(
             r#"{{"id":"cgt-media-1","model":"{DREAMINA_SEEDANCE_2_0_260128}","status":"succeeded","content":{{"video_url":"https://media.example.test/private.mp4"}},"usage":{{"completion_tokens":42}}}}"#
         ), "application/json"))
@@ -106,6 +109,7 @@ async fn native_video_tasks_cover_create_retrieve_list_and_delete() {
         .await;
     Mock::given(method("DELETE"))
         .and(path("/api/v3/contents/generations/tasks/cgt-media-1"))
+        .and(|request: &Request| request.url.query().is_none())
         .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
         .expect(1)
         .mount(&server)

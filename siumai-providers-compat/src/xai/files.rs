@@ -385,6 +385,7 @@ mod tests {
         .unwrap();
         Mock::given(method("POST"))
             .and(path("/v1/files"))
+            .and(|request: &Request| request.url.query().is_none())
             .and(move |request: &Request| {
                 multipart.is_match(&String::from_utf8_lossy(&request.body))
             })
@@ -402,6 +403,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/files/file_123"))
+            .and(|request: &Request| request.url.query().is_none())
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "id":"file_123",
                     "bytes":4,
@@ -412,6 +414,7 @@ mod tests {
             .await;
         Mock::given(method("DELETE"))
             .and(path("/v1/files/file_123"))
+            .and(|request: &Request| request.url.query().is_none())
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"id":"file_123","deleted":true})),

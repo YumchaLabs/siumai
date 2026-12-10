@@ -2775,14 +2775,30 @@ mod trusted_connect_tls_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                drop(stream);
-            }
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("local fixture accepted connection before timeout")
+                .expect("accept succeeded");
+            let mut buf = [0u8; 512];
+            let read = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::io::AsyncReadExt::read(&mut stream, &mut buf),
+            )
+            .await
+            .expect("request head arrived before timeout")
+            .expect("request head read succeeded");
+            let request_head = String::from_utf8_lossy(&buf[..read]);
+            assert!(
+                request_head.contains("query-secret-canary"),
+                "expected query credential on wire before closing socket"
+            );
+            drop(stream);
         });
         let transport = ProviderTransport::builder(
             EndpointConfig::local_explicit(format!("http://{address}")).unwrap(),
         )
         .with_auth(Arc::new(QueryAuth))
+        .with_http_transport_settings(ProviderHttpTransportSettings::strict_direct())
         .build()
         .unwrap();
         let error = transport
@@ -2802,6 +2818,14 @@ mod trusted_connect_tls_tests {
             let source_text = format!("{source:?} {source}");
             assert!(!source_text.contains("query-secret-canary"));
             cursor = source.source();
+        }
+        let sensitive = error.sensitive_source().unwrap().expose();
+        assert!(!format!("{sensitive:?} {sensitive}").contains("query-secret-canary"));
+        let mut sensitive_cursor = sensitive.source();
+        while let Some(source) = sensitive_cursor {
+            let source_text = format!("{source:?} {source}");
+            assert!(!source_text.contains("query-secret-canary"));
+            sensitive_cursor = source.source();
         }
     }
 }

@@ -530,14 +530,14 @@ async fn portable_rerank_shares_the_call_timeout_across_pages() {
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(response)
-                    .set_delay(Duration::from_millis(200)),
+                    .set_delay(Duration::from_millis(300)),
             )
             .expect(1)
             .mount(&server)
             .await;
     }
     let options = CallOptions::default()
-        .with_timeout(Duration::from_millis(320))
+        .with_timeout(Duration::from_millis(500))
         .unwrap();
     let error = model.rerank(request(), options).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Timeout);

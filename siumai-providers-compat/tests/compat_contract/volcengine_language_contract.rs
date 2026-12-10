@@ -34,6 +34,7 @@ async fn chat_sends_ark_thinking_and_decodes_reasoning() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .and(body_string_contains(format!(r#""model":"{TEST_MODEL}""#)))
         .and(body_string_contains(r#""thinking":{"type":"enabled"}"#))
         .and(body_string_contains(r#""stream":false"#))
@@ -145,6 +146,7 @@ async fn responses_stream_preserves_ark_citation_and_settles_once() {
         .collect::<String>();
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .and(header(ARK_BETA_KNOWLEDGE_SEARCH_HEADER, "true"))
         .and(body_string_contains(r#""type":"knowledge_search""#))
         .and(body_string_contains(r#""stream":true"#))
@@ -197,6 +199,7 @@ async fn responses_preserves_sanitized_http_error_diagnostics() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .respond_with(ResponseTemplate::new(400)
             .insert_header("x-request-id", "ark-request-42")
             .set_body_raw(
@@ -228,6 +231,7 @@ async fn responses_remote_mcp_adds_the_required_beta_header_and_typed_controls()
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .and(header(ARK_BETA_MCP_HEADER, "true"))
         .and(body_string_contains(r#""type":"mcp""#))
         .and(body_string_contains(r#""server_label":"docs""#))

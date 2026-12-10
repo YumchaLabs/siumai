@@ -187,6 +187,7 @@ async fn external_direct_decoder_preserves_native_output_and_partial_failure_car
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/native"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .and(header("accept", "application/json"))
         .and(header("x-provider-beta", "enabled"))
         .and(body_string_contains(r#""future_request_field":true"#))
@@ -231,6 +232,7 @@ async fn external_direct_decoder_preserves_native_output_and_partial_failure_car
 
     Mock::given(method("POST"))
         .and(path("/v1/partial"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
         .expect(1)
         .mount(&server)
@@ -251,6 +253,7 @@ async fn external_sse_decoder_preserves_custom_native_events_and_child_cancellat
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/native-stream"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .and(header("accept", "text/event-stream"))
         .respond_with(
             ResponseTemplate::new(200)
@@ -349,6 +352,7 @@ async fn non_success_response_is_classified_bounded_and_redacted() {
     );
     Mock::given(method("POST"))
         .and(path("/v1/rejected"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .respond_with(
             ResponseTemplate::new(429)
                 .insert_header("x-private-canary", "header-secret-canary")
@@ -390,6 +394,7 @@ async fn stream_rejection_is_bounded_and_decoder_is_not_started() {
     );
     Mock::given(method("POST"))
         .and(path("/v1/rejected-stream"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .respond_with(
             ResponseTemplate::new(503)
                 .insert_header("x-private-canary", "stream-header-secret-canary")

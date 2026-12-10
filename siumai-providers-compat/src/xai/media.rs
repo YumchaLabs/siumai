@@ -552,6 +552,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/images/generations"))
+            .and(|request: &Request| request.url.query().is_none())
             .and(body_json(serde_json::json!({
                 "model": models::image::GROK_IMAGINE_IMAGE_2_0,
                 "prompt": "a rust crab",
@@ -571,6 +572,7 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/v1/tts"))
+            .and(|request: &Request| request.url.query().is_none())
             .and(body_json(serde_json::json!({
                 "text":"hello",
                 "voice_id":"eve",
@@ -584,6 +586,7 @@ mod tests {
         let multipart = Regex::new(r#"name="language"[\s\S]*english[\s\S]*name="file""#).unwrap();
         Mock::given(method("POST"))
             .and(path("/v1/stt"))
+            .and(|request: &Request| request.url.query().is_none())
             .and(move |request: &Request| {
                 multipart.is_match(&String::from_utf8_lossy(&request.body))
             })
@@ -668,6 +671,7 @@ mod tests {
             .unwrap();
             Mock::given(method("POST"))
                 .and(path("/v1/stt"))
+                .and(|request: &Request| request.url.query().is_none())
                 .and(move |request: &Request| {
                     multipart.is_match(&String::from_utf8_lossy(&request.body))
                 })

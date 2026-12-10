@@ -6,10 +6,11 @@ use serde_json::json;
 use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
     ContentAnnotationTarget, ContentPart, ErrorKind, GenerationConfig, LanguageCompletionReason,
-    LanguageInput, LanguageModel, LanguageRequest, LanguageRequestError, LanguageResponse, Message,
-    MessagePart, MessageRole, ModelDescriptor, ModelFamily, ModelId, OpaqueProviderItem,
-    ProtocolId, ProviderId, ProviderProvenance, ReplayDomain, ReplayDomainId, StructuredOutputSpec,
-    ToolCall, ToolChoice, ToolOutcome, ToolSpec, TypedProviderAnnotation, Usage,
+    LanguageInput, LanguageModel, LanguageRequest, LanguageRequestError, LanguageResponse,
+    LanguageStreamEvent, Message, MessagePart, MessageRole, ModelDescriptor, ModelFamily, ModelId,
+    OpaqueProviderItem, ProtocolId, ProviderId, ProviderProvenance, ReplayDomain, ReplayDomainId,
+    StreamTerminal, StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome, ToolSpec,
+    TypedProviderAnnotation, Usage,
 };
 use siumai_runtime::tool::{ApprovalPolicy, ToolBinding, ToolSet};
 use siumai_runtime::{
@@ -32,10 +33,20 @@ fn scripted_model(
     .with_replay_domain(ReplayDomain::custom(
         ReplayDomainId::new("model-switching-test").expect("valid replay domain"),
     ));
-    Arc::new(responses.into_iter().fold(
-        MockLanguageModel::new().with_descriptor(descriptor),
-        MockLanguageModel::with_response,
-    ))
+    Arc::new(
+        responses.into_iter().fold(
+            MockLanguageModel::new()
+                .with_descriptor(descriptor)
+                .stream_only(),
+            |mock, response| {
+                mock.with_stream_events(vec![Ok(LanguageStreamEvent::Terminal(
+                    StreamTerminal::Completed {
+                        response: Box::new(response),
+                    },
+                ))])
+            },
+        ),
+    )
 }
 
 fn request() -> LanguageRequest {

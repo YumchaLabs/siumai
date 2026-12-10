@@ -341,6 +341,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/openai/v1/audio/translations"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
             .and(body_json(serde_json::json!({
                 "url": "https://cdn.example.com/audio.wav",
                 "model": models::transcription::WHISPER_LARGE_V3,

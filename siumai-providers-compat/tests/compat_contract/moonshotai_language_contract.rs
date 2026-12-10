@@ -30,6 +30,7 @@ async fn typed_kimi_options_and_cache_usage_survive_direct_generation() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .and(header("authorization", "Bearer test-key"))
         .and(body_string_contains(r#""model":"kimi-k3""#))
         .and(body_string_contains(r#""reasoning_effort":"high""#))
@@ -71,6 +72,7 @@ async fn trailing_choice_usage_settles_one_completed_stream() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .and(body_string_contains(r#""stream":true"#))
         .respond_with(ResponseTemplate::new(200).set_body_raw(concat!(
             "data: {\"id\":\"chat-1\",\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
@@ -119,6 +121,7 @@ async fn provider_error_keeps_typed_sanitized_diagnostics() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .respond_with(ResponseTemplate::new(400)
             .insert_header("x-request-id", "kimi-request-42")
             .insert_header("retry-after", "2")
@@ -157,6 +160,7 @@ async fn partial_mode_projects_from_the_final_assistant_annotation() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .and(body_string_contains(r#""role":"assistant""#))
         .and(body_string_contains(r#""content":"The answer is""#))
         .and(body_string_contains(r#""partial":true"#))
@@ -211,6 +215,7 @@ async fn files_use_the_provider_owned_lifecycle_and_sanitize_errors() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/files"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .and(header("authorization", "Bearer test-key"))
         .and(body_string_contains("file-extract"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(
@@ -222,6 +227,7 @@ async fn files_use_the_provider_owned_lifecycle_and_sanitize_errors() {
         .await;
     Mock::given(method("GET"))
         .and(path("/v1/files/file-1/content"))
+        .and(|request: &wiremock::Request| request.url.query().is_none())
         .respond_with(ResponseTemplate::new(200).set_body_raw("hello", "text/plain"))
         .expect(1)
         .mount(&server)

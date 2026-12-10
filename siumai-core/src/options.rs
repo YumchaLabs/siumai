@@ -644,6 +644,13 @@ impl CallOptions {
         &self.cancellation
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.exact_provider_options
+            .iter()
+            .map(|entry| entry.options.retained_bytes())
+            .fold(0usize, usize::saturating_add)
+    }
+
     pub fn retry(&self) -> RetryIntent {
         self.retry
     }

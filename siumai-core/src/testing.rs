@@ -67,10 +67,23 @@ impl<Call, Turn> Default for Script<Call, Turn> {
 
 impl<Call, Turn> Script<Call, Turn> {
     fn record(&mut self, request: &impl Serialize, make_call: impl FnOnce() -> Call) {
+        self.record_with_overhead(request, 0, make_call);
+    }
+
+    fn record_with_overhead(
+        &mut self,
+        request: &impl Serialize,
+        extra_bytes: usize,
+        make_call: impl FnOnce() -> Call,
+    ) {
         self.call_count = self.call_count.saturating_add(1);
-        let Some(bytes) = encoded_size(request, self.recording_byte_limit) else {
+        let Some(remaining) = self.recording_byte_limit.checked_sub(extra_bytes) else {
             return;
         };
+        let Some(request_bytes) = encoded_size(request, remaining) else {
+            return;
+        };
+        let bytes = request_bytes + extra_bytes;
         while self.calls.len() >= MAX_RECORDED_CALLS
             || self.recorded_bytes > self.recording_byte_limit - bytes
         {
@@ -132,12 +145,11 @@ fn mock_descriptor(family: ModelFamily) -> Arc<ModelDescriptor> {
     ))
 }
 
-/// One recorded language call. Request contents and call options are available
-/// for explicit assertions and are redacted in `Debug`.
+/// One recorded language call. Request contents are available for explicit
+/// assertions and are redacted in `Debug`.
 #[derive(Clone)]
 pub struct RecordedCall {
     pub request: LanguageRequest,
-    pub options: CallOptions,
     pub tools_disabled: bool,
     pub is_stream: bool,
     /// Whether the caller supplied an absolute deadline or a relative timeout.
@@ -160,7 +172,7 @@ type Handler =
 
 #[derive(Default)]
 struct LanguageScript {
-    steps: Script<RecordedCall, LanguageTurn>,
+    steps: Script<(RecordedCall, CallOptions), LanguageTurn>,
     tool_call_count: usize,
 }
 
@@ -192,6 +204,7 @@ pub struct MockLanguageModel {
     invalid_provider: bool,
     invalid_model: bool,
     supports_tool_suppression: bool,
+    reject_generate: bool,
     script: Arc<Mutex<LanguageScript>>,
     handler: Option<Arc<Handler>>,
 }
@@ -258,6 +271,12 @@ impl MockLanguageModel {
 
     pub fn with_tool_suppression(mut self, enabled: bool) -> Self {
         self.supports_tool_suppression = enabled;
+        self
+    }
+
+    /// Reject non-streaming `generate` calls while still recording attempts.
+    pub fn stream_only(mut self) -> Self {
+        self.reject_generate = true;
         self
     }
 
@@ -400,14 +419,18 @@ impl MockLanguageModel {
     }
 
     pub fn recorded_calls(&self) -> Vec<RecordedCall> {
-        lock(&self.script).steps.recorded_calls().cloned().collect()
+        lock(&self.script)
+            .steps
+            .recorded_calls()
+            .map(|(call, _)| call.clone())
+            .collect()
     }
 
     pub fn recorded_requests(&self) -> Vec<LanguageRequest> {
         lock(&self.script)
             .steps
             .recorded_calls()
-            .map(|call| call.request.clone())
+            .map(|(call, _)| call.request.clone())
             .collect()
     }
 
@@ -415,7 +438,7 @@ impl MockLanguageModel {
         lock(&self.script)
             .steps
             .recorded_calls()
-            .map(|call| call.options.clone())
+            .map(|(_, options)| options.clone())
             .collect()
     }
 
@@ -424,14 +447,14 @@ impl MockLanguageModel {
             .steps
             .calls
             .back()
-            .map(|(call, _)| call.request.clone())
+            .map(|((call, _), _)| call.request.clone())
     }
 
     pub fn recorded_tools_disabled(&self) -> Vec<bool> {
         lock(&self.script)
             .steps
             .recorded_calls()
-            .map(|call| call.tools_disabled)
+            .map(|(call, _)| call.tools_disabled)
             .collect()
     }
 
@@ -461,19 +484,30 @@ impl MockLanguageModel {
     ) -> Result<LanguageTurnOutput, Error> {
         let tools_disabled = options.tools_disabled();
         let has_deadline = options.deadline().is_some() || options.timeout().is_some();
-        let recorded_options = options.clone();
-        let options = options.resolve_deadline();
+        let options_bytes = options.retained_bytes();
         let (turn, options) = {
             let mut script = lock(&self.script);
-            script.steps.record(request, || RecordedCall {
-                request: request.clone(),
-                options: recorded_options,
-                tools_disabled,
-                is_stream,
-                has_deadline,
-            });
-            let options = options.map_err(Error::from)?;
+            script
+                .steps
+                .record_with_overhead(request, options_bytes, || {
+                    (
+                        RecordedCall {
+                            request: request.clone(),
+                            tools_disabled,
+                            is_stream,
+                            has_deadline,
+                        },
+                        options.clone(),
+                    )
+                });
+            let options = options.resolve_deadline().map_err(Error::from)?;
             ensure_active(&options)?;
+            if !is_stream && self.reject_generate {
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "mock language model requires streaming calls",
+                ));
+            }
             if self.invalid_provider || self.invalid_model || self.family() != ModelFamily::Language
             {
                 return Err(Error::invalid_input(
@@ -567,6 +601,7 @@ impl Default for MockLanguageModel {
             invalid_provider: false,
             invalid_model: false,
             supports_tool_suppression: true,
+            reject_generate: false,
             script: Arc::default(),
             handler: None,
         }

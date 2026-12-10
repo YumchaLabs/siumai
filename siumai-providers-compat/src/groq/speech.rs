@@ -153,6 +153,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/openai/v1/audio/speech"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
             .and(header("accept", "audio/wav"))
             .and(body_json(serde_json::json!({
                 "model": crate::groq::models::speech::ORPHEUS_V1_ENGLISH,

@@ -506,13 +506,67 @@ async fn mock_models_expose_route_id_schema_rules_and_recorded_options() {
 
     let calls = mock.recorded_calls();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].options.tools_disabled());
-    assert_eq!(calls[0].options.timeout(), Some(Duration::from_secs(5)));
-    assert_eq!(mock.recorded_options().len(), 1);
+    let siumai_core::testing::RecordedCall {
+        request: recorded_request,
+        tools_disabled,
+        is_stream,
+        has_deadline,
+    } = calls[0].clone();
+    assert_eq!(recorded_request, prompt());
+    assert!(tools_disabled);
+    assert!(!is_stream);
+    assert!(has_deadline);
+    let recorded_options = mock.recorded_options();
+    assert_eq!(recorded_options.len(), 1);
+    assert!(recorded_options[0].tools_disabled());
+    assert_eq!(recorded_options[0].timeout(), Some(Duration::from_secs(5)));
+
+    let stream_only = MockLanguageModel::new().stream_only().with_text("streamed");
     assert_eq!(
-        mock.recorded_options()[0].timeout(),
-        Some(Duration::from_secs(5))
+        stream_only
+            .generate(prompt(), CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Internal
     );
+    assert_eq!(stream_only.remaining_turns(), 1);
+    let mut stream = stream_only
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    let mut completed = None;
+    while let Some(event) = stream.next().await {
+        if let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = event {
+            completed = Some(*response);
+        }
+    }
+    assert_eq!(
+        completed.unwrap().output_text().as_deref(),
+        Some("streamed")
+    );
+
+    #[derive(serde::Serialize)]
+    struct LargeOption {
+        payload: String,
+    }
+    impl siumai_core::TypedProviderOptions for LargeOption {
+        const NAMESPACE: &'static str = "mock";
+        const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+    }
+    let bounded = MockLanguageModel::echo().with_recording_byte_limit(256);
+    let oversized_options = CallOptions::default()
+        .with_provider_options_for(
+            &bounded,
+            &LargeOption {
+                payload: "x".repeat(512),
+            },
+        )
+        .unwrap();
+    bounded.generate(prompt(), oversized_options).await.unwrap();
+    assert_eq!(bounded.call_count(), 1);
+    assert!(bounded.recorded_calls().is_empty());
+    assert!(bounded.recorded_options().is_empty());
 
     let embed_route = RouteId::new("embed-route").unwrap();
     let embed = MockEmbeddingModel::new()

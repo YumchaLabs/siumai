@@ -25,6 +25,7 @@ fn scripted_model(
         MockLanguageModel::new()
             .with_provider_id("fixture")
             .with_model_id("fixture-model")
+            .stream_only()
             .with_handler(|_, _| panic!("missing scripted UI stream step")),
         MockLanguageModel::with_stream_events,
     )

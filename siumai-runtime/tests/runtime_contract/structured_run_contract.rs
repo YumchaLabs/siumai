@@ -77,7 +77,9 @@ async fn repair_reuses_the_selected_model_and_its_compacted_history_by_default()
         ]
     );
     let calls = replacement.recorded_calls();
+    let recorded_options = replacement.recorded_options();
     assert_eq!(calls.len(), 2);
+    assert_eq!(recorded_options.len(), 2);
     let first = &calls[0].request;
     let repair = &calls[1].request;
     assert_eq!(repair.messages.len(), first.messages.len() + 2);
@@ -90,10 +92,9 @@ async fn repair_reuses_the_selected_model_and_its_compacted_history_by_default()
     assert_eq!(repair.generation.temperature, Some(0.33));
     assert!(repair.tools.is_empty());
     assert_eq!(repair.tool_choice, Some(ToolChoice::None));
-    assert!(calls[1].options.tools_disabled());
-    assert!(calls.iter().all(|call| {
-        call.options.deadline() == Some(deadline)
-            && call.options.retry().maximum_attempts() == Some(2)
+    assert!(recorded_options[1].tools_disabled());
+    assert!(recorded_options.iter().all(|options| {
+        options.deadline() == Some(deadline) && options.retry().maximum_attempts() == Some(2)
     }));
 }
 

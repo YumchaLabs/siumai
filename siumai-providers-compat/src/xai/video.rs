@@ -618,6 +618,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/videos/generations"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
             .and(body_json(serde_json::json!({
                 "model":"grok-imagine-video-1.5",
                 "prompt":"a crab walking through tokyo",
@@ -634,6 +635,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/videos/video_job_1"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "status":"done",
                     "progress":1.0,

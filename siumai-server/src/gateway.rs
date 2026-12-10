@@ -417,9 +417,10 @@ mod tests {
 
         {
             let calls = model.recorded_calls();
+            let recorded_options = model.recorded_options();
             assert_eq!(calls.len(), 1);
             assert!(!calls[0].is_stream);
-            let options = &calls[0].options;
+            let options = &recorded_options[0];
             assert_eq!(options.timeout(), None);
             assert_eq!(options.retry().maximum_attempts(), Some(2));
             assert!(
@@ -440,9 +441,10 @@ mod tests {
             .unwrap();
         assert!(matches!(terminal, RunOutcome::Completed(_)));
         let calls = model.recorded_calls();
+        let recorded_options = model.recorded_options();
         assert_eq!(calls.len(), 2);
         assert!(!calls[1].is_stream);
-        let options = &calls[1].options;
+        let options = &recorded_options[1];
         assert_eq!(options.timeout(), None);
         assert_eq!(options.retry().maximum_attempts(), Some(2));
         assert!(options.deadline().unwrap() >= run_invoked_at + Duration::from_millis(925));
