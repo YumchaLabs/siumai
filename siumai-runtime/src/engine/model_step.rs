@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use siumai_core::{
     CallOptions, ContentPart, Error, LanguageModel, LanguageRequest, LanguageResponse,
     LanguageStream, LanguageStreamEvent, Message, ModelDescriptor, PartialLanguageOutput,
-    PartialLanguageOutputPart, RouteId, StreamTerminal, Usage,
+    PartialLanguageOutputPart, RouteId, StreamTerminal, Usage, UsageUpdate,
 };
 
 use crate::provider_deferred::ProviderDeferredStep;
@@ -236,11 +236,12 @@ impl<T> RunEngine<T> {
                     if scope.wire.is_none() {
                         let final_text = response.output_text().unwrap_or_default();
                         if observed.emitted_text_bytes == 0 {
-                            if !final_text.is_empty() {
+                            let suffix = immediate_text_suffix(response.content(), 0);
+                            if !suffix.is_empty() {
                                 self.events
                                     .emit(RunEvent::TextDelta {
                                         step: scope.step,
-                                        delta: final_text,
+                                        delta: suffix,
                                     })
                                     .await;
                             }
@@ -248,6 +249,9 @@ impl<T> RunEngine<T> {
                             if observed.emitted_text_bytes > final_text.len()
                                 || !final_text.is_char_boundary(observed.emitted_text_bytes)
                             {
+                                observed
+                                    .usage
+                                    .observe(&UsageUpdate::snapshot(response.usage().clone()));
                                 return Err(Error::protocol_violation(
                                     "model stream text diverged from terminal response",
                                 )
@@ -259,6 +263,9 @@ impl<T> RunEngine<T> {
                             );
                             let emitted_hash = observed.emitted_text_hash.clone().finalize();
                             if prefix_hash != emitted_hash {
+                                observed
+                                    .usage
+                                    .observe(&UsageUpdate::snapshot(response.usage().clone()));
                                 return Err(Error::protocol_violation(
                                     "model stream text diverged from terminal response",
                                 )

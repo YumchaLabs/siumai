@@ -2920,3 +2920,116 @@ async fn five_protocol_server_surface_works_through_facade() {
         .collect();
     assert_eq!(gem_text, "bridge ok");
 }
+
+#[tokio::test]
+async fn fluent_call_with_options_clears_prior_option_validation_error() {
+    use std::time::Duration;
+
+    use siumai::testing::MockEmbeddingModel;
+    use siumai::{CallOptions, embed_text};
+
+    let model = MockEmbeddingModel::new().with_embedding(vec![1.0, 2.0]);
+    let result = embed_text(model, "hello")
+        .timeout(Duration::ZERO)
+        .with_options(CallOptions::default())
+        .await
+        .expect("with_options must replace stale option errors");
+    assert_eq!(result.embedding, vec![1.0, 2.0]);
+}
+
+#[cfg(all(feature = "registry", feature = "server"))]
+#[tokio::test]
+async fn registry_wrapped_fallback_with_foreign_route_is_rejected_by_server_gateway_before_call() {
+    use std::sync::Arc;
+
+    use siumai::core::{ProviderScope, RouteId};
+    use siumai::registry::{ProviderRegistration, Registry};
+    use siumai::runtime::approval::TrustIdentity;
+    use siumai::runtime::tool::{
+        ApprovalDecision, ApprovalDecisionError, ApprovalDecisionFuture, ApprovalPolicyFingerprint,
+        ApprovalRequest, ToolSet,
+    };
+    use siumai::server::{
+        ServerGateway, ServerGatewayError, ServerTrustContext, TrustedApprovalDecider,
+    };
+    use siumai::testing::MockLanguageModel;
+    use siumai::{
+        CallOptions, FallbackLanguageModel, LanguageModel, LanguageRequest, Message, ProviderId,
+    };
+
+    struct DenyAll(ApprovalPolicyFingerprint);
+    impl TrustedApprovalDecider for DenyAll {
+        fn decide<'a>(
+            &'a self,
+            _trust: &'a ServerTrustContext,
+            _request: &'a ApprovalRequest,
+        ) -> ApprovalDecisionFuture<'a> {
+            Box::pin(async {
+                Ok::<ApprovalDecision, ApprovalDecisionError>(ApprovalDecision::AwaitExternal)
+            })
+        }
+        fn fingerprint(&self) -> &ApprovalPolicyFingerprint {
+            &self.0
+        }
+    }
+
+    let sec_scope = ProviderScope::new(ProviderId::new("sec-provider").unwrap());
+    let sec_mock = MockLanguageModel::new()
+        .with_provider_id("sec-provider")
+        .with_model_id("m2")
+        .with_text("should-never-run");
+    let sec_handle = sec_mock.clone();
+    let sec_reg = ProviderRegistration::from_language(
+        sec_scope,
+        Arc::new(move |_model| Ok(Arc::new(sec_mock.clone()) as Arc<dyn LanguageModel>)),
+    );
+    let mut sec_builder = Registry::builder();
+    sec_builder.register_named("secondary", sec_reg).unwrap();
+    let sec_registry = sec_builder.build().unwrap();
+    let secondary = sec_registry.language_model("secondary:m2").unwrap();
+
+    let prim_scope = ProviderScope::new(ProviderId::new("prim-provider").unwrap());
+    let prim_mock = MockLanguageModel::new()
+        .with_provider_id("prim-provider")
+        .with_model_id("m1")
+        .with_text("should-never-run");
+    let prim_handle = prim_mock.clone();
+    let prim_reg = ProviderRegistration::from_language(
+        prim_scope,
+        Arc::new(move |_model| {
+            let chain = FallbackLanguageModel::builder(prim_mock.clone())
+                .fallback_shared(Arc::clone(&secondary))
+                .build()
+                .unwrap();
+            Ok(Arc::new(chain) as Arc<dyn LanguageModel>)
+        }),
+    );
+    let mut builder = Registry::builder();
+    builder.register_named("primary", prim_reg).unwrap();
+    let registry = builder.build().unwrap();
+    let model = registry.language_model("primary:m1").unwrap();
+
+    let route_primary = RouteId::new("primary").unwrap();
+    let trust = ServerTrustContext::new(
+        TrustIdentity::new("issuer", "audience", "subject", "tenant").unwrap(),
+        route_primary.clone(),
+    );
+    let gateway = ServerGateway::new(model).enable_local_tools(
+        route_primary,
+        ToolSet::default(),
+        Arc::new(DenyAll(
+            ApprovalPolicyFingerprint::new("test.registry-gateway.v1").unwrap(),
+        )),
+    );
+    let error = gateway
+        .run(
+            &trust,
+            LanguageRequest::new(vec![Message::user("hi")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ServerGatewayError::ModelRouteMismatch));
+    assert_eq!(prim_handle.call_count(), 0);
+    assert_eq!(sec_handle.call_count(), 0);
+}

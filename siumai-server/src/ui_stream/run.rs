@@ -49,14 +49,15 @@ pub fn project_run_stream_to_ui_chunks<'a, T: Send + 'a>(
             message_id: options.message_id,
             message_metadata: options.message_metadata,
         };
+        let text_mode = stream.borrow_mut().is_text_output();
         let mut step_open = false;
-        let mut step = UiStep::new(0, options.limits);
+        let mut step = UiStep::new(0, options.limits, text_mode);
         let mut finish_reason = None;
         while let Some(event) = stream.borrow_mut().next_event().await {
             let chunks = match event {
                 Ok(RunEvent::StepStarted { index, .. }) => {
                     step_open = true;
-                    step = UiStep::new(index, options.limits);
+                    step = UiStep::new(index, options.limits, text_mode);
                     yield UiMessageChunk::StartStep;
                     continue;
                 }
@@ -149,7 +150,7 @@ struct UiStep {
     limits: GatewayLimits,
     text_id: Option<String>,
     text_without_model_part: bool,
-    saw_canonical_text: bool,
+    text_mode: bool,
     validated: bool,
     tools: BTreeMap<String, StepTool>,
     tool_input_bytes: usize,
@@ -187,10 +188,11 @@ enum ResultSource {
 pub(super) struct InvalidStep;
 
 impl UiStep {
-    fn new(index: u32, limits: GatewayLimits) -> Self {
+    fn new(index: u32, limits: GatewayLimits, text_mode: bool) -> Self {
         Self {
             index,
             limits,
+            text_mode,
             ..Self::default()
         }
     }
@@ -213,7 +215,6 @@ impl UiStep {
         if self.validated {
             return Ok(text_chunks(format!("step-{step}-output"), delta, false).into());
         }
-        self.saw_canonical_text = true;
         let id = self
             .text_id
             .get_or_insert_with(|| {
@@ -529,7 +530,7 @@ impl UiStep {
         let mut matched = vec![false; self.observed.len()];
         let mut display_parts = self.observed.len();
         let mut observed_text = String::new();
-        if self.saw_canonical_text && !self.validated {
+        if self.text_mode && !self.validated {
             for part in &self.observed {
                 if let ObservedPart::Text {
                     reasoning: false,
@@ -550,8 +551,8 @@ impl UiStep {
             }
             if let ContentPart::Text { text } = part {
                 // A step record can contain raw structured candidates even when validation failed.
-                // Terminal text reconciliation is safe only after ordinary text from this step.
-                if !self.saw_canonical_text || self.validated {
+                // Terminal text reconciliation is safe only for ordinary text runs.
+                if !self.text_mode || self.validated {
                     continue;
                 }
                 let missing = if observed_cursor.is_empty() {
@@ -647,7 +648,7 @@ impl UiStep {
             charge_bytes(&mut display_parts, 1, MAX_STEP_DISPLAY_PARTS)?;
             chunks.extend(added);
         }
-        if self.saw_canonical_text && !self.validated && !observed_cursor.is_empty() {
+        if self.text_mode && !self.validated && !observed_cursor.is_empty() {
             return Err(InvalidStep);
         }
         Ok(chunks)

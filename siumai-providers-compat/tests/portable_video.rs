@@ -241,6 +241,27 @@ async fn grok_portable_video_projects_the_first_frame_and_polls_the_native_job()
         request(ImageEditInput::from_url("image/png", IMAGE_URL).unwrap()),
     )
     .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/videos/job-cost"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "done",
+            "progress": 1.0,
+            "video": {"url": VIDEO_URL, "duration": 5.0},
+            "usage": {"cost_in_usd_ticks": 42_000}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cost_model = registered(&provider, provider.registration());
+    let status = cost_model
+        .video_status(
+            &siumai_core::VideoJobId::new("job-cost").unwrap(),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.provider["cost_in_usd_ticks"], json!(42_000));
 }
 
 #[cfg(feature = "minimax")]

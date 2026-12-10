@@ -342,7 +342,7 @@ impl LanguageModelMiddleware for CacheMiddleware {
         options: CallOptions,
         next: NextGenerate<'a>,
     ) -> Result<LanguageResponse, Error> {
-        if requires_uncached_response(next.model, next.rest) {
+        if next.force_uncached || requires_uncached_response(next.model, next.rest) {
             return next.run(request, options).await;
         }
         let options = options.resolve_deadline().map_err(Error::from)?;
@@ -368,7 +368,7 @@ impl LanguageModelMiddleware for CacheMiddleware {
         options: CallOptions,
         next: NextStream<'a>,
     ) -> Result<LanguageStream, Error> {
-        if requires_uncached_response(next.model, next.rest) {
+        if next.force_uncached || requires_uncached_response(next.model, next.rest) {
             return next.run(request, options).await;
         }
         let options = options.resolve_deadline().map_err(Error::from)?;

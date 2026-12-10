@@ -64,12 +64,27 @@ impl McpSession {
             })?;
         let progress = self.0.progress.subscribe();
         let request = tool_request(name, arguments);
-        let pending = self
-            .start_request(request, &control)
-            .await
-            .map_err(|error| {
-                failure(call_failure_message(&error), EffectCertainty::NotDispatched)
-            })?;
+        let pending = match self.start_request(request, &control).await {
+            Ok(pending) => pending,
+            Err(RequestFailure::RemoteError(error)) => {
+                return Ok(siumai_runtime::ToolOutput::recoverable_error(format!(
+                    "MCP peer returned a JSON-RPC error (code {})",
+                    error.code.0
+                )));
+            }
+            Err(RequestFailure::NotDispatched(source)) => {
+                return Err(failure(
+                    call_failure_message(&source),
+                    EffectCertainty::NotDispatched,
+                ));
+            }
+            Err(RequestFailure::Indeterminate(source)) => {
+                return Err(failure(
+                    call_failure_message(&source),
+                    EffectCertainty::Indeterminate,
+                ));
+            }
+        };
         let result = match pending.response(&control, Some((&context, progress))).await {
             Ok(reply) => decode_tool_result(reply).ok_or_else(|| {
                 failure(
@@ -220,7 +235,7 @@ impl RequestLifetime {
         request.extensions_mut().insert(self.dispatch.clone());
     }
 
-    fn stop(&self) -> bool {
+    pub(super) fn stop(&self) -> bool {
         // The atomic transition prevents a queued request from being sent after cancellation.
         let dispatch = &self.dispatch.0;
         let previous = dispatch.state.swap(STOPPED, Ordering::AcqRel);
@@ -340,8 +355,27 @@ pub(super) enum RequestFailure {
     Indeterminate(Error),
 }
 
+impl std::fmt::Debug for RequestFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotDispatched(error) => formatter
+                .debug_tuple("NotDispatched")
+                .field(&error.kind())
+                .finish(),
+            Self::RemoteError(error) => formatter
+                .debug_struct("RemoteError")
+                .field("code", &error.code.0)
+                .finish_non_exhaustive(),
+            Self::Indeterminate(error) => formatter
+                .debug_tuple("Indeterminate")
+                .field(&error.kind())
+                .finish(),
+        }
+    }
+}
+
 impl RequestFailure {
-    fn interrupted(source: Error, submitted: bool) -> Self {
+    pub(super) fn interrupted(source: Error, submitted: bool) -> Self {
         if submitted {
             Self::Indeterminate(source)
         } else {

@@ -176,6 +176,8 @@ pub struct MessagesIterationCacheCreation {
     pub ephemeral_5m_input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ephemeral_1h_input_tokens: Option<u64>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 /// Per-model billing details from the Anthropic Messages `usage.iterations` array.

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use http::Method;
 use http::header::{ACCEPT, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use siumai_core::{
     CallOptions, Error, ErrorContext, ErrorKind, ImageEditInput, ImageEditModel, ImageEditRequest,
     ImageLimits, ImageRequest, ImageResponse, MaskSemantics, MediaData, Model, ModelDescriptor,
@@ -19,7 +19,10 @@ use siumai_transport::{
 };
 
 use super::http_error::{request_build_error, response_error};
-use super::image::{protocol_output_format, response_request_id};
+use super::image::{
+    KnownImageModel, known_official_image_model, protocol_output_format, response_request_id,
+    validate_known_output_format,
+};
 use super::provider::OpenAiRuntime;
 use super::tools::{
     OpenAiImageBackground, OpenAiImageInputFidelity, OpenAiImageOutputFormat,
@@ -39,6 +42,8 @@ pub enum OpenAiImageEditQuality {
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
 }
 
 /// Typed controls for OpenAI image-edit calls.
@@ -127,17 +132,6 @@ impl TypedProviderOptions for OpenAiImageEditOptions {
             return Err(rejected("output_compression", "must be between 0 and 100"));
         }
         if let Some(format) = self.output_format {
-            if !matches!(
-                format,
-                OpenAiImageOutputFormat::Png
-                    | OpenAiImageOutputFormat::Jpeg
-                    | OpenAiImageOutputFormat::Webp
-            ) {
-                return Err(rejected(
-                    "output_format",
-                    "image edits support png, jpeg, or webp output",
-                ));
-            }
             self.validate_output(format)?;
         }
         if self.user.as_deref().is_some_and(|value| {
@@ -219,7 +213,44 @@ impl OpenAiImageEditModel {
                 .validate_output(OpenAiImageOutputFormat::Png)
                 .map_err(option_error)?;
         }
+        self.validate_known_model_options(&options)?;
         Ok(options)
+    }
+
+    fn validate_known_model_options(&self, options: &OpenAiImageEditOptions) -> Result<(), Error> {
+        let Some(model_kind) = known_official_image_model(self.descriptor.scope(), self.model_id())
+        else {
+            return Ok(());
+        };
+        if let Some(format) = options.output_format {
+            validate_known_output_format(self.model_id().as_str(), format)?;
+        }
+        if options.input_fidelity.is_some()
+            && matches!(
+                model_kind,
+                KnownImageModel::GptImage2
+                    | KnownImageModel::GptImage25
+                    | KnownImageModel::GptImage26
+                    | KnownImageModel::DallE2
+                    | KnownImageModel::DallE3
+            )
+        {
+            return Err(Error::invalid_input(
+                "the selected OpenAI image model does not accept input_fidelity on image edits",
+            ));
+        }
+        if matches!(
+            options.quality,
+            Some(OpenAiImageEditQuality::Xhigh | OpenAiImageEditQuality::Max)
+        ) && !matches!(
+            model_kind,
+            KnownImageModel::GptImage25 | KnownImageModel::GptImage26
+        ) {
+            return Err(Error::invalid_input(
+                "OpenAI image edit quality is not supported by the selected model",
+            ));
+        }
+        Ok(())
     }
 
     fn plan(
@@ -231,6 +262,28 @@ impl OpenAiImageEditModel {
             return Err(Error::invalid_input(
                 "OpenAI image edits require one to 16 input images",
             ));
+        }
+        if let Some(mask) = request.mask() {
+            if mask.semantics != MaskSemantics::TransparentIsEditable {
+                return Err(Error::invalid_input(
+                    "OpenAI image edits require transparent-is-editable mask semantics",
+                ));
+            }
+            if !mask.input.media_type.eq_ignore_ascii_case("image/png") {
+                return Err(Error::invalid_input(
+                    "OpenAI image edit masks must use image/png",
+                ));
+            }
+        }
+        let uses_url = request
+            .images()
+            .iter()
+            .any(|image| matches!(image.data, MediaData::Url(_)))
+            || request
+                .mask()
+                .is_some_and(|mask| matches!(mask.input.data, MediaData::Url(_)));
+        if uses_url {
+            return self.json_plan(request, options);
         }
         let mut parts = vec![
             multipart_text("model", self.model_id().as_str())?,
@@ -249,16 +302,6 @@ impl OpenAiImageEditModel {
             )?);
         }
         if let Some(mask) = request.mask() {
-            if mask.semantics != MaskSemantics::TransparentIsEditable {
-                return Err(Error::invalid_input(
-                    "OpenAI image edits require transparent-is-editable mask semantics",
-                ));
-            }
-            if !mask.input.media_type.eq_ignore_ascii_case("image/png") {
-                return Err(Error::invalid_input(
-                    "OpenAI image edit masks must use image/png",
-                ));
-            }
             parts.push(image_part("mask", &mask.input, "mask.png")?);
         }
         let size = request
@@ -292,6 +335,56 @@ impl OpenAiImageEditModel {
         )
         .with_headers(headers)
         .with_body(RequestBody::multipart(MultipartBody::new(parts)))
+        .with_replay_safety(ReplaySafety::Never)
+        .map_err(request_plan_error)
+    }
+
+    fn json_plan(
+        &self,
+        request: &ImageEditRequest,
+        options: &OpenAiImageEditOptions,
+    ) -> Result<RequestPlan, Error> {
+        let mut body = Map::new();
+        body.insert(
+            "model".to_owned(),
+            Value::String(self.model_id().as_str().to_owned()),
+        );
+        body.insert(
+            "prompt".to_owned(),
+            Value::String(request.prompt().to_owned()),
+        );
+        let images = request
+            .images()
+            .iter()
+            .map(json_image_ref)
+            .collect::<Result<Vec<_>, _>>()?;
+        body.insert("images".to_owned(), Value::Array(images));
+        if let Some(mask) = request.mask() {
+            body.insert("mask".to_owned(), json_image_ref(&mask.input)?);
+        }
+        if let Some(size) = request.size() {
+            body.insert(
+                "size".to_owned(),
+                Value::String(format!("{}x{}", size.width(), size.height())),
+            );
+        }
+        if request.count() > 1 {
+            body.insert("n".to_owned(), Value::from(request.count()));
+        }
+        let fields = serde_json::to_value(options).map_err(serialize_error)?;
+        for (name, value) in fields.as_object().into_iter().flatten() {
+            body.insert(name.clone(), value.clone());
+        }
+        let headers = RequestHeaders::new()
+            .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
+            .map_err(request_plan_error)?;
+        let body = RequestBody::json(&Value::Object(body)).map_err(request_plan_error)?;
+        RequestPlan::new(
+            Method::POST,
+            RequestTarget::new(TARGET).map_err(request_plan_error)?,
+        )
+        .with_headers(headers)
+        .with_body(body)
         .with_replay_safety(ReplaySafety::Never)
         .map_err(request_plan_error)
     }
@@ -402,13 +495,86 @@ fn default_filename(media_type: &str) -> &'static str {
     }
 }
 
+fn json_image_ref(input: &ImageEditInput) -> Result<Value, Error> {
+    let image_url = match &input.data {
+        MediaData::Url(url) => {
+            if !is_supported_image_edit_url(url) {
+                return Err(Error::invalid_input(
+                    "OpenAI image edit URLs must use https:// or data:image/ URLs",
+                ));
+            }
+            url.clone()
+        }
+        MediaData::Bytes(bytes) => {
+            if bytes.is_empty() {
+                return Err(Error::invalid_input(
+                    "OpenAI image edit files must not be empty",
+                ));
+            }
+            HeaderValue::from_str(&input.media_type).map_err(|source| {
+                Error::invalid_input("OpenAI image media type is invalid").with_source(source)
+            })?;
+            format!("data:{};base64,{}", input.media_type, encode_base64(bytes))
+        }
+        _ => {
+            return Err(Error::invalid_input(
+                "OpenAI image edits accept image bytes or HTTPS/data URLs",
+            ));
+        }
+    };
+    Ok(json!({ "image_url": image_url }))
+}
+
+fn is_supported_image_edit_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(char::is_control) {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
+    }
+    url.starts_with("data:image/") && url.contains(";base64,")
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let triple = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        encoded.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        encoded.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        encoded.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        encoded.push(TABLE[(triple & 0x3f) as usize] as char);
+    }
+    match remainder {
+        [a] => {
+            let triple = (*a as u32) << 16;
+            encoded.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            encoded.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            encoded.push('=');
+            encoded.push('=');
+        }
+        [a, b] => {
+            let triple = ((*a as u32) << 16) | ((*b as u32) << 8);
+            encoded.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            encoded.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            encoded.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            encoded.push('=');
+        }
+        _ => {}
+    }
+    encoded
+}
+
 fn parse_output_format(value: &str) -> Result<OpenAiImageOutputFormat, Error> {
     match value.to_ascii_lowercase().as_str() {
         "png" | "image/png" => Ok(OpenAiImageOutputFormat::Png),
         "jpeg" | "jpg" | "image/jpeg" => Ok(OpenAiImageOutputFormat::Jpeg),
         "webp" | "image/webp" => Ok(OpenAiImageOutputFormat::Webp),
+        "gif" | "image/gif" => Ok(OpenAiImageOutputFormat::Gif),
+        "svg" | "image/svg+xml" => Ok(OpenAiImageOutputFormat::Svg),
         _ => Err(Error::invalid_input(
-            "OpenAI image edit output format must be png, jpeg, or webp",
+            "OpenAI image edit output format must be png, jpeg, webp, gif, or svg",
         )),
     }
 }

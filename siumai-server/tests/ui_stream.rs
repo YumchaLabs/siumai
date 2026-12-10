@@ -1228,3 +1228,54 @@ async fn terminal_citation_without_url_skips_provider_metadata_without_emitting_
     assert!(!chunks.iter().any(|chunk| chunk["type"] == "source-url"));
     assert!(chunks.iter().any(|chunk| chunk["type"] == "finish"));
 }
+
+#[tokio::test]
+async fn terminal_only_interleaved_text_and_reasoning_preserve_response_order() {
+    for (parts, expected_fragments, expected_text) in [
+        (
+            vec![
+                ContentPart::text("A"),
+                ContentPart::Reasoning { text: "R".into() },
+                ContentPart::text("B"),
+            ],
+            vec!["A", "R", "B"],
+            "AB",
+        ),
+        (
+            vec![
+                ContentPart::Reasoning { text: "R".into() },
+                ContentPart::text("A"),
+            ],
+            vec!["R", "A"],
+            "A",
+        ),
+    ] {
+        let make_model = || {
+            let terminal = LanguageResponse::completed(
+                parts.clone(),
+                LanguageCompletionReason::Stop,
+                Usage::default(),
+            )
+            .unwrap();
+            ScriptedModel::new([vec![Ok(completed(terminal))]])
+        };
+        let chunks = run_chunks(stream_text(make_model()).prompt("order").await.unwrap()).await;
+        let fragments: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk["type"].as_str()? {
+                "text-delta" | "reasoning-delta" => chunk["delta"].as_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fragments, expected_fragments);
+
+        let mut text_run = stream_text(make_model()).prompt("order").await.unwrap();
+        let text: String = text_run
+            .text_stream()
+            .map(|item| item.unwrap())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert_eq!(text, expected_text);
+    }
+}

@@ -150,8 +150,13 @@ impl SseDecoder {
         Ok(events)
     }
 
+    /// Return `true` when buffered line or event bytes have not reached an SSE event boundary.
+    pub fn has_pending_event(&self) -> bool {
+        !self.line.is_empty() || self.event_type.is_some() || self.has_data
+    }
+
     pub fn finish(self) -> Result<(), SseFrameError> {
-        if self.line.is_empty() && self.event_type.is_none() && !self.has_data {
+        if !self.has_pending_event() {
             Ok(())
         } else {
             Err(SseFrameError::UnexpectedEof)

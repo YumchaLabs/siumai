@@ -1,15 +1,16 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use siumai_core::{
     CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
-    ImageEditModel, ImageEditRequest, ImageLimits, ImageModel, ImageRequest, ImageResponse,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, MaskSemantics, Model,
-    ModelDescriptor, ModelLookupError, RerankLimits, RerankModel, RerankRequest, RerankResponse,
-    RouteId, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, TranscriptionLimits,
-    TranscriptionModel, TranscriptionRequest, TranscriptionResponse, VideoJobId, VideoJobStatus,
-    VideoModel, VideoRequest,
+    FallbackPlan, ImageEditModel, ImageEditRequest, ImageLimits, ImageModel, ImageRequest,
+    ImageResponse, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, MaskSemantics,
+    Model, ModelDescriptor, ModelLookupError, RerankLimits, RerankModel, RerankRequest,
+    RerankResponse, RouteId, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse,
+    TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse,
+    VideoJobId, VideoJobStatus, VideoModel, VideoRequest,
 };
 
 /// Route identity available while one model handle is resolved.
@@ -124,14 +125,59 @@ pub(crate) fn with_video_route(
     Arc::new(RouteVideoModel::new(model, context.route.clone()))
 }
 
+const MAX_ROUTE_FALLBACK_DEPTH: usize = 16;
+
 struct RouteLanguageModel {
     inner: Arc<dyn LanguageModel>,
     route: RouteId,
+    routed_fallback_candidates: Option<Arc<[Arc<dyn LanguageModel>]>>,
 }
 
 impl RouteLanguageModel {
     fn new(inner: Arc<dyn LanguageModel>, route: RouteId) -> Self {
-        Self { inner, route }
+        let mut memo = HashMap::new();
+        Self::from_parts(inner, route, 0, &mut memo)
+    }
+
+    fn from_parts(
+        inner: Arc<dyn LanguageModel>,
+        route: RouteId,
+        depth: usize,
+        memo: &mut HashMap<(usize, usize), Arc<dyn LanguageModel>>,
+    ) -> Self {
+        let routed_fallback_candidates = if depth < MAX_ROUTE_FALLBACK_DEPTH {
+            inner.fallback_plan().map(|plan| {
+                let candidates: Vec<Arc<dyn LanguageModel>> = plan
+                    .candidates()
+                    .iter()
+                    .map(|candidate| {
+                        if candidate.fallback_plan().is_none() && candidate.route_id().is_some() {
+                            return Arc::clone(candidate);
+                        }
+                        let key = (Arc::as_ptr(candidate).cast::<()>() as usize, depth + 1);
+                        if let Some(cached) = memo.get(&key) {
+                            return Arc::clone(cached);
+                        }
+                        let wrapped: Arc<dyn LanguageModel> = Arc::new(Self::from_parts(
+                            Arc::clone(candidate),
+                            route.clone(),
+                            depth + 1,
+                            memo,
+                        ));
+                        memo.insert(key, Arc::clone(&wrapped));
+                        wrapped
+                    })
+                    .collect();
+                Arc::from(candidates)
+            })
+        } else {
+            None
+        };
+        Self {
+            inner,
+            route,
+            routed_fallback_candidates,
+        }
     }
 }
 
@@ -141,7 +187,7 @@ impl Model for RouteLanguageModel {
     }
 
     fn route_id(&self) -> Option<&RouteId> {
-        Some(&self.route)
+        self.inner.route_id().or(Some(&self.route))
     }
 }
 
@@ -199,6 +245,19 @@ impl LanguageModel for RouteLanguageModel {
 
     fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
         self.inner.structured_output_schema_rules()
+    }
+
+    fn fallback_plan(&self) -> Option<FallbackPlan<'_>> {
+        let plan = self.inner.fallback_plan()?;
+        if let Some(candidates) = self.routed_fallback_candidates.as_deref() {
+            Some(FallbackPlan::new(
+                candidates,
+                plan.policy(),
+                plan.observer(),
+            ))
+        } else {
+            Some(plan)
+        }
     }
 
     fn requires_uncached_response(&self) -> bool {

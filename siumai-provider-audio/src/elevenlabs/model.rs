@@ -50,6 +50,15 @@ impl ElevenLabsSpeechModel {
         request: &SpeechRequest,
         options: &ElevenLabsSpeechOptions,
     ) -> Result<PreparedSpeechRequest, Error> {
+        if matches!(
+            self.model_id().as_str(),
+            super::models::MUSIC_V2_5 | super::models::ELEVEN_TEXT_TO_SOUND_V3
+        ) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "ElevenLabs music and sound-effects models are not callable through the text-to-speech adapter",
+            ));
+        }
         let voice = request.voice().unwrap_or(&self.runtime.default_voice);
         let voice = normalized_voice_id(voice).ok_or_else(|| {
             Error::new(
@@ -495,5 +504,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+    }
+
+    #[tokio::test]
+    async fn tts_adapter_rejects_known_music_and_sfx_models_before_transport() {
+        let server = MockServer::start().await;
+        for model_id in [models::MUSIC_V2_5, models::ELEVEN_TEXT_TO_SOUND_V3] {
+            let error = provider(&server)
+                .speech(model_id)
+                .unwrap()
+                .synthesize(SpeechRequest::new("hello").unwrap(), CallOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

@@ -1374,3 +1374,71 @@ fn image_edit_and_video_request_deserialization_enforces_invariants() {
         serde_json::from_str(&serde_json::to_string(&video).unwrap()).unwrap();
     assert_eq!(video_rt, video);
 }
+
+#[tokio::test]
+async fn wrapped_fallback_leaf_candidates_bypass_cache_middleware() {
+    use siumai_core::{
+        CacheMiddleware, FallbackLanguageModel, InMemoryResponseCache, wrap_shared_language_model,
+    };
+
+    let primary = MockLanguageModel::new()
+        .with_provider_id("provider-a")
+        .with_model_id("model-a")
+        .with_text("primary-fresh")
+        .with_error(Error::new(
+            ErrorKind::Unavailable,
+            "primary temporarily down",
+        ));
+    let secondary = MockLanguageModel::new()
+        .with_provider_id("provider-b")
+        .with_model_id("model-b")
+        .with_text("secondary-fallback");
+    let primary_handle = primary.clone();
+    let fallback = FallbackLanguageModel::builder(primary)
+        .fallback(secondary)
+        .build()
+        .unwrap();
+    let cache = Arc::new(InMemoryResponseCache::new(16));
+    let wrapped = wrap_shared_language_model(Arc::new(fallback)).layer(CacheMiddleware::new(cache));
+    let plan = wrapped.fallback_plan().expect("wrapped fallback plan");
+    let leaf_primary = &plan.candidates()[0];
+    assert!(leaf_primary.requires_uncached_response());
+
+    let request = LanguageRequest::new(vec![Message::user("hello")]);
+    let first = leaf_primary
+        .generate(request.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first.output_text().as_deref(), Some("primary-fresh"));
+
+    // Second call on the expanded leaf must not return the stale cached response.
+    let second = leaf_primary
+        .generate(request, CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(second.kind(), ErrorKind::Unavailable);
+    assert_eq!(primary_handle.call_count(), 2);
+}
+
+#[test]
+fn wrapping_shared_fallback_dag_memoizes_shared_subtrees() {
+    use siumai_core::{
+        DefaultSettingsMiddleware, FallbackLanguageModel, GenerationConfig,
+        wrap_shared_language_model,
+    };
+
+    let leaf: Arc<dyn LanguageModel> = Arc::new(MockLanguageModel::new());
+    let mut node = leaf;
+    // Build a 14-level diamond DAG (2^14 = 16,384 paths, only 15 unique nodes).
+    for _ in 0..14 {
+        let next = FallbackLanguageModel::new([Arc::clone(&node), Arc::clone(&node)]).unwrap();
+        node = Arc::new(next);
+    }
+    let wrapped = wrap_shared_language_model(node)
+        .layer(DefaultSettingsMiddleware::new(GenerationConfig::default()));
+    let top_plan = wrapped.fallback_plan().expect("top fallback plan");
+    assert!(Arc::ptr_eq(
+        &top_plan.candidates()[0],
+        &top_plan.candidates()[1]
+    ));
+}

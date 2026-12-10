@@ -6,7 +6,8 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::header::{
-    ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE,
+    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+    WWW_AUTHENTICATE,
 };
 use reqwest::dns::{Addrs, Name, Resolve as ReqwestResolve, Resolving};
 use reqwest::redirect;
@@ -21,7 +22,7 @@ use rmcp::transport::streamable_http_client::{
 use siumai_transport::framing::{SseDecoder, SseEvent};
 use siumai_transport::{
     EndpointError, HttpTransportRoute, ProxyEndpoint, Resolver, SystemResolver,
-    TransportConfigError, TransportLimits,
+    TransportConfigError, TransportLimits, sensitive_bearer_header_value,
 };
 use sse_stream::Sse;
 use tokio_util::sync::CancellationToken;
@@ -313,7 +314,14 @@ impl BoundedHttpClient {
             request = request.header(HEADER_SESSION_ID, session_id);
         }
         if let Some(auth_token) = auth_token {
-            request = request.bearer_auth(auth_token);
+            match sensitive_bearer_header_value(auth_token) {
+                Ok(value) => {
+                    request = request.header(AUTHORIZATION, value);
+                }
+                Err(_) => {
+                    request = request.bearer_auth(auth_token);
+                }
+            }
         }
         if let Some(last_event_id) = last_event_id {
             request = request.header(HEADER_LAST_EVENT_ID, last_event_id);
@@ -641,11 +649,13 @@ impl BoundedHttpClient {
                 last_event_id.as_deref(),
                 custom_headers,
             )
-            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
-        let response = self
-            .send(request)
-            .await
-            .map_err(StreamableHttpError::Client)?;
+            .header(ACCEPT, EVENT_STREAM_MIME_TYPE);
+        let response = tokio::select! {
+            biased;
+            () = self.lifetime.cancelled() => Err(McpHttpClientError::Interrupted),
+            result = self.send(request) => result,
+        }
+        .map_err(StreamableHttpError::Client)?;
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
@@ -660,10 +670,7 @@ impl BoundedHttpClient {
             ));
         }
         let content_type = content_type(&response);
-        if !content_type
-            .as_deref()
-            .is_some_and(|value| is_sse_content_type(value) || is_json_content_type(value))
-        {
+        if !content_type.as_deref().is_some_and(is_sse_content_type) {
             return Err(StreamableHttpError::UnexpectedContentType(None));
         }
         Ok(bounded_sse_stream(
@@ -712,14 +719,16 @@ fn session_id_header(response: &reqwest::Response) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn media_type_essence(value: &str) -> &str {
+    value.split(';').next().unwrap_or("").trim()
+}
+
 fn is_json_content_type(value: &str) -> bool {
-    value.as_bytes().starts_with(JSON_MIME_TYPE.as_bytes())
+    media_type_essence(value).eq_ignore_ascii_case(JSON_MIME_TYPE)
 }
 
 fn is_sse_content_type(value: &str) -> bool {
-    value
-        .as_bytes()
-        .starts_with(EVENT_STREAM_MIME_TYPE.as_bytes())
+    media_type_essence(value).eq_ignore_ascii_case(EVENT_STREAM_MIME_TYPE)
 }
 
 fn bounded_sse_stream(
@@ -1733,5 +1742,151 @@ mod tests {
         assert!(!display.contains("malformed-jsonrpc-canary"));
         assert_eq!(error.sensitive_endpoint(), Some(expected_endpoint.as_str()));
         assert_eq!(error.sensitive_response_body(), Some(raw_body.as_slice()));
+    }
+
+    #[tokio::test]
+    async fn media_type_essence_is_case_insensitive_and_get_rejects_json() {
+        assert!(is_json_content_type("Application/JSON; charset=utf-8"));
+        assert!(!is_json_content_type("application/json-extra"));
+        assert!(is_sse_content_type("Text/Event-Stream; charset=utf-8"));
+        assert!(!is_sse_content_type("text/event-stream-v2"));
+
+        let uri = serve_once(fixed_response(
+            200,
+            "Application/JSON; charset=utf-8",
+            br#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+        ))
+        .await;
+        let post = BoundedHttpClient::new(1024)
+            .unwrap()
+            .post_message(Arc::clone(&uri), ping(), None, None, HashMap::new())
+            .await;
+        assert!(matches!(post, Ok(StreamableHttpPostResponse::Json(..))));
+
+        let uri = serve_once(fixed_response(200, "application/json", br#"{}"#)).await;
+        let get = BoundedHttpClient::new(1024)
+            .unwrap()
+            .get_stream(Arc::clone(&uri), None, None, None, HashMap::new())
+            .await;
+        assert!(matches!(
+            get,
+            Err(StreamableHttpError::UnexpectedContentType(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_http_tool_call_after_body_submission_reports_indeterminate_effect() {
+        use std::time::Duration;
+
+        use serde_json::{Value, json};
+        use siumai_core::Cancellation;
+        use siumai_core::testing::MockLanguageModel;
+        use siumai_runtime::{IndeterminateEffect, generate_text};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        use crate::{McpHttpConfig, McpHttpEndpointPolicy, McpSession, McpToolPolicy};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let cancellation = Cancellation::new();
+        let cancel_call = cancellation.clone();
+        let server = async move {
+            for method in [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call",
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut head = String::new();
+                loop {
+                    let start = head.len();
+                    assert!(stream.read_line(&mut head).await.unwrap() > 0);
+                    if &head[start..] == "\r\n" {
+                        break;
+                    }
+                }
+                let length = header(&head, "content-length").unwrap().parse().unwrap();
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["method"], method);
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "http-fixture", "version": "1"}
+                    }),
+                    "notifications/initialized" => {
+                        stream
+                            .write_all(&fixed_response(202, JSON_MIME_TYPE, b""))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    "tools/list" => json!({
+                        "tools": [{
+                            "name": "write_item",
+                            "description": "Write an item",
+                            "inputSchema": {"type": "object", "properties": {}}
+                        }]
+                    }),
+                    "tools/call" => {
+                        // The full HTTP request body has crossed the wire while start_request
+                        // is still awaiting HTTP response headers. Cancelling now must surface
+                        // EffectCertainty::Indeterminate rather than NotDispatched.
+                        cancel_call.cancel();
+                        let _ = stream.read(&mut [0; 1]).await;
+                        break;
+                    }
+                    _ => unreachable!(),
+                };
+                let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                stream
+                    .write_all(&fixed_response(
+                        200,
+                        JSON_MIME_TYPE,
+                        &serde_json::to_vec(&response).unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        };
+        let client = async {
+            let config = McpHttpConfig::new(url)
+                .with_endpoint_policy(McpHttpEndpointPolicy::AllowHttpLoopback)
+                .with_route(HttpTransportRoute::Direct)
+                .with_default_tool_policy(McpToolPolicy::trusted_auto_approved())
+                .with_connect_timeout(Duration::from_secs(2))
+                .unwrap()
+                .with_discovery_timeout(Duration::from_secs(3))
+                .unwrap()
+                .with_call_timeout(Duration::from_secs(4))
+                .unwrap();
+            let session = McpSession::connect_http(config).await.unwrap();
+            let catalog = session.discover_tools().await.unwrap();
+            let tool_set = catalog.into_tool_set();
+            let model =
+                MockLanguageModel::new().with_tool_call_id("call-http-1", "write_item", json!({}));
+            let error = generate_text(model)
+                .prompt("run tool")
+                .tool_set(tool_set)
+                .cancellation(cancellation)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                IndeterminateEffect::from_error(&error)
+                    .expect("submitted HTTP tool call cancelled before response headers must be indeterminate")
+                    .call_id,
+                "call-http-1"
+            );
+            session.close().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
     }
 }

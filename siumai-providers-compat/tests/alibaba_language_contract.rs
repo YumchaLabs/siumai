@@ -303,7 +303,12 @@ async fn messages_direct_contract_preserves_thinking_cache_and_usage() {
             .iter()
             .any(|part| matches!(part, ContentPart::Text { text } if text == "answer"))
     );
-    assert_eq!(response.usage().input_tokens, UsageValue::Known(3));
+    assert_eq!(response.usage().input_tokens, UsageValue::Known(6));
+    assert_eq!(
+        response.usage().no_cache_input_tokens(),
+        UsageValue::Known(3)
+    );
+    assert_eq!(response.usage().total_tokens, UsageValue::Known(8));
     assert_eq!(response.usage().cache_write_tokens, UsageValue::Known(2));
     assert_eq!(response.usage().cache_read_tokens, UsageValue::Known(1));
     let requests = server.received_requests().await.unwrap();

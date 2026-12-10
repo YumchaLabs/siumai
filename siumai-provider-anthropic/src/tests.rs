@@ -560,7 +560,9 @@ async fn cache_prewarm_reuses_messages_with_zero_output_and_requires_cache_confi
         .await
         .expect("prewarm");
     assert_eq!(response.id(), Some("msg_prewarm"));
-    assert_eq!(response.usage().input_tokens.value(), Some(8));
+    assert_eq!(response.usage().no_cache_input_tokens().value(), Some(8));
+    assert_eq!(response.usage().input_tokens.value(), Some(16));
+    assert_eq!(response.usage().total_tokens.value(), Some(16));
     assert_eq!(response.usage().output_tokens.value(), Some(0));
 
     let automatic = model
@@ -1435,7 +1437,7 @@ async fn per_model_usage_attribution_survives_messages_and_sse() {
             "compaction",
             json!({"input_tokens": 21, "output_tokens": 5, "cache_creation_input_tokens": 6,
             "cache_read_input_tokens": 3, "iterations": iterations}),
-            [34, 7, 10, 3],
+            [47, 34, 7, 54, 10, 3],
         ),
         (
             "end_turn",
@@ -1446,7 +1448,7 @@ async fn per_model_usage_attribution_survives_messages_and_sse() {
                 {"type": "fallback_message", "model": CLAUDE_SONNET_5_5, "input_tokens": 50, "output_tokens": 8,
                  "cache_read_input_tokens": 7}
             ]}),
-            [50, 8, 2, 7],
+            [59, 50, 8, 67, 2, 7],
         ),
     ] {
         let mut message = response(CLAUDE_OPUS_5_5, "msg_usage", "ok");
@@ -1530,7 +1532,9 @@ async fn per_model_usage_attribution_survives_messages_and_sse() {
             assert_eq!(
                 [
                     normalized.input_tokens,
+                    normalized.no_cache_input_tokens(),
                     normalized.output_tokens,
+                    normalized.total_tokens,
                     normalized.cache_write_tokens,
                     normalized.cache_read_tokens
                 ],

@@ -47,6 +47,13 @@ impl<S> SseFrames<S> {
         result.map(Some)
     }
 
+    /// Return `true` when buffered bytes have not yet reached an SSE frame boundary.
+    pub fn has_pending_event(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|(_, framing)| framing.has_pending_event())
+    }
+
     /// Release the byte stream and validate framing for all bytes already read.
     ///
     /// A codec can use this when settling on a terminal event at the end of a batch.

@@ -36,7 +36,7 @@ mod tool;
 pub use handler::McpProgress;
 use handler::{SessionHandler, SessionTransport};
 pub(crate) use tool::DispatchState;
-use tool::{PendingRequest, RequestLifetime};
+use tool::{PendingRequest, RequestFailure, RequestLifetime};
 
 /// A cloneable handle to one live Model Context Protocol connection.
 ///
@@ -549,7 +549,7 @@ impl McpSession {
         let pending = self
             .start_request(request, control)
             .await
-            .map_err(|error| operation_error(operation, error))?;
+            .map_err(|error| operation_error(operation, error.into_error()))?;
         pending
             .response(control, None)
             .await
@@ -560,10 +560,10 @@ impl McpSession {
         &self,
         mut request: ClientRequest,
         control: &OperationControl,
-    ) -> Result<PendingRequest, Error> {
+    ) -> Result<PendingRequest, RequestFailure> {
         let lifetime = RequestLifetime::new(control, self.0.lifetime.clone());
         lifetime.attach(&mut request);
-        let handle = control
+        let handle = match control
             .run(async {
                 self.0
                     .peer
@@ -571,7 +571,14 @@ impl McpSession {
                     .await
                     .map_err(service_error)
             })
-            .await?;
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                let submitted = lifetime.stop();
+                return Err(RequestFailure::interrupted(error, submitted));
+            }
+        };
         Ok(PendingRequest::new(lifetime, handle))
     }
 }

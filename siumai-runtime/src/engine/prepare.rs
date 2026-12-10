@@ -5,9 +5,8 @@ use std::time::Instant;
 
 use futures::future::BoxFuture;
 use siumai_core::{
-    CallOptions, Error, ErrorKind, FallbackEvent, FallbackLanguageModel, FallbackPlan,
-    LanguageModel, LanguageRequest, Message, PartialLanguageOutput, ProviderOptionPatch, RouteId,
-    ToolChoice,
+    CallOptions, Error, ErrorKind, FallbackEvent, FallbackPlan, LanguageModel, LanguageRequest,
+    Message, PartialLanguageOutput, ProviderOptionPatch, RouteId, ToolChoice,
 };
 
 use crate::call::{validate_request, validate_tool_suppression};
@@ -109,7 +108,7 @@ impl<T> RunEngine<T> {
             .await;
 
         if let Some(plan) = plan {
-            self.try_candidates(&step, plan, 0, false)
+            self.try_candidates(&step, plan, 0, false, false)
                 .await
                 .map_err(Halt::from)
         } else {
@@ -281,7 +280,7 @@ impl<T> RunEngine<T> {
         step: &PreparedStep,
         candidate: &Arc<dyn LanguageModel>,
         attempt: usize,
-        option_selector: Option<&FallbackLanguageModel>,
+        fallback_options: Option<(FallbackPlan<'_>, bool)>,
         record_all: bool,
     ) -> Result<InFlightStep, Halt> {
         self.check_active()?;
@@ -324,13 +323,8 @@ impl<T> RunEngine<T> {
         if let Some(repair) = &self.repair {
             repair.prompt.append_messages(&mut request.messages);
         }
-        let prepared = self.prepare_candidate(
-            step,
-            candidate.as_ref(),
-            attempt,
-            option_selector,
-            &mut request,
-        );
+        let prepared =
+            self.prepare_candidate(step, candidate.as_ref(), fallback_options, &mut request);
         let (options, wire) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -403,8 +397,7 @@ impl<T> RunEngine<T> {
         &self,
         step: &PreparedStep,
         candidate: &dyn LanguageModel,
-        attempt: usize,
-        option_selector: Option<&FallbackLanguageModel>,
+        fallback_options: Option<(FallbackPlan<'_>, bool)>,
         request: &mut LanguageRequest,
     ) -> Result<(CallOptions, Option<crate::PreparedWireSchema>), Error> {
         let options = if let Some(options) = &step.inherited_options {
@@ -418,8 +411,8 @@ impl<T> RunEngine<T> {
         let tools_disabled = step.is_repair || options.tools_disabled();
         let options = options.with_tools_disabled(tools_disabled);
         validate_tool_suppression(candidate, &options)?;
-        let options = if let Some(selector) = option_selector {
-            selector.options_for_candidate(attempt, candidate, options)?
+        let options = if let Some((plan, strip_mismatched)) = fallback_options {
+            plan.options_for_candidate(candidate, options, strip_mismatched)?
         } else {
             options
                 .provider_options_for(candidate)
@@ -462,6 +455,7 @@ impl<T> RunEngine<T> {
         plan: FallbackPlan<'a>,
         depth: usize,
         record_all_outer: bool,
+        strip_mismatched_outer: bool,
     ) -> BoxFuture<'a, Result<InFlightStep, CandidateHalt>> {
         Box::pin(async move {
             if depth >= MAX_FALLBACK_DEPTH {
@@ -478,36 +472,26 @@ impl<T> RunEngine<T> {
                 ));
             }
             let record_all = record_all_outer || total_candidates > 1;
-            // Reuse core's exact-target option filtering for plans that opt into stripping.
-            // The plan's actual candidates and observer are invoked by this engine.
-            let selector = if plan.strip_mismatched_provider_options() {
-                let mut builder = FallbackLanguageModel::builder(candidates[0].clone())
-                    .policy(plan.policy().clone());
-                for candidate in &candidates[1..] {
-                    builder = builder.fallback_shared(candidate.clone());
-                }
-                Some(builder.build().map_err(|error| {
-                    CandidateHalt::Halt(
-                        Error::invalid_input("invalid model fallback plan")
-                            .with_source(error)
-                            .into(),
-                    )
-                })?)
-            } else {
-                None
-            };
             for (attempt, candidate) in candidates.iter().enumerate() {
+                let strip_mismatched = strip_mismatched_outer
+                    || (attempt > 0 && plan.strip_mismatched_provider_options());
                 let attempt_result = if let Some(nested_plan) = candidate
                     .fallback_plan()
                     .filter(|nested| !nested.candidates().is_empty())
                 {
-                    self.try_candidates(step, nested_plan, depth + 1, record_all)
+                    self.try_candidates(step, nested_plan, depth + 1, record_all, strip_mismatched)
                         .await
                 } else {
                     self.ensure_allowed_route(candidate.route_id())?;
-                    self.attempt_candidate(step, candidate, attempt, selector.as_ref(), record_all)
-                        .await
-                        .map_err(CandidateHalt::Halt)
+                    self.attempt_candidate(
+                        step,
+                        candidate,
+                        attempt,
+                        Some((plan, strip_mismatched)),
+                        record_all,
+                    )
+                    .await
+                    .map_err(CandidateHalt::Halt)
                 };
                 let halt = match attempt_result {
                     Ok(prepared) => {

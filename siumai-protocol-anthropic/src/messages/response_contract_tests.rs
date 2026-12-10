@@ -1552,9 +1552,13 @@ fn direct_compaction_is_incomplete_and_replays_only_in_the_same_scope() {
         native.data()["encrypted_content"],
         "encrypted-compaction-state"
     );
-    assert_eq!(response.usage().input_tokens, UsageValue::Known(150));
+    assert_eq!(response.usage().input_tokens, UsageValue::Known(162));
+    assert_eq!(
+        response.usage().no_cache_input_tokens(),
+        UsageValue::Known(150)
+    );
     assert_eq!(response.usage().output_tokens, UsageValue::Known(6));
-    assert_eq!(response.usage().total_tokens, UsageValue::Known(156));
+    assert_eq!(response.usage().total_tokens, UsageValue::Known(168));
     assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(0));
     assert_eq!(response.usage().cache_read_tokens, UsageValue::Known(5));
     assert_eq!(response.usage().cache_write_tokens, UsageValue::Known(7));
@@ -2355,4 +2359,146 @@ fn streamed_signed_compaction_rejects_deltas_but_threshold_compaction_accumulate
             );
         }
     }
+}
+
+#[test]
+fn decode_usage_includes_cache_buckets_handles_partial_iterations_and_preserves_extra_cache_fields()
+{
+    let body = json!({
+        "id": "msg_cache_totals",
+        "type": "message",
+        "role": "assistant",
+        "model": model().as_str(),
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 20,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 5,
+            "output_tokens": 10
+        }
+    });
+    let decoded = decode_response(
+        &serde_json::to_vec(&body).unwrap(),
+        &scoped_replay_domain("workspace-a"),
+        &model(),
+    )
+    .unwrap();
+    assert_eq!(
+        decoded.usage().no_cache_input_tokens(),
+        UsageValue::Known(20)
+    );
+    assert_eq!(decoded.usage().input_tokens, UsageValue::Known(125));
+    assert_eq!(decoded.usage().cache_read_tokens, UsageValue::Known(100));
+    assert_eq!(decoded.usage().cache_write_tokens, UsageValue::Known(5));
+    assert_eq!(decoded.usage().output_tokens, UsageValue::Known(10));
+    assert_eq!(decoded.usage().total_tokens, UsageValue::Known(135));
+
+    // Partial cache reporting across executor iterations must remain Unknown rather than inventing a total.
+    let partial_body = json!({
+        "id": "msg_partial_cache",
+        "type": "message",
+        "role": "assistant",
+        "model": model().as_str(),
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 21,
+            "output_tokens": 5,
+            "iterations": [
+                {
+                    "type": "compaction",
+                    "input_tokens": 13,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": 7,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 3,
+                        "ephemeral_24h_input_tokens": 11
+                    }
+                },
+                {
+                    "type": "message",
+                    "input_tokens": 21,
+                    "output_tokens": 5
+                }
+            ]
+        }
+    });
+    let partial = decode_response(
+        &serde_json::to_vec(&partial_body).unwrap(),
+        &scoped_replay_domain("workspace-a"),
+        &model(),
+    )
+    .unwrap();
+    assert_eq!(
+        partial.usage().no_cache_input_tokens(),
+        UsageValue::Known(34)
+    );
+    assert_eq!(partial.usage().cache_read_tokens, UsageValue::Unknown);
+    assert_eq!(partial.usage().input_tokens, UsageValue::Unknown);
+    assert_eq!(partial.usage().total_tokens, UsageValue::Unknown);
+    assert_eq!(partial.usage().output_tokens, UsageValue::Known(7));
+    assert_eq!(
+        partial.usage().provider[PROTOCOL_ID]["iterations"][0]["cache_creation"]["ephemeral_24h_input_tokens"],
+        json!(11)
+    );
+
+    // If a compaction iteration omits cache_read while the message iteration and top-level
+    // usage report it, top-level usage cannot backfill compaction, so the total remains Unknown.
+    let compaction_missing_body = json!({
+        "id": "msg_compaction_missing_cache",
+        "type": "message",
+        "role": "assistant",
+        "model": model().as_str(),
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 21,
+            "output_tokens": 5,
+            "cache_read_input_tokens": 7,
+            "iterations": [
+                {"type": "compaction", "input_tokens": 13, "output_tokens": 2},
+                {"type": "message", "input_tokens": 21, "output_tokens": 5, "cache_read_input_tokens": 7}
+            ]
+        }
+    });
+    let compaction_missing = decode_response(
+        &serde_json::to_vec(&compaction_missing_body).unwrap(),
+        &scoped_replay_domain("workspace-a"),
+        &model(),
+    )
+    .unwrap();
+    assert_eq!(
+        compaction_missing.usage().cache_read_tokens,
+        UsageValue::Unknown
+    );
+    assert_eq!(compaction_missing.usage().input_tokens, UsageValue::Unknown);
+    assert_eq!(compaction_missing.usage().total_tokens, UsageValue::Unknown);
+
+    // Overflowing input + cache sum preserves Unknown instead of wrapping.
+    let overflow_body = json!({
+        "id": "msg_overflow",
+        "type": "message",
+        "role": "assistant",
+        "model": model().as_str(),
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": u64::MAX,
+            "cache_read_input_tokens": 1,
+            "output_tokens": 1
+        }
+    });
+    let overflow = decode_response(
+        &serde_json::to_vec(&overflow_body).unwrap(),
+        &scoped_replay_domain("workspace-a"),
+        &model(),
+    )
+    .unwrap();
+    assert_eq!(
+        overflow.usage().no_cache_input_tokens(),
+        UsageValue::Known(u64::MAX)
+    );
+    assert_eq!(overflow.usage().input_tokens, UsageValue::Unknown);
+    assert_eq!(overflow.usage().total_tokens, UsageValue::Unknown);
 }

@@ -694,11 +694,19 @@ impl GeminiVideoModel {
                 if let Some(code) = failure.code {
                     provider.insert("google.video_error_code".to_string(), code.into());
                 }
-                (
-                    VideoJobState::Failed,
-                    Vec::new(),
-                    Some("Veo video generation failed".to_string()),
-                )
+                if failure.code == Some(1) {
+                    (
+                        VideoJobState::Cancelled,
+                        Vec::new(),
+                        Some("Veo video generation was cancelled".to_string()),
+                    )
+                } else {
+                    (
+                        VideoJobState::Failed,
+                        Vec::new(),
+                        Some("Veo video generation failed".to_string()),
+                    )
+                }
             }
         };
         Ok(VideoJobStatus {
@@ -1763,5 +1771,42 @@ mod tests {
 
         submit.assert_async().await;
         get.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_lro_error_code_maps_to_portable_cancelled_state() {
+        let mut server = mockito::Server::new_async().await;
+        let operation_name = format!("models/{VEO_3_1_GENERATE_PREVIEW}/operations/op-cancel");
+        let poll = server
+            .mock(
+                "GET",
+                "/v1beta/models/veo-3.1-generate-preview/operations/op-cancel",
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "name": operation_name,
+                    "done": true,
+                    "error": {"code": 1, "message": "Operation cancelled"}
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+
+        let model = provider(server.url())
+            .video(VEO_3_1_GENERATE_PREVIEW)
+            .unwrap();
+        let status = model
+            .video_status(
+                &VideoJobId::new(operation_name).unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.state, VideoJobState::Cancelled);
+        assert_eq!(status.provider["google.video_error_code"], 1);
+        poll.assert_async().await;
     }
 }

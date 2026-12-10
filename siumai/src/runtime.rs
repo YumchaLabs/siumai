@@ -14,8 +14,8 @@ pub use siumai_runtime::{
     StepStartEvent, StepSummary, StepUsageSummary, StopWhen, StreamTextCall,
     StructuredOutputAttemptKind, StructuredOutputError, StructuredOutputFailureKind,
     StructuredOutputRepair, Tool, ToolContext, ToolEndEvent, ToolError, ToolOutcomeAction,
-    ToolOutcomePolicy, ToolOutput, ToolSearchOptions, ToolStartEvent, UsageCoverage, batch_map,
-    batch_map_bounded, decide, decide_bool, generate_object, generate_text, history,
+    ToolOutcomePolicy, ToolOutput, ToolSearchOptions, ToolStartEvent, UsageCoverage, approval,
+    batch_map, batch_map_bounded, decide, decide_bool, generate_object, generate_text, history,
     repair_partial_json, schema_for, smooth_text_stream, stream_object, stream_text, tool,
 };
 

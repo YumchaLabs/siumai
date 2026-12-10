@@ -57,6 +57,17 @@ impl DeepgramTranscriptionModel {
         request: &TranscriptionRequest,
         options: &DeepgramTranscriptionOptions,
     ) -> Result<RequestPlan, Error> {
+        if matches!(
+            self.model_id().as_str(),
+            super::models::realtime::FLUX
+                | super::models::realtime::FLUX_GENERAL_EN
+                | super::models::realtime::FLUX_GENERAL_MULTI
+        ) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Deepgram Flux realtime models are not callable through the prerecorded /v1/listen adapter",
+            ));
+        }
         if request.prompt().is_some() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -844,5 +855,26 @@ mod tests {
             build_target(&ModelId::new("nova-3").unwrap(), &request, &options),
             "v1/listen?model=nova-3&redact=pci&redact=numbers&diarize_model=v1"
         );
+    }
+
+    #[tokio::test]
+    async fn prerecorded_adapter_rejects_known_flux_realtime_models_before_transport() {
+        let server = mockito::Server::new_async().await;
+        for model_id in [
+            super::super::models::realtime::FLUX,
+            super::super::models::realtime::FLUX_GENERAL_EN,
+            super::super::models::realtime::FLUX_GENERAL_MULTI,
+        ] {
+            let error = provider_at(&server.url())
+                .transcription(model_id)
+                .unwrap()
+                .transcribe(
+                    TranscriptionRequest::new(Bytes::from_static(b"audio"), "audio/wav").unwrap(),
+                    CallOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
     }
 }

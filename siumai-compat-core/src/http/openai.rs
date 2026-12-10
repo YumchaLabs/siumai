@@ -4,7 +4,10 @@ use siumai_core::{Error, PublicDiagnosticText, ResponseDiagnostics};
 use siumai_protocol_openai::openai_error::{classify_http_error, decode_error_metadata};
 use siumai_transport::{TransportResponse, TransportStreamResponse};
 
-use super::{CapturedResponse, diagnostic_header, public_provider_identifier, status_diagnostics};
+use super::{
+    CapturedResponse, diagnostic_header, public_provider_identifier, public_provider_param,
+    status_diagnostics,
+};
 
 /// Decode and classify a rejected buffered OpenAI-family response.
 pub fn response_error(response: TransportResponse, message: &'static str) -> Error {
@@ -37,9 +40,7 @@ pub fn resource_error(response: TransportResponse, message: &'static str) -> Err
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
-    decode(response, message, diagnostics, |value| {
-        PublicDiagnosticText::new(value).ok()
-    })
+    decode(response, message, diagnostics, public_provider_identifier)
 }
 
 fn decode(
@@ -60,7 +61,7 @@ fn decode(
     let param = metadata
         .as_ref()
         .and_then(|value| value.param())
-        .and_then(|value| PublicDiagnosticText::new(value).ok());
+        .and_then(public_provider_param);
     let kind = classify_http_error(
         response.status().as_u16(),
         code.as_ref().map(PublicDiagnosticText::as_str),
@@ -135,6 +136,51 @@ mod tests {
                 assert!(delay > Duration::ZERO);
             }
             assert!(!format!("{error:?}").contains("private response details"));
+        }
+    }
+
+    #[tokio::test]
+    async fn private_param_and_non_identifier_resource_fields_are_dropped_from_public_diagnostics()
+    {
+        let server = MockServer::start().await;
+        let transport =
+            ProviderTransport::builder(EndpointConfig::local_explicit(server.uri()).unwrap())
+                .build()
+                .unwrap();
+        Mock::given(method("GET"))
+            .and(path("/private"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {
+                "code": "bad code with secret",
+                "type": "invalid request secret",
+                "param": "messages[0].content = secret-prompt-canary",
+                "message": "private message"
+            }})))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        for use_resource in [false, true] {
+            let plan = RequestPlan::new(Method::GET, RequestTarget::new("private").unwrap());
+            let response = transport
+                .execute(plan, CallOptions::default().without_retry())
+                .await
+                .unwrap();
+            let error = if use_resource {
+                resource_error(response, "resource rejected")
+            } else {
+                response_error(response, "provider rejected")
+            };
+            let diagnostics = error.diagnostics().unwrap();
+            assert_eq!(diagnostics.provider_code(), None);
+            assert_eq!(diagnostics.provider_type(), None);
+            assert_eq!(diagnostics.provider_param(), None);
+            let rendered = format!("{error:?} {error}");
+            assert!(!rendered.contains("secret-prompt-canary"));
+            assert!(!rendered.contains("bad code with secret"));
+            assert!(
+                String::from_utf8_lossy(error.sensitive_response().unwrap().expose().1)
+                    .contains("secret-prompt-canary")
+            );
         }
     }
 }

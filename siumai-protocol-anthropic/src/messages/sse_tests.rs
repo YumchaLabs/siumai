@@ -28,9 +28,10 @@ fn scope() -> ProviderScope {
 
 fn usage() -> Usage {
     Usage::default()
-        .with_input_tokens(7)
+        .with_input_tokens(9)
         .with_no_cache_input_tokens(7)
         .with_output_tokens(3)
+        .with_total_tokens(12)
         .with_reasoning_tokens(1)
         .with_cache_read_tokens(0)
         .with_cache_write_tokens(2)
@@ -992,7 +993,12 @@ fn responses_message_replay_companion_preserves_json_and_stream_text_and_usage()
         panic!("expected completion");
     };
     assert_eq!(response.content(), &[ContentPart::text(text)]);
-    assert_eq!(response.usage().input_tokens_opt(), Some(31));
+    assert_eq!(response.usage().input_tokens_opt(), Some(131));
+    assert_eq!(
+        response.usage().no_cache_input_tokens(),
+        UsageValue::Known(31)
+    );
+    assert_eq!(response.usage().total_tokens_opt(), Some(137));
     assert_eq!(response.usage().output_tokens_opt(), Some(6));
     assert_eq!(response.usage().cache_read_tokens_opt(), Some(100));
     assert_eq!(response.usage().cache_write_tokens, UsageValue::Unknown);
@@ -1419,14 +1425,14 @@ fn usage_projection_rejects_ambiguous_cache_splits_and_subtracts_known_component
 #[test]
 fn stale_usage_and_terminal_counts_cannot_regress_cumulative_dimensions() {
     let observed = usage()
-        .with_input_tokens(12)
+        .with_input_tokens(21)
         .with_no_cache_input_tokens(12)
         .with_output_tokens(6)
         .with_cache_read_tokens(5)
         .with_cache_write_tokens(4)
         .with_reasoning_tokens(2);
     let increment = Usage::default()
-        .with_input_tokens(1)
+        .with_input_tokens(3)
         .with_no_cache_input_tokens(1)
         .with_output_tokens(2)
         .with_cache_read_tokens(1)
@@ -1446,8 +1452,13 @@ fn stale_usage_and_terminal_counts_cannot_regress_cumulative_dimensions() {
     let StreamTerminal::Completed { response } = decode_frames(&frames) else {
         panic!("expected completion");
     };
-    assert_eq!(response.usage().input_tokens_opt(), Some(13));
+    assert_eq!(response.usage().input_tokens_opt(), Some(24));
+    assert_eq!(
+        response.usage().no_cache_input_tokens(),
+        UsageValue::Known(13)
+    );
     assert_eq!(response.usage().output_tokens_opt(), Some(8));
+    assert_eq!(response.usage().total_tokens_opt(), Some(32));
     assert_eq!(response.usage().cache_read_tokens_opt(), Some(6));
     assert_eq!(response.usage().cache_write_tokens_opt(), Some(5));
     assert_eq!(response.usage().reasoning_tokens_opt(), Some(3));

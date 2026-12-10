@@ -4,7 +4,7 @@
 //! its [`ModelDescriptor`], Registry [`RouteId`], configured-instance identity,
 //! stream cancellation, and terminal invariants.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -46,6 +46,7 @@ pub struct NextGenerate<'a> {
     rest: &'a [Arc<dyn LanguageModelMiddleware>],
     tools_disabled: bool,
     simulated_stream: bool,
+    force_uncached: bool,
 }
 
 impl<'a> NextGenerate<'a> {
@@ -69,6 +70,7 @@ impl<'a> NextGenerate<'a> {
             rest: tail,
             tools_disabled,
             simulated_stream: self.simulated_stream,
+            force_uncached: self.force_uncached,
         };
         first.wrap_generate(request, options, next).await
     }
@@ -89,6 +91,7 @@ pub struct NextStream<'a> {
     model: &'a dyn LanguageModel,
     rest: &'a [Arc<dyn LanguageModelMiddleware>],
     tools_disabled: bool,
+    force_uncached: bool,
 }
 
 impl<'a> NextStream<'a> {
@@ -111,6 +114,7 @@ impl<'a> NextStream<'a> {
             model: self.model,
             rest: tail,
             tools_disabled,
+            force_uncached: self.force_uncached,
         };
         first.wrap_stream(request, options, next).await
     }
@@ -130,6 +134,7 @@ impl<'a> NextStream<'a> {
             rest: self.rest,
             tools_disabled,
             simulated_stream: true,
+            force_uncached: self.force_uncached,
         };
         next.run(request, options).await
     }
@@ -219,27 +224,50 @@ impl WrappedLanguageModel {
         depth: usize,
         force_uncached: bool,
     ) -> Self {
+        let mut memo = HashMap::new();
+        Self::from_parts_memoized(inner, middlewares, depth, force_uncached, &mut memo)
+    }
+
+    fn from_parts_memoized(
+        inner: Arc<dyn LanguageModel>,
+        middlewares: Arc<[Arc<dyn LanguageModelMiddleware>]>,
+        depth: usize,
+        force_uncached: bool,
+        memo: &mut HashMap<(usize, usize, bool), Arc<dyn LanguageModel>>,
+    ) -> Self {
         let propagate_uncached = force_uncached || inner.requires_uncached_response();
-        let wrapped_fallback_candidates =
-            if depth < MAX_WRAPPED_FALLBACK_DEPTH && !middlewares.is_empty() {
-                inner.fallback_plan().map(|plan| {
-                    let candidates: Vec<Arc<dyn LanguageModel>> = plan
-                        .candidates()
-                        .iter()
-                        .map(|candidate| {
-                            Arc::new(Self::from_parts(
-                                Arc::clone(candidate),
-                                Arc::clone(&middlewares),
-                                depth + 1,
-                                propagate_uncached,
-                            )) as Arc<dyn LanguageModel>
-                        })
-                        .collect();
-                    Arc::from(candidates)
-                })
-            } else {
-                None
-            };
+        let wrapped_fallback_candidates = if depth < MAX_WRAPPED_FALLBACK_DEPTH
+            && !middlewares.is_empty()
+        {
+            inner.fallback_plan().map(|plan| {
+                let candidates: Vec<Arc<dyn LanguageModel>> = plan
+                    .candidates()
+                    .iter()
+                    .map(|candidate| {
+                        let key = (
+                            Arc::as_ptr(candidate).cast::<()>() as usize,
+                            depth + 1,
+                            propagate_uncached,
+                        );
+                        if let Some(cached) = memo.get(&key) {
+                            return Arc::clone(cached);
+                        }
+                        let wrapped: Arc<dyn LanguageModel> = Arc::new(Self::from_parts_memoized(
+                            Arc::clone(candidate),
+                            Arc::clone(&middlewares),
+                            depth + 1,
+                            propagate_uncached,
+                            memo,
+                        ));
+                        memo.insert(key, Arc::clone(&wrapped));
+                        wrapped
+                    })
+                    .collect();
+                Arc::from(candidates)
+            })
+        } else {
+            None
+        };
         Self {
             inner,
             middlewares,
@@ -333,6 +361,7 @@ impl LanguageModel for WrappedLanguageModel {
             rest: &self.middlewares,
             tools_disabled: options.tools_disabled(),
             simulated_stream: false,
+            force_uncached: self.force_uncached,
         };
         next.run(request, options).await
     }
@@ -346,6 +375,7 @@ impl LanguageModel for WrappedLanguageModel {
             model: self.inner.as_ref(),
             rest: &self.middlewares,
             tools_disabled: options.tools_disabled(),
+            force_uncached: self.force_uncached,
         };
         next.run(request, options).await
     }

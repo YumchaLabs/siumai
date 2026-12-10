@@ -220,6 +220,57 @@ pub(crate) fn public_provider_identifier(value: &str) -> Option<PublicDiagnostic
     PublicDiagnosticText::new(value).ok()
 }
 
+#[cfg(feature = "openai-compatible")]
+pub(crate) fn public_provider_param(value: &str) -> Option<PublicDiagnosticText> {
+    if value.is_empty() || value.len() > 128 {
+        return None;
+    }
+    for segment in value.split('.') {
+        if !is_valid_param_segment(segment) {
+            return None;
+        }
+    }
+    PublicDiagnosticText::new(value).ok()
+}
+
+#[cfg(feature = "openai-compatible")]
+fn is_valid_param_segment(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    if segment.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    let (head, mut rest) = match segment.find('[') {
+        Some(index) => (&segment[..index], &segment[index..]),
+        None => (segment, ""),
+    };
+    let mut head_bytes = head.bytes();
+    let Some(first) = head_bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !head_bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix('[') else {
+            return false;
+        };
+        let Some(close) = after_open.find(']') else {
+            return false;
+        };
+        let index = &after_open[..close];
+        if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        rest = &after_open[close + 1..];
+    }
+    true
+}
+
 pub fn model_error_context(
     operation: ModelOperation,
     descriptor: &ModelDescriptor,

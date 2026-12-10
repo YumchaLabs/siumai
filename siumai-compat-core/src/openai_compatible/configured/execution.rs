@@ -509,14 +509,15 @@ where
     async_stream::try_stream! {
         let mut framing = SseFrames::new(Box::pin(body), &limits, stream_context.invalid_sse_message);
         let with_context = |error| contextualize(error, &stream_context);
+        let mut terminal_seen = false;
+        let mut terminal_source_was_done = false;
+        let mut done_after_terminal = false;
+        let mut held_terminal_events = Vec::new();
         while let Some(frames) = framing.next_batch().await.map_err(with_context)? {
             let mut pending_events = Vec::new();
-            let mut terminal_in_batch = false;
-            let mut terminal_source_was_done = false;
-            let mut done_after_terminal = false;
             for frame in frames {
                 let is_done = frame.data().trim() == "[DONE]";
-                if terminal_in_batch {
+                if terminal_seen {
                     if is_done && !terminal_source_was_done && !done_after_terminal {
                         done_after_terminal = true;
                         continue;
@@ -527,13 +528,12 @@ where
                     .decode(frame.data())
                     .map_err(|error| contextualize(error, &stream_context))?;
                 if validate_event_batch(&decoder, &events, &stream_context)? {
-                    terminal_in_batch = true;
+                    terminal_seen = true;
                     terminal_source_was_done = is_done;
+                    held_terminal_events.extend(events);
+                } else {
+                    pending_events.extend(events);
                 }
-                pending_events.extend(events);
-            }
-            if terminal_in_batch {
-                framing.finish().map_err(with_context)?;
             }
             for event in pending_events {
                 if cancellation.is_cancelled() {
@@ -541,9 +541,25 @@ where
                 }
                 yield event;
             }
-            if terminal_in_batch {
+            if terminal_seen && !framing.has_pending_event() {
+                framing.finish().map_err(with_context)?;
+                for event in held_terminal_events {
+                    if cancellation.is_cancelled() {
+                        Err(stream_cancelled_error(&stream_context))?;
+                    }
+                    yield event;
+                }
                 return;
             }
+        }
+        if terminal_seen {
+            for event in held_terminal_events {
+                if cancellation.is_cancelled() {
+                    Err(stream_cancelled_error(&stream_context))?;
+                }
+                yield event;
+            }
+            return;
         }
         let events = decoder
             .finish()
@@ -978,5 +994,48 @@ mod tests {
             assert!(!debug.contains(secret), "debug leaked {secret}");
         }
         assert!(debug.contains("warning_count: 1"));
+    }
+
+    #[tokio::test]
+    async fn sse_trailing_done_succeeds_across_all_byte_split_positions_and_fails_on_truncation() {
+        let payload = b"data: hello\n\ndata: terminal\n\ndata: [DONE]\n\n";
+        for split in 1..payload.len() {
+            let chunks = vec![Ok(payload[..split].to_vec()), Ok(payload[split..].to_vec())];
+            let events: Vec<_> = decode_sse(
+                stream::iter(chunks),
+                TransportLimits::default(),
+                TestDecoder::new(Vec::new()),
+                context(),
+                Cancellation::new(),
+            )
+            .collect()
+            .await;
+            assert_eq!(events.len(), 2, "split at byte {split} failed: {events:?}");
+            assert_eq!(
+                events[0].as_ref().unwrap(),
+                &TestEvent::Data("hello".into())
+            );
+            assert_eq!(
+                events[1].as_ref().unwrap(),
+                &TestEvent::Terminal("terminal".into())
+            );
+        }
+
+        // Truncated trailing [DONE] before real EOF must still fail without delivering terminal.
+        let truncated = vec![Ok(b"data: hello\n\ndata: terminal\n\ndata: [DO".to_vec())];
+        let events: Vec<_> = decode_sse(
+            stream::iter(truncated),
+            TransportLimits::default(),
+            TestDecoder::new(Vec::new()),
+            context(),
+            Cancellation::new(),
+        )
+        .collect()
+        .await;
+        assert_eq!(
+            events[0].as_ref().unwrap(),
+            &TestEvent::Data("hello".into())
+        );
+        assert_eq!(events[1].as_ref().unwrap_err().kind(), ErrorKind::Protocol);
     }
 }

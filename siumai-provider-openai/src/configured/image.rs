@@ -553,7 +553,7 @@ fn parse_portable_format(format: &str) -> Result<OpenAiImageOutputFormat, Error>
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KnownImageModel {
+pub(super) enum KnownImageModel {
     GptImage,
     GptImage2,
     GptImage25,
@@ -581,7 +581,10 @@ fn known_image_model(model: &str) -> Option<KnownImageModel> {
     }
 }
 
-fn known_official_image_model(scope: &ProviderScope, model: &ModelId) -> Option<KnownImageModel> {
+pub(super) fn known_official_image_model(
+    scope: &ProviderScope,
+    model: &ModelId,
+) -> Option<KnownImageModel> {
     if scope.platform().map(|value| value.as_str()) != Some(super::profile::PLATFORM_ID) {
         return None;
     }

@@ -692,3 +692,142 @@ async fn text_stream_reconciles_missing_terminal_suffix_and_rejects_divergence()
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::ProtocolViolation);
 }
+
+#[tokio::test]
+async fn nested_fallback_preserves_outer_provider_option_stripping() {
+    #[derive(serde::Serialize)]
+    struct PrimaryOnlyOption {
+        tag: &'static str,
+    }
+    impl TypedProviderOptions for PrimaryOnlyOption {
+        const NAMESPACE: &'static str = "provider-a";
+        const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+        const API_MODE: Option<&'static str> = None;
+    }
+
+    let primary = MockLanguageModel::new()
+        .with_provider_id("provider-a")
+        .with_model_id("model-a")
+        .with_error(Error::new(ErrorKind::Unavailable, "primary down"));
+    let nested_first = MockLanguageModel::new()
+        .with_provider_id("provider-b")
+        .with_model_id("model-b")
+        .with_text("nested-ok");
+    let nested_second = MockLanguageModel::new()
+        .with_provider_id("provider-c")
+        .with_model_id("model-c")
+        .with_error(Error::new(
+            ErrorKind::Internal,
+            "should not reach second nested candidate",
+        ));
+    let nested = FallbackLanguageModel::builder(nested_first)
+        .fallback(nested_second)
+        .policy(FallbackPolicy::default().strip_mismatched_provider_options(false))
+        .build()
+        .unwrap();
+    let outer = FallbackLanguageModel::builder(primary)
+        .fallback(nested)
+        .policy(FallbackPolicy::default().strip_mismatched_provider_options(true))
+        .build()
+        .unwrap();
+
+    let outcome = Agent::builder(Arc::new(outer))
+        .with_provider_option(&PrimaryOnlyOption { tag: "only-a" })
+        .build()
+        .unwrap()
+        .generate("hi")
+        .await
+        .unwrap();
+    let siumai_runtime::RunOutcome::Completed(result) = outcome else {
+        panic!("expected completed run outcome");
+    };
+    assert_eq!(result.text(), "nested-ok");
+}
+
+#[tokio::test]
+async fn switching_between_next_event_and_text_stream_does_not_duplicate_text() {
+    use siumai_core::{
+        LanguageCompletionReason, LanguageResponse, LanguageStreamEvent, StreamTerminal, Usage,
+    };
+
+    let terminal = LanguageResponse::completed(
+        vec![ContentPart::text("Hello world")],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = MockLanguageModel::new().with_stream_events(vec![
+        Ok(LanguageStreamEvent::TextStart { id: "t1".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t1".into(),
+            delta: "Hello".into(),
+        }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t1".into(),
+            delta: " world".into(),
+        }),
+        Ok(LanguageStreamEvent::TextEnd { id: "t1".into() }),
+        Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(terminal),
+        })),
+    ]);
+
+    let mut run = stream_text(model).prompt("greet").await.unwrap();
+    let mut collected = String::new();
+    while let Some(event) = run.next_event().await {
+        if let RunEvent::TextDelta { delta, .. } = event.unwrap() {
+            collected.push_str(&delta);
+            break;
+        }
+    }
+    assert_eq!(collected, "Hello");
+    {
+        let mut text = Box::pin(run.text_stream());
+        while let Some(chunk) = text.next().await {
+            collected.push_str(&chunk.unwrap());
+        }
+    }
+    assert_eq!(collected, "Hello world");
+}
+
+#[tokio::test]
+async fn prefix_divergence_preserves_known_terminal_usage_in_partial_error() {
+    use siumai_core::{
+        LanguageCompletionReason, LanguageResponse, LanguageStreamEvent, StreamTerminal, Usage,
+        UsageValue,
+    };
+
+    let terminal_usage = Usage::default()
+        .with_input_tokens(40)
+        .with_output_tokens(12)
+        .with_total_tokens(52);
+    let divergent = LanguageResponse::completed(
+        vec![ContentPart::text("Goodbye world")],
+        LanguageCompletionReason::Stop,
+        terminal_usage.clone(),
+    )
+    .unwrap();
+    let model = MockLanguageModel::new().with_stream_events(vec![
+        Ok(LanguageStreamEvent::TextStart { id: "t1".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t1".into(),
+            delta: "Hello".into(),
+        }),
+        Ok(LanguageStreamEvent::TextEnd { id: "t1".into() }),
+        Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(divergent),
+        })),
+    ]);
+    let err = stream_text(model)
+        .prompt("greet")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ProtocolViolation);
+    let partial = err.partial().expect("partial retained on divergence");
+    assert_eq!(partial.usage().total_tokens, UsageValue::Known(52));
+    assert_eq!(partial.usage().input_tokens, UsageValue::Known(40));
+    assert_eq!(partial.usage().output_tokens, UsageValue::Known(12));
+}

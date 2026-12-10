@@ -475,6 +475,7 @@ pub struct RunStream<T = String> {
     cancellation: Cancellation,
     mode: OutputMode,
     terminal_seen: bool,
+    step_emitted_text_bytes: usize,
 }
 
 impl<T> fmt::Debug for RunStream<T> {
@@ -500,6 +501,25 @@ impl<T> RunStream<T> {
             cancellation,
             mode,
             terminal_seen: false,
+            step_emitted_text_bytes: 0,
+        }
+    }
+
+    /// Return `true` when this run emits ordinary assistant text rather than validated structured output.
+    pub fn is_text_output(&self) -> bool {
+        self.mode == OutputMode::Text
+    }
+
+    fn track_event(&mut self, event: &RunEvent) {
+        match event {
+            RunEvent::StepStarted { .. } => {
+                self.step_emitted_text_bytes = 0;
+            }
+            RunEvent::TextDelta { delta, .. } => {
+                self.step_emitted_text_bytes =
+                    self.step_emitted_text_bytes.saturating_add(delta.len());
+            }
+            _ => {}
         }
     }
 
@@ -519,24 +539,19 @@ impl<T> RunStream<T> {
         T: Send,
     {
         let text_mode = self.mode == OutputMode::Text;
-        let mut emitted_step_bytes: usize = 0;
         async_stream::stream! {
             while let Some(event) = self.next().await {
                 match event {
-                    Ok(RunEvent::StepStarted { .. }) => {
-                        emitted_step_bytes = 0;
-                    }
                     Ok(RunEvent::TextDelta { delta, .. }) => {
-                        emitted_step_bytes = emitted_step_bytes.saturating_add(delta.len());
                         yield Ok(delta);
                     }
                     Ok(RunEvent::StepFinished { record }) if text_mode => {
                         if let Some(final_text) = record.response().output_text()
-                            && emitted_step_bytes < final_text.len()
-                            && final_text.is_char_boundary(emitted_step_bytes)
+                            && self.step_emitted_text_bytes < final_text.len()
+                            && final_text.is_char_boundary(self.step_emitted_text_bytes)
                         {
-                            let remainder = final_text[emitted_step_bytes..].to_owned();
-                            emitted_step_bytes = final_text.len();
+                            let remainder = final_text[self.step_emitted_text_bytes..].to_owned();
+                            self.step_emitted_text_bytes = final_text.len();
                             if !remainder.is_empty() {
                                 yield Ok(remainder);
                             }
@@ -621,6 +636,7 @@ impl<T> Stream for RunStream<T> {
         // Do not poll the driver past an available event. Dropping after a lifecycle
         // event thus prevents work that would only begin on the next consumer poll.
         if let Poll::Ready(Some(event)) = self.events.poll_recv(cx) {
+            self.track_event(&event);
             return Poll::Ready(Some(Ok(event)));
         }
         if let Some(driver) = &mut self.driver
@@ -630,6 +646,7 @@ impl<T> Stream for RunStream<T> {
             self.outcome = Some(outcome.map(Box::new).map_err(Arc::new));
         }
         if let Poll::Ready(Some(event)) = self.events.poll_recv(cx) {
+            self.track_event(&event);
             return Poll::Ready(Some(Ok(event)));
         }
         if self.outcome.is_none() {

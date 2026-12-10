@@ -372,9 +372,16 @@ impl VideoModel for XaiVideoModel {
                     status.progress_percent = percent(progress)
                 }
                 XaiVideoJobState::Completed {
-                    video, progress, ..
+                    video,
+                    progress,
+                    cost_in_usd_ticks,
                 } => {
                     status.progress_percent = percent(progress);
+                    if let Some(cost) = cost_in_usd_ticks {
+                        status
+                            .provider
+                            .insert("cost_in_usd_ticks".to_string(), Value::from(cost));
+                    }
                     status.videos.push(portable::artifact(
                         Some(&video.url),
                         video.duration_seconds.and_then(portable::whole_seconds),

@@ -403,30 +403,43 @@ pub(crate) fn decode_usage(wire: &UsageWire) -> Usage {
                 .iter()
                 .any(|iteration| iteration.kind == MessagesUsageIterationKind::FallbackMessage)
     });
-    let input_tokens = aggregate_iteration_field(
-        executor_iterations,
-        |iteration| iteration.input_tokens,
-        false,
-    )
-    .unwrap_or_else(|| UsageValue::from(wire.input_tokens));
-    let output_tokens = aggregate_iteration_field(
-        executor_iterations,
-        |iteration| iteration.output_tokens,
-        false,
-    )
-    .unwrap_or_else(|| UsageValue::from(wire.output_tokens));
-    let cache_read_tokens = aggregate_iteration_field(
-        executor_iterations,
-        |iteration| iteration.cache_read_input_tokens,
-        true,
-    )
-    .unwrap_or_else(|| UsageValue::from(wire.cache_read_input_tokens));
-    let cache_write_tokens = aggregate_iteration_field(
-        executor_iterations,
-        |iteration| iteration.cache_creation_input_tokens,
-        true,
-    )
-    .unwrap_or_else(|| UsageValue::from(wire.cache_creation_input_tokens));
+    let no_cache_input =
+        match aggregate_iteration_field(executor_iterations, |iteration| iteration.input_tokens) {
+            IterationAggregate::Complete(sum) => UsageValue::from(sum),
+            IterationAggregate::PartialMissing => UsageValue::Unknown,
+            IterationAggregate::NoneReported => UsageValue::from(wire.input_tokens),
+        };
+    let output_tokens =
+        match aggregate_iteration_field(executor_iterations, |iteration| iteration.output_tokens) {
+            IterationAggregate::Complete(sum) => UsageValue::from(sum),
+            IterationAggregate::PartialMissing => UsageValue::Unknown,
+            IterationAggregate::NoneReported => UsageValue::from(wire.output_tokens),
+        };
+    let (cache_read_tokens, cache_read_for_total) = resolve_cache_bucket(
+        aggregate_iteration_cache_field(
+            executor_iterations,
+            wire,
+            |iteration| iteration.cache_read_input_tokens,
+            wire.cache_read_input_tokens,
+        ),
+        wire.cache_read_input_tokens,
+    );
+    let (cache_write_tokens, cache_write_for_total) = resolve_cache_bucket(
+        aggregate_iteration_cache_field(
+            executor_iterations,
+            wire,
+            |iteration| iteration.cache_creation_input_tokens,
+            wire.cache_creation_input_tokens,
+        ),
+        wire.cache_creation_input_tokens,
+    );
+    let input_tokens = UsageValue::from(
+        no_cache_input
+            .value()
+            .zip(cache_read_for_total)
+            .zip(cache_write_for_total)
+            .and_then(|((uncached, read), write)| uncached.checked_add(read)?.checked_add(write)),
+    );
     let reasoning_tokens = UsageValue::from(
         wire.output_tokens_details
             .as_ref()
@@ -442,7 +455,7 @@ pub(crate) fn decode_usage(wire: &UsageWire) -> Usage {
     let details = wire.provider_details();
     let mut usage = Usage::default()
         .with_input_tokens(input_tokens)
-        .with_no_cache_input_tokens(input_tokens)
+        .with_no_cache_input_tokens(no_cache_input)
         .with_output_tokens(output_tokens)
         .with_text_output_tokens(
             output_tokens
@@ -461,28 +474,117 @@ pub(crate) fn decode_usage(wire: &UsageWire) -> Usage {
     usage
 }
 
-fn aggregate_iteration_field(
+enum IterationAggregate {
+    NoneReported,
+    PartialMissing,
+    Complete(Option<u64>),
+}
+
+fn resolve_cache_bucket(
+    aggregate: IterationAggregate,
+    fallback: Option<u64>,
+) -> (UsageValue, Option<u64>) {
+    match aggregate {
+        IterationAggregate::Complete(Some(sum)) => (UsageValue::Known(sum), Some(sum)),
+        IterationAggregate::Complete(None) | IterationAggregate::PartialMissing => {
+            (UsageValue::Unknown, None)
+        }
+        // Omitted cache counters on a non-cached call remain individually Unknown
+        // while contributing zero to the aggregate total input tokens.
+        IterationAggregate::NoneReported => {
+            (UsageValue::from(fallback), Some(fallback.unwrap_or(0)))
+        }
+    }
+}
+
+fn aggregate_iteration_cache_field(
     iterations: Option<&[MessagesUsageIteration]>,
+    wire: &UsageWire,
     value: impl Fn(&MessagesUsageIteration) -> Option<u64>,
-    skip_missing: bool,
-) -> Option<UsageValue> {
-    let iterations = iterations?;
-    let executor = iterations.iter().filter(|iteration| {
+    wire_value: Option<u64>,
+) -> IterationAggregate {
+    let Some(iterations) = iterations else {
+        return IterationAggregate::NoneReported;
+    };
+    let message_count = iterations
+        .iter()
+        .filter(|iteration| iteration.kind == MessagesUsageIterationKind::Message)
+        .count();
+    let mut saw_present = false;
+    let mut saw_unfilled_missing = false;
+    let mut saw_fillable_message_missing = false;
+    let mut total: Option<u64> = Some(0);
+    for iteration in iterations.iter().filter(|iteration| {
         matches!(
             iteration.kind,
             MessagesUsageIterationKind::Compaction | MessagesUsageIterationKind::Message
         )
-    });
-    let mut total: Option<UsageValue> = None;
-    for iteration in executor {
-        let current = value(iteration);
-        if current.is_none() && skip_missing {
-            continue;
+    }) {
+        match value(iteration) {
+            Some(current) => {
+                saw_present = true;
+                total = total.and_then(|sum| sum.checked_add(current));
+            }
+            None => {
+                // When Anthropic emits compaction + a single message iteration whose
+                // input/output match the top-level usage object, the top-level cache
+                // field is authoritative for that omitted message iteration.
+                let fillable = message_count == 1
+                    && iteration.kind == MessagesUsageIterationKind::Message
+                    && iteration.input_tokens == wire.input_tokens
+                    && iteration.output_tokens == wire.output_tokens
+                    && wire_value.is_some();
+                if fillable {
+                    saw_fillable_message_missing = true;
+                } else {
+                    saw_unfilled_missing = true;
+                }
+            }
         }
-        let current = UsageValue::from(current);
-        total = Some(total.map_or(current, |total| total.checked_add(current)));
     }
-    total
+    if !saw_present {
+        return IterationAggregate::NoneReported;
+    }
+    if saw_unfilled_missing {
+        return IterationAggregate::PartialMissing;
+    }
+    if saw_fillable_message_missing {
+        total = total.and_then(|sum| sum.checked_add(wire_value?));
+    }
+    IterationAggregate::Complete(total)
+}
+
+fn aggregate_iteration_field(
+    iterations: Option<&[MessagesUsageIteration]>,
+    value: impl Fn(&MessagesUsageIteration) -> Option<u64>,
+) -> IterationAggregate {
+    let Some(iterations) = iterations else {
+        return IterationAggregate::NoneReported;
+    };
+    let mut saw_present = false;
+    let mut saw_missing = false;
+    let mut total: Option<u64> = Some(0);
+    for iteration in iterations.iter().filter(|iteration| {
+        matches!(
+            iteration.kind,
+            MessagesUsageIterationKind::Compaction | MessagesUsageIterationKind::Message
+        )
+    }) {
+        match value(iteration) {
+            Some(current) => {
+                saw_present = true;
+                total = total.and_then(|sum| sum.checked_add(current));
+            }
+            None => {
+                saw_missing = true;
+            }
+        }
+    }
+    match (saw_present, saw_missing) {
+        (false, _) => IterationAggregate::NoneReported,
+        (true, true) => IterationAggregate::PartialMissing,
+        (true, false) => IterationAggregate::Complete(total),
+    }
 }
 
 pub(crate) fn decode_refusal_reason(

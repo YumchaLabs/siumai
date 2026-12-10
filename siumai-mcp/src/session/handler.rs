@@ -149,6 +149,16 @@ impl ClientHandler for SessionHandler {
                 rmcp::model::ListRootsRequestMethod,
             >());
         };
+        #[derive(Serialize)]
+        struct BorrowedListRoots<'a> {
+            roots: &'a [Root],
+        }
+        if !fits_json(&BorrowedListRoots { roots }, self.result_limit) {
+            return Err(ErrorData::internal_error(
+                "configured MCP roots exceed the response limit",
+                None,
+            ));
+        }
         let result = ListRootsResult::new(roots.to_vec());
         if !fits_json(&result, self.result_limit) {
             return Err(ErrorData::internal_error(

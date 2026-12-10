@@ -235,33 +235,41 @@ impl<T: TypedProviderOptions> TypedProviderOptions for SerializedProviderOption<
     }
 }
 
-struct FluentCallState<M: ?Sized> {
-    resolve_model: ModelResolver<M>,
+struct FluentCallOptions<M: ?Sized> {
     options: CallOptions,
     provider_options: Vec<PendingProviderOption<M>>,
 }
 
 /// Common model and option state for the owned family builders.
-pub(crate) struct FluentCall<M: ?Sized>(Result<FluentCallState<M>, Error>);
+pub(crate) struct FluentCall<M: ?Sized> {
+    resolve_model: ModelResolver<M>,
+    options: Result<FluentCallOptions<M>, Error>,
+}
 
 impl<M: Model + ?Sized> FluentCall<M> {
     pub(crate) fn new(resolve: impl FnOnce() -> Result<Arc<M>, Error> + Send + 'static) -> Self {
-        Self(Ok(FluentCallState {
+        Self {
             resolve_model: Box::new(resolve),
-            options: CallOptions::default(),
-            provider_options: Vec::new(),
-        }))
+            options: Ok(FluentCallOptions {
+                options: CallOptions::default(),
+                provider_options: Vec::new(),
+            }),
+        }
     }
 
-    fn with_options(self, update: impl FnOnce(CallOptions) -> Result<CallOptions, Error>) -> Self {
-        Self(self.0.and_then(|mut state| {
+    fn with_options(
+        mut self,
+        update: impl FnOnce(CallOptions) -> Result<CallOptions, Error>,
+    ) -> Self {
+        self.options = self.options.and_then(|mut state| {
             state.options = update(state.options)?;
             Ok(state)
-        }))
+        });
+        self
     }
 
-    pub(crate) fn with_provider_option<T: TypedProviderOptions>(self, value: &T) -> Self {
-        Self(self.0.and_then(|mut state| {
+    pub(crate) fn with_provider_option<T: TypedProviderOptions>(mut self, value: &T) -> Self {
+        self.options = self.options.and_then(|mut state| {
             if state.provider_options.len() >= MAX_PROVIDER_OPTION_ENTRIES {
                 return Err(invalid_provider_option(
                     ProviderOptionError::TooManyEntries {
@@ -285,15 +293,16 @@ impl<M: Model + ?Sized> FluentCall<M> {
             }
             state.provider_options.push(option);
             Ok(state)
-        }))
+        });
+        self
     }
 
-    pub(crate) fn replace_options(self, options: CallOptions) -> Self {
-        Self(self.0.map(|mut state| {
-            state.options = options;
-            state.provider_options.clear();
-            state
-        }))
+    pub(crate) fn replace_options(mut self, options: CallOptions) -> Self {
+        self.options = Ok(FluentCallOptions {
+            options,
+            provider_options: Vec::new(),
+        });
+        self
     }
 
     pub(crate) fn with_timeout(self, timeout: Duration) -> Self {
@@ -309,8 +318,8 @@ impl<M: Model + ?Sized> FluentCall<M> {
     }
 
     pub(crate) fn resolve(self) -> Result<(Arc<M>, CallOptions), Error> {
-        let state = self.0?;
-        let model = (state.resolve_model)()?;
+        let state = self.options?;
+        let model = (self.resolve_model)()?;
         let mut options = state.options;
         if !state.provider_options.is_empty() {
             let patches = state

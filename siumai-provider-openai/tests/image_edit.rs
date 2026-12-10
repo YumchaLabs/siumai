@@ -203,7 +203,7 @@ async fn invalid_masks_urls_and_format_conflicts_fail_before_transport() {
             ImageEditRequest::new(
                 "Retouch",
                 vec![
-                    ImageEditInput::from_url("image/png", "https://example.com/input.png").unwrap(),
+                    ImageEditInput::from_url("image/png", "http://example.com/input.png").unwrap(),
                 ],
             )
             .unwrap(),
@@ -214,4 +214,116 @@ async fn invalid_masks_urls_and_format_conflicts_fail_before_transport() {
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn url_and_mixed_inputs_use_json_image_edits_endpoint() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(PATH))
+        .and(header("content-type", "application/json"))
+        .and(wiremock::matchers::body_json(json!({
+            "model": MODEL,
+            "prompt": "Blend sunset",
+            "images": [
+                {"image_url": "https://example.com/input.png"},
+                {"image_url": "data:image/png;base64,Zmlyc3Q="}
+            ],
+            "mask": {"image_url": "https://example.com/mask.png"},
+            "quality": "xhigh",
+            "output_format": "gif"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "created": 1_800_000_001,
+            "data": [{"b64_json": "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let model = builder(&server).build().unwrap().image_edit(MODEL).unwrap();
+    let options = OpenAiImageEditOptions::default()
+        .with_quality(OpenAiImageEditQuality::Xhigh)
+        .with_output_format(OpenAiImageOutputFormat::Gif);
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    let request = ImageEditRequest::new(
+        "Blend sunset",
+        vec![
+            ImageEditInput::from_url("image/png", "https://example.com/input.png").unwrap(),
+            input(b"first"),
+        ],
+    )
+    .unwrap()
+    .with_mask(ImageEditMask::new(
+        ImageEditInput::from_url("image/png", "https://example.com/mask.png").unwrap(),
+        MaskSemantics::TransparentIsEditable,
+    ));
+    let response = model.edit_image(request, call).await.unwrap();
+    assert_eq!(response.images[0].media_type, "image/gif");
+}
+
+#[tokio::test]
+async fn known_image_edit_models_enforce_fidelity_quality_and_format_contracts() {
+    let official = OpenAiProvider::builder(OpenAiCredential::api_key(FIXTURE_KEY))
+        .build()
+        .unwrap();
+    let request = ImageEditRequest::new("Retouch", vec![input(b"img")]).unwrap();
+
+    // Official gpt-image-2 must reject input_fidelity, xhigh quality, and svg output before transport.
+    let gpt2 = official.image_edit("gpt-image-2").unwrap();
+    for options in [
+        OpenAiImageEditOptions::default().with_input_fidelity(OpenAiImageInputFidelity::High),
+        OpenAiImageEditOptions::default().with_quality(OpenAiImageEditQuality::Xhigh),
+        OpenAiImageEditOptions::default().with_output_format(OpenAiImageOutputFormat::Svg),
+    ] {
+        let call = CallOptions::default()
+            .with_provider_options_for(&gpt2, &options)
+            .unwrap();
+        let error = gpt2.edit_image(request.clone(), call).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    // Official gpt-image-2.5 rejects gif/svg and input_fidelity before transport.
+    let gpt25 = official.image_edit("gpt-image-2.5-sunburst").unwrap();
+    for options in [
+        OpenAiImageEditOptions::default().with_output_format(OpenAiImageOutputFormat::Gif),
+        OpenAiImageEditOptions::default().with_input_fidelity(OpenAiImageInputFidelity::Low),
+    ] {
+        let call = CallOptions::default()
+            .with_provider_options_for(&gpt25, &options)
+            .unwrap();
+        assert_eq!(
+            gpt25
+                .edit_image(request.clone(), call)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    let server = MockServer::start().await;
+    let provider = builder(&server).build().unwrap();
+    Mock::given(method("POST"))
+        .and(path(PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "created": 1_800_000_002,
+            "data": [{"b64_json": "PHN2Zz48L3N2Zz4="}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gpt26 = provider.image_edit("gpt-image-2.6-flare").unwrap();
+    let valid_26 = CallOptions::default()
+        .with_provider_options_for(
+            &gpt26,
+            &OpenAiImageEditOptions::default()
+                .with_quality(OpenAiImageEditQuality::Max)
+                .with_output_format(OpenAiImageOutputFormat::Svg),
+        )
+        .unwrap();
+    let svg_resp = gpt26.edit_image(request, valid_26).await.unwrap();
+    assert_eq!(svg_resp.images[0].media_type, "image/svg+xml");
 }

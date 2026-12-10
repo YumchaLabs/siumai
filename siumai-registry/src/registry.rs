@@ -1341,4 +1341,57 @@ mod tests {
         let err: Error = resolve_err.into();
         assert_eq!(err.kind(), ErrorKind::Configuration);
     }
+
+    #[test]
+    fn route_language_model_exposes_fallback_plan_preserving_candidate_routes() {
+        use siumai_core::FallbackLanguageModel;
+
+        let mut builder = Registry::builder();
+        builder
+            .register(
+                route("secondary"),
+                registration(Arc::new(1), Arc::new(AtomicUsize::new(0)), "responses"),
+            )
+            .unwrap();
+        let secondary_registry = builder.build().unwrap();
+        let secondary_model = secondary_registry
+            .language_model("secondary:backup")
+            .unwrap();
+        assert_eq!(secondary_model.route_id(), Some(&route("secondary")));
+
+        let fallback_provider = ProviderId::new("primary-provider").unwrap();
+        let fallback_scope = ProviderScope::new(fallback_provider.clone());
+        let primary_reg = ProviderRegistration::from_language(
+            fallback_scope,
+            Arc::new(move |model| {
+                let unrouted_primary: Arc<dyn LanguageModel> = Arc::new(FakeLanguageModel {
+                    descriptor: ModelDescriptor::new(
+                        fallback_provider.clone(),
+                        model,
+                        ModelFamily::Language,
+                    ),
+                    runtime: Arc::new(1),
+                });
+                let chain = FallbackLanguageModel::builder(unrouted_primary)
+                    .fallback_shared(Arc::clone(&secondary_model))
+                    .build()
+                    .unwrap();
+                Ok(Arc::new(chain) as Arc<dyn LanguageModel>)
+            }),
+        );
+        let mut primary_builder = Registry::builder();
+        primary_builder
+            .register(route("primary"), primary_reg)
+            .unwrap();
+        let registry = primary_builder.build().unwrap();
+
+        let resolved = registry.language_model("primary:main").unwrap();
+        assert_eq!(resolved.route_id(), Some(&route("primary")));
+        let plan = resolved
+            .fallback_plan()
+            .expect("RouteLanguageModel must expose inner fallback_plan");
+        assert_eq!(plan.candidates().len(), 2);
+        assert_eq!(plan.candidates()[0].route_id(), Some(&route("primary")));
+        assert_eq!(plan.candidates()[1].route_id(), Some(&route("secondary")));
+    }
 }

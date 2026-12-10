@@ -439,6 +439,26 @@ impl<'a> FallbackPlan<'a> {
         self.policy.strip_mismatched_provider_options
     }
 
+    /// Prepare candidate-scoped call options, optionally stripping mismatched
+    /// required provider options when a failover boundary allows it.
+    pub fn options_for_candidate(
+        &self,
+        candidate: &dyn LanguageModel,
+        options: CallOptions,
+        strip_mismatched: bool,
+    ) -> Result<CallOptions, Error> {
+        let options = if strip_mismatched {
+            options.without_mismatched_required_provider_options(candidate)
+        } else {
+            options
+        };
+        options.provider_options_for(candidate).map_err(|source| {
+            Error::invalid_input("invalid provider options for fallback candidate")
+                .with_source(source)
+        })?;
+        Ok(options)
+    }
+
     pub fn observe(&self, event: FallbackEvent) {
         if let Some(observer) = self.observer {
             observer(&event);

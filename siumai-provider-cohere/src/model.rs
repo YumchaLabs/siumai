@@ -506,7 +506,10 @@ impl CohereEmbeddingVectors {
                     validates_vectors(&self.ubinary, inputs, packed_dimensions)
                 }
                 CohereEmbeddingType::Base64 => self.base64.as_ref().is_some_and(|vectors| {
-                    vectors.len() == inputs && vectors.iter().all(|vector| !vector.is_empty())
+                    vectors.len() == inputs
+                        && vectors
+                            .iter()
+                            .all(|vector| is_valid_non_empty_base64(vector))
                 }),
             };
             if !valid {
@@ -517,6 +520,55 @@ impl CohereEmbeddingVectors {
         }
         Ok(())
     }
+}
+
+fn is_valid_non_empty_base64(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    fn decode_sextet(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let last_chunk_start = bytes.len() - 4;
+    for (offset, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = offset * 4 == last_chunk_start;
+        let Some(a) = decode_sextet(chunk[0]) else {
+            return false;
+        };
+        let Some(b) = decode_sextet(chunk[1]) else {
+            return false;
+        };
+        let _ = a;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if b & 0x0f != 0 {
+                    return false;
+                }
+            }
+            (c, b'=') if is_last => {
+                let Some(c) = decode_sextet(c) else {
+                    return false;
+                };
+                if c & 0x03 != 0 {
+                    return false;
+                }
+            }
+            (c, d) => {
+                if decode_sextet(c).is_none() || decode_sextet(d).is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn validates_vectors<T>(
@@ -627,5 +679,42 @@ mod tests {
         );
         let error = resolve_dimensions(&request, Some(4096)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn base64_embeddings_reject_invalid_payloads_and_accept_valid_base64() {
+        let invalid = CohereEmbeddingVectors {
+            base64: Some(vec!["!".to_owned()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            invalid
+                .validate(&[CohereEmbeddingType::Base64], 1, None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ProtocolViolation
+        );
+
+        let bad_padding = CohereEmbeddingVectors {
+            base64: Some(vec!["AB==".to_owned()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            bad_padding
+                .validate(&[CohereEmbeddingType::Base64], 1, None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ProtocolViolation
+        );
+
+        let valid = CohereEmbeddingVectors {
+            base64: Some(vec!["AAAA".to_owned(), "AA==".to_owned()]),
+            ..Default::default()
+        };
+        assert!(
+            valid
+                .validate(&[CohereEmbeddingType::Base64], 2, None)
+                .is_ok()
+        );
     }
 }

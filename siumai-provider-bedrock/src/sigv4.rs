@@ -92,23 +92,31 @@ impl SigningRequest<'_> {
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
             .join(";");
-        let mut canonical = Zeroizing::new(format!(
-            "{}\n{}\n{}\n",
-            self.method,
-            canonical_uri(self.url),
-            canonical_query(self.url)
-        ));
+        let mut canonical_hash = Sha256::new();
+        canonical_hash.update(self.method.as_bytes());
+        canonical_hash.update(b"\n");
+        canonical_hash.update(canonical_uri(self.url).as_bytes());
+        canonical_hash.update(b"\n");
+        canonical_hash.update(canonical_query(self.url).as_bytes());
+        canonical_hash.update(b"\n");
         for (name, value) in headers {
-            let _ = writeln!(canonical, "{name}:{value}");
+            canonical_hash.update(name.as_bytes());
+            canonical_hash.update(b":");
+            canonical_hash.update(value.as_bytes());
+            canonical_hash.update(b"\n");
         }
-        let _ = write!(canonical, "\n{signed_headers}\n{hash}");
+        canonical_hash.update(b"\n");
+        canonical_hash.update(signed_headers.as_bytes());
+        canonical_hash.update(b"\n");
+        canonical_hash.update(hash.as_bytes());
+        let canonical_hash = lower_hex(&canonical_hash.finalize());
         let signature = request_signature(
             credentials.secret_access_key.expose_secret(),
             &date,
             region,
             &scope,
             &timestamp,
-            &canonical,
+            &canonical_hash,
         );
         let access_key = credentials.access_key_id.expose_secret();
         let mut authorization = Zeroizing::new(String::with_capacity(
@@ -207,12 +215,9 @@ fn request_signature(
     region: &str,
     scope: &str,
     timestamp: &str,
-    canonical: &str,
+    canonical_hash: &str,
 ) -> String {
-    let string_to_sign = format!(
-        "{ALGORITHM}\n{timestamp}\n{scope}\n{}",
-        sha256_hex(canonical.as_bytes())
-    );
+    let string_to_sign = format!("{ALGORITHM}\n{timestamp}\n{scope}\n{canonical_hash}");
     let mut aws4_secret = Zeroizing::new(String::with_capacity(4 + secret.len()));
     aws4_secret.push_str("AWS4");
     aws4_secret.push_str(secret);
