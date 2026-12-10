@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-provider-gemini-v0.11.0...siumai-provider-gemini-v0.12.0) - 2026-12-10
+
+### Added
+
+- *(providers)* add Gemini Interactions/Veo/Nano Banana 3, Cohere transcription/multimodal/logprobs, Anthropic usage iterations, and Dec 2026 catalogs
+
+### Fixed
+
+- *(test)* resolve final 3-lane audit findings in mocks, transport, and fixtures
+- resolve round-3 four-lane audit findings across workspace
+- resolve round-2 v0.12 audit findings across mcp, registry, protocols, and providers
+
+### Other
+
+- *(packaging)* include LICENSE-MIT and LICENSE-APACHE in all workspace crates
+- *(ci,docs)* tighten release gates, package checks, and v0.12 docs
+- consolidate integration binaries, drop mockito, and reuse MockLanguageModel
+- *(v0.12)* [**breaking**] update examples, architecture docs, scripts, Cargo.lock, and add v0.12 migration guide
+- *(core)* unify Error by removing LanguageCallError, track fallback execution identity, and add schema rules & media traits
+
+### Security
+
+- *(auth)* zeroize temporary secret buffers and mark auth headers sensitive
+
 ## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
 
 ### Added

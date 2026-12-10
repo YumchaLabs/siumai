@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-core-v0.11.0...siumai-core-v0.12.0) - 2026-12-10
+
+### Fixed
+
+- *(test)* resolve final 3-lane audit findings in mocks, transport, and fixtures
+- resolve round-3 four-lane audit findings across workspace
+- resolve round-2 v0.12 audit findings across mcp, registry, protocols, and providers
+- resolve final v0.12 audit findings across core, runtime, server, and transport
+
+### Other
+
+- *(packaging)* include LICENSE-MIT and LICENSE-APACHE in all workspace crates
+- *(ci,docs)* tighten release gates, package checks, and v0.12 docs
+- *(core)* enhance MockLanguageModel and consolidate integration tests
+- *(v0.12)* [**breaking**] update examples, architecture docs, scripts, Cargo.lock, and add v0.12 migration guide
+- *(transport,registry)* [**breaking**] add aggregate buffer cap, TrustedHttpClient, Retry-After parser, and ImageEdit/Video routes
+- *(core)* unify Error by removing LanguageCallError, track fallback execution identity, and add schema rules & media traits
+
 ## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
 
 ### Added

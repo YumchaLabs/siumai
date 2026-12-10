@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-provider-bedrock-v0.11.0...siumai-provider-bedrock-v0.12.0) - 2026-12-10
+
+### Added
+
+- *(providers)* add OpenAI/Bedrock ImageEditModel, 4 compat VideoModel adapters, and Dec 2026 model advisories
+
+### Fixed
+
+- *(test)* resolve final 3-lane audit findings in mocks, transport, and fixtures
+- resolve round-3 four-lane audit findings across workspace
+- resolve round-2 v0.12 audit findings across mcp, registry, protocols, and providers
+
+### Other
+
+- *(packaging)* include LICENSE-MIT and LICENSE-APACHE in all workspace crates
+- speed up slow tests and enable parallel in-process cargo-test runner
+- *(core)* unify Error by removing LanguageCallError, track fallback execution identity, and add schema rules & media traits
+
+### Security
+
+- *(auth)* zeroize temporary secret buffers and mark auth headers sensitive
+
 ## [0.11.0] - 2026-12-07
 
 ### Added
