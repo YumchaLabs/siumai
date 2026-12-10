@@ -285,6 +285,7 @@ pub(crate) struct RunConfig {
     pub(crate) tool_set: ToolSet,
     pub(crate) tool_search: ToolSearchConfig,
     pub(crate) approval_decider: Arc<dyn ApprovalDecider>,
+    pub(crate) allowed_route: Option<RouteId>,
     pub(crate) provider_options: Vec<PendingProviderOption>,
     pub(crate) step_options: StepOptions,
     pub(crate) call_options: CallOptions,
@@ -308,6 +309,7 @@ impl Default for RunConfig {
             tool_set: ToolSet::default(),
             tool_search: ToolSearchConfig::default(),
             approval_decider: Arc::new(ExternalApprovalDecider::default()),
+            allowed_route: None,
             provider_options: Vec::new(),
             step_options: StepOptions::default(),
             call_options: CallOptions::default(),
@@ -461,6 +463,15 @@ macro_rules! run_config_methods {
             decider: std::sync::Arc<dyn crate::tool::ApprovalDecider>,
         ) -> Self {
             self.config.approval_decider = decider;
+            self
+        }
+        /// Restrict model invocation and local tool authorization to one Registry route.
+        ///
+        /// Direct unrouted models (`route_id() == None`) remain permitted; any candidate
+        /// or completed response carrying a different Registry route is rejected before
+        /// model submission or local tool authorization.
+        pub fn allowed_route(mut self, route: siumai_core::RouteId) -> Self {
+            self.config.allowed_route = Some(route);
             self
         }
         /// Bind a typed provider option to the model selected before fallback. A step hook

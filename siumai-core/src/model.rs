@@ -1487,22 +1487,31 @@ where
     }
 }
 
-/// Explicit pixel-region interpretation for an image edit mask.
+/// Explicit pixel-region interpretation for an image edit mask supplied to Siumai.
 ///
-/// Providers disagree on which mask pixels indicate the editable region (for
-/// example, OpenAI uses transparent pixels while Bedrock inpainting uses white
-/// pixels). Carrying the mask semantics explicitly prevents silent inversion.
+/// Providers disagree on which mask pixels indicate the editable region on their
+/// wire protocol (for example, OpenAI expects transparent editable pixels while
+/// Amazon Bedrock's native wire API expects black editable pixels). Carrying the
+/// caller-facing Siumai mask convention explicitly prevents silent inversion:
+///
+/// - OpenAI image-edit models accept [`MaskSemantics::TransparentIsEditable`] directly.
+/// - Bedrock inpainting/outpainting models accept [`MaskSemantics::WhiteIsEditable`] as
+///   their Siumai input convention and invert white editable pixels to Bedrock's native
+///   black-editable wire format before upload (see `siumai-provider-bedrock`'s
+///   `BedrockImageEditModel` documentation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum MaskSemantics {
     /// Transparent pixels (`alpha == 0`) mark the region to edit/regenerate.
     TransparentIsEditable,
-    /// White pixels mark the region to edit/regenerate.
+    /// White pixels mark the editable region in the Siumai request (for adapters
+    /// such as Bedrock that convert caller-supplied white-editable masks to their
+    /// native wire representation).
     WhiteIsEditable,
 }
 
 /// One input image supplied to an [`ImageEditRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImageEditInput {
     pub media_type: String,
     pub data: MediaData,
@@ -1554,6 +1563,33 @@ impl ImageEditInput {
     }
 }
 
+#[derive(Deserialize)]
+struct ImageEditInputWire {
+    media_type: String,
+    data: MediaData,
+    filename: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ImageEditInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ImageEditInputWire::deserialize(deserializer)?;
+        let mut input = match wire.data {
+            MediaData::Bytes(bytes) => Self::from_bytes(wire.media_type, bytes),
+            MediaData::Url(url) => Self::from_url(wire.media_type, url),
+        }
+        .map_err(serde::de::Error::custom)?;
+        if let Some(filename) = wire.filename {
+            input = input
+                .with_filename(filename)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(input)
+    }
+}
+
 /// Explicit edit mask attached to an [`ImageEditRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageEditMask {
@@ -1568,7 +1604,7 @@ impl ImageEditMask {
 }
 
 /// Typed request for editing one or more source images with an optional mask.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImageEditRequest {
     prompt: String,
     images: Vec<ImageEditInput>,
@@ -1645,6 +1681,38 @@ impl ImageEditRequest {
     }
 }
 
+#[derive(Deserialize)]
+struct ImageEditRequestWire {
+    prompt: String,
+    images: Vec<ImageEditInput>,
+    mask: Option<ImageEditMask>,
+    count: u32,
+    size: Option<ImageSize>,
+    format: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ImageEditRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ImageEditRequestWire::deserialize(deserializer)?;
+        let mut request = Self::new(wire.prompt, wire.images)
+            .and_then(|request| request.with_count(wire.count))
+            .map_err(serde::de::Error::custom)?;
+        if let Some(mask) = wire.mask {
+            request = request.with_mask(mask);
+        }
+        request.size = wire.size;
+        if let Some(format) = wire.format {
+            request = request
+                .with_format(format)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(request)
+    }
+}
+
 /// Separate model family trait for image editing and inpainting.
 #[async_trait]
 pub trait ImageEditModel: Model {
@@ -1688,9 +1756,19 @@ where
 }
 
 /// Provider-assigned asynchronous video generation job identifier.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct VideoJobId(String);
+
+impl<'de> Deserialize<'de> for VideoJobId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl VideoJobId {
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
@@ -1755,7 +1833,7 @@ pub struct VideoJobStatus {
 }
 
 /// Portable video generation submission request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VideoRequest {
     prompt: String,
     aspect_ratio: Option<String>,
@@ -1812,6 +1890,38 @@ impl VideoRequest {
 
     pub fn reference_image(&self) -> Option<&ImageEditInput> {
         self.reference_image.as_ref()
+    }
+}
+
+#[derive(Deserialize)]
+struct VideoRequestWire {
+    prompt: String,
+    aspect_ratio: Option<String>,
+    duration_seconds: Option<u32>,
+    reference_image: Option<ImageEditInput>,
+}
+
+impl<'de> Deserialize<'de> for VideoRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = VideoRequestWire::deserialize(deserializer)?;
+        let mut request = Self::new(wire.prompt).map_err(serde::de::Error::custom)?;
+        if let Some(aspect_ratio) = wire.aspect_ratio {
+            request = request
+                .with_aspect_ratio(aspect_ratio)
+                .map_err(serde::de::Error::custom)?;
+        }
+        if let Some(duration_seconds) = wire.duration_seconds {
+            request = request
+                .with_duration_seconds(duration_seconds)
+                .map_err(serde::de::Error::custom)?;
+        }
+        if let Some(reference_image) = wire.reference_image {
+            request = request.with_reference_image(reference_image);
+        }
+        Ok(request)
     }
 }
 

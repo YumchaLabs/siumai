@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use futures::StreamExt;
+use sha2::{Digest, Sha256};
 use siumai_core::{
     CallOptions, ContentPart, Error, LanguageModel, LanguageRequest, LanguageResponse,
     LanguageStream, LanguageStreamEvent, Message, ModelDescriptor, PartialLanguageOutput,
@@ -104,6 +105,8 @@ impl<T> RunEngine<T> {
         let mut observed = ObservedStream {
             usage: CallUsageReconciler::default(),
             text: String::new(),
+            emitted_text_hash: Sha256::new(),
+            emitted_text_bytes: 0,
             deferred: self
                 .report
                 .provider_deferred
@@ -230,16 +233,53 @@ impl<T> RunEngine<T> {
             first = false;
             match event {
                 LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
-                    if scope.wire.is_none()
-                        && observed.text.is_empty()
-                        && let Some(delta) = response.output_text().filter(|text| !text.is_empty())
-                    {
-                        self.events
-                            .emit(RunEvent::TextDelta {
-                                step: scope.step,
-                                delta,
-                            })
-                            .await;
+                    if scope.wire.is_none() {
+                        let final_text = response.output_text().unwrap_or_default();
+                        if observed.emitted_text_bytes == 0 {
+                            if !final_text.is_empty() {
+                                self.events
+                                    .emit(RunEvent::TextDelta {
+                                        step: scope.step,
+                                        delta: final_text,
+                                    })
+                                    .await;
+                            }
+                        } else {
+                            if observed.emitted_text_bytes > final_text.len()
+                                || !final_text.is_char_boundary(observed.emitted_text_bytes)
+                            {
+                                return Err(Error::protocol_violation(
+                                    "model stream text diverged from terminal response",
+                                )
+                                .with_optional_partial(observed.partial())
+                                .into());
+                            }
+                            let prefix_hash = Sha256::digest(
+                                &final_text.as_bytes()[..observed.emitted_text_bytes],
+                            );
+                            let emitted_hash = observed.emitted_text_hash.clone().finalize();
+                            if prefix_hash != emitted_hash {
+                                return Err(Error::protocol_violation(
+                                    "model stream text diverged from terminal response",
+                                )
+                                .with_optional_partial(observed.partial())
+                                .into());
+                            }
+                            if observed.emitted_text_bytes < final_text.len() {
+                                let suffix = immediate_text_suffix(
+                                    response.content(),
+                                    observed.emitted_text_bytes,
+                                );
+                                if !suffix.is_empty() {
+                                    self.events
+                                        .emit(RunEvent::TextDelta {
+                                            step: scope.step,
+                                            delta: suffix,
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
                     }
                     return Ok(*response);
                 }
@@ -309,6 +349,8 @@ impl<T> RunEngine<T> {
                     .await;
             }
         } else {
+            observed.emitted_text_hash.update(delta.as_bytes());
+            observed.emitted_text_bytes = observed.emitted_text_bytes.saturating_add(delta.len());
             let remaining = MAX_PARTIAL_TEXT_BYTES.saturating_sub(observed.text.len());
             observed
                 .text
@@ -327,9 +369,40 @@ impl<T> RunEngine<T> {
 const MAX_PARTIAL_TEXT_BYTES: usize =
     siumai_core::language::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT / 8;
 
+/// Collect the text suffix that can be emitted immediately on stream completion
+/// without jumping ahead of terminal-only non-text display parts (reasoning,
+/// refusal, citation, media) that `StepFinished` projects in response order.
+fn immediate_text_suffix(content: &[ContentPart], mut emitted_bytes: usize) -> String {
+    let mut suffix = String::new();
+    for part in content {
+        match part {
+            ContentPart::Text { text } => {
+                if emitted_bytes >= text.len() {
+                    emitted_bytes -= text.len();
+                } else {
+                    suffix.push_str(&text[emitted_bytes..]);
+                    emitted_bytes = 0;
+                }
+            }
+            ContentPart::Reasoning { .. }
+            | ContentPart::Refusal { .. }
+            | ContentPart::Citation(_)
+            | ContentPart::Media(_)
+                if emitted_bytes == 0 =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    suffix
+}
+
 struct ObservedStream {
     usage: CallUsageReconciler,
     text: String,
+    emitted_text_hash: Sha256,
+    emitted_text_bytes: usize,
     deferred: ProviderDeferredStep,
 }
 

@@ -262,7 +262,9 @@ impl UiStep {
                 return Ok(refusal_chunks(id, reason).into());
             }
             LanguageStreamEvent::Citation(citation) => {
-                let Some(chunk) = citation_chunk(citation) else {
+                let Some(chunk) = citation_chunk(&citation, self.limits.sse_event_bytes())
+                    .map_err(|_| InvalidStep)?
+                else {
                     return Ok(Vec::new());
                 };
                 let bytes = self.measure(&chunk)?;
@@ -526,17 +528,58 @@ impl UiStep {
         let mut chunks = self.close_text();
         let mut matched = vec![false; self.observed.len()];
         let mut display_parts = self.observed.len();
+        let mut observed_text = String::new();
+        if self.saw_canonical_text && !self.validated {
+            for part in &self.observed {
+                if let ObservedPart::Text {
+                    reasoning: false,
+                    text,
+                    ..
+                } = part
+                {
+                    observed_text.push_str(text);
+                }
+            }
+        }
+        let mut observed_cursor = observed_text.as_str();
         for (index, part) in content.iter().enumerate() {
             if let ContentPart::ToolCall(call) = part {
                 self.publish_call(call.clone(), &mut chunks)?;
                 self.publish_result(call.id(), ResultSource::Model, &mut chunks)?;
                 continue;
             }
-            // A step record can contain raw structured candidates even when validation failed.
-            // Terminal text reconciliation is safe only after ordinary text from this step.
-            if matches!(part, ContentPart::Text { .. })
-                && (!self.saw_canonical_text || self.validated || self.text_without_model_part)
-            {
+            if let ContentPart::Text { text } = part {
+                // A step record can contain raw structured candidates even when validation failed.
+                // Terminal text reconciliation is safe only after ordinary text from this step.
+                if !self.saw_canonical_text || self.validated {
+                    continue;
+                }
+                let missing = if observed_cursor.is_empty() {
+                    text.as_str()
+                } else if let Some(rest) = observed_cursor.strip_prefix(text.as_str()) {
+                    observed_cursor = rest;
+                    continue;
+                } else if let Some(suffix) = text.strip_prefix(observed_cursor) {
+                    observed_cursor = "";
+                    suffix
+                } else {
+                    return Err(InvalidStep);
+                };
+                if missing.is_empty() {
+                    continue;
+                }
+                let bytes = self.measure(missing)?;
+                charge_bytes(
+                    &mut self.display_bytes,
+                    bytes,
+                    self.limits.json_response_bytes(),
+                )?;
+                charge_bytes(&mut display_parts, 1, MAX_STEP_DISPLAY_PARTS)?;
+                chunks.extend(text_chunks(
+                    format!("step-{}-part-{index}", record.index()),
+                    missing.to_owned(),
+                    false,
+                ));
                 continue;
             }
             if let Some((_, matched)) = self
@@ -557,19 +600,14 @@ impl UiStep {
             }
             let id = || format!("step-{}-part-{index}", record.index());
             let added: Vec<_> = match part {
-                ContentPart::Text { text } | ContentPart::Reasoning { text } => {
+                ContentPart::Reasoning { text } => {
                     let bytes = self.measure(text)?;
                     charge_bytes(
                         &mut self.display_bytes,
                         bytes,
                         self.limits.json_response_bytes(),
                     )?;
-                    text_chunks(
-                        id(),
-                        text.clone(),
-                        matches!(part, ContentPart::Reasoning { .. }),
-                    )
-                    .into()
+                    text_chunks(id(), text.clone(), true).into()
                 }
                 ContentPart::Refusal { reason } => {
                     let bytes = self.measure(reason)?;
@@ -581,7 +619,9 @@ impl UiStep {
                     refusal_chunks(id(), reason.clone()).into()
                 }
                 ContentPart::Citation(citation) => {
-                    let Some(chunk) = citation_chunk(citation.clone()) else {
+                    let Some(chunk) = citation_chunk(citation, self.limits.sse_event_bytes())
+                        .map_err(|_| InvalidStep)?
+                    else {
                         continue;
                     };
                     let bytes = self.measure(&chunk)?;
@@ -606,6 +646,9 @@ impl UiStep {
             };
             charge_bytes(&mut display_parts, 1, MAX_STEP_DISPLAY_PARTS)?;
             chunks.extend(added);
+        }
+        if self.saw_canonical_text && !self.validated && !observed_cursor.is_empty() {
+            return Err(InvalidStep);
         }
         Ok(chunks)
     }

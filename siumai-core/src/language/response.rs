@@ -173,6 +173,17 @@ impl LanguageResponse {
         self
     }
 
+    /// Replace the response content parts while preserving response metadata,
+    /// provider metadata, warnings, and recorded execution identity.
+    pub fn with_content(
+        mut self,
+        content: Vec<ContentPart>,
+    ) -> Result<Self, LanguageResponseError> {
+        self.content = content;
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Record the concrete executing model descriptor and optional Registry route
     /// that produced this response.
     pub fn with_execution_identity(
@@ -187,6 +198,12 @@ impl LanguageResponse {
 
     /// Record the executing identity only when an inner candidate (such as a
     /// nested fallback chain) has not already stamped one.
+    ///
+    /// Identity is recorded atomically: once an inner candidate has recorded its
+    /// executing descriptor (even with `route = None` for a direct unrouted
+    /// model), an outer wrapper will not graft a different candidate's route
+    /// onto it. Registry wrappers that explicitly dispatch an inner model under
+    /// a route should call [`Self::ensure_executed_route`].
     pub fn ensure_execution_identity(
         mut self,
         descriptor: ModelDescriptor,
@@ -194,9 +211,17 @@ impl LanguageResponse {
     ) -> Self {
         if self.executed_descriptor.is_none() {
             self.executed_descriptor = Some(descriptor);
-        }
-        if self.executed_route.is_none() {
             self.executed_route = route;
+        }
+        self
+    }
+
+    /// Attach a Registry route to this response when no route has been recorded
+    /// yet. Intended for Registry route wrappers that explicitly executed an
+    /// inner model under a configured route.
+    pub fn ensure_executed_route(mut self, route: RouteId) -> Self {
+        if self.executed_route.is_none() {
+            self.executed_route = Some(route);
         }
         self
     }

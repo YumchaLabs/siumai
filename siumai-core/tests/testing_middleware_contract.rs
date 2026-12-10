@@ -1181,3 +1181,196 @@ async fn tracing_reports_error_type_without_finish_reason_on_setup_and_transport
             && !record.0.contains_key("gen_ai.response.model")
     }));
 }
+
+#[tokio::test]
+async fn embedding_and_image_middleware_wrappers_are_publicly_usable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use siumai_core::{
+        EmbeddingModel, EmbeddingModelMiddleware, EmbeddingRequest, EmbeddingResponse, ImageModel,
+        ImageModelMiddleware, ImageRequest, ImageResponse, ModelDescriptor, ModelFamily, NextEmbed,
+        NextGenerateImage, ResponseMetadata, wrap_embedding_model, wrap_image_model,
+    };
+
+    struct DummyEmbedding(ModelDescriptor);
+    impl Model for DummyEmbedding {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.0
+        }
+    }
+    #[async_trait]
+    impl EmbeddingModel for DummyEmbedding {
+        async fn embed(
+            &self,
+            request: EmbeddingRequest,
+            _options: CallOptions,
+        ) -> Result<EmbeddingResponse, Error> {
+            Ok(EmbeddingResponse {
+                embeddings: vec![vec![request.inputs().len() as f32]],
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default(),
+                warnings: Vec::new(),
+                provider: Default::default(),
+            })
+        }
+    }
+
+    struct CountingEmbedMiddleware(Arc<AtomicUsize>);
+    #[async_trait]
+    impl EmbeddingModelMiddleware for CountingEmbedMiddleware {
+        async fn wrap_embed<'a>(
+            &'a self,
+            request: EmbeddingRequest,
+            options: CallOptions,
+            next: NextEmbed<'a>,
+        ) -> Result<EmbeddingResponse, Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            next.run(request, options).await
+        }
+    }
+
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let embed_desc = ModelDescriptor::new(
+        ProviderId::new("mock").unwrap(),
+        ModelId::new("embed-1").unwrap(),
+        ModelFamily::Embedding,
+    );
+    let wrapped_embed = wrap_embedding_model(DummyEmbedding(embed_desc.clone()))
+        .layer(CountingEmbedMiddleware(Arc::clone(&embed_calls)));
+    assert_eq!(wrapped_embed.descriptor(), &embed_desc);
+    assert_eq!(wrapped_embed.middleware_count(), 1);
+    let embed_resp = wrapped_embed
+        .embed(
+            EmbeddingRequest::new(["hello"]).unwrap(),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(embed_resp.embeddings, vec![vec![1.0]]);
+    assert_eq!(embed_calls.load(Ordering::SeqCst), 1);
+
+    struct DummyImage(ModelDescriptor);
+    impl Model for DummyImage {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.0
+        }
+    }
+    #[async_trait]
+    impl ImageModel for DummyImage {
+        async fn generate_image(
+            &self,
+            _request: ImageRequest,
+            _options: CallOptions,
+        ) -> Result<ImageResponse, Error> {
+            Ok(ImageResponse {
+                images: Vec::new(),
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default(),
+                warnings: Vec::new(),
+                provider: Default::default(),
+            })
+        }
+    }
+
+    struct CountingImageMiddleware(Arc<AtomicUsize>);
+    #[async_trait]
+    impl ImageModelMiddleware for CountingImageMiddleware {
+        async fn wrap_generate_image<'a>(
+            &'a self,
+            request: ImageRequest,
+            options: CallOptions,
+            next: NextGenerateImage<'a>,
+        ) -> Result<ImageResponse, Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            next.run(request, options).await
+        }
+    }
+
+    let image_calls = Arc::new(AtomicUsize::new(0));
+    let image_desc = ModelDescriptor::new(
+        ProviderId::new("mock").unwrap(),
+        ModelId::new("img-1").unwrap(),
+        ModelFamily::Image,
+    );
+    let wrapped_image = wrap_image_model(DummyImage(image_desc.clone()))
+        .layer(CountingImageMiddleware(Arc::clone(&image_calls)));
+    assert_eq!(wrapped_image.descriptor(), &image_desc);
+    assert_eq!(wrapped_image.middleware_count(), 1);
+    wrapped_image
+        .generate_image(
+            ImageRequest::new("draw a lighthouse").unwrap(),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(image_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn image_edit_and_video_request_deserialization_enforces_invariants() {
+    use siumai_core::{ImageEditInput, ImageEditRequest, VideoJobId, VideoRequest};
+
+    // Empty images list rejected
+    assert!(
+        serde_json::from_str::<ImageEditRequest>(
+            r#"{"prompt":"edit","images":[],"mask":null,"count":1,"size":null,"format":null}"#
+        )
+        .is_err()
+    );
+    // Empty prompt rejected
+    assert!(
+        serde_json::from_str::<ImageEditRequest>(
+            r#"{"prompt":"   ","images":[{"media_type":"image/png","data":{"Url":"https://example.com/a.png"},"filename":null}],"mask":null,"count":1,"size":null,"format":null}"#
+        )
+        .is_err()
+    );
+    // Zero count rejected
+    assert!(
+        serde_json::from_str::<ImageEditRequest>(
+            r#"{"prompt":"edit","images":[{"media_type":"image/png","data":{"Url":"https://example.com/a.png"},"filename":null}],"mask":null,"count":0,"size":null,"format":null}"#
+        )
+        .is_err()
+    );
+    // Empty input bytes rejected
+    assert!(
+        serde_json::from_str::<ImageEditInput>(
+            r#"{"media_type":"image/png","data":{"Bytes":[]},"filename":null}"#
+        )
+        .is_err()
+    );
+    // Empty video prompt rejected
+    assert!(
+        serde_json::from_str::<VideoRequest>(
+            r#"{"prompt":"","aspect_ratio":null,"duration_seconds":5,"reference_image":null}"#
+        )
+        .is_err()
+    );
+    // Zero video duration rejected
+    assert!(
+        serde_json::from_str::<VideoRequest>(
+            r#"{"prompt":"a wave","aspect_ratio":null,"duration_seconds":0,"reference_image":null}"#
+        )
+        .is_err()
+    );
+    // Empty video job ID rejected
+    assert!(serde_json::from_str::<VideoJobId>(r#""   ""#).is_err());
+
+    // Valid round-trips succeed
+    let edit = ImageEditRequest::new(
+        "remove background",
+        vec![ImageEditInput::from_url("image/png", "https://example.com/a.png").unwrap()],
+    )
+    .unwrap();
+    let edit_rt: ImageEditRequest =
+        serde_json::from_str(&serde_json::to_string(&edit).unwrap()).unwrap();
+    assert_eq!(edit_rt, edit);
+
+    let video = VideoRequest::new("sunrise over mountains")
+        .unwrap()
+        .with_duration_seconds(5)
+        .unwrap();
+    let video_rt: VideoRequest =
+        serde_json::from_str(&serde_json::to_string(&video).unwrap()).unwrap();
+    assert_eq!(video_rt, video);
+}

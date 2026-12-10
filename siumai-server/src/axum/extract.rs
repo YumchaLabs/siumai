@@ -14,8 +14,19 @@ use super::{GatewayBodyReadError, read_request_json};
 /// Add a [`GatewayPolicy`] or [`GatewayLimits`] using `axum::Extension` to
 /// configure the body limit. The policy takes precedence when both are present.
 /// The extractor accepts `application/json` and `application/*+json`.
-#[derive(Debug)]
+///
+/// `Debug` is intentionally redacted so logging an extracted request value
+/// never exposes user prompts, tool inputs, or payload credentials.
 pub struct BoundedJson<T>(pub T);
+
+impl<T> std::fmt::Debug for BoundedJson<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("BoundedJson")
+            .field(&"[REDACTED]")
+            .finish()
+    }
+}
 
 impl<T> BoundedJson<T> {
     pub fn into_inner(self) -> T {
@@ -148,5 +159,19 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[tokio::test]
+    async fn bounded_json_debug_redacts_extracted_payload() {
+        let extracted = BoundedJson::<serde_json::Value>::from_request(
+            request(r#"{"prompt":"canary-user-secret","token":"canary-api-key"}"#),
+            &(),
+        )
+        .await
+        .unwrap();
+        let debug = format!("{extracted:?}");
+        assert!(debug.contains("REDACTED"));
+        assert!(!debug.contains("canary-user-secret"));
+        assert!(!debug.contains("canary-api-key"));
     }
 }

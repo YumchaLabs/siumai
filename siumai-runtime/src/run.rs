@@ -67,6 +67,10 @@ pub struct StepRecord {
     tool_results: Vec<ToolResult>,
     usage: Usage,
     is_repair: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executed_descriptor: Option<ModelDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executed_route: Option<RouteId>,
 }
 
 impl StepRecord {
@@ -77,12 +81,16 @@ impl StepRecord {
         usage: Usage,
         is_repair: bool,
     ) -> Self {
+        let executed_descriptor = response.executed_descriptor().cloned();
+        let executed_route = response.executed_route().cloned();
         Self {
             index,
             response,
             tool_results,
             usage,
             is_repair,
+            executed_descriptor,
+            executed_route,
         }
     }
 
@@ -103,10 +111,14 @@ impl StepRecord {
     }
 
     pub fn executed_descriptor(&self) -> Option<&ModelDescriptor> {
-        self.response.executed_descriptor()
+        self.executed_descriptor
+            .as_ref()
+            .or_else(|| self.response.executed_descriptor())
     }
     pub fn executed_route(&self) -> Option<&RouteId> {
-        self.response.executed_route()
+        self.executed_route
+            .as_ref()
+            .or_else(|| self.response.executed_route())
     }
 
     pub fn assistant_history_omissions(&self) -> Vec<AssistantHistoryOmission> {
@@ -506,13 +518,35 @@ impl<T> RunStream<T> {
     where
         T: Send,
     {
-        self.filter_map(|event| async {
-            match event {
-                Ok(RunEvent::TextDelta { delta, .. }) => Some(Ok(delta)),
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
+        let text_mode = self.mode == OutputMode::Text;
+        let mut emitted_step_bytes: usize = 0;
+        async_stream::stream! {
+            while let Some(event) = self.next().await {
+                match event {
+                    Ok(RunEvent::StepStarted { .. }) => {
+                        emitted_step_bytes = 0;
+                    }
+                    Ok(RunEvent::TextDelta { delta, .. }) => {
+                        emitted_step_bytes = emitted_step_bytes.saturating_add(delta.len());
+                        yield Ok(delta);
+                    }
+                    Ok(RunEvent::StepFinished { record }) if text_mode => {
+                        if let Some(final_text) = record.response().output_text()
+                            && emitted_step_bytes < final_text.len()
+                            && final_text.is_char_boundary(emitted_step_bytes)
+                        {
+                            let remainder = final_text[emitted_step_bytes..].to_owned();
+                            emitted_step_bytes = final_text.len();
+                            if !remainder.is_empty() {
+                                yield Ok(remainder);
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => yield Err(error),
+                }
             }
-        })
+        }
     }
 
     pub fn smooth_text_stream(

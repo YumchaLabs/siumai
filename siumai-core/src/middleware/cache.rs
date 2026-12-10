@@ -378,15 +378,17 @@ impl LanguageModelMiddleware for CacheMiddleware {
         };
         if let Some(response) = self.cache.get(&key).filter(cacheable) {
             ensure_active(&options)?;
-            return Ok(established_stream(
-                options.cancellation().clone(),
-                move |_| {
+            let executed_descriptor = response.executed_descriptor().cloned();
+            let executed_route = response.executed_route().cloned();
+            return Ok(
+                established_stream(options.cancellation().clone(), move |_| {
                     replay_response_events(response, None, false).map(move |event| {
                         ensure_active(&options)?;
                         event
                     })
-                },
-            ));
+                })
+                .inherit_execution_identity(executed_descriptor, executed_route),
+            );
         }
 
         let upstream = next.run(request, options.clone()).await?;

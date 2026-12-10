@@ -120,9 +120,6 @@ impl TransportLimits {
         if self.max_total_buffered_response_bytes < self.max_response_bytes {
             return Err(TransportConfigError::TotalBufferedBytesBelowResponseLimit);
         }
-        if self.max_in_flight_requests > self.max_idle_connections_per_host {
-            return Err(TransportConfigError::InFlightExceedsConnections);
-        }
         let admission_capacity = self
             .max_queued_requests
             .checked_add(self.max_in_flight_requests)
@@ -223,5 +220,15 @@ mod tests {
             limits.validate(),
             Err(TransportConfigError::TotalBufferedBytesBelowResponseLimit)
         );
+    }
+
+    #[test]
+    fn small_idle_pool_allows_higher_active_in_flight_concurrency() {
+        let limits = TransportLimits {
+            max_in_flight_requests: 32,
+            max_idle_connections_per_host: 4,
+            ..TransportLimits::default()
+        };
+        limits.validate().unwrap();
     }
 }

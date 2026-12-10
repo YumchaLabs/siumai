@@ -160,10 +160,12 @@ impl LanguageModel for RouteLanguageModel {
             )
             .await
             .map(|response| {
-                response.ensure_execution_identity(
-                    self.inner.descriptor().clone(),
-                    Some(self.route.clone()),
-                )
+                response
+                    .ensure_execution_identity(
+                        self.inner.descriptor().clone(),
+                        Some(self.route.clone()),
+                    )
+                    .ensure_executed_route(self.route.clone())
             })
             .map_err(|error| error.with_route(self.route.clone()))
     }

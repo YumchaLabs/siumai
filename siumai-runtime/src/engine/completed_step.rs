@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use siumai_core::{ContentPart, Error, ExecutionOwner, LanguageResponse, ToolOutcome, ToolResult};
+use siumai_core::{
+    ContentPart, Error, ErrorKind, ExecutionOwner, LanguageResponse, ToolOutcome, ToolResult,
+};
 
 use crate::tool::{
     ApprovalDecision, ApprovalPolicy, ApprovalRequest, ToolExecutionError, ToolSet,
@@ -33,6 +35,17 @@ impl<T> RunEngine<T> {
         tools: &ToolSet,
         step: u32,
     ) -> Result<ToolPlan, Halt> {
+        if let Some(allowed) = &self.config.allowed_route
+            && response
+                .executed_route()
+                .is_some_and(|actual| actual != allowed)
+        {
+            return Err(Error::new(
+                ErrorKind::Configuration,
+                "model response executed on a route that is not authorized for local tools",
+            )
+            .into());
+        }
         let mut plan = ToolPlan::default();
         let mut budget = self.report.budget.clone();
         let mut ids = BTreeSet::new();

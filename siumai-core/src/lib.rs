@@ -56,8 +56,9 @@ pub use middleware::{
     ExtractReasoningMiddleware, GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder,
     ImageModelMiddleware, InMemoryResponseCache, LanguageModelMiddleware, NextEmbed, NextGenerate,
     NextGenerateImage, NextStream, ResponseCache, SimulateStreamingMiddleware, TelemetryEvent,
-    TelemetryMiddleware, TracingMiddleware, WrappedLanguageModel, wrap_language_model,
-    wrap_shared_language_model,
+    TelemetryMiddleware, TracingMiddleware, WrappedEmbeddingModel, WrappedImageModel,
+    WrappedLanguageModel, wrap_embedding_model, wrap_image_model, wrap_language_model,
+    wrap_shared_embedding_model, wrap_shared_image_model, wrap_shared_language_model,
 };
 pub use model::{
     EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, ImageArtifact,

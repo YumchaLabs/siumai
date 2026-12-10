@@ -1026,3 +1026,186 @@ async fn outer_cache_cannot_store_fallback_responses_under_the_primary_identity(
     assert_eq!(primary.call_count(), 2);
     assert_eq!(secondary.call_count(), 1);
 }
+
+#[tokio::test]
+async fn content_transform_middlewares_preserve_fallback_execution_identity() {
+    use siumai_core::{
+        ExtractJsonMiddleware, ExtractReasoningMiddleware, LanguageStreamEvent,
+        SimulateStreamingMiddleware, StreamTerminal,
+    };
+
+    let primary_route = RouteId::new("route-primary").unwrap();
+    let backup_route = RouteId::new("route-backup").unwrap();
+
+    let make_fallback = |text: &str| {
+        let primary = RoutedMock {
+            inner: MockLanguageModel::new()
+                .with_provider_id("primary")
+                .with_model_id("primary-model")
+                .with_error(Error::new(ErrorKind::Unavailable, "primary down")),
+            route: primary_route.clone(),
+        };
+        let backup = RoutedMock {
+            inner: MockLanguageModel::new()
+                .with_provider_id("backup")
+                .with_model_id("backup-model")
+                .with_text(text)
+                .with_text(text),
+            route: backup_route.clone(),
+        };
+        let expected_descriptor = backup.descriptor().clone();
+        let fallback = FallbackLanguageModel::builder(primary)
+            .fallback(backup)
+            .build()
+            .unwrap();
+        (fallback, expected_descriptor)
+    };
+
+    // ExtractJsonMiddleware (sync + stream)
+    let (fb, backup_desc) = make_fallback("```json\n{\"ok\":true}\n```");
+    let wrapped = wrap_language_model(fb).layer(ExtractJsonMiddleware::new());
+    let sync_resp = wrapped
+        .generate(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.output_text().as_deref(), Some("{\"ok\":true}"));
+    assert_eq!(sync_resp.executed_descriptor(), Some(&backup_desc));
+    assert_eq!(sync_resp.executed_route(), Some(&backup_route));
+
+    let (fb, backup_desc) = make_fallback("```json\n{\"ok\":true}\n```");
+    let wrapped = wrap_language_model(fb).layer(ExtractJsonMiddleware::new());
+    let mut stream = wrapped
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stream.executed_descriptor(), Some(&backup_desc));
+    assert_eq!(stream.executed_route(), Some(&backup_route));
+    let mut terminal_resp = None;
+    while let Some(event) = stream.next().await {
+        if let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = event {
+            terminal_resp = Some(*response);
+        }
+    }
+    let terminal_resp = terminal_resp.unwrap();
+    assert_eq!(terminal_resp.executed_descriptor(), Some(&backup_desc));
+    assert_eq!(terminal_resp.executed_route(), Some(&backup_route));
+
+    // ExtractReasoningMiddleware (sync + stream)
+    let (fb, backup_desc) = make_fallback("<think>plan</think>answer");
+    let wrapped = wrap_language_model(fb).layer(ExtractReasoningMiddleware::think());
+    let sync_resp = wrapped
+        .generate(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.output_text().as_deref(), Some("answer"));
+    assert_eq!(sync_resp.executed_descriptor(), Some(&backup_desc));
+    assert_eq!(sync_resp.executed_route(), Some(&backup_route));
+
+    let (fb, backup_desc) = make_fallback("<think>plan</think>answer");
+    let wrapped = wrap_language_model(fb).layer(ExtractReasoningMiddleware::think());
+    let mut stream = wrapped
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stream.executed_descriptor(), Some(&backup_desc));
+    assert_eq!(stream.executed_route(), Some(&backup_route));
+    let mut terminal_resp = None;
+    while let Some(event) = stream.next().await {
+        if let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = event {
+            terminal_resp = Some(*response);
+        }
+    }
+    let terminal_resp = terminal_resp.unwrap();
+    assert_eq!(terminal_resp.executed_descriptor(), Some(&backup_desc));
+    assert_eq!(terminal_resp.executed_route(), Some(&backup_route));
+
+    // SimulateStreamingMiddleware (stream)
+    let (fb, backup_desc) = make_fallback("simulated");
+    let wrapped = wrap_language_model(fb).layer(SimulateStreamingMiddleware::new());
+    let stream = wrapped
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stream.executed_descriptor(), Some(&backup_desc));
+    assert_eq!(stream.executed_route(), Some(&backup_route));
+}
+
+#[tokio::test]
+async fn nested_fallback_does_not_graft_outer_route_onto_unrouted_inner_candidate() {
+    let route_a = RouteId::new("route-a").unwrap();
+    let routed_a = RoutedMock {
+        inner: MockLanguageModel::new()
+            .with_provider_id("provider-a")
+            .with_model_id("model-a")
+            .with_error(Error::new(ErrorKind::Unavailable, "a down"))
+            .with_error(Error::new(ErrorKind::Unavailable, "a down")),
+        route: route_a,
+    };
+    let direct_b = MockLanguageModel::new()
+        .with_provider_id("provider-b")
+        .with_model_id("model-b")
+        .with_text("from-direct-b")
+        .with_text("from-direct-b");
+    let direct_b_desc = direct_b.descriptor().clone();
+    let inner = FallbackLanguageModel::builder(routed_a)
+        .fallback(direct_b)
+        .build()
+        .unwrap();
+    let outer_fallback = MockLanguageModel::new()
+        .with_provider_id("provider-c")
+        .with_model_id("model-c")
+        .with_text("unused");
+    let outer = FallbackLanguageModel::builder(inner)
+        .fallback(outer_fallback)
+        .build()
+        .unwrap();
+
+    let resp = outer
+        .generate(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(resp.output_text().as_deref(), Some("from-direct-b"));
+    assert_eq!(resp.executed_descriptor(), Some(&direct_b_desc));
+    assert_eq!(resp.executed_route(), None);
+
+    let stream = outer
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stream.executed_descriptor(), Some(&direct_b_desc));
+    assert_eq!(stream.executed_route(), None);
+}
+
+struct RoutedMock {
+    inner: MockLanguageModel,
+    route: RouteId,
+}
+
+impl Model for RoutedMock {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn route_id(&self) -> Option<&RouteId> {
+        Some(&self.route)
+    }
+}
+
+#[async_trait::async_trait]
+impl LanguageModel for RoutedMock {
+    async fn generate(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageResponse, Error> {
+        self.inner.generate(request, options).await
+    }
+
+    async fn stream(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<siumai_core::LanguageStream, Error> {
+        self.inner.stream(request, options).await
+    }
+}

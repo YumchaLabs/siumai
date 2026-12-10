@@ -214,18 +214,7 @@ impl ServerGateway {
         if trust.route() != &route.route {
             return Err(ServerGatewayError::TrustRouteMismatch);
         }
-        let matches_route = |model: &dyn LanguageModel| {
-            model
-                .route_id()
-                .is_none_or(|model_route| model_route == &route.route)
-        };
-        if !matches_route(self.model.as_ref())
-            || self.model.fallback_plan().is_some_and(|plan| {
-                plan.candidates()
-                    .iter()
-                    .any(|model| !matches_route(model.as_ref()))
-            })
-        {
+        if !model_matches_route(self.model.as_ref(), &route.route, 0) {
             return Err(ServerGatewayError::ModelRouteMismatch);
         }
 
@@ -237,9 +226,30 @@ impl ServerGateway {
             .tool_set(route.tools.clone())
             .step_options(self.step_options.clone())
             .approval_decider(approvals)
+            .allowed_route(route.route.clone())
             .tool_outcome_policy(self.tool_outcome_policy)
             .build()?)
     }
+}
+
+const MAX_GATEWAY_FALLBACK_DEPTH: usize = 16;
+
+fn model_matches_route(model: &dyn LanguageModel, route: &RouteId, depth: usize) -> bool {
+    if model
+        .route_id()
+        .is_some_and(|model_route| model_route != route)
+    {
+        return false;
+    }
+    let Some(plan) = model.fallback_plan() else {
+        return true;
+    };
+    if depth >= MAX_GATEWAY_FALLBACK_DEPTH {
+        return false;
+    }
+    plan.candidates()
+        .iter()
+        .all(|candidate| model_matches_route(candidate.as_ref(), route, depth + 1))
 }
 
 fn resolve_options(options: CallOptions) -> Result<CallOptions, ServerGatewayError> {
@@ -531,5 +541,90 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, ServerGatewayError::TrustRouteMismatch));
+    }
+
+    struct RoutedGatewayModel {
+        descriptor: ModelDescriptor,
+        route: RouteId,
+    }
+
+    impl Model for RoutedGatewayModel {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.descriptor
+        }
+
+        fn route_id(&self) -> Option<&RouteId> {
+            Some(&self.route)
+        }
+    }
+
+    #[async_trait]
+    impl LanguageModel for RoutedGatewayModel {
+        async fn generate(
+            &self,
+            _request: LanguageRequest,
+            _options: CallOptions,
+        ) -> Result<LanguageResponse, Error> {
+            panic!("model must not be called when route check fails")
+        }
+
+        async fn stream(
+            &self,
+            _request: LanguageRequest,
+            _options: CallOptions,
+        ) -> Result<LanguageStream, Error> {
+            panic!("model must not be called when route check fails")
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_tool_route_rejects_nested_and_wrapped_fallback_route_mismatch() {
+        use siumai_core::{
+            DefaultSettingsMiddleware, FallbackLanguageModel, GenerationConfig, wrap_language_model,
+        };
+
+        let route_a = RouteId::new("route-a").unwrap();
+        let route_b = RouteId::new("route-b").unwrap();
+        let make_model = |route: RouteId| RoutedGatewayModel {
+            descriptor: ModelDescriptor::new(
+                ProviderId::new("test").unwrap(),
+                ModelId::new("model").unwrap(),
+                ModelFamily::Language,
+            ),
+            route,
+        };
+
+        let inner = FallbackLanguageModel::builder(make_model(route_a.clone()))
+            .fallback(make_model(route_b))
+            .build()
+            .unwrap();
+        let nested = FallbackLanguageModel::builder(inner.clone())
+            .fallback(make_model(route_a.clone()))
+            .build()
+            .unwrap();
+        let wrapped = wrap_language_model(inner)
+            .layer(DefaultSettingsMiddleware::new(GenerationConfig::default()));
+
+        let trust = ServerTrustContext::new(
+            TrustIdentity::new("issuer", "audience", "subject", "tenant").unwrap(),
+            route_a.clone(),
+        );
+        let request = LanguageRequest::new(vec![Message::text(MessageRole::User, "hello")]);
+
+        for model in [
+            Arc::new(nested) as Arc<dyn LanguageModel>,
+            Arc::new(wrapped) as Arc<dyn LanguageModel>,
+        ] {
+            let gateway = ServerGateway::new(model).enable_local_tools(
+                route_a.clone(),
+                ToolSet::default(),
+                Arc::new(AwaitExternal::new()),
+            );
+            let error = gateway
+                .run(&trust, request.clone(), CallOptions::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ServerGatewayError::ModelRouteMismatch));
+        }
     }
 }

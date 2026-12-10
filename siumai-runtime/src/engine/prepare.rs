@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::future::BoxFuture;
 use siumai_core::{
     CallOptions, Error, ErrorKind, FallbackEvent, FallbackLanguageModel, FallbackPlan,
-    LanguageModel, LanguageRequest, Message, PartialLanguageOutput, ProviderOptionPatch,
+    LanguageModel, LanguageRequest, Message, PartialLanguageOutput, ProviderOptionPatch, RouteId,
     ToolChoice,
 };
 
@@ -21,6 +22,35 @@ use crate::{
 
 use super::model_step::{InFlightStep, invoke};
 use super::{Halt, RepairDefaults, RunEngine, WaitResult, checked_deadline, wait_for};
+
+const MAX_FALLBACK_DEPTH: usize = 16;
+
+enum CandidateHalt {
+    Halt(Halt),
+    RouteViolation(Error),
+}
+
+impl From<CandidateHalt> for Halt {
+    fn from(halt: CandidateHalt) -> Self {
+        match halt {
+            CandidateHalt::Halt(halt) => halt,
+            CandidateHalt::RouteViolation(error) => error.into(),
+        }
+    }
+}
+
+fn first_leaf_candidate(mut model: &dyn LanguageModel) -> &dyn LanguageModel {
+    for _ in 0..MAX_FALLBACK_DEPTH {
+        let Some(plan) = model
+            .fallback_plan()
+            .filter(|plan| !plan.candidates().is_empty())
+        else {
+            break;
+        };
+        model = plan.candidates()[0].as_ref();
+    }
+    model
+}
 
 struct PreparedStep {
     index: u32,
@@ -50,7 +80,7 @@ impl<T> RunEngine<T> {
         let plan = model
             .fallback_plan()
             .filter(|plan| !plan.candidates().is_empty());
-        let primary = plan.map_or(model.as_ref(), |plan| plan.candidates()[0].as_ref());
+        let primary = first_leaf_candidate(model.as_ref());
         let step = self.prepare_step(index, overrides, primary)?;
         if let Some(repair) = &self.repair {
             self.events
@@ -79,8 +109,12 @@ impl<T> RunEngine<T> {
             .await;
 
         if let Some(plan) = plan {
-            self.try_candidates(&step, plan).await
+            self.try_candidates(&step, plan, 0, false)
+                .await
+                .map_err(Halt::from)
         } else {
+            self.ensure_allowed_route(model.route_id())
+                .map_err(Halt::from)?;
             self.attempt_candidate(&step, &model, 0, None, false).await
         }
     }
@@ -410,105 +444,140 @@ impl<T> RunEngine<T> {
 }
 
 impl<T> RunEngine<T> {
-    async fn try_candidates(
-        &mut self,
-        step: &PreparedStep,
-        plan: FallbackPlan<'_>,
-    ) -> Result<InFlightStep, Halt> {
-        let candidates = plan.candidates();
-        let total_candidates = candidates.len();
-        if total_candidates > siumai_core::fallback::MAX_FALLBACK_CANDIDATES {
-            return Err(
-                Error::invalid_input("model fallback plan exceeds the candidate limit").into(),
-            );
+    fn ensure_allowed_route(&self, route: Option<&RouteId>) -> Result<(), CandidateHalt> {
+        if let Some(allowed) = &self.config.allowed_route
+            && route.is_some_and(|actual| actual != allowed)
+        {
+            return Err(CandidateHalt::RouteViolation(Error::new(
+                ErrorKind::Configuration,
+                "candidate model route does not match the authorized route",
+            )));
         }
-        // Reuse core's exact-target option filtering for plans that opt into stripping.
-        // The plan's actual candidates and observer are invoked by this engine.
-        let selector = if plan.strip_mismatched_provider_options() {
-            let mut builder =
-                FallbackLanguageModel::builder(candidates[0].clone()).policy(plan.policy().clone());
-            for candidate in &candidates[1..] {
-                builder = builder.fallback_shared(candidate.clone());
+        Ok(())
+    }
+
+    fn try_candidates<'a>(
+        &'a mut self,
+        step: &'a PreparedStep,
+        plan: FallbackPlan<'a>,
+        depth: usize,
+        record_all_outer: bool,
+    ) -> BoxFuture<'a, Result<InFlightStep, CandidateHalt>> {
+        Box::pin(async move {
+            if depth >= MAX_FALLBACK_DEPTH {
+                return Err(CandidateHalt::Halt(
+                    Error::invalid_input("model fallback plan exceeds maximum nesting depth")
+                        .into(),
+                ));
             }
-            Some(builder.build().map_err(|error| {
-                Error::invalid_input("invalid model fallback plan").with_source(error)
-            })?)
-        } else {
-            None
-        };
-        for (attempt, candidate) in candidates.iter().enumerate() {
-            let halt = match self
-                .attempt_candidate(
-                    step,
-                    candidate,
-                    attempt,
-                    selector.as_ref(),
-                    total_candidates > 1,
-                )
-                .await
-            {
-                Ok(prepared) => {
-                    if plan.observer().is_some() {
-                        plan.observe(FallbackEvent::Succeeded {
-                            attempt,
-                            total_candidates,
-                            provider: candidate.provider_id().clone(),
-                            model: candidate.model_id().clone(),
-                            failed_attempts: attempt,
-                        });
-                    }
-                    return Ok(prepared);
+            let candidates = plan.candidates();
+            let total_candidates = candidates.len();
+            if total_candidates > siumai_core::fallback::MAX_FALLBACK_CANDIDATES {
+                return Err(CandidateHalt::Halt(
+                    Error::invalid_input("model fallback plan exceeds the candidate limit").into(),
+                ));
+            }
+            let record_all = record_all_outer || total_candidates > 1;
+            // Reuse core's exact-target option filtering for plans that opt into stripping.
+            // The plan's actual candidates and observer are invoked by this engine.
+            let selector = if plan.strip_mismatched_provider_options() {
+                let mut builder = FallbackLanguageModel::builder(candidates[0].clone())
+                    .policy(plan.policy().clone());
+                for candidate in &candidates[1..] {
+                    builder = builder.fallback_shared(candidate.clone());
                 }
-                Err(halt) => halt,
-            };
-            let next = candidates.get(attempt + 1);
-            let halt = match (halt, next) {
-                (Halt::Failed(error), Some(next)) if plan.allows_failover(&error) => {
-                    if plan.observer().is_some() {
-                        plan.observe(FallbackEvent::AttemptFailed {
-                            attempt,
-                            total_candidates,
-                            provider: candidate.provider_id().clone(),
-                            model: candidate.model_id().clone(),
-                            next_provider: next.provider_id().clone(),
-                            next_model: next.model_id().clone(),
-                            error_kind: error.kind(),
-                        });
-                    }
-                    if self.cancellation.is_cancelled() {
-                        let partial = error.partial().cloned();
-                        Error::cancelled("run was cancelled before fallback")
-                            .with_optional_partial(partial)
+                Some(builder.build().map_err(|error| {
+                    CandidateHalt::Halt(
+                        Error::invalid_input("invalid model fallback plan")
                             .with_source(error)
-                            .into()
-                    } else if Instant::now() >= step.deadline {
-                        let kind = if step.deadline == self.deadline {
-                            RunTimeoutKind::Total
-                        } else {
-                            RunTimeoutKind::ModelStep
-                        };
-                        Halt::timeout(kind, error.partial().cloned())
-                    } else {
-                        continue;
-                    }
-                }
-                (halt, _) => halt,
+                            .into(),
+                    )
+                })?)
+            } else {
+                None
             };
-            if plan.observer().is_some() {
-                plan.observe(FallbackEvent::Exhausted {
-                    attempts: attempt + 1,
-                    total_candidates,
-                    last_provider: candidate.provider_id().clone(),
-                    last_model: candidate.model_id().clone(),
-                    last_error_kind: halt.kind(),
-                });
+            for (attempt, candidate) in candidates.iter().enumerate() {
+                let attempt_result = if let Some(nested_plan) = candidate
+                    .fallback_plan()
+                    .filter(|nested| !nested.candidates().is_empty())
+                {
+                    self.try_candidates(step, nested_plan, depth + 1, record_all)
+                        .await
+                } else {
+                    self.ensure_allowed_route(candidate.route_id())?;
+                    self.attempt_candidate(step, candidate, attempt, selector.as_ref(), record_all)
+                        .await
+                        .map_err(CandidateHalt::Halt)
+                };
+                let halt = match attempt_result {
+                    Ok(prepared) => {
+                        if plan.observer().is_some() {
+                            plan.observe(FallbackEvent::Succeeded {
+                                attempt,
+                                total_candidates,
+                                provider: candidate.provider_id().clone(),
+                                model: candidate.model_id().clone(),
+                                failed_attempts: attempt,
+                            });
+                        }
+                        return Ok(prepared);
+                    }
+                    Err(CandidateHalt::RouteViolation(error)) => {
+                        return Err(CandidateHalt::RouteViolation(error));
+                    }
+                    Err(CandidateHalt::Halt(halt)) => halt,
+                };
+                let next = candidates.get(attempt + 1);
+                let halt = match (halt, next) {
+                    (Halt::Failed(error), Some(next)) if plan.allows_failover(&error) => {
+                        if plan.observer().is_some() {
+                            plan.observe(FallbackEvent::AttemptFailed {
+                                attempt,
+                                total_candidates,
+                                provider: candidate.provider_id().clone(),
+                                model: candidate.model_id().clone(),
+                                next_provider: next.provider_id().clone(),
+                                next_model: next.model_id().clone(),
+                                error_kind: error.kind(),
+                            });
+                        }
+                        if self.cancellation.is_cancelled() {
+                            let partial = error.partial().cloned();
+                            Error::cancelled("run was cancelled before fallback")
+                                .with_optional_partial(partial)
+                                .with_source(error)
+                                .into()
+                        } else if Instant::now() >= step.deadline {
+                            let kind = if step.deadline == self.deadline {
+                                RunTimeoutKind::Total
+                            } else {
+                                RunTimeoutKind::ModelStep
+                            };
+                            Halt::timeout(kind, error.partial().cloned())
+                        } else {
+                            continue;
+                        }
+                    }
+                    (halt, _) => halt,
+                };
+                if plan.observer().is_some() {
+                    plan.observe(FallbackEvent::Exhausted {
+                        attempts: attempt + 1,
+                        total_candidates,
+                        last_provider: candidate.provider_id().clone(),
+                        last_model: candidate.model_id().clone(),
+                        last_error_kind: halt.kind(),
+                    });
+                }
+                return Err(CandidateHalt::Halt(halt));
             }
-            return Err(halt);
-        }
-        Err(Error::new(
-            ErrorKind::Internal,
-            "model fallback plan contained no candidates",
-        )
-        .into())
+            Err(CandidateHalt::Halt(
+                Error::new(
+                    ErrorKind::Internal,
+                    "model fallback plan contained no candidates",
+                )
+                .into(),
+            ))
+        })
     }
 }

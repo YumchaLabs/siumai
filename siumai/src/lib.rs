@@ -153,11 +153,14 @@ pub use siumai_core::fallback::{
     FallbackObserver, FallbackPolicy, MAX_FALLBACK_CANDIDATES,
 };
 pub use siumai_core::middleware::{
-    self, CacheMiddleware, DefaultSettingsMiddleware, ExtractJsonMiddleware,
-    ExtractReasoningMiddleware, GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder,
-    InMemoryResponseCache, LanguageModelMiddleware, NextGenerate, NextStream, ResponseCache,
+    self, CacheMiddleware, DefaultSettingsMiddleware, EmbeddingModelMiddleware,
+    ExtractJsonMiddleware, ExtractReasoningMiddleware, GuardrailDecision, GuardrailMiddleware,
+    GuardrailMiddlewareBuilder, ImageModelMiddleware, InMemoryResponseCache,
+    LanguageModelMiddleware, NextEmbed, NextGenerate, NextGenerateImage, NextStream, ResponseCache,
     SimulateStreamingMiddleware, TelemetryEvent, TelemetryMiddleware, TracingMiddleware,
-    WrappedLanguageModel, wrap_language_model, wrap_shared_language_model,
+    WrappedEmbeddingModel, WrappedImageModel, WrappedLanguageModel, wrap_embedding_model,
+    wrap_image_model, wrap_language_model, wrap_shared_embedding_model, wrap_shared_image_model,
+    wrap_shared_language_model,
 };
 pub use siumai_core::testing;
 

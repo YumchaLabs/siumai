@@ -11,7 +11,7 @@ use siumai_core::{
     LanguageTermination, ToolCall, ToolOutcome, ToolResult,
 };
 
-use crate::json::bounded_sse_frame;
+use crate::json::{bounded_sse_frame, json_size};
 use crate::{DEFAULT_SSE_EVENT_LIMIT_BYTES, GatewayLimits, JsonEncodingError};
 
 mod messages;
@@ -446,13 +446,36 @@ fn tool_input_chunk(call: ToolCall) -> UiMessageChunk {
     }
 }
 
-fn citation_chunk(citation: Citation) -> Option<UiMessageChunk> {
-    Some(UiMessageChunk::SourceUrl {
-        source_id: citation.source_id,
-        url: citation.url?,
-        title: citation.title,
+fn citation_chunk(
+    citation: &Citation,
+    limit: usize,
+) -> Result<Option<UiMessageChunk>, JsonEncodingError> {
+    let Some(url) = citation.url.as_deref() else {
+        return Ok(None);
+    };
+    const SOURCE_URL_JSON_OVERHEAD: usize = br#"{"type":"source-url","sourceId":,"url":}"#.len();
+    let source_id_bytes = json_size(&citation.source_id, limit)?;
+    let url_bytes = json_size(url, limit)?;
+    let title_bytes = match citation.title.as_deref() {
+        Some(title) => br#","title":"#
+            .len()
+            .checked_add(json_size(title, limit)?)
+            .ok_or(JsonEncodingError::LimitExceeded { limit_bytes: limit })?,
+        None => 0,
+    };
+    SOURCE_URL_JSON_OVERHEAD
+        .checked_add(source_id_bytes)
+        .and_then(|bytes| bytes.checked_add(url_bytes))
+        .and_then(|bytes| bytes.checked_add(title_bytes))
+        .and_then(|bytes| bytes.checked_add(b"data: \n\n".len()))
+        .filter(|bytes| *bytes <= limit)
+        .ok_or(JsonEncodingError::LimitExceeded { limit_bytes: limit })?;
+    Ok(Some(UiMessageChunk::SourceUrl {
+        source_id: citation.source_id.clone(),
+        url: url.to_owned(),
+        title: citation.title.clone(),
         provider_metadata: None,
-    })
+    }))
 }
 
 fn refusal_chunks(id: String, reason: Option<String>) -> [UiMessageChunk; 3] {

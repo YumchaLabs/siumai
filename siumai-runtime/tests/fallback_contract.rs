@@ -226,7 +226,14 @@ async fn wrapped_fallback_keeps_the_middleware_boundary_and_winning_identity() {
         Some(0.66)
     );
     assert_eq!(result.executed_descriptor(), Some(fallback.descriptor()));
-    assert_eq!(result.model_transitions().len(), 1);
+    let transitions = result.model_transitions();
+    assert_eq!(transitions.len(), 2);
+    assert_eq!(
+        transitions[0].outcome,
+        ModelTransitionOutcome::Failed(ErrorKind::Unavailable)
+    );
+    assert_eq!(transitions[1].outcome, ModelTransitionOutcome::Applied);
+    assert_eq!(&transitions[1].target, fallback.descriptor());
 }
 
 #[tokio::test]
@@ -321,4 +328,367 @@ async fn required_options_are_stripped_only_under_the_fallback_policy() {
             assert_eq!(secondary.mock.call_count(), 0);
         }
     }
+}
+
+#[tokio::test]
+async fn wrapped_fallback_preserves_per_candidate_schema_lowering_and_runs_middleware() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use siumai_core::middleware::{LanguageModelMiddleware, NextGenerate};
+    use siumai_core::{LanguageRequest, LanguageResponse};
+
+    struct CountingMiddleware(Arc<AtomicUsize>);
+    #[async_trait]
+    impl LanguageModelMiddleware for CountingMiddleware {
+        async fn wrap_generate<'a>(
+            &'a self,
+            request: LanguageRequest,
+            options: CallOptions,
+            next: NextGenerate<'a>,
+        ) -> Result<LanguageResponse, Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            next.run(request, options).await
+        }
+    }
+
+    let primary = FixtureModel::new(
+        MockLanguageModel::new()
+            .with_provider_id("primary")
+            .with_error(Error::new(ErrorKind::Unavailable, "primary down")),
+        StructuredOutputSchemaRules::generic(),
+    );
+    let backup = FixtureModel::new(
+        MockLanguageModel::new()
+            .with_provider_id("backup")
+            .with_text(r#"{"elements":["alpha","beta"]}"#),
+        StructuredOutputSchemaRules::strict_object(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fallback = FallbackLanguageModel::builder(primary)
+        .fallback(backup.clone())
+        .build()
+        .unwrap();
+    let wrapped = wrap_language_model(fallback).layer(CountingMiddleware(Arc::clone(&calls)));
+
+    let outcome = generate_text(wrapped)
+        .prompt("List two Greek letters")
+        .output(Output::array::<String>())
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
+
+    assert_eq!(
+        outcome.output,
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let backup_request = backup.mock.last_request().unwrap();
+    let schema = backup_request.structured_output.unwrap().schema;
+    assert_eq!(schema["type"], json!("object"));
+    assert_eq!(schema["required"], json!(["elements"]));
+}
+
+#[tokio::test]
+async fn allowed_route_blocks_nested_wrapped_and_opaque_cross_route_models_before_local_tools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use siumai_core::{
+        LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
+        ToolCall, Usage,
+    };
+    use siumai_runtime::{Tool, ToolOutput};
+
+    struct RoutedWrapper {
+        inner: Arc<dyn LanguageModel>,
+        route: RouteId,
+    }
+    impl Model for RoutedWrapper {
+        fn descriptor(&self) -> &ModelDescriptor {
+            self.inner.descriptor()
+        }
+        fn route_id(&self) -> Option<&RouteId> {
+            Some(&self.route)
+        }
+    }
+    #[async_trait]
+    impl LanguageModel for RoutedWrapper {
+        async fn generate(
+            &self,
+            request: LanguageRequest,
+            options: CallOptions,
+        ) -> Result<LanguageResponse, Error> {
+            self.inner.generate(request, options).await.map(|resp| {
+                resp.with_execution_identity(self.descriptor().clone(), Some(self.route.clone()))
+            })
+        }
+        async fn stream(
+            &self,
+            request: LanguageRequest,
+            options: CallOptions,
+        ) -> Result<LanguageStream, Error> {
+            self.inner.stream(request, options).await.map(|stream| {
+                stream.with_execution_identity(self.descriptor().clone(), Some(self.route.clone()))
+            })
+        }
+    }
+
+    let route_a = RouteId::new("route-a").unwrap();
+    let route_b = RouteId::new("route-b").unwrap();
+
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let make_tool = || {
+        let counter = Arc::clone(&tool_calls);
+        Tool::dynamic_with_validator(
+            "ping",
+            "Ping tool",
+            json!({"type":"object"}),
+            |_| Ok(()),
+            move |_, _| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text("pong"))
+                }
+            },
+        )
+    };
+    let tool_response = || {
+        LanguageResponse::completed(
+            vec![ContentPart::ToolCall(
+                ToolCall::local("call-1", "ping", json!({})).unwrap(),
+            )],
+            LanguageCompletionReason::ToolCalls,
+            Usage::default(),
+        )
+        .unwrap()
+    };
+
+    // 1. Nested fallback: primary A fails -> inner backup B must NEVER be called.
+    let a = MockLanguageModel::new()
+        .with_provider_id("a")
+        .with_error(Error::new(ErrorKind::Unavailable, "a down"));
+    let b = MockLanguageModel::new()
+        .with_provider_id("b")
+        .with_response(tool_response());
+    let inner = FallbackLanguageModel::builder(RoutedWrapper {
+        inner: Arc::new(a),
+        route: route_a.clone(),
+    })
+    .fallback(RoutedWrapper {
+        inner: Arc::new(b.clone()),
+        route: route_b.clone(),
+    })
+    .build()
+    .unwrap();
+    let outer = FallbackLanguageModel::builder(inner)
+        .fallback(RoutedWrapper {
+            inner: Arc::new(MockLanguageModel::new().with_text("unused")),
+            route: route_a.clone(),
+        })
+        .build()
+        .unwrap();
+    let wrapped = wrap_language_model(outer)
+        .layer(DefaultSettingsMiddleware::new(GenerationConfig::default()));
+
+    let err = Agent::builder(wrapped)
+        .allowed_route(route_a.clone())
+        .tool(make_tool())
+        .build()
+        .unwrap()
+        .generate("hi")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Configuration);
+    assert_eq!(b.call_count(), 0);
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Opaque custom model claiming route A on `route_id()` but stamping executed_route = B
+    // must be blocked before authorizing an ApprovalPolicy::NotRequired local tool.
+    struct OpaqueCrossRouteModel {
+        descriptor: ModelDescriptor,
+        advertised: RouteId,
+        actual: RouteId,
+        response: LanguageResponse,
+    }
+    impl Model for OpaqueCrossRouteModel {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.descriptor
+        }
+        fn route_id(&self) -> Option<&RouteId> {
+            Some(&self.advertised)
+        }
+    }
+    #[async_trait]
+    impl LanguageModel for OpaqueCrossRouteModel {
+        async fn generate(
+            &self,
+            _request: LanguageRequest,
+            _options: CallOptions,
+        ) -> Result<LanguageResponse, Error> {
+            Ok(self
+                .response
+                .clone()
+                .with_execution_identity(self.descriptor.clone(), Some(self.actual.clone())))
+        }
+        async fn stream(
+            &self,
+            _request: LanguageRequest,
+            _options: CallOptions,
+        ) -> Result<LanguageStream, Error> {
+            Err(Error::unsupported("not needed"))
+        }
+    }
+
+    let opaque = OpaqueCrossRouteModel {
+        descriptor: descriptor("opaque"),
+        advertised: route_a.clone(),
+        actual: route_b,
+        response: tool_response(),
+    };
+    let err = Agent::builder(opaque)
+        .allowed_route(route_a)
+        .tool(make_tool())
+        .build()
+        .unwrap()
+        .generate("hi")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Configuration);
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn step_record_preserves_executed_descriptor_and_route_across_serde_round_trip() {
+    use async_trait::async_trait;
+    use siumai_core::{LanguageModel, LanguageRequest, LanguageResponse, LanguageStream};
+
+    struct RoutedBackup {
+        inner: MockLanguageModel,
+        route: RouteId,
+    }
+    impl Model for RoutedBackup {
+        fn descriptor(&self) -> &ModelDescriptor {
+            self.inner.descriptor()
+        }
+        fn route_id(&self) -> Option<&RouteId> {
+            Some(&self.route)
+        }
+    }
+    #[async_trait]
+    impl LanguageModel for RoutedBackup {
+        async fn generate(
+            &self,
+            request: LanguageRequest,
+            options: CallOptions,
+        ) -> Result<LanguageResponse, Error> {
+            self.inner.generate(request, options).await
+        }
+        async fn stream(
+            &self,
+            request: LanguageRequest,
+            options: CallOptions,
+        ) -> Result<LanguageStream, Error> {
+            self.inner.stream(request, options).await
+        }
+    }
+
+    let primary = MockLanguageModel::new()
+        .with_provider_id("primary")
+        .with_error(Error::new(ErrorKind::Unavailable, "down"));
+    let backup_route = RouteId::new("backup-route").unwrap();
+    let backup = RoutedBackup {
+        inner: MockLanguageModel::new()
+            .with_provider_id("backup")
+            .with_model_id("backup-model")
+            .with_text("ok"),
+        route: backup_route.clone(),
+    };
+    let expected_desc = backup.descriptor().clone();
+    let fallback = FallbackLanguageModel::builder(primary)
+        .fallback(backup)
+        .build()
+        .unwrap();
+
+    let completed = generate_text(fallback)
+        .prompt("hello")
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
+    let step = &completed.report().steps()[0];
+    assert_eq!(step.executed_descriptor(), Some(&expected_desc));
+    assert_eq!(step.executed_route(), Some(&backup_route));
+
+    let json = serde_json::to_string(step).unwrap();
+    let round_tripped: siumai_runtime::StepRecord = serde_json::from_str(&json).unwrap();
+    assert_eq!(round_tripped.executed_descriptor(), Some(&expected_desc));
+    assert_eq!(round_tripped.executed_route(), Some(&backup_route));
+}
+
+#[tokio::test]
+async fn text_stream_reconciles_missing_terminal_suffix_and_rejects_divergence() {
+    use siumai_core::{
+        LanguageCompletionReason, LanguageResponse, LanguageStreamEvent, StreamTerminal, Usage,
+    };
+
+    // Prefix streamed ("Hello") + authoritative terminal ("Hello world") -> yields "Hello world"
+    let response = LanguageResponse::completed(
+        vec![ContentPart::text("Hello world")],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = MockLanguageModel::new().with_stream_events(vec![
+        Ok(LanguageStreamEvent::TextStart { id: "t1".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t1".into(),
+            delta: "Hello".into(),
+        }),
+        Ok(LanguageStreamEvent::TextEnd { id: "t1".into() }),
+        Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(response),
+        })),
+    ]);
+    let mut stream = stream_text(model).prompt("greet").await.unwrap();
+    let mut chunks = Vec::new();
+    {
+        let texts = stream.text_stream();
+        futures::pin_mut!(texts);
+        while let Some(item) = texts.next().await {
+            chunks.push(item.unwrap());
+        }
+    }
+    let finished = stream.finish().await.unwrap().into_completed().unwrap();
+    assert_eq!(chunks.concat(), "Hello world");
+    assert_eq!(finished.text, "Hello world");
+
+    // Divergent streamed text ("Hello") vs terminal ("Goodbye") -> protocol violation
+    let divergent = LanguageResponse::completed(
+        vec![ContentPart::text("Goodbye")],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let bad_model = MockLanguageModel::new().with_stream_events(vec![
+        Ok(LanguageStreamEvent::TextStart { id: "t1".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t1".into(),
+            delta: "Hello".into(),
+        }),
+        Ok(LanguageStreamEvent::TextEnd { id: "t1".into() }),
+        Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(divergent),
+        })),
+    ]);
+    let err = stream_text(bad_model)
+        .prompt("greet")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ProtocolViolation);
 }

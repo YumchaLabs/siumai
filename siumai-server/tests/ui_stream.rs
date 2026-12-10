@@ -1139,3 +1139,92 @@ async fn stream_text_ui_projection_flushes_final_response_only_text_and_tool_cal
         ]
     );
 }
+
+#[tokio::test]
+async fn prefix_streamed_text_reconciles_identically_across_text_stream_ui_and_finish() {
+    let make_model = || {
+        let terminal = LanguageResponse::completed(
+            vec![ContentPart::text("Hello world")],
+            LanguageCompletionReason::Stop,
+            Usage::default(),
+        )
+        .unwrap();
+        ScriptedModel::new([vec![
+            Ok(LanguageStreamEvent::TextStart { id: "t1".into() }),
+            Ok(LanguageStreamEvent::TextDelta {
+                id: "t1".into(),
+                delta: "Hello".into(),
+            }),
+            Ok(LanguageStreamEvent::TextEnd { id: "t1".into() }),
+            Ok(completed(terminal)),
+        ]])
+    };
+
+    // Verify text_stream() and finish() agree
+    let mut run_stream = stream_text(make_model()).prompt("hi").await.unwrap();
+    let mut streamed = String::new();
+    {
+        let texts = run_stream.text_stream();
+        futures::pin_mut!(texts);
+        while let Some(chunk) = texts.next().await {
+            streamed.push_str(&chunk.unwrap());
+        }
+    }
+    let finished = run_stream.finish().await.unwrap().into_completed().unwrap();
+    assert_eq!(streamed, "Hello world");
+    assert_eq!(finished.text, "Hello world");
+
+    // Verify UI SSE stream yields exact "Hello world" without duplicating "Hello"
+    let ui_stream = stream_text(make_model()).prompt("hi").await.unwrap();
+    let http = into_ui_message_sse_response(ui_stream);
+    let bytes = http.into_body().collect().await.unwrap().to_bytes();
+    let chunks = decode_body(std::str::from_utf8(&bytes).unwrap());
+    let ui_text: String = chunks
+        .iter()
+        .filter(|chunk| chunk["type"] == "text-delta")
+        .map(|chunk| chunk["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(ui_text, "Hello world");
+}
+
+#[tokio::test]
+async fn terminal_citation_without_url_skips_provider_metadata_without_emitting_chunk() {
+    use siumai_core::Citation;
+
+    let mut provider = std::collections::BTreeMap::new();
+    provider.insert("blob".to_owned(), json!("p".repeat(8192)));
+    let no_url = Citation {
+        source_id: "src-1".to_owned(),
+        url: None,
+        title: Some("Untitled".to_owned()),
+        start: None,
+        end: None,
+        provider,
+    };
+    let terminal = LanguageResponse::completed(
+        vec![ContentPart::text("ok"), ContentPart::Citation(no_url)],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = ScriptedModel::new([vec![Ok(completed(terminal))]]);
+    let stream = stream_text(model).prompt("cite").await.unwrap();
+    let limits = siumai_server::GatewayLimits::new(
+        siumai_server::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+        siumai_server::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+        siumai_server::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+        siumai_server::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+    )
+    .unwrap();
+    let http = siumai_server::into_ui_message_sse_response_with_options(
+        stream,
+        siumai_server::UiStreamOptions {
+            limits,
+            ..siumai_server::UiStreamOptions::default()
+        },
+    );
+    let bytes = http.into_body().collect().await.unwrap().to_bytes();
+    let chunks = decode_body(std::str::from_utf8(&bytes).unwrap());
+    assert!(!chunks.iter().any(|chunk| chunk["type"] == "source-url"));
+    assert!(chunks.iter().any(|chunk| chunk["type"] == "finish"));
+}

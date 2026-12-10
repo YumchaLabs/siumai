@@ -42,8 +42,6 @@ pub enum EndpointError {
 pub enum TransportConfigError {
     #[error("transport limit `{name}` must be greater than zero")]
     ZeroLimit { name: &'static str },
-    #[error("maximum in-flight requests cannot exceed maximum idle connections per host")]
-    InFlightExceedsConnections,
     #[error("aggregate buffered response byte limit must be at least max_response_bytes")]
     TotalBufferedBytesBelowResponseLimit,
     #[error("transport limit `{name}` exceeds its hard maximum of {maximum}")]

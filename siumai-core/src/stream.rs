@@ -55,28 +55,65 @@ impl Stream for LanguageStream {
 
 impl LanguageStream {
     /// Record the concrete executing model descriptor and optional Registry route
-    /// that established this stream.
+    /// that established this stream and propagate them to the terminal response.
     pub fn with_execution_identity(
-        mut self,
+        self,
         descriptor: ModelDescriptor,
         route: Option<RouteId>,
     ) -> Self {
-        self.executed_descriptor = Some(descriptor);
-        self.executed_route = route;
-        self
+        let d = descriptor.clone();
+        let r = route.clone();
+        let mut mapped = self.map_events(move |event| match event {
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                    response: Box::new(response.with_execution_identity(d.clone(), r.clone())),
+                })
+            }
+            other => other,
+        });
+        mapped.executed_descriptor = Some(descriptor);
+        mapped.executed_route = route;
+        mapped
     }
 
     /// Record the executing identity only when an inner candidate has not already
-    /// stamped one.
+    /// stamped one, and propagate it to the terminal response when unstamped.
+    ///
+    /// Identity is recorded atomically so an outer fallback wrapper never grafts
+    /// its primary route onto an inner direct candidate that already stamped
+    /// `(descriptor, None)`.
     pub fn ensure_execution_identity(
-        mut self,
+        self,
         descriptor: ModelDescriptor,
         route: Option<RouteId>,
     ) -> Self {
-        if self.executed_descriptor.is_none() {
-            self.executed_descriptor = Some(descriptor);
+        if self.executed_descriptor.is_some() {
+            return self;
         }
-        if self.executed_route.is_none() {
+        let d = descriptor.clone();
+        let r = route.clone();
+        let mut mapped = self.map_events(move |event| match event {
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                    response: Box::new(response.ensure_execution_identity(d.clone(), r.clone())),
+                })
+            }
+            other => other,
+        });
+        mapped.executed_descriptor = Some(descriptor);
+        mapped.executed_route = route;
+        mapped
+    }
+
+    pub(crate) fn inherit_execution_identity(
+        mut self,
+        descriptor: Option<ModelDescriptor>,
+        route: Option<RouteId>,
+    ) -> Self {
+        if let Some(descriptor) = descriptor {
+            self.executed_descriptor = Some(descriptor);
+            self.executed_route = route;
+        } else if route.is_some() {
             self.executed_route = route;
         }
         self
@@ -125,6 +162,11 @@ impl LanguageStream {
 
 fn with_route_context(event: LanguageStreamEvent, route: &crate::RouteId) -> LanguageStreamEvent {
     match event {
+        LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                response: Box::new(response.ensure_executed_route(route.clone())),
+            })
+        }
         LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
             LanguageStreamEvent::Terminal(StreamTerminal::Failed {
                 error: error.with_route(route.clone()),

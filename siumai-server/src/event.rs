@@ -122,38 +122,90 @@ impl GatewayEvent {
     ) -> Result<Self, GatewayProjectionError> {
         let limit = policy.limits().sse_event_bytes();
         match event {
-            LanguageStreamEvent::Started { id, model } => Ok(Self::event(
-                "model.started",
-                json!({ "id": id, "model": model }),
-            )),
-            LanguageStreamEvent::TextStart { id } => {
-                Ok(Self::event("model.text.started", json!({ "id": id })))
+            LanguageStreamEvent::Started { id, model } => {
+                if let Some(id) = &id {
+                    projected_size(id, limit)?;
+                }
+                if let Some(model) = &model {
+                    projected_size(model, limit)?;
+                }
+                Ok(Self::event(
+                    "model.started",
+                    object_with_value(
+                        "id",
+                        id.map_or(Value::Null, Value::String),
+                        "model",
+                        model.map_or(Value::Null, |model| {
+                            Value::String(model.as_str().to_owned())
+                        }),
+                    ),
+                ))
             }
-            LanguageStreamEvent::TextDelta { id, delta } => Ok(Self::event(
-                "model.text.delta",
-                object_with_value("id", id.into(), "delta", delta.into()),
-            )),
+            LanguageStreamEvent::TextStart { id } => {
+                projected_size(&id, limit)?;
+                Ok(Self::event(
+                    "model.text.started",
+                    field("id", Value::String(id)),
+                ))
+            }
+            LanguageStreamEvent::TextDelta { id, delta } => {
+                projected_size(&id, limit)?;
+                projected_size(&delta, limit)?;
+                Ok(Self::event(
+                    "model.text.delta",
+                    object_with_value("id", id.into(), "delta", delta.into()),
+                ))
+            }
             LanguageStreamEvent::TextEnd { id } => {
-                Ok(Self::event("model.text.finished", json!({ "id": id })))
+                projected_size(&id, limit)?;
+                Ok(Self::event(
+                    "model.text.finished",
+                    field("id", Value::String(id)),
+                ))
             }
             LanguageStreamEvent::ReasoningStart { id } => {
-                Ok(Self::event("model.reasoning.started", json!({ "id": id })))
+                projected_size(&id, limit)?;
+                Ok(Self::event(
+                    "model.reasoning.started",
+                    field("id", Value::String(id)),
+                ))
             }
-            LanguageStreamEvent::ReasoningDelta { id, delta } => Ok(Self::event(
-                "model.reasoning.delta",
-                object_with_value("id", id.into(), "delta", delta.into()),
-            )),
+            LanguageStreamEvent::ReasoningDelta { id, delta } => {
+                projected_size(&id, limit)?;
+                projected_size(&delta, limit)?;
+                Ok(Self::event(
+                    "model.reasoning.delta",
+                    object_with_value("id", id.into(), "delta", delta.into()),
+                ))
+            }
             LanguageStreamEvent::ReasoningEnd { id } => {
-                Ok(Self::event("model.reasoning.finished", json!({ "id": id })))
+                projected_size(&id, limit)?;
+                Ok(Self::event(
+                    "model.reasoning.finished",
+                    field("id", Value::String(id)),
+                ))
             }
-            LanguageStreamEvent::ToolInputStart { id, name, owner } => Ok(Self::event(
-                "model.tool-input.started",
-                json!({ "id": id, "name": name, "owner": owner }),
-            )),
-            LanguageStreamEvent::ToolInputDelta { id, delta } => Ok(Self::event(
-                "model.tool-input.delta",
-                object_with_value("id", id.into(), "delta", delta.into()),
-            )),
+            LanguageStreamEvent::ToolInputStart { id, name, owner } => {
+                projected_size(&id, limit)?;
+                projected_size(&name, limit)?;
+                let owner = to_value(&owner, "tool execution owner", limit)?;
+                Ok(Self::event(
+                    "model.tool-input.started",
+                    Value::Object(Map::from_iter([
+                        ("id".to_owned(), Value::String(id)),
+                        ("name".to_owned(), Value::String(name)),
+                        ("owner".to_owned(), owner),
+                    ])),
+                ))
+            }
+            LanguageStreamEvent::ToolInputDelta { id, delta } => {
+                projected_size(&id, limit)?;
+                projected_size(&delta, limit)?;
+                Ok(Self::event(
+                    "model.tool-input.delta",
+                    object_with_value("id", id.into(), "delta", delta.into()),
+                ))
+            }
             LanguageStreamEvent::ToolCall(call) => Ok(Self::event(
                 "model.tool-call",
                 field("call", to_value(&call, "tool call", limit)?),
@@ -166,10 +218,15 @@ impl GatewayEvent {
                 "model.citation",
                 field("citation", to_value(&citation, "citation", limit)?),
             )),
-            LanguageStreamEvent::Refusal { reason } => Ok(Self::event(
-                "model.refusal",
-                field("reason", reason.map_or(Value::Null, Value::String)),
-            )),
+            LanguageStreamEvent::Refusal { reason } => {
+                if let Some(reason) = &reason {
+                    projected_size(reason, limit)?;
+                }
+                Ok(Self::event(
+                    "model.refusal",
+                    field("reason", reason.map_or(Value::Null, Value::String)),
+                ))
+            }
             LanguageStreamEvent::ProviderDeferred { .. } => loss_event(
                 policy.loss_policy(),
                 "provider_deferred_omitted",
@@ -940,5 +997,31 @@ mod tests {
             projection["assistant_history_omissions"][0]["content_index"],
             0
         );
+    }
+
+    #[test]
+    fn lifecycle_stream_events_reject_oversized_ids_against_sse_limit() {
+        let policy = GatewayPolicy::default().with_limits(
+            crate::GatewayLimits::new(
+                crate::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+                crate::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+                crate::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+                crate::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+            )
+            .unwrap(),
+        );
+        let oversized = "x".repeat(crate::MIN_SERVER_RESPONSE_LIMIT_BYTES + 1);
+        for event in [
+            LanguageStreamEvent::Started {
+                id: Some(oversized.clone()),
+                model: None,
+            },
+            LanguageStreamEvent::TextStart { id: oversized },
+        ] {
+            assert!(matches!(
+                GatewayEvent::from_language(event, &policy),
+                Err(GatewayProjectionError::ResponseLimit(_))
+            ));
+        }
     }
 }
