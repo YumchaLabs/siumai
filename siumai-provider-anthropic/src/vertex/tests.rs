@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use siumai_compat_core::anthropic_compatible::{MessagesCallOptions, MessagesRequestPolicy};
 use siumai_core::{
     CallOptions, ContentAnnotationTarget, ContentPart, Error, ErrorKind, LanguageModel,
     LanguageRequest, LanguageStreamEvent, MediaData, MediaPart, Message, MessagePart, MessageRole,
@@ -14,7 +15,6 @@ use siumai_protocol_anthropic::messages::{
     API_MODE_ID, MessagesRequestOptions, OutputEffort, ServerFallback, ServerFallbacks,
     ThinkingConfig, encode_request_with_resolver,
 };
-use siumai_providers_compat::anthropic_compatible::{MessagesCallOptions, MessagesRequestPolicy};
 use siumai_transport::{
     EndpointConfig, NoAuth, OfficialOrigin, ProviderHttpTransportSettings, TransportLimits,
 };
@@ -236,7 +236,7 @@ fn provider_identity_catalog_and_custom_profile_are_explicit() {
         assert_eq!(profile.lifecycle(), &lifecycle);
         assert_eq!(
             profile.evidence().verified_at().value().to_string(),
-            "2026-12-07"
+            "2026-12-10"
         );
         assert!(provider.language(model).is_ok());
     }
@@ -761,12 +761,9 @@ async fn unified_reasoning_is_rejected_by_the_same_vertex_model_policy_as_native
         .generate(unified, CallOptions::default())
         .await
         .unwrap_err();
-    assert_eq!(native_error.error().kind(), ErrorKind::InvalidInput);
-    assert_eq!(unified_error.error().kind(), native_error.error().kind());
-    assert_eq!(
-        unified_error.error().message(),
-        native_error.error().message()
-    );
+    assert_eq!(native_error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(unified_error.kind(), native_error.kind());
+    assert_eq!(unified_error.message(), native_error.message());
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -992,7 +989,7 @@ async fn vertex_rejects_anthropic_only_options_before_submission() {
             .generate(request("hello", 64), call)
             .await
             .unwrap_err();
-        assert_eq!(error.error().kind(), ErrorKind::Unsupported);
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
     let old_search =
         GoogleVertexAnthropicTool::web_search_20260318(crate::WebSearchToolOptions::default());
@@ -1006,7 +1003,7 @@ async fn vertex_rejects_anthropic_only_options_before_submission() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.error().kind(), ErrorKind::Unsupported);
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 

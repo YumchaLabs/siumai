@@ -17,11 +17,16 @@ macro_rules! delegate_language_model {
                 siumai_core::LanguageModel::supports_tool_suppression($delegate)
             }
 
+            fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+                let $this = self;
+                siumai_core::LanguageModel::structured_output_schema_rules($delegate)
+            }
+
             async fn generate(
                 &self,
                 request: siumai_core::LanguageRequest,
                 options: siumai_core::CallOptions,
-            ) -> Result<siumai_core::LanguageResponse, siumai_core::LanguageCallError> {
+            ) -> Result<siumai_core::LanguageResponse, siumai_core::Error> {
                 let options = options
                     .resolve_deadline()
                     .map_err(siumai_core::Error::from)?;

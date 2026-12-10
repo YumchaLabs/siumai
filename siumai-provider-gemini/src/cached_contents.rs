@@ -677,12 +677,14 @@ struct EmptyWire {}
 
 #[cfg(test)]
 mod tests {
+    use crate::request_target;
     use jiff::civil::Date;
-    use mockito::{Matcher, Server};
     use siumai_core::{ReplayDomain, ReplayDomainId};
     use siumai_transport::{
         EndpointConfig, ProviderHttpTransportSettings, RetryPolicy, TransportLimits,
     };
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::{
@@ -693,9 +695,9 @@ mod tests {
     const NAME: &str = "cachedContents/cache-private-001";
     const PATH: &str = "/v1beta/cachedContents/cache-private-001";
 
-    fn provider(server: &Server) -> GeminiProviderBuilder {
+    fn provider(server: &MockServer) -> GeminiProviderBuilder {
         GeminiProvider::builder(GeminiCredential::api_key("offline-test-key"))
-            .with_endpoint(EndpointConfig::local_explicit(server.url()).unwrap())
+            .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
             .with_replay_domain(ReplayDomain::custom(
                 ReplayDomainId::new("cache-fixture").unwrap(),
             ))
@@ -715,18 +717,19 @@ mod tests {
 
     #[tokio::test]
     async fn cached_content_lifecycle_uses_developer_v1beta_wire_contract() {
-        let mut server = Server::new_async().await;
+        let server = MockServer::start().await;
         let wire = cache_wire();
         let schema = json!({
             "type": "object",
             "properties": {"key": {"anyOf": [{"type": "string"}, {"type": "integer"}]}},
             "additionalProperties": false,
         });
-        let create = server.mock("POST", "/v1beta/cachedContents")
-            .match_header("x-goog-api-key", "offline-test-key")
-            .match_header("content-type", "application/json")
-            .match_header("accept", "application/json")
-            .match_body(Matcher::Json(json!({
+        Mock::given(method("POST"))
+            .and(request_target("/v1beta/cachedContents"))
+            .and(header("x-goog-api-key", "offline-test-key"))
+            .and(header("content-type", "application/json"))
+            .and(header("accept", "application/json"))
+            .and(body_json(json!({
                 "model":"models/future-cache-model",
                 "displayName":"display-private",
                 "systemInstruction":{"parts":[{"text":"instruction-private"},{"text":"second instruction"}]},
@@ -735,40 +738,48 @@ mod tests {
                 "toolConfig":{"includeServerSideToolInvocations":true},
                 "ttl":"7200s"
             })))
-            .with_body(wire.to_string()).create_async().await;
-        let get = server
-            .mock("GET", PATH)
-            .with_body(wire.to_string())
-            .create_async()
-            .await;
-        let list = server
-            .mock("GET", "/v1beta/cachedContents")
-            .match_query("pageSize=1&pageToken=input%20token%2F%2B%3D")
-            .with_body(
-                json!({"cachedContents":[wire],"nextPageToken":"cursor-private"}).to_string(),
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(wire.to_string()),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
-        let patch_ttl = server
-            .mock("PATCH", PATH)
-            .match_query("updateMask=ttl")
-            .match_body(Matcher::Json(json!({"ttl":"1.500s"})))
-            .with_body(wire.to_string())
-            .create_async()
+        Mock::given(method("GET"))
+            .and(request_target(PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wire.to_string()))
+            .expect(1)
+            .mount(&server)
             .await;
-        let patch_absolute = server
-            .mock("PATCH", PATH)
-            .match_query("updateMask=expireTime")
-            .match_body(Matcher::Json(
-                json!({"expireTime":"2099-01-01T01:30:00.500Z"}),
+        Mock::given(method("GET"))
+            .and(request_target(
+                "/v1beta/cachedContents?pageSize=1&pageToken=input%20token%2F%2B%3D",
             ))
-            .with_body(wire.to_string())
-            .create_async()
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(
+                json!({"cachedContents":[wire],"nextPageToken":"cursor-private"}).to_string(),
+            ))
+            .expect(1)
+            .mount(&server)
             .await;
-        let delete = server
-            .mock("DELETE", PATH)
-            .with_body("{}")
-            .create_async()
+        Mock::given(method("PATCH"))
+            .and(request_target(format!("{PATH}?updateMask=ttl")))
+            .and(body_json(json!({"ttl":"1.500s"})))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wire.to_string()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(request_target(format!("{PATH}?updateMask=expireTime")))
+            .and(body_json(json!({"expireTime":"2099-01-01T01:30:00.500Z"})))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(wire.to_string()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(request_target(PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes("{}"))
+            .expect(1)
+            .mount(&server)
             .await;
 
         let caches = provider(&server).build().unwrap().cached_contents();
@@ -822,9 +833,7 @@ mod tests {
             );
         }
         caches.delete(&created.name).await.unwrap();
-        for mock in [create, get, list, patch_ttl, patch_absolute, delete] {
-            mock.assert_async().await;
-        }
+        server.verify().await;
     }
 
     #[test]
@@ -892,7 +901,7 @@ mod tests {
 
     #[tokio::test]
     async fn cache_creation_checks_the_full_encoded_body_before_inlining_media() {
-        let mut server = Server::new_async().await;
+        let server = MockServer::start().await;
         let body = json!({
             "model":"models/future-cache-model",
             "displayName":"name\"",
@@ -902,12 +911,12 @@ mod tests {
             ],
         });
         let max_request_bytes = serde_json::to_vec(&body).unwrap().len();
-        let mock = server
-            .mock("POST", "/v1beta/cachedContents")
-            .match_body(Matcher::Json(body))
-            .with_body(cache_wire().to_string())
+        Mock::given(method("POST"))
+            .and(request_target("/v1beta/cachedContents"))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(cache_wire().to_string()))
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
         let caches = provider(&server)
             .with_http_transport_settings(
@@ -942,12 +951,12 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(error.message().contains("configured body limit"));
         caches.create(request("abc")).await.unwrap();
-        mock.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn list_normalizes_empty_cursors_and_checks_the_encoded_next_target() {
-        let mut server = Server::new_async().await;
+        let server = MockServer::start().await;
         let token_budget = 8 * 1024 - format!("{CACHED_CONTENTS_TARGET}?pageToken=").len();
         let token = format!(
             "{}{}",
@@ -972,17 +981,22 @@ mod tests {
                 .is_err()
         );
 
-        let empty = server
-            .mock("GET", "/v1beta/cachedContents")
-            .match_query("pageSize=1")
-            .with_body(json!({"cachedContents": [cache_wire()], "nextPageToken": ""}).to_string())
-            .create_async()
+        Mock::given(method("GET"))
+            .and(request_target("/v1beta/cachedContents?pageSize=1"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(
+                json!({"cachedContents": [cache_wire()], "nextPageToken": ""}).to_string(),
+            ))
+            .expect(1)
+            .mount(&server)
             .await;
-        let too_long = server
-            .mock("GET", "/v1beta/cachedContents")
-            .match_query("pageSize=2")
-            .with_body(json!({"nextPageToken": token}).to_string())
-            .create_async()
+        Mock::given(method("GET"))
+            .and(request_target("/v1beta/cachedContents?pageSize=2"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({"nextPageToken": token}).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
         let caches = provider(&server).build().unwrap().cached_contents();
         let last_page = caches
@@ -1004,24 +1018,29 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
-        empty.assert_async().await;
-        too_long.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn invalid_cache_inputs_fail_before_transport() {
-        let mut server = Server::new_async().await;
-        let create = server
-            .mock("POST", "/v1beta/cachedContents")
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1beta/cachedContents"))
+            .respond_with(ResponseTemplate::new(200))
             .expect(0)
-            .create_async()
+            .mount(&server)
             .await;
-        let get = server.mock("GET", PATH).expect(0).create_async().await;
-        let patch = server
-            .mock("PATCH", PATH)
-            .match_query(Matcher::Any)
+        Mock::given(method("GET"))
+            .and(request_target(PATH))
+            .respond_with(ResponseTemplate::new(200))
             .expect(0)
-            .create_async()
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(PATH))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
             .await;
         let provider = provider(&server).build().unwrap();
         let caches = provider.cached_contents();
@@ -1073,39 +1092,47 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidInput
         );
-        for mock in [create, get, patch] {
-            mock.assert_async().await;
-        }
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn response_limits_and_provider_error_redaction_apply_to_cache_operations() {
-        let mut server = Server::new_async().await;
-        let huge_body = server
-            .mock("GET", PATH)
-            .with_body("a".repeat(300))
-            .create_async()
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(request_target(PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes("a".repeat(300)))
+            .expect(1)
+            .mount(&server)
             .await;
-        let invalid = server
-            .mock("GET", "/v1beta/cachedContents/invalid")
-            .with_body(r#"{"name":"fake/secret-value","model":"models/future-model"}"#)
-            .create_async()
+        Mock::given(method("GET"))
+            .and(request_target("/v1beta/cachedContents/invalid"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(
+                    r#"{"name":"fake/secret-value","model":"models/future-model"}"#,
+                ),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
-        let failure = server
-            .mock("GET", "/v1beta/cachedContents/failed")
-            .with_status(403)
-            .with_body(r#"{"error":{"message":"secret-value"}}"#)
-            .create_async()
+        Mock::given(method("GET"))
+            .and(request_target("/v1beta/cachedContents/failed"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_bytes(r#"{"error":{"message":"secret-value"}}"#),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
         let mut missing_expiration = cache_wire();
         missing_expiration
             .as_object_mut()
             .unwrap()
             .remove("expireTime");
-        let missing = server
-            .mock("GET", "/v1beta/cachedContents/no-expiration")
-            .with_body(missing_expiration.to_string())
-            .create_async()
+        Mock::given(method("GET"))
+            .and(request_target("/v1beta/cachedContents/no-expiration"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(missing_expiration.to_string()))
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = provider(&server)
             .with_http_transport_settings(
@@ -1132,39 +1159,35 @@ mod tests {
             assert_eq!(error.kind(), kind);
             assert!(!format!("{error:?} {error}").contains("secret-value"));
         }
-        for mock in [huge_body, invalid, failure, missing] {
-            mock.assert_async().await;
-        }
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn retry_policy_replays_reads_and_absolute_expiration_only() {
-        let mut server = Server::new_async().await;
-        let create = server
-            .mock("POST", "/v1beta/cachedContents")
-            .with_status(503)
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1beta/cachedContents"))
+            .respond_with(ResponseTemplate::new(503))
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let get = server
-            .mock("GET", PATH)
-            .with_status(503)
+        Mock::given(method("GET"))
+            .and(request_target(PATH))
+            .respond_with(ResponseTemplate::new(503).insert_header("connection", "close"))
             .expect(2)
-            .create_async()
+            .mount(&server)
             .await;
-        let relative = server
-            .mock("PATCH", PATH)
-            .match_query("updateMask=ttl")
-            .with_status(503)
+        Mock::given(method("PATCH"))
+            .and(request_target(format!("{PATH}?updateMask=ttl")))
+            .respond_with(ResponseTemplate::new(503))
             .expect(1)
-            .create_async()
+            .mount(&server)
             .await;
-        let absolute = server
-            .mock("PATCH", PATH)
-            .match_query("updateMask=expireTime")
-            .with_status(503)
+        Mock::given(method("PATCH"))
+            .and(request_target(format!("{PATH}?updateMask=expireTime")))
+            .respond_with(ResponseTemplate::new(503).insert_header("connection", "close"))
             .expect(2)
-            .create_async()
+            .mount(&server)
             .await;
         let caches = provider(&server)
             .with_http_transport_settings(
@@ -1207,9 +1230,6 @@ mod tests {
                 ErrorKind::Unavailable
             );
         }
-        create.assert_async().await;
-        get.assert_async().await;
-        relative.assert_async().await;
-        absolute.assert_async().await;
+        server.verify().await;
     }
 }

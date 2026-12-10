@@ -1,5 +1,13 @@
 //! Curated Groq provider facade.
 
+crate::selectors::vendor_selectors! {
+    GROQ_SLOT;
+    /// Select a Groq speech model using `GROQ_API_KEY`.
+    speech: SpeechSelector,
+    /// Select a Groq transcription model using `GROQ_API_KEY`.
+    transcription: TranscriptionSelector,
+}
+
 pub use siumai_providers_compat::groq::{
     BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource, GroqAudio,
     GroqAudioResponse, GroqConfigError, GroqCredential, GroqLanguageApi, GroqLanguageModel,

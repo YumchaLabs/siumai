@@ -49,7 +49,8 @@ impl Default for BatchOptions {
 /// let replies = batch_map_bounded(["first", "second"], 2, |prompt| {
 ///     generate_text(model.clone()).prompt(prompt)
 /// }).await?;
-/// assert_eq!(replies[0].as_ref().unwrap().text(), "first");
+/// let first = replies.into_iter().next().unwrap()?.into_completed()?;
+/// assert_eq!(first.text, "first");
 /// # Ok(())
 /// # }
 /// ```

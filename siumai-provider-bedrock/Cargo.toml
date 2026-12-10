@@ -21,6 +21,7 @@ bytes.workspace = true
 jiff.workspace = true
 futures.workspace = true
 http.workspace = true
+miniz_oxide = "0.9"
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,6 +29,7 @@ sha2.workspace = true
 thiserror.workspace = true
 url.workspace = true
 urlencoding.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

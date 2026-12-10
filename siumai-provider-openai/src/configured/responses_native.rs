@@ -5,20 +5,20 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures_util::{Stream, StreamExt};
+use siumai_compat_core::openai_compatible::extension::v2::SseStream;
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    Cancellation, Error, ErrorKind, LanguageCallError, LanguageResponse, LanguageStream,
-    LanguageStreamEvent, LanguageTermination, StreamTerminal,
+    Cancellation, Error, ErrorKind, LanguageResponse, LanguageStream, LanguageStreamEvent,
+    LanguageTermination, StreamTerminal,
 };
 use siumai_protocol_openai::responses::{
     ResponseWire, ResponsesReplayStatus, ResponsesStreamEvent,
 };
-use siumai_providers_compat::openai_compatible::extension::v2::SseStream;
 
 /// A native OpenAI Responses result paired with its portable projection.
 pub struct OpenAiResponsesResponse {
     native: ResponseWire,
-    portable: Result<LanguageResponse, LanguageCallError>,
+    portable: Result<LanguageResponse, Error>,
 }
 
 impl fmt::Debug for OpenAiResponsesResponse {
@@ -54,10 +54,7 @@ impl fmt::Debug for OpenAiResponsesResponse {
 }
 
 impl OpenAiResponsesResponse {
-    pub(crate) fn new(
-        native: ResponseWire,
-        portable: Result<LanguageResponse, LanguageCallError>,
-    ) -> Self {
+    pub(crate) fn new(native: ResponseWire, portable: Result<LanguageResponse, Error>) -> Self {
         Self { native, portable }
     }
 
@@ -65,15 +62,15 @@ impl OpenAiResponsesResponse {
         &self.native
     }
 
-    pub fn portable(&self) -> Result<&LanguageResponse, &LanguageCallError> {
+    pub fn portable(&self) -> Result<&LanguageResponse, &Error> {
         self.portable.as_ref()
     }
 
-    pub fn into_portable(self) -> Result<LanguageResponse, LanguageCallError> {
+    pub fn into_portable(self) -> Result<LanguageResponse, Error> {
         self.portable
     }
 
-    pub fn into_parts(self) -> (ResponseWire, Result<LanguageResponse, LanguageCallError>) {
+    pub fn into_parts(self) -> (ResponseWire, Result<LanguageResponse, Error>) {
         (self.native, self.portable)
     }
 }

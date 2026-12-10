@@ -138,7 +138,6 @@ impl OpenRouterProviderBuilder {
             endpoint,
             OpenAiCompatibleApiMode::ChatCompletions,
         )?
-        .with_chat_headers(headers.clone())
         .with_chat_codec_policy(Arc::new(options::OpenRouterChatCodec(headers)))
         .with_tool_suppression_check(|model| tool_suppression_error(model.as_str()));
         let credential = OpenAiCompatibleCredential::api_key(api_key.expose_secret());

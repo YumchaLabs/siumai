@@ -1,19 +1,75 @@
 #[cfg(any(
-    feature = "cohere",
-    feature = "deepgram",
-    feature = "elevenlabs",
+    feature = "deepseek",
     feature = "groq",
-    feature = "xai",
+    feature = "minimax",
+    feature = "moonshotai",
+    feature = "volcengine",
+    feature = "xai"
 ))]
-use siumai_core::ProviderScope;
-use siumai_core::{
-    ApiModeId, ApiStability, CatalogError, InvalidId, ModelCatalog, ModelFamily, ModelId,
-    ModelLifecycle, ModelOperation, ModelProfile, OfficialSource, PlatformId, ProfileError,
-    ProfileId, ProtocolContractId, ProtocolId, ProviderId, ProviderProfile, SupportScope,
-    VerificationDate, VerificationEvidence, VerifiedFidelity, VerifiedSupportClaim,
-};
+use siumai_compat_core::support::model_profile;
+#[cfg(any(
+    feature = "alibaba",
+    feature = "deepseek",
+    feature = "groq",
+    feature = "minimax",
+    feature = "volcengine",
+    feature = "xai"
+))]
+use siumai_compat_core::support::scope;
+#[cfg(any(
+    feature = "alibaba",
+    feature = "groq",
+    feature = "moonshotai",
+    feature = "volcengine",
+    feature = "xai"
+))]
+use siumai_compat_core::support::verification_date;
 #[cfg(any(feature = "groq", feature = "xai"))]
-use siumai_core::{GenericSupportClaim, ReplayDomain};
+use siumai_compat_core::support::{active_models, protocol_evidence, verified_profile};
+#[cfg(any(
+    feature = "alibaba",
+    feature = "deepseek",
+    feature = "groq",
+    feature = "minimax",
+    feature = "volcengine",
+    feature = "xai"
+))]
+use siumai_core::ModelFamily;
+#[cfg(any(
+    feature = "alibaba",
+    feature = "deepseek",
+    feature = "groq",
+    feature = "minimax",
+    feature = "moonshotai",
+    feature = "volcengine",
+    feature = "xai"
+))]
+use siumai_core::SupportScope;
+#[cfg(any(feature = "groq", feature = "xai"))]
+use siumai_core::{
+    ApiModeId, GenericSupportClaim, ModelCatalog, ProfileId, ProtocolId, ProviderProfile,
+    ProviderScope, ReplayDomain,
+};
+#[cfg(any(
+    feature = "alibaba",
+    feature = "groq",
+    feature = "moonshotai",
+    feature = "volcengine",
+    feature = "xai"
+))]
+use siumai_core::{ApiStability, ProfileError, VerifiedFidelity};
+#[cfg(any(
+    feature = "deepseek",
+    feature = "groq",
+    feature = "minimax",
+    feature = "moonshotai",
+    feature = "volcengine",
+    feature = "xai"
+))]
+use siumai_core::{
+    CatalogError, ModelLifecycle, ModelOperation, ModelProfile, VerificationEvidence,
+};
+use siumai_core::{InvalidId, PlatformId, ProviderId};
 #[cfg(any(
     feature = "alibaba",
     feature = "moonshotai",
@@ -22,38 +78,10 @@ use siumai_core::{GenericSupportClaim, ReplayDomain};
 ))]
 use siumai_core::{
     NativeSupportScope, NativeSurfaceId, NativeSurfaceKind, NativeVerificationEvidence,
-    VerifiedNativeSupportClaim,
+    OfficialSource, VerifiedNativeSupportClaim,
 };
 #[cfg(any(feature = "groq", feature = "xai"))]
 use siumai_transport::{EndpointConfig, EndpointPolicy};
-#[cfg(any(feature = "cohere", feature = "deepgram", feature = "elevenlabs"))]
-use std::sync::Arc;
-
-#[cfg(any(feature = "cohere", feature = "deepgram", feature = "elevenlabs"))]
-pub(crate) fn provider_scope(scope: &SupportScope) -> Arc<ProviderScope> {
-    Arc::new(
-        ProviderScope::new(scope.provider().clone())
-            .with_platform(scope.platform().clone())
-            .with_protocol(scope.protocol().clone())
-            .with_api_mode(scope.api_mode().clone()),
-    )
-}
-
-pub(crate) fn scope(
-    provider: ProviderId,
-    platform: PlatformId,
-    family: ModelFamily,
-    protocol: &str,
-    api_mode: &str,
-) -> Result<SupportScope, InvalidId> {
-    Ok(SupportScope::new(
-        provider,
-        platform,
-        family,
-        ProtocolId::new(protocol)?,
-        ApiModeId::new(api_mode)?,
-    ))
-}
 
 #[cfg(any(
     feature = "alibaba",
@@ -85,82 +113,6 @@ pub(crate) fn chat_and_responses_scopes(
             responses::API_MODE_ID,
         )?,
     ))
-}
-
-pub(crate) fn protocol_evidence<E>(
-    source: &str,
-    verified_at: VerificationDate,
-    contract: &str,
-) -> Result<VerificationEvidence, E>
-where
-    E: From<InvalidId> + From<ProfileError>,
-{
-    Ok(VerificationEvidence::new(
-        OfficialSource::new(source)?,
-        verified_at,
-        ProtocolContractId::new(contract)?,
-    ))
-}
-
-pub(crate) fn verified_profile(
-    id: ProfileId,
-    fidelity: VerifiedFidelity,
-    stability: ApiStability,
-    evidence: impl IntoIterator<Item = (SupportScope, VerificationEvidence)>,
-    catalog: ModelCatalog,
-) -> Result<ProviderProfile, ProfileError> {
-    let claims = evidence
-        .into_iter()
-        .map(|(scope, evidence)| VerifiedSupportClaim::new(scope, fidelity, stability, evidence))
-        .collect();
-    ProviderProfile::verified(id, claims, catalog)
-}
-
-pub(crate) fn model_profile<E>(
-    model: &str,
-    scope: &SupportScope,
-    operations: impl IntoIterator<Item = ModelOperation>,
-    lifecycle: ModelLifecycle,
-    evidence: VerificationEvidence,
-) -> Result<ModelProfile, E>
-where
-    E: From<InvalidId> + From<CatalogError>,
-{
-    Ok(ModelProfile::new(
-        ModelId::new(model)?,
-        scope.clone(),
-        operations,
-        lifecycle,
-        evidence,
-    )?)
-}
-
-#[cfg(any(
-    feature = "alibaba",
-    feature = "cohere",
-    feature = "deepgram",
-    feature = "elevenlabs",
-    feature = "groq",
-    feature = "xai",
-))]
-pub(crate) fn active_models<'a, E>(
-    models: &'a [&str],
-    scope: &'a SupportScope,
-    operation: ModelOperation,
-    evidence: &'a VerificationEvidence,
-) -> impl Iterator<Item = Result<ModelProfile, E>> + 'a
-where
-    E: From<InvalidId> + From<CatalogError>,
-{
-    models.iter().map(move |model| {
-        model_profile(
-            model,
-            scope,
-            [operation],
-            ModelLifecycle::Active,
-            evidence.clone(),
-        )
-    })
 }
 
 #[cfg(any(
@@ -265,21 +217,6 @@ impl MediaProfile<'_> {
             catalog,
         )?)
     }
-}
-
-#[cfg(any(
-    feature = "alibaba",
-    feature = "cohere",
-    feature = "deepgram",
-    feature = "elevenlabs",
-    feature = "groq",
-    feature = "minimax",
-    feature = "moonshotai",
-    feature = "volcengine",
-    feature = "xai",
-))]
-pub(crate) fn verification_date(date: &str) -> Result<VerificationDate, jiff::Error> {
-    jiff::civil::Date::strptime("%Y-%m-%d", date).map(VerificationDate::new)
 }
 
 #[cfg(any(

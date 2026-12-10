@@ -77,9 +77,7 @@ impl_model_sources!(
     ImageModelSource,
     resolve_image_model,
     ImageSelector,
-    ImageModel,
-    ImageClient,
-    MockImageModel
+    ImageModel
 );
 
 /// Build one image generation request from a lazy selector or a configured model.
@@ -134,3 +132,57 @@ impl GenerateImageCall {
 }
 
 impl_fluent_call!(GenerateImageCall, ImageResponse);
+
+#[cfg(all(test, feature = "openai"))]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{env, process::Command};
+
+    use super::*;
+    use crate::ImageSelector;
+    use crate::providers::openai::images::OpenAiImageOptions;
+
+    struct ObservedSelector(ImageSelector, Arc<AtomicBool>);
+
+    impl ImageModelSource for ObservedSelector {
+        fn resolve_image_model(self) -> Result<Arc<dyn ImageModel>, Error> {
+            self.1.store(true, Ordering::Relaxed);
+            self.0.resolve()
+        }
+    }
+
+    #[test]
+    fn provider_options_defer_openai_image_environment_lookup() {
+        const CHILD: &str = "SIUMAI_IMAGE_LAZY_OPTIONS_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "image::tests::provider_options_defer_openai_image_environment_lookup",
+                ])
+                .env(CHILD, "1")
+                .env_remove("OPENAI_API_KEY")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        assert!(env::var_os("OPENAI_API_KEY").is_none());
+        let resolved = Arc::new(AtomicBool::new(false));
+        let selector = ObservedSelector(crate::openai::image("image-model"), resolved.clone());
+        let future = generate_image(selector)
+            .prompt("A lighthouse")
+            .with_provider_option(&OpenAiImageOptions::default())
+            .send();
+        assert!(!resolved.load(Ordering::Relaxed));
+        let error = futures::executor::block_on(future).unwrap_err();
+        assert!(resolved.load(Ordering::Relaxed));
+        assert_eq!(error.kind(), ErrorKind::Configuration);
+    }
+}

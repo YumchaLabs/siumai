@@ -1,0 +1,31 @@
+[package]
+name = "siumai-provider-cohere"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Native Cohere provider for Siumai"
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/siumai-provider-cohere"
+keywords = ["llm", "ai", "cohere"]
+categories = ["api-bindings"]
+
+[dependencies]
+siumai-core.workspace = true
+siumai-transport.workspace = true
+siumai-compat-core = { workspace = true, features = ["support"] }
+async-stream.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+jiff.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+wiremock.workspace = true

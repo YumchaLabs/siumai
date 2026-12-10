@@ -1,26 +1,26 @@
 //! Typed provider hub (`Siumai<P>`) and unified `Siumai::builder()` entry point.
 //!
 //! `Siumai::builder()` preserves the ergonomic provider construction journey without
-//! duplicating per-provider typestate stages: every provider exposes direct `*_from_env()`
-//! construction plus a generic [`SiumaiProviderBuilder`] wrapping the native provider builder.
-
-mod clients;
+//! duplicating per-provider typestate stages. A configured hub binds concrete family models
+//! and exposes its provider's native resources through dereferencing or [`Siumai::provider`].
 
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use siumai_core::{
-    EmbeddingModelProvider, ImageModelProvider, LanguageModelProvider, ModelId, ModelLookupError,
-    Provider, RerankModelProvider, SpeechModelProvider, TranscriptionModelProvider,
-};
-
-pub use clients::{
-    EmbeddingClient, ImageClient, LanguageClient, RerankClient, SpeechClient, TranscriptionClient,
+    EmbeddingModelProvider, ImageEditModelProvider, ImageModelProvider, LanguageModelProvider,
+    ModelId, ModelLookupError, Provider, RerankModelProvider, SpeechModelProvider,
+    TranscriptionModelProvider, VideoModelProvider,
 };
 
 /// A typed hub around one concrete configured provider.
 ///
-/// Family selectors exist only when `P` implements the corresponding provider trait.
+/// Family selectors return concrete model handles when `P` implements the corresponding provider
+/// trait. Native provider methods can be called directly on the hub unless a family selector
+/// has the same name. Call the parameterless native methods through [`Self::provider`] in
+/// that case, such as `hub.provider().video()` and `hub.provider().speech()` for MiniMax, or
+/// `hub.provider().speech()` and `hub.provider().transcription()` for xAI.
 pub struct Siumai<P = ()> {
     provider: Arc<P>,
 }
@@ -49,6 +49,14 @@ impl<P> Siumai<P> {
     }
 }
 
+impl<P> Deref for Siumai<P> {
+    type Target = P;
+
+    fn deref(&self) -> &P {
+        self.provider()
+    }
+}
+
 impl<P> Clone for Siumai<P> {
     fn clone(&self) -> Self {
         Self {
@@ -74,14 +82,8 @@ where
     P: LanguageModelProvider,
 {
     /// Bind a language model produced by this configured provider.
-    pub fn language(
-        &self,
-        model: impl Into<String>,
-    ) -> Result<LanguageClient<P, P::Model>, ModelLookupError> {
-        let model = self
-            .provider
-            .language_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
-        Ok(LanguageClient::new(Arc::clone(&self.provider), model))
+    pub fn language(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
+        self.provider.language_model(ModelId::new(model)?)
     }
 }
 
@@ -90,14 +92,8 @@ where
     P: EmbeddingModelProvider,
 {
     /// Bind an embedding model produced by this configured provider.
-    pub fn embedding(
-        &self,
-        model: impl Into<String>,
-    ) -> Result<EmbeddingClient<P, P::Model>, ModelLookupError> {
-        let model = self
-            .provider
-            .embedding_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
-        Ok(EmbeddingClient::new(Arc::clone(&self.provider), model))
+    pub fn embedding(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
+        self.provider.embedding_model(ModelId::new(model)?)
     }
 }
 
@@ -106,14 +102,8 @@ where
     P: RerankModelProvider,
 {
     /// Bind a rerank model produced by this configured provider.
-    pub fn rerank(
-        &self,
-        model: impl Into<String>,
-    ) -> Result<RerankClient<P, P::Model>, ModelLookupError> {
-        let model = self
-            .provider
-            .rerank_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
-        Ok(RerankClient::new(Arc::clone(&self.provider), model))
+    pub fn rerank(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
+        self.provider.rerank_model(ModelId::new(model)?)
     }
 }
 
@@ -122,14 +112,18 @@ where
     P: ImageModelProvider,
 {
     /// Bind an image model produced by this configured provider.
-    pub fn image(
-        &self,
-        model: impl Into<String>,
-    ) -> Result<ImageClient<P, P::Model>, ModelLookupError> {
-        let model = self
-            .provider
-            .image_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
-        Ok(ImageClient::new(Arc::clone(&self.provider), model))
+    pub fn image(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
+        self.provider.image_model(ModelId::new(model)?)
+    }
+}
+
+impl<P> Siumai<P>
+where
+    P: ImageEditModelProvider,
+{
+    /// Bind an image editing model produced by this configured provider.
+    pub fn image_edit(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
+        self.provider.image_edit_model(ModelId::new(model)?)
     }
 }
 
@@ -138,14 +132,8 @@ where
     P: SpeechModelProvider,
 {
     /// Bind a speech model produced by this configured provider.
-    pub fn speech(
-        &self,
-        model: impl Into<String>,
-    ) -> Result<SpeechClient<P, P::Model>, ModelLookupError> {
-        let model = self
-            .provider
-            .speech_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
-        Ok(SpeechClient::new(Arc::clone(&self.provider), model))
+    pub fn speech(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
+        self.provider.speech_model(ModelId::new(model)?)
     }
 }
 
@@ -154,14 +142,18 @@ where
     P: TranscriptionModelProvider,
 {
     /// Bind a transcription model produced by this configured provider.
-    pub fn transcription(
-        &self,
-        model: impl Into<String>,
-    ) -> Result<TranscriptionClient<P, P::Model>, ModelLookupError> {
-        let model = self
-            .provider
-            .transcription_model(ModelId::new(model).map_err(ModelLookupError::from)?)?;
-        Ok(TranscriptionClient::new(Arc::clone(&self.provider), model))
+    pub fn transcription(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
+        self.provider.transcription_model(ModelId::new(model)?)
+    }
+}
+
+impl<P> Siumai<P>
+where
+    P: VideoModelProvider,
+{
+    /// Bind a video model produced by this configured provider.
+    pub fn video(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
+        self.provider.video_model(ModelId::new(model)?)
     }
 }
 
@@ -700,8 +692,8 @@ impl_vendor_from_env!(
 impl_vendor_from_env!(
     "cohere",
     cohere_from_env,
-    siumai_providers_compat::CohereProvider,
-    siumai_providers_compat::CohereConfigError
+    siumai_provider_cohere::CohereProvider,
+    siumai_provider_cohere::CohereConfigError
 );
 
 #[cfg(feature = "cohere")]
@@ -711,13 +703,13 @@ impl SiumaiBuilder {
         self,
         api_key: impl Into<String>,
     ) -> SiumaiProviderBuilder<
-        siumai_providers_compat::CohereProviderBuilder,
-        siumai_providers_compat::CohereProvider,
-        siumai_providers_compat::CohereConfigError,
+        siumai_provider_cohere::CohereProviderBuilder,
+        siumai_provider_cohere::CohereProvider,
+        siumai_provider_cohere::CohereConfigError,
     > {
         SiumaiProviderBuilder::new(
-            siumai_providers_compat::CohereProvider::builder(api_key),
-            siumai_providers_compat::CohereProviderBuilder::build,
+            siumai_provider_cohere::CohereProvider::builder(api_key),
+            siumai_provider_cohere::CohereProviderBuilder::build,
         )
     }
 }
@@ -725,12 +717,12 @@ impl SiumaiBuilder {
 impl_vendor_from_env!(
     "deepgram",
     deepgram_from_env,
-    siumai_providers_compat::DeepgramProvider,
-    siumai_providers_compat::DeepgramConfigError
+    siumai_provider_audio::deepgram::DeepgramProvider,
+    siumai_provider_audio::deepgram::DeepgramConfigError
 );
 impl_vendor_from_env!(
     "elevenlabs",
     elevenlabs_from_env,
-    siumai_providers_compat::ElevenLabsProvider,
-    siumai_providers_compat::ElevenLabsConfigError
+    siumai_provider_audio::elevenlabs::ElevenLabsProvider,
+    siumai_provider_audio::elevenlabs::ElevenLabsConfigError
 );

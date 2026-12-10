@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -7,16 +7,19 @@ use rmcp::RoleClient;
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
 use rmcp::transport::async_rw::JsonRpcMessageCodec;
-use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::sync::CancellationToken;
+
+use crate::limits::fits_json;
+use crate::session::DispatchState;
 
 type ClientReader<R> = FramedRead<R, JsonRpcMessageCodec<RxJsonRpcMessage<RoleClient>>>;
 type ClientWriter<W> = FramedWrite<W, JsonRpcMessageCodec<TxJsonRpcMessage<RoleClient>>>;
 
-struct BoundedIoTransport<R, W> {
+pub(crate) struct BoundedIoTransport<R, W> {
     reader: ClientReader<R>,
     writer: Arc<Mutex<Option<ClientWriter<W>>>>,
     max_message_bytes: usize,
@@ -27,7 +30,7 @@ where
     R: AsyncRead + Send + Unpin,
     W: AsyncWrite + Send + Unpin + 'static,
 {
-    fn new(reader: R, writer: W, max_message_bytes: usize) -> Self {
+    pub(crate) fn new(reader: R, writer: W, max_message_bytes: usize) -> Self {
         Self {
             reader: FramedRead::new(
                 reader,
@@ -56,12 +59,31 @@ where
         let writer = self.writer.clone();
         let max_message_bytes = self.max_message_bytes;
         async move {
-            validate_outbound_message(&item, max_message_bytes)?;
-            let mut writer = writer.lock().await;
-            let writer = writer.as_mut().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "MCP stdio transport closed")
-            })?;
-            writer.send(item).await.map_err(Into::into)
+            if !fits_json(&item, max_message_bytes) {
+                return Err(message_too_large(max_message_bytes));
+            }
+            let dispatch = DispatchState::from_message(&item);
+            let write = async {
+                let mut writer = writer.lock().await;
+                let writer = writer.as_mut().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotConnected, "MCP stdio transport closed")
+                })?;
+                if dispatch
+                    .as_ref()
+                    .is_some_and(|state| !state.begin_submission())
+                {
+                    return Err(interrupted_write());
+                }
+                writer.send(item).await.map_err(Into::into)
+            };
+            match &dispatch {
+                Some(dispatch) => tokio::select! {
+                    biased;
+                    () = dispatch.stopped() => Err(interrupted_write()),
+                    result = write => result,
+                },
+                None => write.await,
+            }
         }
     }
 
@@ -79,18 +101,6 @@ where
     }
 }
 
-fn validate_outbound_message<T: Serialize>(item: &T, maximum: usize) -> io::Result<()> {
-    let mut writer = SizeBoundWriter::new(maximum);
-    match serde_json::to_writer(&mut writer, item) {
-        Ok(()) => Ok(()),
-        Err(_) if writer.exceeded => Err(message_too_large(maximum)),
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "MCP stdio message could not be serialized",
-        )),
-    }
-}
-
 fn message_too_large(maximum: usize) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -98,40 +108,16 @@ fn message_too_large(maximum: usize) -> io::Error {
     )
 }
 
-struct SizeBoundWriter {
-    remaining: usize,
-    exceeded: bool,
-}
-
-impl SizeBoundWriter {
-    fn new(maximum: usize) -> Self {
-        Self {
-            remaining: maximum,
-            exceeded: false,
-        }
-    }
-}
-
-impl Write for SizeBoundWriter {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if buffer.len() > self.remaining {
-            self.exceeded = true;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MCP stdio message exceeded the configured limit",
-            ));
-        }
-        self.remaining -= buffer.len();
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+fn interrupted_write() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "MCP stdio request was interrupted",
+    )
 }
 
 pub(crate) struct BoundedChildProcess {
-    child: Option<Child>,
+    lifetime: CancellationToken,
+    child: tokio::task::JoinHandle<io::Result<()>>,
     transport: BoundedIoTransport<ChildStdout, ChildStdin>,
 }
 
@@ -139,6 +125,7 @@ impl BoundedChildProcess {
     pub(crate) fn spawn(
         mut command: Command,
         max_message_bytes: usize,
+        lifetime: CancellationToken,
     ) -> Result<Self, std::io::Error> {
         command
             .stdin(Stdio::piped())
@@ -154,8 +141,10 @@ impl BoundedChildProcess {
             .stdin
             .take()
             .ok_or_else(|| std::io::Error::other("MCP child stdin was unavailable after spawn"))?;
+        let stop = lifetime.clone();
         Ok(Self {
-            child: Some(child),
+            lifetime,
+            child: tokio::spawn(async move { reap_child(child, stop).await }),
             transport: BoundedIoTransport::new(stdout, stdin, max_message_bytes),
         })
     }
@@ -168,7 +157,15 @@ impl Transport<RoleClient> for BoundedChildProcess {
         &mut self,
         item: TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.transport.send(item)
+        let send = self.transport.send(item);
+        let lifetime = self.lifetime.clone();
+        async move {
+            tokio::select! {
+                biased;
+                () = lifetime.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "MCP stdio transport closed")),
+                result = send => result,
+            }
+        }
     }
 
     fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
@@ -176,29 +173,28 @@ impl Transport<RoleClient> for BoundedChildProcess {
     }
 
     async fn close(&mut self) -> Result<(), Self::Error> {
+        self.lifetime.cancel();
         self.transport.close().await?;
-        if let Some(mut child) = self.child.take() {
-            if child.try_wait()?.is_none() {
-                // Initiate termination before the first await so an outer close timeout
-                // cannot leave an owned MCP process running in a detached cleanup task.
-                if let Err(error) = child.start_kill()
-                    && child.try_wait()?.is_none()
-                {
-                    return Err(error);
-                }
-            }
-            child.wait().await?;
-        }
-        Ok(())
+        (&mut self.child).await.map_err(io::Error::other)?
     }
 }
 
 impl Drop for BoundedChildProcess {
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
+        self.lifetime.cancel();
+    }
+}
+
+async fn reap_child(mut child: Child, lifetime: CancellationToken) -> io::Result<()> {
+    tokio::select! {
+        result = child.wait() => { result?; }
+        () = lifetime.cancelled() => {
+            if child.try_wait()?.is_none() {
+                child.kill().await?;
+            }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -214,6 +210,51 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    const REAP_PROBE: &str = "SIUMAI_MCP_STDIO_REAP_PROBE";
+
+    #[test]
+    fn stalling_stdio_child_fixture() {
+        if std::env::var_os(REAP_PROBE).is_some() {
+            println!("ready to stall");
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_and_reaps_a_real_stdio_child() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "transport::stdio::tests::stalling_stdio_child_fixture",
+                "--nocapture",
+            ])
+            .env(REAP_PROBE, "1");
+        let lifetime = CancellationToken::new();
+        let mut transport = BoundedChildProcess::spawn(command, 4096, lifetime.clone()).unwrap();
+        let within = Duration::from_secs(5);
+        timeout(within, async {
+            let mut stdout = BufReader::new(transport.transport.reader.get_mut()).lines();
+            while let Some(line) = stdout.next_line().await.unwrap() {
+                if line.contains("ready to stall") {
+                    return;
+                }
+            }
+            panic!("child exited before signalling readiness");
+        })
+        .await
+        .unwrap();
+        assert!(!transport.child.is_finished());
+        lifetime.cancel();
+        timeout(within, &mut transport.child)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 
     fn ping() -> ClientJsonRpcMessage {
         ClientJsonRpcMessage::request(

@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{AUTHORIZATION, HeaderValue};
+use http::header::AUTHORIZATION;
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{Error, ErrorKind};
@@ -224,7 +224,7 @@ impl AuthApplier for BedrockAuth {
 }
 
 fn bearer_patch(token: &SecretString) -> Result<CredentialPatch, BedrockCredentialError> {
-    let value = HeaderValue::from_str(&format!("{BEARER_PREFIX}{}", token.expose_secret()))
+    let value = siumai_transport::sensitive_bearer_header_value(token.expose_secret())
         .map_err(|_| BedrockCredentialError::InvalidApiKey)?;
     Ok(CredentialPatch::new().try_insert(AUTHORIZATION, value)?)
 }

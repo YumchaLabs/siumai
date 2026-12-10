@@ -25,5 +25,5 @@ pub use providers::xai::{
     XaiFiles, XaiImageModel, XaiLanguageApi, XaiLanguageModel, XaiProvider, XaiProviderBuilder,
     XaiSpeechModel, XaiTranscriptionModel, XaiVideoArtifact, XaiVideoAspectRatio,
     XaiVideoCreateRequest, XaiVideoImage, XaiVideoJob, XaiVideoJobId, XaiVideoJobState,
-    XaiVideoJobs, XaiVideoResolution,
+    XaiVideoJobs, XaiVideoModel, XaiVideoResolution,
 };

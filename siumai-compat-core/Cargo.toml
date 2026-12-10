@@ -1,0 +1,45 @@
+[package]
+name = "siumai-compat-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Reusable provider execution engines and shared HTTP, SSE, and polling for Siumai"
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/siumai-compat-core"
+keywords = ["llm", "ai", "sse", "compat"]
+categories = ["api-bindings"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+openai-compatible = ["dep:siumai-protocol-openai", "siumai-protocol-openai/openai-responses", "dep:rand", "dep:tokio-util", "dep:thiserror"]
+anthropic-compatible = ["dep:siumai-protocol-anthropic", "dep:thiserror"]
+support = ["dep:jiff"]
+
+[dependencies]
+siumai-core.workspace = true
+siumai-transport.workspace = true
+siumai-protocol-openai = { workspace = true, optional = true }
+siumai-protocol-anthropic = { workspace = true, optional = true }
+async-stream.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+http.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror = { workspace = true, optional = true }
+tokio.workspace = true
+jiff = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+
+[dev-dependencies]
+httpdate.workspace = true
+jiff.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+wiremock.workspace = true

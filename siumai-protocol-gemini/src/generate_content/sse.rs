@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,10 +14,11 @@ use siumai_core::{
 };
 
 use super::language::{
-    GENERATE_CONTENT_PART_KIND, InlineMedia, MAX_METADATA_TEXT_BYTES, MAX_PARTS_PER_CONTENT,
-    MAX_PROVIDER_METADATA_BYTES, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_ID_BYTES,
-    compatible_text_part, decode_media, encode_media, encoded_json_size, is_code_part,
-    project_response_part, valid_bounded_text, valid_grounding_uri,
+    GENERATE_CONTENT_PART_KIND, InlineMedia, MAX_METADATA_TEXT_BYTES, MAX_MODALITY_ENTRIES,
+    MAX_PARTS_PER_CONTENT, MAX_PROVIDER_METADATA_BYTES, MAX_RESPONSE_BODY_BYTES,
+    MAX_RESPONSE_ID_BYTES, ModalityTokenCountWire, compatible_text_part, decode_media,
+    encode_media, encoded_json_size, is_code_part, project_response_part, valid_bounded_text,
+    valid_grounding_uri, validate_modality_entries,
 };
 use super::stream::MAX_STREAM_FRAME_BYTES;
 
@@ -43,7 +44,7 @@ pub fn encode_generate_content_response(
         output.parts,
         output.grounding.chunks,
         Some(finish_reason(response.termination())),
-        UsageProjection::from_usage(response.usage()),
+        UsageProjection::from_usage(response.usage())?,
     );
     check_size(json_size(&value)?, MAX_RESPONSE_BODY_BYTES)?;
     Ok(value)
@@ -60,6 +61,9 @@ pub struct GenerateContentSseEncoder {
     started: bool,
     terminal: bool,
     parts: Vec<Value>,
+    buffered_from: Option<(usize, PartBudget)>,
+    awaiting_text: bool,
+    native_delta_pending: bool,
     budget: PartBudget,
     grounding: Grounding,
     pending: Vec<PendingCall>,
@@ -92,6 +96,9 @@ impl GenerateContentSseEncoder {
             started: false,
             terminal: false,
             parts: Vec::new(),
+            buffered_from: None,
+            awaiting_text: false,
+            native_delta_pending: false,
             budget: PartBudget::default(),
             grounding: Grounding::default(),
             pending: Vec::new(),
@@ -123,6 +130,14 @@ impl GenerateContentSseEncoder {
                 self.id = checked_response_id(id.as_deref())?;
                 self.started = true;
             }
+            LanguageStreamEvent::TextStart { .. } | LanguageStreamEvent::ReasoningStart { .. } => {
+                self.awaiting_text = true;
+                self.native_delta_pending = false;
+            }
+            LanguageStreamEvent::TextEnd { .. } | LanguageStreamEvent::ReasoningEnd { .. } => {
+                self.awaiting_text = false;
+                self.native_delta_pending = false;
+            }
             LanguageStreamEvent::TextDelta { delta, .. } => return self.emit_text(delta, false),
             LanguageStreamEvent::ReasoningDelta { delta, .. } => {
                 return self.emit_text(delta, true);
@@ -141,9 +156,16 @@ impl GenerateContentSseEncoder {
             LanguageStreamEvent::ProviderOpaque(item) => {
                 if let Some(part) = native_part(item)?
                     && part.get("functionCall").is_none()
-                    && !self.emitted_companion(part)
                 {
-                    return self.emit_part(part.clone());
+                    let has_text = text_content(part).is_some_and(|(text, _)| !text.is_empty());
+                    if self.awaiting_text && has_text {
+                        let frames = self.emit_part(part.clone())?;
+                        self.native_delta_pending = true;
+                        return Ok(frames);
+                    }
+                    if !self.emitted_companion(part) {
+                        return self.emit_part(part.clone());
+                    }
                 }
             }
             LanguageStreamEvent::Usage(update) => self.usage.update(update)?,
@@ -171,6 +193,12 @@ impl GenerateContentSseEncoder {
         if text.is_empty() {
             return Ok(Vec::new());
         }
+        self.awaiting_text = false;
+        if std::mem::take(&mut self.native_delta_pending)
+            && self.parts.last().and_then(text_content) == Some((text, thought))
+        {
+            return Ok(Vec::new());
+        }
         check_size(text.len(), MAX_PROVIDER_METADATA_BYTES)?;
         self.emit_part(text_part(text, thought))
     }
@@ -179,15 +207,14 @@ impl GenerateContentSseEncoder {
         let mut budget = self.budget;
         let merge = budget.record(&part)?;
         budget.check_combined(self.committed_budget)?;
-        let id = self.id.clone().unwrap_or_else(generate_response_id);
-        let frame = data_frame(payload(
-            &self.model,
-            &id,
-            vec![part.clone()],
-            Vec::new(),
-            None,
-            UsageProjection::default(),
-        ))?;
+        let frame = if self.buffered_from.is_none() {
+            let id = self.id.clone().unwrap_or_else(generate_response_id);
+            let frame = self.part_frame(&id, part.clone())?;
+            self.id = Some(id);
+            Some(frame)
+        } else {
+            None
+        };
         if merge {
             let previous = self.parts.last_mut().and_then(|part| part.get_mut("text"));
             match (previous, part.get("text").and_then(Value::as_str)) {
@@ -203,8 +230,7 @@ impl GenerateContentSseEncoder {
             self.parts.push(part);
         }
         self.budget = budget;
-        self.id = Some(id);
-        Ok(vec![frame])
+        Ok(frame.into_iter().collect())
     }
 
     fn emit_citation(&mut self, citation: &Citation) -> Result<Vec<Bytes>, Error> {
@@ -304,6 +330,9 @@ impl GenerateContentSseEncoder {
         budget.check_combined(self.budget)?;
         self.committed_budget = budget;
         self.committed_calls.push(part);
+        self.buffered_from
+            .get_or_insert((self.parts.len(), self.budget));
+        self.budget.previous_text = None;
         if let Some(index) = pending {
             self.pending_bytes -= self.pending.remove(index).input.len();
         }
@@ -334,8 +363,11 @@ impl GenerateContentSseEncoder {
             .or(checked_response_id(response.id())?)
             .unwrap_or_else(generate_response_id);
         let Output { parts, grounding } = project_output(response, true)?;
-        let mut sent = SentParts::new(&self.parts);
-        let mut budget = self.budget;
+        let (sent_count, mut budget) = self
+            .buffered_from
+            .unwrap_or((self.parts.len(), self.budget));
+        let mut sent = SentParts::new(&self.parts[..sent_count]);
+        let mut observed = self.buffered_from.map(|_| SentParts::new(&self.parts));
         let mut frames = Vec::new();
         let mut matched_calls = 0;
         for part in parts {
@@ -350,11 +382,18 @@ impl GenerateContentSseEncoder {
                     pending.check_completion(&part, true)?;
                 }
             }
+            if let Some(observed) = &mut observed {
+                observed.remaining(part.clone())?;
+            }
             if let Some(part) = sent.remaining(part)? {
-                self.append_final_part(&id, part, &mut budget, &mut frames)?;
+                budget.record(&part)?;
+                frames.push(self.part_frame(&id, part)?);
             }
         }
         sent.finish()?;
+        if let Some(observed) = observed {
+            observed.finish()?;
+        }
         if matched_calls != self.committed_calls.len() {
             return Err(terminal_mismatch());
         }
@@ -372,28 +411,20 @@ impl GenerateContentSseEncoder {
             Vec::new(),
             chunks,
             Some(finish_reason(response.termination())),
-            self.usage.with_terminal(response.usage()),
+            self.usage.with_terminal(response.usage())?,
         ))?);
         Ok(frames)
     }
 
-    fn append_final_part(
-        &self,
-        id: &str,
-        part: Value,
-        budget: &mut PartBudget,
-        frames: &mut Vec<Bytes>,
-    ) -> Result<(), Error> {
-        budget.record(&part)?;
-        frames.push(data_frame(payload(
+    fn part_frame(&self, id: &str, part: Value) -> Result<Bytes, Error> {
+        data_frame(payload(
             &self.model,
             id,
             vec![part],
             Vec::new(),
             None,
             UsageProjection::default(),
-        ))?);
-        Ok(())
+        ))
     }
 }
 
@@ -414,11 +445,11 @@ fn project_output(
     while let Some(part) = content.next() {
         let wire = match part {
             ContentPart::Text { text } | ContentPart::Refusal { reason: Some(text) } => {
-                check_size(text.len(), MAX_PROVIDER_METADATA_BYTES)?;
+                check_size(text.len(), MAX_RESPONSE_BODY_BYTES)?;
                 text_part(text, false)
             }
             ContentPart::Reasoning { text } => {
-                check_size(text.len(), MAX_PROVIDER_METADATA_BYTES)?;
+                check_size(text.len(), MAX_RESPONSE_BODY_BYTES)?;
                 text_part(text, true)
             }
             ContentPart::ToolCall(call) => function_part(call)?,
@@ -461,11 +492,42 @@ fn project_output(
         {
             return Err(duplicate_call());
         }
-        budget.record(&wire)?;
-        check_size(output.parts.len() + 1, MAX_PARTS_PER_CONTENT)?;
-        output.parts.push(wire);
+        if compatible_text_part(&wire)
+            && let Some((mut text, thought)) = text_content(&wire)
+            && json_size(&wire)? > MAX_PROVIDER_METADATA_BYTES
+        {
+            while !text.is_empty() {
+                let (chunk, rest) = text.split_at(wire_text_prefix(text));
+                let chunk = text_part(chunk, thought);
+                budget.record(&chunk)?;
+                check_size(output.parts.len() + 1, MAX_PARTS_PER_CONTENT)?;
+                output.parts.push(chunk);
+                text = rest;
+            }
+        } else {
+            budget.record(&wire)?;
+            check_size(output.parts.len() + 1, MAX_PARTS_PER_CONTENT)?;
+            output.parts.push(wire);
+        }
     }
     Ok(output)
+}
+
+fn wire_text_prefix(text: &str) -> usize {
+    // Reserve space for the JSON part wrapper and for separators between parts.
+    let mut remaining = MAX_PROVIDER_METADATA_BYTES - 32;
+    for (index, byte) in text.bytes().enumerate() {
+        let bytes = match byte {
+            b'"' | b'\\' | b'\t' | b'\n' | b'\r' | 8 | 12 => 2,
+            0..=31 => 6,
+            _ => 1,
+        };
+        if bytes > remaining {
+            return text.floor_char_boundary(index);
+        }
+        remaining -= bytes;
+    }
+    text.len()
 }
 
 fn native_part(item: &OpaqueProviderItem) -> Result<Option<&Value>, Error> {
@@ -622,8 +684,16 @@ impl<'a> SentParts<'a> {
             match text_content(part) {
                 Some(("", _)) if compatible_text_part(part) => {}
                 Some(("", _)) => sent.other.push(part),
-                Some((text, false)) => sent.text.push_back(text),
-                Some((text, true)) => sent.reasoning.push_back(text),
+                Some((text, thought)) => {
+                    if thought {
+                        sent.reasoning.push_back(text);
+                    } else {
+                        sent.text.push_back(text);
+                    }
+                    if !compatible_text_part(part) {
+                        sent.other.push(part);
+                    }
+                }
                 None => sent.other.push(part),
             }
         }
@@ -640,21 +710,26 @@ impl<'a> SentParts<'a> {
                 &mut self.text
             };
             let suffix = consume_prefix(sent, text)?;
-            if suffix.is_empty() {
+            if suffix.is_empty() && (compatible_text_part(&part) || self.consume_exact(&part)) {
                 return Ok(None);
             }
             if suffix.len() != text.len() {
-                part = text_part(suffix, thought);
+                // A signature received after its text can travel on an empty text part.
+                part["text"] = Value::from(suffix);
             }
             return Ok(Some(part));
         }
 
-        let previous = self.other.iter().position(|other| **other == part);
-        if let Some(index) = previous {
+        Ok((!self.consume_exact(&part)).then_some(part))
+    }
+
+    fn consume_exact(&mut self, part: &Value) -> bool {
+        if let Some(index) = self.other.iter().position(|other| *other == part) {
             self.other.swap_remove(index);
-            return Ok(None);
+            true
+        } else {
+            false
         }
-        Ok(Some(part))
     }
 
     fn finish(self) -> Result<(), Error> {
@@ -687,7 +762,7 @@ fn consume_prefix<'text>(
 struct PartBudget {
     count: usize,
     bytes: usize,
-    previous_text: Option<(bool, usize)>,
+    previous_text: Option<bool>,
 }
 
 impl PartBudget {
@@ -700,13 +775,10 @@ impl PartBudget {
         let part_bytes = checked_part_size(part)?;
         let plain = text_content(part).filter(|_| compatible_text_part(part));
         if let Some((text, thought)) = plain
-            && let Some((previous_thought, previous_bytes)) = self.previous_text
-            && thought == previous_thought
+            && self.previous_text == Some(thought)
         {
             let added = json_size(&text)? - 2;
-            check_size(previous_bytes + added, MAX_PROVIDER_METADATA_BYTES)?;
             check_size(self.bytes + added, MAX_RESPONSE_BODY_BYTES)?;
-            self.previous_text = Some((thought, previous_bytes + added));
             self.bytes += added;
             return Ok(true);
         }
@@ -714,7 +786,7 @@ impl PartBudget {
         check_size(self.bytes + part_bytes, MAX_RESPONSE_BODY_BYTES)?;
         self.count += 1;
         self.bytes += part_bytes;
-        self.previous_text = plain.map(|(_, thought)| (thought, part_bytes));
+        self.previous_text = plain.map(|(_, thought)| thought);
         Ok(false)
     }
 }
@@ -764,53 +836,161 @@ const USAGE_FIELDS: [&str; 6] = [
     "toolUsePromptTokenCount",
 ];
 
-#[derive(Clone, Copy, Default)]
-struct UsageProjection([Option<u64>; USAGE_FIELDS.len()]);
+type Modalities = BTreeMap<String, u64>;
+
+#[derive(Clone, Default)]
+struct UsageProjection {
+    counts: [Option<u64>; USAGE_FIELDS.len()],
+    prompt: Option<Modalities>,
+    candidates: Option<Modalities>,
+}
 
 impl UsageProjection {
-    fn from_usage(usage: &Usage) -> Self {
-        Self([
-            usage.input_tokens_opt(),
-            usage.text_output_tokens().value(),
-            usage.total_tokens_opt(),
-            usage.cache_read_tokens_opt(),
-            usage.reasoning_tokens_opt(),
-            usage.orchestration_tokens.value(),
-        ])
+    fn from_usage(usage: &Usage) -> Result<Self, Error> {
+        let text = usage.text_output_tokens().value();
+        let audio = usage.audio_output_tokens.value();
+        let prompt = usage_modalities(
+            usage,
+            "google.prompt_tokens_by_modality",
+            None,
+            usage.audio_input_tokens.value(),
+        )?;
+        let candidates = usage_modalities(usage, "google.output_tokens_by_modality", text, audio)?;
+        let output = if candidates.is_some() {
+            usage.output_tokens_opt()
+        } else {
+            text
+        };
+        Ok(Self {
+            counts: [
+                usage.input_tokens_opt(),
+                output,
+                usage.total_tokens_opt(),
+                usage.cache_read_tokens_opt(),
+                usage.reasoning_tokens_opt(),
+                usage.orchestration_tokens.value(),
+            ],
+            prompt,
+            candidates,
+        })
     }
 
     fn update(&mut self, update: &UsageUpdate) -> Result<(), Error> {
-        let mut next = *self;
-        for (slot, count) in next.0.iter_mut().zip(Self::from_usage(update.usage()).0) {
-            *slot = match (update.kind(), *slot, count) {
-                (UsageUpdateKind::Snapshot, current, count) => current.max(count),
-                (UsageUpdateKind::Delta, Some(current), Some(count)) => {
-                    Some(current.checked_add(count).ok_or_else(|| {
-                        Error::protocol_violation("Gemini SSE usage count overflowed")
-                    })?)
-                }
-                (UsageUpdateKind::Delta, current, count) => count.or(current),
-                _ => return Err(Error::unsupported("Gemini SSE usage update is unsupported")),
-            };
+        let mut next = self.clone();
+        let incoming = Self::from_usage(update.usage())?;
+        for (slot, count) in next.counts.iter_mut().zip(incoming.counts) {
+            *slot = merge_usage_count(update.kind(), *slot, count)?;
         }
+        merge_modalities(&mut next.prompt, incoming.prompt, update.kind())?;
+        merge_modalities(&mut next.candidates, incoming.candidates, update.kind())?;
         *self = next;
         Ok(())
     }
 
-    fn with_terminal(mut self, usage: &Usage) -> Self {
-        for (slot, count) in self.0.iter_mut().zip(Self::from_usage(usage).0) {
+    fn with_terminal(&self, usage: &Usage) -> Result<Self, Error> {
+        let mut next = self.clone();
+        let terminal = Self::from_usage(usage)?;
+        for (slot, count) in next.counts.iter_mut().zip(terminal.counts) {
             *slot = count.or(*slot);
         }
-        self
+        next.prompt = terminal.prompt.or(next.prompt);
+        next.candidates = terminal.candidates.or(next.candidates);
+        Ok(next)
     }
 
     fn into_fields(self) -> Map<String, Value> {
-        USAGE_FIELDS
+        let mut fields: Map<String, Value> = USAGE_FIELDS
             .into_iter()
-            .zip(self.0)
+            .zip(self.counts)
             .filter_map(|(name, count)| count.map(|count| (name.into(), Value::from(count))))
-            .collect()
+            .collect();
+        for (name, modalities) in [
+            ("promptTokensDetails", self.prompt),
+            ("candidatesTokensDetails", self.candidates),
+        ] {
+            if let Some(modalities) = modalities {
+                fields.insert(
+                    name.into(),
+                    Value::Array(modalities.into_iter().map(|(modality, count)| {
+                        json!({"modality": modality, "tokenCount": count})
+                    }).collect()),
+                );
+            }
+        }
+        fields
     }
+}
+
+fn usage_modalities(
+    usage: &Usage,
+    key: &str,
+    text: Option<u64>,
+    audio: Option<u64>,
+) -> Result<Option<Modalities>, Error> {
+    let details = usage
+        .provider
+        .get(key)
+        .filter(|value| {
+            value
+                .as_array()
+                .is_some_and(|entries| entries.len() <= MAX_MODALITY_ENTRIES)
+        })
+        .and_then(|value| serde_json::from_value::<Vec<ModalityTokenCountWire>>(value.clone()).ok())
+        .filter(|details| validate_modality_entries(Some(details)).is_ok());
+    if details.is_none() && audio.is_none() {
+        return Ok(None);
+    }
+    let mut counts = Modalities::new();
+    for entry in details.into_iter().flatten() {
+        let count = counts.entry(entry.modality).or_default();
+        *count = count
+            .checked_add(entry.token_count)
+            .ok_or_else(usage_overflow)?;
+    }
+    for (modality, count) in [("TEXT", text), ("AUDIO", audio)] {
+        if let Some(count) = count {
+            counts.insert(modality.into(), count);
+        }
+    }
+    check_size(counts.len(), MAX_MODALITY_ENTRIES)?;
+    Ok(Some(counts))
+}
+
+fn merge_modalities(
+    slot: &mut Option<Modalities>,
+    incoming: Option<Modalities>,
+    kind: UsageUpdateKind,
+) -> Result<(), Error> {
+    if let Some(incoming) = incoming {
+        let current = slot.get_or_insert_with(Modalities::new);
+        for (modality, count) in incoming {
+            let merged = merge_usage_count(kind, current.get(&modality).copied(), Some(count))?;
+            if let Some(merged) = merged {
+                current.insert(modality, merged);
+            }
+        }
+        check_size(current.len(), MAX_MODALITY_ENTRIES)?;
+    }
+    Ok(())
+}
+
+fn merge_usage_count(
+    kind: UsageUpdateKind,
+    current: Option<u64>,
+    incoming: Option<u64>,
+) -> Result<Option<u64>, Error> {
+    match (kind, current, incoming) {
+        (UsageUpdateKind::Snapshot, current, incoming) => Ok(current.max(incoming)),
+        (UsageUpdateKind::Delta, Some(current), Some(incoming)) => Ok(Some(
+            current.checked_add(incoming).ok_or_else(usage_overflow)?,
+        )),
+        (UsageUpdateKind::Delta, current, incoming) => Ok(incoming.or(current)),
+        _ => Err(Error::unsupported("Gemini SSE usage update is unsupported")),
+    }
+}
+
+fn usage_overflow() -> Error {
+    Error::protocol_violation("Gemini SSE usage count overflowed")
 }
 
 fn finish_reason(termination: &LanguageTermination) -> &'static str {

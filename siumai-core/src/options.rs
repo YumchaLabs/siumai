@@ -595,6 +595,8 @@ pub struct CallOptions {
     retry: RetryIntent,
     selected_route_context: Option<RouteId>,
     tools_disabled: bool,
+    pub(crate) simulated_stream: bool,
+    pub(crate) strip_mismatched_fallback_options: bool,
     exact_provider_options: Vec<ExactProviderOptionEntry>,
 }
 
@@ -640,6 +642,13 @@ impl CallOptions {
 
     pub fn cancellation(&self) -> &Cancellation {
         &self.cancellation
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.exact_provider_options
+            .iter()
+            .map(|entry| entry.options.retained_bytes())
+            .fold(0usize, usize::saturating_add)
     }
 
     pub fn retry(&self) -> RetryIntent {

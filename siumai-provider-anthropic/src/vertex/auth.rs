@@ -2,11 +2,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{AUTHORIZATION, HeaderValue};
+use http::header::AUTHORIZATION;
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{Error, ErrorKind};
-use siumai_transport::{AuthApplier, AuthContext, AuthRefresh, CredentialPatch, RequestBuildError};
+use siumai_transport::{
+    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, RequestBuildError,
+    sensitive_bearer_header_value,
+};
 use thiserror::Error as ThisError;
+use zeroize::Zeroizing;
 
 const MAX_ACCESS_TOKEN_BYTES: usize = 16 * 1024;
 
@@ -72,22 +76,26 @@ impl AuthApplier for GoogleBearerAuth {
         _context: AuthContext<'_>,
         _refresh: AuthRefresh,
     ) -> Result<CredentialPatch, Error> {
+        let dynamic_token;
         let token = match &self.credential {
-            GoogleVertexCredential::AccessToken(value) => value.expose_secret().to_string(),
-            GoogleVertexCredential::Dynamic(source) => source.token().await.map_err(|_| {
-                Error::new(
-                    ErrorKind::Authentication,
-                    "Google access-token source failed",
-                )
-            })?,
+            GoogleVertexCredential::AccessToken(value) => value.expose_secret(),
+            GoogleVertexCredential::Dynamic(source) => {
+                dynamic_token = Zeroizing::new(source.token().await.map_err(|_| {
+                    Error::new(
+                        ErrorKind::Authentication,
+                        "Google access-token source failed",
+                    )
+                })?);
+                dynamic_token.as_str()
+            }
         };
-        validate_access_token(&token).map_err(|_| {
+        validate_access_token(token).map_err(|_| {
             Error::new(
                 ErrorKind::Authentication,
                 "Google access token is not a valid bearer credential",
             )
         })?;
-        let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|source| {
+        let value = sensitive_bearer_header_value(token).map_err(|source| {
             Error::new(
                 ErrorKind::Authentication,
                 "Google access token could not be encoded as a request header",

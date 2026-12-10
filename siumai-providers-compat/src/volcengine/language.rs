@@ -11,10 +11,7 @@ use crate::internal::compat_delegate::chat_and_responses_profile;
 use crate::internal::language_codec::{
     chat_call, encode_native_tools, invalid, option_header, parse_options, responses_call,
 };
-use crate::internal::support::{
-    chat_and_responses_scopes, language_model_profile, protocol_evidence,
-    verified_profile as build_verified_profile,
-};
+use crate::internal::support::{chat_and_responses_scopes, language_model_profile};
 use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
@@ -22,6 +19,7 @@ use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProf
 use http::header::{HeaderName, HeaderValue};
 use jiff::civil::Date;
 use serde_json::Value;
+use siumai_compat_core::support::{protocol_evidence, verified_profile as build_verified_profile};
 use siumai_core::{
     ApiStability, CatalogError, Error, LanguageRequest, ModelCatalog, ModelId, ModelLifecycle,
     ModelProfile, PlatformId, ProfileError, ProfileId, ProviderId, ProviderProfile,

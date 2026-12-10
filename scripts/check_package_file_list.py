@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import re
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from typing import BinaryIO
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE")
 MAX_CARGO_STDOUT_BYTES = 16 * 1024 * 1024
 MAX_PATH_BYTES = 4_096
 READ_CHUNK_BYTES = 64 * 1024
@@ -28,6 +30,9 @@ FORBIDDEN_COMPONENTS = frozenset(
         ".vs",
         ".vscode",
         ".zed",
+        "credentials",
+        "live-canary",
+        "live_canary",
         "repo-ref",
         "target",
     }
@@ -174,6 +179,60 @@ def capture_cargo_package_file_list(*, allow_dirty: bool) -> bytes:
     return bytes(output)
 
 
+def validate_packaged_licenses(stream: BinaryIO) -> int:
+    counts = {"Cargo.toml": 0, **{name: 0 for name in REQUIRED_LICENSE_FILES}}
+    while raw_line := stream.readline(MAX_PATH_BYTES + 2):
+        path = raw_line.rstrip(b"\r\n").decode("utf-8", errors="strict").replace("\\", "/")
+        if path in counts:
+            counts[path] += 1
+
+    package_count = counts["Cargo.toml"]
+    if package_count == 0:
+        raise PackageFileListError("cargo package --list returned no Cargo.toml manifests")
+    for license_name in REQUIRED_LICENSE_FILES:
+        if counts[license_name] != package_count:
+            raise PackageFileListError(
+                f"expected {package_count} packaged {license_name} files, found {counts[license_name]}"
+            )
+    return package_count
+
+
+def validate_workspace_license_files(repo_root: Path = REPO_ROOT) -> int:
+    expected = {}
+    for license_name in REQUIRED_LICENSE_FILES:
+        root_license = repo_root / license_name
+        if not root_license.is_file():
+            raise PackageFileListError(f"workspace root is missing {license_name}")
+        expected[license_name] = root_license.read_text(encoding="utf-8")
+
+    metadata_output = subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+        cwd=repo_root,
+        text=True,
+    )
+    metadata = json.loads(metadata_output)
+    checked_packages = 0
+    for package in metadata.get("packages", []):
+        if package.get("publish") == []:
+            continue
+        crate_dir = Path(package["manifest_path"]).parent
+        for license_name, expected_text in expected.items():
+            crate_license = crate_dir / license_name
+            if not crate_license.is_file():
+                raise PackageFileListError(
+                    f"package {package['name']} is missing {license_name}"
+                )
+            if crate_license.read_text(encoding="utf-8") != expected_text:
+                raise PackageFileListError(
+                    f"package {package['name']} {license_name} differs from workspace root"
+                )
+        checked_packages += 1
+
+    if checked_packages == 0:
+        raise PackageFileListError("cargo metadata returned no publishable workspace packages")
+    return checked_packages
+
+
 def check_cargo_package_file_list(*, allow_dirty: bool) -> int:
     output = capture_cargo_package_file_list(allow_dirty=allow_dirty)
     return validate_package_file_list(io.BytesIO(output))
@@ -191,12 +250,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     try:
-        count = check_cargo_package_file_list(allow_dirty=parse_args().allow_dirty)
-    except PackageFileListError as error:
+        output = capture_cargo_package_file_list(allow_dirty=parse_args().allow_dirty)
+        count = validate_package_file_list(io.BytesIO(output))
+        packages = validate_packaged_licenses(io.BytesIO(output))
+        validate_workspace_license_files()
+    except (PackageFileListError, subprocess.CalledProcessError) as error:
         print(f"package file-list check failed: {error}", file=sys.stderr)
         return 1
 
-    print(f"validated {count} packaged paths")
+    print(f"validated {count} packaged paths across {packages} packages")
     return 0
 
 

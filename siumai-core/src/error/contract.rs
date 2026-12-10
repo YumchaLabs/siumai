@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::language::{LanguageCallError, PartialLanguageOutput};
+use crate::language::PartialLanguageOutput;
 use crate::provider::{ModelId, ModelOperation, ProviderId, RouteId};
 
 const MAX_PUBLIC_DIAGNOSTIC_TEXT_BYTES: usize = 4096;
@@ -532,6 +532,38 @@ impl Error {
         self.diagnostics.as_deref()
     }
 
+    /// Convenience accessor for the HTTP status code recorded in response diagnostics.
+    pub fn status(&self) -> Option<u16> {
+        self.diagnostics.as_deref().and_then(|diag| diag.status())
+    }
+
+    /// Convenience accessor for the bounded provider retry-after hint, if present.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.diagnostics
+            .as_deref()
+            .and_then(|diag| diag.retry_after())
+    }
+
+    /// Convenience accessor for the sanitized provider error code, if present.
+    pub fn provider_code(&self) -> Option<&str> {
+        self.diagnostics
+            .as_deref()
+            .and_then(|diag| diag.provider_code())
+    }
+
+    /// Return `true` when this error kind is commonly transient and may be retried
+    /// when submission safety permits.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self.kind,
+            ErrorKind::RateLimited
+                | ErrorKind::Unavailable
+                | ErrorKind::Timeout
+                | ErrorKind::Transport
+                | ErrorKind::UnexpectedEof
+        )
+    }
+
     /// Explicitly access raw response details. Never log this value implicitly.
     pub fn sensitive_response(&self) -> Option<&SensitiveResponse> {
         self.sensitive_response.as_deref()
@@ -554,6 +586,13 @@ impl Error {
 
     pub fn with_partial(mut self, partial: PartialLanguageOutput) -> Self {
         self.partial = Some(Box::new(partial));
+        self
+    }
+
+    pub fn with_optional_partial(mut self, partial: Option<PartialLanguageOutput>) -> Self {
+        if let Some(partial) = partial {
+            self.partial = Some(Box::new(partial));
+        }
         self
     }
 
@@ -621,13 +660,96 @@ impl fmt::Debug for Error {
     }
 }
 
-impl From<LanguageCallError> for Error {
-    fn from(error: LanguageCallError) -> Self {
-        let (mut inner, partial) = error.into_parts();
-        if let Some(partial) = partial {
-            inner = inner.with_partial(partial);
-        }
-        inner
+impl From<crate::fallback::FallbackConfigError> for Error {
+    fn from(error: crate::fallback::FallbackConfigError) -> Self {
+        Self::configuration("invalid fallback language model configuration").with_source(error)
+    }
+}
+
+impl From<crate::provider::InvalidId> for Error {
+    fn from(error: crate::provider::InvalidId) -> Self {
+        Self::invalid_input("invalid identifier").with_source(error)
+    }
+}
+
+impl From<crate::provider::ModelLookupError> for Error {
+    fn from(error: crate::provider::ModelLookupError) -> Self {
+        let kind = match &error {
+            crate::provider::ModelLookupError::UnsupportedFamily { .. } => ErrorKind::Unsupported,
+            crate::provider::ModelLookupError::InvalidModelId(_)
+            | crate::provider::ModelLookupError::InvalidModelReference { .. } => {
+                ErrorKind::InvalidInput
+            }
+            crate::provider::ModelLookupError::Construction { source } => source.kind(),
+            crate::provider::ModelLookupError::IdentityMismatch { .. } => ErrorKind::Configuration,
+        };
+        Self::new(kind, "failed to resolve provider model").with_source(error)
+    }
+}
+
+impl From<crate::options::ProviderOptionError> for Error {
+    fn from(error: crate::options::ProviderOptionError) -> Self {
+        Self::invalid_input("invalid provider options").with_source(error)
+    }
+}
+
+impl From<crate::annotations::ProviderAnnotationError> for Error {
+    fn from(error: crate::annotations::ProviderAnnotationError) -> Self {
+        Self::invalid_input("invalid provider annotation").with_source(error)
+    }
+}
+
+impl From<crate::language::LanguageRequestError> for Error {
+    fn from(error: crate::language::LanguageRequestError) -> Self {
+        Self::invalid_input("invalid language request").with_source(error)
+    }
+}
+
+impl From<crate::language::LanguageResponseError> for Error {
+    fn from(error: crate::language::LanguageResponseError) -> Self {
+        Self::protocol_violation("invalid language response").with_source(error)
+    }
+}
+
+impl From<crate::language::MessageValidationError> for Error {
+    fn from(error: crate::language::MessageValidationError) -> Self {
+        Self::invalid_input("invalid message").with_source(error)
+    }
+}
+
+impl From<crate::language::GenerationConfigError> for Error {
+    fn from(error: crate::language::GenerationConfigError) -> Self {
+        Self::invalid_input("invalid generation configuration").with_source(error)
+    }
+}
+
+impl From<crate::tool::InvalidToolSpec> for Error {
+    fn from(error: crate::tool::InvalidToolSpec) -> Self {
+        Self::invalid_input("invalid tool specification").with_source(error)
+    }
+}
+
+impl From<crate::tool::InvalidToolCall> for Error {
+    fn from(error: crate::tool::InvalidToolCall) -> Self {
+        Self::invalid_input("invalid tool call").with_source(error)
+    }
+}
+
+impl From<crate::tool::InvalidToolInput> for Error {
+    fn from(error: crate::tool::InvalidToolInput) -> Self {
+        Self::invalid_input("invalid tool input").with_source(error)
+    }
+}
+
+impl From<crate::language::OpaqueProviderItemError> for Error {
+    fn from(error: crate::language::OpaqueProviderItemError) -> Self {
+        Self::invalid_input("invalid opaque provider item").with_source(error)
+    }
+}
+
+impl From<crate::language::PartialLanguageOutputError> for Error {
+    fn from(error: crate::language::PartialLanguageOutputError) -> Self {
+        Self::invalid_input("invalid partial language output").with_source(error)
     }
 }
 
@@ -712,8 +834,8 @@ mod tests {
     }
 
     #[test]
-    fn error_and_language_call_error_keep_single_partial_owner() {
-        use crate::{LanguageCallError, PartialLanguageOutput, PartialLanguageOutputPart, Usage};
+    fn error_owns_partial_output_and_exposes_diagnostic_helpers() {
+        use crate::{PartialLanguageOutput, PartialLanguageOutputPart, Usage};
 
         let partial = PartialLanguageOutput::new(
             vec![PartialLanguageOutputPart::Text {
@@ -723,28 +845,21 @@ mod tests {
         )
         .unwrap();
 
-        let err = Error::new(ErrorKind::Unavailable, "interrupted").with_partial(partial.clone());
+        let diagnostics = ResponseDiagnostics::default()
+            .with_status(429)
+            .with_provider_code("rate_limit".into())
+            .with_retry_after(Duration::from_secs(5));
+        let mut err = Error::new(ErrorKind::RateLimited, "interrupted")
+            .with_partial(partial.clone())
+            .with_diagnostics(diagnostics);
         assert_eq!(err.partial(), Some(&partial));
+        assert_eq!(err.status(), Some(429));
+        assert_eq!(err.provider_code(), Some("rate_limit"));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(5)));
+        assert!(err.is_retryable());
 
-        let call_err = LanguageCallError::from(err);
-        assert_eq!(call_err.partial(), Some(&partial));
-        assert!(call_err.error().partial().is_none());
-
-        let (inner, taken_partial) = call_err.into_parts();
-        assert!(inner.partial().is_none());
-        assert_eq!(taken_partial, Some(partial.clone()));
-
-        let discarded = LanguageCallError::from(
-            Error::new(ErrorKind::Unavailable, "interrupted").with_partial(partial.clone()),
-        )
-        .into_error();
-        assert!(discarded.partial().is_none());
-
-        let restored = Error::from(LanguageCallError::new(
-            Error::new(ErrorKind::Unavailable, "interrupted"),
-            Some(partial.clone()),
-        ));
-        assert_eq!(restored.partial(), Some(&partial));
+        assert_eq!(err.take_partial(), Some(partial));
+        assert!(err.partial().is_none());
     }
 
     #[test]

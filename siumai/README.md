@@ -2,7 +2,8 @@
 
 Use a lazy selector for environment-based configuration, build a typed `Siumai` hub for explicit
 provider settings, or resolve a configured model through an immutable `Registry`. Every path uses
-the same model-family contracts. Native resources and typed options live under `siumai::providers`.
+the same model-family contracts. Enabled vendor namespaces such as `siumai::openai` expose
+native resources, typed options, and family selectors.
 
 ## Generate and stream text
 
@@ -17,10 +18,12 @@ transport per endpoint under the shared provider).
 # async fn demo() -> Result<(), siumai::Error> {
 use futures::StreamExt;
 use siumai::prelude::*;
+use siumai::runtime::SmoothStreamOptions;
 
 let reply = generate_text(openai("gpt-6.2-sol"))
     .prompt("Explain ownership in one sentence.")
-    .await?;
+    .await?
+    .into_completed()?;
 println!("{}", reply.text());
 
 let mut stream = stream_text(openai("gpt-6.2-sol"))
@@ -32,30 +35,31 @@ let mut stream = stream_text(openai("gpt-6.2-sol"))
         print!("{}", chunk?);
     }
 }
-println!("\nUsage: {:?}", stream.finish().await?.total_usage());
+println!("\nUsage: {:?}", stream.finish().await?.report().total_usage());
 # Ok(())
 # }
 ```
 
 The stream views borrow one cursor, and `finish()` drains the remaining events and returns the
-settled result. SmoothStream (`smooth_text_stream`) rechunks display text by word, line, or
+`RunOutcome`. SmoothStream (`smooth_text_stream`) rechunks display text by word, line, or
 character, with optional pacing.
 
-## Call any of the six model families
+## Call a model family
 
 | Family | Calls | Lazy selectors |
 |---|---|---|
 | Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
-| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai_embedding`, `google_embedding` / `gemini_embedding`, `vertex_gemini_embedding`, `bedrock_embedding`, `azure_openai_embedding`, `mistral_embedding`, `alibaba_embedding`, `cohere_embedding` |
-| Image | `generate_image` | `openai_image`, `google_image` / `gemini_image`, `vertex_gemini_image`, `bedrock_image`, `azure_openai_image`, `volcengine_image`, `xai_image`, `minimax_image` |
-| Speech | `generate_speech` | `openai_speech`, `google_speech` / `gemini_speech`, `azure_openai_speech`, `groq_speech`, `deepgram_speech`, `elevenlabs_speech`, `xai_speech`, `minimax_speech` |
-| Transcription | `transcribe` | `openai_transcription`, `azure_openai_transcription`, `mistral_transcription`, `groq_transcription`, `deepgram_transcription`, `elevenlabs_transcription`, `xai_transcription` |
-| Rerank | `rerank` | `bedrock_rerank`, `cohere_rerank` |
+| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `alibaba::embedding`, `cohere::embedding` |
+| Image | `generate_image` | `openai::image`, `google::image` / `gemini::image`, `vertex_gemini::image`, `bedrock::image`, `azure_openai::image`, `volcengine::image`, `xai::image`, `minimax::image` |
+| Speech | `generate_speech` | `openai::speech`, `google::speech` / `gemini::speech`, `azure_openai::speech`, `groq::speech`, `deepgram::speech`, `elevenlabs::speech`, `xai::speech`, `minimax::speech` |
+| Transcription | `transcribe` | `openai::transcription`, `azure_openai::transcription`, `mistral::transcription`, `groq::transcription`, `deepgram::transcription`, `elevenlabs::transcription`, `xai::transcription` |
+| Rerank | `rerank` | `bedrock::rerank`, `cohere::rerank` |
 
-Language, image, speech, transcription, and rerank use owned builders that implement `IntoFuture`
-and expose `.send()`. `embed_text` and `embed_many` are async helpers. Use `embedding::call` with a
-resolved model and an `EmbeddingRequest` for explicit dimensions or options. The high-level
-language builders require `runtime`. The other families work with their provider feature alone.
+The calls use owned builders that implement `IntoFuture` and expose `.send()`. Set vector size
+with `.dimensions(...)` on `embed_text` or `embed_many`. Typed options passed to
+`.with_provider_option(...)` bind to the selected model when the call executes. The high-level
+language builders require `runtime`. Use `edit_image`, `start_video`, and `video_status` with
+configured models or Registry handles implementing the respective media traits.
 
 `transcribe` accepts audio bytes or a `MediaPart`. With `transport`, `audio_url` can load public
 HTTPS or `data:` URLs under bounded download rules. A concrete source MIME type for a `data:` URL
@@ -66,9 +70,9 @@ call executes and covers selector resolution, request preparation, and any audio
 
 ## Build an agent with tools and typed output
 
-Enable `runtime`, `macros`, and `json-schema`. The `#[siumai::tool]` macro turns the function into
-a tool constructor whose parameters are the host's `#[state]` dependencies. The model supplies
-only the other input arguments. Use ordinary sync functions for quick work, `async fn` for async
+Enable `runtime`, `macros`, and `json-schema`. The `#[siumai::tool]` macro keeps the function
+callable and adds a `<function>_tool` factory. The host supplies `#[state]` arguments to the
+factory, and the model supplies the other input arguments. Use ordinary sync functions for quick work, `async fn` for async
 work, and `blocking` for synchronous work that needs the blocking pool. Set `revision` when the
 semantics of a registered tool change.
 
@@ -99,13 +103,14 @@ async fn main() -> Result<(), Error> {
         .with_json(json!({"calibrated_c": 22}));
     let agent = Agent::builder(model)
         .instructions("Report the calibrated temperature.")
-        .tool(calibrate(2))
-        .stop_when(StopWhen::step_count(3))
+        .tool(calibrate_tool(2))
+        .max_steps(3)
         .build()?;
-    let result = agent
+    let outcome = agent
         .generate("Calibrate a reading of 20 degrees Celsius.")
         .output(Output::object::<Reading>().repair_once())
         .await?;
+    let result = outcome.into_completed()?;
     assert_eq!(result.output.calibrated_c, 22);
     Ok(())
 }
@@ -147,8 +152,10 @@ use siumai::{cosine_similarity, embed_many, embed_text};
 let model = MockEmbeddingModel::new()
     .with_embedding(vec![1.0, 0.0])
     .with_embeddings(vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
-let query = embed_text(model.clone(), "Rust async SDK").await?;
-let batch = embed_many(model.clone(), ["HTTP client", "Bread recipe"]).await?;
+let query = embed_text(model.clone(), "Rust async SDK").dimensions(2).await?;
+let batch = embed_many(model.clone(), ["HTTP client", "Bread recipe"])
+    .dimensions(2)
+    .await?;
 assert_eq!(cosine_similarity(&query.embedding, &batch.embeddings[0]), Some(1.0));
 assert_eq!(model.call_count(), 2);
 # Ok::<(), siumai::Error>(())
@@ -162,34 +169,32 @@ See the [middleware and SmoothStream example](https://github.com/YumchaLabs/sium
 
 | Downstream protocol | `siumai::server` API |
 |---|---|
-| Vercel AI SDK UI Message Stream Protocol v1 (`x-vercel-ai-ui-message-stream: v1`) | Convert `useChat` history with `convert_ui_messages_to_model_messages`. Project text or agent runs with `into_ui_message_sse_response` or `into_run_ui_message_sse_response`. |
-| OpenAI `/v1/chat/completions` | `decode_openai_chat_request`, `into_openai_chat_json_response`, `into_openai_chat_sse_response` (`openai-sse`) |
-| OpenAI `/v1/responses` | `decode_openai_responses_request`, `into_openai_responses_json_response`, `into_openai_responses_sse_response` (`openai-responses-sse`) |
-| Anthropic `/v1/messages` | `decode_anthropic_messages_request`, `into_anthropic_messages_json_response` / `into_anthropic_messages_sse_response`, and `_with_mode(..., MessagesProjectionMode::CrossProtocol)` (`anthropic-sse`) |
-| Gemini GenerateContent | `decode_gemini_generate_content_request`, `into_gemini_json_response`, `into_gemini_sse_response` (`gemini-sse`) |
+| Vercel AI SDK UI Message Stream Protocol v1 (`x-vercel-ai-ui-message-stream: v1`) | Convert `useChat` history with `convert_ui_messages_to_model_messages`. Project text or agent runs from `RunStream<T>` with `into_ui_message_sse_response` (`server-ui`). |
+| OpenAI `/v1/chat/completions` | `decode_openai_chat_request`, `into_openai_chat_json_response`, `into_openai_chat_sse_response` (`server-openai`) |
+| OpenAI `/v1/responses` | `decode_openai_responses_request`, `into_openai_responses_json_response`, `into_openai_responses_sse_response` (`server-openai-responses`) |
+| Anthropic `/v1/messages` | `decode_anthropic_messages_request`, `into_anthropic_messages_json_response` / `into_anthropic_messages_sse_response`, and `_with_mode(..., MessagesProjectionMode::CrossProtocol)` (`server-anthropic`) |
+| Gemini GenerateContent | `decode_gemini_generate_content_request`, `into_gemini_json_response`, `into_gemini_sse_response` (`server-gemini`) |
 
 The UI stream carries `tool-approval-request`, `tool-approval-response`, and `abort`. When the
 client submits `approval-responded` parts, `extract_ui_approval_decisions` decodes the decisions.
 The host authenticates the actor and matches each approval ID to the pending run, step, and frozen
 call before honoring it. See the [offline Axum gateway](https://github.com/YumchaLabs/siumai/blob/main/siumai/examples/anthropic_and_ui_approval_gateway.rs).
 
-With `mcp`, use `McpClient::stdio_trusted` for a trusted local command, `McpClient::http` for
-Streamable HTTP, or `McpClient::http_with_bearer` for bearer authentication. HTTP quickstarts
-require host approval for tool execution. `.into_tools()` discovers tools that retain their session
-and reject stale catalog dispatch.
+With `mcp`, use `McpSession::connect_stdio` for a local stdio server or
+`McpSession::connect_http(McpHttpConfig::new(...))` for Streamable HTTP with composable Bearer /
+custom auth headers, routes, endpoint policy, limits, and three-stage deadlines. Tools require host
+approval by default, validate arguments against bounded local JSON Schemas before approval, and
+retain their session via `session.discover_tools().await?.into_tool_set()`.
 
 ```rust,no_run
 # #[cfg(feature = "mcp")]
 # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
-use siumai::mcp::McpClient;
+use siumai::mcp::{McpHttpConfig, McpSession};
 
-let tools = McpClient::http_with_bearer(
-    "https://mcp.example/mcp",
-    std::env::var("MCP_ACCESS_TOKEN")?,
-)
-.await?
-.into_tools()
-.await?;
+let config = McpHttpConfig::new("https://mcp.example/mcp")
+    .with_bearer_token(std::env::var("MCP_ACCESS_TOKEN")?)?;
+let session = McpSession::connect_http(config).await?;
+let tools = session.discover_tools().await?.into_tool_set();
 # let _ = tools;
 # Ok(())
 # }
@@ -199,21 +204,23 @@ let tools = McpClient::http_with_bearer(
 
 `Siumai::builder()` builds configured providers synchronously. Use `openai_from_env()` for an
 environment-backed hub or `openai(api_key).configure(|builder| ...).build()` to set provider
-options explicitly. Each family client retains the concrete `provider()` and `model()` handles.
-Registry resolves a host-configured `route:model` locally into the requested family trait object.
+options explicitly. The hub returns concrete models from its family methods and exposes native
+provider methods directly. Registry resolves a host-configured `route:model` locally into the
+requested family trait object.
 
 ```rust
 # #[cfg(all(feature = "ollama", feature = "registry"))]
 # {
-use siumai::prelude::*;
+use siumai::registry::RegistryBuilder;
+use siumai::{Model, Siumai};
 
 let hub = Siumai::builder().ollama().build()?;
-let client = hub.language("llama3.3")?;
+let model = hub.language("llama3.3")?;
 let mut routes = RegistryBuilder::new();
-routes.register_provider("local", hub.provider())?;
+routes.register_named("local", hub.registration())?;
 let registry = routes.build()?;
 let routed = registry.language_model("local:llama3.3")?;
-assert_eq!(routed.model_id(), client.model_id());
+assert_eq!(routed.model_id(), model.model_id());
 # }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```

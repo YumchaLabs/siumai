@@ -1,12 +1,14 @@
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    ContentPart, LanguageResponse, LanguageStreamEvent, ModelId, StreamTerminal, Usage,
+    Citation, ContentPart, LanguageResponse, LanguageStreamEvent, ModelId, StreamTerminal, Usage,
+    UsageUpdate,
 };
-use siumai_runtime::{RunEvent, RunReport, RunTerminal, StepRecord};
+use siumai_runtime::{RunEvent, RunOutcome, RunReport, RunStatus, RunStopReason, StepRecord};
 use thiserror::Error;
 
-use crate::{GatewayLossPolicy, GatewayPolicy};
+use crate::json::{json_size, sse_frame_size};
+use crate::{GatewayErrorDetail, GatewayLossPolicy, GatewayPolicy, JsonEncodingError};
 
 /// Bounded diagnostic describing one intentionally omitted value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -40,6 +42,8 @@ pub enum GatewayProjectionError {
     TrustRouteMismatch,
     #[error("gateway projection rejected non-portable data at `{path}`")]
     LossRejected { code: &'static str, path: String },
+    #[error("gateway projection exceeded its configured encoding bounds")]
+    ResponseLimit(#[source] JsonEncodingError),
     #[error("gateway projection serialization failed for {context}")]
     Serialization {
         context: &'static str,
@@ -54,12 +58,13 @@ impl GatewayProjectionError {
             Self::TrustRouteMismatch => "trust_route_mismatch",
             Self::LossRejected { .. } => "projection_loss_rejected",
             Self::Serialization { .. } => "projection_serialization_failed",
+            Self::ResponseLimit(_) => "response_body_too_large",
         }
     }
 }
 
 /// Stable JSON envelope used by server adapters.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct GatewayEvent {
     #[serde(rename = "type")]
     kind: &'static str,
@@ -68,6 +73,17 @@ pub struct GatewayEvent {
     losses: Vec<GatewayLoss>,
     #[serde(skip)]
     terminal: bool,
+}
+
+impl std::fmt::Debug for GatewayEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GatewayEvent")
+            .field("kind", &self.kind)
+            .field("terminal", &self.terminal)
+            .field("losses", &self.losses)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GatewayEvent {
@@ -92,7 +108,8 @@ impl GatewayEvent {
         response: LanguageResponse,
         policy: &GatewayPolicy,
     ) -> Result<Self, GatewayProjectionError> {
-        let (response, losses) = project_language_response(&response, policy.loss_policy())?;
+        let limit = policy.limits().json_response_bytes();
+        let (response, losses) = project_language_response(&response, policy.loss_policy(), limit)?;
         Ok(Self::terminal(
             "model.response",
             json!({ "response": response }),
@@ -104,52 +121,123 @@ impl GatewayEvent {
         event: LanguageStreamEvent,
         policy: &GatewayPolicy,
     ) -> Result<Self, GatewayProjectionError> {
+        let limit = policy.limits().sse_event_bytes();
         match event {
-            LanguageStreamEvent::Started { id, model } => Ok(Self::event(
-                "model.started",
-                json!({ "id": id, "model": model }),
-            )),
-            LanguageStreamEvent::TextStart { id } => {
-                Ok(Self::event("model.text.started", json!({ "id": id })))
+            LanguageStreamEvent::Started { id, model } => {
+                if let Some(id) = &id {
+                    projected_size(id, limit)?;
+                }
+                if let Some(model) = &model {
+                    projected_size(model, limit)?;
+                }
+                Ok(Self::event(
+                    "model.started",
+                    object_with_value(
+                        "id",
+                        id.map_or(Value::Null, Value::String),
+                        "model",
+                        model.map_or(Value::Null, |model| {
+                            Value::String(model.as_str().to_owned())
+                        }),
+                    ),
+                ))
             }
-            LanguageStreamEvent::TextDelta { id, delta } => Ok(Self::event(
-                "model.text.delta",
-                json!({ "id": id, "delta": delta }),
-            )),
+            LanguageStreamEvent::TextStart { id } => {
+                projected_size(&id, limit)?;
+                Ok(Self::event(
+                    "model.text.started",
+                    field("id", Value::String(id)),
+                ))
+            }
+            LanguageStreamEvent::TextDelta { id, delta } => {
+                projected_size(&id, limit)?;
+                projected_size(&delta, limit)?;
+                Ok(Self::event(
+                    "model.text.delta",
+                    object_with_value("id", id.into(), "delta", delta.into()),
+                ))
+            }
             LanguageStreamEvent::TextEnd { id } => {
-                Ok(Self::event("model.text.finished", json!({ "id": id })))
+                projected_size(&id, limit)?;
+                Ok(Self::event(
+                    "model.text.finished",
+                    field("id", Value::String(id)),
+                ))
             }
             LanguageStreamEvent::ReasoningStart { id } => {
-                Ok(Self::event("model.reasoning.started", json!({ "id": id })))
+                projected_size(&id, limit)?;
+                Ok(Self::event(
+                    "model.reasoning.started",
+                    field("id", Value::String(id)),
+                ))
             }
-            LanguageStreamEvent::ReasoningDelta { id, delta } => Ok(Self::event(
-                "model.reasoning.delta",
-                json!({ "id": id, "delta": delta }),
-            )),
+            LanguageStreamEvent::ReasoningDelta { id, delta } => {
+                projected_size(&id, limit)?;
+                projected_size(&delta, limit)?;
+                Ok(Self::event(
+                    "model.reasoning.delta",
+                    object_with_value("id", id.into(), "delta", delta.into()),
+                ))
+            }
             LanguageStreamEvent::ReasoningEnd { id } => {
-                Ok(Self::event("model.reasoning.finished", json!({ "id": id })))
+                projected_size(&id, limit)?;
+                Ok(Self::event(
+                    "model.reasoning.finished",
+                    field("id", Value::String(id)),
+                ))
             }
-            LanguageStreamEvent::ToolInputStart { id, name, owner } => Ok(Self::event(
-                "model.tool-input.started",
-                json!({ "id": id, "name": name, "owner": owner }),
-            )),
-            LanguageStreamEvent::ToolInputDelta { id, delta } => Ok(Self::event(
-                "model.tool-input.delta",
-                json!({ "id": id, "delta": delta }),
-            )),
-            LanguageStreamEvent::ToolCall(call) => {
-                Ok(Self::event("model.tool-call", json!({ "call": call })))
+            LanguageStreamEvent::ToolInputStart { id, name, owner } => {
+                projected_size(&id, limit)?;
+                projected_size(&name, limit)?;
+                let owner = to_value(&owner, "tool execution owner", limit)?;
+                Ok(Self::event(
+                    "model.tool-input.started",
+                    Value::Object(Map::from_iter([
+                        ("id".to_owned(), Value::String(id)),
+                        ("name".to_owned(), Value::String(name)),
+                        ("owner".to_owned(), owner),
+                    ])),
+                ))
             }
+            LanguageStreamEvent::ToolInputDelta { id, delta } => {
+                projected_size(&id, limit)?;
+                projected_size(&delta, limit)?;
+                Ok(Self::event(
+                    "model.tool-input.delta",
+                    object_with_value("id", id.into(), "delta", delta.into()),
+                ))
+            }
+            LanguageStreamEvent::ToolCall(call) => Ok(Self::event(
+                "model.tool-call",
+                field("call", to_value(&call, "tool call", limit)?),
+            )),
             LanguageStreamEvent::ToolResult(result) => Ok(Self::event(
                 "model.tool-result",
-                json!({ "result": result }),
+                field("result", to_value(&result, "tool result", limit)?),
             )),
-            LanguageStreamEvent::Citation(citation) => Ok(Self::event(
-                "model.citation",
-                json!({ "citation": citation }),
-            )),
+            LanguageStreamEvent::Citation(citation) => {
+                let mut losses = Vec::new();
+                let citation = project_citation(
+                    &citation,
+                    policy.loss_policy(),
+                    &mut losses,
+                    "event.citation.provider",
+                )?;
+                Ok(Self::with_losses(
+                    "model.citation",
+                    field("citation", to_value(&citation, "citation", limit)?),
+                    losses,
+                    false,
+                ))
+            }
             LanguageStreamEvent::Refusal { reason } => {
-                Ok(Self::event("model.refusal", json!({ "reason": reason })))
+                if let Some(reason) = &reason {
+                    projected_size(reason, limit)?;
+                }
+                Ok(Self::event(
+                    "model.refusal",
+                    field("reason", reason.map_or(Value::Null, Value::String)),
+                ))
             }
             LanguageStreamEvent::ProviderDeferred { .. } => loss_event(
                 policy.loss_policy(),
@@ -167,11 +255,18 @@ impl GatewayEvent {
                 Value::Null,
                 false,
             ),
-            LanguageStreamEvent::Usage(usage) => {
-                Ok(Self::event("model.usage", json!({ "usage": usage })))
+            LanguageStreamEvent::Usage(update) => {
+                let mut losses = Vec::new();
+                let update = project_usage_update(&update, policy.loss_policy(), &mut losses)?;
+                Ok(Self::with_losses(
+                    "model.usage",
+                    field("usage", to_value(&update, "model usage", limit)?),
+                    losses,
+                    false,
+                ))
             }
             LanguageStreamEvent::Terminal(terminal) => {
-                Self::from_language_terminal(terminal, policy.loss_policy())
+                Self::from_language_terminal(terminal, policy, limit)
             }
             _ => loss_event(
                 policy.loss_policy(),
@@ -184,43 +279,86 @@ impl GatewayEvent {
         }
     }
 
-    pub fn from_run_terminal(
-        terminal: RunTerminal,
+    /// Project a settled run with its portable execution report.
+    pub fn from_run_outcome<T>(
+        outcome: RunOutcome<T>,
         policy: &GatewayPolicy,
     ) -> Result<Self, GatewayProjectionError> {
-        Self::project_run_terminal(terminal, policy.loss_policy())
+        let limit = policy.limits().json_response_bytes();
+        let (kind, mut data) = match &outcome {
+            RunOutcome::Suspended(suspension) => (
+                "run.suspended",
+                json!({"status": "suspended", "pending_approvals": suspension.pending_requests().len()}),
+            ),
+            RunOutcome::Stopped(stopped) => stopped_run(&stopped.reason, limit)?,
+            RunOutcome::Completed(_) => ("run.completed", json!({"status": "completed"})),
+            _ => ("run.terminal.unavailable", json!({"status": "unavailable"})),
+        };
+        let (report, losses) = project_run_report(outcome.report(), policy.loss_policy(), limit)?;
+        data["report"] = report;
+        Ok(Self::terminal(kind, data, losses))
     }
 
     pub fn from_run(
         event: RunEvent,
         policy: &GatewayPolicy,
     ) -> Result<Self, GatewayProjectionError> {
-        match event {
-            RunEvent::Started { target } => {
-                Ok(Self::event("run.started", json!({ "target": target })))
-            }
-            RunEvent::StepStarted { index, target } => Ok(Self::event(
+        let limit = policy.limits().sse_event_bytes();
+        let projected = match event {
+            RunEvent::Started { descriptor, route } => Ok(Self::event(
+                "run.started",
+                json!({"descriptor": descriptor, "route": route}),
+            )),
+            RunEvent::StepStarted {
+                index,
+                descriptor,
+                route,
+                is_repair,
+            } => Ok(Self::event(
                 "run.step.started",
-                json!({ "index": index, "target": target }),
+                json!({"index": index, "descriptor": descriptor, "route": route, "is_repair": is_repair}),
             )),
             RunEvent::Model { step, event } => {
                 let projected = Self::from_language(event, policy)?;
-                let losses = projected.losses.clone();
-                let event = to_value(&projected, "nested language event")?;
+                let event = to_value(&projected, "nested language event", limit)?;
                 Ok(Self::with_losses(
                     "run.model",
-                    json!({ "step": step, "event": event }),
-                    losses,
+                    json!({"step": step, "event": event}),
+                    projected.losses,
                     false,
                 ))
             }
+            RunEvent::TextDelta { step, delta } => Ok(Self::event(
+                "run.text.delta",
+                object_with_value("step", step.into(), "delta", delta.into()),
+            )),
             RunEvent::ToolPrepared {
                 step,
                 ordinal,
                 call,
             } => Ok(Self::event(
                 "run.tool.prepared",
-                json!({ "step": step, "ordinal": ordinal, "call": call }),
+                positioned(step, ordinal, "call", to_value(&call, "tool call", limit)?),
+            )),
+            RunEvent::ToolStarted {
+                step,
+                ordinal,
+                call,
+            } => Ok(Self::event(
+                "run.tool.started",
+                positioned(step, ordinal, "call", to_value(&call, "tool call", limit)?),
+            )),
+            RunEvent::ToolProgress {
+                call_id,
+                tool_name,
+                payload,
+            } => Ok(Self::event(
+                "run.tool.progress",
+                Value::Object(Map::from_iter([
+                    ("call_id".to_owned(), call_id.into()),
+                    ("tool_name".to_owned(), tool_name.into()),
+                    ("payload".to_owned(), payload),
+                ])),
             )),
             RunEvent::ToolCompleted {
                 step,
@@ -228,23 +366,93 @@ impl GatewayEvent {
                 result,
             } => Ok(Self::event(
                 "run.tool.completed",
-                json!({ "step": step, "ordinal": ordinal, "result": result }),
+                positioned(
+                    step,
+                    ordinal,
+                    "result",
+                    to_value(&result, "tool result", limit)?,
+                ),
             )),
+            RunEvent::ToolFailed {
+                step,
+                ordinal,
+                call_id,
+                kind,
+            } => Ok(Self::event(
+                "run.tool.failed",
+                json!({"step": step, "ordinal": ordinal, "call_id": call_id, "kind": kind}),
+            )),
+            RunEvent::ApprovalRequested { request } => Ok(Self::event(
+                "run.approval.requested",
+                positioned(
+                    request.step(),
+                    request.ordinal(),
+                    "call",
+                    to_value(request.call(), "approval call", limit)?,
+                ),
+            )),
+            RunEvent::ApprovalDecided { call_id, approved } => Ok(Self::event(
+                "run.approval.decided",
+                json!({"call_id": call_id, "approved": approved}),
+            )),
+            RunEvent::ProvisionalOutput { attempt, value } => Ok(Self::event(
+                "run.output.provisional",
+                object_with_value("attempt", attempt.into(), "value", value),
+            )),
+            RunEvent::OutputValidated { attempt, value } => Ok(Self::event(
+                "run.output.validated",
+                object_with_value("attempt", attempt.into(), "value", value),
+            )),
+            RunEvent::RepairStarted { attempt, failure } => Ok(Self::event(
+                "run.repair.started",
+                json!({"attempt": attempt, "failure": failure.to_string()}),
+            )),
+            RunEvent::Usage { step, usage } => {
+                let mut losses = Vec::new();
+                let usage = project_usage(
+                    &usage,
+                    policy.loss_policy(),
+                    &mut losses,
+                    "event.usage.provider",
+                )?;
+                Ok(Self::with_losses(
+                    "run.usage",
+                    object_with_value(
+                        "step",
+                        step.into(),
+                        "usage",
+                        to_value(&usage, "run usage", limit)?,
+                    ),
+                    losses,
+                    false,
+                ))
+            }
             RunEvent::StepFinished { record } => {
-                let (record, losses) = project_step_record(&record, policy.loss_policy())?;
+                let (record, losses) = project_step_record(&record, policy.loss_policy(), limit)?;
                 Ok(Self::with_losses(
                     "run.step.finished",
-                    json!({ "record": record }),
+                    field("record", record),
                     losses,
                     false,
                 ))
             }
             RunEvent::ModelTransition { transition } => Ok(Self::event(
                 "run.model.transition",
-                json!({ "transition": transition }),
+                field(
+                    "transition",
+                    to_value(&transition, "model transition", limit)?,
+                ),
             )),
-            RunEvent::Terminal(terminal) => {
-                Self::project_run_terminal(terminal, policy.loss_policy())
+            RunEvent::Terminal { status, reason } => {
+                let (kind, data) = match (status, reason.as_deref()) {
+                    (RunStatus::Completed, _) => ("run.completed", json!({"status": "completed"})),
+                    (RunStatus::Suspended, _) => ("run.suspended", json!({"status": "suspended"})),
+                    (RunStatus::Stopped, Some(reason)) => stopped_run(reason, limit)?,
+                    (RunStatus::Stopped, None) => ("run.stopped", json!({"status": "stopped"})),
+                    (RunStatus::Failed, _) => ("run.failed", json!({"status": "failed"})),
+                    _ => ("run.terminal.unavailable", json!({"status": "unavailable"})),
+                };
+                Ok(Self::terminal(kind, data, Vec::new()))
             }
             _ => loss_event(
                 policy.loss_policy(),
@@ -254,6 +462,22 @@ impl GatewayEvent {
                 Value::Null,
                 false,
             ),
+        }?;
+        sse_frame_size(projected.kind(), &projected, limit)
+            .map_err(GatewayProjectionError::ResponseLimit)?;
+        Ok(projected)
+    }
+
+    #[cfg(feature = "axum")]
+    pub(crate) fn from_run_error(error: &siumai_core::Error) -> Self {
+        if error.kind() == siumai_core::ErrorKind::Cancelled {
+            Self::terminal("run.cancelled", json!({"status": "cancelled"}), Vec::new())
+        } else {
+            Self::terminal(
+                "run.failed",
+                json!({"status": "failed", "error": {"kind": error.kind(), "message": "run failed"}}),
+                Vec::new(),
+            )
         }
     }
 
@@ -282,172 +506,56 @@ impl GatewayEvent {
 
     fn from_language_terminal(
         terminal: StreamTerminal,
-        loss_policy: GatewayLossPolicy,
+        policy: &GatewayPolicy,
+        limit: usize,
     ) -> Result<Self, GatewayProjectionError> {
         match terminal {
             StreamTerminal::Completed { response } => {
-                let (response, losses) = project_language_response(&response, loss_policy)?;
+                let (response, losses) =
+                    project_language_response(&response, policy.loss_policy(), limit)?;
                 Ok(Self::terminal(
                     "model.completed",
                     json!({ "status": "completed", "response": response }),
                     losses,
                 ))
             }
-            StreamTerminal::Failed { error, partial } => Ok(Self::terminal(
-                "model.failed",
-                json!({
-                    "status": "failed",
-                    "error": public_error(&error),
-                    "partial": partial,
-                }),
-                Vec::new(),
-            )),
-            StreamTerminal::Cancelled { reason, partial } => Ok(Self::terminal(
-                "model.cancelled",
-                json!({
-                    "status": "cancelled",
-                    "reason": reason,
-                    "partial": partial,
-                }),
-                Vec::new(),
-            )),
-            _ => loss_event(
-                loss_policy,
-                "unknown_language_terminal",
-                "terminal",
-                "model.terminal.unavailable",
-                Value::Null,
-                true,
-            ),
-        }
-    }
-
-    fn project_run_terminal(
-        terminal: RunTerminal,
-        loss_policy: GatewayLossPolicy,
-    ) -> Result<Self, GatewayProjectionError> {
-        match terminal {
-            RunTerminal::Completed { report } => {
-                let (report, losses) = project_run_report(&report, loss_policy)?;
+            StreamTerminal::Failed { error, partial } => {
+                let message = match policy.error_detail() {
+                    GatewayErrorDetail::Minimal => "model generation failed",
+                    GatewayErrorDetail::Public => error.message(),
+                };
+                projected_size(message, limit)?;
                 Ok(Self::terminal(
-                    "run.completed",
-                    json!({ "status": "completed", "report": report }),
-                    losses,
-                ))
-            }
-            RunTerminal::Stopped { reason, report } => {
-                let (report, losses) = project_run_report(&report, loss_policy)?;
-                Ok(Self::terminal(
-                    "run.stopped",
-                    json!({ "status": "stopped", "reason": reason, "report": report }),
-                    losses,
-                ))
-            }
-            RunTerminal::Suspended { reason, report } => {
-                let (report, losses) = project_run_report(&report, loss_policy)?;
-                Ok(Self::terminal(
-                    "run.suspended",
-                    json!({ "status": "suspended", "reason": reason, "report": report }),
-                    losses,
-                ))
-            }
-            RunTerminal::BudgetExceeded { error, report } => {
-                let (report, losses) = project_run_report(&report, loss_policy)?;
-                Ok(Self::terminal(
-                    "run.budget-exceeded",
-                    json!({
-                        "status": "budget_exceeded",
-                        "error": error.to_string(),
-                        "report": report,
-                    }),
-                    losses,
-                ))
-            }
-            RunTerminal::TimedOut {
-                kind,
-                partial,
-                report,
-            } => {
-                let (report, losses) = project_run_report(&report, loss_policy)?;
-                Ok(Self::terminal(
-                    "run.timed-out",
-                    json!({
-                        "status": "timed_out",
-                        "kind": kind,
-                        "partial": partial,
-                        "report": report,
-                    }),
-                    losses,
-                ))
-            }
-            RunTerminal::Indeterminate { effect, report } => {
-                let (report, losses) = project_run_report(&report, loss_policy)?;
-                Ok(Self::terminal(
-                    "run.indeterminate",
-                    json!({
-                        "status": "indeterminate",
-                        "effect": effect,
-                        "report": report,
-                    }),
-                    losses,
-                ))
-            }
-            RunTerminal::HistoryProjectionRejected { transition, report } => {
-                let (report, losses) = project_run_report(&report, loss_policy)?;
-                Ok(Self::terminal(
-                    "run.history-projection-rejected",
-                    json!({
-                        "status": "history_projection_rejected",
-                        "transition": transition,
-                        "report": report,
-                    }),
-                    losses,
-                ))
-            }
-            RunTerminal::ResumeConflict { reason } => Ok(Self::terminal(
-                "run.resume-conflict",
-                json!({ "status": "resume_conflict", "reason": reason }),
-                Vec::new(),
-            )),
-            RunTerminal::Failed {
-                error,
-                partial,
-                report,
-            } => {
-                let (report, losses) = project_run_report(&report, loss_policy)?;
-                Ok(Self::terminal(
-                    "run.failed",
+                    "model.failed",
                     json!({
                         "status": "failed",
-                        "error": public_error(&error),
-                        "partial": partial,
-                        "report": report,
+                        "error": {"kind": format!("{:?}", error.kind()), "message": message},
+                        "partial": to_value(&partial, "partial output", limit)?,
                     }),
-                    losses,
+                    Vec::new(),
                 ))
             }
-            RunTerminal::Cancelled {
-                reason,
-                partial,
-                report,
-            } => {
-                let (report, losses) = project_run_report(&report, loss_policy)?;
+            StreamTerminal::Cancelled { reason, partial } => {
+                let reason = match policy.error_detail() {
+                    GatewayErrorDetail::Minimal => "model generation cancelled",
+                    GatewayErrorDetail::Public => &reason,
+                };
+                projected_size(reason, limit)?;
                 Ok(Self::terminal(
-                    "run.cancelled",
+                    "model.cancelled",
                     json!({
                         "status": "cancelled",
                         "reason": reason,
-                        "partial": partial,
-                        "report": report,
+                        "partial": to_value(&partial, "partial output", limit)?,
                     }),
-                    losses,
+                    Vec::new(),
                 ))
             }
             _ => loss_event(
-                loss_policy,
-                "unknown_run_terminal",
+                policy.loss_policy(),
+                "unknown_language_terminal",
                 "terminal",
-                "run.terminal.unavailable",
+                "model.terminal.unavailable",
                 Value::Null,
                 true,
             ),
@@ -477,31 +585,92 @@ impl GatewayEvent {
     }
 }
 
-#[derive(Serialize)]
-struct LanguageResponseProjection<'a> {
-    id: Option<&'a str>,
-    model: Option<&'a ModelId>,
-    termination: &'a siumai_core::LanguageTermination,
-    content: Vec<Value>,
-    usage: &'a Usage,
-    warnings: &'a [siumai_core::Warning],
+fn stopped_run(
+    reason: &RunStopReason,
+    limit: usize,
+) -> Result<(&'static str, Value), GatewayProjectionError> {
+    Ok(match reason {
+        RunStopReason::Budget(error) => (
+            "run.budget-exceeded",
+            json!({"status": "budget_exceeded", "error": error.to_string()}),
+        ),
+        RunStopReason::TimedOut { kind, partial } => (
+            "run.timed-out",
+            json!({"status": "timed_out", "kind": kind, "partial": to_value(partial, "partial output", limit)?}),
+        ),
+        RunStopReason::AwaitingProvider { pending } => (
+            "run.stopped",
+            json!({"status": "stopped", "reason": {"AwaitingProvider": {"pending": pending}}}),
+        ),
+        RunStopReason::ToolOutcome { call_id, .. } => (
+            "run.stopped",
+            json!({"status": "stopped", "reason": {"ToolOutcome": {"call_id": call_id}}}),
+        ),
+        RunStopReason::Predicate => (
+            "run.stopped",
+            json!({"status": "stopped", "reason": "Predicate"}),
+        ),
+        _ => ("run.stopped", json!({"status": "stopped"})),
+    })
 }
 
 fn project_language_response(
     response: &LanguageResponse,
     loss_policy: GatewayLossPolicy,
+    limit: usize,
 ) -> Result<(Value, Vec<GatewayLoss>), GatewayProjectionError> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum ContentProjection<'a> {
+        Portable(&'a ContentPart),
+        Citation {
+            #[serde(rename = "Citation")]
+            citation: CitationProjection<'a>,
+        },
+    }
+
+    #[derive(Serialize)]
+    struct LanguageResponseProjection<'a> {
+        id: Option<&'a str>,
+        model: Option<&'a ModelId>,
+        termination: &'a siumai_core::LanguageTermination,
+        content: Vec<ContentProjection<'a>>,
+        usage: Usage,
+        warnings: &'a [siumai_core::Warning],
+    }
+
+    // Charge the borrowed content before serde builds its owned JSON projection.
     let mut losses = Vec::new();
-    let mut content = Vec::with_capacity(response.content().len());
+    let mut content = Vec::new();
+    let mut remaining = limit;
     for (index, part) in response.content().iter().enumerate() {
-        match part {
-            ContentPart::ProviderOpaque(_) => record_loss(
-                loss_policy,
-                &mut losses,
-                "provider_opaque_omitted",
-                format!("response.content[{index}]"),
-            )?,
-            _ => content.push(to_value(part, "language response content")?),
+        let first_loss = losses.len();
+        let projected = match part {
+            ContentPart::ProviderOpaque(_) => {
+                record_loss(
+                    loss_policy,
+                    &mut losses,
+                    "provider_opaque_omitted",
+                    format!("response.content[{index}]"),
+                )?;
+                None
+            }
+            ContentPart::Citation(citation) => Some(ContentProjection::Citation {
+                citation: project_citation(
+                    citation,
+                    loss_policy,
+                    &mut losses,
+                    format!("response.content[{index}].Citation.provider"),
+                )?,
+            }),
+            _ => Some(ContentProjection::Portable(part)),
+        };
+        for loss in &losses[first_loss..] {
+            remaining -= projected_size(loss, remaining)?;
+        }
+        if let Some(projected) = projected {
+            remaining -= projected_size(&projected, remaining)?;
+            content.push(projected);
         }
     }
     if !response.provider_metadata().is_empty() {
@@ -512,50 +681,74 @@ fn project_language_response(
             "response.provider",
         )?;
     }
-
     let projection = LanguageResponseProjection {
         id: response.id(),
         model: response.model(),
         termination: response.termination(),
         content,
-        usage: response.usage(),
+        usage: project_usage(
+            response.usage(),
+            loss_policy,
+            &mut losses,
+            "response.usage.provider",
+        )?,
         warnings: response.warnings(),
     };
-    Ok((to_value(&projection, "language response")?, losses))
+    Ok((to_value(&projection, "language response", limit)?, losses))
 }
 
 fn project_step_record(
     record: &StepRecord,
     loss_policy: GatewayLossPolicy,
+    limit: usize,
 ) -> Result<(Value, Vec<GatewayLoss>), GatewayProjectionError> {
-    let (response, losses) = project_language_response(record.response(), loss_policy)?;
-    Ok((
-        json!({
-            "index": record.index(),
-            "target": record.target(),
-            "response": response,
-            "tool_results": record.tool_results(),
-            "assistant_history_omissions": record.assistant_history_omissions(),
-        }),
-        losses,
-    ))
+    let (response, losses) = project_language_response(record.response(), loss_policy, limit)?;
+    let remaining = limit - projected_size(&response, limit)?;
+    let tool_results = to_value(record.tool_results(), "step tool results", remaining)?;
+    let mut projection = json!({
+        "index": record.index(),
+        "descriptor": record.executed_descriptor(),
+        "route": record.executed_route(),
+        "is_repair": record.is_repair(),
+        "assistant_history_omissions": record.assistant_history_omissions(),
+    });
+    projection["response"] = response;
+    projection["tool_results"] = tool_results;
+    Ok((projection, losses))
 }
 
 fn project_run_report(
     report: &RunReport,
     loss_policy: GatewayLossPolicy,
+    limit: usize,
 ) -> Result<(Value, Vec<GatewayLoss>), GatewayProjectionError> {
     let mut losses = Vec::new();
-    let mut steps = Vec::with_capacity(report.steps().len());
+    let mut steps = Vec::new();
+    let mut remaining = limit;
     for step in report.steps() {
-        let (step, step_losses) = project_step_record(step, loss_policy)?;
+        let (step, step_losses) = project_step_record(step, loss_policy, remaining)?;
+        remaining -= projected_size(&step, remaining)?;
+        remaining -= projected_size(&step_losses, remaining)?;
         steps.push(step);
         losses.extend(step_losses);
     }
+    let transitions = to_value(report.model_transitions(), "model transitions", remaining)?;
+    let usage = project_usage(
+        report.total_usage(),
+        loss_policy,
+        &mut losses,
+        "report.usage.provider",
+    )?;
+    let mut projection = json!({
+        "executed_descriptor": report.executed_descriptor(),
+        "executed_route": report.executed_route(),
+        "usage": usage,
+        "budget": report.budget(),
+    });
+    projection["steps"] = Value::Array(steps);
+    projection["model_transitions"] = transitions;
     let provider_deferred = report.provider_deferred();
-    let provider_deferred_counts = if provider_deferred.is_empty() {
-        None
-    } else {
+    if !provider_deferred.is_empty() {
         record_loss(
             loss_policy,
             &mut losses,
@@ -565,38 +758,90 @@ fn project_run_report(
         let total = provider_deferred.len();
         let resolved = provider_deferred
             .iter()
-            .filter(|observation| observation.is_resolved())
+            .filter(|item| item.is_resolved())
             .count();
-        Some(json!({
-            "total": total,
-            "resolved": resolved,
-            "pending": total - resolved,
-        }))
-    };
-
-    let mut projection = Map::new();
-    projection.insert(
-        "initial_target".to_string(),
-        to_value(report.initial_target(), "run initial target")?,
-    );
-    projection.insert(
-        "current_target".to_string(),
-        to_value(report.current_target(), "run current target")?,
-    );
-    projection.insert("steps".to_string(), Value::Array(steps));
-    projection.insert(
-        "model_transitions".to_string(),
-        to_value(report.model_transitions(), "model transitions")?,
-    );
-    projection.insert("usage".to_string(), to_value(report.usage(), "run usage")?);
-    projection.insert(
-        "budget".to_string(),
-        to_value(report.budget(), "run budget")?,
-    );
-    if let Some(provider_deferred_counts) = provider_deferred_counts {
-        projection.insert("provider_deferred".to_string(), provider_deferred_counts);
+        projection["provider_deferred"] =
+            json!({"total": total, "resolved": resolved, "pending": total - resolved});
     }
-    Ok((Value::Object(projection), losses))
+    Ok((projection, losses))
+}
+
+fn project_usage(
+    usage: &Usage,
+    policy: GatewayLossPolicy,
+    losses: &mut Vec<GatewayLoss>,
+    path: &str,
+) -> Result<Usage, GatewayProjectionError> {
+    if !usage.provider.is_empty() {
+        record_loss(policy, losses, "provider_usage_omitted", path)?;
+    }
+    Ok(Usage::default()
+        .with_input_tokens(usage.input_tokens)
+        .with_output_tokens(usage.output_tokens)
+        .with_total_tokens(usage.total_tokens)
+        .with_reasoning_tokens(usage.reasoning_tokens)
+        .with_cache_read_tokens(usage.cache_read_tokens)
+        .with_cache_write_tokens(usage.cache_write_tokens)
+        .with_audio_input_tokens(usage.audio_input_tokens)
+        .with_audio_output_tokens(usage.audio_output_tokens)
+        .with_orchestration_tokens(usage.orchestration_tokens)
+        .with_no_cache_input_tokens(usage.no_cache_input_tokens)
+        .with_text_output_tokens(usage.text_output_tokens))
+}
+
+fn project_usage_update(
+    update: &UsageUpdate,
+    policy: GatewayLossPolicy,
+    losses: &mut Vec<GatewayLoss>,
+) -> Result<UsageUpdate, GatewayProjectionError> {
+    let usage = project_usage(update.usage(), policy, losses, "event.usage.usage.provider")?;
+    Ok(UsageUpdate::new(update.kind(), usage))
+}
+
+#[derive(Serialize)]
+struct CitationProjection<'a> {
+    source_id: &'a str,
+    title: Option<&'a str>,
+    url: Option<&'a str>,
+    start: Option<u64>,
+    end: Option<u64>,
+}
+
+fn project_citation<'a>(
+    citation: &'a Citation,
+    policy: GatewayLossPolicy,
+    losses: &mut Vec<GatewayLoss>,
+    path: impl Into<String>,
+) -> Result<CitationProjection<'a>, GatewayProjectionError> {
+    if !citation.provider.is_empty() {
+        record_loss(policy, losses, "provider_citation_omitted", path)?;
+    }
+    Ok(CitationProjection {
+        source_id: &citation.source_id,
+        title: citation.title.as_deref(),
+        url: citation.url(),
+        start: citation.start,
+        end: citation.end,
+    })
+}
+
+fn field(key: &str, value: Value) -> Value {
+    Value::Object(Map::from_iter([(key.to_owned(), value)]))
+}
+
+fn object_with_value(first: &str, value: Value, second: &str, other: Value) -> Value {
+    Value::Object(Map::from_iter([
+        (first.to_owned(), value),
+        (second.to_owned(), other),
+    ]))
+}
+
+fn positioned(step: u32, ordinal: usize, key: &str, value: Value) -> Value {
+    Value::Object(Map::from_iter([
+        ("step".to_owned(), step.into()),
+        ("ordinal".to_owned(), ordinal.into()),
+        (key.to_owned(), value),
+    ]))
 }
 
 fn loss_event(
@@ -635,19 +880,24 @@ fn record_loss(
     }
 }
 
-fn to_value<T>(value: &T, context: &'static str) -> Result<Value, GatewayProjectionError>
+fn to_value<T>(
+    value: &T,
+    context: &'static str,
+    limit: usize,
+) -> Result<Value, GatewayProjectionError>
 where
     T: Serialize + ?Sized,
 {
+    projected_size(value, limit)?;
     serde_json::to_value(value)
         .map_err(|source| GatewayProjectionError::Serialization { context, source })
 }
 
-fn public_error(error: &siumai_core::Error) -> Value {
-    json!({
-        "kind": format!("{:?}", error.kind()),
-        "message": error.message(),
-    })
+fn projected_size(
+    value: &(impl Serialize + ?Sized),
+    limit: usize,
+) -> Result<usize, GatewayProjectionError> {
+    json_size(value, limit).map_err(GatewayProjectionError::ResponseLimit)
 }
 
 #[cfg(test)]
@@ -657,7 +907,7 @@ mod tests {
         OpaqueProviderItem, ProtocolId, ProviderId, ProviderProvenance, ProviderScope,
         ReplayDomain, ReplayDomainId,
     };
-    use siumai_runtime::{ModelTarget, SuspensionReason};
+    use siumai_runtime::RunStopReport;
 
     use super::*;
 
@@ -670,42 +920,55 @@ mod tests {
         ProviderProvenance::from_scope(&scope, ModelId::new("test-model").unwrap()).unwrap()
     }
 
-    fn test_target() -> ModelTarget {
-        ModelTarget::new(
-            ProviderId::new("test").unwrap(),
-            ModelId::new("test-model").unwrap(),
+    fn minimum_sse_policy() -> GatewayPolicy {
+        GatewayPolicy::default().with_limits(
+            crate::GatewayLimits::new(
+                crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES,
+                crate::DEFAULT_UPSTREAM_BODY_LIMIT_BYTES,
+                crate::DEFAULT_JSON_RESPONSE_LIMIT_BYTES,
+                crate::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+            )
+            .unwrap(),
         )
     }
 
-    fn report_with_provider_deferred() -> RunReport {
-        let pending = OpaqueProviderItem::new(
-            test_provenance(),
-            "provider.deferred",
-            json!({ "secret": "pending-payload-never-export" }),
-        )
-        .unwrap();
-        let resolved = OpaqueProviderItem::new(
-            test_provenance(),
-            "provider.deferred",
-            json!({ "secret": "resolved-payload-never-export" }),
-        )
-        .unwrap();
-        let mut report = serde_json::to_value(RunReport::new(test_target(), Vec::new())).unwrap();
-        report["provider_deferred"] = json!({
-            "observations": [
-                {
-                    "correlation_id": "pending-correlation-never-export",
-                    "item": pending,
-                    "resolved": false,
-                },
-                {
-                    "correlation_id": "resolved-correlation-never-export",
-                    "item": resolved,
-                    "resolved": true,
-                },
-            ]
-        });
-        serde_json::from_value(report).unwrap()
+    fn usage_with_provider_details() -> Usage {
+        Usage::default()
+            .with_output_tokens(0_u64)
+            .with_no_cache_input_tokens(2_u64)
+            .with_provider_value("private_usage", "never-export-usage")
+    }
+
+    fn citation_with_provider_details() -> Citation {
+        Citation {
+            source_id: "source-1".into(),
+            title: Some("Reference".into()),
+            url: Some("https://example.test/reference".into()),
+            start: Some(1),
+            end: Some(4),
+            provider: [("private_citation".into(), json!("never-export-citation"))].into(),
+        }
+    }
+
+    fn assert_portable_usage(usage: &Value) {
+        assert!(usage["input_tokens"].is_null());
+        assert_eq!(usage["output_tokens"], 0);
+        assert_eq!(usage["no_cache_input_tokens"], 2);
+        assert!(usage.get("text_output_tokens").is_none());
+        assert!(usage.get("provider").is_none());
+    }
+
+    fn assert_portable_citation(citation: &Value) {
+        assert_eq!(
+            citation,
+            &json!({
+                "source_id": "source-1",
+                "title": "Reference",
+                "url": "https://example.test/reference",
+                "start": 1,
+                "end": 4,
+            }),
+        );
     }
 
     #[test]
@@ -741,6 +1004,229 @@ mod tests {
     }
 
     #[test]
+    fn model_and_run_usage_report_or_reject_provider_details() {
+        let report = GatewayPolicy::default();
+        let reject = GatewayPolicy::default().with_loss_policy(GatewayLossPolicy::Reject);
+        for (kind, expected_kind) in [
+            (siumai_core::UsageUpdateKind::Delta, "Delta"),
+            (siumai_core::UsageUpdateKind::Snapshot, "Snapshot"),
+        ] {
+            let model_event = || {
+                LanguageStreamEvent::Usage(UsageUpdate::new(kind, usage_with_provider_details()))
+            };
+            let event = GatewayEvent::from_language(model_event(), &report).unwrap();
+            assert_eq!(event.kind(), "model.usage");
+            assert_eq!(event.data()["usage"]["kind"], expected_kind);
+            assert_portable_usage(&event.data()["usage"]["usage"]);
+            assert_eq!(event.losses()[0].code(), "provider_usage_omitted");
+            assert!(matches!(
+                GatewayEvent::from_language(model_event(), &reject),
+                Err(GatewayProjectionError::LossRejected {
+                    code: "provider_usage_omitted",
+                    ..
+                })
+            ));
+        }
+
+        let run_event = || RunEvent::Usage {
+            step: 3,
+            usage: usage_with_provider_details(),
+        };
+        let event = GatewayEvent::from_run(run_event(), &report).unwrap();
+        assert_eq!(event.kind(), "run.usage");
+        assert_eq!(event.data()["step"], 3);
+        assert_portable_usage(&event.data()["usage"]);
+        assert_eq!(event.losses()[0].code(), "provider_usage_omitted");
+        assert!(matches!(
+            GatewayEvent::from_run(run_event(), &reject),
+            Err(GatewayProjectionError::LossRejected {
+                code: "provider_usage_omitted",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn model_citation_reports_or_rejects_provider_details() {
+        let model_event = || LanguageStreamEvent::Citation(citation_with_provider_details());
+        let event = GatewayEvent::from_language(model_event(), &GatewayPolicy::default()).unwrap();
+        assert_eq!(event.kind(), "model.citation");
+        assert_portable_citation(&event.data()["citation"]);
+        assert_eq!(event.losses()[0].code(), "provider_citation_omitted");
+        assert!(matches!(
+            GatewayEvent::from_language(
+                model_event(),
+                &GatewayPolicy::default().with_loss_policy(GatewayLossPolicy::Reject),
+            ),
+            Err(GatewayProjectionError::LossRejected {
+                code: "provider_citation_omitted",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn language_response_reports_or_rejects_provider_usage_and_citation_details() {
+        let response = LanguageResponse::completed(
+            vec![
+                ContentPart::text("Hello"),
+                ContentPart::Citation(citation_with_provider_details()),
+            ],
+            LanguageCompletionReason::Stop,
+            usage_with_provider_details(),
+        )
+        .unwrap();
+        let event =
+            GatewayEvent::from_language_response(response.clone(), &GatewayPolicy::default())
+                .unwrap();
+        let projected = &event.data()["response"];
+        assert_portable_usage(&projected["usage"]);
+        assert_portable_citation(&projected["content"][1]["Citation"]);
+        assert_eq!(
+            event
+                .losses()
+                .iter()
+                .map(GatewayLoss::code)
+                .collect::<Vec<_>>(),
+            ["provider_citation_omitted", "provider_usage_omitted"]
+        );
+
+        let reject = GatewayPolicy::default().with_loss_policy(GatewayLossPolicy::Reject);
+        assert!(matches!(
+            GatewayEvent::from_language_response(response, &reject),
+            Err(GatewayProjectionError::LossRejected {
+                code: "provider_citation_omitted",
+                ..
+            })
+        ));
+        let response = LanguageResponse::completed(
+            vec![ContentPart::text("Hello")],
+            LanguageCompletionReason::Stop,
+            usage_with_provider_details(),
+        )
+        .unwrap();
+        assert!(matches!(
+            GatewayEvent::from_language_response(response, &reject),
+            Err(GatewayProjectionError::LossRejected {
+                code: "provider_usage_omitted",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_report_omits_provider_usage_from_totals_and_steps() {
+        let response = LanguageResponse::completed(
+            vec![ContentPart::text("Hello")],
+            LanguageCompletionReason::Stop,
+            usage_with_provider_details(),
+        )
+        .unwrap();
+        let model = siumai_core::testing::MockLanguageModel::new().with_response(response);
+        let outcome = siumai_runtime::generate_text(model)
+            .prompt("Hello")
+            .await
+            .unwrap();
+        assert!(!outcome.report().total_usage().provider.is_empty());
+        let event = GatewayEvent::from_run_outcome(outcome, &GatewayPolicy::default()).unwrap();
+        let report = &event.data()["report"];
+        assert_portable_usage(&report["usage"]);
+        assert_portable_usage(&report["steps"][0]["response"]["usage"]);
+        assert_eq!(
+            event
+                .losses()
+                .iter()
+                .map(GatewayLoss::path)
+                .collect::<Vec<_>>(),
+            ["response.usage.provider", "report.usage.provider"]
+        );
+    }
+
+    #[test]
+    fn language_terminal_error_detail_redacts_by_default_and_bounds_public_text() {
+        let failed = |message| {
+            LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                error: siumai_core::Error::new(siumai_core::ErrorKind::Provider, message),
+                partial: None,
+            })
+        };
+        let cancelled = |reason| {
+            LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                reason,
+                partial: None,
+            })
+        };
+        let minimal = minimum_sse_policy();
+        let public = minimal
+            .clone()
+            .with_error_detail(GatewayErrorDetail::Public);
+        let upstream = siumai_core::PublicDiagnosticText::new("upstream diagnostic").unwrap();
+        let event = GatewayEvent::from_language(failed(upstream.clone()), &minimal).unwrap();
+        assert_eq!(event.data()["error"]["kind"], "Provider");
+        assert_eq!(event.data()["error"]["message"], "model generation failed");
+        let event =
+            GatewayEvent::from_language(cancelled("upstream reason".into()), &minimal).unwrap();
+        assert_eq!(event.data()["reason"], "model generation cancelled");
+        let event = GatewayEvent::from_language(failed(upstream), &public).unwrap();
+        assert_eq!(event.data()["error"]["message"], "upstream diagnostic");
+        let event =
+            GatewayEvent::from_language(cancelled("upstream reason".into()), &public).unwrap();
+        assert_eq!(event.data()["reason"], "upstream reason");
+
+        let oversized = "x".repeat(crate::MIN_SERVER_RESPONSE_LIMIT_BYTES + 1);
+        let diagnostic = siumai_core::PublicDiagnosticText::new(oversized.clone()).unwrap();
+        assert!(GatewayEvent::from_language(failed(diagnostic.clone()), &minimal).is_ok());
+        assert!(GatewayEvent::from_language(cancelled(oversized.clone()), &minimal).is_ok());
+        for event in [failed(diagnostic), cancelled(oversized)] {
+            assert!(matches!(
+                GatewayEvent::from_language(event, &public),
+                Err(GatewayProjectionError::ResponseLimit(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn from_run_enforces_complete_sse_frame_limit() {
+        let policy = minimum_sse_policy();
+        let limit = policy.limits().sse_event_bytes();
+        let text_delta = |bytes| RunEvent::TextDelta {
+            step: 0,
+            delta: "x".repeat(bytes),
+        };
+        let empty_event = GatewayEvent::from_run(text_delta(0), &policy).unwrap();
+        let overhead =
+            crate::json::bounded_sse_frame(Some(empty_event.kind()), &empty_event, limit)
+                .unwrap()
+                .len();
+        let exactly_full = GatewayEvent::from_run(text_delta(limit - overhead), &policy).unwrap();
+        assert_eq!(
+            crate::json::bounded_sse_frame(Some(exactly_full.kind()), &exactly_full, limit)
+                .unwrap()
+                .len(),
+            limit
+        );
+        for event in [
+            text_delta(limit - overhead + 1),
+            RunEvent::ToolProgress {
+                call_id: "call".into(),
+                tool_name: "lookup".into(),
+                payload: json!({"value": "x".repeat(limit)}),
+            },
+            RunEvent::OutputValidated {
+                attempt: 0,
+                value: json!({"value": "x".repeat(limit)}),
+            },
+        ] {
+            assert!(matches!(
+                GatewayEvent::from_run(event, &policy),
+                Err(GatewayProjectionError::ResponseLimit(
+                    JsonEncodingError::LimitExceeded { limit_bytes }
+                )) if limit_bytes == limit
+            ));
+        }
+    }
+
+    #[test]
     fn provider_deferred_stream_projection_exposes_only_pending_count() {
         let state = OpaqueProviderItem::new(
             test_provenance(),
@@ -769,28 +1255,18 @@ mod tests {
     }
 
     #[test]
-    fn run_report_provider_deferred_projection_exposes_only_counts() {
-        let event = GatewayEvent::from_run_terminal(
-            RunTerminal::Suspended {
-                reason: SuspensionReason::AwaitingProvider { pending: 1 },
-                report: Box::new(report_with_provider_deferred()),
+    fn awaiting_provider_settlement_exposes_only_the_count() {
+        let event = GatewayEvent::from_run(
+            RunEvent::Terminal {
+                status: RunStatus::Stopped,
+                reason: Some(Box::new(RunStopReason::AwaitingProvider { pending: 1 })),
             },
             &GatewayPolicy::default(),
         )
         .unwrap();
-        let serialized = serde_json::to_string(&event).unwrap();
-
-        assert_eq!(event.kind(), "run.suspended");
-        assert_eq!(event.losses()[0].code(), "provider_deferred_omitted");
+        assert!(event.is_terminal());
+        assert_eq!(event.kind(), "run.stopped");
         assert_eq!(event.data()["reason"]["AwaitingProvider"]["pending"], 1);
-        assert_eq!(
-            event.data()["report"]["provider_deferred"],
-            json!({ "total": 2, "resolved": 1, "pending": 1 })
-        );
-        assert!(!serialized.contains("pending-correlation-never-export"));
-        assert!(!serialized.contains("resolved-correlation-never-export"));
-        assert!(!serialized.contains("pending-payload-never-export"));
-        assert!(!serialized.contains("resolved-payload-never-export"));
     }
 
     #[test]
@@ -835,16 +1311,14 @@ mod tests {
             Usage::default().with_output_tokens(2_u64),
         )
         .unwrap();
-        let target = ModelTarget::new(
-            ProviderId::new("test").unwrap(),
-            ModelId::new("test-model").unwrap(),
-        );
-        let event = GatewayEvent::from_run_terminal(
-            RunTerminal::TimedOut {
-                kind: siumai_runtime::RunTimeoutKind::InterChunk,
-                partial: Some(partial),
-                report: Box::new(RunReport::new(target, Vec::new())),
-            },
+        let event = GatewayEvent::from_run_outcome(
+            RunOutcome::<String>::Stopped(RunStopReport {
+                reason: RunStopReason::TimedOut {
+                    kind: siumai_runtime::RunTimeoutKind::InterChunk,
+                    partial: Some(Box::new(partial)),
+                },
+                report: RunReport::default(),
+            }),
             &GatewayPolicy::default(),
         )
         .unwrap();
@@ -903,27 +1377,27 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn step_projection_preserves_assistant_history_omissions() {
-        let response = LanguageResponse::new(
-            LanguageTermination::Completed(LanguageCompletionReason::Refusal),
+    #[tokio::test]
+    async fn step_projection_preserves_assistant_history_omissions() {
+        let response = LanguageResponse::completed(
             vec![ContentPart::Refusal {
-                reason: Some("policy".to_string()),
+                reason: Some("policy".to_owned()),
             }],
+            LanguageCompletionReason::Refusal,
             Usage::default(),
         )
         .unwrap();
-        let record = StepRecord::new(
-            0,
-            ModelTarget::new(
-                ProviderId::new("test").unwrap(),
-                ModelId::new("test-model").unwrap(),
-            ),
-            response,
-            Vec::new(),
-        );
-
-        let (projection, losses) = project_step_record(&record, GatewayLossPolicy::Report).unwrap();
+        let model = siumai_core::testing::MockLanguageModel::new().with_response(response);
+        let outcome = siumai_runtime::generate_text(model)
+            .prompt("Hello")
+            .await
+            .unwrap();
+        let (projection, losses) = project_step_record(
+            &outcome.report().steps()[0],
+            GatewayLossPolicy::Report,
+            crate::DEFAULT_JSON_RESPONSE_LIMIT_BYTES,
+        )
+        .unwrap();
         assert!(losses.is_empty());
         assert_eq!(
             projection["assistant_history_omissions"][0]["kind"],
@@ -933,5 +1407,31 @@ mod tests {
             projection["assistant_history_omissions"][0]["content_index"],
             0
         );
+    }
+
+    #[test]
+    fn lifecycle_stream_events_reject_oversized_ids_against_sse_limit() {
+        let policy = GatewayPolicy::default().with_limits(
+            crate::GatewayLimits::new(
+                crate::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+                crate::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+                crate::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+                crate::MIN_SERVER_RESPONSE_LIMIT_BYTES,
+            )
+            .unwrap(),
+        );
+        let oversized = "x".repeat(crate::MIN_SERVER_RESPONSE_LIMIT_BYTES + 1);
+        for event in [
+            LanguageStreamEvent::Started {
+                id: Some(oversized.clone()),
+                model: None,
+            },
+            LanguageStreamEvent::TextStart { id: oversized },
+        ] {
+            assert!(matches!(
+                GatewayEvent::from_language(event, &policy),
+                Err(GatewayProjectionError::ResponseLimit(_))
+            ));
+        }
     }
 }

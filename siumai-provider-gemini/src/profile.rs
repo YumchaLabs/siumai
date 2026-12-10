@@ -12,8 +12,12 @@ use thiserror::Error;
 
 use crate::embedding::{GEMINI_EMBEDDING_001, GEMINI_EMBEDDING_2, GEMINI_EMBEDDING_API_MODE_ID};
 use crate::models::{
-    GEMINI_3_1_FLASH_IMAGE, GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH,
-    GEMINI_3_7_FLASH, GEMINI_3_8_FLASH, GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_NANO_BANANA_2_1,
+    GEMINI_2_0_FLASH, GEMINI_2_5_FLASH, GEMINI_2_5_FLASH_IMAGE, GEMINI_2_5_FLASH_LITE,
+    GEMINI_2_5_PRO, GEMINI_3_1_FLASH_IMAGE, GEMINI_3_1_FLASH_IMAGE_PREVIEW, GEMINI_3_1_FLASH_LITE,
+    GEMINI_3_1_FLASH_LITE_IMAGE, GEMINI_3_1_FLASH_LITE_PREVIEW, GEMINI_3_1_PRO_PREVIEW,
+    GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
+    GEMINI_3_FLASH_PREVIEW, GEMINI_3_PRO_IMAGE, GEMINI_3_PRO_IMAGE_PREVIEW, GEMINI_3_PRO_PREVIEW,
+    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_EMBEDDING_2_PREVIEW, GEMINI_NANO_BANANA_3,
     current_image_models, current_interactions_models,
 };
 use crate::multimodal_embedding::GEMINI_MULTIMODAL_EMBEDDING_API_MODE_ID;
@@ -21,7 +25,11 @@ use crate::speech::{
     GEMINI_2_5_FLASH_PREVIEW_TTS, GEMINI_2_5_PRO_PREVIEW_TTS, GEMINI_3_1_FLASH_TTS_PREVIEW,
     GEMINI_3_8_FLASH_LITE_TTS, GEMINI_3_8_FLASH_TTS, GEMINI_SPEECH_API_MODE_ID,
 };
-use crate::veo::{VEO_API_MODE_ID, VEO_PROTOCOL_ID};
+use crate::veo::{
+    VEO_2_0_GENERATE_001, VEO_3_0_FAST_GENERATE_001, VEO_3_0_GENERATE_001,
+    VEO_3_1_FAST_GENERATE_PREVIEW, VEO_3_1_GENERATE_PREVIEW, VEO_3_1_LITE_GENERATE_PREVIEW,
+    VEO_API_MODE_ID, VEO_PROTOCOL_ID,
+};
 
 pub const PROVIDER_ID: &str = "google";
 pub const PLATFORM_ID: &str = "gemini-api";
@@ -104,12 +112,19 @@ impl GeminiProfile {
             generate_content_protocol.clone(),
             generate_content_api_mode.clone(),
         );
+        let veo_support_scope = SupportScope::new(
+            provider.clone(),
+            platform.clone(),
+            ModelFamily::Video,
+            veo_protocol.clone(),
+            veo_api_mode.clone(),
+        );
         let verified_at = VerificationDate::new(
             Date::strptime("%Y-%m-%d", VERIFIED_ON)
                 .map_err(|_| GeminiProfileError::InvalidVerificationDate)?,
         );
         let refreshed_at = VerificationDate::new(
-            Date::new(2026, 12, 7)
+            Date::new(2026, 12, 10)
                 .ok()
                 .ok_or(GeminiProfileError::InvalidVerificationDate)?,
         );
@@ -135,8 +150,8 @@ impl GeminiProfile {
         ));
         let embedding_evidence = VerificationEvidence::new(
             OfficialSource::new(EMBEDDING_SOURCE)?,
-            verified_at,
-            ProtocolContractId::new("gemini-embed-content-v1-text-2026-08")?,
+            refreshed_at,
+            ProtocolContractId::new("gemini-embed-content-v1-text-2026-12")?,
         )
         .with_upstream(UpstreamLifecycle::new(
             Some(UpstreamMaturity::Stable),
@@ -163,7 +178,23 @@ impl GeminiProfile {
             Some(UpstreamSupportStatus::Legacy),
             Some("Generate Content API (Legacy)".to_string()),
         ));
+        let veo_evidence = VerificationEvidence::new(
+            OfficialSource::new(VEO_SOURCE)?,
+            refreshed_at,
+            ProtocolContractId::new("gemini-veo-predict-long-running-v1beta")?,
+        )
+        .with_upstream(UpstreamLifecycle::new(
+            Some(UpstreamMaturity::Preview),
+            Some(UpstreamSupportStatus::Retired),
+            Some("v1beta".to_string()),
+        ));
         let claims = vec![
+            VerifiedSupportClaim::new(
+                veo_support_scope.clone(),
+                VerifiedFidelity::Native,
+                ApiStability::Stable,
+                veo_evidence,
+            ),
             VerifiedSupportClaim::new(
                 language_scope.clone(),
                 VerifiedFidelity::Native,
@@ -204,16 +235,26 @@ impl GeminiProfile {
         let deprecation_evidence = VerificationEvidence::new(
             OfficialSource::new("https://ai.google.dev/gemini-api/docs/deprecations")?,
             refreshed_at,
-            ProtocolContractId::new("gemini-model-deprecations-2026-12-07")?,
+            ProtocolContractId::new("gemini-model-deprecations-2026-12-10")?,
         );
         for (model, replacement) in current_interactions_models()
             .into_iter()
-            .chain([GEMINI_3_8_FLASH, GEMINI_3_6_FLASH, GEMINI_3_5_FLASH_LITE])
+            .chain([
+                GEMINI_3_8_FLASH,
+                GEMINI_3_6_FLASH,
+                GEMINI_3_5_FLASH_LITE,
+                GEMINI_3_1_PRO_PREVIEW,
+                GEMINI_3_FLASH_PREVIEW,
+                GEMINI_2_5_FLASH_LITE,
+            ])
             .map(|model| (model, None))
             .chain([
                 (GEMINI_4_ARGON, Some(GEMINI_4_CARBON)),
                 (GEMINI_3_7_FLASH, Some(GEMINI_3_8_FLASH)),
                 (GEMINI_3_5_FLASH, Some(GEMINI_3_6_FLASH)),
+                (GEMINI_3_1_FLASH_LITE, Some(GEMINI_3_5_FLASH_LITE)),
+                (GEMINI_2_5_FLASH, Some(GEMINI_3_5_FLASH_LITE)),
+                (GEMINI_2_5_PRO, Some(GEMINI_3_8_FLASH)),
             ])
         {
             let (lifecycle, evidence) = if let Some(replacement) = replacement {
@@ -238,24 +279,81 @@ impl GeminiProfile {
                 image_evidence.clone(),
             )?);
         }
-        models.push(ModelProfile::new(
-            ModelId::new(GEMINI_3_1_FLASH_IMAGE)?,
-            image_support_scope,
-            [ModelOperation::GenerateImage],
-            deprecated(GEMINI_NANO_BANANA_2_1)?,
-            VerificationEvidence::new(
-                OfficialSource::new("https://ai.google.dev/gemini-api/docs/changelog#10-06-2026")?,
-                refreshed_at,
-                image_evidence.contract().clone(),
+        for (model, replacement) in [
+            (GEMINI_3_PRO_PREVIEW, GEMINI_3_1_PRO_PREVIEW),
+            (GEMINI_3_1_FLASH_LITE_PREVIEW, GEMINI_3_1_FLASH_LITE),
+            (GEMINI_2_0_FLASH, GEMINI_3_6_FLASH),
+        ] {
+            models.push(ModelProfile::new(
+                ModelId::new(model)?,
+                language_scope.clone(),
+                [ModelOperation::Generate, ModelOperation::Stream],
+                retired(Some(replacement))?,
+                deprecation_evidence.clone(),
+            )?);
+        }
+        for (model, lifecycle) in [
+            (GEMINI_3_1_FLASH_IMAGE, deprecated(GEMINI_NANO_BANANA_3)?),
+            (
+                GEMINI_2_5_FLASH_IMAGE,
+                deprecated(GEMINI_3_1_FLASH_LITE_IMAGE)?,
             ),
-        )?);
-        for model in [GEMINI_EMBEDDING_2, GEMINI_EMBEDDING_001] {
+            (
+                GEMINI_3_1_FLASH_IMAGE_PREVIEW,
+                retired(Some(GEMINI_NANO_BANANA_3))?,
+            ),
+            (
+                GEMINI_3_PRO_IMAGE_PREVIEW,
+                retired(Some(GEMINI_3_PRO_IMAGE))?,
+            ),
+        ] {
+            models.push(ModelProfile::new(
+                ModelId::new(model)?,
+                image_support_scope.clone(),
+                [ModelOperation::GenerateImage],
+                lifecycle,
+                deprecation_evidence.clone(),
+            )?);
+        }
+        for (model, lifecycle, evidence) in [
+            (
+                GEMINI_EMBEDDING_2,
+                ModelLifecycle::Active,
+                &embedding_evidence,
+            ),
+            (
+                GEMINI_EMBEDDING_001,
+                ModelLifecycle::Active,
+                &embedding_evidence,
+            ),
+            (
+                GEMINI_EMBEDDING_2_PREVIEW,
+                deprecated(GEMINI_EMBEDDING_2)?,
+                &deprecation_evidence,
+            ),
+        ] {
             models.push(ModelProfile::new(
                 ModelId::new(model)?,
                 embedding_support_scope.clone(),
                 [ModelOperation::Embed],
-                ModelLifecycle::Active,
-                embedding_evidence.clone(),
+                lifecycle,
+                evidence.clone(),
+            )?);
+        }
+        for model in [
+            VEO_3_1_GENERATE_PREVIEW,
+            VEO_3_1_FAST_GENERATE_PREVIEW,
+            VEO_3_1_LITE_GENERATE_PREVIEW,
+            VEO_3_0_GENERATE_001,
+            VEO_3_0_FAST_GENERATE_001,
+            VEO_2_0_GENERATE_001,
+        ] {
+            models.push(ModelProfile::new(
+                ModelId::new(model)?,
+                veo_support_scope.clone(),
+                [ModelOperation::SubmitVideo, ModelOperation::GetVideoStatus],
+                retired(None)?,
+                deprecation_evidence.clone(),
             )?);
         }
         for (model, replacement) in [
@@ -372,6 +470,16 @@ impl GeminiProfile {
         let veo_protocol = ProtocolId::new(VEO_PROTOCOL_ID)?;
         let veo_api_mode = ApiModeId::new(VEO_API_MODE_ID)?;
         let claims = vec![
+            GenericSupportClaim::new(
+                SupportScope::new(
+                    provider.clone(),
+                    platform.clone(),
+                    ModelFamily::Video,
+                    veo_protocol.clone(),
+                    veo_api_mode.clone(),
+                ),
+                ApiStability::Stable,
+            ),
             GenericSupportClaim::new(
                 SupportScope::new(
                     provider.clone(),
@@ -518,6 +626,12 @@ fn deprecated(replacement: &str) -> Result<ModelLifecycle, siumai_core::InvalidI
     })
 }
 
+fn retired(replacement: Option<&str>) -> Result<ModelLifecycle, siumai_core::InvalidId> {
+    Ok(ModelLifecycle::Retired {
+        replacement: replacement.map(ModelId::new).transpose()?,
+    })
+}
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum GeminiProfileError {
@@ -543,10 +657,11 @@ mod tests {
         ))
         .unwrap();
         let catalog = profile.provider_profile().catalog().unwrap();
-        let verified = Date::new(2026, 12, 7).ok().unwrap();
+        let verified = Date::new(2026, 12, 10).ok().unwrap();
         for model in current_interactions_models().into_iter().chain([
             GEMINI_3_8_FLASH,
-            GEMINI_NANO_BANANA_2_1,
+            crate::GEMINI_NANO_BANANA_2_1,
+            GEMINI_NANO_BANANA_3,
             GEMINI_3_8_FLASH_TTS,
             GEMINI_3_8_FLASH_LITE_TTS,
         ]) {
@@ -564,7 +679,8 @@ mod tests {
             (GEMINI_4_ARGON, GEMINI_4_CARBON, 1),
             (GEMINI_3_7_FLASH, GEMINI_3_8_FLASH, 1),
             (GEMINI_3_5_FLASH, GEMINI_3_6_FLASH, 2),
-            (GEMINI_3_1_FLASH_IMAGE, GEMINI_NANO_BANANA_2_1, 1),
+            (GEMINI_3_1_FLASH_LITE, GEMINI_3_5_FLASH_LITE, 1),
+            (GEMINI_3_1_FLASH_IMAGE, GEMINI_NANO_BANANA_3, 1),
             (GEMINI_3_1_FLASH_TTS_PREVIEW, GEMINI_3_8_FLASH_LITE_TTS, 1),
             (GEMINI_2_5_FLASH_PREVIEW_TTS, GEMINI_3_8_FLASH_LITE_TTS, 1),
             (GEMINI_2_5_PRO_PREVIEW_TTS, GEMINI_3_8_FLASH_TTS, 1),
@@ -581,6 +697,21 @@ mod tests {
                     VerificationDate::new(verified)
                 );
             }
+        }
+        for (model, replacement) in [
+            (GEMINI_3_PRO_PREVIEW, GEMINI_3_1_PRO_PREVIEW),
+            (GEMINI_3_1_FLASH_LITE_PREVIEW, GEMINI_3_1_FLASH_LITE),
+            (GEMINI_2_0_FLASH, GEMINI_3_6_FLASH),
+        ] {
+            let row = catalog
+                .iter()
+                .find(|row| row.model().as_str() == model)
+                .unwrap();
+            assert_eq!(row.lifecycle(), &retired(Some(replacement)).unwrap());
+            assert_eq!(
+                row.evidence().verified_at(),
+                VerificationDate::new(verified)
+            );
         }
     }
 }

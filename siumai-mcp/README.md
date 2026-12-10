@@ -1,81 +1,99 @@
 # `siumai-mcp`
 
-`siumai-mcp` provides lifecycle-safe Model Context Protocol client and tool bindings for Siumai.
-It bounds discovery and messages, keeps remote annotations non-authoritative, and preserves
-explicit host approval, concurrency, and recovery policy.
+`siumai-mcp` connects to Model Context Protocol servers over stdio or Streamable HTTP. A
+`McpSession` manages the connection and exposes server information, tools, resources, and prompts.
+Hosts control tool approval, effect, concurrency, and recovery policy.
 
 ## Quickstart
 
-Use `stdio_trusted` when you trust the local command and want its tools to run without per-call
-approval. Pass the discovered tools directly to `generate_text` or `Agent::builder`.
+`McpSession::connect_stdio` requires host approval for tools by default. To run a specific trusted
+tool without prompting, set a policy for its remote name before connecting.
 
 ```rust,no_run
-use siumai_mcp::McpClient;
+use siumai_mcp::{McpSession, McpSessionConfig, McpToolPolicy};
 use siumai_runtime::{ModelSource, generate_text};
 
 async fn lookup(model: impl ModelSource) -> Result<String, Box<dyn std::error::Error>> {
-    let tools = McpClient::stdio_trusted("my-mcp-server", ["--stdio"])
-        .await?
-        .into_tools()
+    let config = McpSessionConfig::default()
+        .with_tool_policy("lookup", McpToolPolicy::trusted_auto_approved())?;
+    let session = McpSession::connect_stdio_with_config("my-mcp-server", ["--stdio"], config)
         .await?;
-    let result = generate_text(model).prompt("Look up the Rust entry.").tools(tools).await?;
-    Ok(result.text)
+    let tools = session.discover_tools().await?.into_tool_set();
+    let outcome = generate_text(model)
+        .prompt("Look up the Rust entry.")
+        .tool_set(tools)
+        .await?;
+    Ok(outcome.into_completed()?.text().to_owned())
 }
 ```
 
-`stdio`, `http`, and `http_with_bearer` require host approval for tools by default. Both HTTP
-shortcuts require HTTPS. For a trusted server on a literal loopback address, use `from_http`
-with `McpClientConfig::trusted_local()` to allow plain HTTP and opt into tool auto-approval.
+A catalog exposes tool definitions and a fingerprint. `into_tool_set()` is the runtime projection.
+Bindings keep the session alive and can be reused across runs. Rediscover tools after a
+`notifications/tools/list_changed` notification invalidates the catalog. `close()` closes all
+handles and waits for cleanup. Dropping the last handle starts asynchronous cleanup.
 
-Use `client.tools().await?` to keep a client handle for rediscovery or explicit shutdown.
-Use `tool_set` or `into_tool_set` with the runtime's `.tool_set(...)` builder. Nonempty tool
-collections keep the shared session alive through their bindings. A `tools/list_changed`
-notification invalidates the active catalog, so rediscover live tools before running them again.
+Use `server_info()` and `capabilities()` to inspect the handshake. Use `list_resources()`,
+`list_resource_templates()`, `read_resource()`, `list_prompts()`, and `get_prompt()` to access
+bounded native MCP results. The `protocol` module exposes the corresponding rmcp types.
+`McpSessionConfig::with_roots` configures Roots on peers that support the legacy capability.
+`with_elicitation_handler` lets a host handle form and URL elicitations, with one active callback
+per session and a deadline for each callback.
 
 ## Streamable HTTP routing
 
-Streamable HTTP MCP uses `HttpTransportRoute::SystemProxy` by default and delegates ambient proxy
-selection to `reqwest`. A host may instead select `HttpTransportRoute::Direct` to ignore ambient
-proxies, or configure one explicit trusted CONNECT route. Route construction validates
-configuration only and performs no network I/O:
+`McpHttpConfig` combines origin credentials, endpoint policy, transport route, session limits, tool
+policy, and deadlines. HTTPS is the default. A host can explicitly allow plain HTTP for a literal
+loopback address with `McpHttpEndpointPolicy::AllowHttpLoopback`.
 
-```rust
-use siumai_mcp::{HttpTransportRoute, McpClientConfig, ProxyEndpoint};
+```rust,no_run
+use std::time::Duration;
+use siumai_mcp::{HttpTransportRoute, McpHttpConfig, McpLimits, McpSession};
 
-let route = HttpTransportRoute::trusted_connect(
-    ProxyEndpoint::https("https://proxy.example.com")?,
-);
-let config = McpClientConfig::default().with_http_transport_route(route);
-
-let _ = config;
-# Ok::<(), Box<dyn std::error::Error>>(())
+async fn connect(token: String) -> Result<McpSession, siumai_mcp::McpError> {
+    let config = McpHttpConfig::new("https://mcp.example.com/mcp")
+        .with_bearer_token(token)?
+        .with_route(HttpTransportRoute::Direct)
+        .with_limits(McpLimits::default().with_max_resources(64)?)
+        .with_connect_timeout(Duration::from_secs(5))?
+        .with_discovery_timeout(Duration::from_secs(10))?
+        .with_call_timeout(Duration::from_secs(30))?;
+    McpSession::connect_http(config).await
+}
 ```
 
-Pass the configuration to `McpClient::from_http` only when the host is ready to connect. The same
-route is applied to POST, GET/SSE, and DELETE/session-close requests. Stdio MCP ignores the route.
+Use `with_header` for origin API keys or an explicit `Authorization` scheme. The builder validates
+header names and values, reserves transport headers, and keeps credential values out of default
+diagnostics. Configure one `Authorization` value, either through a bearer token or a header.
 
-The route changes network reachability only. MCP retains its own endpoint policy, origin bearer
-authentication, message limits, session lifecycle, and never-replay behavior. It does not accept
-provider HTTP settings, provider credentials, provider authentication, or provider retry policy.
+The selected route applies to POST, GET/SSE, and DELETE. `SystemProxy` delegates ambient proxy
+selection to `reqwest`, and `Direct` bypasses ambient proxies. `TrustedConnect` validates the proxy
+and trusts it for destination resolution. Proxy Basic credentials are sent during CONNECT with a
+TLS proxy, and origin credentials are sent inside the tunnel. Rotate credentials by connecting a
+new session.
 
-## Trust and credentials
+## Deadlines and tool outcomes
 
-`SystemProxy` delegates ambient proxy selection to `reqwest`. Direct mode validates the MCP origin
-DNS answers and connected peer locally. Trusted CONNECT mode instead validates the proxy endpoint
-and peer, then trusts that proxy for destination DNS/peer selection. The logical MCP URL, inner TLS
-hostname and certificate, origin authentication, bounds, and session lifecycle remain authoritative.
+Connection, discovery, and call deadlines default to 15, 15, and 60 seconds. One discovery deadline
+covers all pages. Supply `CallOptions` through `with_connect_options` or a session operation's
+`*_with_options` method to apply cancellation or an earlier deadline. Tool bindings inherit the
+runtime invocation's cancellation token. Interrupting a submitted request shuts down the shared
+session, which also terminates and reaps an attached stdio process.
 
-An optional `ProxyBasicCredential` is bounded, header-safe, and sent only during CONNECT to the
-proxy audience. MCP-origin bearer authentication is sent only inside the tunnel. The proxy
-credential is an immutable configuration snapshot; rotate it by rebuilding `McpClientConfig` and
-connecting a new `McpClient`.
+Discovered schemas are compiled locally under size, depth, and node limits. The schema compiler
+accepts bounded, acyclic local JSON Pointer references. The runtime validates tool arguments before
+host approval and dispatch. Remote annotations remain descriptive.
 
-## Deliberate limits
+- A local argument error, policy denial, or interruption before transport submission leaves the
+  tool undispatched.
+- A JSON-RPC error or `isError` result produces a sanitized, non-retryable tool outcome.
+- Losing the result after submission produces `EffectCertainty::Indeterminate` when the effect
+  cannot be established. The transport never replays the call.
 
-The implemented claim is bounded CONNECT routing for public HTTPS MCP origins alongside default
-`SystemProxy` and strict `Direct` routing. It is not certification for a named enterprise proxy
-product. Environment proxy selection belongs to `SystemProxy`; the explicit CONNECT route does not
-provide SOCKS, PAC, opaque or bearer/Negotiate/NTLM/Kerberos proxy authentication, URL-userinfo
-credentials, raw client/custom-fetch injection, custom proxy CA or mTLS configuration, WebSocket
-proxying, stdio proxying, or arbitrary-URL routing. A public proxy must use HTTPS. An explicitly
-granted local cleartext proxy must be unauthenticated.
+Progress notifications with a matching request token become `RunEvent::ToolProgress` on the
+runtime stream. Use `subscribe_progress()` for a bounded session-level feed.
+
+## Migrating from 0.11
+
+Replace `McpClient` with `McpSession` and configure stdio through `McpSessionConfig`. For HTTP,
+build `McpHttpConfig` and call `McpSession::connect_http`. Replace the old tool export methods with
+`session.discover_tools().await?.into_tool_set()` and pass the result to `.tool_set(...)`.

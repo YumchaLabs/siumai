@@ -7,11 +7,12 @@ use crate::internal::compat_delegate::{
     branded_credential, delegate_language_model, resolve_replay_domain,
     with_chat_and_responses_defaults,
 };
-use crate::internal::support::{native_claim, verification_date};
+use crate::internal::support::{media_scope, native_claim};
 use crate::openai_compatible::{
     CredentialSourceError, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
     OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider,
 };
+use siumai_compat_core::support::verification_date;
 use siumai_core::{
     ApiModeId, ApiStability, GenericSupportClaim, ImageModelProvider, InvalidId,
     LanguageModelProvider, Model, ModelCatalog, ModelFamily, ModelId, ModelLookupError,
@@ -20,7 +21,7 @@ use siumai_core::{
     ProviderProfile, ProviderRegistration, ProviderRegistrationError, ProviderScope,
     ProviderSupportManifest, ReplayDomain, SupportManifestError, SupportScope,
     TypedProviderOptions, VerificationEvidence, VerifiedFidelity, VerifiedNativeSupportClaim,
-    VerifiedSupportClaim,
+    VerifiedSupportClaim, VideoModelProvider,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
@@ -34,7 +35,7 @@ use crate::volcengine::language::{
 };
 use crate::volcengine::native::{ArkNativeRuntime, SharedArkNativeRuntime};
 use crate::volcengine::options::{ArkChatOptions, ArkResponsesOptions};
-use crate::volcengine::video::ArkVideoTasks;
+use crate::volcengine::video::{ArkVideoModel, ArkVideoTasks};
 
 const OFFICIAL_ORIGIN: &str = "https://ark.cn-beijing.volces.com";
 const OFFICIAL_REPLAY_DOMAIN: &str = "volcengine-ark-cn-beijing";
@@ -72,6 +73,7 @@ pub struct VolcengineProvider {
     language: OpenAiCompatibleProvider,
     native: SharedArkNativeRuntime,
     image_scope: Arc<ProviderScope>,
+    video_scope: Arc<ProviderScope>,
     image_defaults: ArkImageOptions,
     chat_registration: ProviderRegistration,
     responses_registration: ProviderRegistration,
@@ -81,7 +83,7 @@ pub struct VolcengineProvider {
 impl VolcengineProvider {
     /// Construct the default provider using `ARK_API_KEY`.
     pub fn from_env() -> Result<Self, VolcengineConfigError> {
-        let key = crate::internal::env::nonblank("ARK_API_KEY")
+        let key = siumai_compat_core::env::nonblank("ARK_API_KEY")
             .ok_or(VolcengineConfigError::MissingApiKey)?;
         Self::from_api_key(key)
     }
@@ -142,6 +144,11 @@ impl VolcengineProvider {
         ArkVideoTasks::new(self.native.clone())
     }
 
+    /// Acquire a portable ARK video model.
+    pub fn video_model(&self, model: ModelId) -> Result<ArkVideoModel, ModelLookupError> {
+        VideoModelProvider::video_model(self, model)
+    }
+
     /// Registration for the recommended Responses mode.
     pub fn registration(&self) -> ProviderRegistration {
         self.responses_registration.clone()
@@ -195,6 +202,18 @@ impl ImageModelProvider for VolcengineProvider {
 
     fn image_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         Ok(self.create_image_model(model))
+    }
+}
+
+impl VideoModelProvider for VolcengineProvider {
+    type Model = ArkVideoModel;
+
+    fn video_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        Ok(ArkVideoModel::new(
+            self.native.clone(),
+            self.video_scope.clone(),
+            model,
+        ))
     }
 }
 
@@ -305,6 +324,14 @@ impl VolcengineProviderBuilder {
         let auth = self.credential.0.into_auth();
         let profile = profile(endpoint.clone(), replay_domain.clone(), verified_endpoint)?;
         let image_scope = Arc::new(image_provider_scope(replay_domain.clone())?);
+        let video_scope = Arc::new(media_scope(
+            (PROVIDER_ID, PLATFORM_ID),
+            &endpoint,
+            replay_domain,
+            verified_endpoint,
+            "ark-video",
+            "video-tasks",
+        )?);
         let image_profile = image_support_profile(verified_endpoint)?;
         let native_claims = if verified_endpoint {
             native_media_claims()?
@@ -332,7 +359,7 @@ impl VolcengineProviderBuilder {
 
         let language = builder.build()?;
         let native = Arc::new(ArkNativeRuntime::new(instance_id, transport));
-        let image_registration = ProviderRegistration::from_image(
+        let media_registration = ProviderRegistration::from_image(
             image_scope.clone(),
             Arc::new({
                 let native = native.clone();
@@ -347,19 +374,34 @@ impl VolcengineProviderBuilder {
                     )))
                 }
             }),
-        );
+        )
+        .bind_video(
+            video_scope.clone(),
+            Arc::new({
+                let native = native.clone();
+                let video_scope = video_scope.clone();
+                move |model| {
+                    Ok(Arc::new(ArkVideoModel::new(
+                        native.clone(),
+                        video_scope.clone(),
+                        model,
+                    )))
+                }
+            }),
+        )?;
         let chat_registration = language
             .chat_completions_registration()
             .ok_or(VolcengineConfigError::MissingChatMode)?
-            .merge(image_registration.clone())?;
+            .merge(media_registration.clone())?;
         let responses_registration = language
             .responses_registration()
             .ok_or(VolcengineConfigError::MissingResponsesMode)?
-            .merge(image_registration)?;
+            .merge(media_registration)?;
         Ok(VolcengineProvider {
             language,
             native,
             image_scope,
+            video_scope,
             image_defaults: self.image_defaults,
             chat_registration,
             responses_registration,

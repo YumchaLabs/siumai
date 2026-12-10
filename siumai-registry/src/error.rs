@@ -35,3 +35,29 @@ pub enum RegistryResolveError {
         source: Box<ModelLookupError>,
     },
 }
+
+impl From<RegistryBuildError> for siumai_core::Error {
+    fn from(error: RegistryBuildError) -> Self {
+        siumai_core::Error::configuration("invalid registry configuration").with_source(error)
+    }
+}
+
+impl From<RegistryResolveError> for siumai_core::Error {
+    fn from(error: RegistryResolveError) -> Self {
+        let kind = match &error {
+            RegistryResolveError::InvalidReference(_) => siumai_core::ErrorKind::InvalidInput,
+            RegistryResolveError::UnknownRoute { .. } => siumai_core::ErrorKind::Configuration,
+            RegistryResolveError::Model { source, .. } => match source.as_ref() {
+                ModelLookupError::UnsupportedFamily { .. } => siumai_core::ErrorKind::Unsupported,
+                ModelLookupError::InvalidModelId(_)
+                | ModelLookupError::InvalidModelReference { .. } => {
+                    siumai_core::ErrorKind::InvalidInput
+                }
+                ModelLookupError::Construction { source } => source.kind(),
+                ModelLookupError::IdentityMismatch { .. } => siumai_core::ErrorKind::Configuration,
+                _ => siumai_core::ErrorKind::Configuration,
+            },
+        };
+        siumai_core::Error::new(kind, "failed to resolve model from registry").with_source(error)
+    }
+}

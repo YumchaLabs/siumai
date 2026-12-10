@@ -10,10 +10,11 @@ use siumai_transport::{
     ProviderTransport, ReplaySafety, RequestBuildError, RequestPlan, TransportResponse,
 };
 
-use crate::internal::http::decode_json;
-use crate::internal::media::{
-    accept_headers, execute, extended_status_error_kind, is_https_without_credentials, post_json,
-    response_request_id, status_response_error, validate_text,
+use crate::internal::media::{is_https_without_credentials, validate_text};
+use siumai_compat_core::http::decode_json;
+use siumai_compat_core::media::{
+    accept_headers, execute, extended_status_error_kind, post_json, response_request_id,
+    status_response_error,
 };
 
 const TRANSCRIPTIONS_TARGET: &str = "audio/transcriptions";
@@ -327,40 +328,41 @@ fn request_build_error(source: RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use mockito::Matcher;
     use siumai_core::{ReplayDomain, ReplayDomainId, UsageValue};
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::groq::{GroqCredential, GroqProvider, models};
 
     #[tokio::test]
     async fn translates_provider_fetched_audio_with_unknown_usage() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = server
-            .mock("POST", "/openai/v1/audio/translations")
-            .match_body(Matcher::Json(serde_json::json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/audio/translations"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(body_json(serde_json::json!({
                 "url": "https://cdn.example.com/audio.wav",
                 "model": models::transcription::WHISPER_LARGE_V3,
                 "response_format": "verbose_json",
                 "prompt": "product names"
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_header("x-request-id", "request-translation")
-            .with_body(
-                serde_json::json!({
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-request-id", "request-translation")
+                    .set_body_json(serde_json::json!({
                     "text": "translated text",
                     "language": "english",
                     "duration": 1.25
-                })
-                .to_string(),
+                    })),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = GroqProvider::builder(GroqCredential::unauthenticated())
             .with_endpoint(
-                EndpointConfig::local_explicit(format!("{}/openai/v1", server.url())).unwrap(),
+                EndpointConfig::local_explicit(format!("{}/openai/v1", server.uri())).unwrap(),
             )
             .with_replay_domain(ReplayDomain::custom(
                 ReplayDomainId::new("test-groq-audio").unwrap(),
@@ -380,7 +382,7 @@ mod tests {
             .await
             .unwrap();
 
-        mock.assert_async().await;
+        server.verify().await;
         assert_eq!(response.text, "translated text");
         assert_eq!(
             response.metadata.request_id.as_deref(),

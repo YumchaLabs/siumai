@@ -13,7 +13,7 @@ use super::{
     ApprovalPolicy, EffectCertainty, ToolArgumentError, ToolBinding, ToolEffect,
     ToolExecutionError, ToolSetBuildError, ToolSetBuilder,
 };
-use crate::{IntoTool, PrepareStepFn, PrepareStepResult};
+use crate::IntoTool;
 
 const MAX_DEFERRED_TOOLS: usize = 512;
 const MAX_ACTIVE_DEFERRED: usize = 64;
@@ -274,11 +274,7 @@ pub(crate) struct PreparedToolSearch<'a> {
 }
 
 impl PreparedToolSearch<'_> {
-    pub(crate) fn install(
-        self,
-        tools: &mut ToolSetBuilder,
-        user_hook: Option<PrepareStepFn>,
-    ) -> Result<PrepareStepFn, Error> {
+    pub(crate) fn install(self, tools: &mut ToolSetBuilder) -> Result<ToolVisibility, Error> {
         let mut catalog = Vec::with_capacity(self.bindings.len());
         for (deferred, binding) in self.bindings {
             catalog.push(SearchEntry::new(deferred, binding.spec()));
@@ -313,20 +309,31 @@ impl PreparedToolSearch<'_> {
         .with_approval_policy(ApprovalPolicy::NotRequired);
         tools.insert(search).map_err(catalog_error)?;
 
-        let eager = self.eager;
-        Ok(Arc::new(move |context| {
-            let mut overrides = user_hook
-                .as_ref()
-                .map_or_else(PrepareStepResult::new, |hook| hook(context));
-            let activated = activated.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(names) = &mut overrides.active_tools {
-                names.retain(|name| eager.contains(name) || activated.contains(name));
-            } else {
-                overrides.active_tools =
-                    Some(eager.iter().chain(activated.iter()).cloned().collect());
+        Ok(ToolVisibility {
+            eager: self.eager,
+            activated,
+        })
+    }
+}
+
+pub(crate) struct ToolVisibility {
+    eager: BTreeSet<String>,
+    activated: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl ToolVisibility {
+    pub(crate) fn restrict(&self, names: Option<Vec<String>>) -> Vec<String> {
+        let active = self
+            .activated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match names {
+            Some(mut names) => {
+                names.retain(|name| self.eager.contains(name) || active.contains(name));
+                names
             }
-            overrides
-        }))
+            None => self.eager.iter().chain(active.iter()).cloned().collect(),
+        }
     }
 }
 

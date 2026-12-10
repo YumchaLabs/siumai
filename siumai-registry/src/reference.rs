@@ -1,8 +1,46 @@
 use std::fmt;
 use std::str::FromStr;
 
-use siumai_core::{ModelId, RouteId};
+use siumai_core::{InvalidId, ModelId, RouteId};
 use thiserror::Error;
+
+/// Conversion into a validated [`ModelReference`] for Registry lookup.
+///
+/// Accepts both already-parsed [`ModelReference`] values and `&str` / `String`
+/// references in `route:model` format.
+pub trait TryIntoModelReference {
+    fn try_into_model_reference(self) -> Result<ModelReference, ModelReferenceError>;
+}
+
+impl TryIntoModelReference for ModelReference {
+    fn try_into_model_reference(self) -> Result<ModelReference, ModelReferenceError> {
+        Ok(self)
+    }
+}
+
+impl TryIntoModelReference for &ModelReference {
+    fn try_into_model_reference(self) -> Result<ModelReference, ModelReferenceError> {
+        Ok(self.clone())
+    }
+}
+
+impl TryIntoModelReference for &str {
+    fn try_into_model_reference(self) -> Result<ModelReference, ModelReferenceError> {
+        ModelReference::parse(self)
+    }
+}
+
+impl TryIntoModelReference for String {
+    fn try_into_model_reference(self) -> Result<ModelReference, ModelReferenceError> {
+        ModelReference::parse(self)
+    }
+}
+
+impl TryIntoModelReference for &String {
+    fn try_into_model_reference(self) -> Result<ModelReference, ModelReferenceError> {
+        ModelReference::parse(self)
+    }
+}
 
 /// A parsed `route:model` reference.
 ///
@@ -49,10 +87,8 @@ impl FromStr for ModelReference {
         let (route, model) = value
             .split_once(':')
             .ok_or(ModelReferenceError::MissingSeparator)?;
-        let route = RouteId::new(route)
-            .map_err(|error| ModelReferenceError::InvalidRoute(error.to_string()))?;
-        let model = ModelId::new(model)
-            .map_err(|error| ModelReferenceError::InvalidModel(error.to_string()))?;
+        let route = RouteId::new(route).map_err(ModelReferenceError::InvalidRoute)?;
+        let model = ModelId::new(model).map_err(ModelReferenceError::InvalidModel)?;
         Ok(Self::new(route, model))
     }
 }
@@ -62,9 +98,9 @@ pub enum ModelReferenceError {
     #[error("model reference must use the `route:model` form")]
     MissingSeparator,
     #[error("invalid route in model reference: {0}")]
-    InvalidRoute(String),
+    InvalidRoute(#[source] InvalidId),
     #[error("invalid model ID in model reference: {0}")]
-    InvalidModel(String),
+    InvalidModel(#[source] InvalidId),
 }
 
 #[cfg(test)]

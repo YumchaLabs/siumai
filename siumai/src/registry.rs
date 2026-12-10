@@ -5,6 +5,7 @@ use std::fmt;
 pub use siumai_registry::{
     ModelReference, ModelReferenceError, ProviderRegistration, Registry, RegistryBuildError,
     RegistryBuilder, RegistryModelContext, RegistryResolveError, RegistrySnapshot, RouteId,
+    TryIntoModelReference,
 };
 
 /// A configured provider that exposes one recommended Registry registration.
@@ -127,9 +128,15 @@ impl_direct_registration!("siliconflow", siumai_providers_compat::SiliconFlowPro
 impl_direct_registration!("nvidia", siumai_providers_compat::NvidiaProvider);
 impl_direct_registration!("lmstudio", siumai_providers_compat::LmStudioProvider);
 impl_direct_registration!("vllm", siumai_providers_compat::VllmProvider);
-impl_direct_registration!("cohere", siumai_providers_compat::CohereProvider);
-impl_direct_registration!("elevenlabs", siumai_providers_compat::ElevenLabsProvider);
-impl_direct_registration!("deepgram", siumai_providers_compat::DeepgramProvider);
+impl_direct_registration!("cohere", siumai_provider_cohere::CohereProvider);
+impl_direct_registration!(
+    "elevenlabs",
+    siumai_provider_audio::elevenlabs::ElevenLabsProvider
+);
+impl_direct_registration!(
+    "deepgram",
+    siumai_provider_audio::deepgram::DeepgramProvider
+);
 impl_direct_registration!("deepseek", siumai_providers_compat::DeepSeekProvider);
 impl_direct_registration!("minimax", siumai_providers_compat::MinimaxProvider);
 impl_direct_registration!("moonshotai", siumai_providers_compat::MoonshotProvider);

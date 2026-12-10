@@ -47,13 +47,13 @@ the shared dialect is accurate, and an explicit custom-compatible configuration 
 
 ## Tests and local checks
 
-Run Cargo commands serially and reuse the workspace target directory. Start with the smallest
-meaningful package lane:
+Run one Cargo invocation at a time and reuse the workspace target directory (using Cargo's default
+multi-core build jobs). Start with the smallest meaningful package lane:
 
 ```text
 cargo fmt --all -- --check
-cargo nextest run -p <package> --all-features -j 1
-cargo clippy -p <package> --all-targets --all-features -j 1 -- -D warnings
+cargo nextest run -p <package> --all-features
+cargo clippy -p <package> --all-targets --all-features -- -D warnings
 ```
 
 For repository-level checks:

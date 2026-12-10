@@ -9,7 +9,7 @@ use siumai::core::{ProviderInstanceId, ProviderScope, RouteId};
 use siumai::{
     CallOptions, ContentPart, EmbeddingLimits, EmbeddingModel, EmbeddingModelProvider,
     EmbeddingRequest, EmbeddingResponse, Error, ImageArtifact, ImageLimits, ImageModel,
-    ImageModelProvider, ImageRequest, ImageResponse, LanguageCallError, LanguageCompletionReason,
+    ImageModelProvider, ImageRequest, ImageResponse, LanguageCompletionReason,
     LanguageModel, LanguageModelProvider, LanguageRequest, LanguageResponse, LanguageStream,
     LanguageStreamEvent, MediaData, Message, Model, ModelDescriptor, ModelFamily, ModelId,
     ModelLookupError, Provider, ProviderId, RerankCandidate, RerankLimits, RerankModel,
@@ -121,7 +121,7 @@ impl LanguageModel for FakeModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.calls.language_generate.fetch_add(1, Ordering::SeqCst);
         Ok(language_response(&request, &options))
     }
@@ -721,7 +721,7 @@ async fn direct_client_and_registry_model_share_the_root_language_seam_and_exact
     use siumai::core::ProviderRegistration;
     use siumai::registry::Registry;
 
-    async fn invoke<M>(model: &M) -> Result<LanguageResponse, LanguageCallError>
+    async fn invoke<M>(model: &M) -> Result<LanguageResponse, Error>
     where
         M: LanguageModel + ?Sized,
     {

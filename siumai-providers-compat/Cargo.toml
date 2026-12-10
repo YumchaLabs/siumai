@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Compatible execution engines, provider presets, and focused provider integrations for Siumai"
+description = "Compatible provider presets and focused vendor integrations for Siumai"
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/siumai-providers-compat"
@@ -18,16 +18,12 @@ all-features = true
 [features]
 default = []
 openai-compatible = [
+    "dep:siumai-compat-core", "siumai-compat-core/openai-compatible",
     "dep:siumai-core", "dep:siumai-protocol-openai", "siumai-protocol-openai/openai-responses",
-    "dep:siumai-transport", "dep:async-trait", "dep:serde", "dep:serde_json", "dep:http", "dep:tokio",
-    "dep:futures-util", "dep:async-stream", "dep:tokio-util", "dep:thiserror", "dep:secrecy",
-    "dep:rand", "dep:url",
+    "dep:siumai-transport", "dep:async-trait", "dep:serde", "dep:serde_json", "dep:http",
+    "dep:thiserror", "dep:secrecy", "dep:url",
 ]
-anthropic-compatible = [
-    "dep:siumai-core", "dep:siumai-protocol-anthropic", "dep:siumai-transport", "dep:async-trait",
-    "dep:async-stream", "dep:futures-util", "dep:http", "dep:secrecy", "dep:serde", "dep:serde_json",
-    "dep:thiserror",
-]
+anthropic-compatible = ["dep:siumai-compat-core", "siumai-compat-core/anthropic-compatible"]
 ollama = ["openai-compatible"]
 openrouter = ["openai-compatible", "dep:jiff"]
 azure-openai = ["openai-compatible", "dep:base64", "dep:bytes", "dep:jiff"]
@@ -41,57 +37,41 @@ siliconflow = ["openai-compatible"]
 nvidia = ["openai-compatible"]
 lmstudio = ["openai-compatible"]
 vllm = ["openai-compatible"]
-deepseek = ["openai-compatible", "anthropic-compatible", "dep:jiff"]
-groq = ["openai-compatible", "dep:jiff"]
-xai = ["openai-compatible", "dep:base64", "dep:bytes", "dep:jiff"]
-alibaba = ["openai-compatible", "anthropic-compatible", "dep:jiff"]
-moonshotai = ["openai-compatible", "dep:jiff"]
-volcengine = ["openai-compatible", "dep:base64", "dep:bytes", "dep:jiff"]
-minimax = ["openai-compatible", "anthropic-compatible", "dep:base64", "dep:jiff"]
-cohere = [
-    "dep:siumai-core", "dep:siumai-transport", "dep:async-stream", "dep:async-trait", "dep:bytes",
-    "dep:jiff", "dep:futures-util", "dep:http", "dep:secrecy", "dep:serde", "dep:serde_json",
-    "dep:thiserror", "dep:tokio", "dep:tokio-util",
-]
-deepgram = [
-    "dep:siumai-core", "dep:siumai-transport", "dep:async-trait", "dep:jiff", "dep:http",
-    "dep:secrecy", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:url",
-]
-elevenlabs = [
-    "dep:siumai-core", "dep:siumai-transport", "dep:async-trait", "dep:jiff", "dep:http",
-    "dep:secrecy", "dep:serde", "dep:serde_json", "dep:thiserror",
-]
+deepseek = ["openai-compatible", "anthropic-compatible", "dep:siumai-protocol-anthropic", "siumai-compat-core/support", "dep:jiff"]
+groq = ["openai-compatible", "siumai-compat-core/support", "dep:jiff"]
+xai = ["openai-compatible", "siumai-compat-core/support", "dep:base64", "dep:bytes", "dep:jiff"]
+alibaba = ["openai-compatible", "anthropic-compatible", "dep:siumai-protocol-anthropic", "siumai-compat-core/support", "dep:jiff"]
+moonshotai = ["openai-compatible", "siumai-compat-core/support", "dep:jiff"]
+volcengine = ["openai-compatible", "siumai-compat-core/support", "dep:base64", "dep:bytes", "dep:jiff"]
+minimax = ["openai-compatible", "anthropic-compatible", "dep:siumai-protocol-anthropic", "siumai-compat-core/support", "dep:base64", "dep:jiff"]
 all-compat = [
     "openai-compatible", "anthropic-compatible",
     "ollama", "openrouter", "azure-openai", "mistral", "together", "fireworks", "perplexity", "cerebras",
     "deepinfra", "siliconflow", "nvidia", "lmstudio", "vllm",
-    "deepseek", "groq", "xai", "alibaba", "moonshotai", "volcengine", "minimax", "cohere", "deepgram", "elevenlabs",
+    "deepseek", "groq", "xai", "alibaba", "moonshotai", "volcengine", "minimax",
 ]
 
 [dependencies]
+siumai-compat-core = { workspace = true, optional = true }
 siumai-core = { workspace = true, optional = true }
 siumai-protocol-anthropic = { workspace = true, optional = true }
 siumai-protocol-openai = { workspace = true, optional = true }
 siumai-transport = { workspace = true, optional = true }
-async-stream = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
-rand = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
-tokio-util = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytes.workspace = true
+futures-util.workspace = true
 jiff.workspace = true
-mockito.workspace = true
+regex = "1"
 tokio.workspace = true
 wiremock.workspace = true

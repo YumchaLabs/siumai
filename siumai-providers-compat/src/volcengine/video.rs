@@ -3,14 +3,21 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use async_trait::async_trait;
 use http::Method;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use siumai_core::{CallOptions, Error, ErrorKind, ModelId};
+use siumai_compat_core::media::contextualize;
+use siumai_core::{
+    CallOptions, Error, ErrorKind, MediaData, Model, ModelDescriptor, ModelFamily, ModelId,
+    ModelOperation, ProviderScope, VideoJobId, VideoJobState, VideoJobStatus, VideoModel,
+    VideoRequest,
+};
 use siumai_transport::{ReplaySafety, RequestBody};
 use url::form_urlencoded;
 
 use crate::internal::media::{is_https_without_credentials, is_trimmed_text, validate_resource_id};
+use crate::internal::video as portable;
 use crate::volcengine::native::{SharedArkNativeRuntime, execute_json, target};
 
 const MAX_CONTENT_PARTS: usize = 64;
@@ -78,6 +85,7 @@ impl<'de> Deserialize<'de> for ArkVideoTaskId {
 pub struct ArkMediaSource(String);
 
 impl ArkMediaSource {
+    /// Use an HTTP(S) URL or an ARK `asset://` reference.
     pub fn remote(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
         validate_media_source(&value, true)?;
@@ -92,6 +100,20 @@ impl ArkMediaSource {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    fn validate_request(&self, inline_prefix: Option<&str>) -> Result<(), Error> {
+        let value = self.as_str();
+        if value.starts_with("data:") {
+            if !inline_prefix.is_some_and(|prefix| value.starts_with(prefix)) {
+                return Err(invalid(
+                    "ARK inline media is unsupported for this content type",
+                ));
+            }
+            validate_media_source(value, false)
+        } else {
+            validate_media_source(value, true)
+        }
     }
 }
 
@@ -151,7 +173,7 @@ pub enum ArkVideoAudioRole {
 }
 
 /// Typed content item accepted by the ARK video task endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ArkVideoContent {
@@ -171,6 +193,32 @@ pub enum ArkVideoContent {
         audio_url: ArkMediaUrlWire,
         role: ArkVideoAudioRole,
     },
+}
+
+impl fmt::Debug for ArkVideoContent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text { text } => formatter
+                .debug_struct("Text")
+                .field("text_bytes", &text.len())
+                .finish(),
+            Self::ImageUrl { image_url, role } => formatter
+                .debug_struct("ImageUrl")
+                .field("image_url", image_url)
+                .field("role", role)
+                .finish(),
+            Self::VideoUrl { video_url, role } => formatter
+                .debug_struct("VideoUrl")
+                .field("video_url", video_url)
+                .field("role", role)
+                .finish(),
+            Self::AudioUrl { audio_url, role } => formatter
+                .debug_struct("AudioUrl")
+                .field("audio_url", audio_url)
+                .field("role", role)
+                .finish(),
+        }
+    }
 }
 
 impl ArkVideoContent {
@@ -202,10 +250,12 @@ impl ArkVideoContent {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        if let Self::Text { text } = self {
-            validate_text(text)?;
+        match self {
+            Self::Text { text } => validate_text(text),
+            Self::ImageUrl { image_url, .. } => image_url.url.validate_request(Some("data:image/")),
+            Self::VideoUrl { video_url, .. } => video_url.url.validate_request(None),
+            Self::AudioUrl { audio_url, .. } => audio_url.url.validate_request(Some("data:audio/")),
         }
-        Ok(())
     }
 }
 
@@ -690,7 +740,7 @@ impl ArkVideoTasks {
         execute_json(
             &self.runtime,
             Method::GET,
-            target(format!("contents/generations/tasks/{task_id}"))?,
+            task_target(task_id)?,
             RequestBody::Empty,
             ReplaySafety::SemanticallyIdempotent,
             options,
@@ -731,7 +781,7 @@ impl ArkVideoTasks {
         let _: Value = execute_json(
             &self.runtime,
             Method::DELETE,
-            target(format!("contents/generations/tasks/{task_id}"))?,
+            task_target(task_id)?,
             RequestBody::Empty,
             ReplaySafety::SemanticallyIdempotent,
             options,
@@ -743,12 +793,149 @@ impl ArkVideoTasks {
     }
 }
 
+fn task_target(task: &ArkVideoTaskId) -> Result<siumai_transport::RequestTarget, Error> {
+    target("contents/generations/tasks")?
+        .with_opaque_path_segment(task.as_str())
+        .map_err(|source| invalid("ARK video task identifier is invalid").with_source(source))
+}
+
 impl fmt::Debug for ArkVideoTasks {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ArkVideoTasks")
             .field("runtime", &"shared")
             .finish()
+    }
+}
+
+/// A portable video model backed by ARK's video task resource.
+///
+/// The reference image supplies the first frame, as an HTTPS URL or inline image bytes.
+#[derive(Debug, Clone)]
+pub struct ArkVideoModel {
+    tasks: ArkVideoTasks,
+    descriptor: ModelDescriptor,
+}
+
+impl ArkVideoModel {
+    pub(crate) fn new(
+        runtime: SharedArkNativeRuntime,
+        scope: std::sync::Arc<ProviderScope>,
+        model: ModelId,
+    ) -> Self {
+        let descriptor = ModelDescriptor::from_scope(
+            scope,
+            model,
+            ModelFamily::Video,
+            runtime.instance_id.clone(),
+        );
+        Self {
+            tasks: ArkVideoTasks::new(runtime),
+            descriptor,
+        }
+    }
+}
+
+impl Model for ArkVideoModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+}
+
+#[async_trait]
+impl VideoModel for ArkVideoModel {
+    async fn submit_video(
+        &self,
+        request: VideoRequest,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            portable::validate_call(&options)?;
+            let mut content = vec![ArkVideoContent::text(request.prompt())?];
+            if let Some(image) = request.reference_image() {
+                let source = if matches!(image.data, MediaData::Bytes(_)) {
+                    ArkMediaSource::data_uri(portable::image_data_uri(
+                        image,
+                        MAX_MEDIA_SOURCE_BYTES,
+                    )?)?
+                } else {
+                    ArkMediaSource::remote(portable::reference_url(image, MAX_MEDIA_SOURCE_BYTES)?)?
+                };
+                content.push(ArkVideoContent::image(
+                    source,
+                    Some(ArkVideoImageRole::FirstFrame),
+                ));
+            }
+            let mut native = ArkVideoCreateRequest::new(self.model_id().as_str(), content)?;
+            if let Some(ratio) = request.aspect_ratio() {
+                native = native.with_ratio(ratio)?;
+            }
+            if let Some(seconds) = request.duration_seconds() {
+                native = native.with_duration(seconds)?;
+            }
+            let result = self.tasks.create_with_options(native, options).await?;
+            portable::status(self, result.id.as_str(), VideoJobState::Queued)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::SubmitVideo, self.descriptor()))
+    }
+
+    async fn video_status(
+        &self,
+        id: &VideoJobId,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            portable::validate_call(&options)?;
+            let task_id = ArkVideoTaskId::new(id.as_str())?;
+            let task = self.tasks.retrieve_with_options(&task_id, options).await?;
+            if task.id != task_id {
+                return Err(Error::protocol_violation(
+                    "ARK video response changed the task identifier",
+                ));
+            }
+            let state = match task.status {
+                ArkVideoTaskStatus::Queued => VideoJobState::Queued,
+                ArkVideoTaskStatus::Running => VideoJobState::Running,
+                ArkVideoTaskStatus::Succeeded => VideoJobState::Succeeded,
+                ArkVideoTaskStatus::Failed | ArkVideoTaskStatus::Expired => VideoJobState::Failed,
+                ArkVideoTaskStatus::Cancelled => VideoJobState::Cancelled,
+                ArkVideoTaskStatus::Other(_) => {
+                    return Err(Error::protocol_violation(
+                        "ARK video response has an unknown task status",
+                    ));
+                }
+            };
+            let mut status = portable::status(self, id.as_str(), state)?;
+            if let Some(model) = task.model {
+                status.metadata.model = Some(model);
+            }
+            if let Some(tokens) = task.usage.and_then(|usage| usage.completion_tokens) {
+                status.usage = status.usage.with_output_tokens(tokens);
+            }
+            match task.status {
+                ArkVideoTaskStatus::Succeeded => status.videos.push(portable::artifact(
+                    task.content
+                        .as_ref()
+                        .and_then(|content| content.video_url.as_ref())
+                        .map(ArkMediaSource::as_str),
+                    task.extra
+                        .get("duration")
+                        .and_then(Value::as_u64)
+                        .and_then(|seconds| u32::try_from(seconds).ok()),
+                )?),
+                ArkVideoTaskStatus::Failed => {
+                    status.failure_message = Some("ARK video generation failed".to_owned())
+                }
+                ArkVideoTaskStatus::Expired => {
+                    status.failure_message = Some("ARK video task expired".to_owned())
+                }
+                _ => {}
+            }
+            Ok(status)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::GetVideoStatus, self.descriptor()))
     }
 }
 
@@ -776,14 +963,19 @@ fn validate_media_source(value: &str, remote: bool) -> Result<(), Error> {
         return Err(invalid("ARK media source is invalid"));
     }
     let valid = if remote {
-        url::Url::parse(value)
-            .ok()
-            .is_some_and(|url| url.scheme() == "https" && url.host_str().is_some())
+        if let Some(id) = value.strip_prefix("asset://") {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        } else {
+            portable::is_request_http_url(value)
+        }
     } else {
-        value.starts_with("data:") && value.contains(";base64,")
+        portable::is_base64_data_uri(value)
     };
     if !valid {
-        return Err(invalid("ARK media source has an unsupported scheme"));
+        return Err(invalid("ARK media source is invalid or unsupported"));
     }
     Ok(())
 }
@@ -805,4 +997,110 @@ fn request_error(source: siumai_transport::RequestBuildError) -> Error {
 
 fn invalid(message: &'static str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_request_debug_redacts_text_and_media_sources() {
+        let content = ArkVideoContent::text("private prompt").unwrap();
+        let debug = format!("{content:?}");
+        assert!(debug.contains("text_bytes: 14"));
+        assert!(!debug.contains("private prompt"));
+
+        let source =
+            ArkMediaSource::remote("https://example.com/image.png?token=private-token").unwrap();
+        let request = ArkVideoCreateRequest::new(
+            "future-video-model",
+            [
+                content,
+                ArkVideoContent::image(source.clone(), Some(ArkVideoImageRole::FirstFrame)),
+                ArkVideoContent::reference_video(source.clone()),
+                ArkVideoContent::reference_audio(source),
+            ],
+        )
+        .unwrap();
+        let debug = format!("{request:?}");
+        assert!(debug.contains("text_bytes: 14"));
+        assert!(!debug.contains("private prompt"));
+        assert!(!debug.contains("private-token"));
+    }
+
+    #[test]
+    fn media_source_constructors_validate_http_data_and_assets() {
+        for valid in [
+            "http://example.com/image.png",
+            "https://example.com/image.png?signature=example",
+            "asset://asset-20261210-example",
+        ] {
+            assert_eq!(ArkMediaSource::remote(valid).unwrap().as_str(), valid);
+        }
+        for invalid in [
+            "file:///image.png",
+            "https:/example.com/image.png",
+            "https://user:pass@example.com/image.png",
+            "asset://",
+            "asset://asset-id/path",
+            "asset://asset-id?query=example",
+        ] {
+            assert_eq!(
+                ArkMediaSource::remote(invalid).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        let valid = "data:image/png;base64,YQ==";
+        assert_eq!(ArkMediaSource::data_uri(valid).unwrap().as_str(), valid);
+        for invalid in [
+            "data:image/png;base64,",
+            "data:image/png;base64,abc!",
+            "data:image/png;base64,Y===",
+            "data:;base64,YQ==",
+        ] {
+            assert_eq!(
+                ArkMediaSource::data_uri(invalid).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn create_revalidates_media_deserialized_under_the_response_contract() {
+        let source: ArkMediaSource = serde_json::from_str(r#""opaque-provider-value""#).unwrap();
+        assert_eq!(source.as_str(), "opaque-provider-value");
+
+        for content in [
+            ArkVideoContent::image(source.clone(), None),
+            ArkVideoContent::reference_video(source.clone()),
+            ArkVideoContent::reference_audio(source),
+        ] {
+            let error = ArkVideoCreateRequest::new("future-video-model", [content]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn video_content_validates_inline_sources_by_role() {
+        let audio = ArkMediaSource::data_uri("data:audio/wav;base64,YQ==").unwrap();
+        let video = ArkMediaSource::data_uri("data:video/mp4;base64,YQ==").unwrap();
+        for content in [
+            ArkVideoContent::image(audio.clone(), None),
+            ArkVideoContent::reference_video(video),
+        ] {
+            let error = ArkVideoCreateRequest::new("future-video-model", [content]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
+        let image = ArkMediaSource::data_uri("data:image/png;base64,YQ==").unwrap();
+        assert!(
+            ArkVideoCreateRequest::new(
+                "future-video-model",
+                [
+                    ArkVideoContent::image(image, Some(ArkVideoImageRole::ReferenceImage)),
+                    ArkVideoContent::reference_audio(audio),
+                ],
+            )
+            .is_ok()
+        );
+    }
 }

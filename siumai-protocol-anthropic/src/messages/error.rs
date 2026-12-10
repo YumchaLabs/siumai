@@ -60,6 +60,15 @@ pub enum MessagesCodecError {
 }
 
 impl MessagesCodecError {
+    pub(crate) fn json_decode(error: serde_json::Error) -> Self {
+        Self::JsonDecode(serde::de::Error::custom(format_args!(
+            "invalid JSON ({:?}, line {}, column {})",
+            error.classify(),
+            error.line(),
+            error.column(),
+        )))
+    }
+
     pub const fn error_kind(&self) -> ErrorKind {
         match self {
             Self::InvalidLanguageRequest(_)

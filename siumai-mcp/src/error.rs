@@ -2,7 +2,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-use siumai_core::SensitiveErrorSource;
+use siumai_core::{Error as CoreError, ErrorKind, SensitiveErrorSource};
 use thiserror::Error;
 
 #[derive(Default)]
@@ -60,7 +60,7 @@ impl StdError for McpBackendSource {
 #[derive(Error)]
 #[non_exhaustive]
 pub enum McpError {
-    #[error("MCP limit `{name}` must be greater than zero")]
+    #[error("MCP limit `{name}` is zero or out of range")]
     InvalidLimit { name: &'static str },
     #[error("MCP namespace must be 1..=48 portable tool-name characters")]
     InvalidNamespace,
@@ -70,6 +70,12 @@ pub enum McpError {
     InvalidEndpoint,
     #[error("MCP HTTP endpoint is not allowed by the configured policy")]
     EndpointNotAllowed,
+    #[error("MCP HTTP header name or credential is invalid")]
+    InvalidHttpHeader,
+    #[error("MCP HTTP header is reserved for the transport")]
+    ProtectedHttpHeader,
+    #[error("MCP HTTP authorization was configured more than once")]
+    ConflictingHttpAuthorization,
     #[error("failed to establish the MCP service")]
     Connect(#[source] siumai_core::Error),
     #[error("the MCP service is closed")]
@@ -78,28 +84,51 @@ pub enum McpError {
     CatalogStale,
     #[error("the MCP tool catalog fingerprint no longer matches this binding")]
     CatalogFingerprintMismatch,
-    #[error("failed to list MCP tools")]
-    ListTools(#[source] siumai_core::Error),
-    #[error("MCP tool discovery exceeded {maximum} pages")]
+    #[error("MCP {operation} failed")]
+    Operation {
+        operation: &'static str,
+        #[source]
+        source: siumai_core::Error,
+    },
+    #[error("MCP discovery exceeded {maximum} pages")]
     PageLimitExceeded { maximum: usize },
-    #[error("MCP tool discovery repeated a cursor")]
+    #[error("MCP discovery repeated a cursor")]
     RepeatedCursor { cursor: String },
-    #[error("MCP tool discovery exceeded {maximum} tools")]
-    ToolLimitExceeded { maximum: usize },
+    #[error("MCP {operation} exceeded {maximum} entries")]
+    EntryLimitExceeded {
+        operation: &'static str,
+        maximum: usize,
+    },
     #[error("MCP tool definition exceeded the configured byte limit")]
     SchemaLimitExceeded { tool: String, maximum: usize },
     #[error("MCP tool definition cannot be projected")]
     InvalidToolDefinition { tool: String, message: String },
     #[error("MCP tool catalog contains a conflicting model-visible name")]
     ToolNameConflict { name: String },
-    #[error("MCP tool result exceeded {maximum} bytes")]
-    ResultLimitExceeded { maximum: usize },
+    #[error("MCP {operation} exceeded {maximum} bytes")]
+    ResultLimitExceeded {
+        operation: &'static str,
+        maximum: usize,
+    },
     #[error("failed to encode an MCP protocol value")]
-    Encoding(String),
+    Encoding(&'static str),
     #[error("failed to close the MCP service")]
     Close(#[source] siumai_core::Error),
     #[error("the MCP service did not close before the configured deadline")]
     CloseTimeout,
+}
+
+pub(crate) fn backend_error(
+    kind: ErrorKind,
+    message: &'static str,
+    source: impl StdError + Send + Sync + 'static,
+) -> CoreError {
+    let details = crate::transport::sensitive_details(&source);
+    CoreError::new(kind, message).with_source(McpBackendSource::new(source, details))
+}
+
+pub(crate) fn operation_error(operation: &'static str, source: CoreError) -> McpError {
+    McpError::Operation { operation, source }
 }
 
 impl fmt::Debug for McpError {
@@ -111,23 +140,30 @@ impl fmt::Debug for McpError {
             Self::InvalidRemoteToolName => debug.field("kind", &"InvalidRemoteToolName"),
             Self::InvalidEndpoint => debug.field("kind", &"InvalidEndpoint"),
             Self::EndpointNotAllowed => debug.field("kind", &"EndpointNotAllowed"),
+            Self::InvalidHttpHeader => debug.field("kind", &"InvalidHttpHeader"),
+            Self::ProtectedHttpHeader => debug.field("kind", &"ProtectedHttpHeader"),
+            Self::ConflictingHttpAuthorization => {
+                debug.field("kind", &"ConflictingHttpAuthorization")
+            }
             Self::Connect(_) => debug
                 .field("kind", &"Connect")
                 .field("source", &"[REDACTED]"),
             Self::Closed => debug.field("kind", &"Closed"),
             Self::CatalogStale => debug.field("kind", &"CatalogStale"),
             Self::CatalogFingerprintMismatch => debug.field("kind", &"CatalogFingerprintMismatch"),
-            Self::ListTools(_) => debug
-                .field("kind", &"ListTools")
-                .field("source", &"[REDACTED]"),
+            Self::Operation { operation, source } => debug
+                .field("kind", &"Operation")
+                .field("operation", operation)
+                .field("error_kind", &source.kind()),
             Self::PageLimitExceeded { maximum } => debug
                 .field("kind", &"PageLimitExceeded")
                 .field("maximum", maximum),
             Self::RepeatedCursor { cursor } => debug
                 .field("kind", &"RepeatedCursor")
                 .field("cursor_bytes", &cursor.len()),
-            Self::ToolLimitExceeded { maximum } => debug
-                .field("kind", &"ToolLimitExceeded")
+            Self::EntryLimitExceeded { operation, maximum } => debug
+                .field("kind", &"EntryLimitExceeded")
+                .field("operation", operation)
                 .field("maximum", maximum),
             Self::SchemaLimitExceeded { tool, maximum } => debug
                 .field("kind", &"SchemaLimitExceeded")
@@ -140,8 +176,9 @@ impl fmt::Debug for McpError {
             Self::ToolNameConflict { name } => debug
                 .field("kind", &"ToolNameConflict")
                 .field("name_bytes", &name.len()),
-            Self::ResultLimitExceeded { maximum } => debug
+            Self::ResultLimitExceeded { operation, maximum } => debug
                 .field("kind", &"ResultLimitExceeded")
+                .field("operation", operation)
                 .field("maximum", maximum),
             Self::Encoding(message) => debug
                 .field("kind", &"Encoding")
@@ -154,10 +191,29 @@ impl fmt::Debug for McpError {
 }
 
 impl McpError {
+    /// Classify failures, including cancellation and timeouts, without exposing peer data.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Connect(source) | Self::Operation { source, .. } | Self::Close(source) => {
+                source.kind()
+            }
+            Self::CloseTimeout => ErrorKind::Timeout,
+            Self::Closed | Self::CatalogStale | Self::CatalogFingerprintMismatch => {
+                ErrorKind::Transport
+            }
+            Self::PageLimitExceeded { .. }
+            | Self::EntryLimitExceeded { .. }
+            | Self::SchemaLimitExceeded { .. }
+            | Self::ResultLimitExceeded { .. } => ErrorKind::LimitExceeded,
+            Self::RepeatedCursor { .. } | Self::Encoding(_) => ErrorKind::Protocol,
+            _ => ErrorKind::InvalidInput,
+        }
+    }
+
     /// Explicitly access a backend source that is redacted from default diagnostics.
     pub fn sensitive_source(&self) -> Option<&SensitiveErrorSource> {
         match self {
-            Self::Connect(error) | Self::ListTools(error) | Self::Close(error) => {
+            Self::Connect(error) | Self::Operation { source: error, .. } | Self::Close(error) => {
                 error.sensitive_source()
             }
             _ => None,
@@ -189,6 +245,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_error_chains_keep_backend_sources_redacted() {
+        let secret = "private-backend-canary";
+        let failure = || {
+            backend_error(
+                ErrorKind::Transport,
+                "MCP service failed",
+                std::io::Error::other(secret),
+            )
+        };
+        for error in [
+            McpError::Connect(failure()),
+            operation_error("tool discovery", failure()),
+            McpError::Close(failure()),
+        ] {
+            let mut source = Some(&error as &(dyn StdError + 'static));
+            while let Some(error) = source {
+                assert!(!format!("{error:?} | {error}").contains(secret));
+                source = error.source();
+            }
+            assert!(
+                error
+                    .sensitive_source()
+                    .unwrap()
+                    .expose()
+                    .to_string()
+                    .contains(secret)
+            );
+        }
+    }
+
+    #[test]
     fn remote_error_values_are_redacted_from_default_diagnostics() {
         let errors = [
             McpError::RepeatedCursor {
@@ -202,7 +289,7 @@ mod tests {
                 tool: "invalid-tool-canary".to_string(),
                 message: "schema-message-canary".to_string(),
             },
-            McpError::Encoding("encoding-message-canary".to_string()),
+            McpError::Encoding("encoding-message-canary"),
         ];
 
         for error in errors {

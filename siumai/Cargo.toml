@@ -36,6 +36,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 async-trait.workspace = true
+serde.workspace = true
 siumai-core = { workspace = true, default-features = false }
 siumai-transport = { workspace = true, default-features = false, optional = true }
 siumai-runtime = { workspace = true, default-features = false, optional = true }
@@ -48,6 +49,8 @@ siumai-provider-openai = { workspace = true, default-features = false, optional 
 siumai-provider-anthropic = { workspace = true, default-features = false, optional = true }
 siumai-provider-gemini = { workspace = true, default-features = false, optional = true }
 siumai-provider-bedrock = { workspace = true, default-features = false, optional = true }
+siumai-provider-cohere = { workspace = true, optional = true }
+siumai-provider-audio = { workspace = true, optional = true }
 siumai-providers-compat = { workspace = true, default-features = false, optional = true }
 
 [features]
@@ -60,7 +63,12 @@ macros = ["runtime", "dep:siumai-macros"]
 registry = ["dep:siumai-registry"]
 transport = ["dep:siumai-transport"]
 mcp = ["runtime", "transport", "dep:siumai-mcp"]
-server = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/ui-stream", "siumai-server/openai-sse", "siumai-server/openai-responses-sse", "siumai-server/anthropic-sse", "siumai-server/gemini-sse"]
+server-ui = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/ui-stream"]
+server-openai = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/openai-sse"]
+server-openai-responses = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/openai-responses-sse"]
+server-anthropic = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/anthropic-sse"]
+server-gemini = ["runtime", "dep:siumai-server", "siumai-server/axum", "siumai-server/gemini-sse"]
+server = ["server-ui", "server-openai", "server-openai-responses", "server-anthropic", "server-gemini"]
 
 # Flagship native providers
 openai = ["dep:siumai-provider-openai", "transport"]
@@ -97,9 +105,11 @@ alibaba = ["dep:siumai-providers-compat", "siumai-providers-compat/alibaba", "tr
 moonshotai = ["dep:siumai-providers-compat", "siumai-providers-compat/moonshotai", "transport"]
 volcengine = ["dep:siumai-providers-compat", "siumai-providers-compat/volcengine", "transport"]
 minimax = ["dep:siumai-providers-compat", "siumai-providers-compat/minimax", "transport"]
-cohere = ["dep:siumai-providers-compat", "siumai-providers-compat/cohere", "transport"]
-deepgram = ["dep:siumai-providers-compat", "siumai-providers-compat/deepgram", "transport"]
-elevenlabs = ["dep:siumai-providers-compat", "siumai-providers-compat/elevenlabs", "transport"]
+
+# Native Cohere and audio providers
+cohere = ["dep:siumai-provider-cohere", "transport"]
+deepgram = ["dep:siumai-provider-audio", "siumai-provider-audio/deepgram", "transport"]
+elevenlabs = ["dep:siumai-provider-audio", "siumai-provider-audio/elevenlabs", "transport"]
 
 all-providers = [
     "openai",
@@ -151,7 +161,7 @@ required-features = ["openai", "runtime"]
 [[example]]
 name = "structured_and_tools"
 path = "examples/structured_and_tools.rs"
-required-features = ["openai", "runtime", "json-schema", "macros"]
+required-features = ["openai", "runtime", "macros"]
 
 [[example]]
 name = "ollama_local"
@@ -171,7 +181,7 @@ required-features = ["openai", "ollama", "registry"]
 [[example]]
 name = "axum_ui_stream"
 path = "examples/axum_ui_stream.rs"
-required-features = ["openai", "server"]
+required-features = ["openai", "server-ui"]
 
 [[example]]
 name = "multimodal_and_embeddings"
@@ -207,7 +217,6 @@ required-features = ["google-vertex-gemini", "runtime"]
 axum.workspace = true
 futures.workspace = true
 schemars.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 siumai-protocol-openai = { workspace = true, default-features = false }

@@ -21,9 +21,9 @@ use siumai_protocol_openai::transcription::{
 };
 
 use super::catalog::{
-    GPT_5_5, GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL,
-    GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL,
-    model_shutdown_advisory,
+    GPT_5_1, GPT_5_2, GPT_5_2_PRO, GPT_5_4, GPT_5_4_MINI, GPT_5_4_NANO, GPT_5_4_PRO, GPT_5_5,
+    GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL, GPT_6_1_TERRA,
+    GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL, model_shutdown_advisory,
 };
 use super::embedding::{TEXT_EMBEDDING_3_LARGE, TEXT_EMBEDDING_3_SMALL, TEXT_EMBEDDING_ADA_002};
 use super::image::{
@@ -32,6 +32,7 @@ use super::image::{
     GPT_IMAGE_2_5_SUNBURST, GPT_IMAGE_2_5_SUNBURST_2026_09_08, GPT_IMAGE_2_6_FLARE,
     GPT_IMAGE_2_6_SUNBURST, GPT_IMAGE_2_2026_04_21,
 };
+use super::image_edit::API_MODE_ID as IMAGE_EDIT_API_MODE;
 use super::mode::OpenAiApiMode;
 use super::provider::OpenAiConfigError;
 use super::speech::{
@@ -56,10 +57,12 @@ const EMBEDDING_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/embeddings/methods/create";
 const IMAGE_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/images/methods/generate";
+const IMAGE_EDIT_SOURCE: &str =
+    "https://developers.openai.com/api/reference/resources/images/methods/edit";
 const SPEECH_SOURCE: &str = "https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create";
 const TRANSCRIPTION_SOURCE: &str = "https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create";
 
-const MODEL_CONTRACT: &str = "openai-model-hints-2026-12-07";
+const MODEL_CONTRACT: &str = "openai-model-hints-2026-12-10";
 const RESPONSES_CONTRACT: &str = "openai-responses-2026-12-07";
 const CHAT_COMPLETIONS_CONTRACT: &str = "openai-chat-completions-2026-12-07";
 const EMBEDDING_CONTRACT: &str = "openai-embeddings-2026-12-07";
@@ -132,6 +135,14 @@ impl OpenAiProfile {
             IMAGE_MODE,
             &replay_domain,
         )?;
+        let (image_edit_scope, image_edit_provider_scope) = family_scope_pair(
+            &provider,
+            &platform,
+            ModelFamily::ImageEdit,
+            IMAGE_PROTOCOL,
+            IMAGE_EDIT_API_MODE,
+            &replay_domain,
+        )?;
         let (speech_scope, speech_provider_scope) = family_scope_pair(
             &provider,
             &platform,
@@ -149,7 +160,7 @@ impl OpenAiProfile {
             &replay_domain,
         )?;
 
-        let model_evidence = evidence(MODEL_SOURCE, MODEL_CONTRACT, 2026, 12, 7)?;
+        let model_evidence = evidence(MODEL_SOURCE, MODEL_CONTRACT, 2026, 12, 10)?;
         // The current catalog lists the named GPT-5.6 tiers. Keep the existing
         // rolling alias under its original verification evidence.
         let legacy_alias_evidence = evidence(
@@ -161,10 +172,10 @@ impl OpenAiProfile {
         )?;
         let retirement_evidence = evidence(
             DEPRECATIONS_SOURCE,
-            "openai-model-shutdowns-2026-12-07",
+            "openai-model-shutdowns-2026-12-10",
             2026,
             12,
-            7,
+            10,
         )?;
         let responses_evidence = evidence(RESPONSES_SOURCE, RESPONSES_CONTRACT, 2026, 12, 7)?;
         let chat_evidence = evidence(
@@ -176,6 +187,13 @@ impl OpenAiProfile {
         )?;
         let embedding_evidence = evidence(EMBEDDING_SOURCE, EMBEDDING_CONTRACT, 2026, 12, 7)?;
         let image_evidence = evidence(IMAGE_SOURCE, IMAGE_CONTRACT, 2026, 12, 7)?;
+        let image_edit_evidence = evidence(
+            IMAGE_EDIT_SOURCE,
+            "openai-image-edits-2026-12-10",
+            2026,
+            12,
+            10,
+        )?;
         let speech_evidence = evidence(SPEECH_SOURCE, SPEECH_CONTRACT, 2026, 12, 7)?;
         let transcription_evidence =
             evidence(TRANSCRIPTION_SOURCE, TRANSCRIPTION_CONTRACT, 2026, 12, 7)?;
@@ -184,6 +202,7 @@ impl OpenAiProfile {
             verified_claim(chat_completions_scope.clone(), chat_evidence),
             verified_claim(embedding_scope.clone(), embedding_evidence.clone()),
             verified_claim(image_scope.clone(), image_evidence.clone()),
+            verified_claim(image_edit_scope.clone(), image_edit_evidence.clone()),
             verified_claim(speech_scope.clone(), speech_evidence),
             verified_claim(transcription_scope.clone(), transcription_evidence.clone()),
         ];
@@ -225,7 +244,7 @@ impl OpenAiProfile {
             &responses_scope,
             &model_evidence,
             [ModelOperation::Generate],
-            [(GPT_5_5_PRO, ModelLifecycle::Active)],
+            [GPT_5_2_PRO, GPT_5_4_PRO, GPT_5_5_PRO].map(|id| (id, ModelLifecycle::Active)),
         )?;
         extend_shutdown_models(
             &mut models,
@@ -278,6 +297,32 @@ impl OpenAiProfile {
                 GPT_IMAGE_2_2026_04_21,
                 DALL_E_2,
                 DALL_E_3,
+            ],
+        )?;
+        extend_models(
+            &mut models,
+            &image_edit_scope,
+            &image_edit_evidence,
+            [ModelOperation::EditImage],
+            [
+                GPT_IMAGE_2_5_SUNBURST,
+                GPT_IMAGE_2_5_FLARE,
+                GPT_IMAGE_2_6_SUNBURST,
+                GPT_IMAGE_2_6_FLARE,
+            ]
+            .map(|id| (id, ModelLifecycle::Active)),
+        )?;
+        extend_shutdown_models(
+            &mut models,
+            &image_edit_scope,
+            &retirement_evidence,
+            [ModelOperation::EditImage],
+            [
+                GPT_IMAGE_1,
+                GPT_IMAGE_1_MINI,
+                GPT_IMAGE_1_5,
+                GPT_IMAGE_2,
+                DALL_E_2,
             ],
         )?;
         extend_shutdown_models(
@@ -342,6 +387,7 @@ impl OpenAiProfile {
             family_provider_scopes: BTreeMap::from([
                 (ModelFamily::Embedding, embedding_provider_scope),
                 (ModelFamily::Image, image_provider_scope),
+                (ModelFamily::ImageEdit, image_edit_provider_scope),
                 (ModelFamily::Speech, speech_provider_scope),
                 (ModelFamily::Transcription, transcription_provider_scope),
             ]),
@@ -401,6 +447,14 @@ impl OpenAiProfile {
             IMAGE_MODE,
             &replay_domain,
         )?;
+        let (image_edit_scope, image_edit_provider_scope) = family_scope_pair(
+            &provider,
+            &platform,
+            ModelFamily::ImageEdit,
+            IMAGE_PROTOCOL,
+            IMAGE_EDIT_API_MODE,
+            &replay_domain,
+        )?;
         let (speech_scope, speech_provider_scope) = family_scope_pair(
             &provider,
             &platform,
@@ -425,6 +479,7 @@ impl OpenAiProfile {
             [
                 embedding_scope,
                 image_scope,
+                image_edit_scope,
                 speech_scope,
                 transcription_scope,
             ]
@@ -440,6 +495,7 @@ impl OpenAiProfile {
             family_provider_scopes: BTreeMap::from([
                 (ModelFamily::Embedding, embedding_provider_scope),
                 (ModelFamily::Image, image_provider_scope),
+                (ModelFamily::ImageEdit, image_edit_provider_scope),
                 (ModelFamily::Speech, speech_provider_scope),
                 (ModelFamily::Transcription, transcription_provider_scope),
             ]),
@@ -601,6 +657,11 @@ fn language_models() -> impl IntoIterator<Item = (&'static str, ModelLifecycle)>
         (GPT_6_1_TERRA, ModelLifecycle::Active),
         (GPT_6_SOL, ModelLifecycle::Active),
         (GPT_6_LUNA, ModelLifecycle::Active),
+        (GPT_5_1, ModelLifecycle::Active),
+        (GPT_5_2, ModelLifecycle::Active),
+        (GPT_5_4, ModelLifecycle::Active),
+        (GPT_5_4_MINI, ModelLifecycle::Active),
+        (GPT_5_4_NANO, ModelLifecycle::Active),
         (GPT_5_5, ModelLifecycle::Active),
         (GPT_5_6_SOL, ModelLifecycle::Active),
         (GPT_5_6_TERRA, ModelLifecycle::Active),
@@ -621,11 +682,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_has_six_portable_claims_and_open_catalog_rows() {
+    fn profile_has_all_portable_claims_and_open_catalog_rows() {
         let profile = OpenAiProfile::current().unwrap();
         let claims = profile.provider_profile().verified_claims().unwrap();
 
-        assert_eq!(claims.len(), 6);
+        assert_eq!(claims.len(), 7);
         assert!(claims.iter().all(|claim| {
             claim.fidelity() == VerifiedFidelity::Native
                 && claim.stability() == ApiStability::Stable
@@ -647,7 +708,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     row.evidence().verified_at().value(),
-                    Date::new(2026, 12, 7).ok().unwrap()
+                    Date::new(2026, 12, 10).ok().unwrap()
                 );
                 assert!(row.operations().contains(&ModelOperation::Stream));
             }
@@ -669,7 +730,7 @@ mod tests {
         assert!(profile.provider_profile().verified_claims().is_none());
         assert_eq!(
             profile.provider_profile().generic_claims().unwrap().len(),
-            6
+            7
         );
         assert!(profile.provider_profile().catalog().is_none());
     }

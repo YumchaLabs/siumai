@@ -22,8 +22,10 @@ use siumai_transport::{
 use crate::groq::options::{
     GroqTimestampGranularity, GroqTranscriptionOptions, GroqTranscriptionResponseFormat,
 };
-use crate::internal::http::{ErrorCodeAndType, checked_request_id, decode_json, diagnostic_value};
-use crate::internal::media::{
+use siumai_compat_core::http::{
+    ErrorCodeAndType, checked_request_id, decode_json, diagnostic_value,
+};
+use siumai_compat_core::media::{
     accept_headers, audio_file_part, capture_response, contextualize, execute,
     extended_status_error_kind, multipart_text, post_multipart,
 };
@@ -94,12 +96,12 @@ impl GroqTranscriptionModel {
     }
 }
 
-crate::internal::media::impl_model_descriptor!(GroqTranscriptionModel);
+siumai_compat_core::media::impl_model_descriptor!(GroqTranscriptionModel);
 
 #[async_trait]
 impl TranscriptionModel for GroqTranscriptionModel {
     fn limits(&self) -> TranscriptionLimits {
-        crate::internal::media::transcription_limits(&self.runtime.transport)
+        siumai_compat_core::media::transcription_limits(&self.runtime.transport)
     }
 
     async fn transcribe(

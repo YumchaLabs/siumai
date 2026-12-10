@@ -8,8 +8,10 @@
 //!
 //! Run explicitly with:
 //! ```bash
-//! cargo nextest run -p siumai --test live_smoke --all-features --run-ignored only --no-capture
+//! cargo nextest run -p siumai --test live_smoke --no-default-features --features "runtime all-providers" --run-ignored only --no-capture
 //! ```
+
+#![deny(unsafe_code)]
 
 #[cfg(any(
     all(feature = "openai", feature = "runtime"),
@@ -48,7 +50,9 @@ async fn live_openai_responses_text_and_streaming() {
         .prompt("Reply with exactly: SIUMAI-OK")
         .max_tokens(16)
         .await
-        .expect("OpenAI generate_text failed");
+        .expect("OpenAI generate_text failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         result.text().contains("SIUMAI"),
         "expected OpenAI response to contain the SIUMAI marker"
@@ -66,7 +70,12 @@ async fn live_openai_responses_text_and_streaming() {
             streamed.push_str(&chunk.expect("OpenAI text delta failed"));
         }
     }
-    let finished = stream.finish().await.expect("OpenAI stream finish failed");
+    let finished = stream
+        .finish()
+        .await
+        .expect("OpenAI stream finish failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !streamed.trim().is_empty(),
         "expected non-empty OpenAI stream output"
@@ -95,7 +104,9 @@ async fn live_gemini_interactions_text_and_streaming() {
         .prompt("Reply with exactly: GEMINI-OK")
         .max_tokens(32)
         .await
-        .expect("Gemini generate_text failed");
+        .expect("Gemini generate_text failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !result.text().trim().is_empty(),
         "expected non-empty Gemini response"
@@ -113,7 +124,12 @@ async fn live_gemini_interactions_text_and_streaming() {
             streamed.push_str(&chunk.expect("Gemini text delta failed"));
         }
     }
-    let _finished = stream.finish().await.expect("Gemini stream finish failed");
+    let _finished = stream
+        .finish()
+        .await
+        .expect("Gemini stream finish failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !streamed.trim().is_empty(),
         "expected non-empty Gemini stream output"
@@ -138,7 +154,9 @@ async fn live_deepseek_chat() {
         .prompt("Reply with exactly: DEEPSEEK-OK")
         .max_tokens(256)
         .await
-        .expect("DeepSeek generate_text failed");
+        .expect("DeepSeek generate_text failed")
+        .into_completed()
+        .expect("run completed");
     assert!(!result.text().trim().is_empty());
 }
 
@@ -157,7 +175,9 @@ async fn live_openrouter_chat() {
         .prompt("Reply with exactly: OPENROUTER-OK")
         .max_tokens(16)
         .await
-        .expect("OpenRouter generate_text failed");
+        .expect("OpenRouter generate_text failed")
+        .into_completed()
+        .expect("run completed");
     assert!(!result.text().trim().is_empty());
 }
 
@@ -166,6 +186,7 @@ async fn live_openrouter_chat() {
 #[ignore = "live cross-protocol network test requiring OPENAI_API_KEY"]
 async fn live_cross_protocol_openai_to_anthropic_and_gemini_sse() {
     use futures::StreamExt;
+    use siumai::LanguageRequest;
     use siumai::prelude::*;
     use siumai::server::{
         MessagesProjectionMode, encode_language_stream_as_anthropic_sse_with_mode,
@@ -220,6 +241,7 @@ async fn live_cross_protocol_openai_to_anthropic_and_gemini_sse() {
 #[ignore = "live cross-protocol network test requiring GEMINI_API_KEY or GOOGLE_API_KEY"]
 async fn live_cross_protocol_gemini_to_openai_responses_and_anthropic_sse() {
     use futures::StreamExt;
+    use siumai::LanguageRequest;
     use siumai::prelude::*;
     use siumai::server::{
         MessagesProjectionMode, encode_language_stream_as_anthropic_sse_with_mode,
@@ -276,6 +298,7 @@ async fn live_cross_protocol_gemini_to_openai_responses_and_anthropic_sse() {
 #[ignore = "live cross-protocol network test requiring DEEPSEEK_API_KEY"]
 async fn live_cross_protocol_deepseek_to_openai_responses_sse() {
     use futures::StreamExt;
+    use siumai::LanguageRequest;
     use siumai::prelude::*;
     use siumai::providers::deepseek::models::DEEPSEEK_FLASH;
     use siumai::server::encode_language_stream_as_openai_responses_sse;
@@ -328,7 +351,9 @@ async fn live_openai_wave10_gpt_6_2_sol() {
         .prompt("Reply with exactly: SOL-OK")
         .max_tokens(128)
         .await
-        .expect("OpenAI GPT-6.2 Sol generate_text failed");
+        .expect("OpenAI GPT-6.2 Sol generate_text failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !result.text().trim().is_empty(),
         "expected non-empty OpenAI GPT-6.2 Sol response"
@@ -349,7 +374,9 @@ async fn live_openai_wave10_gpt_6_2_sol() {
     let _finished = stream
         .finish()
         .await
-        .expect("OpenAI GPT-6.2 Sol stream finish failed");
+        .expect("OpenAI GPT-6.2 Sol stream finish failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !streamed.trim().is_empty(),
         "expected non-empty OpenAI GPT-6.2 Sol stream output"
@@ -374,7 +401,9 @@ async fn live_xai_responses_and_streaming() {
         .prompt("Reply with exactly: XAI-OK")
         .max_tokens(128)
         .await
-        .expect("xAI generate_text failed");
+        .expect("xAI generate_text failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !result.text().trim().is_empty(),
         "expected non-empty xAI response"
@@ -392,7 +421,12 @@ async fn live_xai_responses_and_streaming() {
             streamed.push_str(&chunk.expect("xAI text delta failed"));
         }
     }
-    let _finished = stream.finish().await.expect("xAI stream finish failed");
+    let _finished = stream
+        .finish()
+        .await
+        .expect("xAI stream finish failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !streamed.trim().is_empty(),
         "expected non-empty xAI stream output"
@@ -418,7 +452,9 @@ async fn live_groq_chat_and_streaming() {
         .prompt("Reply with exactly: GROQ-OK")
         .max_tokens(256)
         .await
-        .expect("Groq generate_text failed");
+        .expect("Groq generate_text failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !result.text().trim().is_empty(),
         "expected non-empty Groq response"
@@ -436,7 +472,12 @@ async fn live_groq_chat_and_streaming() {
             streamed.push_str(&chunk.expect("Groq text delta failed"));
         }
     }
-    let _finished = stream.finish().await.expect("Groq stream finish failed");
+    let _finished = stream
+        .finish()
+        .await
+        .expect("Groq stream finish failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !streamed.trim().is_empty(),
         "expected non-empty Groq stream output"
@@ -452,7 +493,7 @@ async fn live_moonshotai_chat_and_streaming() {
     use siumai::providers::moonshotai::{
         MoonshotCredential, MoonshotProvider, models::KIMI_K3_1_PRO,
     };
-    use siumai::{ReplayDomain, ReplayDomainId};
+    use siumai::{LanguageModel, ReplayDomain, ReplayDomainId};
 
     if !env_present("MOONSHOT_API_KEY") {
         eprintln!("skipping live_moonshotai_chat_and_streaming: MOONSHOT_API_KEY unset");
@@ -484,7 +525,9 @@ async fn live_moonshotai_chat_and_streaming() {
         .prompt("Reply with exactly: KIMI-OK")
         .max_tokens(512)
         .await
-        .expect("MoonshotAI generate_text failed");
+        .expect("MoonshotAI generate_text failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !result.text().trim().is_empty(),
         "expected non-empty MoonshotAI response"
@@ -505,7 +548,9 @@ async fn live_moonshotai_chat_and_streaming() {
     let _finished = stream
         .finish()
         .await
-        .expect("MoonshotAI stream finish failed");
+        .expect("MoonshotAI stream finish failed")
+        .into_completed()
+        .expect("run completed");
     assert!(
         !streamed.trim().is_empty(),
         "expected non-empty MoonshotAI stream output"
@@ -526,7 +571,7 @@ async fn live_elevenlabs_speech() {
 
     let model_id = std::env::var("SIUMAI_LIVE_ELEVENLABS_MODEL")
         .unwrap_or_else(|_| ELEVEN_FLASH_V2_5.to_owned());
-    let response = generate_speech(elevenlabs_speech(model_id))
+    let response = generate_speech(elevenlabs::speech(model_id))
         .text("Hello from Siumai.")
         .voice(DEFAULT_VOICE)
         .await
@@ -547,6 +592,7 @@ async fn live_elevenlabs_speech() {
 #[tokio::test]
 #[ignore = "live network test requiring GEMINI_API_KEY or GOOGLE_API_KEY"]
 async fn live_gemini_wave10_search_citations() {
+    use siumai::LanguageRequest;
     use siumai::prelude::*;
     use siumai::providers::google::{
         models::GEMINI_3_5_FLASH_LITE,
@@ -608,7 +654,7 @@ async fn live_gemini_wave10_tts() {
 
     let tts_model_id = std::env::var("SIUMAI_LIVE_GEMINI_TTS_MODEL")
         .unwrap_or_else(|_| GEMINI_3_8_FLASH_TTS.to_owned());
-    let speech = generate_speech(gemini_speech(tts_model_id))
+    let speech = generate_speech(gemini::speech(tts_model_id))
         .text("Hello from Siumai.")
         .voice("Kore")
         .await

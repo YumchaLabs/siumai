@@ -39,10 +39,10 @@ Pass the Azure deployment name as the model ID. A resource origin or `/openai` n
 | Family | Facade selector | Resource v1 operation |
 |---|---|---|
 | Language | `azure_openai` | Chat Completions at `/openai/v1/chat/completions` by default. Select Responses at `/openai/v1/responses` with `AzureOpenAiProvider::language_model_with_mode(OpenAiCompatibleApiMode::Responses, deployment)`. |
-| Embedding | `azure_openai_embedding` | Text embeddings at `/openai/v1/embeddings`. |
-| Image | `azure_openai_image` | Buffered generation at `/openai/v1/images/generations`. |
-| Speech | `azure_openai_speech` | Buffered synthesis at `/openai/v1/audio/speech` with an explicit voice. |
-| Transcription | `azure_openai_transcription` | Final-result multipart transcription at `/openai/v1/audio/transcriptions`. |
+| Embedding | `azure_openai::embedding` | Text embeddings at `/openai/v1/embeddings`. |
+| Image | `azure_openai::image` | Buffered generation at `/openai/v1/images/generations`. |
+| Speech | `azure_openai::speech` | Buffered synthesis at `/openai/v1/audio/speech` with an explicit voice. |
+| Transcription | `azure_openai::transcription` | Final-result multipart transcription at `/openai/v1/audio/transcriptions`. |
 
 A legacy `/openai/deployments/{deployment}` base binds every handle to the path's deployment and
 uses Chat Completions for Language. When the URL omits `api-version`, Siumai supplies `2024-10-21`.
@@ -59,8 +59,8 @@ legacy Speech, specify a version that serves the operation, such as `2025-04-01-
 | Family | Facade selector | Wire operation and typed options |
 |---|---|---|
 | Language | `mistral` | `/v1/chat/completions`. `MistralOptions` exposes `safe_prompt`, parallel tool calls, structured output strictness, reasoning effort, and `prompt_mode`. [Chat API](https://docs.mistral.ai/api/endpoint/chat) |
-| Embedding | `mistral_embedding` | `/v1/embeddings`. Set dimensions through `EmbeddingRequest::with_dimensions` and precision through `MistralEmbeddingOptions::output_dtype`. Binary and unsigned binary vectors require explicit dimensions and decode to one component per dimension. [Embeddings API](https://docs.mistral.ai/api/endpoint/embeddings) |
-| Transcription | `mistral_transcription` | `/v1/audio/transcriptions`. The final-result adapter uses multipart audio and accepts `MistralTranscriptionOptions::segment_timestamps`. [Transcription API](https://docs.mistral.ai/api/endpoint/audio/transcriptions) |
+| Embedding | `mistral::embedding` | `/v1/embeddings`. Set dimensions through `EmbeddingRequest::with_dimensions` and precision through `MistralEmbeddingOptions::output_dtype`. Binary and unsigned binary vectors require explicit dimensions and decode to one component per dimension. [Embeddings API](https://docs.mistral.ai/api/endpoint/embeddings) |
+| Transcription | `mistral::transcription` | `/v1/audio/transcriptions`. The final-result adapter uses multipart audio and accepts `MistralTranscriptionOptions::segment_timestamps`. [Transcription API](https://docs.mistral.ai/api/endpoint/audio/transcriptions) |
 
 ## OpenRouter and Perplexity call options
 
@@ -91,15 +91,15 @@ Chat Completions mode, unauthenticated requests, and a replay audience scoped to
 instance. It applies `EndpointConfig::public_or_loopback`.
 
 ```rust,no_run
-use siumai::Siumai;
+use siumai::{Siumai, language};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hub = Siumai::builder()
         .openai_compatible("local-inference", "http://localhost:8000/v1")?
         .build()?;
-    let client = hub.language("your-served-model")?;
-    let response = client.generate("Hello").await?;
+    let model = hub.language("your-served-model")?;
+    let response = language::generate(&model, "Hello").await?;
     if let Some(text) = response.output_text() {
         println!("{text}");
     }
@@ -108,7 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Use `.configure(|builder| builder.with_api_key(key))` before `.build()` for a gateway that
-expects bearer authentication. The same client supports `.stream("Hello").await?`. Replace
+expects bearer authentication. The same model supports `language::stream(&model, "Hello").await?`. Replace
 `your-served-model` with a model the endpoint serves. Construction and model binding are
 synchronous and network-free.
 

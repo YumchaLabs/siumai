@@ -27,6 +27,7 @@ use super::wire::{StreamEventWire, StreamMessageDeltaWire, StreamMessageStartWir
 /// The explicit `message_stop` event is the only successful protocol terminal;
 /// clean EOF before it is an unexpected-EOF failure.
 /// A thinking block requires a signature by `content_block_stop`.
+/// A tool block with truncated JSON is discarded only if the terminal reason is `max_tokens`.
 pub struct MessagesStreamDecoder {
     scope: ProviderScope,
     requested_model: ModelId,
@@ -40,6 +41,7 @@ pub struct MessagesStreamDecoder {
     stop_details: Option<Value>,
     provider_metadata: BTreeMap<String, Value>,
     refusal_event_emitted: bool,
+    truncated_tool_input: bool,
     active_blocks: BTreeMap<u64, ActiveBlock>,
     completed_blocks: BTreeMap<u64, Vec<ContentPart>>,
     response_diagnostics: ResponseDiagnostics,
@@ -77,6 +79,7 @@ impl MessagesStreamDecoder {
             stop_details: None,
             provider_metadata: BTreeMap::new(),
             refusal_event_emitted: false,
+            truncated_tool_input: false,
             active_blocks: BTreeMap::new(),
             completed_blocks: BTreeMap::new(),
             response_diagnostics: ResponseDiagnostics::default(),
@@ -93,10 +96,10 @@ impl MessagesStreamDecoder {
             return Err(MessagesCodecError::UnexpectedEof.into());
         }
         let envelope = serde_json::from_str::<Value>(frame)
-            .map_err(MessagesCodecError::JsonDecode)
+            .map_err(MessagesCodecError::json_decode)
             .map_err(Error::from)?;
         let event = serde_json::from_value::<StreamEventWire>(envelope.clone())
-            .map_err(MessagesCodecError::JsonDecode)
+            .map_err(MessagesCodecError::json_decode)
             .map_err(Error::from)?;
         match event.kind.as_str() {
             "message_start" => self.message_start(&event).map_err(Error::from),
@@ -138,7 +141,7 @@ impl MessagesStreamDecoder {
         }
         let message = required_field(event, "message")?;
         let message = serde_json::from_value::<StreamMessageStartWire>(message.clone())
-            .map_err(MessagesCodecError::JsonDecode)?;
+            .map_err(MessagesCodecError::json_decode)?;
         if message.kind != "message" || message.role != "assistant" || message.id.trim().is_empty()
         {
             return Err(MessagesCodecError::ProtocolViolation {
@@ -220,7 +223,11 @@ impl MessagesStreamDecoder {
                     reason: "content stop referenced an unknown block",
                 })?;
         let ending = block.ending_event();
-        let wire_block = block.into_value()?;
+        let Some(wire_block) = block.into_value()? else {
+            self.truncated_tool_input = true;
+            self.completed_blocks.insert(index, Vec::new());
+            return Ok(Vec::new());
+        };
         let model = self
             .response_model
             .as_ref()
@@ -262,7 +269,7 @@ impl MessagesStreamDecoder {
         let delta = serde_json::from_value::<StreamMessageDeltaWire>(
             required_field(event, "delta")?.clone(),
         )
-        .map_err(MessagesCodecError::JsonDecode)?;
+        .map_err(MessagesCodecError::json_decode)?;
         for (key, value) in &event.fields {
             if key != "delta" && key != "usage" {
                 self.provider_metadata.insert(key.clone(), value.clone());
@@ -310,7 +317,7 @@ impl MessagesStreamDecoder {
         }
         if let Some(usage) = event.field("usage") {
             let usage = serde_json::from_value::<UsageWire>(usage.clone())
-                .map_err(MessagesCodecError::JsonDecode)?;
+                .map_err(MessagesCodecError::json_decode)?;
             self.usage.merge(usage);
         }
         Ok(events)
@@ -322,6 +329,9 @@ impl MessagesStreamDecoder {
             return Err(MessagesCodecError::ProtocolViolation {
                 reason: "message_stop arrived before all content blocks stopped",
             });
+        }
+        if self.truncated_tool_input && self.stop_reason.as_deref() != Some("max_tokens") {
+            return Err(invalid_tool_json());
         }
         let id = self
             .message_id
@@ -878,7 +888,7 @@ impl ActiveBlock {
         }
     }
 
-    fn into_value(mut self) -> Result<Value, MessagesCodecError> {
+    fn into_value(mut self) -> Result<Option<Value>, MessagesCodecError> {
         let object = match &mut self {
             Self::Text { object, text, .. } => {
                 object.insert("text".to_string(), Value::String(std::mem::take(text)));
@@ -924,7 +934,9 @@ impl ActiveBlock {
                 partial_input,
                 ..
             } => {
-                let input = assemble_tool_input(initial_input, partial_input)?;
+                let Some(input) = assemble_tool_input(initial_input, partial_input)? else {
+                    return Ok(None);
+                };
                 object.insert("input".to_string(), input);
                 std::mem::take(object)
             }
@@ -933,38 +945,49 @@ impl ActiveBlock {
                 initial_input,
                 partial_input,
             } => {
-                let input = assemble_tool_input(initial_input, partial_input)?;
+                let Some(input) = assemble_tool_input(initial_input, partial_input)? else {
+                    return Ok(None);
+                };
                 object.insert("input".to_string(), input);
                 std::mem::take(object)
             }
             Self::Static { object } => std::mem::take(object),
         };
-        Ok(Value::Object(object))
+        Ok(Some(Value::Object(object)))
     }
 }
 
 fn assemble_tool_input(
     initial_input: &mut Option<Value>,
     partial_input: &str,
-) -> Result<Value, MessagesCodecError> {
-    let input = if partial_input.is_empty() {
-        initial_input
+) -> Result<Option<Value>, MessagesCodecError> {
+    if partial_input.is_empty() {
+        return initial_input
             .take()
+            .map(Some)
             .ok_or(MessagesCodecError::ProtocolViolation {
                 reason: "streamed tool input was omitted",
-            })?
-    } else {
-        if initial_input
-            .as_ref()
-            .is_some_and(|value| !value.as_object().is_some_and(Map::is_empty))
-        {
-            return Err(MessagesCodecError::ProtocolViolation {
-                reason: "tool input mixed a populated start value with JSON deltas",
             });
-        }
-        serde_json::from_str(partial_input).map_err(MessagesCodecError::JsonDecode)?
-    };
-    Ok(input)
+    }
+    if initial_input
+        .as_ref()
+        .is_some_and(|value| !value.as_object().is_some_and(Map::is_empty))
+    {
+        return Err(MessagesCodecError::ProtocolViolation {
+            reason: "tool input mixed a populated start value with JSON deltas",
+        });
+    }
+    match serde_json::from_str(partial_input) {
+        Ok(input) => Ok(Some(input)),
+        Err(error) if error.is_eof() => Ok(None),
+        Err(_) => Err(invalid_tool_json()),
+    }
+}
+
+fn invalid_tool_json() -> MessagesCodecError {
+    MessagesCodecError::ProtocolViolation {
+        reason: "streamed tool input was not valid JSON",
+    }
 }
 
 fn ensure_initial_tool_input_bound(input: Option<&Value>) -> Result<(), MessagesCodecError> {

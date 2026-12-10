@@ -41,6 +41,18 @@ impl DelegationBudget {
         })
     }
 
+    pub(crate) fn remaining_steps(&self) -> u32 {
+        let remaining = *self
+            .0
+            .remaining
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.0
+            .parent
+            .as_ref()
+            .map_or(remaining, |parent| remaining.min(parent.remaining_steps()))
+    }
+
     pub(crate) fn charge_step(&self) -> Result<(), BudgetError> {
         // Lock only from the current run toward the root. Charge each ancestor exactly once
         // and leave every counter unchanged if any limit is exhausted.
@@ -75,7 +87,7 @@ pub enum BudgetKind {
     ArgumentBytesTotal,
     ResultBytesPerCall,
     ResultBytesTotal,
-    SnapshotBytes,
+    StructuredOutputBytes,
     PendingApprovals,
     KnownTokens,
     KnownCostMicrounits,
@@ -162,18 +174,18 @@ impl Default for RunTimeouts {
     }
 }
 
-/// Immutable limits for one tool-loop or structured-output run.
+/// Immutable limits for one run, including repair steps and approval continuations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunBudget {
-    max_model_steps: u32,
+    max_steps: u32,
     max_tool_calls: u32,
     max_concurrent_tools: usize,
     max_argument_bytes_per_call: usize,
     max_argument_bytes_total: usize,
     max_result_bytes_per_call: usize,
     max_result_bytes_total: usize,
-    max_snapshot_bytes: usize,
     max_pending_approvals: u32,
+    max_structured_output_bytes: usize,
     max_known_tokens: Option<u64>,
     max_known_cost_microunits: Option<u64>,
     timeouts: RunTimeouts,
@@ -184,8 +196,8 @@ impl RunBudget {
         RunBudgetBuilder::default()
     }
 
-    pub fn max_model_steps(&self) -> u32 {
-        self.max_model_steps
+    pub fn max_steps(&self) -> u32 {
+        self.max_steps
     }
 
     pub fn max_tool_calls(&self) -> u32 {
@@ -212,12 +224,17 @@ impl RunBudget {
         self.max_result_bytes_total
     }
 
-    pub fn max_snapshot_bytes(&self) -> usize {
-        self.max_snapshot_bytes
-    }
-
     pub fn max_pending_approvals(&self) -> u32 {
         self.max_pending_approvals
+    }
+
+    /// Maximum bytes of candidate structured output retained for each model step.
+    pub fn max_structured_output_bytes(&self) -> usize {
+        self.max_structured_output_bytes
+    }
+
+    pub(crate) fn set_max_steps(&mut self, value: u32) {
+        self.max_steps = value;
     }
 
     pub fn max_known_tokens(&self) -> Option<u64> {
@@ -237,17 +254,30 @@ impl RunBudget {
     }
 
     /// Select the earliest total deadline without extending a caller deadline.
+    ///
+    /// An unrepresentable total duration does not constrain a caller deadline. Without one,
+    /// it uses a representable far-future deadline.
     pub fn deadline_from(&self, now: Instant, caller_deadline: Option<Instant>) -> Instant {
-        let budget_deadline = now.checked_add(self.timeouts.total).unwrap_or(now);
-        caller_deadline.map_or(budget_deadline, |deadline| deadline.min(budget_deadline))
+        let mut duration = self.timeouts.total;
+        if let Some(budget_deadline) = now.checked_add(duration) {
+            return caller_deadline
+                .map_or(budget_deadline, |deadline| deadline.min(budget_deadline));
+        }
+        if let Some(deadline) = caller_deadline {
+            return deadline;
+        }
+        loop {
+            duration /= 2;
+            if let Some(deadline) = now.checked_add(duration) {
+                return deadline;
+            }
+        }
     }
 }
 
 impl Default for RunBudget {
     fn default() -> Self {
-        RunBudgetBuilder::default()
-            .build()
-            .expect("default run budget must remain valid")
+        RunBudgetBuilder::default().budget
     }
 }
 
@@ -261,15 +291,15 @@ impl Default for RunBudgetBuilder {
     fn default() -> Self {
         Self {
             budget: RunBudget {
-                max_model_steps: 16,
+                max_steps: 16,
                 max_tool_calls: 64,
                 max_concurrent_tools: 4,
                 max_argument_bytes_per_call: 256 * 1024,
                 max_argument_bytes_total: 2 * 1024 * 1024,
                 max_result_bytes_per_call: 1024 * 1024,
                 max_result_bytes_total: 8 * 1024 * 1024,
-                max_snapshot_bytes: 16 * 1024 * 1024,
                 max_pending_approvals: 32,
+                max_structured_output_bytes: crate::DEFAULT_MAX_PARTIAL_JSON_BYTES,
                 max_known_tokens: None,
                 max_known_cost_microunits: None,
                 timeouts: RunTimeouts::default(),
@@ -279,8 +309,8 @@ impl Default for RunBudgetBuilder {
 }
 
 impl RunBudgetBuilder {
-    pub fn max_model_steps(mut self, value: u32) -> Self {
-        self.budget.max_model_steps = value;
+    pub fn max_steps(mut self, value: u32) -> Self {
+        self.budget.max_steps = value;
         self
     }
 
@@ -306,14 +336,19 @@ impl RunBudgetBuilder {
         self
     }
 
-    pub fn max_snapshot_bytes(mut self, value: usize) -> Self {
-        self.budget.max_snapshot_bytes = value;
-        self
-    }
-
     pub fn max_pending_approvals(mut self, value: u32) -> Self {
         self.budget.max_pending_approvals = value;
         self
+    }
+
+    pub fn max_structured_output_bytes(mut self, value: usize) -> Self {
+        self.budget.max_structured_output_bytes = value;
+        self
+    }
+
+    /// Limit the sum of total tokens reported by the model attempts.
+    pub fn max_tokens(self, value: u64) -> Self {
+        self.max_known_tokens(Some(value))
     }
 
     pub fn max_known_tokens(mut self, value: Option<u64>) -> Self {
@@ -332,7 +367,7 @@ impl RunBudgetBuilder {
     }
 
     pub fn build(self) -> Result<RunBudget, BudgetError> {
-        validate_nonzero("max_model_steps", self.budget.max_model_steps as u64)?;
+        validate_nonzero("max_steps", self.budget.max_steps as u64)?;
         validate_nonzero("max_tool_calls", self.budget.max_tool_calls as u64)?;
         validate_nonzero(
             "max_concurrent_tools",
@@ -354,7 +389,6 @@ impl RunBudgetBuilder {
             "max_result_bytes_total",
             self.budget.max_result_bytes_total as u64,
         )?;
-        validate_nonzero("max_snapshot_bytes", self.budget.max_snapshot_bytes as u64)?;
         validate_nonzero(
             "max_pending_approvals",
             self.budget.max_pending_approvals as u64,
@@ -416,11 +450,7 @@ impl BudgetLedger {
 
     pub fn charge_model_step(&mut self, budget: &RunBudget) -> Result<(), BudgetError> {
         let next = checked_increment(self.model_steps, BudgetKind::ModelSteps)?;
-        enforce(
-            BudgetKind::ModelSteps,
-            next as u64,
-            budget.max_model_steps as u64,
-        )?;
+        enforce(BudgetKind::ModelSteps, next as u64, budget.max_steps as u64)?;
         self.model_steps = next;
         Ok(())
     }
@@ -590,7 +620,7 @@ mod tests {
     #[test]
     fn limits_are_checked_before_accounting_can_continue() {
         let budget = RunBudget::builder()
-            .max_model_steps(1)
+            .max_steps(1)
             .max_tool_calls(1)
             .max_argument_bytes(4, 4)
             .max_result_bytes(4, 4)
@@ -644,6 +674,23 @@ mod tests {
         let now = Instant::now();
         let caller = now + Duration::from_secs(1);
         assert_eq!(budget.deadline_from(now, Some(caller)), caller);
+    }
+
+    #[test]
+    fn overflowing_total_timeout_preserves_caller_deadline_or_remains_far_in_future() {
+        let timeouts = RunTimeouts::new(
+            Duration::MAX,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let budget = RunBudget::builder().timeouts(timeouts).build().unwrap();
+        let now = Instant::now();
+        let caller = now + Duration::from_secs(1);
+        assert_eq!(budget.deadline_from(now, Some(caller)), caller);
+        assert!(budget.deadline_from(now, None) > caller);
     }
 
     #[test]

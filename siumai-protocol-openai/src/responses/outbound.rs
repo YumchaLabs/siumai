@@ -314,15 +314,25 @@ pub(super) fn response_value(
         ("input_tokens", usage.input_tokens_opt()),
         ("output_tokens", usage.output_tokens_opt()),
         ("total_tokens", usage.total_tokens_opt()),
+        ("orchestration_tokens", usage.orchestration_tokens.value()),
     ] {
         if let Some(count) = count {
             counts.insert(field.to_owned(), count.into());
         }
     }
-    if let Some(cached_tokens) = usage.cache_read_tokens_opt() {
+    let mut input_details = Map::new();
+    for (field, count) in [
+        ("cached_tokens", usage.cache_read_tokens_opt()),
+        ("cache_write_tokens", usage.cache_write_tokens_opt()),
+    ] {
+        if let Some(count) = count {
+            input_details.insert(field.to_owned(), count.into());
+        }
+    }
+    if !input_details.is_empty() {
         counts.insert(
             "input_tokens_details".to_owned(),
-            json!({"cached_tokens": cached_tokens}),
+            Value::Object(input_details),
         );
     }
     if let Some(reasoning_tokens) = usage.reasoning_tokens_opt() {

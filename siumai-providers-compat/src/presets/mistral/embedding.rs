@@ -9,7 +9,7 @@ use siumai_core::{
 };
 
 use crate::extension::v2::{DirectResponse, PreparedJsonBody};
-use crate::internal::http::language::model_error_context;
+use siumai_compat_core::http::model_error_context;
 
 use super::super::native::{NativeModel, request_error, response_request_id};
 use super::MistralProvider;

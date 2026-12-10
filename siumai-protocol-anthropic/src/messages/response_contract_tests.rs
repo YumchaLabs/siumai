@@ -1552,9 +1552,13 @@ fn direct_compaction_is_incomplete_and_replays_only_in_the_same_scope() {
         native.data()["encrypted_content"],
         "encrypted-compaction-state"
     );
-    assert_eq!(response.usage().input_tokens, UsageValue::Known(150));
+    assert_eq!(response.usage().input_tokens, UsageValue::Known(162));
+    assert_eq!(
+        response.usage().no_cache_input_tokens(),
+        UsageValue::Known(150)
+    );
     assert_eq!(response.usage().output_tokens, UsageValue::Known(6));
-    assert_eq!(response.usage().total_tokens, UsageValue::Known(156));
+    assert_eq!(response.usage().total_tokens, UsageValue::Known(168));
     assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(0));
     assert_eq!(response.usage().cache_read_tokens, UsageValue::Known(5));
     assert_eq!(response.usage().cache_write_tokens, UsageValue::Known(7));
@@ -2195,6 +2199,234 @@ fn streamed_fallback_updates_served_model_and_keeps_iteration_metadata() {
 }
 
 #[test]
+fn iteration_aggregation_keeps_missing_executor_fields_unknown() {
+    let wire = serde_json::from_value(json!({
+        "input_tokens": 100,
+        "iterations": [
+            {"type": "compaction", "input_tokens": 10, "output_tokens": 2},
+            {"type": "message", "output_tokens": 0},
+            {"type": "advisor_message", "input_tokens": 1, "output_tokens": 5, "cache_read_input_tokens": 3}
+        ]
+    })).expect("decode usage wire");
+    let usage = super::response::decode_usage(&wire);
+    assert_eq!(usage.input_tokens, UsageValue::Unknown);
+    assert_eq!(usage.output_tokens, UsageValue::Known(2));
+    assert_eq!(usage.cache_read_tokens, UsageValue::Unknown);
+    assert_eq!(usage.cache_write_tokens, UsageValue::Unknown);
+    assert_eq!(usage.total_tokens, UsageValue::Unknown);
+}
+
+#[test]
+fn iteration_cache_creation_ttl_breakdowns_keep_unknown_counts_and_wire_evidence() {
+    for (breakdown, explicit, writes, input, total) in [
+        (
+            json!({"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 5}),
+            None,
+            Some(8),
+            Some(18),
+            Some(20),
+        ),
+        (
+            json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}),
+            None,
+            Some(0),
+            Some(10),
+            Some(12),
+        ),
+        (
+            json!({"ephemeral_5m_input_tokens": 3}),
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            json!({"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 5, "ephemeral_24h_input_tokens": 11}),
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            json!({"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": "unquantified"}),
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            json!({"ephemeral_5m_input_tokens": u64::MAX, "ephemeral_1h_input_tokens": 1}),
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            json!({"ephemeral_24h_input_tokens": 11}),
+            Some(11),
+            Some(11),
+            Some(21),
+            Some(23),
+        ),
+        (json!({}), None, None, Some(10), Some(12)),
+    ] {
+        let wire = serde_json::from_value(json!({
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "iterations": [{"type": "message", "input_tokens": 10, "output_tokens": 2,
+                "cache_creation_input_tokens": explicit, "cache_creation": breakdown}]
+        }))
+        .unwrap();
+        let usage = super::response::decode_usage(&wire);
+        assert_eq!(usage.cache_write_tokens, UsageValue::from(writes));
+        assert_eq!(usage.input_tokens, UsageValue::from(input));
+        assert_eq!(usage.total_tokens, UsageValue::from(total));
+        assert_eq!(
+            usage.provider[PROTOCOL_ID]["iterations"][0]["cache_creation"],
+            breakdown
+        );
+    }
+}
+
+#[test]
+fn streamed_fallback_attributes_only_its_own_cache_usage() {
+    for (fallback_read, terminal_read, expected_read, input) in [
+        (Some(0), None, Some(0), 412),
+        (None, None, None, 412),
+        (Some(0), Some(2), Some(2), 414),
+    ] {
+        let mut decoder = MessagesStreamDecoder::new(scope(), model());
+        let start = json!({"type": "message_start", "message": {
+            "id": "msg_fallback_cache", "type": "message", "role": "assistant", "model": model().as_str(),
+            "usage": {"input_tokens": 408, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 9}
+        }});
+        let mut delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {
+            "input_tokens": 412,
+            "output_tokens": 264,
+            "iterations": [
+                {"type": "message", "input_tokens": 408, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 9},
+                {"type": "fallback_message", "input_tokens": 412, "output_tokens": 264, "cache_read_input_tokens": fallback_read}
+            ]
+        }});
+        if let Some(read) = terminal_read {
+            delta["usage"]["cache_read_input_tokens"] = json!(read);
+        }
+        decoder.decode(&start.to_string()).unwrap();
+        decoder.decode(&delta.to_string()).unwrap();
+        let events = decoder.decode(r#"{"type":"message_stop"}"#).unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            events.last()
+        else {
+            panic!("expected completed fallback response");
+        };
+        let usage = response.usage();
+        assert_eq!(usage.cache_read_tokens, UsageValue::from(expected_read));
+        assert_eq!(usage.cache_write_tokens, UsageValue::Unknown);
+        assert_eq!(usage.input_tokens, UsageValue::Known(input));
+        assert_eq!(usage.total_tokens, UsageValue::Known(input + 264));
+        assert!(
+            usage.provider[PROTOCOL_ID]
+                .get("cache_creation_input_tokens")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn truncated_tool_json_is_resolved_by_the_message_stop_reason() {
+    let assert_invalid_json = |error: siumai_core::Error| {
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert!(matches!(
+            error
+                .sensitive_source()
+                .and_then(|source| source.expose().downcast_ref::<MessagesCodecError>()),
+            Some(MessagesCodecError::ProtocolViolation {
+                reason: "streamed tool input was not valid JSON"
+            })
+        ));
+    };
+    for (partial_json, stop_reason, truncated) in [
+        (r#"{"city":"Os"#, "max_tokens", true),
+        (r#"{"city":"Os"#, "end_turn", true),
+        (r#"{"city":"Os"#, "tool_use", true),
+        (r#"{"city":]"#, "max_tokens", false),
+    ] {
+        let mut decoder = MessagesStreamDecoder::new(scope(), model());
+        for frame in [
+            json!({"type":"message_start", "message":{"id":"msg_truncated", "type":"message", "role":"assistant", "model":model().as_str(), "usage":{"input_tokens":7}}}),
+            json!({"type":"content_block_start", "index":0, "content_block":{"type":"text", "text":"Before the tool call"}}),
+            json!({"type":"content_block_stop", "index":0}),
+            json!({"type":"content_block_start", "index":1, "content_block":{"type":"tool_use", "id":"toolu_truncated", "name":"lookup", "input":{}}}),
+            json!({"type":"content_block_delta", "index":1, "delta":{"type":"input_json_delta", "partial_json":partial_json}}),
+        ] {
+            decoder.decode(&frame.to_string()).unwrap();
+        }
+        let block_stop = decoder.decode(r#"{"type":"content_block_stop","index":1}"#);
+        if !truncated {
+            assert_invalid_json(block_stop.unwrap_err());
+            continue;
+        }
+        assert!(block_stop.unwrap().is_empty());
+        let delta = json!({"type":"message_delta", "delta":{"stop_reason":stop_reason}, "usage":{"output_tokens": 13}});
+        decoder.decode(&delta.to_string()).unwrap();
+        let terminal = decoder.decode(r#"{"type":"message_stop"}"#);
+        if stop_reason == "max_tokens" {
+            let events = terminal.unwrap();
+            let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+                events.last()
+            else {
+                panic!("expected incomplete response");
+            };
+            assert_eq!(
+                response.termination(),
+                &LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens)
+            );
+            assert_eq!(
+                response.content(),
+                &[ContentPart::text("Before the tool call")]
+            );
+            assert_eq!(response.usage().input_tokens, UsageValue::Known(7));
+            assert_eq!(response.usage().output_tokens, UsageValue::Known(13));
+            assert_eq!(response.usage().total_tokens, UsageValue::Known(20));
+        } else {
+            assert_invalid_json(terminal.unwrap_err());
+        }
+    }
+}
+
+#[test]
+fn json_type_errors_redact_private_values_from_the_entire_source_chain() {
+    use std::error::Error;
+
+    fn assert_redacted(error: &dyn Error) -> bool {
+        let mut source = Some(error);
+        let mut saw_serde_diagnostics = false;
+        while let Some(error) = source {
+            let diagnostic = format!("{error:?} {error}");
+            assert!(!diagnostic.contains("PRIVATE_TOKEN_VALUE"));
+            saw_serde_diagnostics |= diagnostic.contains("invalid JSON (Data,")
+                && diagnostic.contains("line")
+                && diagnostic.contains("column");
+            source = error.source();
+        }
+        saw_serde_diagnostics
+    }
+
+    let message = json!({"id":"msg_invalid_usage", "type":"message", "role":"assistant", "model":model().as_str(),
+        "usage":{"input_tokens":"PRIVATE_TOKEN_VALUE"}});
+    let error = decode_response(message.to_string().as_bytes(), &scope(), &model()).unwrap_err();
+    assert!(matches!(error, MessagesCodecError::JsonDecode(_)));
+    assert!(assert_redacted(&error));
+
+    let mut decoder = MessagesStreamDecoder::new(scope(), model());
+    let frame = json!({"type":"message_start", "message":message});
+    let error = decoder.decode(&frame.to_string()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+    assert!(!assert_redacted(&error));
+    assert!(assert_redacted(error.sensitive_source().unwrap().expose()));
+}
+
+#[test]
 fn advisor_iterations_do_not_duplicate_top_level_usage() {
     let body = serde_json::to_vec(&json!({
         "id": "msg_advisor_usage",
@@ -2337,4 +2569,146 @@ fn streamed_signed_compaction_rejects_deltas_but_threshold_compaction_accumulate
             );
         }
     }
+}
+
+#[test]
+fn decode_usage_includes_cache_buckets_handles_partial_iterations_and_preserves_extra_cache_fields()
+{
+    let body = json!({
+        "id": "msg_cache_totals",
+        "type": "message",
+        "role": "assistant",
+        "model": model().as_str(),
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 20,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 5,
+            "output_tokens": 10
+        }
+    });
+    let decoded = decode_response(
+        &serde_json::to_vec(&body).unwrap(),
+        &scoped_replay_domain("workspace-a"),
+        &model(),
+    )
+    .unwrap();
+    assert_eq!(
+        decoded.usage().no_cache_input_tokens(),
+        UsageValue::Known(20)
+    );
+    assert_eq!(decoded.usage().input_tokens, UsageValue::Known(125));
+    assert_eq!(decoded.usage().cache_read_tokens, UsageValue::Known(100));
+    assert_eq!(decoded.usage().cache_write_tokens, UsageValue::Known(5));
+    assert_eq!(decoded.usage().output_tokens, UsageValue::Known(10));
+    assert_eq!(decoded.usage().total_tokens, UsageValue::Known(135));
+
+    // Partial cache reporting across executor iterations must remain Unknown rather than inventing a total.
+    let partial_body = json!({
+        "id": "msg_partial_cache",
+        "type": "message",
+        "role": "assistant",
+        "model": model().as_str(),
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 21,
+            "output_tokens": 5,
+            "iterations": [
+                {
+                    "type": "compaction",
+                    "input_tokens": 13,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": 7,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 3,
+                        "ephemeral_24h_input_tokens": 11
+                    }
+                },
+                {
+                    "type": "message",
+                    "input_tokens": 21,
+                    "output_tokens": 5
+                }
+            ]
+        }
+    });
+    let partial = decode_response(
+        &serde_json::to_vec(&partial_body).unwrap(),
+        &scoped_replay_domain("workspace-a"),
+        &model(),
+    )
+    .unwrap();
+    assert_eq!(
+        partial.usage().no_cache_input_tokens(),
+        UsageValue::Known(34)
+    );
+    assert_eq!(partial.usage().cache_read_tokens, UsageValue::Unknown);
+    assert_eq!(partial.usage().input_tokens, UsageValue::Unknown);
+    assert_eq!(partial.usage().total_tokens, UsageValue::Unknown);
+    assert_eq!(partial.usage().output_tokens, UsageValue::Known(7));
+    assert_eq!(
+        partial.usage().provider[PROTOCOL_ID]["iterations"][0]["cache_creation"]["ephemeral_24h_input_tokens"],
+        json!(11)
+    );
+
+    // If a compaction iteration omits cache_read while the message iteration and top-level
+    // usage report it, top-level usage cannot backfill compaction, so the total remains Unknown.
+    let compaction_missing_body = json!({
+        "id": "msg_compaction_missing_cache",
+        "type": "message",
+        "role": "assistant",
+        "model": model().as_str(),
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 21,
+            "output_tokens": 5,
+            "cache_read_input_tokens": 7,
+            "iterations": [
+                {"type": "compaction", "input_tokens": 13, "output_tokens": 2},
+                {"type": "message", "input_tokens": 21, "output_tokens": 5, "cache_read_input_tokens": 7}
+            ]
+        }
+    });
+    let compaction_missing = decode_response(
+        &serde_json::to_vec(&compaction_missing_body).unwrap(),
+        &scoped_replay_domain("workspace-a"),
+        &model(),
+    )
+    .unwrap();
+    assert_eq!(
+        compaction_missing.usage().cache_read_tokens,
+        UsageValue::Unknown
+    );
+    assert_eq!(compaction_missing.usage().input_tokens, UsageValue::Unknown);
+    assert_eq!(compaction_missing.usage().total_tokens, UsageValue::Unknown);
+
+    // Overflowing input + cache sum preserves Unknown instead of wrapping.
+    let overflow_body = json!({
+        "id": "msg_overflow",
+        "type": "message",
+        "role": "assistant",
+        "model": model().as_str(),
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": u64::MAX,
+            "cache_read_input_tokens": 1,
+            "output_tokens": 1
+        }
+    });
+    let overflow = decode_response(
+        &serde_json::to_vec(&overflow_body).unwrap(),
+        &scoped_replay_domain("workspace-a"),
+        &model(),
+    )
+    .unwrap();
+    assert_eq!(
+        overflow.usage().no_cache_input_tokens(),
+        UsageValue::Known(u64::MAX)
+    );
+    assert_eq!(overflow.usage().input_tokens, UsageValue::Unknown);
+    assert_eq!(overflow.usage().total_tokens, UsageValue::Unknown);
 }

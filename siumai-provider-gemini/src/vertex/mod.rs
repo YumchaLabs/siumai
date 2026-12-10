@@ -104,3 +104,5 @@ pub(crate) use language::{
 
 #[cfg(test)]
 mod tests;
+
+pub use crate::veo::VertexVeoOptions;

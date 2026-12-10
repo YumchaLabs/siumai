@@ -116,6 +116,31 @@ impl fmt::Debug for HttpClientTlsConfig {
     }
 }
 
+/// Explicit wrapper around a caller-built [`reqwest::Client`].
+///
+/// Wrapping a prebuilt client acknowledges that redirect policy, DNS rebinding
+/// checks, TLS verification, and proxy routing are caller-owned while Siumai
+/// continues enforcing admission limits, deadlines, cancellation, replay-safe
+/// retries, and bounded response reading.
+#[derive(Clone)]
+pub struct TrustedHttpClient(reqwest::Client);
+
+impl TrustedHttpClient {
+    pub fn new(client: reqwest::Client) -> Self {
+        Self(client)
+    }
+
+    pub fn into_inner(self) -> reqwest::Client {
+        self.0
+    }
+}
+
+impl fmt::Debug for TrustedHttpClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("TrustedHttpClient([CALLER_MANAGED])")
+    }
+}
+
 /// Immutable settings for one provider-owned stateless HTTP transport.
 ///
 /// This value configures only [`crate::ProviderTransport`]. Provider WebSocket,
@@ -139,7 +164,7 @@ pub struct ProviderHttpTransportSettings {
     observer: Arc<dyn TransportObserver>,
     observer_configured: bool,
     route: HttpTransportRoute,
-    custom_client: Option<reqwest::Client>,
+    custom_client: Option<TrustedHttpClient>,
     tls_config: Option<HttpClientTlsConfig>,
 }
 
@@ -159,7 +184,7 @@ impl ProviderHttpTransportSettings {
     ///
     /// Compatible with [`Self::strict_direct`], [`HttpTransportRoute::SystemProxy`],
     /// and [`HttpTransportRoute::TrustedConnect`]. Cannot be combined with
-    /// [`Self::with_custom_client`].
+    /// [`Self::with_trusted_client`].
     pub fn with_tls_config(
         mut self,
         tls_config: HttpClientTlsConfig,
@@ -171,7 +196,7 @@ impl ProviderHttpTransportSettings {
         Ok(self)
     }
 
-    /// Supply an unmanaged, caller-built [`reqwest::Client`] instead of letting Siumai build one.
+    /// Supply an unmanaged, caller-built [`TrustedHttpClient`] instead of letting Siumai build one.
     ///
     /// Because a prebuilt client already finalized its redirect, DNS, TLS, retry, and proxy
     /// configuration, Siumai **cannot** enforce `redirect::Policy::none()` (meaning custom
@@ -185,9 +210,9 @@ impl ProviderHttpTransportSettings {
     ///
     /// Cannot be combined with [`HttpTransportRoute::Direct`] (including [`Self::strict_direct`]),
     /// [`HttpTransportRoute::TrustedConnect`], or [`Self::with_tls_config`].
-    pub fn with_custom_client(
+    pub fn with_trusted_client(
         mut self,
-        client: reqwest::Client,
+        client: TrustedHttpClient,
     ) -> Result<Self, TransportConfigError> {
         if self.tls_config.is_some() {
             return Err(TransportConfigError::CustomClientConflictsWithTlsConfig);
@@ -205,13 +230,13 @@ impl ProviderHttpTransportSettings {
         Ok(self)
     }
 
-    /// Return whether a caller-managed custom [`reqwest::Client`] is configured.
+    /// Return whether a caller-managed [`TrustedHttpClient`] is configured.
     pub fn has_custom_client(&self) -> bool {
         self.custom_client.is_some()
     }
 
     pub(crate) fn custom_client(&self) -> Option<&reqwest::Client> {
-        self.custom_client.as_ref()
+        self.custom_client.as_ref().map(|client| &client.0)
     }
 
     pub(crate) fn tls_config(&self) -> Option<&HttpClientTlsConfig> {

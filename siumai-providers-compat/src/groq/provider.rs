@@ -6,7 +6,6 @@ use std::sync::Arc;
 use crate::internal::compat_delegate::{
     delegate_language_model, resolve_replay_domain, with_chat_and_responses_defaults,
 };
-use crate::internal::media::MediaRuntime;
 use crate::internal::support::{MediaProfile, media_scope};
 use crate::openai_compatible::{
     CredentialSourceError, DynamicCredentialSource, OpenAiCompatibleApiMode,
@@ -14,6 +13,7 @@ use crate::openai_compatible::{
     OpenAiCompatibleProvider,
 };
 use jiff::civil::Date;
+use siumai_compat_core::media::MediaRuntime;
 use siumai_core::{
     ApiStability, CatalogError, InvalidId, LanguageModelProvider, Model, ModelFamily, ModelId,
     ModelLookupError, ModelOperation, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
@@ -119,8 +119,8 @@ pub struct GroqProvider {
 impl GroqProvider {
     /// Construct the default provider using `GROQ_API_KEY`.
     pub fn from_env() -> Result<Self, GroqConfigError> {
-        let key =
-            crate::internal::env::nonblank("GROQ_API_KEY").ok_or(GroqConfigError::MissingApiKey)?;
+        let key = siumai_compat_core::env::nonblank("GROQ_API_KEY")
+            .ok_or(GroqConfigError::MissingApiKey)?;
         Self::from_api_key(key)
     }
 

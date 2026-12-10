@@ -36,8 +36,10 @@ static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(0);
 /// Controls which upstream content an Anthropic Messages projection may omit.
 ///
 /// Both modes require a known output count and a known or unambiguously
-/// derivable uncached input count. Both reject Anthropic-native opaque blocks
-/// because this encoder has no authenticated replay scope.
+/// derivable uncached input count. They reject usage whose scope cannot be
+/// represented by the projected counts, including nonempty usage iterations.
+/// Both reject Anthropic-native opaque blocks because this encoder has no
+/// authenticated replay scope.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MessagesProjectionMode {
@@ -67,9 +69,13 @@ pub fn encode_messages_response_with_mode(
     model: &ModelId,
     mode: MessagesProjectionMode,
 ) -> Result<Value, Error> {
-    let projection = ResponseContent::new(response, mode)?;
+    let projection = ResponseContent::new(response, mode, false)?;
     let id = response_id(response.id())?;
-    let mut message = message(&id, model, UsageProjection::from(response.usage()).value()?);
+    let mut message = message(
+        &id,
+        model,
+        UsageProjection::read(response.usage())?.value()?,
+    );
     message["content"] = Value::Array(
         projection
             .blocks
@@ -416,6 +422,9 @@ impl MessagesSseEncoder {
             else {
                 return Ok(Vec::new());
             };
+            if usage.validate_scope(input_tokens).is_err() {
+                return Ok(Vec::new());
+            }
             batch.push(message_start(
                 &response_id(id.as_deref())?,
                 model,
@@ -463,10 +472,20 @@ impl MessagesSseEncoder {
         if let Some(id) = response.id() {
             validate_id(id)?;
         }
-        if self.saw_unrecognized_foreign_opaque && !has_canonical_output(response.content()) {
+        let has_streamed_stop_text = matches!(
+            response.termination(),
+            LanguageTermination::Completed(LanguageCompletionReason::Stop)
+        ) && self
+            .blocks
+            .iter()
+            .any(|block| matches!(block, SentBlock::Text { text, .. } if !text.is_empty()));
+        if self.saw_unrecognized_foreign_opaque
+            && !has_canonical_output(response.content())
+            && !has_streamed_stop_text
+        {
             return Err(unprojectable_content());
         }
-        let mut projection = ResponseContent::new(response, self.mode)?;
+        let mut projection = ResponseContent::new(response, self.mode, has_streamed_stop_text)?;
         if let Some(streamed_reason) = self.refusal.as_ref() {
             if projection.stop_reason != "refusal" {
                 return Err(protocol(
@@ -486,8 +505,12 @@ impl MessagesSseEncoder {
         }
 
         let mut usage = self.usage;
-        usage.overlay(UsageProjection::from(response.usage()));
+        let terminal_usage = UsageProjection::read(response.usage())?;
+        terminal_usage.validate_input_scope()?;
+        terminal_usage.validate_text_scope()?;
+        usage.overlay(terminal_usage);
         let input_tokens = usage.required_input_tokens()?;
+        usage.validate_scope(input_tokens)?;
         if self
             .started_usage
             .and_then(UsageProjection::input_tokens)
@@ -545,11 +568,7 @@ impl MessagesSseEncoder {
                 batch.extend(block.frames(first_index + index)?)?;
             }
         } else {
-            self.append_terminal_blocks(
-                &projection.blocks,
-                matches!(projection.stop_reason, "refusal" | "max_tokens"),
-                &mut batch,
-            )?;
+            self.append_terminal_blocks(&projection, &mut batch)?;
         }
 
         let mut delta = json!({"stop_reason": projection.stop_reason, "stop_sequence": projection.stop_sequence});
@@ -566,10 +585,12 @@ impl MessagesSseEncoder {
 
     fn append_terminal_blocks(
         &self,
-        blocks: &[OutputBlock<'_>],
-        discard_pending: bool,
+        projection: &ResponseContent<'_>,
         batch: &mut FrameBatch,
     ) -> Result<(), Error> {
+        let blocks = &projection.blocks;
+        let discard_pending = matches!(projection.stop_reason, "refusal" | "max_tokens");
+        let allow_omitted_text = matches!(projection.stop_reason, "end_turn" | "stop_sequence");
         let mut retained = Vec::with_capacity(self.blocks.len());
         let mut bytes = self.content_bytes;
         for block in &self.blocks {
@@ -609,9 +630,12 @@ impl MessagesSseEncoder {
             {
                 continue;
             }
-            if let Some(offset) = retained[next_sent..]
-                .iter()
-                .position(|sent| sent.matches_part(*block))
+            let remaining = &retained[next_sent..];
+            let exact_text = (allow_omitted_text && matches!(block, OutputBlock::Text(_)))
+                .then(|| remaining.iter().position(|sent| sent.matches_value(*block)))
+                .flatten();
+            if let Some(offset) =
+                exact_text.or_else(|| remaining.iter().position(|sent| sent.matches_part(*block)))
             {
                 if next_index != retained.len() {
                     return Err(protocol(
@@ -764,12 +788,17 @@ struct ResponseContent<'a> {
 }
 
 impl<'a> ResponseContent<'a> {
-    fn new(response: &'a LanguageResponse, mode: MessagesProjectionMode) -> Result<Self, Error> {
+    fn new(
+        response: &'a LanguageResponse,
+        mode: MessagesProjectionMode,
+        has_streamed_stop_text: bool,
+    ) -> Result<Self, Error> {
         if response.content().len() > MAX_BLOCKS {
             return Err(limit("Anthropic Messages exceeded the content block limit"));
         }
         let cross_protocol = mode == MessagesProjectionMode::CrossProtocol;
-        let allows_foreign_opaque = cross_protocol || has_canonical_output(response.content());
+        let allows_foreign_opaque =
+            cross_protocol || has_streamed_stop_text || has_canonical_output(response.content());
         let parts = response.content().iter().filter(|part| match part {
             ContentPart::Reasoning { .. } => !cross_protocol,
             ContentPart::ProviderOpaque(item) => {
@@ -917,25 +946,71 @@ struct UsageProjection {
     input: Option<u64>,
     uncached_input: Option<u64>,
     output: Option<u64>,
+    text_output: Option<u64>,
     cache_read: Option<u64>,
     cache_write: Option<u64>,
     reasoning: Option<u64>,
 }
 
-impl From<&Usage> for UsageProjection {
-    fn from(usage: &Usage) -> Self {
-        Self {
+impl UsageProjection {
+    fn read(usage: &Usage) -> Result<Self, Error> {
+        if usage
+            .provider
+            .get(PROTOCOL_ID)
+            .and_then(|details| details.get("iterations"))
+            .is_some_and(|iterations| !iterations.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(protocol(
+                "Anthropic Messages projection cannot represent usage iterations",
+            ));
+        }
+        Ok(Self {
             input: usage.input_tokens_opt(),
             uncached_input: usage.no_cache_input_tokens().value(),
             output: usage.output_tokens_opt(),
+            text_output: usage.text_output_tokens().value(),
             cache_read: usage.cache_read_tokens_opt(),
             cache_write: usage.cache_write_tokens_opt(),
             reasoning: usage.reasoning_tokens_opt(),
-        }
+        })
     }
-}
 
-impl UsageProjection {
+    fn validate_input_scope(self) -> Result<(), Error> {
+        if self.input.is_none() && self.uncached_input.is_some() {
+            return Err(protocol(
+                "Anthropic Messages projection would infer unknown total input usage",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_scope(self, input: u64) -> Result<(), Error> {
+        self.validate_input_scope()?;
+        let projected_input = input
+            .checked_add(self.cache_read.unwrap_or_default())
+            .and_then(|count| count.checked_add(self.cache_write.unwrap_or_default()));
+        if projected_input != self.input {
+            return Err(protocol(
+                "Anthropic Messages projection would change total input usage",
+            ));
+        }
+        self.validate_text_scope()
+    }
+
+    fn validate_text_scope(self) -> Result<(), Error> {
+        if let Some(text) = self
+            .output
+            .zip(self.reasoning)
+            .and_then(|(output, reasoning)| output.checked_sub(reasoning))
+            && self.text_output != Some(text)
+        {
+            return Err(protocol(
+                "Anthropic Messages projection would change text output usage",
+            ));
+        }
+        Ok(())
+    }
+
     fn input_tokens(self) -> Option<u64> {
         self.uncached_input.or_else(|| {
             let input = self.input?;
@@ -954,10 +1029,9 @@ impl UsageProjection {
     }
 
     fn value(self) -> Result<Value, Error> {
-        Ok(self.value_with_counts(
-            self.required_input_tokens()?,
-            self.required_output_tokens()?,
-        ))
+        let input = self.required_input_tokens()?;
+        self.validate_scope(input)?;
+        Ok(self.value_with_counts(input, self.required_output_tokens()?))
     }
 
     fn required_output_tokens(self) -> Result<u64, Error> {
@@ -1010,13 +1084,14 @@ impl UsageProjection {
         self.input = self.input.max(newer.input);
         self.uncached_input = self.uncached_input.max(newer.uncached_input);
         self.output = self.output.max(newer.output);
+        self.text_output = self.text_output.max(newer.text_output);
         self.cache_read = self.cache_read.max(newer.cache_read);
         self.cache_write = self.cache_write.max(newer.cache_write);
         self.reasoning = self.reasoning.max(newer.reasoning);
     }
 
     fn record(&mut self, update: &UsageUpdate) -> Result<(), Error> {
-        let projection = Self::from(update.usage());
+        let projection = Self::read(update.usage())?;
         match update.kind() {
             UsageUpdateKind::Snapshot => self.overlay(projection),
             UsageUpdateKind::Delta => {
@@ -1027,6 +1102,7 @@ impl UsageProjection {
                         projection.uncached_input,
                     )?,
                     output: add_usage_delta(self.output, projection.output)?,
+                    text_output: add_usage_delta(self.text_output, projection.text_output)?,
                     cache_read: add_usage_delta(self.cache_read, projection.cache_read)?,
                     cache_write: add_usage_delta(self.cache_write, projection.cache_write)?,
                     reasoning: add_usage_delta(self.reasoning, projection.reasoning)?,

@@ -49,7 +49,7 @@ pub struct MoonshotProvider {
 impl MoonshotProvider {
     /// Construct the default provider using `MOONSHOT_API_KEY`.
     pub fn from_env() -> Result<Self, MoonshotConfigError> {
-        let key = crate::internal::env::nonblank("MOONSHOT_API_KEY")
+        let key = siumai_compat_core::env::nonblank("MOONSHOT_API_KEY")
             .ok_or(MoonshotConfigError::MissingApiKey)?;
         Self::from_api_key(key)
     }

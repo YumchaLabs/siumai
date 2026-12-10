@@ -1274,7 +1274,7 @@ mod tests {
     async fn data_urls_share_resource_queue_and_in_flight_limits() {
         let downloader = ResourceDownloader::builder()
             .with_limits(TransportLimits {
-                max_connections: 1,
+                max_idle_connections_per_host: 1,
                 max_in_flight_requests: 1,
                 max_queued_requests: 1,
                 ..TransportLimits::default()

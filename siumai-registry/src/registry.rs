@@ -2,15 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use siumai_core::{
-    EmbeddingModel, ImageModel, LanguageModel, ModelId, ProviderRegistration, RerankModel, RouteId,
-    SpeechModel, TranscriptionModel,
+    EmbeddingModel, ImageEditModel, ImageModel, LanguageModel, ModelId, ProviderRegistration,
+    RerankModel, RouteId, SpeechModel, TranscriptionModel, VideoModel,
 };
 
 use crate::route::{
-    RegistryModelContext, contextualize_lookup, with_embedding_route, with_image_route,
-    with_language_route, with_rerank_route, with_speech_route, with_transcription_route,
+    RegistryModelContext, contextualize_lookup, with_embedding_route, with_image_edit_route,
+    with_image_route, with_language_route, with_rerank_route, with_speech_route,
+    with_transcription_route, with_video_route,
 };
-use crate::{ModelReference, RegistryBuildError, RegistryResolveError};
+use crate::{RegistryBuildError, RegistryResolveError, TryIntoModelReference};
 
 /// Immutable route table shared by cheap [`Registry`] handles.
 #[derive(Debug, Clone, Default)]
@@ -76,7 +77,7 @@ impl Registry {
 
     pub fn language_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn LanguageModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -91,7 +92,7 @@ impl Registry {
 
     pub fn embedding_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn EmbeddingModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -106,7 +107,7 @@ impl Registry {
 
     pub fn rerank_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn RerankModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -121,7 +122,7 @@ impl Registry {
 
     pub fn image_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn ImageModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -134,9 +135,24 @@ impl Registry {
         Ok(with_image_route(&context, model))
     }
 
+    pub fn image_edit_model(
+        &self,
+        reference: impl TryIntoModelReference,
+    ) -> Result<Arc<dyn ImageEditModel>, RegistryResolveError> {
+        let (registration, model, context) = self.resolve(reference)?;
+        let model =
+            registration
+                .image_edit_model(model)
+                .map_err(|error| RegistryResolveError::Model {
+                    context: context.clone(),
+                    source: Box::new(contextualize_lookup(error, context.route())),
+                })?;
+        Ok(with_image_edit_route(&context, model))
+    }
+
     pub fn speech_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn SpeechModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model =
@@ -151,7 +167,7 @@ impl Registry {
 
     pub fn transcription_model(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn TranscriptionModel>, RegistryResolveError> {
         let (registration, model, context) = self.resolve(reference)?;
         let model = registration.transcription_model(model).map_err(|error| {
@@ -163,11 +179,26 @@ impl Registry {
         Ok(with_transcription_route(&context, model))
     }
 
+    pub fn video_model(
+        &self,
+        reference: impl TryIntoModelReference,
+    ) -> Result<Arc<dyn VideoModel>, RegistryResolveError> {
+        let (registration, model, context) = self.resolve(reference)?;
+        let model =
+            registration
+                .video_model(model)
+                .map_err(|error| RegistryResolveError::Model {
+                    context: context.clone(),
+                    source: Box::new(contextualize_lookup(error, context.route())),
+                })?;
+        Ok(with_video_route(&context, model))
+    }
+
     fn resolve(
         &self,
-        reference: impl AsRef<str>,
+        reference: impl TryIntoModelReference,
     ) -> Result<(&ProviderRegistration, ModelId, RegistryModelContext), RegistryResolveError> {
-        let reference = ModelReference::parse(reference)?;
+        let reference = reference.try_into_model_reference()?;
         let (route, model) = reference.into_parts();
         let canonical_route = self
             .snapshot
@@ -324,12 +355,11 @@ mod tests {
     use siumai_core::{
         ApiModeId, CacheMiddleware, CallOptions, EmbeddingLimits, EmbeddingRequest,
         EmbeddingResponse, Error, ErrorContext, ErrorKind, GuardrailDecision, GuardrailMiddleware,
-        ImageRequest, ImageResponse, LanguageCallError, LanguageCompletionReason, LanguageRequest,
-        LanguageResponse, LanguageStream, Message, Model, ModelDescriptor, ModelFamily,
-        ModelLookupError, ModelOperation, ProtocolId, ProviderId, ProviderInstanceId,
-        ProviderScope, RerankRequest, RerankResponse, SpeechRequest, SpeechResponse,
-        TranscriptionRequest, TranscriptionResponse, Usage, wrap_language_model,
-        wrap_shared_language_model,
+        ImageRequest, ImageResponse, LanguageCompletionReason, LanguageRequest, LanguageResponse,
+        LanguageStream, Message, Model, ModelDescriptor, ModelFamily, ModelLookupError,
+        ModelOperation, ProtocolId, ProviderId, ProviderInstanceId, ProviderScope, RerankRequest,
+        RerankResponse, SpeechRequest, SpeechResponse, TranscriptionRequest, TranscriptionResponse,
+        Usage, wrap_language_model, wrap_shared_language_model,
     };
 
     use super::*;
@@ -364,7 +394,7 @@ mod tests {
             &self,
             _request: LanguageRequest,
             options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
+        ) -> Result<LanguageResponse, Error> {
             self.observed.lock().unwrap().push(options);
             Ok(LanguageResponse::completed(
                 Vec::new(),
@@ -389,7 +419,7 @@ mod tests {
             &self,
             _request: LanguageRequest,
             _options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
+        ) -> Result<LanguageResponse, Error> {
             Ok(LanguageResponse::completed(
                 Vec::new(),
                 LanguageCompletionReason::Stop,
@@ -528,15 +558,17 @@ mod tests {
             &self,
             _request: LanguageRequest,
             _options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
-            Err(Error::new(ErrorKind::Provider, "scripted language failure")
-                .with_context(ErrorContext {
-                    operation: Some(ModelOperation::Generate),
-                    provider: Some(self.provider_id().clone()),
-                    route: None,
-                    model: Some(self.model_id().clone()),
-                })
-                .into())
+        ) -> Result<LanguageResponse, Error> {
+            Err(
+                Error::new(ErrorKind::Provider, "scripted language failure").with_context(
+                    ErrorContext {
+                        operation: Some(ModelOperation::Generate),
+                        provider: Some(self.provider_id().clone()),
+                        route: None,
+                        model: Some(self.model_id().clone()),
+                    },
+                ),
+            )
         }
 
         async fn stream(
@@ -1195,5 +1227,171 @@ mod tests {
             let _ = handle.join().unwrap();
         }
         assert_eq!(constructions.load(Ordering::SeqCst), 64);
+    }
+
+    #[test]
+    fn resolves_typed_model_reference_and_new_families() {
+        use siumai_core::{
+            ImageEditModel, ImageEditRequest, MaskSemantics, VideoJobId, VideoJobStatus,
+            VideoModel, VideoRequest,
+        };
+
+        #[derive(Debug)]
+        struct FakeImageEditModel {
+            descriptor: ModelDescriptor,
+        }
+        impl Model for FakeImageEditModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.descriptor
+            }
+        }
+        #[async_trait]
+        impl ImageEditModel for FakeImageEditModel {
+            fn supported_mask_semantics(&self) -> Option<MaskSemantics> {
+                Some(MaskSemantics::TransparentIsEditable)
+            }
+            async fn edit_image(
+                &self,
+                _request: ImageEditRequest,
+                _options: CallOptions,
+            ) -> Result<ImageResponse, Error> {
+                unreachable!("only testing registration and routing")
+            }
+        }
+
+        #[derive(Debug)]
+        struct FakeVideoModel {
+            descriptor: ModelDescriptor,
+        }
+        impl Model for FakeVideoModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.descriptor
+            }
+        }
+        #[async_trait]
+        impl VideoModel for FakeVideoModel {
+            async fn submit_video(
+                &self,
+                _request: VideoRequest,
+                _options: CallOptions,
+            ) -> Result<VideoJobStatus, Error> {
+                unreachable!("only testing registration and routing")
+            }
+            async fn video_status(
+                &self,
+                _job_id: &VideoJobId,
+                _options: CallOptions,
+            ) -> Result<VideoJobStatus, Error> {
+                unreachable!("only testing registration and routing")
+            }
+        }
+
+        let provider = ProviderId::new("openai").unwrap();
+        let image_edit_scope = ProviderScope::new(provider.clone());
+        let video_scope = ProviderScope::new(provider.clone());
+        let edit_provider = provider.clone();
+        let video_provider = provider.clone();
+        let registration = ProviderRegistration::from_image_edit(
+            image_edit_scope,
+            Arc::new(move |model| {
+                Ok(Arc::new(FakeImageEditModel {
+                    descriptor: ModelDescriptor::new(
+                        edit_provider.clone(),
+                        model,
+                        ModelFamily::ImageEdit,
+                    ),
+                }) as Arc<dyn ImageEditModel>)
+            }),
+        )
+        .bind_video(
+            video_scope,
+            Arc::new(move |model| {
+                Ok(Arc::new(FakeVideoModel {
+                    descriptor: ModelDescriptor::new(
+                        video_provider.clone(),
+                        model,
+                        ModelFamily::Video,
+                    ),
+                }) as Arc<dyn VideoModel>)
+            }),
+        )
+        .unwrap();
+
+        let mut builder = Registry::builder();
+        builder.register_named("media", registration).unwrap();
+        let registry = builder.build().unwrap();
+
+        let parsed_edit = crate::ModelReference::parse("media:gpt-image-1.5").unwrap();
+        let edit_by_ref = registry.image_edit_model(&parsed_edit).unwrap();
+        assert_eq!(edit_by_ref.route_id(), Some(&route("media")));
+        assert_eq!(
+            edit_by_ref.supported_mask_semantics(),
+            Some(MaskSemantics::TransparentIsEditable)
+        );
+        let edit_by_owned = registry.image_edit_model(parsed_edit).unwrap();
+        assert_eq!(edit_by_owned.model_id().as_str(), "gpt-image-1.5");
+
+        let video = registry.video_model("media:veo-3.1".to_owned()).unwrap();
+        assert_eq!(video.route_id(), Some(&route("media")));
+        assert_eq!(video.model_id().as_str(), "veo-3.1");
+
+        let Err(resolve_err) = registry.video_model("missing:model") else {
+            panic!("expected missing route resolution error");
+        };
+        let err: Error = resolve_err.into();
+        assert_eq!(err.kind(), ErrorKind::Configuration);
+    }
+
+    #[test]
+    fn route_language_model_exposes_fallback_plan_preserving_candidate_routes() {
+        use siumai_core::FallbackLanguageModel;
+
+        let mut builder = Registry::builder();
+        builder
+            .register(
+                route("secondary"),
+                registration(Arc::new(1), Arc::new(AtomicUsize::new(0)), "responses"),
+            )
+            .unwrap();
+        let secondary_registry = builder.build().unwrap();
+        let secondary_model = secondary_registry
+            .language_model("secondary:backup")
+            .unwrap();
+        assert_eq!(secondary_model.route_id(), Some(&route("secondary")));
+
+        let fallback_provider = ProviderId::new("primary-provider").unwrap();
+        let fallback_scope = ProviderScope::new(fallback_provider.clone());
+        let primary_reg = ProviderRegistration::from_language(
+            fallback_scope,
+            Arc::new(move |model| {
+                let unrouted_primary: Arc<dyn LanguageModel> = Arc::new(FakeLanguageModel {
+                    descriptor: ModelDescriptor::new(
+                        fallback_provider.clone(),
+                        model,
+                        ModelFamily::Language,
+                    ),
+                    runtime: Arc::new(1),
+                });
+                let chain = FallbackLanguageModel::builder(unrouted_primary)
+                    .fallback_shared(Arc::clone(&secondary_model))
+                    .build()
+                    .unwrap();
+                Ok(Arc::new(chain) as Arc<dyn LanguageModel>)
+            }),
+        );
+        let mut primary_builder = Registry::builder();
+        primary_builder
+            .register(route("primary"), primary_reg)
+            .unwrap();
+        let registry = primary_builder.build().unwrap();
+
+        let resolved = registry.language_model("primary:main").unwrap();
+        assert_eq!(resolved.route_id(), Some(&route("primary")));
+        let plan = resolved
+            .fallback_plan()
+            .expect("RouteLanguageModel must expose inner fallback_plan");
+        assert_eq!(plan.candidates().len(), 2);
+        assert_eq!(plan.candidates()[0].route_id(), Some(&route("primary")));
+        assert_eq!(plan.candidates()[1].route_id(), Some(&route("secondary")));
     }
 }

@@ -1,5 +1,17 @@
 //! Curated xAI provider facade.
 
+crate::selectors::vendor_selectors! {
+    XAI_SLOT;
+    /// Select an xAI image model using `XAI_API_KEY`.
+    image: ImageSelector,
+    /// Select an xAI speech model using `XAI_API_KEY`.
+    speech: SpeechSelector,
+    /// Select an xAI transcription model using `XAI_API_KEY`.
+    transcription: TranscriptionSelector,
+    /// Select an xAI Grok video generation model using `XAI_API_KEY`.
+    video: VideoSelector,
+}
+
 pub use siumai_providers_compat::xai::providers::xai::{
     MEDIA_VERIFIED_ON, SPEECH_SOURCE, TRANSCRIPTION_SOURCE, VIDEO_SOURCE, VIDEO_VERIFIED_ON,
 };
@@ -9,8 +21,9 @@ pub use siumai_providers_compat::xai::{
     XaiFileUpload, XaiFiles, XaiImageModel, XaiLanguageApi, XaiLanguageModel, XaiProvider,
     XaiProviderBuilder, XaiSpeechModel, XaiTranscriptionModel, XaiVideoArtifact,
     XaiVideoAspectRatio, XaiVideoCreateRequest, XaiVideoImage, XaiVideoJob, XaiVideoJobId,
-    XaiVideoJobState, XaiVideoJobs, XaiVideoResolution,
+    XaiVideoJobState, XaiVideoJobs, XaiVideoModel, XaiVideoResolution,
 };
+pub use siumai_providers_compat::{BearerCredential, CredentialRequest};
 
 pub mod models {
     pub use siumai_providers_compat::xai::providers::xai::models::{

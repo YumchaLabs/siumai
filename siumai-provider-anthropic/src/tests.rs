@@ -159,7 +159,7 @@ async fn portable_effort_and_native_thinking_are_independent() {
         .with_provider_options_for(&sonnet, &options)
         .unwrap();
     let error = sonnet.generate(input.clone(), call).await.unwrap_err();
-    assert_eq!(error.error().kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
     let call = CallOptions::default()
         .with_provider_options_for(&sonnet, &options.with_output_effort(OutputEffort::Low))
         .unwrap();
@@ -250,7 +250,7 @@ async fn on_demand_compaction_is_typed_redacted_and_checked_after_projection() {
         raw_replacement,
     ] {
         let error = model.generate(input.clone(), invalid).await.unwrap_err();
-        assert_eq!(error.error().kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(!format!("{error:?}").contains(INSTRUCTIONS));
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
@@ -560,7 +560,9 @@ async fn cache_prewarm_reuses_messages_with_zero_output_and_requires_cache_confi
         .await
         .expect("prewarm");
     assert_eq!(response.id(), Some("msg_prewarm"));
-    assert_eq!(response.usage().input_tokens.value(), Some(8));
+    assert_eq!(response.usage().no_cache_input_tokens().value(), Some(8));
+    assert_eq!(response.usage().input_tokens.value(), Some(16));
+    assert_eq!(response.usage().total_tokens.value(), Some(16));
     assert_eq!(response.usage().output_tokens.value(), Some(0));
 
     let automatic = model
@@ -571,6 +573,53 @@ async fn cache_prewarm_reuses_messages_with_zero_output_and_requires_cache_confi
         .await
         .expect("automatic cache prewarm");
     assert_eq!(automatic.id(), Some("msg_automatic_prewarm"));
+
+    // Provider-level default automatic caching should also satisfy prewarm_cache precheck.
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_json(json!({
+            "model": "future-model",
+            "max_tokens": 0,
+            "stream": false,
+            "cache_control": { "type": "ephemeral", "ttl": "5m" },
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "warm from defaults"}]}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_default_auto_prewarm",
+            "type": "message",
+            "role": "assistant",
+            "model": "future-model",
+            "content": [],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 4, "cache_creation_input_tokens": 6, "output_tokens": 0 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let default_cached_provider =
+        AnthropicProvider::builder(AnthropicCredential::unauthenticated())
+            .with_endpoint(
+                EndpointConfig::local_explicit(format!("{}/v1/", server.uri())).expect("endpoint"),
+            )
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("test-prewarm").expect("replay domain"),
+            ))
+            .with_default_options(
+                AnthropicMessagesOptions::new()
+                    .with_automatic_cache(AnthropicCacheTtl::FiveMinutes),
+            )
+            .build()
+            .expect("provider");
+    let from_defaults = default_cached_provider
+        .language("future-model")
+        .expect("model")
+        .prewarm_cache(
+            LanguageRequest::new(vec![Message::user("warm from defaults")]),
+            AnthropicMessagesOptions::new(),
+        )
+        .await
+        .expect("provider default automatic cache prewarm");
+    assert_eq!(from_defaults.id(), Some("msg_default_auto_prewarm"));
 }
 
 #[tokio::test]
@@ -748,7 +797,7 @@ async fn client_toolsets_reject_the_legacy_fine_grained_streaming_beta() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.error().kind(), ErrorKind::InvalidInput);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -887,7 +936,7 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
             .verified_at()
             .value()
             .to_string(),
-        "2026-08-06"
+        "2026-12-10"
     );
     assert_eq!(
         current_models(),
@@ -923,7 +972,7 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
         );
         assert_eq!(
             profile.evidence().verified_at().value().to_string(),
-            "2026-12-07"
+            "2026-12-10"
         );
         assert_eq!(
             provider.language(model).expect("known model").model_id(),
@@ -950,7 +999,7 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
         assert_eq!(profile.lifecycle(), &ModelLifecycle::Active);
         assert_eq!(
             profile.evidence().verified_at().value().to_string(),
-            "2026-12-07"
+            "2026-12-10"
         );
     }
 
@@ -1003,7 +1052,7 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
         assert_eq!(profile.lifecycle(), &lifecycle);
         assert_eq!(
             profile.evidence().verified_at().value().to_string(),
-            "2026-12-07"
+            "2026-12-10"
         );
         assert!(provider.language(model).is_ok());
     }
@@ -1415,6 +1464,159 @@ async fn generate_and_stream_delegate_with_exact_auth_and_version_headers() {
 }
 
 #[tokio::test]
+async fn per_model_usage_attribution_survives_messages_and_sse() {
+    use crate::{AnthropicLanguageResponseExt, AnthropicResponseUsage, MessagesUsageIterationKind};
+    use siumai_core::UsageValue;
+
+    let server = MockServer::start().await;
+    let provider = local_provider(&server, AnthropicCredential::unauthenticated());
+    let model = provider.language(CLAUDE_OPUS_5_5).unwrap();
+    let iterations = json!([
+        {"type": "compaction", "input_tokens": 13, "output_tokens": 2, "cache_creation_input_tokens": 4,
+         "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 1}},
+        {"type": "advisor_message", "model": CLAUDE_FABLE_5_2, "input_tokens": 43, "output_tokens": 9,
+         "cache_read_input_tokens": 95, "cache_creation_input_tokens": 91},
+        {"type": "message", "input_tokens": 21, "output_tokens": 5, "cache_creation_input_tokens": 6},
+        {"type": "future_attribution", "output_tokens": 99}
+    ]);
+    for (stop_reason, usage, expected) in [
+        (
+            "compaction",
+            json!({"input_tokens": 21, "output_tokens": 5, "cache_creation_input_tokens": 6,
+            "cache_read_input_tokens": 3, "iterations": iterations}),
+            [47, 34, 7, 54, 10, 3],
+        ),
+        (
+            "end_turn",
+            json!({"input_tokens": 50, "output_tokens": 8, "cache_creation_input_tokens": 2,
+            "cache_read_input_tokens": 7, "iterations": [
+                {"type": "compaction", "input_tokens": 1, "output_tokens": 2, "cache_creation_input_tokens": 90},
+                {"type": "message", "input_tokens": 21, "output_tokens": 0},
+                {"type": "fallback_message", "model": CLAUDE_SONNET_5_5, "input_tokens": 50, "output_tokens": 8,
+                 "cache_read_input_tokens": 7}
+            ]}),
+            [59, 50, 8, 67, 2, 7],
+        ),
+    ] {
+        let mut message = response(CLAUDE_OPUS_5_5, "msg_usage", "ok");
+        message["stop_reason"] = json!(stop_reason);
+        message["usage"] = usage.clone();
+        let generate_mock = Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&message))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let direct = model
+            .generate(request("attribute usage", 64), CallOptions::default())
+            .await
+            .unwrap();
+        drop(generate_mock);
+
+        let (start_usage, delta_usage) = if stop_reason == "compaction" {
+            let mut start = usage.clone();
+            start.as_object_mut().unwrap().remove("output_tokens");
+            (start, json!({"output_tokens": 5}))
+        } else {
+            let mut start = json!({"input_tokens": 21, "output_tokens": 0});
+            start["iterations"] =
+                json!([{"type": "message", "input_tokens": 21, "output_tokens": 0}]);
+            (start, usage.clone())
+        };
+        let frames = [
+            json!({"type": "message_start", "message": {
+                "type": "message", "role": "assistant", "id": "msg_usage_sse", "model": CLAUDE_OPUS_5_5,
+                "content": [], "usage": start_usage
+            }}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "ok"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": delta_usage}),
+            json!({"type": "message_stop"}),
+        ].into_iter().map(|frame| format!("data: {frame}\n\n")).collect::<String>();
+        let stream_mock = Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(frames),
+            )
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let events = model
+            .stream(request("attribute usage", 64), CallOptions::default())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        drop(stream_mock);
+        let snapshot = events
+            .iter()
+            .find_map(|event| match event {
+                LanguageStreamEvent::Usage(update) => Some(update.usage()),
+                _ => None,
+            })
+            .expect("usage snapshot");
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response: terminal })) =
+            events.last()
+        else {
+            panic!("expected completed Messages stream");
+        };
+        assert_eq!(direct.termination(), terminal.termination());
+        if stop_reason == "compaction" {
+            assert!(
+                matches!(direct.termination(), siumai_core::LanguageTermination::Incomplete(siumai_core::LanguageIncompleteReason::Other(reason)) if reason == "compaction")
+            );
+        }
+        for response in [&direct, terminal.as_ref()] {
+            let metadata = response.anthropic_metadata().unwrap().unwrap();
+            assert_eq!(
+                metadata.usage().unwrap().raw()["iterations"],
+                usage["iterations"]
+            );
+        }
+        for normalized in [direct.usage(), terminal.usage(), snapshot] {
+            assert_eq!(
+                [
+                    normalized.input_tokens,
+                    normalized.no_cache_input_tokens(),
+                    normalized.output_tokens,
+                    normalized.total_tokens,
+                    normalized.cache_write_tokens,
+                    normalized.cache_read_tokens
+                ],
+                expected.map(UsageValue::Known)
+            );
+            let attribution = AnthropicResponseUsage::from_usage(normalized)
+                .unwrap()
+                .unwrap();
+            let detail = attribution.iterations().unwrap();
+            assert_eq!(attribution.raw()["iterations"], usage["iterations"]);
+            if stop_reason == "compaction" {
+                assert_eq!(
+                    detail[0]
+                        .cache_creation
+                        .as_ref()
+                        .unwrap()
+                        .ephemeral_1h_input_tokens,
+                    Some(1)
+                );
+                assert_eq!(detail[1].kind, MessagesUsageIterationKind::AdvisorMessage);
+                assert_eq!(detail[1].model.as_deref(), Some(CLAUDE_FABLE_5_2));
+                assert_eq!(
+                    detail[3].kind,
+                    MessagesUsageIterationKind::Other("future_attribution".to_string())
+                );
+                assert_eq!(detail[3].input_tokens, None);
+            } else {
+                assert_eq!(detail[2].kind, MessagesUsageIterationKind::FallbackMessage);
+                assert_eq!(detail[2].model.as_deref(), Some(CLAUDE_SONNET_5_5));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_resources_share_auth_transport_and_canonical_message_encoding() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -1570,7 +1772,7 @@ async fn messages_and_resources_share_one_admission_budget() {
         .mount(&server)
         .await;
     let limits = TransportLimits {
-        max_connections: 1,
+        max_idle_connections_per_host: 1,
         max_in_flight_requests: 1,
         max_queued_requests: 1,
         ..TransportLimits::default()

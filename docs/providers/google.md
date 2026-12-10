@@ -180,8 +180,7 @@ The current provider does not claim:
 - Live sessions or ephemeral tokens;
 - multimodal batch embedding;
 - File upload or GCS registration;
-- Veo automatic polling, download, extension, seed, or broad reference-image workflows;
-- a provider-neutral video-job trait.
+- Veo automatic polling, download, extension, seed, or broad reference-image workflows.
 
 Gemini API image generation uses Interactions. The `:predict` Imagen codec belongs to the
 separate Vertex AI Standard provider. See [Vertex AI family support](google-vertex-gemini.md#families-and-support-evidence).

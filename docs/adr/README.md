@@ -28,9 +28,10 @@ superseded by a later accepted decision or current architecture contract.
 - `0016-openai-prompt-cache-selection-remains-provider-owned.md` — OpenAI content annotations express
   one explicit wire-level cache breakpoint; cache read/write selection and mutable history windows
   remain provider-owned.
-- `0017-runtime-journal-ledger-and-snapshot-ownership.md` — Runtime commits completed steps through
-  one planner, gives tool and provider-deferred transitions one owner each, and writes sensitive
-  durable snapshots through one bounded checkpoint gate.
+- `0017-runtime-journal-ledger-and-snapshot-ownership.md` — Partially superseded: runtime still
+  commits completed steps through one planner and gives tool/provider-deferred transitions single
+  owners, while in-crate durable checkpoint persistence (`RunStore` / snapshot serialization) was
+  removed in `0.11.0` in favor of host-owned persistence.
 - `0018-openai-configured-execution-kernel.md` — OpenAI-family providers may share one stateless,
   lossless HTTP/SSE execution kernel while branded providers retain preparation, native decoding,
   resources, identity, evidence, and session ownership.

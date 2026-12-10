@@ -9,6 +9,8 @@ use siumai_core::{
     TranscriptionResponse, Usage,
 };
 
+use crate::openai_error::SanitizedJsonError;
+
 /// OpenAI Transcriptions API mode identifier.
 pub const API_MODE_ID: &str = "audio-transcriptions";
 /// OpenAI Audio protocol identifier used by final-result transcription.
@@ -270,7 +272,7 @@ pub fn decode_transcription_response(
 ) -> Result<TranscriptionResponse, Error> {
     let response = serde_json::from_slice::<TranscriptionResponseWire>(body).map_err(|source| {
         Error::protocol_violation("OpenAI transcription response is not valid JSON")
-            .with_source(source)
+            .with_source(SanitizedJsonError::from(source))
     })?;
     let segments = if !response.segments.is_empty() {
         response
@@ -367,7 +369,12 @@ pub fn decode_transcription_response(
         usage: Usage::default()
             .with_input_tokens(usage.input_tokens)
             .with_output_tokens(usage.output_tokens)
-            .with_total_tokens(usage.total_tokens),
+            .with_total_tokens(usage.total_tokens)
+            .with_audio_input_tokens(
+                usage
+                    .input_token_details
+                    .and_then(|details| details.audio_tokens),
+            ),
         warnings: Vec::new(),
         provider,
     };
@@ -427,11 +434,18 @@ struct TranscriptionUsageWire {
     #[serde(default)]
     input_tokens: Option<u64>,
     #[serde(default)]
+    input_token_details: Option<TranscriptionInputTokenDetailsWire>,
+    #[serde(default)]
     output_tokens: Option<u64>,
     #[serde(default)]
     total_tokens: Option<u64>,
     #[serde(default)]
     seconds: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscriptionInputTokenDetailsWire {
+    audio_tokens: Option<u64>,
 }
 
 #[cfg(test)]
@@ -568,5 +582,47 @@ mod tests {
         assert_eq!(decoded.text, "hello");
         assert_eq!(decoded.segments.len(), 1);
         assert_eq!(decoded.provider["speakers"][0]["speaker"], "A");
+    }
+
+    #[test]
+    fn transcription_maps_audio_input_tokens_without_inventing_usage() {
+        for (details, expected) in [
+            (
+                serde_json::json!({"audio_tokens": 3, "text_tokens": 1}),
+                Some(3),
+            ),
+            (serde_json::json!({"audio_tokens": 0}), Some(0)),
+            (serde_json::json!({"text_tokens": 4}), None),
+        ] {
+            let response = serde_json::json!({
+                "text": "hello",
+                "usage": {
+                    "type": "tokens",
+                    "input_tokens": 4,
+                    "output_tokens": 2,
+                    "total_tokens": 6,
+                    "input_token_details": details,
+                }
+            });
+            let decoded = decode_transcription_response(
+                &serde_json::to_vec(&response).unwrap(),
+                &ModelId::new("gpt-transcribe").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(decoded.usage.audio_input_tokens.value(), expected);
+            assert_eq!(decoded.usage.input_tokens_opt(), Some(4));
+        }
+    }
+
+    #[test]
+    fn transcription_type_errors_do_not_retain_raw_values() {
+        let error = decode_transcription_response(
+            br#"{"text":"hello","usage":{"input_token_details":{"audio_tokens":"PRIVATE_TRANSCRIPT"}}}"#,
+            &ModelId::new("gpt-transcribe").unwrap(),
+        )
+        .unwrap_err();
+        let cause = error.sensitive_source().unwrap().expose();
+        assert!(!format!("{error:?} {error} {cause:?} {cause}").contains("PRIVATE_TRANSCRIPT"));
+        assert!(cause.to_string().contains("JSON Data error at line"));
     }
 }

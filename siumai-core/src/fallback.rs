@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 
 use crate::error::{Error, ErrorKind};
-use crate::language::{LanguageCallError, LanguageRequest, LanguageResponse};
-use crate::model::{LanguageModel, Model, ModelDescriptor};
+use crate::language::{LanguageRequest, LanguageResponse};
+use crate::model::{LanguageModel, Model, ModelDescriptor, StructuredOutputSchemaRules};
 use crate::options::CallOptions;
 use crate::provider::{ModelId, ProviderId, RouteId};
 use crate::stream::LanguageStream;
@@ -250,17 +250,49 @@ impl FallbackLanguageModel {
         &self.candidates
     }
 
-    fn options_for_attempt(
+    /// Borrow the configured failover policy.
+    pub fn policy(&self) -> &FallbackPolicy {
+        &self.policy
+    }
+
+    /// Borrow the optional fallback observer.
+    pub fn observer(&self) -> Option<&FallbackObserver> {
+        self.observer.as_ref()
+    }
+
+    /// Decide whether a failed candidate call may advance to the next candidate.
+    pub fn allows_failover(&self, error: &Error) -> bool {
+        self.policy
+            .allows_failover(error, error.partial().is_some())
+    }
+
+    /// Prepare candidate-scoped call options (including optional mismatched
+    /// provider-option stripping on fallback attempts).
+    pub fn options_for_candidate(
         &self,
         attempt: usize,
         candidate: &dyn LanguageModel,
         options: CallOptions,
     ) -> Result<CallOptions, Error> {
-        let options = if attempt > 0 && self.policy.strip_mismatched_provider_options {
-            options.without_mismatched_required_provider_options(candidate)
-        } else {
-            options
-        };
+        self.options_for_attempt(attempt, candidate, options)
+    }
+
+    fn options_for_attempt(
+        &self,
+        attempt: usize,
+        candidate: &dyn LanguageModel,
+        mut options: CallOptions,
+    ) -> Result<CallOptions, Error> {
+        let strip_mismatched = options.strip_mismatched_fallback_options
+            || (attempt > 0 && self.policy.strip_mismatched_provider_options);
+        if candidate.fallback_plan().is_some() {
+            options.strip_mismatched_fallback_options = strip_mismatched;
+            return Ok(options);
+        }
+        options.strip_mismatched_fallback_options = false;
+        if strip_mismatched {
+            options = options.without_mismatched_required_provider_options(candidate);
+        }
         options.provider_options_for(candidate).map_err(|source| {
             let error = Error::invalid_input("invalid provider options for fallback candidate")
                 .with_source(source);
@@ -277,21 +309,21 @@ impl FallbackLanguageModel {
     }
 
     fn observe_exhausted(&self, attempts: usize, last_error_kind: ErrorKind) {
-        if attempts > 0 {
-            self.observe(|| {
-                let last = &self.candidates[attempts - 1];
-                FallbackEvent::Exhausted {
-                    attempts,
-                    total_candidates: self.candidates.len(),
-                    last_provider: last.provider_id().clone(),
-                    last_model: last.model_id().clone(),
-                    last_error_kind,
-                }
+        if let Some(last) = attempts
+            .checked_sub(1)
+            .and_then(|index| self.candidates.get(index))
+        {
+            self.observe(|| FallbackEvent::Exhausted {
+                attempts,
+                total_candidates: self.candidates.len(),
+                last_provider: last.provider_id().clone(),
+                last_model: last.model_id().clone(),
+                last_error_kind,
             });
         }
     }
 
-    async fn call<'model, Output, Failure>(
+    async fn call<'model, Output>(
         &'model self,
         request: LanguageRequest,
         options: CallOptions,
@@ -299,19 +331,15 @@ impl FallbackLanguageModel {
             &'model dyn LanguageModel,
             LanguageRequest,
             CallOptions,
-        ) -> BoxFuture<'model, Result<Output, Failure>>,
-        failure: impl Fn(&Failure) -> (&Error, bool),
-    ) -> Result<Output, Failure>
-    where
-        Failure: From<Error> + Into<Error>,
-    {
+        ) -> BoxFuture<'model, Result<Output, Error>>,
+        stamp: impl Fn(&'model dyn LanguageModel, Output) -> Output,
+    ) -> Result<Output, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
         ensure_active(&options)?;
         if options.tools_disabled() && !self.supports_tool_suppression() {
             return Err(Error::unsupported(
                 "fallback candidates must all support tool suppression",
-            )
-            .into());
+            ));
         }
         let total_candidates = self.candidates.len();
         let mut attempt = 0;
@@ -326,8 +354,10 @@ impl FallbackLanguageModel {
             let Err(failed) = result else {
                 break (candidate, result);
             };
-            let (error, has_partial) = failure(&failed);
-            if !self.policy.allows_failover(error, has_partial) {
+            if !self
+                .policy
+                .allows_failover(&failed, failed.partial().is_some())
+            {
                 break (candidate, Err(failed));
             }
             self.observe(|| FallbackEvent::AttemptFailed {
@@ -337,29 +367,107 @@ impl FallbackLanguageModel {
                 model: candidate.model_id().clone(),
                 next_provider: next.provider_id().clone(),
                 next_model: next.model_id().clone(),
-                error_kind: error.kind(),
+                error_kind: failed.kind(),
             });
             if let Err(mut interruption) = ensure_active(&options) {
-                let mut prior = failed.into();
+                let mut prior = failed;
                 if let Some(partial) = prior.take_partial() {
                     interruption = interruption.with_partial(partial);
                 }
-                break (candidate, Err(interruption.with_source(prior).into()));
+                break (candidate, Err(interruption.with_source(prior)));
             }
             attempt += 1;
         };
 
-        match &result {
-            Ok(_) => self.observe(|| FallbackEvent::Succeeded {
-                attempt,
-                total_candidates,
-                provider: candidate.provider_id().clone(),
-                model: candidate.model_id().clone(),
-                failed_attempts: attempt,
-            }),
-            Err(error) => self.observe_exhausted(attempt + 1, failure(error).0.kind()),
+        match result {
+            Ok(output) => {
+                self.observe(|| FallbackEvent::Succeeded {
+                    attempt,
+                    total_candidates,
+                    provider: candidate.provider_id().clone(),
+                    model: candidate.model_id().clone(),
+                    failed_attempts: attempt,
+                });
+                Ok(stamp(candidate, output))
+            }
+            Err(error) => {
+                self.observe_exhausted(attempt + 1, error.kind());
+                Err(error)
+            }
         }
-        result
+    }
+}
+
+/// Borrowed view of an ordered fallback chain exposed through [`LanguageModel::fallback_plan`].
+///
+/// Allows runtime engines to prepare per-candidate history projection and
+/// structured-output schema lowering right before each candidate attempt without
+/// downcasting or losing policy/observer semantics.
+#[derive(Clone, Copy)]
+pub struct FallbackPlan<'a> {
+    candidates: &'a [Arc<dyn LanguageModel>],
+    policy: &'a FallbackPolicy,
+    observer: Option<&'a FallbackObserver>,
+}
+
+impl<'a> FallbackPlan<'a> {
+    pub fn new(
+        candidates: &'a [Arc<dyn LanguageModel>],
+        policy: &'a FallbackPolicy,
+        observer: Option<&'a FallbackObserver>,
+    ) -> Self {
+        Self {
+            candidates,
+            policy,
+            observer,
+        }
+    }
+
+    pub fn candidates(&self) -> &'a [Arc<dyn LanguageModel>] {
+        self.candidates
+    }
+
+    pub fn policy(&self) -> &'a FallbackPolicy {
+        self.policy
+    }
+
+    pub fn observer(&self) -> Option<&'a FallbackObserver> {
+        self.observer
+    }
+
+    pub fn allows_failover(&self, error: &Error) -> bool {
+        self.policy
+            .allows_failover(error, error.partial().is_some())
+    }
+
+    pub fn strip_mismatched_provider_options(&self) -> bool {
+        self.policy.strip_mismatched_provider_options
+    }
+
+    /// Prepare candidate-scoped call options, optionally stripping mismatched
+    /// required provider options when a failover boundary allows it.
+    pub fn options_for_candidate(
+        &self,
+        candidate: &dyn LanguageModel,
+        options: CallOptions,
+        strip_mismatched: bool,
+    ) -> Result<CallOptions, Error> {
+        let options = if strip_mismatched {
+            options.without_mismatched_required_provider_options(candidate)
+        } else {
+            options
+        };
+        options.provider_options_for(candidate).map_err(|source| {
+            Error::invalid_input("invalid provider options for fallback candidate")
+                .with_source(source)
+        })?;
+        Ok(options)
+    }
+
+    pub fn observe(&self, event: FallbackEvent) {
+        if let Some(observer) = self.observer {
+            observer(&event);
+        }
     }
 }
 
@@ -425,12 +533,17 @@ impl LanguageModel for FallbackLanguageModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.call(
             request,
             options,
             |model, request, options| model.generate(request, options),
-            |error| (error.error(), error.partial().is_some()),
+            |candidate, response| {
+                response.ensure_execution_identity(
+                    candidate.descriptor().clone(),
+                    candidate.route_id().cloned(),
+                )
+            },
         )
         .await
     }
@@ -444,7 +557,12 @@ impl LanguageModel for FallbackLanguageModel {
             request,
             options,
             |model, request, options| model.stream(request, options),
-            |error| (error, error.partial().is_some()),
+            |candidate, stream| {
+                stream.ensure_execution_identity(
+                    candidate.descriptor().clone(),
+                    candidate.route_id().cloned(),
+                )
+            },
         )
         .await
     }
@@ -453,6 +571,18 @@ impl LanguageModel for FallbackLanguageModel {
         self.candidates
             .iter()
             .all(|model| model.supports_tool_suppression())
+    }
+
+    fn structured_output_schema_rules(&self) -> StructuredOutputSchemaRules {
+        self.candidates[0].structured_output_schema_rules()
+    }
+
+    fn fallback_plan(&self) -> Option<FallbackPlan<'_>> {
+        Some(FallbackPlan::new(
+            &self.candidates,
+            &self.policy,
+            self.observer.as_ref(),
+        ))
     }
 
     fn requires_uncached_response(&self) -> bool {

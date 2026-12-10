@@ -1,4 +1,91 @@
-#[cfg(all(feature = "runtime", feature = "macros"))]
+#![deny(unsafe_code)]
+
+#[cfg(feature = "azure-openai")]
+#[test]
+fn azure_facade_exports_the_language_mode_without_a_compat_feature() {
+    use siumai::azure_openai::{AzureOpenAiProvider, OpenAiCompatibleApiMode};
+
+    let provider = AzureOpenAiProvider::builder()
+        .with_endpoint("https://fixture.openai.azure.com")
+        .with_api_key("fixture-key")
+        .build()
+        .unwrap();
+    let mode = OpenAiCompatibleApiMode::Responses;
+    assert_eq!(
+        provider
+            .language_model_with_mode(mode, "fixture")
+            .unwrap()
+            .api_mode(),
+        mode,
+    );
+}
+
+#[cfg(feature = "deepseek")]
+#[test]
+fn deepseek_facade_exports_the_dynamic_credential_contract() {
+    use siumai::deepseek::{
+        BearerCredential, CredentialRequest, CredentialSourceError, DeepSeekCredential,
+        DeepSeekProvider, DynamicCredentialSource,
+    };
+
+    struct FixtureSource;
+
+    #[async_trait::async_trait]
+    impl DynamicCredentialSource for FixtureSource {
+        async fn load(
+            &self,
+            _: CredentialRequest,
+        ) -> Result<BearerCredential, CredentialSourceError> {
+            Ok(BearerCredential::new("fixture-key"))
+        }
+    }
+
+    let provider = DeepSeekProvider::builder(DeepSeekCredential::dynamic(std::sync::Arc::new(
+        FixtureSource,
+    )))
+    .build()
+    .unwrap();
+    assert!(
+        siumai::Siumai::from_provider(provider)
+            .language("fixture")
+            .is_ok()
+    );
+}
+
+#[cfg(feature = "xai")]
+#[test]
+fn xai_facade_exports_the_credential_contract_and_concrete_video_model() {
+    use siumai::xai::{
+        BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
+        XaiCredential, XaiProvider, XaiSpeechModel, XaiTranscriptionModel, XaiVideoModel,
+    };
+
+    struct FixtureSource;
+
+    #[async_trait::async_trait]
+    impl DynamicCredentialSource for FixtureSource {
+        async fn load(
+            &self,
+            _: CredentialRequest,
+        ) -> Result<BearerCredential, CredentialSourceError> {
+            Ok(BearerCredential::new("fixture-key"))
+        }
+    }
+
+    let provider = XaiProvider::builder(XaiCredential::dynamic(std::sync::Arc::new(FixtureSource)))
+        .build()
+        .unwrap();
+    let hub = siumai::Siumai::from_provider(provider);
+    let video: XaiVideoModel = hub.video("fixture").unwrap();
+    assert_eq!(
+        siumai::Model::descriptor(&video).model().as_str(),
+        "fixture"
+    );
+    let _: XaiSpeechModel = hub.provider().speech();
+    let _: XaiTranscriptionModel = hub.provider().transcription();
+}
+
+#[cfg(all(feature = "openai-compatible", feature = "runtime", feature = "macros"))]
 #[siumai::tool(read_only)]
 /// Look up the current temperature in Celsius for a city.
 async fn get_weather(city: String) -> Result<serde_json::Value, String> {
@@ -16,14 +103,23 @@ async fn get_weather(city: String) -> Result<serde_json::Value, String> {
 ))]
 #[test]
 fn siumai_builder_constructs_flagships_presets_and_custom_endpoints_without_stage_ceremony() {
+    use siumai::openai::{OpenAiProvider, responses::OpenAiResponsesModel};
     use siumai::{Provider, Siumai};
 
     let openai = Siumai::builder()
         .openai("sk-test-key")
         .build()
         .expect("openai hub builds");
-    assert_eq!(openai.provider().provider_id().as_str(), "openai");
-    assert!(openai.language("gpt-5").is_ok());
+    let _: &OpenAiProvider = openai.provider();
+    let _: OpenAiResponsesModel = openai.language("gpt-5").unwrap();
+    assert_eq!(openai.provider_id().as_str(), "openai");
+    let _files = openai.files();
+    let _batches = openai.batches();
+    assert!(
+        openai
+            .registration()
+            .supports_family(siumai::ModelFamily::Language)
+    );
 
     let anthropic = Siumai::builder()
         .anthropic("sk-ant-test-key")
@@ -76,6 +172,9 @@ fn siumai_builder_constructs_flagships_presets_and_custom_endpoints_without_stag
 #[cfg(all(feature = "ollama", feature = "runtime"))]
 #[test]
 fn lazy_ollama_selector_resolves_and_supports_middleware() {
+    use siumai::GenerationConfig;
+    use siumai::Model;
+    use siumai::middleware::{DefaultSettingsMiddleware, ExtractReasoningMiddleware};
     use siumai::prelude::*;
 
     let selector = ollama("llama3.3")
@@ -91,6 +190,7 @@ fn lazy_ollama_selector_resolves_and_supports_middleware() {
 #[test]
 fn registry_accepts_flagships_and_presets() {
     use siumai::prelude::*;
+    use siumai::registry::{RegistryBuilder, RegistryBuilderExt};
 
     let openai = Siumai::builder().openai("sk-test").build().unwrap();
     let ollama = Siumai::builder().ollama().build().unwrap();
@@ -144,23 +244,20 @@ fn registry_accepts_anthropic_compatible_provider() {
     assert_eq!(model.descriptor().model().as_str(), "claude-sonnet-4-6");
 }
 
-#[cfg(all(
-    feature = "openai-compatible",
-    feature = "runtime",
-    feature = "macros",
-    feature = "server"
-))]
+#[cfg(all(feature = "openai-compatible", feature = "runtime", feature = "macros"))]
 #[tokio::test]
-async fn end_to_end_wiremock_tool_loop_structured_output_and_ui_stream() {
+async fn wiremock_concrete_model_runs_tools_structured_output_and_streaming() {
     use futures::StreamExt;
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
     use serde_json::json;
     use siumai::prelude::*;
+    use siumai::runtime::{SchemaValidationError, schema_for};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[derive(Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
+    #[serde(deny_unknown_fields)]
     struct WeatherCard {
         city: String,
         temp_c: i32,
@@ -226,14 +323,27 @@ async fn end_to_end_wiremock_tool_loop_structured_output_and_ui_stream() {
         .build()
         .expect("hub builds");
     let model = hub.language("mock-model").expect("model handle");
+    Agent::builder(model.clone()).build().unwrap();
+    let output = Output::<WeatherCard>::with_schema(
+        "weather_card",
+        schema_for::<WeatherCard>(),
+        |_: &serde_json::Value, value: &serde_json::Value| {
+            WeatherCard::deserialize(value)
+                .map(|_| ())
+                .map_err(|_| SchemaValidationError::new("expected a weather card"))
+        },
+    );
 
     let res = generate_text(model.clone())
         .system("Use tools when needed and reply with JSON.")
         .prompt("What is the weather in Tokyo?")
-        .tool(get_weather)
-        .output(Output::object::<WeatherCard>())
+        .tool(get_weather_tool())
+        .output(output)
         .await
-        .expect("tool loop + structured output succeeds");
+        .expect("tool run with structured output succeeds");
+    let RunOutcome::Completed(res) = res else {
+        panic!("expected a completed structured run");
+    };
 
     assert_eq!(
         res.output,
@@ -244,7 +354,7 @@ async fn end_to_end_wiremock_tool_loop_structured_output_and_ui_stream() {
     );
     assert_eq!(res.steps().len(), 2);
 
-    // Step 2: streaming SSE -> Vercel AI SDK UI Message Stream v1 projection!
+    // Stream a separate call through the same configured model.
     let sse_body = concat!(
         "data: {\"id\":\"chatcmpl-3\",\"object\":\"chat.completion.chunk\",\"created\":1700000002,\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"finish_reason\":null}]}\n\n",
         "data: {\"id\":\"chatcmpl-3\",\"object\":\"chat.completion.chunk\",\"created\":1700000002,\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
@@ -260,37 +370,27 @@ async fn end_to_end_wiremock_tool_loop_structured_output_and_ui_stream() {
         .mount(&server)
         .await;
 
-    let stream = stream_text(model)
+    let mut stream = stream_text(model)
         .prompt("Say hi")
         .await
         .expect("stream establishes");
-    let response = siumai::server::into_ui_message_sse_response(stream);
-    assert_eq!(
-        response
-            .headers()
-            .get(siumai::server::UI_MESSAGE_STREAM_HEADER)
-            .and_then(|v| v.to_str().ok()),
-        Some(siumai::server::UI_MESSAGE_STREAM_VERSION)
-    );
-
-    let mut body_stream = response.into_body().into_data_stream();
-    let mut collected = String::new();
-    while let Some(frame) = body_stream.next().await {
-        let bytes = frame.expect("valid body chunk");
-        collected.push_str(&String::from_utf8_lossy(&bytes));
-    }
-    assert!(collected.contains("\"type\":\"text-delta\""));
-    assert!(collected.contains("\"delta\":\"Hello \""));
-    assert!(collected.contains("\"delta\":\"world!\""));
-    assert!(collected.contains("data: [DONE]"));
+    let chunks: Vec<_> = stream.text_stream().map(Result::unwrap).collect().await;
+    assert_eq!(chunks, ["Hello ", "world!"]);
+    let result = stream.finish().await.unwrap().into_completed().unwrap();
+    assert_eq!(result.text(), "Hello world!");
 }
 
 #[tokio::test]
 async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use siumai::prelude::*;
-    use siumai::{EmbeddingModelProvider, ModelLookupError};
+    use siumai::{
+        EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Model, ModelDescriptor, ModelFamily,
+        ModelId, Provider, ProviderId, ResponseMetadata,
+    };
+    use siumai::{EmbeddingModelProvider, ModelLookupError, TypedProviderOptions};
 
     // Multimodal part constructors build valid portable user messages.
     let msg = Message::user_parts([
@@ -303,7 +403,18 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
     assert_eq!(msg.content().len(), 4);
 
     // Stub EmbeddingModel proving embed_text, embed_many, cosine_similarity, and redacted Debug.
+    #[derive(Clone)]
     struct StubEmbedder(ModelDescriptor);
+
+    #[derive(serde::Serialize)]
+    struct EmbedOptions<'a> {
+        encoding: &'a str,
+    }
+
+    impl TypedProviderOptions for EmbedOptions<'_> {
+        const NAMESPACE: &'static str = "stub";
+        const MODEL_FAMILY: ModelFamily = ModelFamily::Embedding;
+    }
 
     impl Model for StubEmbedder {
         fn descriptor(&self) -> &ModelDescriptor {
@@ -316,8 +427,16 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
         async fn embed(
             &self,
             request: EmbeddingRequest,
-            _options: CallOptions,
+            options: CallOptions,
         ) -> Result<EmbeddingResponse, Error> {
+            assert_eq!(request.dimensions().map(std::num::NonZeroU32::get), Some(2));
+            assert!(options.deadline().is_some());
+            assert_eq!(options.retry().maximum_attempts(), Some(1));
+            let selected = options.provider_options_for(self).unwrap();
+            assert_eq!(
+                selected.typed().next().unwrap().value()["encoding"],
+                "float"
+            );
             let embeddings = request
                 .inputs()
                 .iter()
@@ -362,10 +481,20 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
     }
 
     let hub = Siumai::from_provider(StubProvider(ProviderId::new("stub").unwrap()));
-    let client = hub.embedding("stub-embed").unwrap();
-    let embedder: Arc<dyn EmbeddingModel> = Arc::new(client.clone());
+    let model = hub.embedding("stub-embed").unwrap();
+    let embedder: Arc<dyn EmbeddingModel> = Arc::new(model.clone());
+    let options = CallOptions::default().without_retry();
+    let encoding = String::from("float");
+    let provider_option = EmbedOptions {
+        encoding: &encoding,
+    };
 
     let single = embed_text(embedder, "rust async")
+        .dimensions(2)
+        .with_options(options.clone())
+        .timeout(Duration::from_secs(2))
+        .cancellation(Cancellation::new())
+        .with_provider_option(&provider_option)
         .await
         .expect("embed_text succeeds");
     assert_eq!(single.embedding, vec![1.0, 0.0]);
@@ -376,12 +505,22 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
     assert!(!debug.contains("PRIVATE_PROVIDER_USAGE_SECRET"));
 
     assert_eq!(
-        embed_text(client.clone(), "rust async").await.unwrap(),
+        embed_text(model.clone(), "rust async")
+            .dimensions(2)
+            .with_options(options.clone())
+            .timeout(Duration::from_secs(2))
+            .with_provider_option(&provider_option)
+            .await
+            .unwrap(),
         single
     );
-    let batch = embed_many(client, ["rust tokio", "banana bread"])
-        .await
-        .expect("embed_many succeeds");
+    let batch_call = embed_many(model, ["rust tokio", "banana bread"])
+        .dimensions(2)
+        .with_options(options)
+        .timeout(Duration::from_secs(2))
+        .with_provider_option(&provider_option);
+    drop(encoding);
+    let batch = batch_call.await.expect("embed_many succeeds");
     assert_eq!(batch.embeddings.len(), 2);
     assert!(
         (cosine_similarity(&single.embedding, &batch.embeddings[0]).unwrap() - 1.0).abs() < 1e-6
@@ -395,14 +534,15 @@ async fn multimodal_parts_and_ergonomic_embeddings_work_end_to_end() {
 }
 
 #[cfg(all(feature = "runtime", feature = "macros"))]
-#[test]
-fn explicit_facade_crate_path_in_tool_macro_compiles() {
+#[tokio::test]
+async fn explicit_facade_crate_path_in_tool_macro_compiles() {
     #[siumai::tool(description = "Echo value", crate = "::siumai")]
     async fn echo_via_facade(input: String) -> String {
         input
     }
 
-    let binding = echo_via_facade()
+    assert_eq!(echo_via_facade("direct call".into()).await, "direct call");
+    let binding = echo_via_facade_tool()
         .try_into_binding()
         .expect("tool builds with explicit facade crate path");
     assert_eq!(binding.spec().name(), "echo_via_facade");
@@ -410,16 +550,16 @@ fn explicit_facade_crate_path_in_tool_macro_compiles() {
 
 #[cfg(feature = "openai")]
 #[test]
-fn facade_language_client_forwards_tool_suppression() {
+fn direct_language_model_supports_tool_suppression() {
     use siumai::{LanguageModel, Siumai};
 
     let hub = Siumai::builder().openai("sk-test").build().unwrap();
-    let client = hub.language("gpt-5").unwrap();
-    assert!(client.supports_tool_suppression());
+    let model = hub.language("gpt-5").unwrap();
+    assert!(model.supports_tool_suppression());
 }
 
 #[test]
-fn facade_language_client_forwards_guardrail_cache_policy() {
+fn direct_language_model_preserves_guardrail_cache_policy() {
     use siumai::testing::MockLanguageModel;
     use siumai::{
         GuardrailDecision, GuardrailMiddleware, LanguageModel, LanguageModelProvider, ModelId,
@@ -449,25 +589,41 @@ fn facade_language_client_forwards_guardrail_cache_policy() {
     }
 
     let hub = Siumai::from_provider(GuardedProvider(ProviderId::new("mock").unwrap()));
-    let client = hub.language("guarded-model").unwrap();
-    assert!(client.requires_uncached_response());
+    let model = hub.language("guarded-model").unwrap();
+    assert!(model.requires_uncached_response());
 }
 
 mod fluent_modalities {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use siumai::image_edit::{
+        ImageEditInput, ImageEditMask, ImageEditModel, ImageEditModelProvider, ImageEditRequest,
+        MaskSemantics,
+    };
     use siumai::prelude::*;
     use siumai::testing::{
         MockImageModel, MockRerankModel, MockSpeechModel, MockTranscriptionModel,
+    };
+    use siumai::video::{
+        VideoJobId, VideoJobState, VideoJobStatus, VideoModel, VideoModelProvider, VideoRequest,
+        VideoSelector,
     };
     use siumai::{
         ErrorKind, ImageArtifact, ImageLimits, ImageModelProvider, ModelLookupError,
         RerankModelProvider, RerankResult, SpeechModelProvider, TranscriptionModelProvider,
         TypedProviderOptions,
     };
+    use siumai::{
+        GenerateSpeechCall, ImageModel, ImageModelSource, ImageRequest, ImageResponse, ImageSize,
+        MediaData, MediaPart, Model, ModelDescriptor, ModelFamily, ModelId, Provider, ProviderId,
+        RerankCandidate, RerankModel, RerankRequest, RerankResponse, ResponseMetadata, SpeechModel,
+        SpeechModelSource, SpeechRequest, SpeechResponse, TranscriptionModel, TranscriptionRequest,
+        TranscriptionResponse,
+    };
 
     struct MockProvider(ProviderId);
+    #[derive(Clone)]
     struct MockModel(ModelDescriptor);
 
     impl Provider for MockProvider {
@@ -499,6 +655,7 @@ mod fluent_modalities {
     }
 
     provide_mock_model!(ImageModelProvider, image_model, Image);
+    provide_mock_model!(ImageEditModelProvider, image_edit_model, ImageEdit);
     provide_mock_model!(SpeechModelProvider, speech_model, Speech);
     provide_mock_model!(
         TranscriptionModelProvider,
@@ -506,6 +663,7 @@ mod fluent_modalities {
         Transcription
     );
     provide_mock_model!(RerankModelProvider, rerank_model, Rerank);
+    provide_mock_model!(VideoModelProvider, video_model, Video);
 
     fn hub() -> Siumai<MockProvider> {
         Siumai::from_provider(MockProvider(ProviderId::new("mock").unwrap()))
@@ -519,6 +677,143 @@ mod fluent_modalities {
     impl TypedProviderOptions for ImageOptions<'_> {
         const NAMESPACE: &'static str = "mock";
         const MODEL_FAMILY: ModelFamily = ModelFamily::Image;
+    }
+
+    #[async_trait::async_trait]
+    impl ImageEditModel for MockModel {
+        fn limits(&self) -> ImageLimits {
+            ImageLimits {
+                max_outputs_per_call: Some(1),
+            }
+        }
+
+        fn supported_mask_semantics(&self) -> Option<MaskSemantics> {
+            Some(MaskSemantics::TransparentIsEditable)
+        }
+
+        async fn edit_image(
+            &self,
+            request: ImageEditRequest,
+            options: CallOptions,
+        ) -> Result<ImageResponse, Error> {
+            assert_eq!(self.model_id().as_str(), "edit-model");
+            assert_eq!(request.prompt(), "Paint the lighthouse red");
+            assert_eq!(request.images()[0].media_type, "image/png");
+            assert_eq!(
+                request.mask().unwrap().semantics,
+                MaskSemantics::TransparentIsEditable
+            );
+            assert!(options.deadline().is_some());
+            assert_eq!(options.retry().maximum_attempts(), Some(1));
+            Ok(ImageResponse {
+                images: vec![ImageArtifact {
+                    media_type: "image/png".into(),
+                    data: MediaData::Bytes(b"edited-image".as_slice().into()),
+                    revised_prompt: None,
+                }],
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default(),
+                warnings: Vec::new(),
+                provider: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VideoModel for MockModel {
+        async fn submit_video(
+            &self,
+            request: VideoRequest,
+            options: CallOptions,
+        ) -> Result<VideoJobStatus, Error> {
+            assert_eq!(request.prompt(), "A rotating lighthouse beacon");
+            assert_eq!(request.duration_seconds(), Some(3));
+            let mut status = self
+                .video_status(&VideoJobId::new("job-42")?, options)
+                .await?;
+            status.state = VideoJobState::Queued;
+            Ok(status)
+        }
+
+        async fn video_status(
+            &self,
+            job_id: &VideoJobId,
+            options: CallOptions,
+        ) -> Result<VideoJobStatus, Error> {
+            assert_eq!(self.model_id().as_str(), "video-model");
+            assert_eq!(job_id.as_str(), "job-42");
+            assert!(options.deadline().is_some());
+            Ok(VideoJobStatus {
+                id: job_id.clone(),
+                state: VideoJobState::Running,
+                progress_percent: Some(30),
+                videos: Vec::new(),
+                failure_message: None,
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default(),
+                warnings: Vec::new(),
+                provider: Default::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_image_accepts_concrete_models_and_validates_mask_semantics() {
+        let model: MockModel = hub().image_edit("edit-model").unwrap();
+        let before = ImageEditInput::from_bytes("image/png", b"image".as_slice()).unwrap();
+        let mask = ImageEditInput::from_bytes("image/png", b"mask".as_slice()).unwrap();
+        let request = ImageEditRequest::new("Paint the lighthouse red", vec![before]).unwrap();
+        let error = edit_image(
+            model.clone(),
+            request.clone().with_mask(ImageEditMask::new(
+                mask.clone(),
+                MaskSemantics::WhiteIsEditable,
+            )),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+        let response = edit_image(
+            model,
+            request.with_mask(ImageEditMask::new(
+                mask,
+                MaskSemantics::TransparentIsEditable,
+            )),
+        )
+        .with_options(CallOptions::default().without_retry())
+        .timeout(Duration::from_secs(2))
+        .await
+        .unwrap();
+        assert_eq!(response.images.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn video_job_submission_and_status_accept_concrete_and_lazy_models() {
+        let hub = hub();
+        let model: MockModel = hub.video("video-model").unwrap();
+        let job = start_video(
+            model,
+            VideoRequest::new("A rotating lighthouse beacon")
+                .unwrap()
+                .with_duration_seconds(3)
+                .unwrap(),
+        )
+        .timeout(Duration::from_secs(2))
+        .await
+        .unwrap();
+        assert_eq!(job.state, VideoJobState::Queued);
+
+        let selector = VideoSelector::new("mock", "video-model", move |id| {
+            assert_eq!(id.as_str(), "video-model");
+            Ok(Arc::new(hub.video(id.to_string()).unwrap()))
+        });
+        let status = video_status(selector, &job.id)
+            .timeout(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(status.id, job.id);
+        assert_eq!(status.state, VideoJobState::Running);
     }
 
     #[async_trait::async_trait]
@@ -639,10 +934,10 @@ mod fluent_modalities {
     }
 
     #[tokio::test]
-    async fn generate_image_applies_options_to_the_typed_client() {
-        let client = hub().image("image-model").unwrap();
+    async fn generate_image_applies_options_to_the_concrete_model() {
+        let model = hub().image("image-model").unwrap();
         let cancellation = Cancellation::new();
-        let call = generate_image(client)
+        let call = generate_image(model)
             .prompt("A lighthouse")
             .size(ImageSize::new(320, 240).unwrap())
             .count(2)
@@ -655,7 +950,7 @@ mod fluent_modalities {
     }
 
     #[tokio::test]
-    async fn generate_speech_accepts_typed_clients_and_erased_models() {
+    async fn generate_speech_accepts_concrete_and_erased_models() {
         fn call(model: impl SpeechModelSource) -> GenerateSpeechCall {
             generate_speech(model)
                 .text("Hello from the coast")
@@ -664,9 +959,9 @@ mod fluent_modalities {
                 .speed(1.25)
         }
 
-        let client = hub().speech("speech-model").unwrap();
-        let erased: Arc<dyn SpeechModel> = Arc::new(client.clone());
-        assert_eq!(call(client).await.unwrap().media_type, "audio/wav");
+        let model = hub().speech("speech-model").unwrap();
+        let erased: Arc<dyn SpeechModel> = Arc::new(model.clone());
+        assert_eq!(call(model).await.unwrap().media_type, "audio/wav");
         let response = tokio::spawn(call(erased).send()).await.unwrap().unwrap();
         assert_eq!(response.audio.as_ref(), b"fixture-audio");
     }
@@ -674,8 +969,8 @@ mod fluent_modalities {
     #[tokio::test]
     async fn transcribe_accepts_byte_backed_media_and_shared_models() {
         let hub = hub();
-        let client = hub.transcription("transcription-model").unwrap();
-        let response = transcribe(client)
+        let model = hub.transcription("transcription-model").unwrap();
+        let response = transcribe(model)
             .audio(MediaPart::bytes("audio/wav", b"fixture-audio".as_slice()))
             .language("en")
             .prompt("Coastal radio")
@@ -700,12 +995,12 @@ mod fluent_modalities {
     #[cfg(feature = "transport")]
     #[tokio::test]
     async fn transcribe_materializes_audio_urls_inside_the_call() {
-        let client = hub().transcription("transcription-model").unwrap();
+        let model = hub().transcription("transcription-model").unwrap();
         for url in [
             "data:AuDiO/WaV;name=fixture;base64,Zml4dHVyZS1hdWRpbw==",
             "data:Application/Octet-Stream;base64,Zml4dHVyZS1hdWRpbw==",
         ] {
-            let response = transcribe(client.clone())
+            let response = transcribe(model.clone())
                 .audio_url("audio/wav", url)
                 .language("en")
                 .prompt("Coastal radio")
@@ -716,7 +1011,7 @@ mod fluent_modalities {
 
         let cancellation = Cancellation::new();
         cancellation.cancel();
-        let error = transcribe(client)
+        let error = transcribe(model)
             .audio_url("audio/wav", "data:audio/wav,fixture-audio")
             .cancellation(cancellation)
             .await
@@ -786,7 +1081,7 @@ mod fluent_modalities {
     #[tokio::test]
     async fn transcribe_url_preflight_errors_preserve_registry_context() {
         use siumai::core::ProviderScope;
-        use siumai::registry::ProviderRegistration;
+        use siumai::registry::{ProviderRegistration, RouteId};
 
         let hub = hub();
         let mismatched_options = CallOptions::default()
@@ -859,6 +1154,8 @@ mod fluent_modalities {
     #[cfg(not(feature = "transport"))]
     #[tokio::test]
     async fn transcribe_url_without_transport_fails_before_model_resolution() {
+        use siumai::TranscriptionModelSource;
+
         struct UnconfiguredSelector;
 
         impl TranscriptionModelSource for UnconfiguredSelector {
@@ -880,8 +1177,8 @@ mod fluent_modalities {
 
     #[tokio::test]
     async fn rerank_appends_documents_then_applies_the_result_limit() {
-        let client = hub().rerank("rerank-model").unwrap();
-        let response = rerank(client)
+        let model = hub().rerank("rerank-model").unwrap();
+        let response = rerank(model)
             .query("lighthouse")
             .document("Orchards")
             .documents(["Lighthouses", "Mountain trails"])
@@ -1008,6 +1305,7 @@ mod fluent_modalities {
 #[cfg(all(feature = "openai", feature = "cohere"))]
 #[test]
 fn lazy_modalities_share_the_existing_provider_instances() {
+    use siumai::Model;
     use siumai::prelude::*;
     use std::{env, process::Command};
 
@@ -1035,12 +1333,12 @@ fn lazy_modalities_share_the_existing_provider_instances() {
     }
 
     let language = openai("language-model").resolve().unwrap();
-    let image = openai_image("image-model").resolve().unwrap();
-    let speech = openai_speech("speech-model").resolve().unwrap();
-    let transcription = openai_transcription("transcription-model")
+    let image = openai::image("image-model").resolve().unwrap();
+    let speech = openai::speech("speech-model").resolve().unwrap();
+    let transcription = openai::transcription("transcription-model")
         .resolve()
         .unwrap();
-    let embedding = openai_embedding("embedding-model").resolve().unwrap();
+    let embedding = openai::embedding("embedding-model").resolve().unwrap();
     for descriptor in [
         image.descriptor(),
         speech.descriptor(),
@@ -1053,8 +1351,8 @@ fn lazy_modalities_share_the_existing_provider_instances() {
         );
     }
 
-    let embedding = cohere_embedding("embedding-model").resolve().unwrap();
-    let rerank = cohere_rerank("rerank-model").resolve().unwrap();
+    let embedding = cohere::embedding("embedding-model").resolve().unwrap();
+    let rerank = cohere::rerank("rerank-model").resolve().unwrap();
     assert_eq!(
         embedding.descriptor().instance_id(),
         rerank.descriptor().instance_id()
@@ -1070,7 +1368,9 @@ fn lazy_modalities_share_the_existing_provider_instances() {
 ))]
 #[test]
 fn facade_presets_build_hubs_and_resolve_lazy_language_models() {
+    use siumai::Model;
     use siumai::prelude::*;
+    use siumai::registry::{RegistryBuilder, RegistryBuilderExt};
     use std::{env, process::Command};
 
     const CHILD: &str = "SIUMAI_FACADE_PRESETS_TEST";
@@ -1176,6 +1476,8 @@ fn facade_presets_build_hubs_and_resolve_lazy_language_models() {
 
 #[tokio::test]
 async fn testing_mocks_drive_all_five_non_language_facade_builders_directly() {
+    use siumai::ImageSize;
+    use siumai::RerankResult;
     use siumai::prelude::*;
     use siumai::testing::{
         MockEmbeddingModel, MockImageModel, MockRerankModel, MockSpeechModel,
@@ -1263,7 +1565,12 @@ async fn wave5_cross_track_mock_middlewares_stateful_tools_agents_conversation_a
 
     use futures::StreamExt;
     use serde_json::json;
+    use siumai::middleware::{
+        CacheMiddleware, GuardrailDecision, GuardrailMiddleware, InMemoryResponseCache,
+        TelemetryMiddleware, wrap_language_model,
+    };
     use siumai::prelude::*;
+    use siumai::runtime::SmoothStreamOptions;
     use siumai::testing::MockLanguageModel;
 
     #[siumai::tool(read_only)]
@@ -1280,7 +1587,7 @@ async fn wave5_cross_track_mock_middlewares_stateful_tools_agents_conversation_a
         .with_text("Specialist computed 42.");
     let specialist = Agent::builder(specialist_mock.clone())
         .instructions("You are a math specialist.")
-        .tool(add_offset(Arc::new(AtomicUsize::new(2))))
+        .tool(add_offset_tool(Arc::new(AtomicUsize::new(2))))
         .build()
         .unwrap();
 
@@ -1337,7 +1644,10 @@ async fn wave5_cross_track_mock_middlewares_stateful_tools_agents_conversation_a
 #[cfg(feature = "google-vertex-gemini")]
 #[test]
 fn facade_google_vertex_gemini_builds_registers_and_shares_lazy_selector_slot() {
+    use siumai::LanguageModel;
+    use siumai::Model;
     use siumai::prelude::*;
+    use siumai::registry::{RegistryBuilder, RegistryBuilderExt};
     use std::{env, process::Command};
 
     const CHILD: &str = "SIUMAI_FACADE_VERTEX_GEMINI_TEST";
@@ -1378,10 +1688,10 @@ fn facade_google_vertex_gemini_builds_registers_and_shares_lazy_selector_slot() 
     assert!(lang.supports_tool_suppression());
 
     let env_lang = vertex_gemini("gemini-3.6-flash").resolve().unwrap();
-    let env_emb = vertex_gemini_embedding("gemini-embedding-001")
+    let env_emb = vertex_gemini::embedding("gemini-embedding-001")
         .resolve()
         .unwrap();
-    let env_img = vertex_gemini_image("imagen-4.0-generate-001")
+    let env_img = vertex_gemini::image("imagen-4.0-generate-001")
         .resolve()
         .unwrap();
     assert_eq!(
@@ -1413,6 +1723,7 @@ async fn facade_server_exposes_anthropic_sse_and_ui_approval_streaming() {
     use siumai::core::{LanguageCompletionReason, LanguageResponse, Usage};
     use siumai::prelude::*;
     use siumai::testing::MockLanguageModel;
+    use siumai::{LanguageModel, LanguageRequest};
 
     let response = LanguageResponse::completed(
         vec![ContentPart::text("Hello Anthropic!")],
@@ -1548,20 +1859,19 @@ fn in_selector_test_child(test: &str, configure: impl FnOnce(&mut std::process::
     feature = "azure-openai"
 ))]
 macro_rules! assert_lazy_selector {
-    ($selector:ident, $model:expr, $shared:expr, $hub_model:expr) => {{
-        let shared = $shared.descriptor();
-        let expected = $hub_model.descriptor();
+    ($($selector:ident)::+, $model:expr, $shared:expr, $hub_model:expr) => {{
+        let shared = siumai::Model::descriptor(&$shared);
+        let expected = siumai::Model::descriptor(&$hub_model);
         for selector in [
-            siumai::$selector($model),
-            siumai::selectors::$selector($model),
-            siumai::prelude::$selector($model),
+            siumai::$($selector)::+($model),
+            siumai::prelude::$($selector)::+($model),
         ] {
             let model = selector.resolve().unwrap();
             let descriptor = model.descriptor();
             assert_eq!(
                 descriptor.instance_id(),
                 shared.instance_id(),
-                stringify!($selector)
+                stringify!($($selector)::+)
             );
             assert_eq!(descriptor.provider(), expected.provider());
             assert_eq!(descriptor.model(), expected.model());
@@ -1582,6 +1892,9 @@ macro_rules! assert_lazy_selector {
 ))]
 macro_rules! assert_registry_models {
     ($hub:ident, $route:literal, $($lookup:ident => $expected:ident),+ $(,)?) => {{
+        use siumai::Model as _;
+        use siumai::registry::{RegistryBuilder, RegistryBuilderExt};
+
         let mut builder = RegistryBuilder::new();
         builder.register_provider($route, $hub.provider()).unwrap();
         let registry = builder.build().unwrap();
@@ -1597,6 +1910,8 @@ macro_rules! assert_registry_models {
 #[cfg(feature = "aws-bedrock")]
 #[test]
 fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
+    use siumai::LanguageModel;
+    use siumai::Model;
     use siumai::prelude::*;
     use siumai::providers::aws_bedrock::{
         BEDROCK_RERANK_API_MODE_ID, BedrockCredential, BedrockRerankModel, models,
@@ -1635,7 +1950,7 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
     // Retain the retired Nova Canvas ID to test image handle construction offline.
     let img = hub.image(models::AMAZON_NOVA_CANVAS).unwrap();
     let rerank = hub.rerank(models::AMAZON_RERANK_1_0).unwrap();
-    let _: &BedrockRerankModel = rerank.model();
+    let _: &BedrockRerankModel = &rerank;
     assert_eq!(lang.provider_id(), emb.provider_id());
     assert_eq!(lang.provider_id(), img.provider_id());
     assert_eq!(lang.provider_id(), rerank.provider_id());
@@ -1659,10 +1974,12 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
         .unwrap();
 
     let env_lang = bedrock(models::AMAZON_NOVA_LITE).resolve().unwrap();
-    let env_emb = bedrock_embedding(models::AMAZON_TITAN_EMBED_TEXT_V2)
+    let env_emb = bedrock::embedding(models::AMAZON_TITAN_EMBED_TEXT_V2)
         .resolve()
         .unwrap();
-    let env_img = bedrock_image(models::AMAZON_NOVA_CANVAS).resolve().unwrap();
+    let env_img = bedrock::image(models::AMAZON_NOVA_CANVAS)
+        .resolve()
+        .unwrap();
     assert_eq!(
         env_lang.descriptor().instance_id(),
         env_emb.descriptor().instance_id()
@@ -1671,7 +1988,7 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
         env_lang.descriptor().instance_id(),
         env_img.descriptor().instance_id()
     );
-    assert_lazy_selector!(bedrock_rerank, models::AMAZON_RERANK_1_0, env_lang, rerank);
+    assert_lazy_selector!(bedrock::rerank, models::AMAZON_RERANK_1_0, env_lang, rerank);
 
     #[cfg(feature = "registry")]
     assert_registry_models!(hub, "bedrock",
@@ -1702,7 +2019,7 @@ fn facade_bedrock_rerank_selector_preserves_bearer_configuration_error() {
         return;
     }
 
-    let Err(err) = bedrock_rerank(models::AMAZON_RERANK_1_0).resolve() else {
+    let Err(err) = bedrock::rerank(models::AMAZON_RERANK_1_0).resolve() else {
         panic!("official Bedrock rerank must reject bearer credentials");
     };
     assert_eq!(err.kind(), siumai::ErrorKind::Configuration);
@@ -1711,6 +2028,9 @@ fn facade_bedrock_rerank_selector_preserves_bearer_configuration_error() {
 #[cfg(feature = "cohere")]
 #[test]
 fn facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot() {
+    use siumai::LanguageModel;
+    use siumai::LanguageRequest;
+    use siumai::Model;
     use siumai::prelude::*;
     use siumai::providers::cohere::{
         CohereLanguageModel, models,
@@ -1733,7 +2053,7 @@ fn facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot() {
 
     let hub = Siumai::builder().cohere(KEY).build().unwrap();
     let language = hub.language(models::language::COMMAND_A_PLUS).unwrap();
-    let _: &CohereLanguageModel = language.model();
+    let _: &CohereLanguageModel = &language;
     assert_eq!(language.descriptor().api_mode(), Some("v2-chat"));
 
     let grounded_options = CohereChatOptions::new()
@@ -1760,12 +2080,12 @@ fn facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot() {
         .build()
         .unwrap();
     let err = runtime
-        .block_on(language.model().generate(
+        .block_on(language.generate(
             LanguageRequest::new(vec![Message::user("hello")]),
             invalid_call,
         ))
         .expect_err("Cohere must reject documents combined with response_format before submission");
-    assert_eq!(err.error().kind(), ErrorKind::Unsupported);
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
 
     let plan = CohereToolPlan::new("Look up the source document");
     let tool_call = ToolCall::local("call_1", "lookup", serde_json::json!({"id": 1})).unwrap();
@@ -1773,10 +2093,10 @@ fn facade_cohere_chat_shares_the_embedding_and_rerank_selector_slot() {
         .with_provider_annotation(&plan)
         .unwrap();
 
-    let embedding = cohere_embedding(models::embedding::EMBED_V5_PRO)
+    let embedding = cohere::embedding(models::embedding::EMBED_V5_PRO)
         .resolve()
         .unwrap();
-    let rerank = cohere_rerank(models::rerank::RERANK_V5_PRO)
+    let rerank = cohere::rerank(models::rerank::RERANK_V5_PRO)
         .resolve()
         .unwrap();
     assert_eq!(
@@ -1824,8 +2144,8 @@ fn facade_mistral_hub_and_selectors_expose_three_families() {
     let language = hub.language(LANGUAGE).unwrap();
     let embedding = hub.embedding(EMBEDDING).unwrap();
     let transcription = hub.transcription(TRANSCRIPTION).unwrap();
-    let _: &MistralEmbeddingModel = embedding.model();
-    let _: &MistralTranscriptionModel = transcription.model();
+    let _: &MistralEmbeddingModel = &embedding;
+    let _: &MistralTranscriptionModel = &transcription;
 
     CallOptions::default()
         .with_provider_options_for(
@@ -1855,9 +2175,9 @@ fn facade_mistral_hub_and_selectors_expose_three_families() {
         .unwrap();
 
     let env_language = mistral(LANGUAGE).resolve().unwrap();
-    assert_lazy_selector!(mistral_embedding, EMBEDDING, env_language, embedding);
+    assert_lazy_selector!(mistral::embedding, EMBEDDING, env_language, embedding);
     assert_lazy_selector!(
-        mistral_transcription,
+        mistral::transcription,
         TRANSCRIPTION,
         env_language,
         transcription
@@ -1874,6 +2194,7 @@ fn facade_mistral_hub_and_selectors_expose_three_families() {
 #[cfg(feature = "azure-openai")]
 #[test]
 fn facade_azure_openai_hub_and_selectors_expose_five_families() {
+    use siumai::Model;
     use siumai::prelude::*;
     use siumai::providers::azure_openai::{
         AzureOpenAiImageModel, AzureOpenAiSpeechModel, AzureOpenAiTranscriptionModel,
@@ -1907,12 +2228,12 @@ fn facade_azure_openai_hub_and_selectors_expose_five_families() {
     let image = hub.image(IMAGE).unwrap();
     let speech = hub.speech(SPEECH).unwrap();
     let transcription = hub.transcription(TRANSCRIPTION).unwrap();
-    let _: &AzureOpenAiImageModel = image.model();
-    let _: &AzureOpenAiSpeechModel = speech.model();
-    let _: &AzureOpenAiTranscriptionModel = transcription.model();
+    let _: &AzureOpenAiImageModel = &image;
+    let _: &AzureOpenAiSpeechModel = &speech;
+    let _: &AzureOpenAiTranscriptionModel = &transcription;
 
     let env_language = azure_openai(LANGUAGE).resolve().unwrap();
-    let env_embedding = azure_openai_embedding(EMBEDDING).resolve().unwrap();
+    let env_embedding = azure_openai::embedding(EMBEDDING).resolve().unwrap();
     assert_eq!(
         env_language.descriptor().api_mode(),
         language.descriptor().api_mode()
@@ -1925,10 +2246,10 @@ fn facade_azure_openai_hub_and_selectors_expose_five_families() {
         env_language.descriptor().instance_id(),
         env_embedding.descriptor().instance_id()
     );
-    assert_lazy_selector!(azure_openai_image, IMAGE, env_language, image);
-    assert_lazy_selector!(azure_openai_speech, SPEECH, env_language, speech);
+    assert_lazy_selector!(azure_openai::image, IMAGE, env_language, image);
+    assert_lazy_selector!(azure_openai::speech, SPEECH, env_language, speech);
     assert_lazy_selector!(
-        azure_openai_transcription,
+        azure_openai::transcription,
         TRANSCRIPTION,
         env_language,
         transcription
@@ -2426,6 +2747,9 @@ fn facade_elevenlabs_exposes_batch_transcription_options() {
 
 #[tokio::test]
 async fn fallback_language_model_facade_export_fails_over_on_transient_error() {
+    use siumai::LanguageModel;
+    use siumai::LanguageRequest;
+    use siumai::fallback::FallbackLanguageModel;
     use siumai::prelude::*;
     use siumai::testing::MockLanguageModel;
 
@@ -2455,6 +2779,7 @@ async fn fallback_language_model_facade_export_fails_over_on_transient_error() {
 async fn runtime_decide_batch_and_deferred_tool_search_work_through_facade() {
     use serde_json::json;
     use siumai::prelude::*;
+    use siumai::runtime::{DeferredTool, batch_map_bounded};
     use siumai::testing::MockLanguageModel;
 
     // 1. decide + decide_bool
@@ -2496,7 +2821,7 @@ async fn runtime_decide_batch_and_deferred_tool_search_work_through_facade() {
     .unwrap();
     let texts: Vec<String> = results
         .into_iter()
-        .map(|r| r.unwrap().text().to_owned())
+        .map(|r| r.unwrap().into_completed().unwrap().into_output())
         .collect();
     assert_eq!(texts, vec!["one", "two", "three"]);
 
@@ -2521,6 +2846,9 @@ async fn runtime_decide_batch_and_deferred_tool_search_work_through_facade() {
         .deferred_tool(DeferredTool::new(invoice_tool).with_keywords(["billing", "invoice"]))
         .await
         .unwrap();
+    let RunOutcome::Completed(result) = result else {
+        panic!("expected the agent to complete after the invoice lookup");
+    };
     assert_eq!(result.text(), "Invoice INV-42 is paid.");
     let calls = model.recorded_requests();
     assert_eq!(calls.len(), 3);
@@ -2543,6 +2871,7 @@ async fn five_protocol_server_surface_works_through_facade() {
         encode_language_stream_as_openai_responses_sse,
     };
     use siumai::testing::MockLanguageModel;
+    use siumai::{LanguageCompletionReason, LanguageModel, LanguageResponse, LanguageTermination};
 
     // Inbound decoding across all 4 model wire protocols
     let chat = decode_openai_chat_request(
@@ -2675,4 +3004,117 @@ async fn five_protocol_server_surface_works_through_facade() {
         .filter_map(|part| part["text"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(gem_text, "bridge ok");
+}
+
+#[tokio::test]
+async fn fluent_call_with_options_clears_prior_option_validation_error() {
+    use std::time::Duration;
+
+    use siumai::testing::MockEmbeddingModel;
+    use siumai::{CallOptions, embed_text};
+
+    let model = MockEmbeddingModel::new().with_embedding(vec![1.0, 2.0]);
+    let result = embed_text(model, "hello")
+        .timeout(Duration::ZERO)
+        .with_options(CallOptions::default())
+        .await
+        .expect("with_options must replace stale option errors");
+    assert_eq!(result.embedding, vec![1.0, 2.0]);
+}
+
+#[cfg(all(feature = "registry", feature = "server"))]
+#[tokio::test]
+async fn registry_wrapped_fallback_with_foreign_route_is_rejected_by_server_gateway_before_call() {
+    use std::sync::Arc;
+
+    use siumai::core::{ProviderScope, RouteId};
+    use siumai::registry::{ProviderRegistration, Registry};
+    use siumai::runtime::approval::TrustIdentity;
+    use siumai::runtime::tool::{
+        ApprovalDecision, ApprovalDecisionError, ApprovalDecisionFuture, ApprovalPolicyFingerprint,
+        ApprovalRequest, ToolSet,
+    };
+    use siumai::server::{
+        ServerGateway, ServerGatewayError, ServerTrustContext, TrustedApprovalDecider,
+    };
+    use siumai::testing::MockLanguageModel;
+    use siumai::{
+        CallOptions, FallbackLanguageModel, LanguageModel, LanguageRequest, Message, ProviderId,
+    };
+
+    struct DenyAll(ApprovalPolicyFingerprint);
+    impl TrustedApprovalDecider for DenyAll {
+        fn decide<'a>(
+            &'a self,
+            _trust: &'a ServerTrustContext,
+            _request: &'a ApprovalRequest,
+        ) -> ApprovalDecisionFuture<'a> {
+            Box::pin(async {
+                Ok::<ApprovalDecision, ApprovalDecisionError>(ApprovalDecision::AwaitExternal)
+            })
+        }
+        fn fingerprint(&self) -> &ApprovalPolicyFingerprint {
+            &self.0
+        }
+    }
+
+    let sec_scope = ProviderScope::new(ProviderId::new("sec-provider").unwrap());
+    let sec_mock = MockLanguageModel::new()
+        .with_provider_id("sec-provider")
+        .with_model_id("m2")
+        .with_text("should-never-run");
+    let sec_handle = sec_mock.clone();
+    let sec_reg = ProviderRegistration::from_language(
+        sec_scope,
+        Arc::new(move |_model| Ok(Arc::new(sec_mock.clone()) as Arc<dyn LanguageModel>)),
+    );
+    let mut sec_builder = Registry::builder();
+    sec_builder.register_named("secondary", sec_reg).unwrap();
+    let sec_registry = sec_builder.build().unwrap();
+    let secondary = sec_registry.language_model("secondary:m2").unwrap();
+
+    let prim_scope = ProviderScope::new(ProviderId::new("prim-provider").unwrap());
+    let prim_mock = MockLanguageModel::new()
+        .with_provider_id("prim-provider")
+        .with_model_id("m1")
+        .with_text("should-never-run");
+    let prim_handle = prim_mock.clone();
+    let prim_reg = ProviderRegistration::from_language(
+        prim_scope,
+        Arc::new(move |_model| {
+            let chain = FallbackLanguageModel::builder(prim_mock.clone())
+                .fallback_shared(Arc::clone(&secondary))
+                .build()
+                .unwrap();
+            Ok(Arc::new(chain) as Arc<dyn LanguageModel>)
+        }),
+    );
+    let mut builder = Registry::builder();
+    builder.register_named("primary", prim_reg).unwrap();
+    let registry = builder.build().unwrap();
+    let model = registry.language_model("primary:m1").unwrap();
+
+    let route_primary = RouteId::new("primary").unwrap();
+    let trust = ServerTrustContext::new(
+        TrustIdentity::new("issuer", "audience", "subject", "tenant").unwrap(),
+        route_primary.clone(),
+    );
+    let gateway = ServerGateway::new(model).enable_local_tools(
+        route_primary,
+        ToolSet::default(),
+        Arc::new(DenyAll(
+            ApprovalPolicyFingerprint::new("test.registry-gateway.v1").unwrap(),
+        )),
+    );
+    let error = gateway
+        .run(
+            &trust,
+            LanguageRequest::new(vec![Message::user("hi")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ServerGatewayError::ModelRouteMismatch));
+    assert_eq!(prim_handle.call_count(), 0);
+    assert_eq!(sec_handle.call_count(), 0);
 }

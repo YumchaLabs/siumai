@@ -23,6 +23,9 @@ use siumai_transport::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "transport_contract/provider_transport_source_contract.rs"]
+mod provider_transport_source_contract;
+
 #[derive(Clone)]
 enum ServerAction {
     DropAfterRead,
@@ -299,7 +302,7 @@ fn provider_http_settings_preserve_defaults_and_validate_before_build() {
     let custom_client = reqwest::Client::new();
     let custom_settings = defaults
         .clone()
-        .with_custom_client(custom_client)
+        .with_trusted_client(siumai_transport::TrustedHttpClient::new(custom_client))
         .expect("custom client should be accepted on default route");
     assert!(custom_settings.has_custom_client());
     let proxy = ProxyEndpoint::https("https://proxy.example.com").unwrap();
@@ -1134,7 +1137,7 @@ async fn cloned_settings_share_observation_but_built_transports_isolate_admissio
     let observer = Arc::new(RecordingObserver::default());
     let settings = ProviderHttpTransportSettings::default()
         .with_limits(TransportLimits {
-            max_connections: 1,
+            max_idle_connections_per_host: 1,
             max_in_flight_requests: 1,
             max_queued_requests: 1,
             ..TransportLimits::default()
@@ -2121,7 +2124,7 @@ async fn queued_cancellation_and_stream_drop_release_all_permits() {
     ])
     .await;
     let limits = TransportLimits {
-        max_connections: 1,
+        max_idle_connections_per_host: 1,
         max_in_flight_requests: 1,
         max_queued_requests: 1,
         ..TransportLimits::default()

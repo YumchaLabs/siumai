@@ -38,7 +38,8 @@ use crate::profile::{
     FILES_SOURCE, GeminiProfile, GeminiProfileError, PLATFORM_ID, PROVIDER_ID, VEO_SOURCE,
 };
 use crate::speech::{GeminiSpeechModel, GeminiSpeechOptions};
-use crate::veo::GeminiVeo;
+use crate::veo::{GeminiVeo, GeminiVideoModel, VeoApi};
+use siumai_core::{ModelDescriptor, ModelFamily, VideoModelProvider};
 
 const OFFICIAL_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 const OFFICIAL_ORIGIN: &str = "https://generativelanguage.googleapis.com";
@@ -109,13 +110,15 @@ impl AuthApplier for GeminiApiKeyAuth {
         _context: AuthContext<'_>,
         _refresh: AuthRefresh,
     ) -> Result<CredentialPatch, CoreError> {
-        let value = HeaderValue::from_str(self.value.expose_secret()).map_err(|source| {
-            CoreError::new(
-                ErrorKind::Authentication,
-                "Gemini API key could not be encoded as a request header",
-            )
-            .with_source(source)
-        })?;
+        let value = siumai_transport::sensitive_header_value(self.value.expose_secret()).map_err(
+            |source| {
+                CoreError::new(
+                    ErrorKind::Authentication,
+                    "Gemini API key could not be encoded as a request header",
+                )
+                .with_source(source)
+            },
+        )?;
         CredentialPatch::new()
             .try_insert(HeaderName::from_static("x-goog-api-key"), value)
             .map_err(|source| {
@@ -215,6 +218,15 @@ impl GeminiProvider {
         GeminiVeo::new(self.runtime.clone())
     }
 
+    /// Acquire an asynchronous Veo model on the Gemini Developer API.
+    pub fn video(&self, model: impl Into<String>) -> Result<GeminiVideoModel, ModelLookupError> {
+        self.video_model(ModelId::new(model)?)
+    }
+
+    pub fn video_model(&self, model: ModelId) -> Result<GeminiVideoModel, ModelLookupError> {
+        VideoModelProvider::video_model(self, model)
+    }
+
     /// Create the primary stable-v1 Interactions language model handle.
     pub fn language(
         &self,
@@ -250,6 +262,7 @@ impl GeminiProvider {
         let embedding_provider = self.clone();
         let image_provider = self.clone();
         let speech_provider = self.clone();
+        let video_provider = self.clone();
         ProviderRegistration::from_language(
             self.runtime.interactions_scope.clone(),
             Arc::new(move |model| {
@@ -279,6 +292,11 @@ impl GeminiProvider {
             }),
         ))
         .expect("Gemini speech registration shares one provider")
+        .bind_video(
+            self.runtime.veo_scope.clone(),
+            Arc::new(move |model| Ok(Arc::new(video_provider.video_model(model)?))),
+        )
+        .expect("Gemini video registration shares one provider")
     }
 
     /// Build a separate registration for the explicit Generate Content language mode.
@@ -374,6 +392,24 @@ impl SpeechModelProvider for GeminiProvider {
 
     fn speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         Ok(self.create_speech_model(model))
+    }
+}
+
+impl VideoModelProvider for GeminiProvider {
+    type Model = GeminiVideoModel;
+
+    fn video_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        let descriptor = ModelDescriptor::from_scope(
+            self.runtime.veo_scope.clone(),
+            model,
+            ModelFamily::Video,
+            self.runtime.instance_id.clone(),
+        );
+        Ok(GeminiVideoModel::new(
+            self.runtime.transport.clone(),
+            descriptor,
+            VeoApi::Gemini,
+        ))
     }
 }
 
@@ -668,6 +704,7 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
             NativeSurfaceKind::Resource,
             ApiStability::Stable,
             FILES_SOURCE,
+            verified_at,
             UpstreamLifecycle::new(
                 Some(UpstreamMaturity::Stable),
                 Some(UpstreamSupportStatus::Active),
@@ -679,28 +716,35 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
             NativeSurfaceKind::Job,
             ApiStability::Experimental,
             VEO_SOURCE,
+            VerificationDate::new(
+                Date::new(2026, 12, 10)
+                    .ok()
+                    .ok_or(GeminiConfigError::SupportVerificationDate)?,
+            ),
             UpstreamLifecycle::new(
                 Some(UpstreamMaturity::Preview),
-                Some(UpstreamSupportStatus::Active),
+                Some(UpstreamSupportStatus::Retired),
                 Some("preview".to_string()),
             ),
         ),
     ]
     .into_iter()
-    .map(|(surface, kind, stability, source, upstream)| {
-        Ok(VerifiedNativeSupportClaim::new(
-            NativeSupportScope::surface(
-                provider.clone(),
-                platform.clone(),
-                kind,
-                NativeSurfaceId::new(surface)?,
-            ),
-            VerifiedFidelity::Native,
-            stability,
-            NativeVerificationEvidence::new(OfficialSource::new(source)?, verified_at)
-                .with_upstream(upstream),
-        ))
-    })
+    .map(
+        |(surface, kind, stability, source, verified_at, upstream)| {
+            Ok(VerifiedNativeSupportClaim::new(
+                NativeSupportScope::surface(
+                    provider.clone(),
+                    platform.clone(),
+                    kind,
+                    NativeSurfaceId::new(surface)?,
+                ),
+                VerifiedFidelity::Native,
+                stability,
+                NativeVerificationEvidence::new(OfficialSource::new(source)?, verified_at)
+                    .with_upstream(upstream),
+            ))
+        },
+    )
     .collect::<Result<Vec<_>, GeminiConfigError>>()?;
     claims.push(VerifiedNativeSupportClaim::new(
         NativeSupportScope::surface(
@@ -754,8 +798,11 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
 
 #[cfg(test)]
 mod tests {
+    use crate::request_target;
     use std::sync::Mutex;
     use std::time::Duration;
+    use wiremock::matchers::{body_json, body_string_contains, header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use base64::Engine as _;
     use siumai_core::{
@@ -1019,59 +1066,63 @@ mod tests {
 
     #[tokio::test]
     async fn portable_embedding_and_speech_use_the_shared_provider_runtime() {
-        let mut server = mockito::Server::new_async().await;
-        let embedding = server
-            .mock("POST", "/v1/models/gemini-embedding-001:embedContent")
-            .match_header("x-goog-api-key", "test-key")
-            .match_body(mockito::Matcher::Regex(
-                "\\\"autoTruncate\\\":false".to_string(),
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1/models/gemini-embedding-001:embedContent",
             ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
-                    "embedding": {"values": [0.1, 0.2]},
-                    "usageMetadata": {"promptTokenCount": 2}
-                })
-                .to_string(),
+            .and(header("x-goog-api-key", "test-key"))
+            .and(body_string_contains(r#""autoTruncate":false"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        serde_json::json!({
+                            "embedding": {"values": [0.1, 0.2]},
+                            "usageMetadata": {"promptTokenCount": 2}
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
         let audio = base64::engine::general_purpose::STANDARD.encode([0_u8, 1, 2, 3]);
-        let speech = server
-            .mock("POST", "/v1beta/interactions")
-            .match_header("x-goog-api-key", "test-key")
-            .match_body(mockito::Matcher::Regex(
-                "\\\"voice\\\":\\\"Kore\\\"".to_string(),
-            ))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
-                    "id": "interaction-tts",
-                    "status": "completed",
-                    "model": GEMINI_3_1_FLASH_TTS_PREVIEW,
-                    "steps": [{
-                        "type": "model_output",
-                        "content": [{
-                            "type": "audio",
-                            "mime_type": "audio/L16",
-                            "data": audio
-                        }]
-                    }],
-                    "usage": {
-                        "total_input_tokens": 2,
-                        "total_output_tokens": 1,
-                        "total_tokens": 3
-                    }
-                })
-                .to_string(),
+        Mock::given(method("POST"))
+            .and(request_target("/v1beta/interactions"))
+            .and(header("x-goog-api-key", "test-key"))
+            .and(body_string_contains(r#""voice":"Kore""#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        serde_json::json!({
+                            "id": "interaction-tts",
+                            "status": "completed",
+                            "model": GEMINI_3_1_FLASH_TTS_PREVIEW,
+                            "steps": [{
+                                "type": "model_output",
+                                "content": [{
+                                    "type": "audio",
+                                    "mime_type": "audio/L16",
+                                    "data": audio
+                                }]
+                            }],
+                            "usage": {
+                                "total_input_tokens": 2,
+                                "total_output_tokens": 1,
+                                "total_tokens": 3
+                            }
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
         let observer = Arc::new(RecordingObserver::default());
         let provider = GeminiProvider::builder(GeminiCredential::api_key("test-key"))
-            .with_endpoint(EndpointConfig::local_explicit(server.url()).unwrap())
+            .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
             .with_replay_domain(ReplayDomain::custom(
                 ReplayDomainId::new("gemini-family-test").unwrap(),
             ))
@@ -1108,8 +1159,7 @@ mod tests {
         assert_eq!(spoken.audio.as_ref(), [0_u8, 1, 2, 3]);
         assert_eq!(spoken.media_type, "audio/pcm");
 
-        embedding.assert_async().await;
-        speech.assert_async().await;
+        server.verify().await;
 
         let events = observer.events.lock().unwrap();
         assert_eq!(events.len(), 8);
@@ -1138,11 +1188,13 @@ mod tests {
 
     #[tokio::test]
     async fn multimodal_embedding_uses_v1beta_native_wire_and_shared_runtime() {
-        let mut server = mockito::Server::new_async().await;
-        let embedding = server
-            .mock("POST", "/v1beta/models/gemini-embedding-2:embedContent")
-            .match_header("x-goog-api-key", "test-key")
-            .match_body(mockito::Matcher::Json(serde_json::json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1beta/models/gemini-embedding-2:embedContent",
+            ))
+            .and(header("x-goog-api-key", "test-key"))
+            .and(body_json(serde_json::json!({
                 "model": "models/gemini-embedding-2",
                 "content": {
                     "parts": [
@@ -1155,19 +1207,22 @@ mod tests {
                     "outputDimensionality": 768
                 }
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
-                    "embedding": { "values": [0.1, 0.2], "shape": [2] },
-                    "usageMetadata": { "promptTokenCount": 7 }
-                })
-                .to_string(),
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        serde_json::json!({
+                            "embedding": { "values": [0.1, 0.2], "shape": [2] },
+                            "usageMetadata": { "promptTokenCount": 7 }
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = GeminiProvider::builder(GeminiCredential::api_key("test-key"))
-            .with_endpoint(EndpointConfig::local_explicit(server.url()).unwrap())
+            .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
             .with_replay_domain(ReplayDomain::custom(
                 ReplayDomainId::new("gemini-multimodal-test").unwrap(),
             ))
@@ -1198,6 +1253,6 @@ mod tests {
             .unwrap();
         assert_eq!(response.embedding(), &[0.1_f32, 0.2_f32]);
         assert_eq!(response.usage().input_tokens, UsageValue::Known(7));
-        embedding.assert_async().await;
+        server.verify().await;
     }
 }

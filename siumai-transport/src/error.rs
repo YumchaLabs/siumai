@@ -42,8 +42,8 @@ pub enum EndpointError {
 pub enum TransportConfigError {
     #[error("transport limit `{name}` must be greater than zero")]
     ZeroLimit { name: &'static str },
-    #[error("maximum in-flight requests cannot exceed maximum connections")]
-    InFlightExceedsConnections,
+    #[error("aggregate buffered response byte limit must be at least max_response_bytes")]
+    TotalBufferedBytesBelowResponseLimit,
     #[error("transport limit `{name}` exceeds its hard maximum of {maximum}")]
     LimitTooLarge { name: &'static str, maximum: usize },
     #[error("HTTP client construction failed")]
@@ -136,4 +136,23 @@ pub enum RequestBuildError {
     InvalidIdempotencyHeader,
     #[error("idempotency header conflicts with another request header")]
     IdempotencyHeaderConflict,
+}
+
+impl From<EndpointError> for siumai_core::Error {
+    fn from(error: EndpointError) -> Self {
+        siumai_core::Error::configuration("invalid transport endpoint configuration")
+            .with_source(error)
+    }
+}
+
+impl From<TransportConfigError> for siumai_core::Error {
+    fn from(error: TransportConfigError) -> Self {
+        siumai_core::Error::configuration("invalid transport configuration").with_source(error)
+    }
+}
+
+impl From<RequestBuildError> for siumai_core::Error {
+    fn from(error: RequestBuildError) -> Self {
+        siumai_core::Error::invalid_input("invalid transport request plan").with_source(error)
+    }
 }

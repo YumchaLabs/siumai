@@ -1,9 +1,8 @@
-//! Two-stage JSON Schema contract: local validation schema vs provider wire dialect.
+//! Reversible lowering from local JSON Schema to model-declared wire constraints.
 //!
 //! Callers define structured outputs with ordinary Rust types (`#[derive(JsonSchema)]`).
-//! The runtime keeps the original schema for strict local validation and applies a
-//! provider-specific [`SchemaDialect`] transformation only to the wire schema sent to
-//! the remote API.
+//! The runtime keeps the original schema for local validation and applies
+//! [`StructuredOutputSchemaRules`] to the schema sent to the remote API.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -11,11 +10,12 @@ use std::fmt::Write as _;
 
 use schemars::JsonSchema;
 use serde_json::{Map, Value, json};
-use siumai_core::{ModelDescriptor, ProviderId};
+use siumai_core::StructuredOutputSchemaRules;
 use thiserror::Error;
 
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_SCHEMA_NODES: usize = 16_384;
+const DEFINITION_KEYWORDS: [&str; 2] = ["$defs", "definitions"];
 
 /// Generate a JSON Schema Draft 2020-12 document for a Rust type.
 pub fn schema_for<T: JsonSchema + ?Sized>() -> Value {
@@ -25,119 +25,7 @@ pub fn schema_for<T: JsonSchema + ?Sized>() -> Value {
         .to_value()
 }
 
-/// Wire schema dialect expected by a model provider's structured-output endpoint.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum SchemaDialect {
-    /// OpenAI strict structured outputs (`additionalProperties: false`, every property
-    /// listed in `required` with optional properties made nullable, non-object roots wrapped).
-    OpenAiStrict,
-    /// Anthropic native structured outputs (rejects open dynamic maps instead of silently
-    /// closing them, sets `additionalProperties: false` on closed objects, wraps non-object roots).
-    Anthropic,
-    /// Google Gemini JSON Schema (`const` lowered to single-element `enum`).
-    Gemini,
-    /// Pass the standard JSON Schema through with only top-level `$schema` stripped.
-    #[default]
-    Generic,
-}
-
-impl SchemaDialect {
-    /// Infer the wire dialect from the configured model protocol, API mode, and provider.
-    pub fn for_model(descriptor: &ModelDescriptor) -> Self {
-        let provider_dialect = Self::for_provider(descriptor.provider());
-        match descriptor.protocol() {
-            Some("anthropic-messages") => Self::Anthropic,
-            Some("gemini-generate-content" | "gemini-interactions") => Self::Gemini,
-            Some(
-                "openai" | "openai.responses" | "openai-chat-completions" | "openai-responses",
-            ) if provider_dialect == Self::OpenAiStrict => Self::OpenAiStrict,
-            _ => match descriptor.api_mode() {
-                Some("messages") => Self::Anthropic,
-                Some("generate-content" | "interactions") => Self::Gemini,
-                _ => provider_dialect,
-            },
-        }
-    }
-
-    /// Infer the default wire dialect from a canonical provider identifier.
-    pub fn for_provider(provider: &ProviderId) -> Self {
-        match provider.as_str() {
-            "openai" | "azure-openai" => Self::OpenAiStrict,
-            "anthropic" | "google-vertex-anthropic" => Self::Anthropic,
-            "gemini" | "google" | "google-vertex" => Self::Gemini,
-            _ => Self::Generic,
-        }
-    }
-
-    /// Transform a local JSON Schema into the provider wire schema.
-    ///
-    /// When the dialect requires a top-level object schema and `raw_schema` describes a
-    /// non-object (such as an array or enum choice), the schema is wrapped under
-    /// `wrapper_key` (defaulting to `"result"`). Document-local `$ref` pointers follow
-    /// relocated schemas, while root `$defs` and `definitions` stay at the document root.
-    pub fn prepare(
-        self,
-        raw_schema: &Value,
-        wrapper_key: Option<&'static str>,
-    ) -> Result<PreparedWireSchema, SchemaDialectError> {
-        if !raw_schema.is_object() {
-            return Err(SchemaDialectError::RootMustBeObject);
-        }
-        validate_schema_budget(raw_schema)?;
-
-        let mut schema = raw_schema.clone();
-        if let Some(map) = schema.as_object_mut() {
-            map.remove("$schema");
-        }
-
-        let (mut schema, unwrap_key) = match self {
-            Self::OpenAiStrict | Self::Anthropic => maybe_wrap_non_object_root(schema, wrapper_key),
-            Self::Gemini | Self::Generic => (schema, None),
-        };
-
-        let wrapper_pointer = unwrap_key.map(|key| property_pointer("", key));
-        let mut lowering = OpenAiLowering::default();
-        match self {
-            Self::OpenAiStrict => {
-                visit_document_refs(&mut schema, true, &mut |reference| {
-                    if let Some(pointer) = document_pointer(reference) {
-                        lowering.reference_targets.insert(relocated_pointer(
-                            &pointer,
-                            wrapper_pointer.as_deref(),
-                            &lowering.moves,
-                        ));
-                    }
-                });
-                normalize_openai_strict(&mut schema, "$", "", "", Some(raw_schema), &mut lowering)?;
-            }
-            Self::Anthropic => normalize_anthropic(&mut schema, "$")?,
-            Self::Gemini => normalize_gemini(&mut schema),
-            Self::Generic => {}
-        }
-
-        if wrapper_pointer.is_some() || !lowering.moves.is_empty() {
-            visit_document_refs(&mut schema, true, &mut |reference| {
-                if let Some(pointer) = document_pointer(reference) {
-                    let relocated =
-                        relocated_pointer(&pointer, wrapper_pointer.as_deref(), &lowering.moves);
-                    if relocated != pointer {
-                        *reference = pointer_reference(&relocated);
-                    }
-                }
-            });
-        }
-
-        Ok(PreparedWireSchema {
-            schema,
-            unwrap_key,
-            synthesized_nulls: lowering.synthesized_nulls,
-            synthesized_required: lowering.synthesized_required,
-        })
-    }
-}
-
-/// A provider's wire schema and the information needed to restore local output values.
+/// A wire schema and the information needed to restore local output values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedWireSchema {
     schema: Value,
@@ -147,6 +35,84 @@ pub struct PreparedWireSchema {
 }
 
 impl PreparedWireSchema {
+    /// Lower a local JSON Schema according to the supplied wire rules.
+    ///
+    /// Accepts object and boolean schemas. When the rules require an object root, a
+    /// non-object schema is wrapped under `wrapper_key`, which defaults to `"result"`.
+    /// Document-local `$ref` pointers follow relocated schemas, including definitions
+    /// hoisted to the document root.
+    pub fn prepare(
+        rules: StructuredOutputSchemaRules,
+        raw_schema: &Value,
+        wrapper_key: Option<&'static str>,
+    ) -> Result<Self, SchemaDialectError> {
+        if !raw_schema.is_object() && !raw_schema.is_boolean() {
+            return Err(SchemaDialectError::RootMustBeObject);
+        }
+        validate_schema_budget(raw_schema)?;
+
+        let mut schema = raw_schema.clone();
+        if let Some(map) = schema.as_object_mut() {
+            map.remove("$schema");
+        }
+
+        let definition_moves = if rules.hoist_defs {
+            hoist_definitions(&mut schema)
+        } else {
+            HashMap::new()
+        };
+        let (mut schema, unwrap_key) = if rules.require_object_root {
+            maybe_wrap_non_object_root(schema, wrapper_key, rules.hoist_defs)
+        } else {
+            (schema, None)
+        };
+
+        let wrapper_pointer = unwrap_key.map(|key| property_pointer("", key));
+        let pointer_before_lowering = |pointer: &str| {
+            relocate_definitions_and_root(
+                pointer,
+                wrapper_pointer.as_deref(),
+                rules.hoist_defs,
+                &definition_moves,
+            )
+        };
+        let mut lowering = SchemaLowering {
+            rules,
+            ..SchemaLowering::default()
+        };
+        if rules.all_properties_required_nullable {
+            visit_document_refs(&mut schema, true, &mut |reference| {
+                if let Some(pointer) = document_pointer(reference) {
+                    lowering
+                        .reference_targets
+                        .insert(pointer_before_lowering(&pointer));
+                }
+            });
+        }
+        if rules != StructuredOutputSchemaRules::generic() {
+            lower_schema(&mut schema, "$", "", "", Some(raw_schema), &mut lowering)?;
+        }
+
+        if wrapper_pointer.is_some() || !definition_moves.is_empty() || !lowering.moves.is_empty() {
+            visit_document_refs(&mut schema, true, &mut |reference| {
+                if let Some(pointer) = document_pointer(reference) {
+                    let relocated =
+                        relocated_pointer(&pointer_before_lowering(&pointer), &lowering.moves);
+                    if relocated != pointer {
+                        *reference = pointer_reference(&relocated);
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            schema,
+            unwrap_key,
+            synthesized_nulls: lowering.synthesized_nulls,
+            synthesized_required: lowering.synthesized_required,
+        })
+    }
+
     /// Return the transformed wire JSON Schema.
     pub fn schema(&self) -> &Value {
         &self.schema
@@ -185,7 +151,8 @@ impl PreparedWireSchema {
     }
 
     /// Restore a completed element at its zero-based index in the unwrapped array.
-    pub(crate) fn restore_array_element(&self, index: usize, value: &mut Value) {
+    #[cfg(test)]
+    fn restore_array_element(&self, index: usize, value: &mut Value) {
         self.restore(Some(index), value, false);
     }
 
@@ -242,11 +209,7 @@ impl PreparedWireSchema {
                         if member.is_object() || member.is_array() {
                             let children: Vec<_> = locations
                                 .iter()
-                                .filter_map(|location| {
-                                    let schema = location.schema.get("properties")?.get(name)?;
-                                    let pointer = property_pointer(&location.pointer, name);
-                                    Some(location.child(schema, pointer))
-                                })
+                                .filter_map(|location| location.object_member(name))
                                 .collect();
                             if !children.is_empty() {
                                 pending.push((member, children));
@@ -284,13 +247,16 @@ impl PreparedWireSchema {
                     location.child(branch, format!("{}/allOf/{i}", location.pointer))
                 }));
             }
-            if let Some(variants) = map.get("anyOf").and_then(Value::as_array) {
+            for keyword in ["anyOf", "oneOf"] {
+                let Some(variants) = map.get(keyword).and_then(Value::as_array) else {
+                    continue;
+                };
                 // An ambiguous branch can carry an intentional null at the same instance path.
                 let mut candidates = variants
                     .iter()
                     .enumerate()
                     .map(|(i, branch)| {
-                        location.child(branch, format!("{}/anyOf/{i}", location.pointer))
+                        location.child(branch, format!("{}/{keyword}/{i}", location.pointer))
                     })
                     .filter(|branch| self.branch_may_match(branch, instance_type, object, partial));
                 if let Some(branch) = candidates.next()
@@ -299,7 +265,7 @@ impl PreparedWireSchema {
                     pending.push(branch);
                 }
             }
-            if ["properties", "items", "prefixItems"]
+            if ["properties", "additionalProperties", "items", "prefixItems"]
                 .iter()
                 .any(|key| map.contains_key(*key))
             {
@@ -390,6 +356,27 @@ impl<'a> RestoreLocation<'a> {
             document_scope: true,
         })
     }
+
+    fn object_member(&self, name: &str) -> Option<Self> {
+        if let Some(schema) = self
+            .schema
+            .get("properties")
+            .and_then(|props| props.get(name))
+        {
+            return Some(self.child(schema, property_pointer(&self.pointer, name)));
+        }
+        // A matching pattern can take precedence over the additional property schema.
+        if self
+            .schema
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_some_and(|patterns| !patterns.is_empty())
+        {
+            return None;
+        }
+        let schema = self.schema.get("additionalProperties")?;
+        Some(self.child(schema, format!("{}/additionalProperties", self.pointer)))
+    }
 }
 
 fn array_item_locations<'a>(
@@ -414,18 +401,18 @@ fn array_item_locations<'a>(
         .collect()
 }
 
-/// Failure while lowering a JSON Schema to a provider wire dialect or unwrapping wire output.
+/// Failure while lowering a JSON Schema or unwrapping wire output.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum SchemaDialectError {
-    #[error("structured-output schema must be a JSON object")]
+    #[error("structured-output schema must be a JSON object or boolean")]
     RootMustBeObject,
     #[error("schema nesting exceeded maximum supported depth ({MAX_SCHEMA_DEPTH})")]
     MaxDepthExceeded,
     #[error("schema exceeded maximum supported node count ({MAX_SCHEMA_NODES})")]
     MaxNodesExceeded,
     #[error(
-        "schema at `{path}` uses an open dynamic map (`additionalProperties`), which is not representable in `{dialect}` strict mode; use a list of key-value structs or SchemaDialect::Generic"
+        "schema at `{path}` uses an open dynamic map (`additionalProperties`) prohibited by `{dialect}`. Use a list of key-value structs or allow open maps."
     )]
     UnsupportedOpenMap { dialect: &'static str, path: String },
     #[error("wire structured output is missing expected wrapper field `{key}`")]
@@ -461,17 +448,18 @@ fn is_object_root(schema: &Value) -> bool {
     let Some(map) = schema.as_object() else {
         return false;
     };
-    if let Some(ty) = map.get("type")
-        && ty.as_str() == Some("object")
-    {
-        return true;
+    match map.get("type") {
+        Some(Value::String(ty)) => ty == "object",
+        Some(Value::Array(types)) => types.len() == 1 && types[0] == "object",
+        Some(_) => false,
+        None => map.contains_key("properties") && !map.contains_key("items"),
     }
-    map.contains_key("properties") && !map.contains_key("items")
 }
 
 fn maybe_wrap_non_object_root(
     mut schema: Value,
     wrapper_key: Option<&'static str>,
+    hoist_defs: bool,
 ) -> (Value, Option<&'static str>) {
     if is_object_root(&schema) {
         return (schema, None);
@@ -481,11 +469,15 @@ fn maybe_wrap_non_object_root(
     let mut root = Map::new();
     root.insert("type".to_string(), json!("object"));
     root.insert("required".to_string(), json!([key]));
-    root.insert("additionalProperties".to_string(), Value::Bool(false));
     if let Some(map) = schema.as_object_mut() {
-        for keyword in ["$id", "$defs", "definitions"] {
-            if let Some(value) = map.shift_remove(keyword) {
-                root.insert(keyword.to_owned(), value);
+        if let Some(id) = map.shift_remove("$id") {
+            root.insert("$id".to_owned(), id);
+        }
+        if hoist_defs {
+            for keyword in DEFINITION_KEYWORDS {
+                if let Some(value) = map.shift_remove(keyword) {
+                    root.insert(keyword.to_owned(), value);
+                }
             }
         }
     }
@@ -552,17 +544,37 @@ fn pointer_reference(pointer: &str) -> String {
     reference
 }
 
-fn relocated_pointer(
+fn relocate_definitions_and_root(
     pointer: &str,
     wrapper: Option<&str>,
-    moves: &HashMap<String, SchemaMove>,
+    hoist_defs: bool,
+    definition_moves: &HashMap<String, String>,
 ) -> String {
-    let mut segments = pointer.split('/').skip(1).peekable();
-    let mut relocated = match segments.peek().copied() {
-        Some("$defs" | "definitions") => String::new(),
-        _ => wrapper.unwrap_or_default().to_owned(),
-    };
-    for segment in segments {
+    if !definition_moves.is_empty() {
+        let mut ancestor = pointer;
+        loop {
+            if let Some(destination) = definition_moves.get(ancestor) {
+                return format!("{destination}{}", &pointer[ancestor.len()..]);
+            }
+            let Some((parent, _)) = ancestor.rsplit_once('/') else {
+                break;
+            };
+            ancestor = parent;
+        }
+    }
+    let in_root_definitions = pointer
+        .split('/')
+        .nth(1)
+        .is_some_and(|keyword| DEFINITION_KEYWORDS.contains(&keyword));
+    match wrapper {
+        Some(wrapper) if !hoist_defs || !in_root_definitions => format!("{wrapper}{pointer}"),
+        _ => pointer.to_owned(),
+    }
+}
+
+fn relocated_pointer(pointer: &str, moves: &HashMap<String, SchemaMove>) -> String {
+    let mut relocated = String::new();
+    for segment in pointer.split('/').skip(1) {
         if matches!(moves.get(&relocated), Some(SchemaMove::NullableBranch)) {
             relocated.push_str("/anyOf/0");
         }
@@ -592,19 +604,23 @@ fn visit_document_refs(node: &mut Value, document_root: bool, visit: &mut impl F
     if let Some(Value::String(reference)) = map.get_mut("$ref") {
         visit(reference);
     }
+    visit_subschemas(map, |child, _| visit_document_refs(child, false, visit));
+}
 
-    // Traverse schema keywords so `$ref` inside instance literals remains ordinary data.
+// Instance literals can contain keys that look like schema keywords.
+fn visit_subschemas(map: &mut Map<String, Value>, mut visit: impl FnMut(&mut Value, &str)) {
     for key in [
         "properties",
         "patternProperties",
         "dependentSchemas",
-        "$defs",
-        "definitions",
         "dependencies",
-    ] {
+    ]
+    .into_iter()
+    .chain(DEFINITION_KEYWORDS)
+    {
         if let Some(Value::Object(children)) = map.get_mut(key) {
-            for child in children.values_mut() {
-                visit_document_refs(child, false, visit);
+            for (name, child) in children {
+                visit(child, &format!("/{key}/{}", pointer_token(name)));
             }
         }
     }
@@ -628,12 +644,87 @@ fn visit_document_refs(node: &mut Value, document_root: bool, visit: &mut impl F
     ] {
         match map.get_mut(key) {
             Some(Value::Array(children)) => {
-                for child in children {
-                    visit_document_refs(child, false, visit);
+                for (index, child) in children.iter_mut().enumerate() {
+                    visit(child, &format!("/{key}/{index}"));
                 }
             }
-            Some(child) => visit_document_refs(child, false, visit),
+            Some(child) => visit(child, &format!("/{key}")),
             None => {}
+        }
+    }
+}
+
+fn hoist_definitions(schema: &mut Value) -> HashMap<String, String> {
+    let Some(root) = schema.as_object() else {
+        return HashMap::new();
+    };
+    let mut hoisting = DefinitionHoisting {
+        reserved_names: DEFINITION_KEYWORDS.map(|keyword| match root.get(keyword) {
+            Some(Value::Object(defs)) => Some(defs.keys().cloned().collect()),
+            Some(_) => None,
+            None => Some(HashSet::new()),
+        }),
+        ..DefinitionHoisting::default()
+    };
+    hoisting.collect(schema, "");
+    if let Some(root) = schema.as_object_mut() {
+        for (keyword, definitions) in DEFINITION_KEYWORDS.into_iter().zip(hoisting.definitions) {
+            if !definitions.is_empty()
+                && let Value::Object(destination) = root
+                    .entry(keyword)
+                    .or_insert_with(|| Value::Object(Map::new()))
+            {
+                destination.extend(definitions);
+            }
+        }
+    }
+    hoisting.paths
+}
+
+#[derive(Default)]
+struct DefinitionHoisting {
+    reserved_names: [Option<HashSet<String>>; DEFINITION_KEYWORDS.len()],
+    definitions: [Map<String, Value>; DEFINITION_KEYWORDS.len()],
+    paths: HashMap<String, String>,
+    next_suffix: usize,
+}
+
+impl DefinitionHoisting {
+    fn collect(&mut self, node: &mut Value, pointer: &str) {
+        let Some(map) = node.as_object_mut() else {
+            return;
+        };
+        if !pointer.is_empty() && map.contains_key("$id") {
+            return;
+        }
+        // Visit children first so moves are recorded using their original document paths.
+        visit_subschemas(map, |child, suffix| {
+            self.collect(child, &format!("{pointer}{suffix}"));
+        });
+        if pointer.is_empty() {
+            return;
+        }
+
+        for (index, keyword) in DEFINITION_KEYWORDS.into_iter().enumerate() {
+            let Some(names) = &mut self.reserved_names[index] else {
+                continue;
+            };
+            if let Some(Value::Object(definitions)) = map.get_mut(keyword) {
+                let definitions = std::mem::take(definitions);
+                map.shift_remove(keyword);
+                for (name, definition) in definitions {
+                    let mut destination = name.clone();
+                    while !names.insert(destination.clone()) {
+                        self.next_suffix += 1;
+                        destination = format!("{name}_{}", self.next_suffix);
+                    }
+                    self.paths.insert(
+                        format!("{pointer}/{keyword}/{}", pointer_token(&name)),
+                        format!("/{keyword}/{}", pointer_token(&destination)),
+                    );
+                    self.definitions[index].insert(destination, definition);
+                }
+            }
         }
     }
 }
@@ -655,11 +746,12 @@ fn is_object_node(map: &Map<String, Value>) -> bool {
 }
 
 #[derive(Default)]
-struct OpenAiLowering {
+struct SchemaLowering {
+    rules: StructuredOutputSchemaRules,
     synthesized_nulls: HashSet<String>,
     synthesized_required: HashSet<String>,
     moves: HashMap<String, SchemaMove>,
-    // Paths after root wrapping, before oneOf and optional-property lowering.
+    // Paths after definition hoisting and root wrapping, before schema lowering.
     reference_targets: HashSet<String>,
     reference_nullability: HashMap<String, Option<bool>>,
 }
@@ -669,13 +761,13 @@ enum SchemaMove {
     NullableBranch,
 }
 
-fn normalize_openai_strict(
+fn lower_schema(
     node: &mut Value,
     path: &str,
     pointer: &str,
-    original_pointer: &str,
+    source_pointer: &str,
     reference_root: Option<&Value>,
-    lowering: &mut OpenAiLowering,
+    lowering: &mut SchemaLowering,
 ) -> Result<(), SchemaDialectError> {
     let Some(map) = node.as_object_mut() else {
         return Ok(());
@@ -688,176 +780,127 @@ fn normalize_openai_strict(
 
     map.remove("$schema");
 
-    let lowered_one_of = if let Some(one_of) = map.remove("oneOf")
-        && let serde_json::map::Entry::Vacant(entry) = map.entry("anyOf")
+    let rules = lowering.rules;
+    if rules.lower_const_to_enum
+        && let Some(constant) = map.remove("const")
+    {
+        map.insert("enum".to_owned(), Value::Array(vec![constant]));
+    }
+
+    // Required nullable properties can make previously exclusive branches overlap.
+    let lowered_one_of = if rules.all_properties_required_nullable
+        && !map.contains_key("anyOf")
+        && let Some(one_of) = map.remove("oneOf")
     {
         lowering.moves.insert(pointer.to_owned(), SchemaMove::OneOf);
-        entry.insert(one_of);
+        map.insert("anyOf".to_owned(), one_of);
         true
     } else {
         false
     };
 
-    if is_object_node(map) {
-        if has_open_additional_properties(map) {
+    let object = is_object_node(map);
+    let require_all = object && rules.all_properties_required_nullable;
+    if object {
+        if rules.reject_open_maps && has_open_additional_properties(map) {
             return Err(SchemaDialectError::UnsupportedOpenMap {
-                dialect: "openai-strict",
+                dialect: "reject_open_maps",
                 path: path.to_string(),
             });
         }
-        map.insert("additionalProperties".to_string(), Value::Bool(false));
-
-        let existing_required: HashSet<String> = map
-            .get("required")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if let Some(Value::Object(props)) = map.get_mut("properties") {
-            let mut all_keys = Vec::with_capacity(props.len());
-            for (prop_name, prop_schema) in props.iter_mut() {
-                all_keys.push(Value::String(prop_name.clone()));
-                let child_path = format!("{path}.properties.{prop_name}");
-                let child_pointer = property_pointer(pointer, prop_name);
-                let original_child = property_pointer(original_pointer, prop_name);
-                let optional = !existing_required.contains(prop_name);
-                if optional {
-                    lowering.synthesized_required.insert(child_pointer.clone());
-                }
-                if optional
-                    && allows_null(
-                        prop_schema,
-                        reference_root,
-                        &mut lowering.reference_nullability,
-                        0,
-                    ) == Some(false)
-                {
-                    lowering.synthesized_nulls.insert(child_pointer.clone());
-                    if lowering.reference_targets.contains(&original_child)
-                        || !extend_nullable_type(prop_schema)
-                    {
-                        lowering
-                            .moves
-                            .insert(child_pointer.clone(), SchemaMove::NullableBranch);
-                        let mut original = prop_schema.take();
-                        normalize_openai_strict(
-                            &mut original,
-                            &child_path,
-                            &format!("{child_pointer}/anyOf/0"),
-                            &original_child,
-                            reference_root,
-                            lowering,
-                        )?;
-                        let variants = Value::Array(vec![original, json!({ "type": "null" })]);
-                        *prop_schema =
-                            Value::Object(Map::from_iter([("anyOf".to_owned(), variants)]));
-                        continue;
-                    }
-                }
-                normalize_openai_strict(
-                    prop_schema,
-                    &child_path,
-                    &child_pointer,
-                    &original_child,
-                    reference_root,
-                    lowering,
-                )?;
-            }
-            map.insert("required".to_string(), Value::Array(all_keys));
-        } else if !map.contains_key("properties") {
-            map.insert("properties".to_string(), Value::Object(Map::new()));
-            map.insert("required".to_string(), Value::Array(Vec::new()));
+        if rules.close_objects {
+            map.insert("additionalProperties".to_owned(), Value::Bool(false));
+        }
+        if require_all && !map.contains_key("properties") {
+            map.insert("properties".to_owned(), Value::Object(Map::new()));
         }
     }
 
+    let mut existing_required = HashSet::new();
+    if require_all && let Some(props) = map.get("properties").and_then(Value::as_object) {
+        existing_required.extend(
+            map.get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned),
+        );
+        let keys = props.keys().cloned().map(Value::String);
+        let other_required = map
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|name| name.as_str().is_some_and(|name| !props.contains_key(name)))
+            .cloned();
+        map.insert(
+            "required".to_owned(),
+            Value::Array(keys.chain(other_required).collect()),
+        );
+    }
+    if let Some(Value::Object(props)) = map.get_mut("properties") {
+        for (prop_name, prop_schema) in props {
+            let child_path = format!("{path}.properties.{prop_name}");
+            let child_pointer = property_pointer(pointer, prop_name);
+            let source_child = property_pointer(source_pointer, prop_name);
+            let optional = require_all && !existing_required.contains(prop_name);
+            if optional {
+                lowering.synthesized_required.insert(child_pointer.clone());
+            }
+            if optional
+                && allows_null(
+                    prop_schema,
+                    reference_root,
+                    &mut lowering.reference_nullability,
+                    0,
+                ) == Some(false)
+            {
+                lowering.synthesized_nulls.insert(child_pointer.clone());
+                if lowering.reference_targets.contains(&source_child)
+                    || !extend_nullable_type(prop_schema)
+                {
+                    lowering
+                        .moves
+                        .insert(child_pointer.clone(), SchemaMove::NullableBranch);
+                    let mut original = prop_schema.take();
+                    lower_schema(
+                        &mut original,
+                        &child_path,
+                        &format!("{child_pointer}/anyOf/0"),
+                        &source_child,
+                        reference_root,
+                        lowering,
+                    )?;
+                    let variants = Value::Array(vec![original, json!({ "type": "null" })]);
+                    *prop_schema = Value::Object(Map::from_iter([("anyOf".to_owned(), variants)]));
+                    continue;
+                }
+            }
+            lower_schema(
+                prop_schema,
+                &child_path,
+                &child_pointer,
+                &source_child,
+                reference_root,
+                lowering,
+            )?;
+        }
+    }
     recurse_schema_children(map, path, |child, child_path, suffix| {
-        let original_child = match suffix.strip_prefix("/anyOf/").filter(|_| lowered_one_of) {
-            Some(index) => format!("{original_pointer}/oneOf/{index}"),
-            None => format!("{original_pointer}{suffix}"),
+        let source_child = match suffix.strip_prefix("/anyOf/").filter(|_| lowered_one_of) {
+            Some(index) => format!("{source_pointer}/oneOf/{index}"),
+            None => format!("{source_pointer}{suffix}"),
         };
-        normalize_openai_strict(
+        lower_schema(
             child,
             child_path,
             &format!("{pointer}{suffix}"),
-            &original_child,
+            &source_child,
             reference_root,
             lowering,
         )
     })
-}
-
-fn normalize_anthropic(node: &mut Value, path: &str) -> Result<(), SchemaDialectError> {
-    let Some(map) = node.as_object_mut() else {
-        return Ok(());
-    };
-
-    map.remove("$schema");
-
-    if is_object_node(map) {
-        if has_open_additional_properties(map) {
-            return Err(SchemaDialectError::UnsupportedOpenMap {
-                dialect: "anthropic",
-                path: path.to_string(),
-            });
-        }
-        map.insert("additionalProperties".to_string(), Value::Bool(false));
-    }
-
-    if let Some(Value::Object(props)) = map.get_mut("properties") {
-        for (prop_name, prop_schema) in props.iter_mut() {
-            let child_path = format!("{path}.properties.{prop_name}");
-            normalize_anthropic(prop_schema, &child_path)?;
-        }
-    }
-
-    recurse_schema_children(map, path, |child, child_path, _| {
-        normalize_anthropic(child, child_path)
-    })
-}
-
-fn normalize_gemini(node: &mut Value) {
-    let Some(map) = node.as_object_mut() else {
-        return;
-    };
-
-    map.remove("$schema");
-
-    if let Some(const_val) = map.remove("const") {
-        map.insert("enum".to_string(), Value::Array(vec![const_val]));
-    }
-
-    if let Some(Value::Object(props)) = map.get_mut("properties") {
-        for prop_schema in props.values_mut() {
-            normalize_gemini(prop_schema);
-        }
-    }
-    if let Some(additional) = map.get_mut("additionalProperties") {
-        normalize_gemini(additional);
-    }
-
-    if let Some(child) = map.get_mut("items") {
-        normalize_gemini(child);
-    }
-    for key in ["prefixItems", "anyOf", "oneOf", "allOf"] {
-        if let Some(Value::Array(items)) = map.get_mut(key) {
-            for item in items {
-                normalize_gemini(item);
-            }
-        }
-    }
-    for key in ["$defs", "definitions"] {
-        if let Some(Value::Object(defs)) = map.get_mut(key) {
-            for def in defs.values_mut() {
-                normalize_gemini(def);
-            }
-        }
-    }
 }
 
 fn recurse_schema_children(
@@ -865,9 +908,10 @@ fn recurse_schema_children(
     path: &str,
     mut visitor: impl FnMut(&mut Value, &str, &str) -> Result<(), SchemaDialectError>,
 ) -> Result<(), SchemaDialectError> {
-    if let Some(items) = map.get_mut("items") {
-        let child_path = format!("{path}.items");
-        visitor(items, &child_path, "/items")?;
+    for key in ["items", "additionalProperties"] {
+        if let Some(child) = map.get_mut(key) {
+            visitor(child, &format!("{path}.{key}"), &format!("/{key}"))?;
+        }
     }
     for key in ["prefixItems", "anyOf", "oneOf", "allOf"] {
         if let Some(Value::Array(items)) = map.get_mut(key) {
@@ -877,7 +921,7 @@ fn recurse_schema_children(
             }
         }
     }
-    for key in ["$defs", "definitions"] {
+    for key in DEFINITION_KEYWORDS {
         if let Some(Value::Object(defs)) = map.get_mut(key) {
             for (def_name, def_schema) in defs.iter_mut() {
                 let child_path = format!("{path}.{key}.{def_name}");
@@ -1076,7 +1120,6 @@ mod tests {
 
     use schemars::JsonSchema;
     use serde::Deserialize;
-    use siumai_core::{ApiModeId, ModelFamily, ModelId, PlatformId, ProtocolId};
 
     use super::*;
 
@@ -1112,59 +1155,11 @@ mod tests {
     }
 
     #[test]
-    fn model_dialect_uses_protocol_then_api_mode_then_provider() {
-        let model = |provider| {
-            ModelDescriptor::new(
-                ProviderId::new(provider).unwrap(),
-                ModelId::new("test").unwrap(),
-                ModelFamily::Language,
-            )
-        };
-        let vertex_claude = model("google")
-            .with_platform(PlatformId::new("vertex-ai").unwrap())
-            .with_api_mode(ApiModeId::new("messages").unwrap());
-        assert_eq!(
-            SchemaDialect::for_model(&vertex_claude),
-            SchemaDialect::Anthropic
-        );
-
-        let vertex_claude =
-            vertex_claude.with_protocol(ProtocolId::new("anthropic-messages").unwrap());
-        assert_eq!(
-            SchemaDialect::for_provider(vertex_claude.provider()),
-            SchemaDialect::Gemini
-        );
-        assert_eq!(
-            SchemaDialect::for_model(&vertex_claude),
-            SchemaDialect::Anthropic
-        );
-        assert_eq!(
-            SchemaDialect::for_model(
-                &vertex_claude.with_api_mode(ApiModeId::new("generate-content").unwrap())
-            ),
-            SchemaDialect::Anthropic
-        );
-
-        let compatibility_model =
-            model("custom").with_protocol(ProtocolId::new("openai.responses").unwrap());
-        assert_eq!(
-            SchemaDialect::for_model(&compatibility_model),
-            SchemaDialect::Generic
-        );
-        assert_eq!(
-            SchemaDialect::for_model(&model("openai")),
-            SchemaDialect::OpenAiStrict
-        );
-
-        let gemini =
-            model("custom").with_protocol(ProtocolId::new("gemini-generate-content").unwrap());
-        assert_eq!(SchemaDialect::for_model(&gemini), SchemaDialect::Gemini);
-    }
-
-    #[test]
     fn synthesized_null_restores_a_serde_default_and_keeps_explicit_null() {
         let raw = schema_for::<DefaultedField>();
-        let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+        let prepared =
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::strict_object(), &raw, None)
+                .unwrap();
         assert_eq!(
             prepared.schema()["properties"]["name"]["type"],
             json!(["string", "null"])
@@ -1209,7 +1204,9 @@ mod tests {
                 "maybe_text": { "anyOf": [{ "type": "null" }, { "type": "string" }] }
             }
         });
-        let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+        let prepared =
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::strict_object(), &raw, None)
+                .unwrap();
         let wire = prepared.schema();
         for field in ["color", "kind", "label"] {
             assert_eq!(
@@ -1255,7 +1252,9 @@ mod tests {
             },
             "required": ["b"]
         });
-        let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+        let prepared =
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::strict_object(), &raw, None)
+                .unwrap();
         let wire = prepared.schema();
         assert_eq!(
             wire["properties"]["a"]["anyOf"][1],
@@ -1311,9 +1310,12 @@ mod tests {
                 }
             }
         });
-        let prepared = SchemaDialect::OpenAiStrict
-            .prepare(&raw, Some("array/~"))
-            .unwrap();
+        let prepared = PreparedWireSchema::prepare(
+            StructuredOutputSchemaRules::strict_object(),
+            &raw,
+            Some("array/~"),
+        )
+        .unwrap();
         let wire_value = json!({
             "array/~": [
                 { "lab/el~": null, "rows": [[{ "lab/el~": null, "rows": null }]] },
@@ -1348,7 +1350,9 @@ mod tests {
                 { "type": "object", "properties": { "note": { "type": ["string", "null"] } } }
             ] } }
         });
-        let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+        let prepared =
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::strict_object(), &raw, None)
+                .unwrap();
         let value = json!({ "item": { "note": null } });
         assert_eq!(prepared.unwrap_value(value.clone()).unwrap(), value);
     }
@@ -1376,7 +1380,12 @@ mod tests {
         }
 
         for raw in [const_schema, enum_schema] {
-            let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+            let prepared = PreparedWireSchema::prepare(
+                StructuredOutputSchemaRules::strict_object(),
+                &raw,
+                None,
+            )
+            .unwrap();
             let restored = prepared
                 .unwrap_value(json!({ "result": { "kind": "defaulted", "note": null } }))
                 .unwrap();
@@ -1431,9 +1440,12 @@ mod tests {
                 }
             }
         });
-        let prepared = SchemaDialect::OpenAiStrict
-            .prepare(&raw, Some("elements"))
-            .unwrap();
+        let prepared = PreparedWireSchema::prepare(
+            StructuredOutputSchemaRules::strict_object(),
+            &raw,
+            Some("elements"),
+        )
+        .unwrap();
         let mut element = json!({ "kind": "A", "note": null });
         let wire = json!({ "elements": [element.clone(), { "kind": "B", "note": null }] });
         let expected = json!([{ "kind": "A" }, { "kind": "B", "note": null }]);
@@ -1459,7 +1471,9 @@ mod tests {
             ] } },
             "$defs": { "cycle": { "$ref": "#/$defs/cycle" } }
         });
-        let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+        let prepared =
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::strict_object(), &raw, None)
+                .unwrap();
         let value = json!({ "item": { "note": null } });
         assert_eq!(prepared.unwrap_value(value.clone()).unwrap(), value);
     }
@@ -1479,7 +1493,9 @@ mod tests {
         }
 
         let raw = schema_for::<Vec<Entry>>();
-        let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+        let prepared =
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::strict_object(), &raw, None)
+                .unwrap();
         let mut element = json!({ "defaulted": { "note": null } });
         prepared.restore_array_element(0, &mut element);
         assert_eq!(element, json!({ "defaulted": {} }));
@@ -1496,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_relocates_local_references_in_the_root_and_hoisted_definitions() {
+    fn wrapping_relocates_local_references_with_and_without_hoisting() {
         let raw = json!({
             "$id": "urn:test:root",
             "type": "array",
@@ -1516,21 +1532,37 @@ mod tests {
             },
             "definitions": { "legacy": { "$ref": "#/prefixItems/2" } }
         });
-        for dialect in [SchemaDialect::OpenAiStrict, SchemaDialect::Anthropic] {
-            let prepared = dialect.prepare(&raw, Some("outer/~#%")).unwrap();
+        for rules in [
+            StructuredOutputSchemaRules::strict_object(),
+            StructuredOutputSchemaRules::closed_object(),
+        ] {
+            let prepared = PreparedWireSchema::prepare(rules, &raw, Some("outer/~#%")).unwrap();
             let wire = prepared.schema();
             let original = &wire["properties"]["outer/~#%"];
             let prefix = "#/properties/outer~1~0%23%25";
             let moved_item = json!(format!("{prefix}/prefixItems/2"));
             assert_eq!(original["prefixItems"][0]["$ref"], prefix);
             assert_eq!(original["prefixItems"][1]["$ref"], moved_item);
-            assert_eq!(original["prefixItems"][3]["$ref"], "#/%24defs/plain");
-            assert_eq!(original["prefixItems"][4]["$ref"], "#/definitions/legacy");
+            let definitions = if rules.hoist_defs {
+                assert_eq!(original["prefixItems"][3]["$ref"], "#/%24defs/plain");
+                assert_eq!(original["prefixItems"][4]["$ref"], "#/definitions/legacy");
+                wire
+            } else {
+                assert_eq!(
+                    original["prefixItems"][3]["$ref"],
+                    format!("{prefix}/$defs/plain")
+                );
+                assert_eq!(
+                    original["prefixItems"][4]["$ref"],
+                    format!("{prefix}/definitions/legacy")
+                );
+                original
+            };
             assert_eq!(original["prefixItems"][5]["$ref"], "#named");
-            assert_eq!(wire["$defs"]["back"]["$ref"], prefix);
-            assert_eq!(wire["definitions"]["legacy"]["$ref"], moved_item);
-            assert_eq!(wire["$defs"]["document"]["$ref"], "#");
-            assert_eq!(wire["$defs"]["literal"]["const"]["$ref"], "#");
+            assert_eq!(definitions["$defs"]["back"]["$ref"], prefix);
+            assert_eq!(definitions["definitions"]["legacy"]["$ref"], moved_item);
+            assert_eq!(definitions["$defs"]["document"]["$ref"], "#");
+            assert_eq!(definitions["$defs"]["literal"]["const"]["$ref"], "#");
             assert_eq!(wire["$id"], "urn:test:root");
             assert_eq!(
                 wire.pointer(&document_pointer(prefix).unwrap()),
@@ -1550,7 +1582,9 @@ mod tests {
                 { "$ref": "#/oneOf/0/properties/group/properties/name~1~0" }
             ]
         });
-        let prepared = SchemaDialect::OpenAiStrict.prepare(&raw, None).unwrap();
+        let prepared =
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::strict_object(), &raw, None)
+                .unwrap();
         let wire = prepared.schema();
         let group = "/properties/result/anyOf/0/properties/group/anyOf/0";
         let target = format!("{group}/properties/name~1~0/anyOf/0");
@@ -1569,7 +1603,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_budget_counts_all_json_values_for_every_dialect() {
+    fn schema_budget_counts_all_json_values_for_each_rule_preset() {
         fn nested_example(depth: usize) -> Value {
             let mut nested = Value::Null;
             for i in 1..depth {
@@ -1586,31 +1620,31 @@ mod tests {
         let too_deep = nested_example(MAX_SCHEMA_DEPTH + 1);
         let at_node_limit = json!({ "examples": vec![Value::Null; MAX_SCHEMA_NODES - 2] });
         let too_wide = json!({ "examples": vec![Value::Null; MAX_SCHEMA_NODES - 1] });
-        for dialect in [
-            SchemaDialect::OpenAiStrict,
-            SchemaDialect::Anthropic,
-            SchemaDialect::Gemini,
-            SchemaDialect::Generic,
+        for rules in [
+            StructuredOutputSchemaRules::strict_object(),
+            StructuredOutputSchemaRules::closed_object(),
+            StructuredOutputSchemaRules::const_as_enum(),
+            StructuredOutputSchemaRules::generic(),
         ] {
-            assert!(dialect.prepare(&at_depth_limit, None).is_ok());
-            assert!(dialect.prepare(&at_node_limit, None).is_ok());
+            assert!(PreparedWireSchema::prepare(rules, &at_depth_limit, None).is_ok());
+            assert!(PreparedWireSchema::prepare(rules, &at_node_limit, None).is_ok());
             assert_eq!(
-                dialect.prepare(&too_deep, None),
+                PreparedWireSchema::prepare(rules, &too_deep, None),
                 Err(SchemaDialectError::MaxDepthExceeded)
             );
             assert_eq!(
-                dialect.prepare(&too_wide, None),
+                PreparedWireSchema::prepare(rules, &too_wide, None),
                 Err(SchemaDialectError::MaxNodesExceeded)
             );
         }
     }
 
     #[test]
-    fn openai_strict_closes_objects_marks_all_required_and_preserves_defs() {
+    fn strict_object_closes_objects_marks_all_required_and_preserves_defs() {
         let raw = schema_for::<Recipe>();
-        let prepared = SchemaDialect::OpenAiStrict
-            .prepare(&raw, None)
-            .expect("recipe schema transforms cleanly");
+        let prepared =
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::strict_object(), &raw, None)
+                .expect("recipe schema transforms cleanly");
         assert_eq!(prepared.unwrap_key(), None);
 
         let wire = prepared.schema();
@@ -1638,11 +1672,14 @@ mod tests {
     }
 
     #[test]
-    fn openai_strict_wraps_top_level_array_and_keeps_defs_at_root() {
+    fn strict_object_wraps_top_level_array_and_keeps_defs_at_root() {
         let raw = schema_for::<Vec<NestedItem>>();
-        let prepared = SchemaDialect::OpenAiStrict
-            .prepare(&raw, Some("elements"))
-            .expect("array schema wraps cleanly");
+        let prepared = PreparedWireSchema::prepare(
+            StructuredOutputSchemaRules::strict_object(),
+            &raw,
+            Some("elements"),
+        )
+        .expect("array schema wraps cleanly");
         assert_eq!(prepared.unwrap_key(), Some("elements"));
 
         let wire = prepared.schema();
@@ -1664,37 +1701,176 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_rejects_open_dynamic_map_instead_of_silently_closing() {
+    fn rejects_open_maps_independently_of_closing_objects() {
         let raw = schema_for::<OpenBag>();
-        let err = SchemaDialect::Anthropic
-            .prepare(&raw, None)
-            .expect_err("open HashMap must be rejected by Anthropic dialect");
-        assert!(matches!(
-            err,
-            SchemaDialectError::UnsupportedOpenMap {
-                dialect: "anthropic",
-                ..
-            }
-        ));
+        for rules in [
+            StructuredOutputSchemaRules::closed_object(),
+            StructuredOutputSchemaRules::strict_object(),
+            StructuredOutputSchemaRules {
+                reject_open_maps: true,
+                ..StructuredOutputSchemaRules::generic()
+            },
+        ] {
+            assert_eq!(
+                PreparedWireSchema::prepare(rules, &raw, None),
+                Err(SchemaDialectError::UnsupportedOpenMap {
+                    dialect: "reject_open_maps",
+                    path: "$.properties.labels".to_owned(),
+                })
+            );
+        }
+
+        let rules = StructuredOutputSchemaRules {
+            close_objects: true,
+            ..StructuredOutputSchemaRules::generic()
+        };
+        let prepared = PreparedWireSchema::prepare(rules, &raw, None).unwrap();
+        assert_eq!(
+            prepared.schema()["properties"]["labels"]["additionalProperties"],
+            false
+        );
+        assert_eq!(prepared.schema()["required"], raw["required"]);
     }
 
     #[test]
-    fn openai_strict_rejects_open_dynamic_map() {
-        let raw = schema_for::<OpenBag>();
-        let err = SchemaDialect::OpenAiStrict
-            .prepare(&raw, None)
-            .expect_err("open HashMap must be rejected by OpenAI strict dialect");
-        assert!(matches!(
-            err,
-            SchemaDialectError::UnsupportedOpenMap {
-                dialect: "openai-strict",
-                ..
+    fn nullable_required_properties_are_restored_inside_open_maps() {
+        let raw = json!({
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}}
             }
-        ));
+        });
+        let rules = StructuredOutputSchemaRules {
+            all_properties_required_nullable: true,
+            ..StructuredOutputSchemaRules::generic()
+        };
+        let prepared = PreparedWireSchema::prepare(rules, &raw, None).unwrap();
+        assert_eq!(
+            prepared.schema()["additionalProperties"]["required"],
+            json!(["name"])
+        );
+        let value = json!({"entry": {"name": null}});
+        #[cfg(feature = "json-schema")]
+        crate::validate_json(prepared.schema(), &value).unwrap();
+        assert_eq!(prepared.unwrap_value(value).unwrap(), json!({"entry": {}}));
     }
 
     #[test]
-    fn gemini_lowers_const_to_single_element_enum() {
+    fn boolean_schemas_preserve_their_meaning_when_wrapped_or_passed_through() {
+        for raw in [Value::Bool(true), Value::Bool(false)] {
+            let generic =
+                PreparedWireSchema::prepare(StructuredOutputSchemaRules::generic(), &raw, None)
+                    .unwrap();
+            assert_eq!(generic.unwrap_key(), None);
+            assert_eq!(generic.into_schema(), raw);
+
+            let wrapped = PreparedWireSchema::prepare(
+                StructuredOutputSchemaRules::strict_object(),
+                &raw,
+                None,
+            )
+            .unwrap();
+            assert_eq!(wrapped.unwrap_key(), Some("result"));
+            assert_eq!(wrapped.schema()["properties"]["result"], raw);
+            assert_eq!(
+                wrapped.unwrap_partial(json!({"result": []})),
+                Some(json!([]))
+            );
+            assert_eq!(
+                wrapped.unwrap_value(json!({})),
+                Err(SchemaDialectError::MissingWrapperField { key: "result" })
+            );
+        }
+        assert_eq!(
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::generic(), &json!([]), None),
+            Err(SchemaDialectError::RootMustBeObject)
+        );
+    }
+
+    #[test]
+    fn wire_rules_compose_independently() {
+        let raw = json!({
+            "type": "array",
+            "$defs": { "tag": { "type": "number" } },
+            "items": {
+                "type": "object",
+                "$defs": { "tag": { "const": "item" } },
+                "properties": {
+                    "tag": { "$ref": "#/items/$defs/tag" },
+                    "name": { "type": "string" },
+                    "note": { "type": ["string", "null"] }
+                },
+                "required": ["tag"]
+            }
+        });
+
+        for flags in 0..64 {
+            let rules = StructuredOutputSchemaRules {
+                require_object_root: flags & 1 != 0,
+                close_objects: flags & 2 != 0,
+                all_properties_required_nullable: flags & 4 != 0,
+                hoist_defs: flags & 8 != 0,
+                reject_open_maps: flags & 16 != 0,
+                lower_const_to_enum: flags & 32 != 0,
+            };
+            let prepared = PreparedWireSchema::prepare(rules, &raw, Some("rows")).unwrap();
+            let wire = prepared.schema();
+            let array = if rules.require_object_root {
+                assert_eq!(prepared.unwrap_key(), Some("rows"));
+                assert_eq!(wire["required"], json!(["rows"]));
+                assert_eq!(
+                    wire.get("additionalProperties"),
+                    rules.close_objects.then_some(&Value::Bool(false))
+                );
+                &wire["properties"]["rows"]
+            } else {
+                assert_eq!(prepared.unwrap_key(), None);
+                wire
+            };
+            assert_eq!(array["type"], "array");
+            let item = &array["items"];
+            assert_eq!(
+                item.get("additionalProperties"),
+                rules.close_objects.then_some(&Value::Bool(false))
+            );
+            assert_eq!(item.get("$defs").is_none(), rules.hoist_defs);
+            if rules.hoist_defs {
+                assert_eq!(wire["$defs"]["tag"]["type"], "number");
+            }
+            let reference = item["properties"]["tag"]["$ref"].as_str().unwrap();
+            let tag = wire.pointer(&document_pointer(reference).unwrap()).unwrap();
+            let expected_tag = if rules.lower_const_to_enum {
+                json!({"enum": ["item"]})
+            } else {
+                json!({"const": "item"})
+            };
+            assert_eq!(*tag, expected_tag);
+
+            let mut value = json!([{"tag": "item", "note": null}]);
+            let expected = value.clone();
+            if rules.all_properties_required_nullable {
+                assert_eq!(item["required"], json!(["tag", "name", "note"]));
+                assert_eq!(
+                    item["properties"]["name"]["type"],
+                    json!(["string", "null"])
+                );
+                value[0]["name"] = Value::Null;
+            } else {
+                assert_eq!(item["required"], json!(["tag"]));
+                assert_eq!(item["properties"]["name"]["type"], "string");
+            }
+            if rules.require_object_root {
+                value = json!({"rows": value});
+            }
+            #[cfg(feature = "json-schema")]
+            crate::validate_json(wire, &value).unwrap();
+            assert_eq!(prepared.unwrap_value(value).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn lowers_const_to_single_element_enum() {
         let raw = json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1702,9 +1878,9 @@ mod tests {
                 "kind": { "const": "weather" }
             }
         });
-        let prepared = SchemaDialect::Gemini
-            .prepare(&raw, None)
-            .expect("gemini transform succeeds");
+        let prepared =
+            PreparedWireSchema::prepare(StructuredOutputSchemaRules::const_as_enum(), &raw, None)
+                .expect("const lowering succeeds");
         let wire = prepared.schema();
         assert!(wire.get("$schema").is_none());
         assert!(wire["properties"]["kind"].get("const").is_none());

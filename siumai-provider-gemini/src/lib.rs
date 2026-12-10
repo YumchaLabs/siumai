@@ -19,6 +19,17 @@ mod veo;
 #[cfg(feature = "vertex")]
 pub mod vertex;
 
+#[cfg(test)]
+fn request_target(target: impl Into<String>) -> impl wiremock::Match {
+    let target = target.into();
+    move |request: &wiremock::Request| {
+        let (path, query) = target
+            .split_once('?')
+            .map_or((target.as_str(), None), |(path, query)| (path, Some(query)));
+        request.url.path() == path && request.url.query() == query
+    }
+}
+
 pub use cached_contents::{
     GeminiCachedContent, GeminiCachedContentExpiration, GeminiCachedContentListQuery,
     GeminiCachedContentName, GeminiCachedContentNameError, GeminiCachedContentPage,
@@ -44,10 +55,14 @@ pub use generate_content::{
 pub use image::GeminiImageModel;
 pub use language::GeminiLanguageModel;
 pub use models::{
-    GEMINI_3_1_FLASH_IMAGE, GEMINI_3_1_FLASH_LITE_IMAGE, GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE,
-    GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH, GEMINI_3_PRO_IMAGE, GEMINI_4_ARGON,
-    GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON, GEMINI_NANO_BANANA_2_1,
-    current_image_models, current_interactions_models,
+    GEMINI_2_0_FLASH, GEMINI_2_5_FLASH, GEMINI_2_5_FLASH_IMAGE, GEMINI_2_5_FLASH_LITE,
+    GEMINI_2_5_PRO, GEMINI_3_1_FLASH_IMAGE, GEMINI_3_1_FLASH_IMAGE_PREVIEW, GEMINI_3_1_FLASH_LITE,
+    GEMINI_3_1_FLASH_LITE_IMAGE, GEMINI_3_1_FLASH_LITE_PREVIEW, GEMINI_3_1_PRO_PREVIEW,
+    GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
+    GEMINI_3_FLASH_PREVIEW, GEMINI_3_PRO_IMAGE, GEMINI_3_PRO_IMAGE_PREVIEW, GEMINI_3_PRO_PREVIEW,
+    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON, GEMINI_EMBEDDING_2_PREVIEW,
+    GEMINI_NANO_BANANA_2_1, GEMINI_NANO_BANANA_3, current_image_models,
+    current_interactions_models,
 };
 pub use multimodal_embedding::{
     GEMINI_MULTIMODAL_EMBEDDING_API_MODE_ID, GeminiMultimodalEmbeddingModel,
@@ -61,7 +76,10 @@ pub use options::{
 pub use profile::{GeminiProfile, GeminiProfileError};
 pub use provider::{GeminiConfigError, GeminiCredential, GeminiProvider, GeminiProviderBuilder};
 pub use siumai_protocol_gemini::generate_content::DecodedGenerateContent as GeminiDecodedGenerateContent;
-pub use siumai_protocol_gemini::interactions::DecodedInteraction as GeminiDecodedInteraction;
+pub use siumai_protocol_gemini::interactions::{
+    DecodedInteraction as GeminiDecodedInteraction, ImageBackground as GeminiImageBackground,
+    InteractionStatus as GeminiInteractionStatus,
+};
 pub use siumai_protocol_gemini::multimodal_embedding::{
     GeminiEmbeddingContentPart, GeminiEmbeddingModalityUsage, GeminiMultimodalEmbeddingRequest,
     GeminiMultimodalEmbeddingResponse,
@@ -76,6 +94,7 @@ pub use veo::{
     GeminiVeoConfig, GeminiVeoFailure, GeminiVeoImage, GeminiVeoOperation,
     GeminiVeoOperationMetadata, GeminiVeoOperationRef, GeminiVeoOperationState,
     GeminiVeoPersonGeneration, GeminiVeoRequest, GeminiVeoResolution, GeminiVeoResult,
-    GeminiVeoSource, VEO_3_1_FAST_GENERATE_PREVIEW, VEO_3_1_GENERATE_PREVIEW,
-    VEO_3_1_LITE_GENERATE_PREVIEW,
+    GeminiVeoSource, GeminiVideoModel, VEO_2_0_GENERATE_001, VEO_3_0_FAST_GENERATE_001,
+    VEO_3_0_GENERATE_001, VEO_3_1_FAST_GENERATE_PREVIEW, VEO_3_1_GENERATE, VEO_3_1_GENERATE_001,
+    VEO_3_1_GENERATE_PREVIEW, VEO_3_1_LITE_GENERATE_PREVIEW,
 };

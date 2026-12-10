@@ -11,17 +11,16 @@
 //! - `gemini-sse` handles Gemini GenerateContent requests, JSON responses, and SSE.
 //! - `ui-stream` converts Vercel AI SDK `useChat` history into model messages and
 //!   projects runtime streams into UI Message Stream Protocol v1.
-//! - `axum` adds HTTP body readers and response helpers for the enabled protocols.
+//! - `axum` adds bounded HTTP body readers, a JSON extractor, and response helpers.
 //!
 //! The protocol adapters apply the default request body, serialized JSON, and
 //! complete SSE frame limits. Anthropic Messages defaults to strict projection.
 //! The mode-aware helpers let callers opt into omitting unsigned reasoning and
 //! standalone foreign replay items on cross-protocol routes.
 //!
-//! Rust callers that construct `UiMessagePart::Tool` can set `approval: None`
-//! for tools that do not require approval. Exhaustive `UiToolState` matches
-//! should handle `ApprovalRequested` and `ApprovalResponded`. Exhaustive
-//! `UiMessageChunk` matches should handle `Abort` for run cancellation.
+//! Both text and structured runs use `project_run_stream_to_ui_chunks` or
+//! `into_ui_message_sse_response`. For external approvals, project a borrowed
+//! run stream and take its typed suspension with `RunStream::finish`.
 
 #![deny(unsafe_code)]
 
@@ -40,13 +39,6 @@ pub mod ui_stream;
 
 mod event;
 mod gateway;
-#[cfg(any(
-    feature = "anthropic-sse",
-    feature = "gemini-sse",
-    feature = "openai-responses-sse",
-    feature = "openai-sse",
-    feature = "ui-stream"
-))]
 mod json;
 mod policy;
 #[cfg(any(
@@ -60,6 +52,7 @@ mod trust;
 
 pub use event::{GatewayEvent, GatewayLoss, GatewayProjectionError};
 pub use gateway::{ServerGateway, ServerGatewayError, TrustedApprovalDecider};
+pub use json::JsonEncodingError;
 pub use policy::{
     DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
     DEFAULT_SSE_EVENT_LIMIT_BYTES, DEFAULT_UPSTREAM_BODY_LIMIT_BYTES, GatewayErrorDetail,
@@ -110,12 +103,9 @@ pub use openai_sse::{into_openai_chat_json_response, into_openai_chat_sse_respon
 pub use ui_stream::{
     UI_MESSAGE_STREAM_DONE, UI_MESSAGE_STREAM_HEADER, UI_MESSAGE_STREAM_VERSION,
     UiApprovalDecision, UiMessage, UiMessageChunk, UiMessageError, UiMessagePart, UiMessageRole,
-    UiStreamOptions, UiToolApproval, UiToolState, convert_ui_messages_to_model_messages,
-    encode_ui_message_chunk_sse, extract_ui_approval_decisions, project_run_stream_to_ui_chunks,
-    project_stream_text_to_ui_chunks,
+    UiSteeringPart, UiStreamOptions, UiToolApproval, UiToolInputEncoding, UiToolState,
+    convert_ui_messages_to_model_messages, encode_ui_message_chunk_sse,
+    extract_ui_approval_decisions, project_run_stream_to_ui_chunks,
 };
 #[cfg(all(feature = "ui-stream", feature = "axum"))]
-pub use ui_stream::{
-    into_run_ui_message_sse_response, into_ui_message_sse_response,
-    into_ui_message_sse_response_with_options,
-};
+pub use ui_stream::{into_ui_message_sse_response, into_ui_message_sse_response_with_options};

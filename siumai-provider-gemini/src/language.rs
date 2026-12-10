@@ -8,10 +8,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use siumai_core::stream::established_stream;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, LanguageCallError, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, LanguageStreamDecoder, LanguageStreamEvent, Model,
-    ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProviderOptionError,
-    ProviderOptionSelection, ProviderOptions, StreamTerminal,
+    CallOptions, Error, ErrorContext, ErrorKind, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream, LanguageStreamDecoder, LanguageStreamEvent, Model, ModelDescriptor,
+    ModelFamily, ModelId, ModelOperation, ProviderOptionError, ProviderOptionSelection,
+    ProviderOptions, StreamTerminal,
 };
 use siumai_protocol_gemini::interactions::{
     DecodedInteraction, InteractionLanguageConfig, InteractionStorage, InteractionThinkingLevel,
@@ -79,7 +79,7 @@ impl GeminiLanguageModel {
             request.tools.clear();
             request.tool_choice = None;
         }
-        let config = protocol_config(options);
+        let config = protocol_config(options)?;
         if self
             .descriptor
             .scope()
@@ -147,10 +147,20 @@ impl GeminiLanguageModel {
     }
 
     /// Execute one direct Interactions call while retaining the complete native resource.
+    /// Use this method to start background work and obtain the ID for [`Self::get_interaction`].
     pub async fn generate_native(
         &self,
         request: LanguageRequest,
         options: CallOptions,
+    ) -> Result<DecodedInteraction, Error> {
+        self.create_interaction(request, options, true).await
+    }
+
+    async fn create_interaction(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+        allow_background: bool,
     ) -> Result<DecodedInteraction, Error> {
         let operation = ModelOperation::Generate;
         let options = options
@@ -160,6 +170,15 @@ impl GeminiLanguageModel {
         let provider_options = self
             .options(&options)
             .map_err(|error| self.contextualize(operation, error))?;
+        let background = provider_options.background == Some(true);
+        if background && !allow_background {
+            return Err(self.contextualize(
+                operation,
+                Error::unsupported(
+                    "Gemini background submission requires generate_native or streaming",
+                ),
+            ));
+        }
         let plan = self
             .plan(request, &provider_options, false, options.tools_disabled())
             .map_err(|error| self.contextualize(operation, error))?;
@@ -179,11 +198,101 @@ impl GeminiLanguageModel {
             ));
         }
         let (_, headers, body) = response.into_parts();
-        decode_language_response(&body, self.descriptor.scope(), self.model_id())
-            .map(|decoded| {
-                decoded.map_canonical(|canonical| with_response_context(canonical, &headers))
+        let decoded = decode_language_response(&body, self.descriptor.scope(), self.model_id())
+            .map_err(|error| self.contextualize(operation, error))?;
+        if background && decoded.id().is_none() {
+            return Err(self.contextualize(
+                operation,
+                Error::protocol_violation("Gemini background interaction omitted its ID"),
+            ));
+        }
+        Ok(decoded.map_canonical(|canonical| with_response_context(canonical, &headers)))
+    }
+
+    /// Retrieve a stored or background interaction by its provider-assigned ID.
+    pub async fn get_interaction(
+        &self,
+        interaction_id: impl AsRef<str>,
+        options: CallOptions,
+    ) -> Result<DecodedInteraction, Error> {
+        self.resource_interaction(interaction_id.as_ref(), Method::GET, options)
+            .await
+    }
+
+    /// Cancel a running stored or background interaction.
+    pub async fn cancel_interaction(
+        &self,
+        interaction_id: impl AsRef<str>,
+        options: CallOptions,
+    ) -> Result<DecodedInteraction, Error> {
+        self.resource_interaction(interaction_id.as_ref(), Method::POST, options)
+            .await
+    }
+
+    async fn resource_interaction(
+        &self,
+        interaction_id: &str,
+        method: Method,
+        options: CallOptions,
+    ) -> Result<DecodedInteraction, Error> {
+        if !siumai_protocol_gemini::interactions::valid_interaction_id(interaction_id) {
+            return Err(self.contextualize(
+                ModelOperation::Generate,
+                Error::invalid_input("Gemini interaction ID must be non-empty and bounded"),
+            ));
+        }
+        let operation = ModelOperation::Generate;
+        let options = options
+            .resolve_deadline()
+            .map_err(Error::from)
+            .map_err(|error| self.contextualize(operation, error))?;
+        let target = RequestTarget::new(STABLE_V1_LANGUAGE_TARGET)
+            .and_then(|target| target.with_opaque_path_segment(interaction_id))
+            .and_then(|target| {
+                if method == Method::POST {
+                    target.with_opaque_path_segment("cancel")
+                } else {
+                    Ok(target)
+                }
             })
-            .map_err(|error| self.contextualize(operation, error))
+            .map_err(request_build_error)
+            .map_err(|error| self.contextualize(operation, error))?;
+        let headers = RequestHeaders::new()
+            .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
+            .map_err(request_build_error)
+            .map_err(|error| self.contextualize(operation, error))?;
+        let replay_safety = if method == Method::GET {
+            ReplaySafety::SemanticallyIdempotent
+        } else {
+            ReplaySafety::Never
+        };
+        let plan = RequestPlan::new(method, target)
+            .with_headers(headers)
+            .with_replay_safety(replay_safety)
+            .map_err(request_build_error)
+            .map_err(|error| self.contextualize(operation, error))?;
+        let response = self
+            .runtime
+            .transport
+            .execute(plan, options)
+            .await
+            .map_err(|error| self.contextualize(operation, error))?;
+        if !response.status().is_success() {
+            return Err(self.contextualize(
+                operation,
+                response_error(response, "Gemini rejected the interaction resource request"),
+            ));
+        }
+        let (_, headers, body) = response.into_parts();
+        let decoded = decode_language_response(&body, self.descriptor.scope(), self.model_id())
+            .map_err(|error| self.contextualize(operation, error))?;
+        if decoded.id() != Some(interaction_id) {
+            return Err(self.contextualize(
+                operation,
+                Error::protocol_violation("Gemini returned a different interaction ID"),
+            ));
+        }
+        Ok(decoded.map_canonical(|canonical| with_response_context(canonical, &headers)))
     }
 }
 
@@ -208,17 +317,17 @@ impl LanguageModel for GeminiLanguageModel {
         true
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        siumai_core::StructuredOutputSchemaRules::const_as_enum()
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let operation = ModelOperation::Generate;
-        let options = options
-            .resolve_deadline()
-            .map_err(Error::from)
-            .map_err(|error| self.contextualize(operation, error))?;
-        self.generate_native(request, options)
+        self.create_interaction(request, options, false)
             .await?
             .into_result()
             .map_err(|error| self.contextualize_call_error(operation, error))
@@ -281,13 +390,8 @@ impl LanguageModel for GeminiLanguageModel {
 }
 
 impl GeminiLanguageModel {
-    fn contextualize_call_error(
-        &self,
-        operation: ModelOperation,
-        error: LanguageCallError,
-    ) -> LanguageCallError {
-        let (error, partial) = error.into_parts();
-        LanguageCallError::new(self.contextualize(operation, error), partial)
+    fn contextualize_call_error(&self, operation: ModelOperation, error: Error) -> Error {
+        self.contextualize(operation, error)
     }
 }
 
@@ -327,25 +431,24 @@ where
 {
     established_stream(cancellation, move |_| {
         async_stream::try_stream! {
+            const POST_DONE_TAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
             let mut body = body;
             let mut framing = SseDecoder::new(&limits);
             let mut terminal = None;
-            let mut hold_terminal = |event: LanguageStreamEvent| {
-                if terminal.is_some() {
-                    return Err(Error::new(
-                        ErrorKind::Protocol,
-                        "Gemini stream decoder emitted events after terminal settlement",
-                    )
-                    .with_context(context.clone()));
-                }
-                if event.terminal().is_some() {
-                    terminal = Some(event);
-                    Ok(None)
+            let mut settled_with_done = false;
+            loop {
+                let next_chunk = if settled_with_done && !framing.has_pending_event() {
+                    match tokio::time::timeout(POST_DONE_TAIL_TIMEOUT, body.next()).await {
+                        Ok(chunk) => chunk,
+                        Err(_) => break,
+                    }
                 } else {
-                    Ok(Some(event))
-                }
-            };
-            while let Some(chunk) = body.next().await {
+                    body.next().await
+                };
+                let Some(chunk) = next_chunk else {
+                    break;
+                };
                 let chunk = chunk.map_err(|error| error.with_context(context.clone()))?;
                 // A framing failure on a later line must preserve earlier frames in this chunk.
                 for line in chunk.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
@@ -353,13 +456,26 @@ where
                         .push(line)
                         .map_err(|source| sse_error(source).with_context(context.clone()))?;
                     for frame in frames {
+                        let is_done = frame.data().trim() == "[DONE]";
                         let events = protocol
                             .decode(frame.data())
                             .map_err(|error| error.with_context(context.clone()))?;
                         for event in events {
-                            if let Some(event) = hold_terminal(event)? {
+                            if terminal.is_some() {
+                                Err(Error::new(
+                                    ErrorKind::Protocol,
+                                    "Gemini stream decoder emitted events after terminal settlement",
+                                )
+                                .with_context(context.clone()))?;
+                            }
+                            if event.terminal().is_some() {
+                                terminal = Some(event);
+                            } else {
                                 yield event;
                             }
+                        }
+                        if terminal.is_some() && is_done {
+                            settled_with_done = true;
                         }
                     }
                 }
@@ -372,7 +488,16 @@ where
                 .finish()
                 .map_err(|error| error.with_context(context.clone()))?;
             for event in events {
-                if let Some(event) = hold_terminal(event)? {
+                if terminal.is_some() {
+                    Err(Error::new(
+                        ErrorKind::Protocol,
+                        "Gemini stream decoder emitted events after terminal settlement",
+                    )
+                    .with_context(context.clone()))?;
+                }
+                if event.terminal().is_some() {
+                    terminal = Some(event);
+                } else {
                     yield event;
                 }
             }
@@ -438,12 +563,19 @@ fn response_header(
         .map(ToOwned::to_owned)
 }
 
-fn protocol_config(options: &InteractionCallOptions) -> InteractionLanguageConfig {
-    let mut config =
-        InteractionLanguageConfig::new().with_storage(match options.storage.unwrap_or_default() {
-            GeminiInteractionStorage::Disabled => InteractionStorage::Disabled,
-            GeminiInteractionStorage::Enabled => InteractionStorage::Enabled,
-        });
+fn protocol_config(options: &InteractionCallOptions) -> Result<InteractionLanguageConfig, Error> {
+    let storage = match options.storage {
+        Some(GeminiInteractionStorage::Enabled) => InteractionStorage::Enabled,
+        None if options.background == Some(true) => InteractionStorage::Enabled,
+        _ => InteractionStorage::Disabled,
+    };
+    let mut config = InteractionLanguageConfig::new().with_storage(storage);
+    if let Some(previous_interaction_id) = options.previous_interaction_id.as_deref() {
+        config = config.with_previous_interaction_id(previous_interaction_id)?;
+    }
+    if let Some(background) = options.background {
+        config = config.with_background(background);
+    }
     if let Some(level) = options.thinking_level {
         config = config.with_thinking_level(match level {
             GeminiThinkingLevel::Minimal => InteractionThinkingLevel::Minimal,
@@ -462,13 +594,15 @@ fn protocol_config(options: &InteractionCallOptions) -> InteractionLanguageConfi
     if let Some(tier) = options.service_tier {
         config = config.with_service_tier(tier);
     }
-    config
+    Ok(config)
 }
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InteractionCallOptions {
     storage: Option<GeminiInteractionStorage>,
+    previous_interaction_id: Option<String>,
+    background: Option<bool>,
     thinking_level: Option<GeminiThinkingLevel>,
     thinking_summaries: Option<GeminiThinkingSummaries>,
     service_tier: Option<GeminiInteractionsServiceTier>,
@@ -482,6 +616,8 @@ fn merge_options(
 ) -> Result<InteractionCallOptions, ProviderOptionError> {
     let mut merged = InteractionCallOptions {
         storage: defaults.storage,
+        previous_interaction_id: defaults.previous_interaction_id.clone(),
+        background: defaults.background,
         thinking_level: defaults.thinking_level,
         thinking_summaries: defaults.thinking_summaries,
         ..Default::default()
@@ -490,6 +626,10 @@ fn merge_options(
         let value = decode_options(options)?;
         validate_interactions_tools(value.hosted_tools.as_deref().unwrap_or_default())?;
         merged.storage = value.storage.or(merged.storage);
+        merged.previous_interaction_id = value
+            .previous_interaction_id
+            .or(merged.previous_interaction_id);
+        merged.background = value.background.or(merged.background);
         merged.thinking_level = value.thinking_level.or(merged.thinking_level);
         merged.thinking_summaries = value.thinking_summaries.or(merged.thinking_summaries);
         merged.service_tier = value.service_tier.or(merged.service_tier);
@@ -534,12 +674,15 @@ fn request_build_error(source: siumai_transport::RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use crate::request_target;
     use futures::StreamExt;
     use siumai_core::{
         CallOptions, ContentPart, LanguageModel, Message, ProviderOptions, ReplayDomain,
         ReplayDomainId, ToolSpec,
     };
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, body_partial_json, body_string_contains, header, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::{GeminiCredential, GeminiProvider};
@@ -555,14 +698,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_interaction_can_continue_in_background_and_be_polled_or_cancelled() {
+        use crate::GeminiInteractionStatus;
+        use serde_json::json;
+
+        let server = MockServer::start().await;
+        let id = "interaction/next";
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(body_partial_json(json!({
+                "previous_interaction_id": "interaction-first", "background": true, "store": true,
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({"id": id, "status": "in_progress"}).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(request_target("/v1/interactions/interaction%2Fnext"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({
+                "id": id, "status": "completed",
+                "steps": [{"type": "model_output", "content": [{"type": "text", "text": "done"}]}],
+            }).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions/interaction%2Fnext/cancel"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({"id": id, "status": "cancelled"}).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let model = provider(server.uri()).language(GEMINI_4_NEON).unwrap();
+        let typed = GeminiInteractionsOptions::new()
+            .with_previous_interaction_id("interaction-first")
+            .with_background(true);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &typed)
+            .unwrap();
+        let request = LanguageRequest::new(vec![Message::user("And what happens next?")]);
+        assert_eq!(
+            model
+                .generate(request.clone(), call.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        let started = model.generate_native(request, call).await.unwrap();
+        assert_eq!(started.id(), Some(id));
+        assert_eq!(started.status(), GeminiInteractionStatus::InProgress);
+        assert!(!started.is_terminal());
+        let completed = model
+            .get_interaction(started.id().unwrap(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(completed.status(), GeminiInteractionStatus::Completed);
+        let response = completed.into_result().unwrap();
+        assert_eq!(response.id(), Some(id));
+        assert_eq!(response.provider_metadata()["google.interaction_id"], id);
+        assert_eq!(
+            response.provider_metadata()["google.interaction_status"],
+            "completed"
+        );
+        let cancelled = model
+            .cancel_interaction(id, CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), GeminiInteractionStatus::Cancelled);
+        assert!(cancelled.is_terminal());
+        assert_eq!(
+            cancelled.into_result().unwrap_err().kind(),
+            ErrorKind::Cancelled
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn interaction_options_reject_blank_ids_and_background_without_storage() {
+        let model = provider("http://127.0.0.1:9".to_string())
+            .language(GEMINI_4_NEON)
+            .unwrap();
+        for id in ["", "  ", "\t", ".."] {
+            let options = GeminiInteractionsOptions::new().with_previous_interaction_id(id);
+            assert!(
+                CallOptions::default()
+                    .with_provider_options_for(&model, &options)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            model
+                .get_interaction("  ", CallOptions::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let call = CallOptions::default()
+            .with_provider_options_for(
+                &model,
+                &GeminiInteractionsOptions::new().with_background(true),
+            )
+            .unwrap()
+            .with_provider_options_for(
+                &model,
+                &GeminiInteractionsOptions::new().with_storage(GeminiInteractionStorage::Disabled),
+            )
+            .unwrap();
+        let result = model
+            .generate_native(LanguageRequest::new(vec![Message::user("hello")]), call)
+            .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
     async fn typed_service_tier_thinking_and_hosted_tools_share_one_interaction() {
         use crate::{
             GeminiInteractionsControls, GeminiInteractionsHostedTool, GeminiInteractionsSearchType,
         };
         use serde_json::json;
 
-        let mut server = mockito::Server::new_async().await;
-        let provider = provider(server.url());
+        let server = MockServer::start().await;
+        let provider = provider(server.uri());
         let model = provider.language(GEMINI_4_HYDROGEN).unwrap();
         let tools = vec![
             GeminiInteractionsHostedTool::GoogleSearch {
@@ -606,20 +872,22 @@ mod tests {
             (call.clone(), enabled),
             (call.with_tools_disabled(true), body),
         ] {
-            let mock = server
-                .mock("POST", "/v1/interactions")
-                .match_body(mockito::Matcher::Json(expected))
-                .with_status(200)
-                .with_body(
-                    json!({"id":"fixture", "status":"completed", "steps":[
-                        {"type":"model_output", "content":[{"type":"text", "text":"hello"}]}
-                    ]})
-                    .to_string(),
+            let mock = Mock::given(method("POST"))
+                .and(request_target("/v1/interactions"))
+                .and(body_json(expected))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_bytes(
+                        json!({"id":"fixture", "status":"completed", "steps":[
+                            {"type":"model_output", "content":[{"type":"text", "text":"hello"}]}
+                        ]})
+                        .to_string(),
+                    ),
                 )
-                .create_async()
+                .expect(1)
+                .mount_as_scoped(&server)
                 .await;
             model.generate(request.clone(), options).await.unwrap();
-            mock.assert_async().await;
+            drop(mock);
         }
         for tools in [
             vec![GeminiInteractionsHostedTool::GoogleMaps {
@@ -646,8 +914,8 @@ mod tests {
         use crate::GeminiInteractionsControls;
         use serde_json::json;
 
-        let mut server = mockito::Server::new_async().await;
-        let model = provider(server.url()).language(GEMINI_4_HYDROGEN).unwrap();
+        let server = MockServer::start().await;
+        let model = provider(server.uri()).language(GEMINI_4_HYDROGEN).unwrap();
         let file_search = GeminiInteractionsHostedTool::FileSearch {
             file_search_store_names: vec!["fileSearchStores/fixture-store".into()],
             top_k: Some(3),
@@ -661,11 +929,16 @@ mod tests {
             .with_provider_options_for(&model, &controls)
             .unwrap();
         for (request, count) in [(request.clone(), 1), (request.with_tools([function]), 2)] {
-            let response = server.mock("POST", "/v1/interactions")
-                .match_body(mockito::Matcher::Regex(r#""type":"file_search""#.to_owned()))
-                .with_status(200)
-                .with_body(json!({"status":"completed", "steps":[{"type":"model_output", "content":[{"type":"text","text":"hello"}]}]}).to_string())
-                .create_async().await;
+            let response = Mock::given(method("POST"))
+                .and(request_target("/v1/interactions"))
+                .and(body_string_contains(r#""type":"file_search""#))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(json!({"status":"completed", "steps":[{"type":"model_output", "content":[{"type":"text","text":"hello"}]}]}).to_string()),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
             let provider_options = model.options(&options).unwrap();
             let plan = model
                 .plan(request.clone(), &provider_options, false, false)
@@ -682,8 +955,7 @@ mod tests {
                 count == 2
             );
             model.generate(request, options.clone()).await.unwrap();
-            response.assert_async().await;
-            response.remove_async().await;
+            drop(response);
         }
         for conflicting in [
             GeminiInteractionsHostedTool::GoogleSearch {
@@ -787,74 +1059,79 @@ mod tests {
 
     #[tokio::test]
     async fn direct_and_stream_paths_share_the_interactions_contract() {
-        let mut server = mockito::Server::new_async().await;
-        let direct = server
-            .mock("POST", "/v1/interactions")
-            .match_header("x-goog-api-key", "test-key")
-            .match_header("accept", "application/json")
-            .match_body(mockito::Matcher::Regex("\\\"store\\\":false".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
-                    "id": "interaction-direct",
-                    "status": "completed",
-                    "model": "gemini-3.6-flash",
-                    "steps": [{
-                        "type": "model_output",
-                        "content": [{"type": "text", "text": "hello"}]
-                    }],
-                    "usage": {"total_input_tokens": 2, "total_output_tokens": 1}
-                })
-                .to_string(),
-            )
-            .expect(2)
-            .create_async()
-            .await;
-        let stream = server
-            .mock("POST", "/v1/interactions")
-            .match_header("accept", "text/event-stream")
-            .match_body(mockito::Matcher::Regex("\\\"stream\\\":true".to_string()))
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(
-                [
-                    serde_json::json!({
-                        "event_type": "interaction.created",
-                        "interaction": {
-                            "id": "interaction-stream",
-                            "status": "in_progress",
-                            "model": "gemini-3.6-flash"
-                        }
-                    }),
-                    serde_json::json!({
-                        "event_type": "step.start",
-                        "index": 0,
-                        "step": {"type": "model_output"}
-                    }),
-                    serde_json::json!({
-                        "event_type": "step.delta",
-                        "index": 0,
-                        "delta": {"type": "text", "text": "hello"}
-                    }),
-                    serde_json::json!({"event_type": "step.stop", "index": 0}),
-                    serde_json::json!({
-                        "event_type": "interaction.completed",
-                        "interaction": {
-                            "id": "interaction-stream",
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("x-goog-api-key", "test-key"))
+            .and(header("accept", "application/json"))
+            .and(body_string_contains(r#""store":false"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        serde_json::json!({
+                            "id": "interaction-direct",
                             "status": "completed",
                             "model": "gemini-3.6-flash",
+                            "steps": [{
+                                "type": "model_output",
+                                "content": [{"type": "text", "text": "hello"}]
+                            }],
                             "usage": {"total_input_tokens": 2, "total_output_tokens": 1}
-                        }
-                    }),
-                ]
-                .into_iter()
-                .map(|value| format!("data: {value}\n\n"))
-                .collect::<String>(),
+                        })
+                        .to_string(),
+                    ),
             )
-            .create_async()
+            .expect(2)
+            .mount(&server)
             .await;
-        let provider = provider(server.url());
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("accept", "text/event-stream"))
+            .and(body_string_contains(r#""stream":true"#))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(
+                        [
+                            serde_json::json!({
+                                "event_type": "interaction.created",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "in_progress",
+                                    "model": "gemini-3.6-flash"
+                                }
+                            }),
+                            serde_json::json!({
+                                "event_type": "step.start",
+                                "index": 0,
+                                "step": {"type": "model_output"}
+                            }),
+                            serde_json::json!({
+                                "event_type": "step.delta",
+                                "index": 0,
+                                "delta": {"type": "text", "text": "hello"}
+                            }),
+                            serde_json::json!({"event_type": "step.stop", "index": 0}),
+                            serde_json::json!({
+                                "event_type": "interaction.completed",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "completed",
+                                    "model": "gemini-3.6-flash",
+                                    "usage": {"total_input_tokens": 2, "total_output_tokens": 1}
+                                }
+                            }),
+                        ]
+                        .into_iter()
+                        .map(|value| format!("data: {value}\n\n"))
+                        .collect::<String>(),
+                    ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = provider(server.uri());
         let model = provider.language("gemini-3.6-flash").unwrap();
         let options =
             GeminiInteractionsOptions::new().with_thinking_summaries(GeminiThinkingSummaries::Auto);
@@ -892,28 +1169,30 @@ mod tests {
             &response.content()[0],
             ContentPart::Text { text } if text == "hello"
         ));
-        direct.assert_async().await;
-        stream.assert_async().await;
+        server.verify().await;
     }
 
     #[tokio::test]
     async fn generate_and_stream_project_google_search_and_maps_citations() {
         use serde_json::json;
 
-        let mut server = mockito::Server::new_async().await;
-        let model = provider(server.url()).language(GEMINI_3_8_FLASH).unwrap();
+        let server = MockServer::start().await;
+        let model = provider(server.uri()).language(GEMINI_3_8_FLASH).unwrap();
         let request = LanguageRequest::new(vec![Message::user("Find a museum")]);
         let url = json!({"type":"url_citation", "url":"https://example.com/reference", "title":"Museum guide", "start_index":0, "end_index":5});
         let place = json!({"type":"place_citation", "url":"https://maps.example.com/museum", "place_id":"fixture-place-id", "place_name":"Museum", "start_index":6, "end_index":12});
         let steps = json!([{"type":"model_output", "content":[
             {"type":"text", "text":"Visit Museum", "annotations":[url, place]}
         ]}]);
-        let direct = server
-            .mock("POST", "/v1/interactions")
-            .match_header("accept", "application/json")
-            .with_status(200)
-            .with_body(json!({"status":"completed", "steps":steps}).to_string())
-            .create_async()
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("accept", "application/json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(json!({"status":"completed", "steps":steps}).to_string()),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
         let response = model
             .generate(request.clone(), CallOptions::default())
@@ -939,7 +1218,7 @@ mod tests {
             citations[1].provider["google.interactions.annotation"]["place_id"],
             "fixture-place-id"
         );
-        direct.assert_async().await;
+        server.verify().await;
 
         for terminal_steps in [false, true] {
             let mut completed = json!({"status":"completed"});
@@ -955,18 +1234,21 @@ mod tests {
                 json!({"event_type":"step.stop", "index":0}),
                 json!({"event_type":"interaction.completed", "interaction":completed}),
             ];
-            let stream = server
-                .mock("POST", "/v1/interactions")
-                .match_header("accept", "text/event-stream")
-                .with_status(200)
-                .with_header("content-type", "text/event-stream")
-                .with_body(
-                    frames
-                        .into_iter()
-                        .map(|frame| format!("data: {frame}\n\n"))
-                        .collect::<String>(),
+            let stream = Mock::given(method("POST"))
+                .and(request_target("/v1/interactions"))
+                .and(header("accept", "text/event-stream"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_bytes(
+                            frames
+                                .into_iter()
+                                .map(|frame| format!("data: {frame}\n\n"))
+                                .collect::<String>(),
+                        ),
                 )
-                .create_async()
+                .expect(1)
+                .mount_as_scoped(&server)
                 .await;
             let events = model
                 .stream(request.clone(), CallOptions::default())
@@ -990,65 +1272,67 @@ mod tests {
                 panic!("expected one completed stream, got {terminals:?}");
             };
             assert_eq!(terminal.content(), response.content());
-            stream.assert_async().await;
-            stream.remove_async().await;
+            drop(stream);
         }
     }
 
     #[tokio::test]
     async fn stream_rejects_frames_after_terminal_in_one_sse_batch() {
-        let mut server = mockito::Server::new_async().await;
-        server
-            .mock("POST", "/v1/interactions")
-            .match_header("accept", "text/event-stream")
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(
-                [
-                    serde_json::json!({
-                        "event_type": "interaction.created",
-                        "interaction": {
-                            "id": "interaction-stream",
-                            "status": "in_progress",
-                            "model": "gemini-3.6-flash"
-                        }
-                    }),
-                    serde_json::json!({
-                        "event_type": "step.start",
-                        "index": 0,
-                        "step": {"type": "model_output"}
-                    }),
-                    serde_json::json!({
-                        "event_type": "step.delta",
-                        "index": 0,
-                        "delta": {"type": "text", "text": "hello"}
-                    }),
-                    serde_json::json!({"event_type": "step.stop", "index": 0}),
-                    serde_json::json!({
-                        "event_type": "interaction.completed",
-                        "interaction": {
-                            "id": "interaction-stream",
-                            "status": "completed",
-                            "model": "gemini-3.6-flash"
-                        }
-                    }),
-                    serde_json::json!({
-                        "event_type": "interaction.completed",
-                        "interaction": {
-                            "id": "interaction-stream",
-                            "status": "completed",
-                            "model": "gemini-3.6-flash"
-                        }
-                    }),
-                ]
-                .into_iter()
-                .map(|value| format!("data: {value}\n\n"))
-                .collect::<String>(),
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("accept", "text/event-stream"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(
+                        [
+                            serde_json::json!({
+                                "event_type": "interaction.created",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "in_progress",
+                                    "model": "gemini-3.6-flash"
+                                }
+                            }),
+                            serde_json::json!({
+                                "event_type": "step.start",
+                                "index": 0,
+                                "step": {"type": "model_output"}
+                            }),
+                            serde_json::json!({
+                                "event_type": "step.delta",
+                                "index": 0,
+                                "delta": {"type": "text", "text": "hello"}
+                            }),
+                            serde_json::json!({"event_type": "step.stop", "index": 0}),
+                            serde_json::json!({
+                                "event_type": "interaction.completed",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "completed",
+                                    "model": "gemini-3.6-flash"
+                                }
+                            }),
+                            serde_json::json!({
+                                "event_type": "interaction.completed",
+                                "interaction": {
+                                    "id": "interaction-stream",
+                                    "status": "completed",
+                                    "model": "gemini-3.6-flash"
+                                }
+                            }),
+                        ]
+                        .into_iter()
+                        .map(|value| format!("data: {value}\n\n"))
+                        .collect::<String>(),
+                    ),
             )
-            .create_async()
+            .expect(1)
+            .mount(&server)
             .await;
 
-        let model = provider(server.url()).language("gemini-3.6-flash").unwrap();
+        let model = provider(server.uri()).language("gemini-3.6-flash").unwrap();
         let events = model
             .stream(
                 LanguageRequest::new(vec![Message::user("hello")]),
@@ -1152,5 +1436,48 @@ mod tests {
         .unwrap();
         assert_eq!(options.namespace().as_str(), "google");
         assert!(ToolSpec::new("lookup", None, serde_json::json!({"type": "object"})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn interactions_sse_settles_after_done_without_waiting_for_http_eof() {
+        let completed = concat!(
+            "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"model\":\"future-model\"}}\n\n",
+            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+            "event: done\ndata: [DONE]\n\n"
+        );
+        let body =
+            futures::stream::once(
+                async move { Ok(bytes::Bytes::from_static(completed.as_bytes())) },
+            )
+            .chain(futures::stream::pending());
+        let decoder = InteractionsStreamDecoder::new(
+            siumai_core::ProviderScope::new(siumai_core::ProviderId::new("google").unwrap()),
+            ModelId::new("future-model").unwrap(),
+        );
+        let mut stream = decode_sse_events(
+            siumai_core::Cancellation::new(),
+            Box::pin(body),
+            siumai_transport::TransportLimits::default(),
+            decoder,
+            ErrorContext::default(),
+            |_| {},
+        );
+        let events = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut collected = Vec::new();
+            while let Some(event) = stream.next().await {
+                collected.push(event);
+            }
+            collected
+        })
+        .await
+        .expect("Interactions SSE must settle once terminal and [DONE] arrive");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })
+                if response.output_text().as_deref() == Some("hello")
+        )));
     }
 }

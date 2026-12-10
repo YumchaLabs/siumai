@@ -15,6 +15,7 @@
 mod call;
 pub mod embedding;
 pub mod image;
+pub mod image_edit;
 pub mod language;
 pub mod prelude;
 pub mod providers;
@@ -29,10 +30,18 @@ pub mod speech;
 pub mod transcription;
 #[cfg(feature = "transport")]
 pub mod transport;
+pub mod video;
 
 #[cfg(feature = "mcp")]
 pub use siumai_mcp as mcp;
-#[cfg(feature = "server")]
+#[cfg(any(
+    feature = "server",
+    feature = "server-ui",
+    feature = "server-openai",
+    feature = "server-openai-responses",
+    feature = "server-anthropic",
+    feature = "server-gemini",
+))]
 pub use siumai_server as server;
 
 /// Internal re-exports consumed by `#[siumai::tool]` macro expansion.
@@ -43,100 +52,97 @@ pub mod __private {
     pub use siumai_runtime::__private::{IntoToolResult, ToolReturn, schemars, serde, serde_json};
 }
 
-pub use self::embedding::{EmbedResult, EmbeddingModelSource, embed_many, embed_text};
+pub use self::embedding::{
+    EmbedManyCall, EmbedResult, EmbedTextCall, EmbeddingModelSource, embed_many, embed_text,
+};
 pub use self::image::{GenerateImageCall, ImageModelSource, generate_image};
+pub use self::image_edit::{EditImageCall, ImageEditModelSource, edit_image};
 pub use self::rerank::{RerankDocumentsCall, RerankModelSource, fluent::rerank};
 pub use self::selectors::{
-    EmbeddingSelector, ImageSelector, ModelSelector, RerankSelector, SpeechSelector,
-    TranscriptionSelector,
+    EmbeddingSelector, ImageEditSelector, ImageSelector, ModelSelector, RerankSelector,
+    SpeechSelector, TranscriptionSelector, VideoSelector,
 };
-pub use self::siumai::{
-    EmbeddingClient, ImageClient, LanguageClient, RerankClient, Siumai, SiumaiBuilder,
-    SiumaiProviderBuilder, SpeechClient, TranscriptionClient,
-};
+pub use self::siumai::{Siumai, SiumaiBuilder, SiumaiProviderBuilder};
 pub use self::speech::{GenerateSpeechCall, SpeechModelSource, generate_speech};
 pub use self::transcription::{TranscribeCall, TranscriptionModelSource, fluent::transcribe};
+pub use self::video::{
+    SubmitVideoCall, VideoModelSource, VideoStatusCall, start_video, video_status,
+};
 
-// Re-export feature-gated lazy model selectors directly at crate root.
-#[cfg(feature = "anthropic")]
-pub use self::selectors::anthropic;
-#[cfg(feature = "cerebras")]
-pub use self::selectors::cerebras;
-#[cfg(feature = "deepinfra")]
-pub use self::selectors::deepinfra;
-#[cfg(feature = "deepseek")]
-pub use self::selectors::deepseek;
-#[cfg(feature = "fireworks")]
-pub use self::selectors::fireworks;
-#[cfg(feature = "lmstudio")]
-pub use self::selectors::lmstudio;
-#[cfg(feature = "moonshotai")]
-pub use self::selectors::moonshotai;
-#[cfg(feature = "nvidia")]
-pub use self::selectors::nvidia;
-#[cfg(feature = "ollama")]
-pub use self::selectors::ollama;
-#[cfg(feature = "openrouter")]
-pub use self::selectors::openrouter;
-#[cfg(feature = "perplexity")]
-pub use self::selectors::perplexity;
-#[cfg(feature = "siliconflow")]
-pub use self::selectors::siliconflow;
-#[cfg(feature = "together")]
-pub use self::selectors::together;
-#[cfg(feature = "vllm")]
-pub use self::selectors::vllm;
-#[cfg(feature = "alibaba")]
-pub use self::selectors::{alibaba, alibaba_embedding};
-#[cfg(feature = "azure-openai")]
-pub use self::selectors::{
-    azure_openai, azure_openai_embedding, azure_openai_image, azure_openai_speech,
-    azure_openai_transcription,
-};
-#[cfg(feature = "aws-bedrock")]
-pub use self::selectors::{bedrock, bedrock_embedding, bedrock_image, bedrock_rerank};
-#[cfg(feature = "cohere")]
-pub use self::selectors::{cohere, cohere_embedding, cohere_rerank};
+// Vendor modules share their names with lazy language selectors.
 #[cfg(feature = "deepgram")]
-pub use self::selectors::{deepgram_speech, deepgram_transcription};
+pub use self::providers::deepgram;
 #[cfg(feature = "elevenlabs")]
-pub use self::selectors::{elevenlabs_speech, elevenlabs_transcription};
+pub use self::providers::elevenlabs;
+#[cfg(feature = "alibaba")]
+pub use self::{providers::alibaba, selectors::alibaba};
+#[cfg(feature = "anthropic")]
+pub use self::{providers::anthropic, selectors::anthropic};
+#[cfg(feature = "aws-bedrock")]
+pub use self::{providers::aws_bedrock as bedrock, selectors::bedrock};
+#[cfg(feature = "azure-openai")]
+pub use self::{providers::azure_openai, selectors::azure_openai};
+#[cfg(feature = "cerebras")]
+pub use self::{providers::cerebras, selectors::cerebras};
+#[cfg(feature = "cohere")]
+pub use self::{providers::cohere, selectors::cohere};
+#[cfg(feature = "deepinfra")]
+pub use self::{providers::deepinfra, selectors::deepinfra};
+#[cfg(feature = "deepseek")]
+pub use self::{providers::deepseek, selectors::deepseek};
+#[cfg(feature = "fireworks")]
+pub use self::{providers::fireworks, selectors::fireworks};
 #[cfg(feature = "google")]
-pub use self::selectors::{
-    gemini, gemini_embedding, gemini_image, gemini_speech, google, google_embedding, google_image,
-    google_speech,
-};
-#[cfg(feature = "groq")]
-pub use self::selectors::{groq, groq_speech, groq_transcription};
-#[cfg(feature = "minimax")]
-pub use self::selectors::{minimax, minimax_image, minimax_speech};
-#[cfg(feature = "mistral")]
-pub use self::selectors::{mistral, mistral_embedding, mistral_transcription};
-#[cfg(feature = "openai")]
-pub use self::selectors::{
-    openai, openai_embedding, openai_image, openai_speech, openai_transcription,
-};
+pub use self::{providers::google as gemini, selectors::gemini};
+#[cfg(feature = "google")]
+pub use self::{providers::google, selectors::google};
 #[cfg(feature = "google-vertex-gemini")]
-pub use self::selectors::{vertex_gemini, vertex_gemini_embedding, vertex_gemini_image};
+pub use self::{providers::google_vertex_gemini as vertex_gemini, selectors::vertex_gemini};
+#[cfg(feature = "groq")]
+pub use self::{providers::groq, selectors::groq};
+#[cfg(feature = "lmstudio")]
+pub use self::{providers::lmstudio, selectors::lmstudio};
+#[cfg(feature = "minimax")]
+pub use self::{providers::minimax, selectors::minimax};
+#[cfg(feature = "mistral")]
+pub use self::{providers::mistral, selectors::mistral};
+#[cfg(feature = "moonshotai")]
+pub use self::{providers::moonshotai, selectors::moonshotai};
+#[cfg(feature = "nvidia")]
+pub use self::{providers::nvidia, selectors::nvidia};
+#[cfg(feature = "ollama")]
+pub use self::{providers::ollama, selectors::ollama};
+#[cfg(feature = "openai")]
+pub use self::{providers::openai, selectors::openai};
+#[cfg(feature = "openrouter")]
+pub use self::{providers::openrouter, selectors::openrouter};
+#[cfg(feature = "perplexity")]
+pub use self::{providers::perplexity, selectors::perplexity};
+#[cfg(feature = "siliconflow")]
+pub use self::{providers::siliconflow, selectors::siliconflow};
+#[cfg(feature = "together")]
+pub use self::{providers::together, selectors::together};
+#[cfg(feature = "vllm")]
+pub use self::{providers::vllm, selectors::vllm};
 #[cfg(feature = "volcengine")]
-pub use self::selectors::{volcengine, volcengine_image};
+pub use self::{providers::volcengine, selectors::volcengine};
 #[cfg(feature = "xai")]
-pub use self::selectors::{xai, xai_image, xai_speech, xai_transcription};
+pub use self::{providers::xai, selectors::xai};
 
 // Re-export high-level runtime primitives & `#[tool]` macro directly at crate root.
 #[cfg(feature = "json-schema")]
 pub use self::runtime::decide_typed;
 #[cfg(feature = "runtime")]
 pub use self::runtime::{
-    Agent, AgentBuilder, BatchOptions, BudgetError, Conversation, ConversationError, DecideCall,
-    DecideChoice, DecideResult, DeferredTool, DeferredToolSet, FinishEvent, GenerateTextCall,
-    GenerateTextResult, IntoTool, LazyModel, ModelSource, ModelTarget, Output, OutputMode,
-    PrepareStepContext, PrepareStepResult, RepairPolicy, RunBudget, RunBudgetBuilder, RunTimeouts,
-    Runtime, RuntimeBuilder, RuntimeConfigError, SchemaDialect, SmoothChunking,
-    SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StopWhen, StreamPart, StreamText,
-    StreamTextCall, Tool, ToolContext, ToolOutput, ToolSearchOptions, batch_map, batch_map_bounded,
-    decide, decide_bool, generate_object, generate_text, smooth_text_stream, stream_object,
-    stream_text,
+    Agent, AgentBuilder, ApprovalContinuation, ApprovalSuspension, BatchOptions, BudgetError,
+    Conversation, ConversationError, DecideCall, DecideChoice, DecideResult, DeferredTool,
+    DeferredToolSet, FinishEvent, GenerateTextCall, IntoTool, LazyModel, ModelSource, Output,
+    OutputMode, PrepareStepContext, PrepareStepResult, RepairPolicy, RunBudget, RunBudgetBuilder,
+    RunEvent, RunOutcome, RunResult, RunStopReason, RunStopReport, RunStream, RunTimeouts,
+    SmoothChunking, SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StepUsageSummary,
+    StopWhen, StreamTextCall, Tool, ToolContext, ToolError, ToolOutput, ToolSearchOptions,
+    UsageCoverage, batch_map, batch_map_bounded, decide, decide_bool, generate_object,
+    generate_text, smooth_text_stream, stream_object, stream_text,
 };
 #[cfg(feature = "macros")]
 pub use siumai_macros::tool;
@@ -147,11 +153,14 @@ pub use siumai_core::fallback::{
     FallbackObserver, FallbackPolicy, MAX_FALLBACK_CANDIDATES,
 };
 pub use siumai_core::middleware::{
-    self, CacheMiddleware, DefaultSettingsMiddleware, ExtractJsonMiddleware,
-    ExtractReasoningMiddleware, GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder,
-    InMemoryResponseCache, LanguageModelMiddleware, NextGenerate, NextStream, ResponseCache,
+    self, CacheMiddleware, DefaultSettingsMiddleware, EmbeddingModelMiddleware,
+    ExtractJsonMiddleware, ExtractReasoningMiddleware, GuardrailDecision, GuardrailMiddleware,
+    GuardrailMiddlewareBuilder, ImageModelMiddleware, InMemoryResponseCache,
+    LanguageModelMiddleware, NextEmbed, NextGenerate, NextGenerateImage, NextStream, ResponseCache,
     SimulateStreamingMiddleware, TelemetryEvent, TelemetryMiddleware, TracingMiddleware,
-    WrappedLanguageModel, wrap_language_model, wrap_shared_language_model,
+    WrappedEmbeddingModel, WrappedImageModel, WrappedLanguageModel, wrap_embedding_model,
+    wrap_image_model, wrap_language_model, wrap_shared_embedding_model, wrap_shared_image_model,
+    wrap_shared_language_model,
 };
 pub use siumai_core::testing;
 
@@ -160,14 +169,15 @@ pub use siumai_core::{
     AssistantHistoryOmission, AssistantHistoryOmissionKind, AssistantHistoryProjection,
     CallOptions, CallOptionsError, Cancellation, Citation, ContentPart, EmbeddingLimits,
     EmbeddingModel, EmbeddingModelProvider, EmbeddingRequest, EmbeddingResponse, Error, ErrorKind,
-    GenerationConfig, GenerationConfigError, ImageArtifact, ImageLimits, ImageModel,
+    GenerationConfig, GenerationConfigError, ImageArtifact, ImageEditInput, ImageEditMask,
+    ImageEditModel, ImageEditModelProvider, ImageEditRequest, ImageLimits, ImageModel,
     ImageModelProvider, ImageRequest, ImageResponse, ImageSize, InvalidId, InvalidToolCall,
-    InvalidToolInput, InvalidToolSpec, LanguageCallError, LanguageCompletionReason,
-    LanguageIncompleteReason, LanguageInput, LanguageModel, LanguageModelProvider, LanguageRequest,
-    LanguageRequestError, LanguageResponse, LanguageResponseError, LanguageStream,
-    LanguageStreamEvent, LanguageTermination, MediaData, MediaPart, Message, MessagePart,
-    MessageRole, MessageValidationError, Model, ModelDescriptor, ModelFamily, ModelId,
-    ModelLookupError, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputBudget,
+    InvalidToolInput, InvalidToolSpec, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageInput, LanguageModel, LanguageModelProvider, LanguageRequest, LanguageRequestError,
+    LanguageResponse, LanguageResponseError, LanguageStream, LanguageStreamEvent,
+    LanguageTermination, MaskSemantics, MediaData, MediaPart, Message, MessagePart, MessageRole,
+    MessageValidationError, Model, ModelDescriptor, ModelFamily, ModelId, ModelLookupError,
+    OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputBudget,
     PartialLanguageOutputError, PartialLanguageOutputPart, PartialStructuredOutput, Provider,
     ProviderId, ProviderOptionError, ProviderOptions, ProviderProvenanceError, ReasoningEffort,
     ReplayAudience, ReplayDomain, ReplayDomainId, RerankCandidate, RerankLimits, RerankModel,
@@ -176,6 +186,7 @@ pub use siumai_core::{
     SpeechResponse, StreamTerminal, StructuredOutputSpec, ToolCall, ToolCallParts, ToolChoice,
     ToolInput, ToolOutcome, ToolResult, ToolSpec, TranscriptSegment, TranscriptionLimits,
     TranscriptionModel, TranscriptionModelProvider, TranscriptionRequest, TranscriptionResponse,
-    TypedProviderOptions, Usage, UsageUpdate, UsageUpdateKind, UsageValue, Warning, WarningKind,
-    cosine_similarity,
+    TypedProviderOptions, Usage, UsageUpdate, UsageUpdateKind, UsageValue, VideoArtifact,
+    VideoJobId, VideoJobState, VideoJobStatus, VideoModel, VideoModelProvider, VideoPollOptions,
+    VideoRequest, Warning, WarningKind, cosine_similarity,
 };

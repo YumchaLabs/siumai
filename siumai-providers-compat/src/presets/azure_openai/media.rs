@@ -8,7 +8,7 @@ use siumai_protocol_openai::{image, speech, transcription};
 use siumai_transport::{MultipartBody, MultipartPart, RequestBody};
 
 use crate::extension::v2::{DirectResponse, PreparedJsonBody};
-use crate::internal::http::language::model_error_context;
+use siumai_compat_core::http::model_error_context;
 
 use super::super::native::{NativeModel, audio_file, request_error, response_request_id};
 use super::AzureOpenAiProvider;

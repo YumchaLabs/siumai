@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde_json::Value;
-use siumai_core::LanguageResponse;
-use siumai_protocol_anthropic::messages::PROTOCOL_ID;
+use siumai_core::{LanguageResponse, Usage};
+use siumai_protocol_anthropic::messages::{MessagesUsageIteration, PROTOCOL_ID};
 use thiserror::Error;
 
 /// Service tier actually assigned to an Anthropic Messages response.
@@ -34,15 +35,38 @@ pub enum AnthropicAssignedInferenceGeo {
 }
 
 /// Anthropic-owned usage metadata that has no provider-neutral equivalent.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AnthropicResponseUsage {
     assigned_service_tier: Option<AnthropicAssignedServiceTier>,
     speed: Option<AnthropicAssignedSpeed>,
     inference_geo: Option<AnthropicAssignedInferenceGeo>,
+    iterations: Option<Vec<MessagesUsageIteration>>,
     raw: BTreeMap<String, Value>,
 }
 
+impl fmt::Debug for AnthropicResponseUsage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicResponseUsage")
+            .field("assigned_service_tier", &self.assigned_service_tier)
+            .field("speed", &self.speed)
+            .field("inference_geo", &self.inference_geo)
+            .field("iteration_count", &self.iterations.as_ref().map(Vec::len))
+            .field("raw_field_count", &self.raw.len())
+            .finish()
+    }
+}
+
 impl AnthropicResponseUsage {
+    /// Inspect native Anthropic usage on a response or a stream usage snapshot.
+    pub fn from_usage(usage: &Usage) -> Result<Option<Self>, AnthropicResponseMetadataError> {
+        usage
+            .provider
+            .get(PROTOCOL_ID)
+            .map(|value| decode_usage(object(value, "usage.provider.anthropic-messages")?))
+            .transpose()
+    }
+
     pub fn assigned_service_tier(&self) -> Option<&AnthropicAssignedServiceTier> {
         self.assigned_service_tier.as_ref()
     }
@@ -55,6 +79,11 @@ impl AnthropicResponseUsage {
         self.inference_geo.as_ref()
     }
 
+    /// Retrieve the per-iteration attribution reported by Anthropic.
+    pub fn iterations(&self) -> Option<&[MessagesUsageIteration]> {
+        self.iterations.as_deref()
+    }
+
     /// Inspect the bounded provider usage object retained by the protocol codec.
     pub fn raw(&self) -> &BTreeMap<String, Value> {
         &self.raw
@@ -62,12 +91,24 @@ impl AnthropicResponseUsage {
 }
 
 /// Typed view over Anthropic-specific response metadata.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AnthropicResponseMetadata {
     usage: Option<AnthropicResponseUsage>,
     container: Option<Value>,
     context_management: Option<Value>,
     raw: BTreeMap<String, Value>,
+}
+
+impl fmt::Debug for AnthropicResponseMetadata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicResponseMetadata")
+            .field("usage", &self.usage)
+            .field("has_container", &self.container.is_some())
+            .field("has_context_management", &self.context_management.is_some())
+            .field("raw_field_count", &self.raw.len())
+            .finish()
+    }
 }
 
 impl AnthropicResponseMetadata {
@@ -152,6 +193,17 @@ fn decode_usage(
                 other => AnthropicAssignedInferenceGeo::Other(other.to_string()),
             },
         )?,
+        iterations: raw
+            .get("iterations")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                serde_json::from_value(value.clone()).map_err(|_| {
+                    AnthropicResponseMetadataError::InvalidField {
+                        path: "provider_metadata.anthropic-messages.usage.iterations",
+                    }
+                })
+            })
+            .transpose()?,
         raw,
     })
 }
@@ -237,5 +289,10 @@ mod tests {
         assert_eq!(usage.raw().get("future"), Some(&json!(7)));
         assert_eq!(metadata.container(), Some(&json!({ "id": "container_1" })));
         assert_eq!(metadata.raw().get("future"), Some(&json!(true)));
+        let rendered = format!("{metadata:?} {usage:?}");
+        assert!(!rendered.contains("container_1"));
+        assert!(!rendered.contains("future"));
+        assert!(rendered.contains("raw_field_count"));
+        assert!(rendered.contains("has_container: true"));
     }
 }

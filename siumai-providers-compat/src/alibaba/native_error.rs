@@ -3,9 +3,9 @@ use serde::Deserialize;
 use siumai_core::{Error, ErrorKind, PublicDiagnosticText};
 use siumai_transport::TransportResponse;
 
-use crate::internal::{http::sensitive_response, media::status_error_kind};
+use siumai_compat_core::{http::sensitive_response, media::status_error_kind};
 
-pub(crate) use crate::internal::http::nonempty_request_id as response_request_id;
+pub(crate) use siumai_compat_core::http::nonempty_request_id as response_request_id;
 
 const ERROR_CAPTURE_BYTES: usize = 64 * 1024;
 

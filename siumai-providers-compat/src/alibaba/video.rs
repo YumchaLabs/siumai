@@ -2,12 +2,14 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use http::Method;
 use http::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ErrorKind, ModelId, ProviderId, ProviderScope,
-    PublicDiagnosticText,
+    CallOptions, Error, ErrorContext, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId,
+    ModelOperation, ProviderId, ProviderInstanceId, ProviderScope, PublicDiagnosticText,
+    VideoJobId, VideoJobState, VideoJobStatus, VideoModel, VideoRequest,
 };
 use siumai_transport::{
     ProviderTransport, ReplaySafety, RequestBuildError, RequestPlan, RequestTarget,
@@ -16,8 +18,9 @@ use siumai_transport::{
 use thiserror::Error as ThisError;
 
 use crate::alibaba::native_error::{self, response_request_id};
-use crate::internal::http::decode_json;
-use crate::internal::media::{accept_headers, execute, post_json};
+use crate::internal::video as portable;
+use siumai_compat_core::http::decode_json;
+use siumai_compat_core::media::{accept_headers, contextualize, execute, post_json};
 
 pub const LEGACY_SINGAPORE_VIDEO_BASE_URL: &str = "https://dashscope-intl.aliyuncs.com/api/v1";
 pub const VIDEO_API_MODE_ID: &str = "video-job";
@@ -354,6 +357,16 @@ impl AlibabaVideoRequest {
             if media.url.trim().is_empty() {
                 return Err(AlibabaVideoRequestError::EmptyMediaUrl { index });
             }
+            let is_inline = match &media.media_type {
+                AlibabaVideoMediaType::FirstFrame
+                | AlibabaVideoMediaType::LastFrame
+                | AlibabaVideoMediaType::ReferenceImage => is_inline_image(&media.url),
+                AlibabaVideoMediaType::Other(_) => portable::is_base64_data_uri(&media.url),
+                _ => false,
+            };
+            if !is_inline && !portable::is_request_http_url(&media.url) {
+                return Err(AlibabaVideoRequestError::InvalidMediaUrl { index });
+            }
             if media
                 .duration
                 .is_some_and(|value| !value.is_finite() || value <= 0.0)
@@ -369,14 +382,32 @@ impl AlibabaVideoRequest {
             return Err(AlibabaVideoRequestError::EmptyLegacyImageUrl);
         }
         if self
+            .legacy_image_url
+            .as_deref()
+            .is_some_and(|value| !is_inline_image(value) && !portable::is_request_http_url(value))
+        {
+            return Err(AlibabaVideoRequestError::InvalidLegacyImageUrl);
+        }
+        if self
             .audio_url
             .as_ref()
             .is_some_and(|value| value.trim().is_empty())
         {
             return Err(AlibabaVideoRequestError::EmptyAudioUrl);
         }
+        if self
+            .audio_url
+            .as_deref()
+            .is_some_and(|value| !portable::is_request_http_url(value))
+        {
+            return Err(AlibabaVideoRequestError::InvalidAudioUrl);
+        }
         self.parameters.validate()
     }
+}
+
+fn is_inline_image(value: &str) -> bool {
+    value.starts_with("data:image/") && portable::is_base64_data_uri(value)
 }
 
 impl fmt::Debug for AlibabaVideoRequest {
@@ -445,12 +476,18 @@ pub enum AlibabaVideoRequestError {
     EmptyMediaType { index: usize },
     #[error("Alibaba video media item {index} has an empty URL")]
     EmptyMediaUrl { index: usize },
+    #[error("Alibaba video media item {index} has an invalid media source")]
+    InvalidMediaUrl { index: usize },
     #[error("Alibaba video media item {index} has an invalid duration")]
     InvalidMediaDuration { index: usize },
     #[error("Alibaba legacy image URL must not be empty")]
     EmptyLegacyImageUrl,
+    #[error("Alibaba legacy image URL has an invalid media source")]
+    InvalidLegacyImageUrl,
     #[error("Alibaba video audio URL must not be empty")]
     EmptyAudioUrl,
+    #[error("Alibaba video audio URL has an invalid media source")]
+    InvalidAudioUrl,
     #[error("Alibaba video size must not be empty")]
     EmptySize,
     #[error("Alibaba video resolution must not be empty")]
@@ -665,6 +702,7 @@ impl fmt::Debug for AlibabaVideoJob {
 }
 
 pub(crate) struct AlibabaVideoRuntime {
+    pub(crate) instance_id: ProviderInstanceId,
     pub(crate) scope: Arc<ProviderScope>,
     pub(crate) transport: ProviderTransport,
     pub(crate) downloader: ResourceDownloader,
@@ -683,15 +721,28 @@ impl fmt::Debug for AlibabaVideoRuntime {
     }
 }
 
+/// A Wan video model backed by the native DashScope task API.
+///
+/// Portable image input uses a remote URL. The native API exposes additional media roles.
+/// The portable aspect ratio selects the native ratio at 720P.
 #[derive(Clone)]
 pub struct AlibabaVideoModel {
     runtime: Arc<AlibabaVideoRuntime>,
-    model: ModelId,
+    descriptor: ModelDescriptor,
 }
 
 impl AlibabaVideoModel {
     pub(crate) fn new(runtime: Arc<AlibabaVideoRuntime>, model: ModelId) -> Self {
-        Self { runtime, model }
+        let descriptor = ModelDescriptor::from_scope(
+            runtime.scope.clone(),
+            model,
+            ModelFamily::Video,
+            runtime.instance_id.clone(),
+        );
+        Self {
+            runtime,
+            descriptor,
+        }
     }
 
     pub fn scope(&self) -> &ProviderScope {
@@ -703,7 +754,7 @@ impl AlibabaVideoModel {
     }
 
     pub fn model_id(&self) -> &ModelId {
-        &self.model
+        self.descriptor.model()
     }
 
     pub async fn create(
@@ -717,7 +768,7 @@ impl AlibabaVideoModel {
             .map_err(request_validation_error)
             .map_err(|error| self.contextualize(error))?;
         let body = AlibabaVideoWireRequest {
-            model: self.model.as_str(),
+            model: self.model_id().as_str(),
             input: AlibabaVideoWireInput::from(&request),
             parameters: &request.parameters,
         };
@@ -730,8 +781,9 @@ impl AlibabaVideoModel {
         job: &AlibabaVideoJob,
         options: CallOptions,
     ) -> Result<AlibabaVideoJob, Error> {
+        self.validate_job(job)?;
         self.update_job(
-            job,
+            job.id(),
             options,
             Method::GET,
             "",
@@ -745,8 +797,15 @@ impl AlibabaVideoModel {
         job: &AlibabaVideoJob,
         options: CallOptions,
     ) -> Result<AlibabaVideoJob, Error> {
-        self.update_job(job, options, Method::POST, "/cancel", ReplaySafety::Never)
-            .await
+        self.validate_job(job)?;
+        self.update_job(
+            job.id(),
+            options,
+            Method::POST,
+            "/cancel",
+            ReplaySafety::Never,
+        )
+        .await
     }
 
     pub async fn materialize(
@@ -754,6 +813,10 @@ impl AlibabaVideoModel {
         job: &AlibabaVideoJob,
         options: CallOptions,
     ) -> Result<Vec<u8>, Error> {
+        let options = options
+            .resolve_deadline()
+            .map_err(Error::from)
+            .map_err(|error| self.contextualize(error))?;
         self.validate_job(job)?;
         reject_provider_options(&options).map_err(|error| self.contextualize(error))?;
         let refreshed = if job.status().is_successful() && job.video_url().is_none() {
@@ -805,20 +868,19 @@ impl AlibabaVideoModel {
 
     async fn update_job(
         &self,
-        job: &AlibabaVideoJob,
+        id: &AlibabaVideoJobId,
         options: CallOptions,
         method: Method,
         suffix: &str,
         replay: ReplaySafety,
     ) -> Result<AlibabaVideoJob, Error> {
-        self.validate_job(job)?;
         let context = |error| self.contextualize(error);
         reject_provider_options(&options).map_err(context)?;
-        let plan = RequestTarget::new(format!("tasks/{}{suffix}", job.id().as_str()))
+        let plan = RequestTarget::new(format!("tasks/{}{suffix}", id.as_str()))
             .map_err(request_build_error)
             .and_then(|target| empty_plan(method, target, replay))
             .map_err(context)?;
-        self.execute_job(plan, options, Some(job.id())).await
+        self.execute_job(plan, options, Some(id)).await
     }
 
     async fn execute_job(
@@ -883,7 +945,7 @@ impl AlibabaVideoModel {
             .map_err(|error| self.contextualize(error))?;
         Ok(AlibabaVideoJob {
             id,
-            model: self.model.clone(),
+            model: self.model_id().clone(),
             status,
             request_id: safe_optional_text(decoded.request_id.or(header_request_id)),
             video_url: output.video_url.filter(|value| !value.trim().is_empty()),
@@ -897,8 +959,113 @@ impl AlibabaVideoModel {
             operation: None,
             provider: Some(self.provider_id().clone()),
             route: None,
-            model: Some(self.model.clone()),
+            model: Some(self.model_id().clone()),
         })
+    }
+}
+
+impl Model for AlibabaVideoModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+}
+
+#[async_trait]
+impl VideoModel for AlibabaVideoModel {
+    async fn submit_video(
+        &self,
+        request: VideoRequest,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            let mut native = AlibabaVideoRequest::text(request.prompt());
+            if let Some(image) = request.reference_image() {
+                let url = portable::reference_url(image, 16 * 1024)?;
+                let media = match self.model_id().as_str() {
+                    WAN_2_7_R2V | WAN_2_7_R2V_SNAPSHOT => AlibabaVideoMedia::reference_image(url),
+                    _ => AlibabaVideoMedia::first_frame(url),
+                };
+                native = native.with_media(media);
+            }
+            let mut parameters = AlibabaVideoParameters::new();
+            if let Some(ratio) = request.aspect_ratio() {
+                parameters = parameters.with_resolution("720P", ratio);
+            }
+            if let Some(seconds) = request.duration_seconds() {
+                let seconds = u16::try_from(seconds).map_err(|_| {
+                    Error::invalid_input("Alibaba video duration exceeds the native range")
+                })?;
+                parameters = parameters.with_duration(seconds);
+            }
+            let job = self
+                .create(native.with_parameters(parameters), options)
+                .await?;
+            self.portable_status(&job)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::SubmitVideo, self.descriptor()))
+    }
+
+    async fn video_status(
+        &self,
+        id: &VideoJobId,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            let id = AlibabaVideoJobId::new(id.as_str()).map_err(|source| {
+                Error::invalid_input("Alibaba video job identifier is invalid").with_source(source)
+            })?;
+            let job = self
+                .update_job(
+                    &id,
+                    options,
+                    Method::GET,
+                    "",
+                    ReplaySafety::SemanticallyIdempotent,
+                )
+                .await?;
+            self.portable_status(&job)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::GetVideoStatus, self.descriptor()))
+    }
+}
+
+impl AlibabaVideoModel {
+    fn portable_status(&self, job: &AlibabaVideoJob) -> Result<VideoJobStatus, Error> {
+        let state = match job.status() {
+            AlibabaVideoJobStatus::Queued => VideoJobState::Queued,
+            AlibabaVideoJobStatus::Running => VideoJobState::Running,
+            AlibabaVideoJobStatus::Completed => VideoJobState::Succeeded,
+            AlibabaVideoJobStatus::Failed | AlibabaVideoJobStatus::Expired => VideoJobState::Failed,
+            AlibabaVideoJobStatus::Cancelled => VideoJobState::Cancelled,
+        };
+        let mut status = portable::status(self, job.id().as_str(), state)?;
+        status.metadata.request_id = job.request_id().map(str::to_owned);
+        let usage = job.usage();
+        for (key, value) in [("duration", usage.duration), ("SR", usage.super_resolution)] {
+            if let Some(value) = value {
+                status.usage = status
+                    .usage
+                    .with_provider_value(key, serde_json::json!(value));
+            }
+        }
+        match job.status() {
+            AlibabaVideoJobStatus::Completed => status.videos.push(portable::artifact(
+                job.video_url(),
+                usage
+                    .output_video_duration
+                    .and_then(|seconds| portable::whole_seconds(f64::from(seconds))),
+            )?),
+            AlibabaVideoJobStatus::Failed => {
+                status.failure_message = Some("Alibaba video generation failed".to_owned())
+            }
+            AlibabaVideoJobStatus::Expired => {
+                status.failure_message = Some("Alibaba video job expired".to_owned())
+            }
+            _ => {}
+        }
+        Ok(status)
     }
 }
 
@@ -907,7 +1074,7 @@ impl fmt::Debug for AlibabaVideoModel {
         formatter
             .debug_struct("AlibabaVideoModel")
             .field("scope", &self.runtime.scope)
-            .field("model", &self.model)
+            .field("descriptor", &self.descriptor)
             .finish()
     }
 }
@@ -1080,6 +1247,66 @@ mod tests {
             Err(AlibabaVideoRequestError::ConflictingGeometry)
         );
         assert!(AlibabaVideoRequest::new().validate().is_err());
+    }
+
+    #[test]
+    fn video_inputs_require_http_urls_or_nonempty_base64_data() {
+        for valid in [
+            "http://example.com/image.png",
+            "https://example.com/image.png?signature=example",
+            "data:image/png;base64,cmVm",
+            "data:image/png;base64,YQ==",
+        ] {
+            AlibabaVideoRequest::image("prompt", valid)
+                .validate()
+                .unwrap();
+        }
+        for invalid in [
+            "/relative/image.png",
+            "https:/example.com/image.png",
+            "https:/example.com/image.png?redirect=https://example.com",
+            "https:///example.com/image.png",
+            "https://user:pass@example.com/image.png",
+            "https://@example.com/image.png",
+            "file:///image.png",
+            "data:image/png;base64,",
+            "data:image/png;base64,Y===",
+            "data:image/png;base64,not+base64!",
+            "data:;base64,YQ==",
+        ] {
+            assert_eq!(
+                AlibabaVideoRequest::image("prompt", invalid).validate(),
+                Err(AlibabaVideoRequestError::InvalidMediaUrl { index: 0 })
+            );
+            assert_eq!(
+                AlibabaVideoRequest::new()
+                    .with_legacy_image_url(invalid)
+                    .validate(),
+                Err(AlibabaVideoRequestError::InvalidLegacyImageUrl)
+            );
+            assert_eq!(
+                AlibabaVideoRequest::new()
+                    .with_audio_url(invalid)
+                    .validate(),
+                Err(AlibabaVideoRequestError::InvalidAudioUrl)
+            );
+        }
+        assert_eq!(
+            AlibabaVideoRequest::new()
+                .with_audio_url("data:audio/wav;base64,YQ==")
+                .validate(),
+            Err(AlibabaVideoRequestError::InvalidAudioUrl)
+        );
+        for media in [
+            AlibabaVideoMedia::driving_audio("data:audio/wav;base64,YQ=="),
+            AlibabaVideoMedia::reference_video("data:video/mp4;base64,YQ=="),
+            AlibabaVideoMedia::first_frame("data:audio/wav;base64,YQ=="),
+        ] {
+            assert_eq!(
+                AlibabaVideoRequest::new().with_media(media).validate(),
+                Err(AlibabaVideoRequestError::InvalidMediaUrl { index: 0 })
+            );
+        }
     }
 
     #[test]

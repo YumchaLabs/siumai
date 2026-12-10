@@ -3,11 +3,11 @@ use std::sync::Arc;
 use rmcp::model::Tool as McpTool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use siumai_core::ToolSpec;
+use sha2::Digest;
 use siumai_runtime::Tool;
-use siumai_runtime::tool::{ToolArgumentError, ToolBinding, ToolSet};
+use siumai_runtime::tool::{ToolBinding, ToolSet};
 
-use crate::{McpClient, McpError};
+use crate::{McpError, McpSession};
 
 /// Fingerprint of one complete, sorted MCP tool catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,7 +81,7 @@ impl McpToolDefinition {
         &self.input_schema
     }
 
-    /// Return the original MCP declaration, including inert annotations and metadata.
+    /// Inspect the original MCP declaration without treating its annotations as policy.
     pub fn native_definition(&self) -> &Value {
         &self.native_definition
     }
@@ -91,7 +91,7 @@ impl McpToolDefinition {
     }
 }
 
-/// A discovered catalog plus immutable runtime bindings.
+/// A discovered tool catalog and its ready-to-register runtime bindings.
 #[derive(Debug, Clone)]
 pub struct McpToolCatalog {
     definitions: Arc<[McpToolDefinition]>,
@@ -104,17 +104,9 @@ impl McpToolCatalog {
         &self.definitions
     }
 
-    pub fn tool_set(&self) -> ToolSet {
-        self.bindings.clone()
-    }
-
-    /// Wrap the catalog's bindings as runtime tools in model-visible name order.
-    pub fn to_v2_tools(&self) -> Vec<Tool> {
+    /// Return the immutable bindings to register with `ToolSet` or a runtime run.
+    pub fn into_tool_set(self) -> ToolSet {
         self.bindings
-            .bindings()
-            .cloned()
-            .map(Tool::from_binding)
-            .collect()
     }
 
     pub fn fingerprint(&self) -> &McpCatalogFingerprint {
@@ -130,30 +122,34 @@ impl McpToolCatalog {
     }
 
     pub(crate) fn from_remote(
-        client: &McpClient,
+        session: &McpSession,
         mut tools: Vec<McpTool>,
+        check: impl Fn() -> Result<(), McpError>,
     ) -> Result<Self, McpError> {
         tools.sort_by(|left, right| left.name.as_ref().cmp(right.name.as_ref()));
 
         let mut definitions = Vec::with_capacity(tools.len());
         for tool in tools {
+            check()?;
             let remote_name = tool.name.to_string();
             let native_definition = serde_json::to_value(&tool)
-                .map_err(|error| McpError::Encoding(error.to_string()))?;
-            let encoded_size = serde_json::to_vec(&native_definition)
-                .map_err(|error| McpError::Encoding(error.to_string()))?
-                .len();
-            if encoded_size > client.config().limits().max_schema_bytes() {
+                .map_err(|_| McpError::Encoding("MCP tool definition"))?;
+            if !crate::limits::fits_json(
+                &native_definition,
+                session.config().limits.max_schema_bytes(),
+            ) {
                 return Err(McpError::SchemaLimitExceeded {
                     tool: remote_name,
-                    maximum: client.config().limits().max_schema_bytes(),
+                    maximum: session.config().limits.max_schema_bytes(),
                 });
             }
-
-            let exposed_name = client.exposed_name(&remote_name)?;
+            let exposed_name = match &session.config().namespace {
+                Some(namespace) => format!("{namespace}__{remote_name}"),
+                None => remote_name.clone(),
+            };
             let input_schema = Value::Object((*tool.input_schema).clone());
             let revision = format!(
-                "mcp-definition-v1:{}",
+                "mcp-definition-v2:{}",
                 siumai_runtime::tool::canonical_arguments_digest(&native_definition)
             );
             definitions.push(McpToolDefinition {
@@ -169,7 +165,10 @@ impl McpToolCatalog {
         let fingerprint = catalog_fingerprint(&definitions);
         let bindings = definitions
             .iter()
-            .map(|definition| build_binding(client, definition, &fingerprint))
+            .map(|definition| {
+                check()?;
+                build_binding(session, definition, &fingerprint)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let bindings =
             ToolSet::from_bindings(bindings).map_err(|error| McpError::ToolNameConflict {
@@ -184,68 +183,58 @@ impl McpToolCatalog {
 }
 
 fn build_binding(
-    client: &McpClient,
+    session: &McpSession,
     definition: &McpToolDefinition,
     fingerprint: &McpCatalogFingerprint,
 ) -> Result<ToolBinding, McpError> {
-    let spec = ToolSpec::new(
-        definition.exposed_name.clone(),
-        definition.description.clone(),
-        definition.input_schema.clone(),
-    )
-    .map_err(|error| McpError::InvalidToolDefinition {
-        tool: definition.remote_name.clone(),
-        message: error.to_string(),
+    let policy = session.config().tool_policy(&definition.remote_name);
+    let session = session.clone();
+    let remote_name = definition.remote_name.clone();
+    let validator = crate::schema::compile(&definition.input_schema).map_err(|message| {
+        McpError::InvalidToolDefinition {
+            tool: remote_name.clone(),
+            message: message.to_owned(),
+        }
     })?;
-    let policy = client.config().tool_policy(&definition.remote_name);
-    let binding_client = client.clone();
-    let binding_remote_name = definition.remote_name.clone();
+    let maximum = session.config().limits.max_message_bytes();
     let expected_catalog = fingerprint.clone();
-    ToolBinding::from_fn(
-        spec,
-        definition.revision.to_string(),
-        |arguments| {
-            if arguments.is_object() {
-                Ok(())
-            } else {
-                Err(ToolArgumentError::new(
-                    "MCP tool arguments must be a JSON object",
-                ))
-            }
-        },
-        move |request| {
-            let binding_client = binding_client.clone();
-            let binding_remote_name = binding_remote_name.clone();
+    let effect = policy.effect();
+    let tool = Tool::dynamic_with_validator(
+        definition.exposed_name.clone(),
+        definition.description.clone().unwrap_or_default(),
+        definition.input_schema.clone(),
+        move |arguments| crate::schema::validate(&validator, arguments, maximum),
+        move |arguments, context| {
+            let session = session.clone();
+            let remote_name = remote_name.clone();
             let expected_catalog = expected_catalog.clone();
             async move {
-                binding_client
-                    .execute_bound_tool(
-                        &binding_remote_name,
-                        request.arguments(),
-                        &expected_catalog,
-                        request.call_id(),
-                    )
+                session
+                    .execute_bound_tool(&remote_name, arguments, &expected_catalog, effect, context)
                     .await
             }
         },
     )
-    .map(|binding| {
-        binding
-            .with_effect(policy.effect())
-            .with_concurrency(policy.concurrency())
-            .with_approval_policy(policy.approval())
-            .with_recovery_policy(policy.recovery())
-    })
-    .map_err(|error| McpError::InvalidToolDefinition {
-        tool: definition.remote_name.clone(),
-        message: error.to_string(),
-    })
+    .with_revision(definition.revision.to_string());
+    // Apply the exact host concurrency policy after conversion. The runtime's dynamic
+    // constructor supplies the context-aware executor used by the binding.
+    tool.try_into_binding()
+        .map(|binding| {
+            binding
+                .with_effect(policy.effect())
+                .with_concurrency(policy.concurrency())
+                .with_approval_policy(policy.approval())
+                .with_recovery_policy(policy.recovery())
+        })
+        .map_err(|_| McpError::InvalidToolDefinition {
+            tool: definition.remote_name.clone(),
+            message: "tool binding configuration is invalid".to_string(),
+        })
 }
 
 pub(crate) fn catalog_fingerprint(definitions: &[McpToolDefinition]) -> McpCatalogFingerprint {
     let mut digest = sha2::Sha256::new();
-    use sha2::Digest;
-    digest.update(b"siumai.mcp.catalog.v1");
+    digest.update(b"siumai.mcp.catalog.v2");
     for definition in definitions {
         digest.update(definition.remote_name.as_bytes());
         digest.update([0]);
@@ -264,9 +253,8 @@ pub(crate) fn catalog_fingerprint(definitions: &[McpToolDefinition]) -> McpCatal
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn tool_definition_debug_exposes_only_structural_metadata() {

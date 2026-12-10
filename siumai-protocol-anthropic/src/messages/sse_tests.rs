@@ -28,9 +28,11 @@ fn scope() -> ProviderScope {
 
 fn usage() -> Usage {
     Usage::default()
-        .with_input_tokens(7)
+        .with_input_tokens(9)
         .with_no_cache_input_tokens(7)
         .with_output_tokens(3)
+        .with_text_output_tokens(2)
+        .with_total_tokens(12)
         .with_reasoning_tokens(1)
         .with_cache_read_tokens(0)
         .with_cache_write_tokens(2)
@@ -164,6 +166,10 @@ fn assert_round_trip(decoded: &LanguageResponse, expected: &LanguageResponse) {
     assert_eq!(
         decoded.usage().reasoning_tokens,
         expected.usage().reasoning_tokens
+    );
+    assert_eq!(
+        decoded.usage().text_output_tokens(),
+        expected.usage().text_output_tokens()
     );
 }
 
@@ -915,6 +921,7 @@ fn responses_message_replay_companion_preserves_json_and_stream_text_and_usage()
         .with_no_cache_input_tokens(31)
         .with_cache_read_tokens(100)
         .with_output_tokens(6)
+        .with_text_output_tokens(6)
         .with_reasoning_tokens(0)
         .with_total_tokens(137);
     let response = LanguageResponse::new(
@@ -992,7 +999,12 @@ fn responses_message_replay_companion_preserves_json_and_stream_text_and_usage()
         panic!("expected completion");
     };
     assert_eq!(response.content(), &[ContentPart::text(text)]);
-    assert_eq!(response.usage().input_tokens_opt(), Some(31));
+    assert_eq!(response.usage().input_tokens_opt(), Some(131));
+    assert_eq!(
+        response.usage().no_cache_input_tokens(),
+        UsageValue::Known(31)
+    );
+    assert_eq!(response.usage().total_tokens_opt(), Some(137));
     assert_eq!(response.usage().output_tokens_opt(), Some(6));
     assert_eq!(response.usage().cache_read_tokens_opt(), Some(100));
     assert_eq!(response.usage().cache_write_tokens, UsageValue::Unknown);
@@ -1419,16 +1431,18 @@ fn usage_projection_rejects_ambiguous_cache_splits_and_subtracts_known_component
 #[test]
 fn stale_usage_and_terminal_counts_cannot_regress_cumulative_dimensions() {
     let observed = usage()
-        .with_input_tokens(12)
+        .with_input_tokens(21)
         .with_no_cache_input_tokens(12)
         .with_output_tokens(6)
+        .with_text_output_tokens(4)
         .with_cache_read_tokens(5)
         .with_cache_write_tokens(4)
         .with_reasoning_tokens(2);
     let increment = Usage::default()
-        .with_input_tokens(1)
+        .with_input_tokens(3)
         .with_no_cache_input_tokens(1)
         .with_output_tokens(2)
+        .with_text_output_tokens(1)
         .with_cache_read_tokens(1)
         .with_cache_write_tokens(1)
         .with_reasoning_tokens(1);
@@ -1446,11 +1460,17 @@ fn stale_usage_and_terminal_counts_cannot_regress_cumulative_dimensions() {
     let StreamTerminal::Completed { response } = decode_frames(&frames) else {
         panic!("expected completion");
     };
-    assert_eq!(response.usage().input_tokens_opt(), Some(13));
+    assert_eq!(response.usage().input_tokens_opt(), Some(24));
+    assert_eq!(
+        response.usage().no_cache_input_tokens(),
+        UsageValue::Known(13)
+    );
     assert_eq!(response.usage().output_tokens_opt(), Some(8));
+    assert_eq!(response.usage().total_tokens_opt(), Some(32));
     assert_eq!(response.usage().cache_read_tokens_opt(), Some(6));
     assert_eq!(response.usage().cache_write_tokens_opt(), Some(5));
     assert_eq!(response.usage().reasoning_tokens_opt(), Some(3));
+    assert_eq!(response.usage().text_output_tokens(), UsageValue::Known(5));
     let mut encoder = MessagesSseEncoder::new();
     encoder.encode(&start()).unwrap();
     encoder
@@ -1464,6 +1484,115 @@ fn stale_usage_and_terminal_counts_cannot_regress_cumulative_dimensions() {
         )))
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+}
+
+#[test]
+fn json_and_sse_reject_usage_that_would_invent_token_scope_or_drop_iterations() {
+    let iteration_evidence = json!({
+        "iterations": [{"type":"compaction", "input_tokens":2, "output_tokens":1}]
+    });
+    for usage in [
+        usage().with_input_tokens(UsageValue::Unknown),
+        usage().with_text_output_tokens(UsageValue::Unknown),
+        usage().with_provider_value(super::PROTOCOL_ID, iteration_evidence),
+    ] {
+        let terminal = LanguageResponse::new(stop(), vec![], usage)
+            .unwrap()
+            .with_id("msg_fixture")
+            .with_model(model());
+        assert_eq!(
+            encode_messages_response(&terminal, &model())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ProtocolViolation,
+        );
+        assert_eq!(
+            MessagesSseEncoder::new()
+                .encode(&complete(terminal.clone()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ProtocolViolation,
+        );
+        let mut encoder = MessagesSseEncoder::new();
+        encoder.encode(&start()).unwrap();
+        encoder.encode(&observed_usage()).unwrap();
+        assert_eq!(
+            encoder.encode(&complete(terminal)).unwrap_err().kind(),
+            ErrorKind::ProtocolViolation,
+        );
+    }
+}
+
+#[test]
+fn stop_reconciles_omitted_streamed_text_even_with_a_later_text_block() {
+    let mut encoder = MessagesSseEncoder::new();
+    let mut frames = Vec::new();
+    for event in [start(), observed_usage()] {
+        frames.extend(encoder.encode(&event).unwrap());
+    }
+    for (id, text) in [
+        ("first", "First streamed block"),
+        ("second", "Second streamed block"),
+    ] {
+        for event in [
+            LanguageStreamEvent::TextStart { id: id.into() },
+            LanguageStreamEvent::TextDelta {
+                id: id.into(),
+                delta: text.into(),
+            },
+            LanguageStreamEvent::TextEnd { id: id.into() },
+        ] {
+            frames.extend(encoder.encode(&event).unwrap());
+        }
+    }
+    let terminal = response(
+        vec![
+            ContentPart::text("Second streamed block"),
+            ContentPart::text("Terminal only"),
+        ],
+        stop(),
+    );
+    frames.extend(encoder.encode(&complete(terminal)).unwrap());
+    let StreamTerminal::Completed { response: decoded } = decode_frames(&frames) else {
+        panic!("expected completed response");
+    };
+    assert_eq!(
+        decoded.content(),
+        &[
+            ContentPart::text("First streamed block"),
+            ContentPart::text("Second streamed block"),
+            ContentPart::text("Terminal only"),
+        ]
+    );
+}
+
+#[test]
+fn stop_uses_streamed_text_when_terminal_only_has_foreign_replay_metadata() {
+    let opaque = foreign_item(
+        "foreign",
+        "foreign",
+        "private-state",
+        json!({"type":"PRIVATE_STATE"}),
+    );
+    let mut encoder = MessagesSseEncoder::new();
+    let frames: Vec<_> = [
+        start(),
+        observed_usage(),
+        LanguageStreamEvent::TextStart { id: "text".into() },
+        LanguageStreamEvent::TextDelta {
+            id: "text".into(),
+            delta: "Streamed text".into(),
+        },
+        LanguageStreamEvent::ProviderOpaque(opaque.clone()),
+        complete(response(vec![ContentPart::ProviderOpaque(opaque)], stop())),
+    ]
+    .iter()
+    .flat_map(|event| encoder.encode(event).unwrap())
+    .collect();
+    let StreamTerminal::Completed { response: decoded } = decode_frames(&frames) else {
+        panic!("expected completed response");
+    };
+    assert_eq!(decoded.content(), &[ContentPart::text("Streamed text")]);
 }
 
 #[test]

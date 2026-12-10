@@ -1,10 +1,10 @@
+use siumai_compat_core::anthropic_compatible::{
+    MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
+};
 use siumai_core::{
     ContentPart, Error, ErrorKind, LanguageRequest, MediaData, MessageRole, ModelId,
 };
 use siumai_protocol_anthropic::messages::{InferenceSpeed, OutputEffort, ThinkingConfig};
-use siumai_providers_compat::anthropic_compatible::{
-    MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
-};
 
 use super::annotations::{GoogleVertexAnthropicTool, GoogleVertexAnthropicToolOptions};
 use super::models::*;

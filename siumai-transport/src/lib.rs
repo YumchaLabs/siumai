@@ -31,6 +31,7 @@ pub mod experimental;
 
 pub use auth::{
     AuthApplier, AuthContext, AuthRefresh, CredentialPatch, CredentialRevision, NoAuth,
+    sensitive_bearer_header_value, sensitive_header_value, sensitive_prefixed_header_value,
 };
 pub use endpoint::{
     CredentialAudience, EndpointConfig, EndpointPolicy, LocalNetworkGrant, OfficialOrigin,
@@ -47,11 +48,11 @@ pub use resource::{
     DownloadedResource, ResourceDownloadOptions, ResourceDownloader, ResourceDownloaderBuilder,
     ResourceProvenance, ResourceUrl, ResourceUrlError,
 };
-pub use settings::{HttpClientTlsConfig, ProviderHttpTransportSettings};
+pub use settings::{HttpClientTlsConfig, ProviderHttpTransportSettings, TrustedHttpClient};
 pub use transport::{
     AttemptLoopOutcome, ProviderTransport, ProviderTransportBuilder, ResponseHeaders,
     RetryClassifier, RetryLimit, RetryReason, TransportByteStream, TransportCallId, TransportEvent,
-    TransportObserver, TransportResponse, TransportStreamResponse,
+    TransportObserver, TransportResponse, TransportStreamResponse, parse_retry_after,
 };
 #[cfg(feature = "websocket")]
 pub use websocket::{

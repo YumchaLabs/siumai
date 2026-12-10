@@ -109,7 +109,43 @@ class ReleasePlzRetryTests(unittest.TestCase):
         self.assertLess(preflight, install)
         self.assertLess(preflight, release)
         self.assertIn('gh api "repos/${GITHUB_REPOSITORY}/commits/main"', workflow)
+        self.assertIn("actions/workflows/ci.yml/runs?head_sha=${remote_main_sha}", workflow)
         self.assertIn('git/ref/tags/${expected_tag}', workflow)
+        self.assertIn("^HTTP/[0-9.]+ 404 ", workflow)
+
+    def test_main_exits_early_when_rate_limit_wait_exceeds_total_budget(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_TOKEN": "github-token",
+                    "RELEASE_PLZ_MAX_ATTEMPTS": "3",
+                    "RELEASE_PLZ_MIN_SLEEP_SECONDS": "60",
+                    "RELEASE_PLZ_MAX_TOTAL_WAIT_SECONDS": "120",
+                },
+                clear=True,
+            ),
+            patch.object(
+                RETRY,
+                "run_release",
+                return_value=(
+                    1,
+                    "status 429 Too Many Requests: Please try again after Wed, 14 Jan 2026 16:00:00 GMT.",
+                ),
+            ),
+            patch.object(
+                RETRY,
+                "datetime",
+                wraps=datetime,
+            ) as mock_dt,
+            patch.object(RETRY.time, "sleep") as mock_sleep,
+            patch("builtins.print"),
+        ):
+            mock_dt.now.return_value = datetime(2026, 1, 14, 15, 0, 0, tzinfo=timezone.utc)
+            status = RETRY.main([])
+
+        self.assertEqual(status, 1)
+        mock_sleep.assert_not_called()
 
 
 if __name__ == "__main__":

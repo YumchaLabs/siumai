@@ -255,6 +255,7 @@ impl OpenAiResponsesWebSocketConfig {
         options: CallOptions,
     ) -> Result<OpenAiResponsesWebSocketSession, Error> {
         self.validate().map_err(configuration_error)?;
+        let options = options.resolve_deadline().map_err(Error::from)?;
         if options.has_provider_options() {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -626,6 +627,12 @@ impl OpenAiResponsesWebSocketSession {
                 OpenAiResponsesWebSocketSubmissionState::NotSubmitted,
             ));
         }
+        let options = options.resolve_deadline().map_err(|error| {
+            with_submission_state(
+                Error::from(error),
+                OpenAiResponsesWebSocketSubmissionState::NotSubmitted,
+            )
+        })?;
         let mut cancellation = CancelOnDrop::new();
         let caller_cancellation = options.cancellation().child();
         let deadline = effective_deadline(options.deadline(), self.inner.turn_timeout);
@@ -3500,5 +3507,36 @@ mod tests {
             error,
             super::super::OpenAiConfigError::CallerControlledResponsesWebSocketOnOfficialProvider
         ));
+    }
+
+    #[tokio::test]
+    async fn responses_websocket_connect_and_turn_resolve_relative_timeout() {
+        let harness = harness();
+        let model = provider(true).unwrap().responses("gpt-5.6").unwrap();
+
+        let connect_err = model
+            .websocket()
+            .unwrap()
+            .with_test_transport(harness.connector.clone())
+            .connect(CallOptions::default().with_timeout(Duration::MAX).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(connect_err.kind(), ErrorKind::InvalidInput);
+
+        let session = model
+            .websocket()
+            .unwrap()
+            .with_test_transport(harness.connector.clone())
+            .connect(CallOptions::default())
+            .await
+            .unwrap();
+        let turn_err = session
+            .generate(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default().with_timeout(Duration::MAX).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(turn_err.kind(), ErrorKind::InvalidInput);
     }
 }

@@ -771,6 +771,7 @@ fn encode_message(
             }
             ContentPart::ToolCall(call) => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
+                flush_message_content(input, message_role, &mut message_content)?;
                 input.push(json!({
                     "type": "function_call",
                     "call_id": call.id(),
@@ -798,10 +799,18 @@ fn encode_message(
         }
     }
 
-    if !message_content.is_empty() {
+    flush_message_content(input, message_role, &mut message_content)
+}
+
+fn flush_message_content(
+    input: &mut Vec<Value>,
+    role: MessageRole,
+    content: &mut Vec<Value>,
+) -> Result<(), Error> {
+    if !content.is_empty() {
         input.push(json!({
-            "role": encode_role(message_role)?,
-            "content": message_content,
+            "role": encode_role(role)?,
+            "content": std::mem::take(content),
         }));
     }
     Ok(())

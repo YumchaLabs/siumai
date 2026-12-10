@@ -1,21 +1,27 @@
 //! Provider-owned typed xAI video-generation jobs.
 
 use std::fmt;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use http::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use siumai_core::{CallOptions, Error, ErrorKind, ModelId, PublicDiagnosticText};
+use siumai_core::{
+    CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
+    PublicDiagnosticText, VideoJobId, VideoJobState, VideoJobStatus, VideoModel, VideoRequest,
+};
 use siumai_transport::{
     ProviderTransport, ReplaySafety, RequestBuildError, RequestHeaders, RequestPlan, RequestTarget,
     TransportResponse,
 };
 
 use super::files::XaiFileId;
-use crate::internal::http::decode_json;
-use crate::internal::media::{
-    execute, is_https_without_credentials, post_json, status_error_kind, status_response_error,
-    validate_ascii_id, validate_text,
+use crate::internal::media::{is_https_without_credentials, validate_ascii_id, validate_text};
+use crate::internal::video as portable;
+use siumai_compat_core::http::decode_json;
+use siumai_compat_core::media::{
+    MediaRuntime, contextualize, execute, post_json, status_error_kind, status_response_error,
 };
 
 pub const VIDEO_SOURCE: &str =
@@ -45,6 +51,35 @@ pub enum XaiVideoAspectRatio {
     Portrait2By3,
 }
 
+impl XaiVideoAspectRatio {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Landscape16By9 => "16:9",
+            Self::Portrait9By16 => "9:16",
+            Self::Square => "1:1",
+            Self::Standard4By3 => "4:3",
+            Self::Portrait3By4 => "3:4",
+            Self::Landscape3By2 => "3:2",
+            Self::Portrait2By3 => "2:3",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, Error> {
+        [
+            Self::Landscape16By9,
+            Self::Portrait9By16,
+            Self::Square,
+            Self::Standard4By3,
+            Self::Portrait3By4,
+            Self::Landscape3By2,
+            Self::Portrait2By3,
+        ]
+        .into_iter()
+        .find(|ratio| ratio.as_str() == value)
+        .ok_or_else(|| Error::invalid_input("xAI video aspect ratio is unsupported"))
+    }
+}
+
 /// Optional first-frame input for video generation.
 #[derive(Clone, PartialEq, Eq)]
 pub enum XaiVideoImage {
@@ -62,7 +97,7 @@ impl fmt::Debug for XaiVideoImage {
 }
 
 /// Typed creation request for one xAI video job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct XaiVideoCreateRequest {
     model: ModelId,
     prompt: String,
@@ -70,6 +105,20 @@ pub struct XaiVideoCreateRequest {
     aspect_ratio: Option<XaiVideoAspectRatio>,
     resolution: Option<XaiVideoResolution>,
     image: Option<XaiVideoImage>,
+}
+
+impl fmt::Debug for XaiVideoCreateRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("XaiVideoCreateRequest")
+            .field("model", &self.model)
+            .field("prompt_bytes", &self.prompt.len())
+            .field("duration_seconds", &self.duration_seconds)
+            .field("aspect_ratio", &self.aspect_ratio)
+            .field("resolution", &self.resolution)
+            .field("image", &self.image)
+            .finish()
+    }
 }
 
 impl XaiVideoCreateRequest {
@@ -244,6 +293,134 @@ impl fmt::Debug for XaiVideoJobs {
     }
 }
 
+/// A portable Grok Video model backed by xAI's native video jobs.
+///
+/// Portable image input uses an HTTPS URL for the first frame.
+#[derive(Debug, Clone)]
+pub struct XaiVideoModel {
+    jobs: XaiVideoJobs,
+    descriptor: ModelDescriptor,
+}
+
+impl XaiVideoModel {
+    pub(crate) fn new(runtime: Arc<MediaRuntime>, model: ModelId) -> Self {
+        let descriptor = ModelDescriptor::from_scope(
+            runtime.scope.clone(),
+            model,
+            ModelFamily::Video,
+            runtime.instance_id.clone(),
+        );
+        Self {
+            jobs: XaiVideoJobs::new(runtime.transport.clone()),
+            descriptor,
+        }
+    }
+}
+
+impl Model for XaiVideoModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+}
+
+#[async_trait]
+impl VideoModel for XaiVideoModel {
+    async fn submit_video(
+        &self,
+        request: VideoRequest,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            portable::validate_call(&options)?;
+            let mut native =
+                XaiVideoCreateRequest::new(self.model_id().as_str(), request.prompt())?;
+            if let Some(ratio) = request.aspect_ratio() {
+                native = native.with_aspect_ratio(XaiVideoAspectRatio::parse(ratio)?);
+            }
+            if let Some(seconds) = request.duration_seconds() {
+                let seconds = u8::try_from(seconds).map_err(|_| {
+                    Error::invalid_input("xAI video duration must be between one and 15 seconds")
+                })?;
+                native = native.with_duration_seconds(seconds)?;
+            }
+            if let Some(image) = request.reference_image() {
+                let url = portable::reference_url(image, 4_096)?;
+                native = native.with_image_url(url).map_err(|source| {
+                    Error::invalid_input("xAI video reference image must be an HTTPS URL")
+                        .with_source(source)
+                })?;
+            }
+            let job = self.jobs.create(native, options).await?;
+            portable::status(self, job.id.as_str(), VideoJobState::Queued)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::SubmitVideo, self.descriptor()))
+    }
+
+    async fn video_status(
+        &self,
+        id: &VideoJobId,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            portable::validate_call(&options)?;
+            let job = self
+                .jobs
+                .get(&XaiVideoJobId::new(id.as_str())?, options)
+                .await?;
+            let state = match &job {
+                XaiVideoJobState::Pending { progress }
+                    if progress.is_some_and(|value| value > 0.0) =>
+                {
+                    VideoJobState::Running
+                }
+                XaiVideoJobState::Pending { .. } => VideoJobState::Queued,
+                XaiVideoJobState::Completed { .. } => VideoJobState::Succeeded,
+                XaiVideoJobState::Failed { .. } | XaiVideoJobState::Expired => {
+                    VideoJobState::Failed
+                }
+            };
+            let mut status = portable::status(self, id.as_str(), state)?;
+            match job {
+                XaiVideoJobState::Pending { progress } => {
+                    status.progress_percent = percent(progress)
+                }
+                XaiVideoJobState::Completed {
+                    video,
+                    progress,
+                    cost_in_usd_ticks,
+                } => {
+                    status.progress_percent = percent(progress);
+                    if let Some(cost) = cost_in_usd_ticks {
+                        status
+                            .provider
+                            .insert("cost_in_usd_ticks".to_string(), Value::from(cost));
+                    }
+                    status.videos.push(portable::artifact(
+                        Some(&video.url),
+                        video.duration_seconds.and_then(portable::whole_seconds),
+                    )?);
+                }
+                XaiVideoJobState::Failed { .. } => {
+                    status.failure_message = Some("xAI video generation failed".to_owned())
+                }
+                XaiVideoJobState::Expired => {
+                    status.failure_message = Some("xAI video job expired".to_owned())
+                }
+            }
+            Ok(status)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::GetVideoStatus, self.descriptor()))
+    }
+}
+
+fn percent(progress: Option<f64>) -> Option<u8> {
+    progress
+        .filter(|value| *value <= 1.0)
+        .map(|value| (value * 100.0).round() as u8)
+}
+
 fn create_plan(request: XaiVideoCreateRequest) -> Result<RequestPlan, Error> {
     let mut body = Map::from_iter([
         (
@@ -258,18 +435,7 @@ fn create_plan(request: XaiVideoCreateRequest) -> Result<RequestPlan, Error> {
     if let Some(aspect_ratio) = request.aspect_ratio {
         body.insert(
             "aspect_ratio".to_string(),
-            Value::String(
-                match aspect_ratio {
-                    XaiVideoAspectRatio::Landscape16By9 => "16:9",
-                    XaiVideoAspectRatio::Portrait9By16 => "9:16",
-                    XaiVideoAspectRatio::Square => "1:1",
-                    XaiVideoAspectRatio::Standard4By3 => "4:3",
-                    XaiVideoAspectRatio::Portrait3By4 => "3:4",
-                    XaiVideoAspectRatio::Landscape3By2 => "3:2",
-                    XaiVideoAspectRatio::Portrait2By3 => "2:3",
-                }
-                .to_string(),
-            ),
+            Value::String(aspect_ratio.as_str().to_owned()),
         );
     }
     if let Some(resolution) = request.resolution {
@@ -427,36 +593,50 @@ fn request_build_error(source: RequestBuildError) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use mockito::Matcher;
     use siumai_core::{ReplayDomain, ReplayDomainId};
     use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::xai::{XaiCredential, XaiProvider};
 
+    #[test]
+    fn create_request_debug_redacts_prompt_and_image_url() {
+        let request = XaiVideoCreateRequest::new("future-video-model", "private prompt")
+            .unwrap()
+            .with_image_url("https://example.com/image.png?token=private-token")
+            .unwrap();
+        let debug = format!("{request:?}");
+        assert!(debug.contains("prompt_bytes: 14"));
+        assert!(!debug.contains("private prompt"));
+        assert!(!debug.contains("private-token"));
+    }
+
     #[tokio::test]
     async fn create_and_retrieve_typed_video_job() {
-        let mut server = mockito::Server::new_async().await;
-        let create = server
-            .mock("POST", "/v1/videos/generations")
-            .match_body(Matcher::Json(serde_json::json!({
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/videos/generations"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .and(body_json(serde_json::json!({
                 "model":"grok-imagine-video-1.5",
                 "prompt":"a crab walking through tokyo",
                 "duration":5,
                 "aspect_ratio":"4:3",
                 "resolution":"1080p"
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(serde_json::json!({"request_id":"video_job_1"}).to_string())
-            .create_async()
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"request_id":"video_job_1"})),
+            )
+            .expect(1)
+            .mount(&server)
             .await;
-        let status = server
-            .mock("GET", "/v1/videos/video_job_1")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                serde_json::json!({
+        Mock::given(method("GET"))
+            .and(path("/v1/videos/video_job_1"))
+            .and(|request: &wiremock::Request| request.url.query().is_none())
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "status":"done",
                     "progress":1.0,
                     "video":{
@@ -465,13 +645,12 @@ mod tests {
                         "respect_moderation":true
                     },
                     "usage":{"cost_in_usd_ticks":25}
-                })
-                .to_string(),
-            )
-            .create_async()
+            })))
+            .expect(1)
+            .mount(&server)
             .await;
         let provider = XaiProvider::builder(XaiCredential::unauthenticated())
-            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.url())).unwrap())
+            .with_endpoint(EndpointConfig::local_explicit(format!("{}/v1", server.uri())).unwrap())
             .with_replay_domain(ReplayDomain::custom(
                 ReplayDomainId::new("test-xai-video").unwrap(),
             ))
@@ -495,8 +674,7 @@ mod tests {
             .await
             .unwrap();
 
-        create.assert_async().await;
-        status.assert_async().await;
+        server.verify().await;
         let XaiVideoJobState::Completed { video, .. } = state else {
             panic!("expected completed video");
         };

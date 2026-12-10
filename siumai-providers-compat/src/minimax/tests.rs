@@ -617,7 +617,7 @@ async fn messages_rejects_unverified_anthropic_controls_before_transport() {
         .await
         .expect_err("unified reasoning must obey the Messages output effort policy");
     assert_eq!(error.kind(), ErrorKind::Unsupported);
-    assert!(error.error().message().contains("output effort"));
+    assert!(error.message().contains("output effort"));
     assert!(
         server
             .received_requests()

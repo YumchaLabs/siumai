@@ -40,4 +40,5 @@ default = []
 vertex = []
 
 [dev-dependencies]
-mockito.workspace = true
+regex = "1"
+wiremock.workspace = true

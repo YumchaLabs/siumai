@@ -6,10 +6,9 @@ use async_trait::async_trait;
 use tracing::{Instrument, Level, Span, field};
 
 use crate::{
-    CallOptions, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
-    LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageStream,
-    LanguageStreamEvent, LanguageTermination, ModelDescriptor, ModelId, PartialLanguageOutput,
-    StreamTerminal, Usage,
+    CallOptions, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, LanguageTermination,
+    ModelDescriptor, ModelId, PartialLanguageOutput, StreamTerminal, Usage,
 };
 
 use super::{LanguageModelMiddleware, NextGenerate, NextStream};
@@ -101,7 +100,7 @@ impl LanguageModelMiddleware for TelemetryMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let mut observer = self.observe(next.descriptor().clone(), false);
         let result = next.run(request, options).await;
         observer.observe_generate(&result);
@@ -141,7 +140,7 @@ impl LanguageModelMiddleware for TracingMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let (span, mut observer) = trace_call(next.descriptor().clone(), false);
         let result = next.run(request, options).instrument(span).await;
         observer.observe_generate(&result);
@@ -307,7 +306,7 @@ impl<F: FnOnce(CallOutcome<'_>)> CallObserver<F> {
         }
     }
 
-    fn observe_generate(&mut self, result: &Result<LanguageResponse, LanguageCallError>) {
+    fn observe_generate(&mut self, result: &Result<LanguageResponse, Error>) {
         self.finish(
             result
                 .as_ref()
@@ -354,16 +353,22 @@ impl<F: FnOnce(CallOutcome<'_>)> CallObserver<F> {
                 self.finish(Ok(response));
             }
             LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
-                self.finish(Err((
-                    error.kind(),
-                    partial.as_ref().or_else(|| error.partial()),
-                )));
+                if let Some(error_partial) = error.partial() {
+                    self.reconcile_usage(error_partial.usage());
+                }
+                self.finish(Err((error.kind(), partial.as_ref())));
             }
             LanguageStreamEvent::Terminal(StreamTerminal::Cancelled { partial, .. }) => {
                 self.finish(Err((ErrorKind::Cancelled, partial.as_ref())));
             }
             _ => {}
         }
+    }
+
+    fn reconcile_usage(&mut self, usage: &Usage) {
+        self.usage
+            .get_or_insert_with(Usage::default)
+            .reconcile_token_snapshot(usage);
     }
 
     fn finish(
@@ -388,9 +393,7 @@ impl<F: FnOnce(CallOutcome<'_>)> CallObserver<F> {
             ),
         };
         if let Some(usage) = reported_usage {
-            self.usage
-                .get_or_insert_with(Usage::default)
-                .reconcile_token_snapshot(usage);
+            self.reconcile_usage(usage);
         }
         report(CallOutcome {
             elapsed: self.started.elapsed(),
@@ -410,5 +413,42 @@ impl<F: FnOnce(CallOutcome<'_>)> Drop for CallObserver<F> {
         if !std::thread::panicking() {
             self.finish(Err((ErrorKind::Cancelled, None)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UsageUpdate;
+
+    #[test]
+    fn failed_stream_observer_merges_usage_from_both_partials_and_events() {
+        let mut result = None;
+        {
+            let mut observer = CallObserver::new(|outcome: CallOutcome<'_>| {
+                result = outcome.usage();
+            });
+            observer.observe_event(&LanguageStreamEvent::Usage(UsageUpdate::delta(
+                Usage::default().with_input_tokens(0),
+            )));
+            observer.observe_event(&LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                error: Error::new(ErrorKind::Provider, "failed").with_partial(
+                    PartialLanguageOutput::new(
+                        Vec::new(),
+                        Usage::default().with_cache_write_tokens(2),
+                    )
+                    .unwrap(),
+                ),
+                partial: Some(
+                    PartialLanguageOutput::new(Vec::new(), Usage::default().with_output_tokens(3))
+                        .unwrap(),
+                ),
+            }));
+        }
+        let usage = result.unwrap();
+        assert_eq!(usage.input_tokens_opt(), Some(0));
+        assert_eq!(usage.output_tokens_opt(), Some(3));
+        assert_eq!(usage.cache_write_tokens_opt(), Some(2));
+        assert_eq!(usage.total_tokens_opt(), None);
     }
 }

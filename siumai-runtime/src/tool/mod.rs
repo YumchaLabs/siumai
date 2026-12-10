@@ -8,6 +8,7 @@ mod approval;
 mod binding;
 mod dispatch;
 mod execution;
+mod outcome;
 mod search;
 
 pub use approval::{
@@ -18,12 +19,8 @@ pub use binding::{
     CatalogFingerprint, ToolBinding, ToolBindingConfigError, ToolSet, ToolSetBuildError,
     ToolSetBuilder, canonical_arguments_digest,
 };
-pub(crate) use binding::{
-    PreparedVisibleToolCatalog, VisibleToolCatalogError, prepare_visible_tool_catalog,
-    validate_visible_tool_catalog,
-};
+pub(crate) use binding::{prepare_visible_tool_catalog, validate_visible_tool_catalog};
 pub(crate) use dispatch::{Delegation, ToolDispatch};
-pub(crate) use execution::AuthorizedToolCall;
 pub use execution::{
     ApprovalPolicy, EffectCertainty, IndeterminateDelegationError, RecoveryPolicy,
     ToolArgumentError, ToolArgumentValidator, ToolConcurrency, ToolEffect, ToolExecutionAttempt,
@@ -31,5 +28,8 @@ pub use execution::{
     ToolIdempotencyKey, ToolIdempotencyKeyError, ToolIdempotencyKeyProvider,
     ToolOutputSerializationError,
 };
-pub(crate) use search::ToolSearchConfig;
+pub(crate) use execution::{AuthorizedToolCall, ValidatedToolCall};
+pub(crate) use outcome::tool_result_bytes;
+pub use outcome::{ToolOutcomeAction, ToolOutcomePolicy};
 pub use search::{DeferredTool, DeferredToolSet, ToolSearchOptions};
+pub(crate) use search::{ToolSearchConfig, ToolVisibility};

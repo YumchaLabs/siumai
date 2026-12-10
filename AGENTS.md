@@ -282,15 +282,16 @@ Other users and agents may edit the same checkout:
 
 ## Testing and validation
 
-Run Cargo commands serially and reuse the workspace `target` directory. Do not run concurrent Cargo
-builds or create alternate target directories without a measured reason.
+Run one Cargo invocation at a time and reuse the workspace `target` directory (using Cargo's
+default multi-core build jobs). Do not run concurrent Cargo builds against the same target directory
+or create alternate target directories without a measured reason.
 
 Start with the smallest meaningful lane:
 
 ```bash
 cargo fmt --all -- --check
-cargo nextest run -p <crate> --all-features --test-threads 1
-cargo clippy -p <crate> --all-targets --all-features -j 1 -- -D warnings
+cargo nextest run -p <crate> --all-features
+cargo clippy -p <crate> --all-targets --all-features -- -D warnings
 ```
 
 Expand validation according to the change:
@@ -302,9 +303,11 @@ Expand validation according to the change:
 - run protocol and provider fixture suites after wire changes;
 - run workspace, MSRV, packaging, or security lanes for repository-wide changes.
 
-Prefer `cargo nextest` for Rust test suites. Use `cargo test` for doctests or harnesses that nextest
-does not support. Do not run live, credentialed, billable, or destructive provider tests without
-explicit user authorization for that external interaction.
+Prefer `cargo nextest` for process-isolated test runs and CI parity. Use `cargo test --lib --tests`
+(or `python3 scripts/test-workspace.py full --runner cargo-test`) for fast in-process parallel
+iteration on Windows, and use `cargo test --doc` for doctests or harnesses that nextest does not
+support. Do not run live, credentialed, billable, or destructive provider tests without explicit
+user authorization for that external interaction.
 
 Use `cargo fmt --all` only when it will not rewrite unrelated work in a dirty shared checkout.
 Otherwise format files in scope and use `cargo fmt --all -- --check` as the workspace gate. Finish

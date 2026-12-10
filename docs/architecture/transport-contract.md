@@ -1,7 +1,7 @@
 # Transport Contract
 
 - Status: Current repository contract
-- Date: 2026-12-06
+- Date: 2026-12-10
 - Owner: `siumai-transport`
 
 ## Purpose
@@ -62,7 +62,7 @@ Callers needing custom TLS roots, mTLS identity, or pool tuning while keeping Si
 security invariants intact should use `ProviderHttpTransportSettings::with_tls_config(HttpClientTlsConfig)`,
 which exposes only safe TLS and connection-pool options so DNS resolution, `.redirect(Policy::none())`,
 `.referer(false)`, `.retry(never())`, and proxy routing remain structurally unbypassable.
-An unmanaged prebuilt `reqwest::Client` via `with_custom_client(...)` cannot be combined with
+An unmanaged prebuilt `reqwest::Client` via `with_trusted_client(TrustedHttpClient::new(...))` cannot be combined with
 `Direct` (`strict_direct()`), `TrustedConnect`, or `with_tls_config(...)`.
 
 ## Provider-Author Transport Assembly
@@ -151,10 +151,10 @@ stream establishment, runtime steps, and structured-output repair. When an absol
 also present, the earlier deadline wins. Zero or platform-unrepresentable durations fail with a
 typed input error before network submission.
 
-The fluent image, speech, transcription, and rerank builders start their timeout on execution.
-This includes lazy model resolution and request preparation, including transcription input
-download. Binding a typed option can resolve a selector locally while building the call so that
-the option is bound to the exact model.
+The fluent language, embedding, image, image-edit, speech, transcription, rerank, and video
+builders start their timeout on execution. Lazy selector resolution and typed provider option
+binding are deferred until execution so building a call with `.with_provider_option(...)` does not
+eagerly read process environment variables.
 
 Every Siumai-owned family implementation and wrapper performs this idempotent resolution. Because
 the family traits are open, a third-party implementation must invoke the public helper at its own
@@ -312,12 +312,13 @@ sensitive access and are captured only within fixed limits.
 MCP applies the same ownership rules at its integration boundary. Streamable HTTP defaults to
 `SystemProxy` and delegates ambient proxy selection to reqwest. The host can select `Direct` to
 ignore ambient proxies, or configure one explicit trusted CONNECT proxy with
-`McpClientConfig::with_http_transport_route(...)`. MCP owns its HTTPS endpoint policy, origin
+`McpHttpConfig::with_route(...)`. MCP owns its HTTPS endpoint policy, origin
 bearer authentication, message limits, session lifecycle, and never-replay behavior. POST,
 GET/SSE, and DELETE/session-close requests all use the selected route. Proxy Basic authentication
 is sent during CONNECT and MCP-origin authentication is sent inside the tunnel. Rotating proxy
-credentials requires rebuilding the configured MCP client. Configure these routes and limits
-through `McpClientConfig`. Provider transport settings and credentials apply to provider requests.
+credentials requires opening a new `McpSession` with updated `McpHttpConfig`. Configure HTTP
+routes and limits through `McpHttpConfig`. Provider transport settings and credentials apply
+only to provider requests.
 
 Streamable HTTP disables automatic redirects, client retries, and rmcp session reinitialization.
 JSON responses and error bodies are byte-bounded before decoding.

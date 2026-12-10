@@ -20,6 +20,7 @@ FAST_PACKAGES = (
     "siumai",
 )
 FLAGSHIP_PACKAGES = (
+    "siumai-compat-core",
     "siumai-protocol-openai",
     "siumai-provider-openai",
     "siumai-protocol-anthropic",
@@ -27,6 +28,8 @@ FLAGSHIP_PACKAGES = (
     "siumai-provider-bedrock",
     "siumai-protocol-gemini",
     "siumai-provider-gemini",
+    "siumai-provider-cohere",
+    "siumai-provider-audio",
     "siumai-providers-compat",
 )
 
@@ -44,7 +47,15 @@ def parse_args() -> argparse.Namespace:
         "--runner",
         choices=("auto", "nextest", "cargo-test"),
         default="auto",
-        help="Rust test runner for fast, flagship, and full (default: auto-detect nextest)",
+        help=(
+            "Rust test runner for fast, flagship, and full "
+            "(default: auto-detect nextest; cargo-test runs --lib --tests in-process in parallel)"
+        ),
+    )
+    parser.add_argument(
+        "--with-doctests",
+        action="store_true",
+        help="also run `cargo test --doc` after the selected unit and integration test suite",
     )
     parser.add_argument(
         "--dry-run",
@@ -75,30 +86,38 @@ def package_test_command(
     runner: str,
     packages: tuple[str, ...],
     *,
-    single_threaded_tests: bool = False,
+    all_features: bool = False,
 ) -> list[str]:
     package_args = [argument for package in packages for argument in ("-p", package)]
+    feature_args = ["--all-features"] if all_features else []
     if runner == "nextest":
         return [
             "cargo",
             "nextest",
             "run",
-            "-j",
-            "1",
             "--no-fail-fast",
+            *feature_args,
             *package_args,
         ]
-    command = [
+    return [
         "cargo",
         "test",
-        "-j",
-        "1",
+        "--lib",
+        "--tests",
         "--no-fail-fast",
+        *feature_args,
         *package_args,
     ]
-    if single_threaded_tests:
-        command.extend(("--", "--test-threads=1"))
-    return command
+
+
+def package_doctest_command(
+    packages: tuple[str, ...],
+    *,
+    all_features: bool = False,
+) -> list[str]:
+    package_args = [argument for package in packages for argument in ("-p", package)]
+    feature_args = ["--all-features"] if all_features else []
+    return ["cargo", "test", "--doc", "--no-fail-fast", *feature_args, *package_args]
 
 
 def workspace_test_command(runner: str) -> list[str]:
@@ -109,8 +128,6 @@ def workspace_test_command(runner: str) -> list[str]:
             "run",
             "--profile",
             "ci",
-            "-j",
-            "1",
             "--workspace",
             "--all-features",
             "--no-fail-fast",
@@ -118,30 +135,32 @@ def workspace_test_command(runner: str) -> list[str]:
     return [
         "cargo",
         "test",
-        "-j",
-        "1",
+        "--lib",
+        "--tests",
         "--workspace",
         "--all-features",
         "--no-fail-fast",
-        "--",
-        "--test-threads=1",
     ]
 
 
 def commands_for(args: argparse.Namespace, runner: str) -> list[list[str]]:
+    include_doctests = getattr(args, "with_doctests", False)
     if args.suite == "fast":
-        return [package_test_command(runner, FAST_PACKAGES)]
+        commands = [package_test_command(runner, FAST_PACKAGES)]
+        if include_doctests:
+            commands.append(package_doctest_command(FAST_PACKAGES))
+        return commands
 
     if args.suite == "flagship":
-        return [
-            package_test_command(
-                runner,
-                FLAGSHIP_PACKAGES,
-                single_threaded_tests=True,
-            )
-        ]
+        commands = [package_test_command(runner, FLAGSHIP_PACKAGES, all_features=True)]
+        if include_doctests:
+            commands.append(package_doctest_command(FLAGSHIP_PACKAGES, all_features=True))
+        return commands
 
-    return [workspace_test_command(runner)]
+    commands = [workspace_test_command(runner)]
+    if include_doctests:
+        commands.append(["cargo", "test", "--doc", "--workspace", "--all-features", "--no-fail-fast"])
+    return commands
 
 
 def facade_example_commands() -> list[list[str]]:
@@ -159,8 +178,6 @@ def facade_example_commands() -> list[list[str]]:
         command = [
             "cargo",
             "check",
-            "-j",
-            "1",
             "-p",
             "siumai",
             "--example",

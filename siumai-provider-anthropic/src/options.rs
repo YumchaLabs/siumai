@@ -3,6 +3,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use siumai_compat_core::anthropic_compatible::MessagesCallOptions;
 use siumai_core::{
     LanguageRequest, Message, MessageRole, ModelFamily, ProviderOptionError, ProviderOptions,
     TypedProviderOptions,
@@ -13,7 +14,6 @@ use siumai_protocol_anthropic::messages::{
     MessagesServiceTierPreference, MessagesTokenCountOptions, OnDemandCompaction, OutputEffort,
     ServerFallbacks, ThinkingConfig, ThinkingDisplay, TokenTaskBudget, is_protected_option_field,
 };
-use siumai_providers_compat::anthropic_compatible::MessagesCallOptions;
 
 use crate::annotations::AnthropicCacheTtl;
 

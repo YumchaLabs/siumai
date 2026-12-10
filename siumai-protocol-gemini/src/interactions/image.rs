@@ -33,12 +33,14 @@ const MAX_MODALITY_BYTES: usize = 64;
 #[non_exhaustive]
 pub enum ImageMimeType {
     Jpeg,
+    Png,
 }
 
 impl ImageMimeType {
     const fn as_wire(self) -> &'static str {
         match self {
             Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
         }
     }
 }
@@ -92,6 +94,7 @@ pub enum ImageSize {
     OneK,
     TwoK,
     FourK,
+    EightK,
 }
 
 impl ImageSize {
@@ -101,8 +104,19 @@ impl ImageSize {
             Self::OneK => "1K",
             Self::TwoK => "2K",
             Self::FourK => "4K",
+            Self::EightK => "8K",
         }
     }
+}
+
+/// Background modes for image models with alpha output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ImageBackground {
+    Auto,
+    Opaque,
+    Transparent,
 }
 
 /// Delivery modes accepted by the stable v1 image response format.
@@ -129,6 +143,7 @@ pub struct ImageResponseFormat {
     aspect_ratio: Option<ImageAspectRatio>,
     image_size: Option<ImageSize>,
     delivery: Option<ImageDelivery>,
+    background: Option<ImageBackground>,
 }
 
 impl ImageResponseFormat {
@@ -138,6 +153,7 @@ impl ImageResponseFormat {
             aspect_ratio: None,
             image_size: None,
             delivery: None,
+            background: None,
         }
     }
 
@@ -158,6 +174,11 @@ impl ImageResponseFormat {
 
     pub const fn with_delivery(mut self, delivery: ImageDelivery) -> Self {
         self.delivery = Some(delivery);
+        self
+    }
+
+    pub const fn with_background(mut self, background: ImageBackground) -> Self {
+        self.background = Some(background);
         self
     }
 
@@ -191,6 +212,14 @@ pub fn encode_image_request(
         ));
     }
 
+    if response_format.background == Some(ImageBackground::Transparent)
+        && response_format.mime_type == Some(ImageMimeType::Jpeg)
+    {
+        return Err(Error::invalid_input(
+            "Gemini transparent image output requires PNG",
+        ));
+    }
+
     serde_json::to_value(ImageInteractionRequestWire {
         model: model.as_str(),
         input: prompt,
@@ -200,6 +229,7 @@ pub fn encode_image_request(
             aspect_ratio: response_format.aspect_ratio.map(ImageAspectRatio::as_wire),
             image_size: response_format.image_size.map(ImageSize::as_wire),
             delivery: response_format.delivery.map(ImageDelivery::as_wire),
+            background: response_format.background,
         },
     })
     .map_err(|source| {
@@ -349,6 +379,8 @@ struct ImageResponseFormatWire<'a> {
     image_size: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<ImageBackground>,
 }
 
 #[derive(Deserialize)]

@@ -20,7 +20,7 @@ use siumai_core::{
     LanguageModelProvider, Model, ModelFamily, ModelId, ModelLookupError, NativeSurfaceKind,
     PlatformId, ProfileError, ProtocolId, Provider, ProviderId, ProviderInstanceId,
     ProviderRegistration, ProviderRegistrationError, ProviderScope, ProviderSupportManifest,
-    ReplayDomain, SupportManifestError,
+    ReplayDomain, SupportManifestError, VideoModelProvider,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin, ProviderHttpTransportSettings,
@@ -148,7 +148,7 @@ impl AlibabaProvider {
     /// on the same origin under `/api/v1`. Set `DASHSCOPE_NATIVE_BASE_URL` to supply an explicit
     /// HTTPS native base for this provider, including when the language endpoint is custom.
     pub fn from_env() -> Result<Self, AlibabaConfigError> {
-        Self::from_env_lookup(crate::internal::env::nonblank)
+        Self::from_env_lookup(siumai_compat_core::env::nonblank)
     }
 
     fn from_env_lookup(
@@ -249,8 +249,7 @@ impl AlibabaProvider {
 
     /// Default registration for configured stable families.
     ///
-    /// Language uses the recommended Responses mode; embedding keeps its native scope.
-    /// A video-only provider has no Registry registration because video remains a provider-owned job.
+    /// Language uses the recommended Responses mode. Embedding and video use their native scopes.
     pub fn registration(&self) -> Option<ProviderRegistration> {
         self.default_registration.clone()
     }
@@ -283,6 +282,11 @@ impl AlibabaProvider {
 
     pub fn embedding_registration(&self) -> Option<ProviderRegistration> {
         self.embedding.as_ref().cloned().map(embedding_registration)
+    }
+
+    /// Acquire a portable Wan video model for the configured video endpoint.
+    pub fn video_model(&self, model: ModelId) -> Result<AlibabaVideoModel, ModelLookupError> {
+        VideoModelProvider::video_model(self, model)
     }
 
     fn create_embedding_model(
@@ -323,6 +327,17 @@ impl EmbeddingModelProvider for AlibabaProvider {
 
     fn embedding_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         self.create_embedding_model(model)
+    }
+}
+
+impl VideoModelProvider for AlibabaProvider {
+    type Model = AlibabaVideoModel;
+
+    fn video_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        self.video
+            .as_ref()
+            .map(|runtime| AlibabaVideoModel::new(runtime.clone(), model))
+            .ok_or_else(|| self.unsupported_family(ModelFamily::Video))
     }
 }
 
@@ -669,6 +684,7 @@ impl AlibabaProviderBuilder {
                 }
                 Ok::<_, AlibabaConfigError>((
                     Arc::new(AlibabaVideoRuntime {
+                        instance_id: instance_id.clone(),
                         scope,
                         transport,
                         downloader: downloader.build()?,
@@ -718,6 +734,17 @@ impl AlibabaProviderBuilder {
             (Some(language), Some(embedding)) => Some(language.merge(embedding)?),
             (Some(registration), None) | (None, Some(registration)) => Some(registration),
             (None, None) => None,
+        };
+        let default_registration = if let Some(runtime) = video.clone() {
+            let scope = runtime.scope.clone();
+            let factory: siumai_core::ModelFactory<dyn siumai_core::VideoModel> =
+                Arc::new(move |model| Ok(Arc::new(AlibabaVideoModel::new(runtime.clone(), model))));
+            Some(match default_registration {
+                Some(registration) => registration.bind_video(scope, factory)?,
+                None => ProviderRegistration::from_video(scope, factory),
+            })
+        } else {
+            default_registration
         };
         Ok(AlibabaProvider {
             language,
@@ -1025,7 +1052,7 @@ mod tests {
                 format!("{origin}/api/v1")
             );
             assert!(matches!(embedding.policy(), EndpointPolicy::Official(_)));
-            let configured_language = provider.language.as_ref().unwrap().profile().endpoint();
+            let configured_language = provider.language.as_ref().unwrap().transport().endpoint();
             assert_eq!(configured_language.expose_base_url().as_str(), language);
         }
     }

@@ -1,7 +1,7 @@
 # Amazon Bedrock Runtime
 
-Enable `aws-bedrock` in the facade for `bedrock`, `bedrock_embedding`, `bedrock_image`, and
-`bedrock_rerank`.
+Enable `aws-bedrock` in the facade for `bedrock`, `bedrock::embedding`, `bedrock::image`,
+`bedrock::image_edit`, and `bedrock::rerank`.
 Use `Siumai::builder().aws_bedrock()` or `siumai::providers::aws_bedrock::BedrockProvider`
 for explicit configuration. The provider ID is `amazon-bedrock` on platform `aws`. Building
 a provider and binding model handles are network-free. Choose the region and model ID or
@@ -34,6 +34,7 @@ and response mapping, EventStream framing, and Rerank page boundaries.
 | Language | `bedrock-converse` / `converse` | `Converse` for buffered output and `ConverseStream` for streaming. `BedrockCachePoint` annotates a message, content block, or tool with a cache checkpoint and `BedrockCacheTtl` exposes 5-minute and 1-hour TTLs. | 2026-12-06 | [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), [prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html) |
 | Embedding | `bedrock-invoke` / `invoke` | Text embeddings via `InvokeModel`. Titan Text Embeddings v1/v2 take one text per call. Cohere Embed v3/v4 accept batches of text. | 2026-12-06 | [Model parameters](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html), [Titan Text Embeddings](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html), [Cohere Embed v3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html), [Cohere Embed v4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html) |
 | Image | `bedrock-invoke` / `invoke` | Historical `TEXT_IMAGE` codec with PNG output and `BedrockImageOptions`. Live use requires a deployment that accepts this request shape. | 2026-12-06 | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html), [Titan Image request format](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-image.html) |
+| Image Edit | `bedrock-invoke` / `invoke` | Inpainting and outpainting via `InvokeModel` (`bedrock::image_edit`). | 2026-12-07 | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html) |
 | Rerank | `bedrock-agent-runtime-rerank` / `rerank` | `POST /rerank` on the regional `bedrock-agent-runtime` endpoint. Ranks inline text candidates against a text query. | 2026-12-07 | [Rerank API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html), [Rerank models](https://docs.aws.amazon.com/bedrock/latest/userguide/rerank-supported.html) |
 
 ## Claude and Nova on Converse

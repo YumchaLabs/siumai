@@ -18,7 +18,7 @@ use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{
     EmbeddingModelProvider, Error, ErrorContext, ImageModelProvider, LanguageModelProvider,
     ModelFamily, ModelId, ModelLookupError, Provider, ProviderId, ProviderRegistration,
-    ProviderScope, SpeechModelProvider, TranscriptionModelProvider,
+    ProviderScope, SpeechModelProvider, StructuredOutputSchemaRules, TranscriptionModelProvider,
 };
 use siumai_protocol_openai::{
     chat_completions::ChatCompletionsDialect, embedding as embedding_wire, image, speech,
@@ -30,12 +30,12 @@ use siumai_transport::{
 };
 use url::Url;
 
-use crate::internal::configured::language_registration;
 use crate::openai_compatible::{instance_profile, instance_replay_domain};
 use crate::{
     OpenAiCompatibleApiMode, OpenAiCompatibleConfigError, OpenAiCompatibleLanguageModel,
     OpenAiCompatibleProfile, OpenAiCompatibleProvider,
 };
+use siumai_compat_core::configured::language_registration;
 
 use super::{PresetConfigError, native::family_scope, optional_env};
 
@@ -325,7 +325,7 @@ impl AzureOpenAiProviderBuilder {
             .api_key
             .ok_or(PresetConfigError::MissingSetting(ENV_API_KEY))?;
         let key = key.expose_secret();
-        if key.trim().is_empty() || key.len() > crate::internal::auth::MAX_CREDENTIAL_BYTES {
+        if key.trim().is_empty() || key.len() > siumai_compat_core::auth::MAX_CREDENTIAL_BYTES {
             return Err(PresetConfigError::InvalidAzureApiKey);
         }
         let key = HeaderValue::from_str(key).map_err(|_| PresetConfigError::InvalidAzureApiKey)?;
@@ -347,7 +347,8 @@ impl AzureOpenAiProviderBuilder {
                 ChatCompletionsDialect::generic(),
             )?
         }
-        .with_tool_suppression(true);
+        .with_tool_suppression(true)
+        .with_structured_output_schema_rules(StructuredOutputSchemaRules::strict_object());
         let base = profile.recommended_scope();
         let embedding_scope = family_scope(
             base,

@@ -1,23 +1,18 @@
 use std::convert::Infallible;
 
-use axum::body::Body;
-use axum::response::sse::{Event, KeepAlive};
-use axum::response::{IntoResponse, Response, Sse};
+use axum::body::{Body, Bytes};
+use axum::response::Response;
 use futures::{Stream, StreamExt};
 use siumai_core::LanguageStream;
 use siumai_runtime::{RunEvent, RunStream};
 
-use crate::{GatewayEvent, GatewayPolicy, GatewayProjectionError, ServerTrustContext};
+use crate::json::bounded_sse_frame;
+use crate::{
+    GatewayEvent, GatewayPolicy, GatewayProjectionError, JsonEncodingError, ServerTrustContext,
+};
 
 use super::response::apply_gateway_headers;
 
-#[cfg(any(
-    feature = "anthropic-sse",
-    feature = "gemini-sse",
-    feature = "openai-responses-sse",
-    feature = "openai-sse",
-    feature = "ui-stream"
-))]
 pub(crate) fn data_sse_response(body: Body) -> Response {
     use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 
@@ -70,23 +65,32 @@ pub fn language_sse_with_policy(stream: LanguageStream, policy: GatewayPolicy) -
 }
 
 /// Project a canonical trusted tool-run stream with the default server policy.
-pub fn run_sse(stream: RunStream, trust: ServerTrustContext) -> Response<Body> {
+pub fn run_sse<T: Send + 'static>(
+    stream: RunStream<T>,
+    trust: ServerTrustContext,
+) -> Response<Body> {
     run_sse_with_policy(stream, trust, GatewayPolicy::default())
 }
 
 /// Project a canonical trusted tool-run stream with an explicit server policy.
-pub fn run_sse_with_policy(
-    stream: RunStream,
+pub fn run_sse_with_policy<T: Send + 'static>(
+    stream: RunStream<T>,
     trust: ServerTrustContext,
     policy: GatewayPolicy,
 ) -> Response<Body> {
     let route = trust.route().clone();
-    sse_response(stream, Some(trust), policy, move |event, policy| {
-        if let RunEvent::Started { target } = &event
-            && target
-                .route()
-                .is_some_and(|target_route| target_route != &route)
-        {
+    sse_response(stream, Some(trust), policy, move |item, policy| {
+        let event = match item {
+            Ok(event) => event,
+            Err(error) => return Ok(GatewayEvent::from_run_error(&error)),
+        };
+        let event_route = match &event {
+            RunEvent::Started { route, .. } | RunEvent::StepStarted { route, .. } => route.as_ref(),
+            RunEvent::ModelTransition { transition } => transition.route.as_ref(),
+            RunEvent::StepFinished { record } => record.executed_route(),
+            _ => None,
+        };
+        if event_route.is_some_and(|event_route| event_route != &route) {
             return Err(GatewayProjectionError::TrustRouteMismatch);
         }
         GatewayEvent::from_run(event, policy)
@@ -146,10 +150,13 @@ where
             let event = match project(item, &projection_policy) {
                 Ok(event) => event,
                 Err(error) => {
-                    yield Ok::<_, Infallible>(fallback_event(
-                        GatewayEvent::projection_failed(&error),
-                        limit,
-                    ));
+                    let error = match error {
+                        GatewayProjectionError::ResponseLimit(_) => GatewayEvent::stream_failed(
+                            "sse_event_too_large", "server projection failed",
+                        ),
+                        error => GatewayEvent::projection_failed(&error),
+                    };
+                    yield Ok::<_, Infallible>(fallback_event(error, limit));
                     break;
                 }
             };
@@ -167,31 +174,107 @@ where
         }
     };
 
-    let sse = Sse::new(downstream);
-    let mut response = match policy.stream().keep_alive_interval() {
-        Some(interval) => sse
-            .keep_alive(KeepAlive::new().interval(interval).text("keep-alive"))
-            .into_response(),
-        None => sse.into_response(),
+    let body = match policy.stream().keep_alive_interval() {
+        Some(interval) => Body::from_stream(async_stream::stream! {
+            futures::pin_mut!(downstream);
+            loop {
+                tokio::select! {
+                    biased;
+                    item = downstream.next() => match item {
+                        Some(frame) => yield frame,
+                        None => break,
+                    },
+                    _ = tokio::time::sleep(interval) => {
+                        yield Ok(Bytes::from_static(b": keep-alive\n\n"));
+                    }
+                }
+            }
+        }),
+        None => Body::from_stream(downstream),
     };
+    let mut response = data_sse_response(body);
     apply_gateway_headers(&mut response, trust.as_ref(), &policy);
     response
 }
 
-fn encode_event(event: GatewayEvent, limit: usize) -> Result<Event, &'static str> {
-    let kind = event.kind();
-    match serde_json::to_string(&event) {
-        Ok(data) if data.len() <= limit => Ok(Event::default().event(kind).data(data)),
-        Ok(_) => Err("sse_event_too_large"),
-        Err(_) => Err("projection_serialization_failed"),
-    }
+fn encode_event(event: GatewayEvent, limit: usize) -> Result<Bytes, &'static str> {
+    bounded_sse_frame(Some(event.kind()), &event, limit)
+        .map(Bytes::from)
+        .map_err(|error| match error {
+            JsonEncodingError::LimitExceeded { .. } | JsonEncodingError::NestingLimit => {
+                "sse_event_too_large"
+            }
+            JsonEncodingError::Serialization(_) => "projection_serialization_failed",
+        })
 }
 
-fn fallback_event(event: GatewayEvent, limit: usize) -> Event {
-    match encode_event(event, limit) {
-        Ok(event) => event,
-        Err(_) => Event::default().event("server.projection.failed").data(
-            r#"{"type":"server.projection.failed","data":{"error":{"code":"projection_failed","message":"server projection failed"}}}"#,
-        ),
+fn fallback_event(event: GatewayEvent, limit: usize) -> Bytes {
+    // The fixed fallback is smaller than the minimum configurable frame size.
+    encode_event(event, limit).unwrap_or_else(|_| Bytes::from_static(concat!(
+        "event: server.projection.failed\ndata: ",
+        r#"{"type":"server.projection.failed","data":{"error":{"code":"projection_failed","message":"server projection failed"}}}"#,
+        "\n\n",
+    ).as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use siumai_core::stream::established_stream;
+    use siumai_core::{
+        CallOptions, Citation, LanguageStreamEvent, StreamTerminal, Usage, UsageUpdate,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn default_language_sse_omits_provider_details_and_cancellation_reason() {
+        let cancellation = CallOptions::default().cancellation().clone();
+        let stream = established_stream(cancellation, |_| {
+            futures::stream::iter([
+                Ok(LanguageStreamEvent::Usage(UsageUpdate::delta(
+                    Usage::default()
+                        .with_output_tokens(3_u64)
+                        .with_provider_value("details", "private-usage"),
+                ))),
+                Ok(LanguageStreamEvent::Citation(Citation {
+                    source_id: "source-1".into(),
+                    title: None,
+                    url: None,
+                    start: None,
+                    end: None,
+                    provider: [("details".into(), json!("private-citation"))].into(),
+                })),
+                Ok(LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                    reason: "private-cancellation".into(),
+                    partial: None,
+                })),
+            ])
+        });
+        let bytes = language_sse(stream)
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        let events: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+
+        assert!(!body.contains("private-"));
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "model.usage");
+        assert_eq!(events[0]["data"]["usage"]["kind"], "Delta");
+        assert_eq!(events[0]["data"]["usage"]["usage"]["output_tokens"], 3);
+        assert_eq!(events[0]["losses"][0]["code"], "provider_usage_omitted");
+        assert_eq!(events[1]["type"], "model.citation");
+        assert_eq!(events[1]["data"]["citation"]["source_id"], "source-1");
+        assert_eq!(events[1]["losses"][0]["code"], "provider_citation_omitted");
+        assert_eq!(events[2]["type"], "model.cancelled");
+        assert_eq!(events[2]["data"]["reason"], "model generation cancelled");
     }
 }

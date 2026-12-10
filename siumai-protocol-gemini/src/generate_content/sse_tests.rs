@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 
 use siumai_core::{
-    ApiModeId, LanguageStreamDecoder, PlatformId, ProtocolId, ProviderId, ProviderProvenance,
-    ProviderScope, ReplayDomain, ReplayDomainId,
+    ApiModeId, LanguageRequest, LanguageStreamDecoder, Message, PlatformId, ProtocolId, ProviderId,
+    ProviderProvenance, ProviderScope, ReplayDomain, ReplayDomainId,
 };
 
 use super::*;
-use crate::generate_content::{GenerateContentStreamDecoder, decode_language_response};
+use crate::generate_content::{
+    GenerateContentLanguageConfig, GenerateContentStreamDecoder, decode_language_response,
+    encode_language_request,
+};
 
 const MODEL: &str = "gemini-gateway";
 
@@ -78,6 +81,25 @@ fn terminal(response: LanguageResponse) -> LanguageStreamEvent {
     LanguageStreamEvent::Terminal(StreamTerminal::Completed {
         response: Box::new(response),
     })
+}
+
+fn candidate_parts(response_id: &str, parts: Value) -> Value {
+    json!({"modelVersion": MODEL, "responseId": response_id, "candidates": [{
+        "index": 0, "content": {"role": "model", "parts": parts}, "finishReason": "STOP"
+    }]})
+}
+
+fn replayed_parts(response: &LanguageResponse) -> Value {
+    let history = response.project_assistant_history().into_message().unwrap();
+    let request = LanguageRequest::new(vec![history, Message::user("continue")]);
+    encode_language_request(
+        &request,
+        &ModelId::new(MODEL).unwrap(),
+        &scope(),
+        &GenerateContentLanguageConfig::default(),
+    )
+    .unwrap()["contents"][0]["parts"]
+        .clone()
 }
 
 fn response(
@@ -253,6 +275,115 @@ fn native_parts_keep_signatures_without_duplicating_portable_siblings() {
 }
 
 #[test]
+fn live_signed_text_and_thought_keep_metadata_at_the_original_position() {
+    let parts = json!([
+        {"text":"repeat"},
+        {"text":"repeat","thoughtSignature":"text-sig","partMetadata":{"source":"text"},"extra":"keep"},
+        {"text":"analysis","thought":true},
+        {"text":"analysis","thought":true,"thoughtSignature":"thought-sig"}
+    ]);
+    let wire = candidate_parts("signed-text", parts.clone());
+    let mut decoder = GenerateContentStreamDecoder::new(scope(), ModelId::new(MODEL).unwrap());
+    let mut events = decoder.decode(&wire.to_string()).unwrap();
+    events.extend(decoder.finish().unwrap());
+    let frames = encode_all(&events);
+    let forwarded: Vec<Value> = frames
+        .iter()
+        .take(4)
+        .map(|frame| {
+            let value: Value = serde_json::from_str(frame_data(frame)).unwrap();
+            value["candidates"][0]["content"]["parts"][0].clone()
+        })
+        .collect();
+    assert_eq!(Value::Array(forwarded), parts);
+    let (_, streamed) = decode_sse(&frames);
+    assert_eq!(streamed, decode_json(&wire));
+    assert_eq!(replayed_parts(&streamed), parts);
+}
+
+#[test]
+fn terminal_only_signatures_follow_already_emitted_text_without_duplication() {
+    for delta in ["answer", "ans"] {
+        let signed = json!({"text":"answer","thoughtSignature":"late-sig","partMetadata":{"source":"terminal"}});
+        let canonical = decode_json(&candidate_parts("late-signed-text", json!([signed])));
+        let frames = encode_all(&[text_delta(delta), terminal(canonical)]);
+        assert_eq!(frames.len(), 3);
+        let mut trailing = signed;
+        trailing["text"] = json!(&"answer"[delta.len()..]);
+        let expected = json!([{"text":delta}, trailing]);
+        let (_, streamed) = decode_sse(&frames);
+        assert_eq!(streamed.output_text().as_deref(), Some("answer"));
+        assert_eq!(replayed_parts(&streamed), expected);
+        assert_eq!(
+            encode_generate_content_response(&streamed, MODEL).unwrap()["candidates"][0]["content"]
+                ["parts"],
+            expected
+        );
+    }
+}
+
+#[test]
+fn replay_pairs_signed_parts_with_the_adjacent_repeated_sibling() {
+    for thought in [false, true] {
+        let mut unsigned = json!({"text":"repeat"});
+        let mut separator = json!({"text":"separator"});
+        let mut signed = json!({"text":"repeat","thoughtSignature":"repeat-sig"});
+        if thought {
+            unsigned["thought"] = json!(true);
+            signed["thought"] = json!(true);
+        } else {
+            separator["thought"] = json!(true);
+        }
+        let expected = json!([unsigned, separator, signed]);
+        let response = decode_json(&candidate_parts("repeated-text", expected.clone()));
+        assert_eq!(replayed_parts(&response), expected);
+    }
+}
+
+#[test]
+fn large_adjacent_wire_text_remains_one_canonical_part_and_round_trips() {
+    for thought in [false, true] {
+        let first = "x".repeat(600 * 1024);
+        let second = "é".repeat(300 * 1024);
+        let parts = [text_part(&first, thought), text_part(&second, thought)];
+        let canonical = decode_json(&candidate_parts("large-text", json!(parts)));
+        let mut decoder = GenerateContentStreamDecoder::new(scope(), ModelId::new(MODEL).unwrap());
+        let mut events = decoder
+            .decode(
+                &json!({
+                    "responseId": "large-text", "modelVersion": MODEL,
+                    "candidates": [{"content": {"parts": [parts[0]]}}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        events.extend(
+            decoder
+                .decode(&candidate_parts("large-text", json!([parts[1]])).to_string())
+                .unwrap(),
+        );
+        events.extend(decoder.finish().unwrap());
+        let Some(StreamTerminal::Completed { response }) =
+            events.last().and_then(LanguageStreamEvent::terminal)
+        else {
+            panic!("expected a completed response");
+        };
+        assert_eq!(response.as_ref(), &canonical);
+        assert_eq!(canonical.content().len(), 1);
+        let wire = encode_generate_content_response(&canonical, MODEL).unwrap();
+        assert_eq!(
+            wire["candidates"][0]["content"]["parts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(decode_json(&wire), canonical);
+        assert_eq!(decode_sse(&encode_all(&events)).1, canonical);
+    }
+}
+
+#[test]
 fn live_gemini_tool_call_keeps_its_terminal_thought_signature() {
     let mut decoder = GenerateContentStreamDecoder::new(scope(), ModelId::new(MODEL).unwrap());
     let mut encoder = GenerateContentSseEncoder::new(MODEL).unwrap();
@@ -310,6 +441,34 @@ fn live_gemini_tool_call_keeps_its_terminal_thought_signature() {
             .count(),
         1
     );
+}
+
+#[test]
+fn live_text_after_a_tool_call_waits_for_its_native_companion() {
+    let parts = json!([
+        {"text":"before"},
+        {"functionCall":{"id":"call-between","name":"lookup","args":{}},"thoughtSignature":"tool-sig"},
+        {"text":"after"}
+    ]);
+    let wire = candidate_parts("ordered-tool", parts.clone());
+    let mut decoder = GenerateContentStreamDecoder::new(scope(), ModelId::new(MODEL).unwrap());
+    let mut encoder = GenerateContentSseEncoder::new(MODEL).unwrap();
+    let mut frames: Vec<_> = decoder
+        .decode(&wire.to_string())
+        .unwrap()
+        .iter()
+        .flat_map(|event| encoder.encode(event).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 1);
+    assert!(frame_data(&frames[0]).contains("before"));
+    frames.extend(
+        decoder
+            .finish()
+            .unwrap()
+            .iter()
+            .flat_map(|event| encoder.encode(event).unwrap()),
+    );
+    assert_eq!(decode_sse(&frames).1, decode_json(&wire));
 }
 
 #[test]
@@ -465,6 +624,59 @@ fn omits_candidate_tokens_when_only_total_output_and_reasoning_are_known() {
     );
     let wire = encode_generate_content_response(&response, MODEL).unwrap();
     assert_eq!(wire["usageMetadata"], json!({"thoughtsTokenCount": 2}));
+}
+
+#[test]
+fn multimodal_usage_round_trips_through_json_and_sse() {
+    let mut wire = candidate_parts("multimodal-usage", json!([]));
+    wire["usageMetadata"] = json!({
+        "promptTokenCount": 8,
+        "promptTokensDetails": [{"modality":"AUDIO","tokenCount":3}],
+        "candidatesTokenCount": 11,
+        "candidatesTokensDetails": [
+            {"modality":"AUDIO","tokenCount":5},
+            {"modality":"IMAGE","tokenCount":2},
+            {"modality":"TEXT","tokenCount":4}
+        ],
+        "thoughtsTokenCount": 2
+    });
+    let canonical = decode_json(&wire);
+    let usage = canonical.usage();
+    assert_eq!(usage.output_tokens_opt(), Some(11));
+    assert_eq!(usage.text_output_tokens().value(), Some(4));
+    assert_eq!(usage.audio_output_tokens.value(), Some(5));
+    assert_eq!(usage.audio_input_tokens.value(), Some(3));
+    assert_eq!(
+        decode_json(&encode_generate_content_response(&canonical, MODEL).unwrap()).usage(),
+        usage
+    );
+
+    let mut decoder = GenerateContentStreamDecoder::new(scope(), ModelId::new(MODEL).unwrap());
+    let events = decoder.decode(&wire.to_string()).unwrap();
+    assert!(events.iter().any(
+        |event| matches!(event, LanguageStreamEvent::Usage(update) if update.usage() == usage)
+    ));
+    let frames = encode_all(&[
+        LanguageStreamEvent::Usage(UsageUpdate::snapshot(usage.clone())),
+        terminal(response(
+            LanguageCompletionReason::Stop,
+            vec![],
+            Usage::default(),
+        )),
+    ]);
+    assert_eq!(decode_sse(&frames).1.usage(), usage);
+
+    let audio = Usage::default()
+        .with_output_tokens(5)
+        .with_audio_output_tokens(5);
+    let frames = encode_all(&[terminal(response(
+        LanguageCompletionReason::Stop,
+        vec![],
+        audio,
+    ))]);
+    let streamed = decode_sse(&frames).1;
+    assert_eq!(streamed.usage().text_output_tokens().value(), None);
+    assert_eq!(streamed.usage().audio_output_tokens.value(), Some(5));
 }
 
 #[test]

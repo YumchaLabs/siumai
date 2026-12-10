@@ -84,9 +84,7 @@ impl_model_sources!(
     TranscriptionModelSource,
     resolve_transcription_model,
     TranscriptionSelector,
-    TranscriptionModel,
-    TranscriptionClient,
-    MockTranscriptionModel
+    TranscriptionModel
 );
 
 pub(crate) mod fluent {

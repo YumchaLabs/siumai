@@ -1,5 +1,7 @@
 //! OpenAI Realtime Translation wire codec and close-state machine.
 
+use std::fmt;
+
 use bytes::Bytes;
 use serde_json::Value;
 
@@ -14,7 +16,7 @@ use super::{
 };
 
 /// A client event accepted by the OpenAI Realtime Translation endpoint.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum OpenAiTranslationClientEvent {
     SessionUpdate {
@@ -27,6 +29,21 @@ pub enum OpenAiTranslationClientEvent {
     },
     /// Flushes pending input and requests the server's terminal `session.closed`.
     SessionClose { event_id: Option<String> },
+}
+
+impl fmt::Debug for OpenAiTranslationClientEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("OpenAiTranslationClientEvent");
+        debug.field("type", &self.event_type());
+        let event_id = match self {
+            Self::InputAudioBufferAppend { event_id, audio } => {
+                debug.field("audio_bytes", &audio.len());
+                event_id
+            }
+            Self::SessionUpdate { event_id, .. } | Self::SessionClose { event_id } => event_id,
+        };
+        debug.field("event_id", event_id).finish_non_exhaustive()
+    }
 }
 
 impl OpenAiTranslationClientEvent {
@@ -65,7 +82,7 @@ impl TranslationSessionState {
 }
 
 /// Decoded audio from a `session.output_audio.delta` event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TranslationAudioDeltaEvent {
     pub event_id: Option<String>,
     pub audio: Bytes,
@@ -75,8 +92,18 @@ pub struct TranslationAudioDeltaEvent {
     pub elapsed_ms: Option<u64>,
 }
 
+impl fmt::Debug for TranslationAudioDeltaEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TranslationAudioDeltaEvent")
+            .field("event_id", &self.event_id)
+            .field("audio_bytes", &self.audio.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A typed server event from the OpenAI Realtime Translation endpoint.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum OpenAiTranslationServerEvent {
     SessionCreated {
@@ -105,6 +132,36 @@ pub enum OpenAiTranslationServerEvent {
     OutputAudioDelta(TranslationAudioDeltaEvent),
     Error(OpenAiRealtimeServerError),
     Unknown(UnknownRealtimeEvent),
+}
+
+impl fmt::Debug for OpenAiTranslationServerEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (variant, event_id, transcript_bytes) = match self {
+            Self::SessionCreated { event_id, .. } => ("SessionCreated", event_id, None),
+            Self::SessionUpdated { event_id, .. } => ("SessionUpdated", event_id, None),
+            Self::SessionClosed { event_id, .. } => ("SessionClosed", event_id, None),
+            Self::InputTranscriptDelta {
+                event_id, delta, ..
+            } => ("InputTranscriptDelta", event_id, Some(delta.len())),
+            Self::OutputTranscriptDelta {
+                event_id, delta, ..
+            } => ("OutputTranscriptDelta", event_id, Some(delta.len())),
+            Self::OutputAudioDelta(event) => {
+                return formatter
+                    .debug_tuple("OutputAudioDelta")
+                    .field(event)
+                    .finish();
+            }
+            Self::Error(error) => return formatter.debug_tuple("Error").field(error).finish(),
+            Self::Unknown(event) => return formatter.debug_tuple("Unknown").field(event).finish(),
+        };
+        let mut debug = formatter.debug_struct(variant);
+        debug.field("event_id", event_id);
+        if let Some(bytes) = transcript_bytes {
+            debug.field("transcript_bytes", &bytes);
+        }
+        debug.finish_non_exhaustive()
+    }
 }
 
 impl OpenAiTranslationServerEvent {
@@ -334,6 +391,38 @@ mod tests {
                     .into(),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn translation_debug_redacts_session_audio_and_transcripts() {
+        const PRIVATE: &str = "private-translation-payload";
+        let mut codec = OpenAiTranslationCodec::default();
+        let audio = Bytes::from_static(PRIVATE.as_bytes());
+        let input = OpenAiTranslationClientEvent::InputAudioBufferAppend {
+            event_id: None,
+            audio: audio.clone(),
+        };
+        let session = OpenAiTranslationClientEvent::SessionUpdate {
+            event_id: None,
+            session: json!({"instructions":PRIVATE}),
+        };
+        for event in [input, session] {
+            let debug = format!("{event:?}");
+            assert!(debug.contains(event.event_type()));
+            assert!(!debug.contains(PRIVATE), "{debug}");
+        }
+        for frame in [
+            json!({"type":"session.created", "session":{"instructions":PRIVATE}}),
+            json!({"type":"session.input_transcript.delta", "delta":PRIVATE}),
+            json!({"type":"session.output_transcript.delta", "delta":PRIVATE}),
+            json!({"type":"session.output_audio.delta", "delta":encode_audio(&audio)}),
+        ] {
+            let frame = frame.to_string();
+            let decoded = codec.decode(frame.as_str().into()).unwrap();
+            let debug = format!("{decoded:?}");
+            assert!(debug.contains(decoded.event_type().unwrap()));
+            assert!(!debug.contains(PRIVATE), "{debug}");
+        }
     }
 
     #[test]

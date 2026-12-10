@@ -1,8 +1,9 @@
 //! Owned WebSocket connection policy and bounded provider sessions.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -11,9 +12,12 @@ use futures_util::{SinkExt, StreamExt};
 use http::Method;
 use http::header::HeaderMap;
 use reqwest::Url;
-use siumai_core::{CallOptions, Cancellation, Error, ErrorKind, ResponseDiagnostics};
+use siumai_core::{
+    CallOptions, Cancellation, Error, ErrorKind, ResponseDiagnostics, SensitiveResponse,
+};
+use thiserror::Error;
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
@@ -258,6 +262,7 @@ impl WebSocketTransport {
         headers: RequestHeaders,
         options: CallOptions,
     ) -> Result<WebSocketConnection, Error> {
+        let options = options.resolve_deadline().map_err(Error::from)?;
         headers
             .validate(&self.inner.limits)
             .map_err(websocket_request_error)?;
@@ -355,22 +360,22 @@ impl WebSocketTransport {
         })?;
 
         let (sender, receiver) = stream.split();
+        let permits = Arc::new(permits);
         let state = Arc::new(WebSocketSessionState {
             cancellation,
             deadline: session_deadline,
             io_timeout: self.inner.io_timeout,
-            permits: Mutex::new(Some(permits)),
+            sink: AsyncMutex::new(Some((sender, Arc::clone(&permits)))),
+            stream: AsyncMutex::new(Some((receiver, permits))),
             terminated: AtomicBool::new(false),
         });
 
         Ok(WebSocketConnection {
             sender: Some(WebSocketSender {
-                sink: Some(sender),
                 state: state.clone(),
                 maximum_outgoing_bytes: self.inner.limits.max_frame_bytes,
             }),
             receiver: Some(WebSocketReceiver {
-                stream: Some(receiver),
                 framer: WebSocketFramer::new(&self.inner.limits),
                 state,
             }),
@@ -504,7 +509,6 @@ impl fmt::Debug for WebSocketConnection {
 
 /// Concurrent sending half of a bounded WebSocket session.
 pub struct WebSocketSender {
-    sink: Option<RawWebSocketSink>,
     state: Arc<WebSocketSessionState>,
     maximum_outgoing_bytes: usize,
 }
@@ -512,13 +516,13 @@ pub struct WebSocketSender {
 impl WebSocketSender {
     pub async fn send(&mut self, frame: WebSocketFrame) -> Result<(), Error> {
         if !self.state.is_open() {
-            self.sink = None;
+            self.state.drop_sink().await;
             return Err(websocket_closed_error());
         }
         let closes_session = matches!(frame, WebSocketFrame::Close { .. });
         let message = encode_frame(frame);
         if message.len() > self.maximum_outgoing_bytes {
-            self.terminate();
+            self.terminate().await;
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "outgoing WebSocket message exceeds the configured frame limit",
@@ -526,7 +530,13 @@ impl WebSocketSender {
         }
         let cancellation = self.state.cancellation.clone();
         let deadline = self.state.io_deadline();
-        let Some(sink) = self.sink.as_mut() else {
+        let mut guard = self.state.sink.lock().await;
+        if !self.state.is_open() {
+            guard.take();
+            return Err(websocket_closed_error());
+        }
+        let Some((sink, _)) = guard.as_mut() else {
+            drop(guard);
             self.state.terminate();
             return Err(websocket_closed_error());
         };
@@ -534,16 +544,22 @@ impl WebSocketSender {
         match result {
             Ok(Ok(())) => {
                 if closes_session {
-                    self.terminate();
+                    guard.take();
+                    drop(guard);
+                    self.state.terminate();
                 }
                 Ok(())
             }
             Ok(Err(error)) => {
-                self.terminate();
+                guard.take();
+                drop(guard);
+                self.state.terminate();
                 Err(websocket_io_error(error))
             }
             Err(error) => {
-                self.terminate();
+                guard.take();
+                drop(guard);
+                self.state.terminate();
                 Err(error)
             }
         }
@@ -551,16 +567,21 @@ impl WebSocketSender {
 
     pub async fn close(&mut self) -> Result<(), Error> {
         if !self.state.is_open() {
-            self.sink = None;
+            self.state.drop_sink().await;
             return Ok(());
         }
         let cancellation = self.state.cancellation.clone();
         let deadline = self.state.io_deadline();
-        let Some(mut sink) = self.sink.take() else {
+        let taken = {
+            let mut guard = self.state.sink.lock().await;
+            guard.take()
+        };
+        let Some((mut sink, _permit)) = taken else {
             self.state.terminate();
             return Ok(());
         };
         let result = run_controlled(sink.close(), &cancellation, deadline).await;
+        drop((sink, _permit));
         self.state.terminate();
         match result {
             Ok(Ok(())) => Ok(()),
@@ -569,8 +590,8 @@ impl WebSocketSender {
         }
     }
 
-    fn terminate(&mut self) {
-        self.sink = None;
+    async fn terminate(&mut self) {
+        self.state.drop_sink().await;
         self.state.terminate();
     }
 }
@@ -587,13 +608,12 @@ impl fmt::Debug for WebSocketSender {
 
 impl Drop for WebSocketSender {
     fn drop(&mut self) {
-        self.terminate();
+        self.state.terminate();
     }
 }
 
 /// Concurrent receiving half of a bounded WebSocket session.
 pub struct WebSocketReceiver {
-    stream: Option<RawWebSocketStream>,
     framer: WebSocketFramer,
     state: Arc<WebSocketSessionState>,
 }
@@ -601,19 +621,27 @@ pub struct WebSocketReceiver {
 impl WebSocketReceiver {
     pub async fn next(&mut self) -> Result<Option<WebSocketFrame>, Error> {
         if !self.state.is_open() {
-            self.stream = None;
+            self.state.drop_stream().await;
             return Ok(None);
         }
         let cancellation = self.state.cancellation.clone();
         let deadline = self.state.io_deadline();
-        let Some(stream) = self.stream.as_mut() else {
+        let mut guard = self.state.stream.lock().await;
+        if !self.state.is_open() {
+            guard.take();
+            return Ok(None);
+        }
+        let Some((stream, _)) = guard.as_mut() else {
+            drop(guard);
             self.state.terminate();
             return Ok(None);
         };
         let message = match run_controlled(stream.next(), &cancellation, deadline).await {
             Ok(message) => message,
             Err(error) => {
-                self.terminate();
+                guard.take();
+                drop(guard);
+                self.state.terminate();
                 return Err(error);
             }
         };
@@ -622,7 +650,9 @@ impl WebSocketReceiver {
                 let frame = match self.framer.decode(message) {
                     Ok(frame) => frame,
                     Err(error) => {
-                        self.terminate();
+                        guard.take();
+                        drop(guard);
+                        self.state.terminate();
                         return Err(Error::new(
                             ErrorKind::ResponseLimit,
                             "incoming WebSocket message exceeded a transport limit",
@@ -631,24 +661,25 @@ impl WebSocketReceiver {
                     }
                 };
                 if matches!(frame, WebSocketFrame::Close { .. }) {
-                    self.terminate();
+                    guard.take();
+                    drop(guard);
+                    self.state.terminate();
                 }
                 Ok(Some(frame))
             }
             Some(Err(error)) => {
-                self.terminate();
+                guard.take();
+                drop(guard);
+                self.state.terminate();
                 Err(websocket_io_error(error))
             }
             None => {
-                self.terminate();
+                guard.take();
+                drop(guard);
+                self.state.terminate();
                 Ok(None)
             }
         }
-    }
-
-    fn terminate(&mut self) {
-        self.stream = None;
-        self.state.terminate();
     }
 }
 
@@ -664,7 +695,7 @@ impl fmt::Debug for WebSocketReceiver {
 
 impl Drop for WebSocketReceiver {
     fn drop(&mut self) {
-        self.terminate();
+        self.state.terminate();
     }
 }
 
@@ -672,7 +703,8 @@ struct WebSocketSessionState {
     cancellation: Cancellation,
     deadline: Option<Instant>,
     io_timeout: Duration,
-    permits: Mutex<Option<WebSocketPermits>>,
+    sink: AsyncMutex<Option<(RawWebSocketSink, Arc<WebSocketPermits>)>>,
+    stream: AsyncMutex<Option<(RawWebSocketStream, Arc<WebSocketPermits>)>>,
     terminated: AtomicBool,
 }
 
@@ -685,16 +717,23 @@ impl WebSocketSessionState {
         effective_deadline(self.deadline, self.io_timeout)
     }
 
+    async fn drop_sink(&self) {
+        self.sink.lock().await.take();
+    }
+
+    async fn drop_stream(&self) {
+        self.stream.lock().await.take();
+    }
+
     fn terminate(&self) {
-        if self.terminated.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        self.terminated.store(true, Ordering::Release);
         self.cancellation.cancel();
-        let mut permits = self
-            .permits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        permits.take();
+        if let Ok(mut guard) = self.sink.try_lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.stream.try_lock() {
+            guard.take();
+        }
     }
 }
 
@@ -772,18 +811,110 @@ fn websocket_connect_error(source: Option<std::io::Error>) -> Error {
     }
 }
 
-fn websocket_handshake_error(source: tokio_tungstenite::tungstenite::Error) -> Error {
-    let mut error = Error::new(ErrorKind::Transport, "WebSocket handshake failed");
-    if let tokio_tungstenite::tungstenite::Error::Http(response) = &source {
-        error = error.with_diagnostics(
-            ResponseDiagnostics::default().with_status(response.status().as_u16()),
-        );
+#[derive(Debug, Error)]
+enum SanitizedWebSocketError {
+    #[error("WebSocket server rejected handshake with HTTP status {status}")]
+    HttpStatus { status: u16 },
+    #[error("WebSocket URL is invalid")]
+    InvalidUrl,
+    #[error("WebSocket message exceeded configured capacity")]
+    Capacity,
+    #[error("WebSocket error ({category})")]
+    Category { category: &'static str },
+}
+
+fn sanitize_tungstenite_category(source: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+
+    match source {
+        WsError::ConnectionClosed => "connection_closed",
+        WsError::AlreadyClosed => "already_closed",
+        WsError::Io(_) => "io",
+        WsError::Tls(_) => "tls",
+        WsError::Capacity(_) => "capacity",
+        WsError::Protocol(_) => "protocol",
+        WsError::WriteBufferFull(_) => "write_buffer_full",
+        WsError::Utf8(_) => "utf8",
+        WsError::AttackAttempt => "attack_attempt",
+        WsError::Url(_) => "url",
+        WsError::Http(_) => "http",
+        WsError::HttpFormat(_) => "http_format",
     }
-    error.with_source(source)
+}
+
+fn websocket_handshake_error(source: tokio_tungstenite::tungstenite::Error) -> Error {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+
+    match source {
+        WsError::Http(response) => {
+            let status = response.status().as_u16();
+            let raw_headers = response
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.to_string(), value.to_owned()))
+                })
+                .collect::<BTreeMap<_, _>>();
+            let body = response.into_body().unwrap_or_default();
+            let sensitive = SensitiveResponse::new(raw_headers, body);
+            let diagnostics = ResponseDiagnostics::default()
+                .with_status(status)
+                .with_body_truncated(sensitive.was_truncated());
+            Error::new(ErrorKind::Transport, "WebSocket handshake failed")
+                .with_diagnostics(diagnostics)
+                .with_sensitive_response(sensitive)
+                .with_source(SanitizedWebSocketError::HttpStatus { status })
+        }
+        WsError::Capacity(_) => Error::new(
+            ErrorKind::ResponseLimit,
+            "WebSocket handshake exceeded a transport limit",
+        )
+        .with_source(SanitizedWebSocketError::Capacity),
+        WsError::Url(_) => Error::new(
+            ErrorKind::InvalidInput,
+            "WebSocket handshake URL is invalid",
+        )
+        .with_source(SanitizedWebSocketError::InvalidUrl),
+        WsError::Io(io) => {
+            Error::new(ErrorKind::Transport, "WebSocket handshake failed").with_source(io)
+        }
+        other => Error::new(ErrorKind::Transport, "WebSocket handshake failed").with_source(
+            SanitizedWebSocketError::Category {
+                category: sanitize_tungstenite_category(&other),
+            },
+        ),
+    }
 }
 
 fn websocket_io_error(source: tokio_tungstenite::tungstenite::Error) -> Error {
-    Error::new(ErrorKind::Transport, "WebSocket session I/O failed").with_source(source)
+    use tokio_tungstenite::tungstenite::Error as WsError;
+
+    match source {
+        WsError::Capacity(_) => Error::new(
+            ErrorKind::ResponseLimit,
+            "incoming WebSocket message exceeded a transport limit",
+        )
+        .with_source(SanitizedWebSocketError::Capacity),
+        WsError::Io(io) => {
+            Error::new(ErrorKind::Transport, "WebSocket session I/O failed").with_source(io)
+        }
+        WsError::Http(response) => {
+            let status = response.status().as_u16();
+            Error::new(ErrorKind::Transport, "WebSocket session I/O failed")
+                .with_diagnostics(ResponseDiagnostics::default().with_status(status))
+                .with_source(SanitizedWebSocketError::HttpStatus { status })
+        }
+        WsError::Url(_) => Error::new(ErrorKind::Transport, "WebSocket session I/O failed")
+            .with_source(SanitizedWebSocketError::InvalidUrl),
+        other => Error::new(ErrorKind::Transport, "WebSocket session I/O failed").with_source(
+            SanitizedWebSocketError::Category {
+                category: sanitize_tungstenite_category(&other),
+            },
+        ),
+    }
 }
 
 fn websocket_closed_error() -> Error {
@@ -1019,7 +1150,7 @@ mod tests {
             }
         });
         let limits = TransportLimits {
-            max_connections: 1,
+            max_idle_connections_per_host: 1,
             max_in_flight_requests: 1,
             max_queued_requests: 1,
             ..TransportLimits::default()
@@ -1133,6 +1264,100 @@ mod tests {
             .connect(RequestHeaders::new(), CallOptions::default())
             .await
             .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_honors_relative_call_timeout() {
+        let endpoint = WebSocketEndpoint::local_explicit("ws://127.0.0.1:9/events").unwrap();
+        let transport = WebSocketTransport::builder(endpoint)
+            .with_auth(Arc::new(HangingAuth))
+            .with_connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let options = CallOptions::default()
+            .with_timeout(Duration::from_millis(30))
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            transport.connect(RequestHeaders::new(), options),
+        )
+        .await
+        .expect("relative timeout must bound WebSocket connect")
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Timeout);
+    }
+
+    #[tokio::test]
+    async fn handshake_http_rejection_redacts_headers_and_body_from_error_sources() {
+        use std::error::Error as StdError;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let reply = concat!(
+                "HTTP/1.1 401 Unauthorized\r\n",
+                "x-secret-header: header-canary-secret\r\n",
+                "content-length: 19\r\n",
+                "\r\n",
+                "body-canary-secret!"
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let transport = WebSocketTransport::builder(
+            WebSocketEndpoint::local_explicit(format!("ws://{address}/events")).unwrap(),
+        )
+        .build()
+        .unwrap();
+        let error = transport
+            .connect(RequestHeaders::new(), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Transport);
+        assert_eq!(error.diagnostics().and_then(|d| d.status()), Some(401));
+        let rendered = format!("{error:?} {error}");
+        assert!(!rendered.contains("header-canary-secret"));
+        assert!(!rendered.contains("body-canary-secret"));
+        let mut cursor = error.source();
+        while let Some(source) = cursor {
+            let source_text = format!("{source:?} {source}");
+            assert!(!source_text.contains("header-canary-secret"));
+            assert!(!source_text.contains("body-canary-secret"));
+            cursor = source.source();
+        }
+        let sensitive = error.sensitive_response().unwrap();
+        assert_eq!(sensitive.expose().1, b"body-canary-secret!");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incoming_oversized_message_maps_tungstenite_capacity_to_response_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = tokio_tungstenite::accept_async(socket).await.unwrap();
+            stream.send(Message::text("1234567890")).await.unwrap();
+        });
+        let transport = WebSocketTransport::builder(
+            WebSocketEndpoint::local_explicit(format!("ws://{address}/events")).unwrap(),
+        )
+        .with_limits(TransportLimits {
+            max_frame_bytes: 4,
+            ..TransportLimits::default()
+        })
+        .build()
+        .unwrap();
+        let mut connection = transport
+            .connect(RequestHeaders::new(), CallOptions::default())
+            .await
+            .unwrap();
+        let error = connection.next().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ResponseLimit);
         server.await.unwrap();
     }

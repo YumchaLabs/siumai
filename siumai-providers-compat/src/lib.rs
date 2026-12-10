@@ -7,8 +7,14 @@
 
 mod internal;
 
-#[cfg(feature = "openai-compatible")]
-pub mod openai_compatible;
+#[cfg(any(
+    feature = "alibaba",
+    feature = "minimax",
+    feature = "volcengine",
+    feature = "xai"
+))]
+pub use internal::video::wait_for_video;
+
 #[cfg(feature = "openai-compatible")]
 pub use openai_compatible::{
     BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
@@ -16,9 +22,9 @@ pub use openai_compatible::{
     OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile, OpenAiCompatibleProvider,
     OpenAiCompatibleProviderBuilder, ResponsesWireDialect, extension,
 };
+#[cfg(feature = "openai-compatible")]
+pub use siumai_compat_core::openai_compatible;
 
-#[cfg(feature = "anthropic-compatible")]
-pub mod anthropic_compatible;
 #[cfg(feature = "anthropic-compatible")]
 pub use anthropic_compatible::{
     AnthropicCompatibleConfigError, AnthropicCompatibleCredential,
@@ -34,6 +40,8 @@ pub use anthropic_compatible::{
     NativeMessagesRequestProjection, NoMessagesRequestPolicy, ProjectedMessagesRequest,
     TemperatureEncodingRule, TokenTaskBudget,
 };
+#[cfg(feature = "anthropic-compatible")]
+pub use siumai_compat_core::anthropic_compatible;
 
 #[cfg(any(
     feature = "ollama",
@@ -70,14 +78,8 @@ pub use presets::*;
 
 #[cfg(feature = "alibaba")]
 pub mod alibaba;
-#[cfg(feature = "cohere")]
-pub mod cohere;
-#[cfg(feature = "deepgram")]
-pub mod deepgram;
 #[cfg(feature = "deepseek")]
 pub mod deepseek;
-#[cfg(feature = "elevenlabs")]
-pub mod elevenlabs;
 #[cfg(feature = "groq")]
 pub mod groq;
 #[cfg(feature = "minimax")]
@@ -91,14 +93,8 @@ pub mod xai;
 
 #[cfg(feature = "alibaba")]
 pub use alibaba::{AlibabaConfigError, AlibabaProvider, AlibabaProviderBuilder};
-#[cfg(feature = "cohere")]
-pub use cohere::{CohereConfigError, CohereProvider, CohereProviderBuilder};
-#[cfg(feature = "deepgram")]
-pub use deepgram::{DeepgramConfigError, DeepgramProvider, DeepgramProviderBuilder};
 #[cfg(feature = "deepseek")]
 pub use deepseek::{DeepSeekConfigError, DeepSeekProvider, DeepSeekProviderBuilder};
-#[cfg(feature = "elevenlabs")]
-pub use elevenlabs::{ElevenLabsConfigError, ElevenLabsProvider, ElevenLabsProviderBuilder};
 #[cfg(feature = "groq")]
 pub use groq::{GroqConfigError, GroqProvider, GroqProviderBuilder};
 #[cfg(feature = "minimax")]

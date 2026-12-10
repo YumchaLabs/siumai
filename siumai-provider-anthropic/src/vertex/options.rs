@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use siumai_compat_core::anthropic_compatible::MessagesCallOptions;
 use siumai_core::{
     LanguageRequest, Message, MessageRole, ModelFamily, ProviderOptionError, ProviderOptions,
     TypedProviderOptions,
@@ -7,7 +8,6 @@ use siumai_protocol_anthropic::messages::{
     API_MODE_ID, ContextManagement, InferenceSpeed, MessagesMetadata, MessagesRequestOptions,
     OnDemandCompaction, OutputEffort, ThinkingConfig, TokenTaskBudget,
 };
-use siumai_providers_compat::anthropic_compatible::MessagesCallOptions;
 
 /// Typed request options for Anthropic Messages calls executed by Vertex AI.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

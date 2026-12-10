@@ -11,21 +11,26 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, ErrorKind, ResourceKind};
-use crate::language::{LanguageCallError, LanguageRequest, LanguageResponse, MediaData, Warning};
+use crate::fallback::FallbackPlan;
+use crate::language::{LanguageRequest, LanguageResponse, MediaData, Warning};
 use crate::options::CallOptions;
 use crate::provider::{ModelId, ProviderId, ProviderInstanceId, ProviderScope, ReplayDomain};
 use crate::stream::LanguageStream;
 use crate::usage::Usage;
+use std::time::Duration;
 
 /// Stable callable model families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ModelFamily {
     Language,
     Embedding,
     Rerank,
     Image,
+    ImageEdit,
     Speech,
     Transcription,
+    Video,
 }
 
 /// Immutable identity captured by a lightweight model handle.
@@ -191,22 +196,91 @@ where
     }
 }
 
+/// Provider-neutral wire JSON Schema constraints declared by a [`LanguageModel`].
+///
+/// Allows provider-neutral runtimes to lower caller schemas and build reversible
+/// output restoration plans per concrete executing candidate without switching
+/// on provider or protocol names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredOutputSchemaRules {
+    /// Wrap non-object root schemas in a single-field object envelope on the wire.
+    pub require_object_root: bool,
+    /// Set `additionalProperties: false` on object schemas.
+    pub close_objects: bool,
+    /// List every object property in `required` and widen optional properties to nullable.
+    pub all_properties_required_nullable: bool,
+    /// Hoist local `$defs` definitions to the schema root.
+    pub hoist_defs: bool,
+    /// Reject open map schemas (`additionalProperties: true` or unconstrained maps).
+    pub reject_open_maps: bool,
+    /// Lower JSON Schema `const` keywords to single-element `enum` arrays.
+    pub lower_const_to_enum: bool,
+}
+
+impl StructuredOutputSchemaRules {
+    /// Generic JSON Schema with no extra wire restrictions.
+    pub const fn generic() -> Self {
+        Self {
+            require_object_root: false,
+            close_objects: false,
+            all_properties_required_nullable: false,
+            hoist_defs: false,
+            reject_open_maps: false,
+            lower_const_to_enum: false,
+        }
+    }
+
+    /// Strict closed-object wire rules (used by OpenAI strict structured outputs).
+    pub const fn strict_object() -> Self {
+        Self {
+            require_object_root: true,
+            close_objects: true,
+            all_properties_required_nullable: true,
+            hoist_defs: true,
+            reject_open_maps: true,
+            lower_const_to_enum: false,
+        }
+    }
+
+    /// Closed-object wire rules without forcing optional properties into `required`.
+    pub const fn closed_object() -> Self {
+        Self {
+            require_object_root: true,
+            close_objects: true,
+            all_properties_required_nullable: false,
+            hoist_defs: false,
+            reject_open_maps: true,
+            lower_const_to_enum: false,
+        }
+    }
+
+    /// Wire rules that lower `const` to single-element `enum` (used by Gemini).
+    pub const fn const_as_enum() -> Self {
+        Self {
+            require_object_root: false,
+            close_objects: false,
+            all_properties_required_nullable: false,
+            hoist_defs: false,
+            reject_open_maps: false,
+            lower_const_to_enum: true,
+        }
+    }
+}
+
 /// A canonical language generation and streaming model.
 #[async_trait]
 pub trait LanguageModel: Model {
     /// Generate one terminal response resource.
     ///
-    /// Provider-returned failure and cancellation are returned as a typed
-    /// [`LanguageCallError`] with optional bounded observational output.
-    /// Complete provider-native failed or cancelled resources remain available
-    /// through provider-owned APIs. Validation, encoding, authentication,
-    /// transport, and protocol failures remain sanitized outer errors wrapped by
-    /// the language-specific error.
+    /// Provider-returned failure and cancellation are returned as a sanitized
+    /// [`Error`] that may retain bounded observational output via
+    /// [`Error::partial`]. Complete provider-native failed or cancelled
+    /// resources remain available through provider-owned APIs.
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError>;
+    ) -> Result<LanguageResponse, Error>;
 
     /// Return an established stream. Validation, encoding, and handshake
     /// failures are returned as this method's outer error.
@@ -226,6 +300,18 @@ pub trait LanguageModel: Model {
         false
     }
 
+    /// Declare wire-level JSON Schema constraints for structured outputs on this
+    /// concrete model and API mode.
+    fn structured_output_schema_rules(&self) -> StructuredOutputSchemaRules {
+        StructuredOutputSchemaRules::generic()
+    }
+
+    /// Expose an ordered fallback candidate chain when this model delegates
+    /// directly to fallback candidates without an outer middleware wrapper.
+    fn fallback_plan(&self) -> Option<FallbackPlan<'_>> {
+        None
+    }
+
     /// Whether response caches must forward calls to a policy on this model.
     #[doc(hidden)]
     fn requires_uncached_response(&self) -> bool {
@@ -242,7 +328,7 @@ where
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.as_ref().generate(request, options).await
     }
 
@@ -256,6 +342,14 @@ where
 
     fn supports_tool_suppression(&self) -> bool {
         self.as_ref().supports_tool_suppression()
+    }
+
+    fn structured_output_schema_rules(&self) -> StructuredOutputSchemaRules {
+        self.as_ref().structured_output_schema_rules()
+    }
+
+    fn fallback_plan(&self) -> Option<FallbackPlan<'_>> {
+        self.as_ref().fallback_plan()
     }
 
     fn requires_uncached_response(&self) -> bool {
@@ -1390,6 +1484,503 @@ where
         options: CallOptions,
     ) -> Result<TranscriptionResponse, Error> {
         self.as_ref().transcribe(request, options).await
+    }
+}
+
+/// Explicit pixel-region interpretation for an image edit mask supplied to Siumai.
+///
+/// Providers disagree on which mask pixels indicate the editable region on their
+/// wire protocol (for example, OpenAI expects transparent editable pixels while
+/// Amazon Bedrock's native wire API expects black editable pixels). Carrying the
+/// caller-facing Siumai mask convention explicitly prevents silent inversion:
+///
+/// - OpenAI image-edit models accept [`MaskSemantics::TransparentIsEditable`] directly.
+/// - Bedrock inpainting/outpainting models accept [`MaskSemantics::WhiteIsEditable`] as
+///   their Siumai input convention and invert white editable pixels to Bedrock's native
+///   black-editable wire format before upload (see `siumai-provider-bedrock`'s
+///   `BedrockImageEditModel` documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum MaskSemantics {
+    /// Transparent pixels (`alpha == 0`) mark the region to edit/regenerate.
+    TransparentIsEditable,
+    /// White pixels mark the editable region in the Siumai request (for adapters
+    /// such as Bedrock that convert caller-supplied white-editable masks to their
+    /// native wire representation).
+    WhiteIsEditable,
+}
+
+/// One input image supplied to an [`ImageEditRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImageEditInput {
+    pub media_type: String,
+    pub data: MediaData,
+    pub filename: Option<String>,
+}
+
+impl ImageEditInput {
+    pub fn from_bytes(
+        media_type: impl Into<String>,
+        bytes: impl Into<Bytes>,
+    ) -> Result<Self, Error> {
+        let media_type = media_type.into();
+        let bytes = bytes.into();
+        if !valid_media_type(&media_type) {
+            return Err(invalid_input("image edit input media type is invalid"));
+        }
+        if bytes.is_empty() {
+            return Err(invalid_input("image edit input bytes must not be empty"));
+        }
+        Ok(Self {
+            media_type,
+            data: MediaData::Bytes(bytes),
+            filename: None,
+        })
+    }
+
+    pub fn from_url(media_type: impl Into<String>, url: impl Into<String>) -> Result<Self, Error> {
+        let media_type = media_type.into();
+        let url = url.into();
+        if !valid_media_type(&media_type) {
+            return Err(invalid_input("image edit input media type is invalid"));
+        }
+        if url.trim().is_empty() {
+            return Err(invalid_input("image edit input URL must not be empty"));
+        }
+        Ok(Self {
+            media_type,
+            data: MediaData::Url(url),
+            filename: None,
+        })
+    }
+
+    pub fn with_filename(mut self, filename: impl Into<String>) -> Result<Self, Error> {
+        self.filename = Some(non_empty_option(
+            filename,
+            "image edit filename must not be empty",
+        )?);
+        Ok(self)
+    }
+}
+
+#[derive(Deserialize)]
+struct ImageEditInputWire {
+    media_type: String,
+    data: MediaData,
+    filename: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ImageEditInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ImageEditInputWire::deserialize(deserializer)?;
+        let mut input = match wire.data {
+            MediaData::Bytes(bytes) => Self::from_bytes(wire.media_type, bytes),
+            MediaData::Url(url) => Self::from_url(wire.media_type, url),
+        }
+        .map_err(serde::de::Error::custom)?;
+        if let Some(filename) = wire.filename {
+            input = input
+                .with_filename(filename)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(input)
+    }
+}
+
+/// Explicit edit mask attached to an [`ImageEditRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageEditMask {
+    pub input: ImageEditInput,
+    pub semantics: MaskSemantics,
+}
+
+impl ImageEditMask {
+    pub fn new(input: ImageEditInput, semantics: MaskSemantics) -> Self {
+        Self { input, semantics }
+    }
+}
+
+/// Typed request for editing one or more source images with an optional mask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImageEditRequest {
+    prompt: String,
+    images: Vec<ImageEditInput>,
+    mask: Option<ImageEditMask>,
+    count: NonZeroU32,
+    size: Option<ImageSize>,
+    format: Option<String>,
+}
+
+impl ImageEditRequest {
+    pub fn new(prompt: impl Into<String>, images: Vec<ImageEditInput>) -> Result<Self, Error> {
+        let prompt = prompt.into();
+        if prompt.trim().is_empty() {
+            return Err(invalid_input("image edit prompt must not be empty"));
+        }
+        if images.is_empty() {
+            return Err(invalid_input(
+                "image edit request requires at least one input image",
+            ));
+        }
+        Ok(Self {
+            prompt,
+            images,
+            mask: None,
+            count: NonZeroU32::MIN,
+            size: None,
+            format: None,
+        })
+    }
+
+    pub fn with_mask(mut self, mask: ImageEditMask) -> Self {
+        self.mask = Some(mask);
+        self
+    }
+
+    pub fn with_count(mut self, count: u32) -> Result<Self, Error> {
+        self.count = NonZeroU32::new(count)
+            .ok_or_else(|| invalid_input("image count must be greater than zero"))?;
+        Ok(self)
+    }
+
+    pub fn with_size(mut self, width: u32, height: u32) -> Result<Self, Error> {
+        self.size = Some(ImageSize::new(width, height)?);
+        Ok(self)
+    }
+
+    pub fn with_format(mut self, format: impl Into<String>) -> Result<Self, Error> {
+        self.format = Some(non_empty_option(format, "image format must not be empty")?);
+        Ok(self)
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    pub fn images(&self) -> &[ImageEditInput] {
+        &self.images
+    }
+
+    pub fn mask(&self) -> Option<&ImageEditMask> {
+        self.mask.as_ref()
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count.get()
+    }
+
+    pub fn size(&self) -> Option<ImageSize> {
+        self.size
+    }
+
+    pub fn format(&self) -> Option<&str> {
+        self.format.as_deref()
+    }
+}
+
+#[derive(Deserialize)]
+struct ImageEditRequestWire {
+    prompt: String,
+    images: Vec<ImageEditInput>,
+    mask: Option<ImageEditMask>,
+    count: u32,
+    size: Option<ImageSize>,
+    format: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ImageEditRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ImageEditRequestWire::deserialize(deserializer)?;
+        let mut request = Self::new(wire.prompt, wire.images)
+            .and_then(|request| request.with_count(wire.count))
+            .map_err(serde::de::Error::custom)?;
+        if let Some(mask) = wire.mask {
+            request = request.with_mask(mask);
+        }
+        request.size = wire.size;
+        if let Some(format) = wire.format {
+            request = request
+                .with_format(format)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(request)
+    }
+}
+
+/// Separate model family trait for image editing and inpainting.
+#[async_trait]
+pub trait ImageEditModel: Model {
+    fn limits(&self) -> ImageLimits {
+        ImageLimits::default()
+    }
+
+    /// Return the mask pixel convention accepted by this model, or `None` when
+    /// mask editing is unsupported.
+    fn supported_mask_semantics(&self) -> Option<MaskSemantics> {
+        None
+    }
+
+    async fn edit_image(
+        &self,
+        request: ImageEditRequest,
+        options: CallOptions,
+    ) -> Result<ImageResponse, Error>;
+}
+
+#[async_trait]
+impl<T> ImageEditModel for Arc<T>
+where
+    T: ImageEditModel + ?Sized,
+{
+    fn limits(&self) -> ImageLimits {
+        self.as_ref().limits()
+    }
+
+    fn supported_mask_semantics(&self) -> Option<MaskSemantics> {
+        self.as_ref().supported_mask_semantics()
+    }
+
+    async fn edit_image(
+        &self,
+        request: ImageEditRequest,
+        options: CallOptions,
+    ) -> Result<ImageResponse, Error> {
+        self.as_ref().edit_image(request, options).await
+    }
+}
+
+/// Provider-assigned asynchronous video generation job identifier.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct VideoJobId(String);
+
+impl<'de> Deserialize<'de> for VideoJobId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl VideoJobId {
+    pub fn new(value: impl Into<String>) -> Result<Self, Error> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(invalid_input("video job id must not be empty"));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for VideoJobId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Canonical lifecycle state of an asynchronous video generation job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum VideoJobState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl VideoJobState {
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// One generated video artifact returned once a job succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoArtifact {
+    pub media_type: String,
+    pub data: MediaData,
+    pub duration_seconds: Option<u32>,
+}
+
+/// Status snapshot of an asynchronous video generation job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoJobStatus {
+    pub id: VideoJobId,
+    pub state: VideoJobState,
+    pub progress_percent: Option<u8>,
+    pub videos: Vec<VideoArtifact>,
+    pub failure_message: Option<String>,
+    #[serde(default)]
+    pub metadata: ResponseMetadata,
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider: BTreeMap<String, Value>,
+}
+
+/// Portable video generation submission request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VideoRequest {
+    prompt: String,
+    aspect_ratio: Option<String>,
+    duration_seconds: Option<u32>,
+    reference_image: Option<ImageEditInput>,
+}
+
+impl VideoRequest {
+    pub fn new(prompt: impl Into<String>) -> Result<Self, Error> {
+        let prompt = prompt.into();
+        if prompt.trim().is_empty() {
+            return Err(invalid_input("video prompt must not be empty"));
+        }
+        Ok(Self {
+            prompt,
+            aspect_ratio: None,
+            duration_seconds: None,
+            reference_image: None,
+        })
+    }
+
+    pub fn with_aspect_ratio(mut self, aspect_ratio: impl Into<String>) -> Result<Self, Error> {
+        self.aspect_ratio = Some(non_empty_option(
+            aspect_ratio,
+            "video aspect ratio must not be empty",
+        )?);
+        Ok(self)
+    }
+
+    pub fn with_duration_seconds(mut self, seconds: u32) -> Result<Self, Error> {
+        if seconds == 0 {
+            return Err(invalid_input("video duration must be greater than zero"));
+        }
+        self.duration_seconds = Some(seconds);
+        Ok(self)
+    }
+
+    pub fn with_reference_image(mut self, image: ImageEditInput) -> Self {
+        self.reference_image = Some(image);
+        self
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    pub fn aspect_ratio(&self) -> Option<&str> {
+        self.aspect_ratio.as_deref()
+    }
+
+    pub fn duration_seconds(&self) -> Option<u32> {
+        self.duration_seconds
+    }
+
+    pub fn reference_image(&self) -> Option<&ImageEditInput> {
+        self.reference_image.as_ref()
+    }
+}
+
+#[derive(Deserialize)]
+struct VideoRequestWire {
+    prompt: String,
+    aspect_ratio: Option<String>,
+    duration_seconds: Option<u32>,
+    reference_image: Option<ImageEditInput>,
+}
+
+impl<'de> Deserialize<'de> for VideoRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = VideoRequestWire::deserialize(deserializer)?;
+        let mut request = Self::new(wire.prompt).map_err(serde::de::Error::custom)?;
+        if let Some(aspect_ratio) = wire.aspect_ratio {
+            request = request
+                .with_aspect_ratio(aspect_ratio)
+                .map_err(serde::de::Error::custom)?;
+        }
+        if let Some(duration_seconds) = wire.duration_seconds {
+            request = request
+                .with_duration_seconds(duration_seconds)
+                .map_err(serde::de::Error::custom)?;
+        }
+        if let Some(reference_image) = wire.reference_image {
+            request = request.with_reference_image(reference_image);
+        }
+        Ok(request)
+    }
+}
+
+/// Bounded local polling configuration for asynchronous video jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoPollOptions {
+    pub poll_interval: Duration,
+    pub max_wait: Duration,
+    pub max_polls: u32,
+}
+
+impl Default for VideoPollOptions {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_secs(5),
+            max_wait: Duration::from_secs(10 * 60),
+            max_polls: 120,
+        }
+    }
+}
+
+/// Asynchronous video generation family contract (`submit` + `status`).
+///
+/// Remote cancel/delete semantics diverge materially across providers and remain
+/// on provider-native job resources rather than this shared trait.
+#[async_trait]
+pub trait VideoModel: Model {
+    async fn submit_video(
+        &self,
+        request: VideoRequest,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error>;
+
+    async fn video_status(
+        &self,
+        job_id: &VideoJobId,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error>;
+}
+
+#[async_trait]
+impl<T> VideoModel for Arc<T>
+where
+    T: VideoModel + ?Sized,
+{
+    async fn submit_video(
+        &self,
+        request: VideoRequest,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        self.as_ref().submit_video(request, options).await
+    }
+
+    async fn video_status(
+        &self,
+        job_id: &VideoJobId,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        self.as_ref().video_status(job_id, options).await
     }
 }
 

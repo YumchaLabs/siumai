@@ -4,11 +4,10 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    Citation, ContentPart, Error, ErrorKind, LanguageCallError, LanguageCompletionReason,
-    LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageTermination, MediaData,
-    MediaPart, Message, MessageRole, ModelId, OpaqueProviderItem, ProviderItemRelation,
-    ProviderProvenance, ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, Usage,
-    Warning, WarningKind,
+    Citation, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageRequest, LanguageResponse, LanguageTermination, MediaData, MediaPart, Message,
+    MessageRole, ModelId, OpaqueProviderItem, ProviderItemRelation, ProviderProvenance,
+    ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, Usage, Warning, WarningKind,
 };
 
 use super::controls::{InteractionHostedTool, InteractionServiceTier, validate_hosted_tools};
@@ -95,6 +94,8 @@ impl InteractionThinkingSummaries {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InteractionLanguageConfig {
     storage: InteractionStorage,
+    previous_interaction_id: Option<String>,
+    background: Option<bool>,
     thinking_level: Option<InteractionThinkingLevel>,
     thinking_summaries: Option<InteractionThinkingSummaries>,
     service_tier: Option<InteractionServiceTier>,
@@ -110,6 +111,8 @@ impl InteractionLanguageConfig {
     pub const fn new() -> Self {
         Self {
             storage: InteractionStorage::Disabled,
+            previous_interaction_id: None,
+            background: None,
             thinking_level: None,
             thinking_summaries: None,
             service_tier: None,
@@ -118,6 +121,25 @@ impl InteractionLanguageConfig {
 
     pub const fn with_storage(mut self, storage: InteractionStorage) -> Self {
         self.storage = storage;
+        self
+    }
+
+    pub fn with_previous_interaction_id(
+        mut self,
+        interaction_id: impl Into<String>,
+    ) -> Result<Self, Error> {
+        let interaction_id = interaction_id.into();
+        if !valid_interaction_id(&interaction_id) {
+            return Err(Error::invalid_input(
+                "Gemini Interactions previous_interaction_id must be non-empty and bounded",
+            ));
+        }
+        self.previous_interaction_id = Some(interaction_id);
+        Ok(self)
+    }
+
+    pub const fn with_background(mut self, background: bool) -> Self {
+        self.background = Some(background);
         self
     }
 
@@ -138,6 +160,14 @@ impl InteractionLanguageConfig {
         self.storage
     }
 
+    pub fn previous_interaction_id(&self) -> Option<&str> {
+        self.previous_interaction_id.as_deref()
+    }
+
+    pub const fn background(&self) -> Option<bool> {
+        self.background
+    }
+
     pub const fn with_service_tier(mut self, tier: InteractionServiceTier) -> Self {
         self.service_tier = Some(tier);
         self
@@ -155,7 +185,8 @@ impl InteractionLanguageConfig {
 /// Lossless direct Interactions resource plus its portable terminal projection.
 pub struct DecodedInteraction {
     native: Value,
-    portable: Result<LanguageResponse, LanguageCallError>,
+    status: InteractionStatus,
+    portable: Result<LanguageResponse, Error>,
 }
 
 impl std::fmt::Debug for DecodedInteraction {
@@ -163,6 +194,7 @@ impl std::fmt::Debug for DecodedInteraction {
         formatter
             .debug_struct("DecodedInteraction")
             .field("native", &"<redacted>")
+            .field("status", &self.status)
             .field("portable_is_ok", &self.portable.is_ok())
             .finish_non_exhaustive()
     }
@@ -173,11 +205,26 @@ impl DecodedInteraction {
         &self.native
     }
 
-    pub fn portable(&self) -> Result<&LanguageResponse, &LanguageCallError> {
+    /// Return the provider-assigned interaction identifier when storage returned one.
+    pub fn id(&self) -> Option<&str> {
+        self.native.get("id").and_then(Value::as_str)
+    }
+
+    /// Return the provider lifecycle status without requiring a terminal projection.
+    pub const fn status(&self) -> InteractionStatus {
+        self.status
+    }
+
+    /// Whether the native resource has reached a terminal lifecycle state.
+    pub const fn is_terminal(&self) -> bool {
+        self.status.is_terminal()
+    }
+
+    pub fn portable(&self) -> Result<&LanguageResponse, &Error> {
         self.portable.as_ref()
     }
 
-    pub fn into_parts(self) -> (Value, Result<LanguageResponse, LanguageCallError>) {
+    pub fn into_parts(self) -> (Value, Result<LanguageResponse, Error>) {
         (self.native, self.portable)
     }
 
@@ -186,7 +233,7 @@ impl DecodedInteraction {
         self
     }
 
-    pub fn into_result(self) -> Result<LanguageResponse, LanguageCallError> {
+    pub fn into_result(self) -> Result<LanguageResponse, Error> {
         self.portable
     }
 }
@@ -241,6 +288,20 @@ pub fn encode_language_request_with_tools(
     );
     body.insert("input".to_string(), Value::Array(input));
     body.insert("store".to_string(), Value::Bool(config.storage.as_bool()));
+    if let Some(previous_interaction_id) = config.previous_interaction_id.as_deref() {
+        body.insert(
+            "previous_interaction_id".to_string(),
+            Value::String(previous_interaction_id.to_string()),
+        );
+    }
+    if let Some(background) = config.background {
+        if background && !config.storage.as_bool() {
+            return Err(Error::invalid_input(
+                "Gemini Interactions background execution requires store=true",
+            ));
+        }
+        body.insert("background".to_string(), Value::Bool(background));
+    }
     if stream {
         body.insert("stream".to_string(), Value::Bool(true));
     }
@@ -309,6 +370,23 @@ pub fn decode_language_response(
     scope: &ProviderScope,
     requested_model: &ModelId,
 ) -> Result<DecodedInteraction, Error> {
+    let (native, wire) = parse_interaction_resource(body)?;
+    let status = wire.status;
+    let portable = project_interaction(wire, scope, requested_model)?;
+    Ok(DecodedInteraction {
+        native,
+        status,
+        portable,
+    })
+}
+
+/// Decode and validate a provider-native Interactions resource without
+/// requiring it to be terminal or portable.
+pub fn decode_interaction_resource(body: &[u8]) -> Result<Value, Error> {
+    parse_interaction_resource(body).map(|(native, _)| native)
+}
+
+fn parse_interaction_resource(body: &[u8]) -> Result<(Value, InteractionWire), Error> {
     if body.len() > MAX_RESPONSE_BODY_BYTES {
         return Err(Error::new(
             ErrorKind::ResponseLimit,
@@ -329,41 +407,14 @@ pub fn decode_language_response(
         )
         .with_source(source)
     })?;
-    let portable = project_interaction(wire, scope, requested_model)?;
-    Ok(DecodedInteraction { native, portable })
-}
-
-/// Decode and validate a provider-native Interactions resource without
-/// requiring it to be terminal or portable.
-pub fn decode_interaction_resource(body: &[u8]) -> Result<Value, Error> {
-    if body.len() > MAX_RESPONSE_BODY_BYTES {
-        return Err(Error::new(
-            ErrorKind::ResponseLimit,
-            "Gemini Interactions response exceeded the protocol body limit",
-        ));
-    }
-    let native = serde_json::from_slice::<Value>(body).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "provider returned malformed Gemini Interactions JSON",
-        )
-        .with_source(source)
-    })?;
-    serde_json::from_value::<InteractionWire>(native.clone()).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "provider returned an invalid Gemini Interactions resource",
-        )
-        .with_source(source)
-    })?;
-    Ok(native)
+    Ok((native, wire))
 }
 
 pub(crate) fn project_interaction(
     wire: InteractionWire,
     scope: &ProviderScope,
     requested_model: &ModelId,
-) -> Result<Result<LanguageResponse, LanguageCallError>, Error> {
+) -> Result<Result<LanguageResponse, Error>, Error> {
     if wire.steps.len() > MAX_STEPS {
         return Err(Error::new(
             ErrorKind::ResponseLimit,
@@ -382,7 +433,10 @@ pub(crate) fn project_interaction(
             .with_source(source)
         })?
         .unwrap_or_else(|| requested_model.clone());
-    let terminal = terminal_mapping(wire.status, &wire.steps)?;
+    let terminal = match terminal_mapping(wire.status, &wire.steps) {
+        Ok(terminal) => terminal,
+        Err(error) => return Ok(Err(error)),
+    };
     let mut content = Vec::new();
     let mut warnings = Vec::new();
     for step in &wire.steps {
@@ -401,6 +455,16 @@ pub(crate) fn project_interaction(
     if let Some(value) = checked_optional_text(wire.updated, MAX_METADATA_TEXT_BYTES, "updated")? {
         provider.insert("google.updated".to_string(), Value::String(value));
     }
+    if let Some(response_id) = response_id.as_deref() {
+        provider.insert(
+            "google.interaction_id".to_string(),
+            Value::String(response_id.to_string()),
+        );
+    }
+    provider.insert(
+        "google.interaction_status".to_string(),
+        Value::String(wire.status.as_str().to_string()),
+    );
     let termination = match terminal {
         InteractionTerminal::Success(termination) => termination,
         terminal => {
@@ -413,8 +477,7 @@ pub(crate) fn project_interaction(
                 }
                 InteractionTerminal::Success(_) => unreachable!(),
             };
-            return Ok(Err(LanguageCallError::new(
-                error,
+            return Ok(Err(error.with_optional_partial(
                 crate::generate_content::partial_output(&content, &usage),
             )));
         }
@@ -1310,18 +1373,45 @@ fn checked_optional_text(
 }
 
 pub(crate) fn valid_bounded_text(value: &str, maximum: usize) -> bool {
-    !value.is_empty() && value.len() <= maximum && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && value.len() <= maximum && !value.chars().any(char::is_control)
 }
 
+/// Validate an interaction identifier before using it in a resource path.
+pub fn valid_interaction_id(value: &str) -> bool {
+    valid_bounded_text(value, MAX_RESPONSE_ID_BYTES) && !matches!(value, "." | "..")
+}
+
+/// Lifecycle status returned by the Gemini Interactions API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum InteractionStatus {
+#[non_exhaustive]
+pub enum InteractionStatus {
     InProgress,
     RequiresAction,
     Completed,
     Failed,
     Cancelled,
     Incomplete,
+}
+
+impl InteractionStatus {
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Incomplete
+        )
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::RequiresAction => "requires_action",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Incomplete => "incomplete",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1369,6 +1459,10 @@ pub(crate) struct InteractionUsageWire {
 
 impl InteractionUsageWire {
     pub(super) fn aggregate_usage(&self) -> Usage {
+        let text_output = match &self.output_tokens_by_modality {
+            Some(details) => sum_modality(details, "text"),
+            None => self.total_output_tokens,
+        };
         Usage::default()
             .with_input_tokens(self.total_input_tokens)
             .with_no_cache_input_tokens(
@@ -1378,12 +1472,27 @@ impl InteractionUsageWire {
             )
             .with_output_tokens(self.total_output_tokens)
             // Interactions reports output and thought tokens as separate counts.
-            .with_text_output_tokens(self.total_output_tokens)
+            .with_text_output_tokens(text_output)
             .with_total_tokens(self.total_tokens)
             .with_reasoning_tokens(self.total_thought_tokens)
             .with_cache_read_tokens(self.total_cached_tokens)
             .with_orchestration_tokens(self.total_tool_use_tokens)
+            .with_audio_output_tokens(
+                self.output_tokens_by_modality
+                    .as_deref()
+                    .and_then(|details| sum_modality(details, "audio")),
+            )
     }
+}
+
+fn sum_modality(details: &[ModalityTokensWire], modality: &str) -> Option<u64> {
+    details
+        .iter()
+        .filter(|entry| entry.modality.eq_ignore_ascii_case(modality))
+        .try_fold(None::<u64>, |total, entry| {
+            total.unwrap_or(0).checked_add(entry.tokens).map(Some)
+        })
+        .flatten()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1509,6 +1618,56 @@ mod tests {
             let usage = decode_usage(Some(serde_json::from_value(wire).unwrap())).unwrap();
             assert_eq!(usage.no_cache_input_tokens(), no_cache);
             assert_eq!(usage.text_output_tokens(), output);
+        }
+    }
+
+    #[test]
+    fn output_modalities_keep_text_and_audio_separate_from_the_total() {
+        for (details, expected_text) in [
+            (
+                json!([{"modality":"text","tokens":0}, {"modality":"text","tokens":2}]),
+                Some(2),
+            ),
+            (json!([{"modality":"text","tokens":0}]), Some(0)),
+            (json!([]), None),
+        ] {
+            let mut details = details.as_array().unwrap().clone();
+            details.push(json!({"modality":"Audio","tokens":4}));
+            details.push(json!({"modality":"image","tokens":3}));
+            let wire = json!({"total_output_tokens":9,"total_thought_tokens":1,"output_tokens_by_modality":details});
+            let usage = decode_usage(Some(serde_json::from_value(wire).unwrap())).unwrap();
+            assert_eq!(usage.output_tokens_opt(), Some(9));
+            assert_eq!(usage.text_output_tokens().value(), expected_text);
+            assert_eq!(usage.audio_output_tokens.value(), Some(4));
+            assert_eq!(usage.reasoning_tokens_opt(), Some(1));
+        }
+    }
+
+    #[test]
+    fn native_resource_preserves_every_documented_status() {
+        for (status, terminal) in [
+            (InteractionStatus::InProgress, false),
+            (InteractionStatus::RequiresAction, false),
+            (InteractionStatus::Completed, true),
+            (InteractionStatus::Incomplete, true),
+            (InteractionStatus::Failed, true),
+            (InteractionStatus::Cancelled, true),
+        ] {
+            let body = serde_json::json!({"id": "stored-id", "status": status.as_str()});
+            let encoded = body.to_string();
+            assert_eq!(
+                decode_interaction_resource(encoded.as_bytes()).unwrap(),
+                body
+            );
+            let decoded = decode_language_response(
+                encoded.as_bytes(),
+                &scope(),
+                &ModelId::new("future-model").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(decoded.id(), Some("stored-id"));
+            assert_eq!(decoded.status(), status);
+            assert_eq!(decoded.is_terminal(), terminal);
         }
     }
 

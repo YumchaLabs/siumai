@@ -95,13 +95,30 @@ jobs:
       - name: Verify release commit is current main
         env:
           GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           test "${GITHUB_REF}" = "refs/heads/main"
           remote_main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
           test "$(git rev-parse HEAD)" = "${remote_main_sha}"
+          if [ "${DRY_RUN}" != "true" ]; then
+            ci_passed="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${remote_main_sha}&per_page=100" --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | length')"
+            if [ "${ci_passed}" -lt 1 ]; then
+              echo "Refusing to release ${remote_main_sha}: no completed successful CI workflow run found for this commit." >&2
+              exit 1
+            fi
+          fi
           expected_tag="v$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
-          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${expected_tag}" >/dev/null 2>&1; then
-            echo "Expected release tag ${expected_tag} already exists; inspect tag and GitHub Release state manually."
+          set +e
+          tag_response="$(gh api -i "repos/${GITHUB_REPOSITORY}/git/ref/tags/${expected_tag}" 2>&1)"
+          tag_rc=$?
+          set -e
+          if [ "${tag_rc}" -eq 0 ]; then
+            echo "Expected release tag ${expected_tag} already exists; inspect tag and GitHub Release state manually." >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "${tag_response}" | grep -qE '^HTTP/[0-9.]+ 404 '; then
+            echo "Failed to verify whether release tag ${expected_tag} exists:" >&2
+            printf '%s\n' "${tag_response}" >&2
             exit 1
           fi
 
@@ -131,6 +148,7 @@ jobs:
           # Crates.io authentication uses GitHub OIDC Trusted Publishing (`id-token: write`) natively in release-plz.
           RELEASE_PLZ_MAX_ATTEMPTS: "10"
           RELEASE_PLZ_MIN_SLEEP_SECONDS: "60"
+          RELEASE_PLZ_MAX_TOTAL_WAIT_SECONDS: "1800"
         run: python3 -B scripts/release_plz_release_with_retry.py
 
       - name: Run release-plz (release dry-run)

@@ -1,13 +1,15 @@
+use crate::request_target;
 #[cfg(any(unix, windows))]
 use std::ffi::OsString;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use wiremock::matchers::{body_json, header, method};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use mockito::{Matcher, Server};
 use serde_json::{Value, json};
 use siumai_core::{
     CallOptions, ContentPart, EmbeddingModel, EmbeddingRequest, Error, ErrorDetail, ErrorKind,
@@ -36,6 +38,72 @@ fn standard(project: &str, location: &str) -> VertexGeminiProviderBuilder {
     VertexGeminiProvider::builder()
         .with_project_location(project, location)
         .with_bearer_token(TOKEN)
+}
+
+#[tokio::test]
+async fn vertex_veo_polls_the_publisher_model_and_decodes_cloud_storage_video() {
+    use siumai_core::{ImageEditInput, VideoJobState, VideoModel, VideoRequest};
+
+    let server = MockServer::start().await;
+    let model_id = crate::VEO_3_1_GENERATE_001;
+    let name = format!(
+        "projects/{PROJECT}/locations/{REGION}/publishers/google/models/{model_id}/operations/op-1"
+    );
+    Mock::given(method("POST"))
+        .and(request_target(format!("{PUBLISHER}/models/{model_id}:predictLongRunning")))
+        .and(body_json(json!({"instances": [{
+            "prompt": "A paper boat", "image": {"gcsUri": "gs://test-bucket/boat.png", "mimeType": "image/png"}
+        }], "parameters": {"generateAudio": false}})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(json!({"name": name, "done": false}).to_string()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(request_target(format!(
+            "{PUBLISHER}/models/{model_id}:fetchPredictOperation"
+        )))
+        .and(body_json(json!({"operationName": name})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(
+                json!({"name": name, "done": true, "response": {
+                    "videos": [{"gcsUri": "gs://test-bucket/boat.mp4", "mimeType": "video/mp4"}]
+                }})
+                .to_string(),
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider.video(model_id).unwrap();
+    let config = VertexVeoOptions(crate::GeminiVeoConfig::new().with_generate_audio(false));
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &config)
+        .unwrap();
+    let request = VideoRequest::new("A paper boat")
+        .unwrap()
+        .with_reference_image(
+            ImageEditInput::from_url("image/png", "gs://test-bucket/boat.png").unwrap(),
+        );
+    let running = model.submit_video(request, call).await.unwrap();
+    assert_eq!(running.state, VideoJobState::Running);
+    let finished = model
+        .video_status(&running.id, CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(finished.state, VideoJobState::Succeeded);
+    assert_eq!(
+        finished.videos[0].data,
+        MediaData::Url("gs://test-bucket/boat.mp4".to_string())
+    );
+    server.verify().await;
 }
 
 #[test]
@@ -67,7 +135,7 @@ fn vertex_model_lifecycle_uses_the_cloud_catalog() {
         assert_eq!(row.lifecycle(), &expected);
         assert_eq!(
             row.evidence().verified_at().value().to_string(),
-            "2026-12-07"
+            "2026-12-10"
         );
     }
     assert!(provider.language(FUTURE_MODEL).is_ok());
@@ -78,11 +146,11 @@ fn custom_replay(id: &str) -> ReplayDomain {
 }
 
 fn local_provider(
-    server: &Server,
+    server: &MockServer,
     publisher: &str,
     credential: VertexGeminiCredential,
 ) -> VertexGeminiProvider {
-    local_provider_builder(format!("{}{publisher}", server.url()), credential)
+    local_provider_builder(format!("{}{publisher}", server.uri()), credential)
         .build()
         .unwrap()
 }
@@ -144,7 +212,7 @@ fn official_endpoints_and_profiles_follow_vertex_addressing() {
             format!("https://{host}/v1/projects/{PROJECT}/locations/{location}/publishers/google")
         );
         let claims = provider.profile().verified_claims().unwrap();
-        assert_eq!(claims.len(), 3);
+        assert_eq!(claims.len(), 4);
         assert!(
             claims
                 .iter()
@@ -376,7 +444,7 @@ fn endpoint_modes_enforce_credential_and_replay_provenance() {
         .unwrap();
     assert!(custom.endpoint().policy().requires_tls());
     assert!(custom.profile().verified_claims().is_none());
-    assert_eq!(custom.profile().generic_claims().unwrap().len(), 3);
+    assert_eq!(custom.profile().generic_claims().unwrap().len(), 4);
 }
 
 #[test]
@@ -446,7 +514,8 @@ fn registry_registration_preserves_identity_and_future_model_ids() {
         [
             ModelFamily::Language,
             ModelFamily::Embedding,
-            ModelFamily::Image
+            ModelFamily::Image,
+            ModelFamily::Video,
         ]
     );
     let future_id = ModelId::new("private-Future_3.9@20261206").unwrap();
@@ -840,12 +909,13 @@ fn lookup_tool() -> ToolSpec {
 
 #[tokio::test]
 async fn generate_uses_vertex_publisher_wire_for_media_and_function_tools() {
-    let mut server = Server::new_async().await;
-    let mock = server.mock("POST", format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str())
-        .match_header("authorization", "Bearer test-vertex-bearer")
-        .match_header("x-goog-api-key", Matcher::Missing)
-        .match_header("accept", "application/json")
-        .match_body(Matcher::Json(json!({
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(request_target(format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent")))
+        .and(header("authorization", "Bearer test-vertex-bearer"))
+        .and(|request: &wiremock::Request| !request.headers.contains_key("x-goog-api-key"))
+        .and(header("accept", "application/json"))
+        .and(body_json(json!({
             "contents": [{"role": "user", "parts": [
                 {"text": "look up this image"},
                 {"inlineData": {"mimeType": "image/png", "data": "aW1hZ2U="}}
@@ -856,12 +926,17 @@ async fn generate_uses_vertex_publisher_wire_for_media_and_function_tools() {
             }]}],
             "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup"]}}
         })))
-        .with_status(200).with_header("content-type", "application/json")
-        .with_header("x-goog-request-id", "vertex-http-request")
-        .with_body(generated_response(json!([
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .insert_header("x-goog-request-id", "vertex-http-request")
+                .set_body_bytes(generated_response(json!([
             {"functionCall": {"id": "call-1", "name": "lookup", "args": {"key": "image"}}, "thoughtSignature": "c2ln"}
-        ])).to_string())
-        .create_async().await;
+        ])).to_string()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
     let provider = local_provider(
         &server,
         PUBLISHER,
@@ -903,21 +978,20 @@ async fn generate_uses_vertex_publisher_wire_for_media_and_function_tools() {
         response.provider_metadata()["google.request_id"],
         "vertex-http-request"
     );
-    mock.assert_async().await;
+    server.verify().await;
 }
 
 #[tokio::test]
 async fn structured_output_and_thinking_preserve_tool_suppression() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let schema =
         json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]});
-    let mock = server
-        .mock(
-            "POST",
-            format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
-        )
-        .match_header("authorization", "Bearer test-vertex-bearer")
-        .match_body(Matcher::Json(json!({
+    Mock::given(method("POST"))
+        .and(request_target(format!(
+            "{PUBLISHER}/models/{FUTURE_MODEL}:generateContent"
+        )))
+        .and(header("authorization", "Bearer test-vertex-bearer"))
+        .and(body_json(json!({
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
             "generationConfig": {
                 "topK": 20,
@@ -925,10 +999,13 @@ async fn structured_output_and_thinking_preserve_tool_suppression() {
                 "responseFormat": [{"text": {"mimeType": "APPLICATION_JSON", "schema": schema}}],
             },
         })))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(generated_response(json!([{"text": "{\"ok\":true}"}])).to_string())
-        .create_async()
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_bytes(generated_response(json!([{"text": "{\"ok\":true}"}])).to_string()),
+        )
+        .expect(1)
+        .mount(&server)
         .await;
     let provider = local_provider(
         &server,
@@ -967,12 +1044,12 @@ async fn structured_output_and_thinking_preserve_tool_suppression() {
         });
     let response = model.generate(request, options).await.unwrap();
     assert_eq!(response.output_text().as_deref(), Some("{\"ok\":true}"));
-    mock.assert_async().await;
+    server.verify().await;
 }
 
 #[tokio::test]
 async fn vertex_hosted_tools_and_cache_reference_use_native_publisher_requests() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let path = format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent");
     let stream_path = format!("{PUBLISHER}/models/{FUTURE_MODEL}:streamGenerateContent");
     let user_turn = json!({"role":"user","parts":[{"text":"hello"}]});
@@ -983,52 +1060,80 @@ async fn vertex_hosted_tools_and_cache_reference_use_native_publisher_requests()
     let config = json!({"mediaResolution":"MEDIA_RESOLUTION_HIGH"});
     let cache_name = "projects/123456789012/locations/us-central1/cachedContents/cache-example_1";
     let body = generated_response(json!([{"text":"answer"}]));
-    let google_search = server.mock("POST", path.as_str())
-        .match_body(Matcher::Json(json!({"contents":[user_turn],"tools":[{"googleSearch":{"blockingConfidence":"BLOCK_HIGH_AND_ABOVE"}}],"safetySettings":settings,"generationConfig":config})))
-        .with_body(body.to_string()).create_async().await;
-    let inherited_search = server
-        .mock("POST", path.as_str())
-        .match_body(Matcher::Json(
+    Mock::given(method("POST"))
+        .and(request_target(path.clone()))
+        .and(body_json(json!({"contents":[user_turn],"tools":[{"googleSearch":{"blockingConfidence":"BLOCK_HIGH_AND_ABOVE"}}],"safetySettings":settings,"generationConfig":config})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body.to_string()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(request_target(path.clone()))
+        .and(body_json(
             json!({"contents":[user_turn],"tools":[{"googleSearch":{}}]}),
         ))
-        .with_body(body.to_string())
-        .create_async()
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_string()))
+        .expect(1)
+        .mount(&server)
         .await;
-    let image_search = server.mock("POST", path.as_str())
-        .match_body(Matcher::Json(json!({"contents":[user_turn],"tools":[{"googleSearch":{"searchTypes":{"webSearch":{},"imageSearch":{}}}}]})))
-        .with_body(body.to_string()).create_async().await;
+    Mock::given(method("POST"))
+        .and(request_target(path.clone()))
+        .and(body_json(json!({"contents":[user_turn],"tools":[{"googleSearch":{"searchTypes":{"webSearch":{},"imageSearch":{}}}}]})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body.to_string()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
     let code = json!({"executableCode":{"language":"PYTHON","code":"print(4)"}});
     let output = json!({"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"4\n"}});
-    let code_execution = server
-        .mock("POST", path.as_str())
-        .match_body(Matcher::Json(
+    Mock::given(method("POST"))
+        .and(request_target(path.clone()))
+        .and(body_json(
             json!({"contents":[user_turn],"tools":[{"codeExecution":{}}]}),
         ))
-        .with_body(generated_response(json!([code,output,{"text":"4"}])).to_string())
-        .create_async()
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(generated_response(json!([code,output,{"text":"4"}])).to_string()),
+        )
+        .expect(1)
+        .mount(&server)
         .await;
-    let url_context = server
-        .mock("POST", path.as_str())
-        .match_body(Matcher::Json(
+    Mock::given(method("POST"))
+        .and(request_target(path.clone()))
+        .and(body_json(
             json!({"contents":[user_turn],"tools":[{"urlContext":{}}]}),
         ))
-        .with_body(body.to_string())
-        .create_async()
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_string()))
+        .expect(1)
+        .mount(&server)
         .await;
-    let maps = server
-        .mock("POST", path.as_str())
-        .match_body(Matcher::Json(
+    Mock::given(method("POST"))
+        .and(request_target(path))
+        .and(body_json(
             json!({"contents":[user_turn],"tools":[{"googleMaps":{"enableWidget":false}}]}),
         ))
-        .with_body(body.to_string())
-        .create_async()
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_string()))
+        .expect(1)
+        .mount(&server)
         .await;
-    let stream = server.mock("POST", stream_path.as_str()).match_query("alt=sse")
-        .match_body(Matcher::Json(json!({"contents":[user_turn],"cachedContent":cache_name,"safetySettings":settings,"generationConfig":config})))
-        .with_body(format!("data: {body}\n\n")).create_async().await;
+    Mock::given(method("POST"))
+        .and(request_target(format!("{stream_path}?alt=sse")))
+        .and(body_json(json!({"contents":[user_turn],"cachedContent":cache_name,"safetySettings":settings,"generationConfig":config})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(format!("data: {body}\n\n")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
 
     let model = local_provider_builder(
-        format!("{}{PUBLISHER}", server.url()),
+        format!("{}{PUBLISHER}", server.uri()),
         VertexGeminiCredential::access_token(TOKEN),
     )
     .with_generate_content_defaults(VertexGeminiGenerateContentOptions::new().with_google_search())
@@ -1121,27 +1226,18 @@ async fn vertex_hosted_tools_and_cache_reference_use_native_publisher_requests()
     assert!(
         matches!(events.last().and_then(LanguageStreamEvent::terminal), Some(StreamTerminal::Completed { response }) if response.output_text().as_deref() == Some("answer"))
     );
-    for mock in [
-        google_search,
-        inherited_search,
-        image_search,
-        code_execution,
-        url_context,
-        maps,
-        stream,
-    ] {
-        mock.assert_async().await;
-    }
+    server.verify().await;
 }
 
 #[tokio::test]
 async fn vertex_google_search_conflicts_are_rejected_before_transport() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let path = format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent");
-    let mock = server
-        .mock("POST", path.as_str())
+    Mock::given(method("POST"))
+        .and(request_target(path))
+        .respond_with(ResponseTemplate::new(200))
         .expect(0)
-        .create_async()
+        .mount(&server)
         .await;
     let model = local_provider(
         &server,
@@ -1167,7 +1263,7 @@ async fn vertex_google_search_conflicts_are_rejected_before_transport() {
             matches!(invalid.validate(), Err(siumai_core::ProviderOptionError::Rejected { path, .. }) if path == "hostedTools")
         );
     }
-    mock.assert_async().await;
+    server.verify().await;
 }
 
 #[test]
@@ -1233,26 +1329,26 @@ fn vertex_validation_checks_cache_scope_syntax_and_unique_controls() {
 
 #[tokio::test]
 async fn xhigh_thinking_uses_the_vertex_wire_and_preserves_conflict_validation() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let provider = local_provider(
         &server,
         PUBLISHER,
         VertexGeminiCredential::access_token(TOKEN),
     );
     let model = provider.language(FUTURE_MODEL).unwrap();
-    let mock = server
-        .mock(
-            "POST",
-            format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
-        )
-        .match_body(Matcher::Json(json!({
+    Mock::given(method("POST"))
+        .and(request_target(format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent")))
+        .and(body_json(json!({
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
             "generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "XHIGH"}},
         })))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(generated_response(json!([{"text": "hello"}])).to_string())
-        .create_async()
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_bytes(generated_response(json!([{"text": "hello"}])).to_string()),
+        )
+        .expect(1)
+        .mount(&server)
         .await;
     let request =
         LanguageRequest::new(vec![Message::user("hello")]).with_reasoning(ReasoningEffort::XHigh);
@@ -1284,7 +1380,7 @@ async fn xhigh_thinking_uses_the_vertex_wire_and_preserves_conflict_validation()
             .kind(),
         ErrorKind::Unsupported
     );
-    mock.assert_async().await;
+    server.verify().await;
 }
 
 #[test]
@@ -1389,7 +1485,7 @@ impl VertexGeminiTokenSource for CountingTokenSource {
 
 #[tokio::test]
 async fn streaming_resolves_dynamic_auth_and_settles_after_trailing_usage() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let source = Arc::new(CountingTokenSource(AtomicUsize::new(0)));
     let official = VertexGeminiProvider::builder()
         .with_project_location(PROJECT, REGION)
@@ -1416,28 +1512,25 @@ async fn streaming_resolves_dynamic_auth_and_settles_after_trailing_usage() {
         ]}}]}),
         json!({"responseId": "stream-1", "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2, "thoughtsTokenCount": 3, "totalTokenCount": 10}}),
     ];
-    let mock = server
-        .mock(
-            "POST",
-            format!("{PUBLISHER}/models/{FUTURE_MODEL}:streamGenerateContent").as_str(),
-        )
-        .match_query("alt=sse")
-        .match_header("accept", "text/event-stream")
-        .match_header("authorization", "Bearer dynamic-token-1")
-        .match_body(Matcher::Json(json!({
+    Mock::given(method("POST"))
+        .and(request_target(format!("{PUBLISHER}/models/{FUTURE_MODEL}:streamGenerateContent?alt=sse")))
+        .and(header("accept", "text/event-stream"))
+        .and(header("authorization", "Bearer dynamic-token-1"))
+        .and(body_json(json!({
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
             "tools": [{"functionDeclarations": [{"name": "lookup", "parametersJsonSchema": tool_schema()}]}],
             "generationConfig": {"thinkingConfig": {"includeThoughts": true}},
         })))
-        .with_status(200)
-        .with_header("content-type", "text/event-stream")
-        .with_body(
-            frames
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_bytes(frames
                 .iter()
                 .map(|frame| format!("data: {frame}\n\n"))
-                .collect::<String>(),
+                .collect::<String>()),
         )
-        .create_async()
+        .expect(1)
+        .mount(&server)
         .await;
     let request = LanguageRequest::new(vec![Message::user("hello")]).with_tools([ToolSpec::new(
         "lookup",
@@ -1483,18 +1576,20 @@ async fn streaming_resolves_dynamic_auth_and_settles_after_trailing_usage() {
     assert_eq!(response.usage().input_tokens, UsageValue::Known(5));
     assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(3));
     assert_eq!(response.usage().total_tokens, UsageValue::Known(10));
-    mock.assert_async().await;
+    server.verify().await;
 
-    let direct = server
-        .mock(
-            "POST",
-            format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
+    Mock::given(method("POST"))
+        .and(request_target(format!(
+            "{PUBLISHER}/models/{FUTURE_MODEL}:generateContent"
+        )))
+        .and(header("authorization", "Bearer dynamic-token-2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_bytes(generated_response(json!([{"text": "again"}])).to_string()),
         )
-        .match_header("authorization", "Bearer dynamic-token-2")
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(generated_response(json!([{"text": "again"}])).to_string())
-        .create_async()
+        .expect(1)
+        .mount(&server)
         .await;
     let response = model
         .generate(
@@ -1505,7 +1600,7 @@ async fn streaming_resolves_dynamic_auth_and_settles_after_trailing_usage() {
         .unwrap();
     assert_eq!(response.output_text().as_deref(), Some("again"));
     assert_eq!(source.0.load(Ordering::SeqCst), 2);
-    direct.assert_async().await;
+    server.verify().await;
 }
 
 struct FailingTokenSource;
@@ -1522,14 +1617,14 @@ impl VertexGeminiTokenSource for FailingTokenSource {
 
 #[tokio::test]
 async fn dynamic_auth_failure_is_sanitized_before_submission() {
-    let mut server = Server::new_async().await;
-    let mock = server
-        .mock(
-            "POST",
-            format!("{PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
-        )
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(request_target(format!(
+            "{PUBLISHER}/models/{FUTURE_MODEL}:generateContent"
+        )))
+        .respond_with(ResponseTemplate::new(200))
         .expect(0)
-        .create_async()
+        .mount(&server)
         .await;
     let provider = local_provider(
         &server,
@@ -1550,41 +1645,45 @@ async fn dynamic_auth_failure_is_sanitized_before_submission() {
     for diagnostic in [
         format!("{error:?}"),
         error.to_string(),
-        serde_json::to_string(error.error()).unwrap(),
+        serde_json::to_string(&error).unwrap(),
     ] {
         assert!(!diagnostic.contains("canary-dynamic-credential"));
     }
-    mock.assert_async().await;
+    server.verify().await;
 }
 
 #[tokio::test]
 async fn streaming_distinguishes_setup_failure_from_unexpected_eof() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let target = format!("{PUBLISHER}/models/{FUTURE_MODEL}:streamGenerateContent");
-    let setup_failure = server
-        .mock("POST", target.as_str())
-        .match_query("alt=sse")
-        .match_body(Matcher::Json(json!({
+    Mock::given(method("POST"))
+        .and(request_target(format!("{target}?alt=sse")))
+        .and(body_json(json!({
             "contents": [{"role": "user", "parts": [{"text": "forbidden"}]}],
         })))
-        .with_status(403)
-        .with_header("content-type", "application/json")
-        .with_body("private-error-body")
-        .create_async()
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("content-type", "application/json")
+                .set_body_bytes("private-error-body"),
+        )
+        .expect(1)
+        .mount(&server)
         .await;
-    let unfinished = server
-        .mock("POST", target.as_str())
-        .match_query("alt=sse")
-        .match_body(Matcher::Json(json!({
+    Mock::given(method("POST"))
+        .and(request_target(format!("{target}?alt=sse")))
+        .and(body_json(json!({
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
         })))
-        .with_status(200)
-        .with_header("content-type", "text/event-stream")
-        .with_body(format!(
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_bytes(format!(
             "data: {}\n\n",
             json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "partial"}]}}]})
-        ))
-        .create_async()
+        )),
+        )
+        .expect(1)
+        .mount(&server)
         .await;
     let provider = local_provider(
         &server,
@@ -1630,27 +1729,28 @@ async fn streaming_distinguishes_setup_failure_from_unexpected_eof() {
             .as_deref(),
         Some("partial")
     );
-    setup_failure.assert_async().await;
-    unfinished.assert_async().await;
+    server.verify().await;
 }
 
 #[tokio::test]
 async fn express_generation_uses_publisher_path_and_key_header() {
-    let mut server = Server::new_async().await;
-    let mock = server
-        .mock(
-            "POST",
-            format!("{EXPRESS_PUBLISHER}/models/{FUTURE_MODEL}:generateContent").as_str(),
-        )
-        .match_header("x-goog-api-key", KEY)
-        .match_header("authorization", Matcher::Missing)
-        .match_body(Matcher::Json(
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(request_target(format!(
+            "{EXPRESS_PUBLISHER}/models/{FUTURE_MODEL}:generateContent"
+        )))
+        .and(header("x-goog-api-key", KEY))
+        .and(|request: &wiremock::Request| !request.headers.contains_key("authorization"))
+        .and(body_json(
             json!({"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}),
         ))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(generated_response(json!([{"text": "express"}])).to_string())
-        .create_async()
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_bytes(generated_response(json!([{"text": "express"}])).to_string()),
+        )
+        .expect(1)
+        .mount(&server)
         .await;
     let provider = local_provider(
         &server,
@@ -1667,12 +1767,12 @@ async fn express_generation_uses_publisher_path_and_key_header() {
         .await
         .unwrap();
     assert_eq!(response.output_text().as_deref(), Some("express"));
-    mock.assert_async().await;
+    server.verify().await;
 }
 
 #[tokio::test]
 async fn vertex_text_embedding_uses_predict_and_preserves_input_usage() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let provider = local_provider(
         &server,
         PUBLISHER,
@@ -1690,16 +1790,23 @@ async fn vertex_text_embedding_uses_predict_and_preserves_input_usage() {
         (json!({"token_count": 3.0}), UsageValue::Known(10)),
         (Value::Null, UsageValue::Unknown),
     ] {
-        let mock = server.mock("POST", format!("{PUBLISHER}/models/{FUTURE_MODEL}:predict").as_str())
-            .match_header("authorization", "Bearer test-vertex-bearer")
-            .match_body(Matcher::Json(json!({"instances": [{"content": "first"}, {"content": "second"}],
+        let mock = Mock::given(method("POST"))
+            .and(request_target(format!("{PUBLISHER}/models/{FUTURE_MODEL}:predict")))
+            .and(header("authorization", "Bearer test-vertex-bearer"))
+            .and(body_json(json!({"instances": [{"content": "first"}, {"content": "second"}],
                 "parameters": {"autoTruncate": false, "outputDimensionality": 2}})))
-            .with_status(200).with_header("content-type", "application/json").with_header("x-request-id", "embed-1")
-            .with_body(json!({"predictions": [
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("x-request-id", "embed-1")
+                    .set_body_bytes(json!({"predictions": [
                 {"embeddings": {"values": [0.25, -0.5], "statistics": {"token_count": 7, "truncated": false}}},
                 {"embeddings": {"values": [-0.75, 1.0], "statistics": second_stats}},
-            ]}).to_string())
-            .create_async().await;
+            ]}).to_string()),
+            )
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
         let response = model
             .embed(request.clone(), CallOptions::default())
             .await
@@ -1707,13 +1814,13 @@ async fn vertex_text_embedding_uses_predict_and_preserves_input_usage() {
         assert_eq!(response.embeddings, [vec![0.25, -0.5], vec![-0.75, 1.0]]);
         assert_eq!(response.metadata.request_id.as_deref(), Some("embed-1"));
         assert_eq!(response.usage.input_tokens, usage);
-        mock.assert_async().await;
+        drop(mock);
     }
 }
 
 #[tokio::test]
 async fn vertex_predict_rejects_gemini_embedding_2_before_authentication() {
-    let server = Server::new_async().await;
+    let server = MockServer::start().await;
     let source = Arc::new(CountingTokenSource(AtomicUsize::new(0)));
     let provider = local_provider(
         &server,
@@ -1737,7 +1844,7 @@ async fn vertex_predict_rejects_gemini_embedding_2_before_authentication() {
 
 #[tokio::test]
 async fn vertex_predict_enforces_advertised_batch_limits_and_known_dimensions() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let source = Arc::new(CountingTokenSource(AtomicUsize::new(0)));
     let provider = local_provider(
         &server,
@@ -1801,18 +1908,24 @@ async fn vertex_predict_enforces_advertised_batch_limits_and_known_dimensions() 
             .with_dimensions(dimensions)
             .unwrap();
         model.limits().validate(&request).unwrap();
-        let mock = server.mock("POST", format!("{PUBLISHER}/models/{id}:predict").as_str())
-            .match_body(Matcher::Json(json!({
+        let mock = Mock::given(method("POST"))
+            .and(request_target(format!("{PUBLISHER}/models/{id}:predict")))
+            .and(body_json(json!({
                 "instances": vec![json!({"content": "hello"}); batch_size],
                 "parameters": {"autoTruncate": false, "outputDimensionality": dimensions},
             })))
-            .with_header("content-type", "application/json")
-            .with_body(json!({"predictions": vec![json!({"embeddings": {"values": vec![0.25; dimensions as usize]}}); batch_size]}).to_string())
-            .create_async().await;
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(json!({"predictions": vec![json!({"embeddings": {"values": vec![0.25; dimensions as usize]}}); batch_size]}).to_string()),
+            )
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
         let response = model.embed(request, CallOptions::default()).await.unwrap();
         assert_eq!(response.embeddings.len(), batch_size);
         assert_eq!(response.embeddings[0].len(), dimensions as usize);
-        mock.assert_async().await;
+        drop(mock);
     }
 }
 
@@ -1863,7 +1976,7 @@ async fn vertex_predict_does_not_resubmit_after_the_server_reads_the_body_and_di
 
 #[tokio::test]
 async fn vertex_embedding_rejects_truncated_or_invalid_predictions() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let provider = local_provider(
         &server,
         PUBLISHER,
@@ -1888,42 +2001,52 @@ async fn vertex_embedding_rejects_truncated_or_invalid_predictions() {
         json!({"token_count": -1}),
         json!({"token_count": 2.5}),
     ] {
-        let mock = server
-            .mock("POST", target.as_str())
-            .match_body(Matcher::Json(json!({
+        let mock = Mock::given(method("POST"))
+            .and(request_target(target.clone()))
+            .and(body_json(json!({
                 "instances": [{"content": "hello"}],
                 "parameters": {"autoTruncate": false},
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(json!({"predictions": [{"embeddings": {"values": [0.25], "statistics": statistics}}]}).to_string())
-            .create_async()
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(json!({"predictions": [{"embeddings": {"values": [0.25], "statistics": statistics}}]}).to_string()),
+            )
+            .expect(1)
+            .mount_as_scoped(&server)
             .await;
         let error = model
             .embed(request.clone(), CallOptions::default())
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
-        mock.assert_async().await;
+        drop(mock);
     }
 }
 
 #[tokio::test]
 async fn vertex_imagen_uses_predict_and_decodes_inline_images_in_order() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let model_id = "imagen-4.0-generate-001";
-    let mock = server.mock("POST", format!("{PUBLISHER}/models/{model_id}:predict").as_str())
-        .match_header("authorization", "Bearer test-vertex-bearer")
-        .match_body(Matcher::Json(json!({
+    Mock::given(method("POST"))
+        .and(request_target(format!("{PUBLISHER}/models/{model_id}:predict")))
+        .and(header("authorization", "Bearer test-vertex-bearer"))
+        .and(body_json(json!({
             "instances": [{"prompt": "a snowy mountain"}],
             "parameters": {"sampleCount": 2, "outputOptions": {"mimeType": "image/png"}},
         })))
-        .with_status(200).with_header("content-type", "application/json")
-        .with_header("x-goog-request-id", "image-1")
-        .with_body(json!({"predictions": [
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .insert_header("x-goog-request-id", "image-1")
+                .set_body_bytes(json!({"predictions": [
             {"bytesBase64Encoded": "Zmlyc3Q=", "mimeType": "image/png"},
             {"bytesBase64Encoded": "c2Vjb25k", "mimeType": "image/png", "prompt": "a snowy peak"},
-        ]}).to_string()).create_async().await;
+        ]}).to_string()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
     let provider = local_provider(
         &server,
         PUBLISHER,
@@ -1952,12 +2075,12 @@ async fn vertex_imagen_uses_predict_and_decodes_inline_images_in_order() {
     );
     assert_eq!(response.metadata.request_id.as_deref(), Some("image-1"));
     assert_eq!(response.usage.input_tokens, UsageValue::Unknown);
-    mock.assert_async().await;
+    server.verify().await;
 }
 
 #[tokio::test]
 async fn vertex_imagen_validates_output_count_format_and_prediction_data() {
-    let mut server = Server::new_async().await;
+    let server = MockServer::start().await;
     let provider = local_provider(
         &server,
         PUBLISHER,
@@ -2004,16 +2127,19 @@ async fn vertex_imagen_validates_output_count_format_and_prediction_data() {
             ErrorKind::ProtocolViolation,
         ),
     ] {
-        let mock = server
-            .mock("POST", target.as_str())
-            .match_body(Matcher::Json(json!({
+        let mock = Mock::given(method("POST"))
+            .and(request_target(target.clone()))
+            .and(body_json(json!({
                 "instances": [{"prompt": "a snowy mountain"}],
                 "parameters": {"sampleCount": 2, "outputOptions": {"mimeType": "image/jpeg"}},
             })))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(json!({"predictions": predictions}).to_string())
-            .create_async()
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(json!({"predictions": predictions}).to_string()),
+            )
+            .expect(1)
+            .mount_as_scoped(&server)
             .await;
         let error = model
             .generate_image(request.clone(), CallOptions::default())
@@ -2031,6 +2157,6 @@ async fn vertex_imagen_validates_output_count_format_and_prediction_data() {
             );
         }
         assert!(!format!("{error:?} {error}").contains("invalid-canary-data"));
-        mock.assert_async().await;
+        drop(mock);
     }
 }

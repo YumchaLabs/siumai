@@ -1,22 +1,23 @@
-//! Strict structured-output request shaping and final consumption.
-//!
-//! This module deliberately does not attempt to recover JSON from Markdown,
-//! prose, truncated fragments, or tool arguments. A final value is successful
-//! only after strict JSON parsing, JSON Schema validation, and typed decoding.
+//! Structured output configuration, strict local decoding, and bounded repair.
 
+use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::fmt;
-use std::marker::PhantomData;
 use std::sync::Arc;
 
+use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use siumai_core::{
-    CallOptions, ContentPart, LanguageCompletionReason, LanguageIncompleteReason, LanguageRequest,
-    LanguageResponse, LanguageTermination, Message, MessageRole, PartialStructuredOutput,
+    ContentPart, Error, LanguageCompletionReason, LanguageIncompleteReason, LanguageRequest,
+    LanguageResponse, LanguageTermination, Message, StructuredOutputSchemaRules,
     StructuredOutputSpec,
 };
 use thiserror::Error;
+
+#[cfg(feature = "json-schema")]
+use crate::JsonSchemaValidator;
+use crate::schema_dialect::{PreparedWireSchema, schema_for, validate_schema_budget};
 
 const REPAIR_INSTRUCTION: &str = "The previous structured-output response was invalid. Return one replacement JSON value that matches the requested schema. Do not call tools and do not wrap the JSON in Markdown or prose.";
 
@@ -50,12 +51,12 @@ impl SchemaValidationError {
 /// Applications or facade integrations can adapt a standards-compliant
 /// validator without changing the provider-neutral output contract.
 pub trait OutputSchemaValidator: Send + Sync {
-    /// Validate that the descriptor's schema can be used by this validator.
+    /// Validate that the local schema can be used by this validator.
     fn validate_schema(&self, _schema: &Value) -> Result<(), SchemaValidationError> {
         Ok(())
     }
 
-    /// Validate one parsed JSON instance against the descriptor's schema.
+    /// Validate one parsed JSON instance against the local schema.
     fn validate(&self, schema: &Value, instance: &Value) -> Result<(), SchemaValidationError>;
 }
 
@@ -68,27 +69,6 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct AnyJsonValidator;
-
-impl OutputSchemaValidator for AnyJsonValidator {
-    fn validate(&self, _schema: &Value, _instance: &Value) -> Result<(), SchemaValidationError> {
-        Ok(())
-    }
-}
-
-/// Invalid structured-output descriptor configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[non_exhaustive]
-pub enum OutputDescriptorError {
-    #[error("structured output name must not be empty")]
-    EmptyName,
-    #[error("structured output schema must be a JSON Schema object or boolean")]
-    InvalidSchemaShape,
-    #[error("structured output schema is invalid: {0}")]
-    InvalidSchema(#[source] SchemaValidationError),
-}
-
 /// Whether the runtime may spend one additional model step repairing output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -96,7 +76,7 @@ pub enum RepairPolicy {
     /// Never issue a repair model call.
     #[default]
     Disabled,
-    /// Permit one tool-free repair step for an initial parse/schema failure.
+    /// Permit one tool-free repair step for an initial parse, validation, or decode failure.
     OneAttempt,
 }
 
@@ -151,9 +131,12 @@ pub enum StructuredOutputFailureKind {
 }
 
 impl StructuredOutputFailureKind {
-    /// Only strict JSON parsing and schema mismatches are repair candidates.
+    /// Only JSON parsing, schema validation, and typed decoding failures can be repaired.
     pub const fn can_repair(self) -> bool {
-        matches!(self, Self::InvalidJson | Self::SchemaMismatch)
+        matches!(
+            self,
+            Self::InvalidJson | Self::SchemaMismatch | Self::TypedDecodeMismatch
+        )
     }
 }
 
@@ -179,8 +162,9 @@ impl fmt::Display for StructuredOutputFailureKind {
 #[derive(Debug)]
 enum StructuredOutputErrorSource {
     Json(serde_json::Error),
+    Decode(Error),
     Schema(SchemaValidationError),
-    Transport(siumai_core::Error),
+    Transport(Error),
 }
 
 /// A strict structured-output failure with the completed or incomplete response retained.
@@ -222,10 +206,7 @@ struct StructuredOutputErrorDetails {
 
 impl StructuredOutputError {
     /// Convert a model-call transport failure into a non-repairable output error.
-    pub fn from_transport(
-        source: siumai_core::Error,
-        attempt: StructuredOutputAttemptKind,
-    ) -> Self {
+    pub fn from_transport(source: Error, attempt: StructuredOutputAttemptKind) -> Self {
         Self {
             kind: StructuredOutputFailureKind::TransportFailure,
             attempt,
@@ -261,7 +242,7 @@ impl StructuredOutputError {
         self.details.parsed_value.as_ref()
     }
 
-    /// True only for the initial parse/schema failures that may be repaired.
+    /// True when an initial candidate can be repaired.
     pub const fn is_repair_eligible(&self) -> bool {
         matches!(self.attempt, StructuredOutputAttemptKind::Initial) && self.kind.can_repair()
     }
@@ -313,7 +294,7 @@ impl StructuredOutputError {
         parsed_value: Value,
         source: SchemaValidationError,
     ) -> Self {
-        let message = source.to_string();
+        let message = "the response failed local schema validation".to_owned();
         Self {
             kind: StructuredOutputFailureKind::SchemaMismatch,
             attempt,
@@ -332,7 +313,7 @@ impl StructuredOutputError {
         response: LanguageResponse,
         raw_output: String,
         parsed_value: Value,
-        source: serde_json::Error,
+        source: Error,
     ) -> Self {
         Self {
             kind: StructuredOutputFailureKind::TypedDecodeMismatch,
@@ -343,7 +324,7 @@ impl StructuredOutputError {
                 response: Some(Box::new(response)),
                 raw_output: Some(raw_output),
                 parsed_value: Some(parsed_value),
-                source: Some(StructuredOutputErrorSource::Json(source)),
+                source: Some(StructuredOutputErrorSource::Decode(source)),
             }),
         }
     }
@@ -363,320 +344,498 @@ impl StdError for StructuredOutputError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self.details.source.as_ref()? {
             StructuredOutputErrorSource::Json(source) => Some(source),
+            StructuredOutputErrorSource::Decode(source) => Some(source),
             StructuredOutputErrorSource::Schema(source) => Some(source),
             StructuredOutputErrorSource::Transport(source) => Some(source),
         }
     }
 }
 
-/// A fully validated structured-output value and its original response.
-#[derive(Debug, Clone)]
-pub struct StructuredOutputResult<T> {
-    value: T,
-    json: Value,
-    raw_output: String,
-    response: LanguageResponse,
-    attempt: StructuredOutputAttemptKind,
+/// The output contract selected for a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutputMode {
+    Text,
+    Json,
+    Object,
+    Array,
+    Choice,
 }
 
-impl<T> StructuredOutputResult<T> {
-    pub fn value(&self) -> &T {
-        &self.value
-    }
+type Decoder<T> = Arc<dyn Fn(Value) -> Result<T, Error> + Send + Sync>;
 
-    pub fn json(&self) -> &Value {
-        &self.json
-    }
+#[derive(Clone)]
+struct StructuredConfig {
+    spec: StructuredOutputSpec,
+    validator: Arc<dyn OutputSchemaValidator>,
+    wrapper_key: Option<&'static str>,
+}
 
-    pub fn raw_output(&self) -> &str {
-        &self.raw_output
-    }
+/// A validated output contract and decoder for a run. Wire schema lowering happens per model.
+pub struct Output<T = String> {
+    mode: OutputMode,
+    structured: Result<Option<Arc<StructuredConfig>>, Arc<Error>>,
+    decoder: Decoder<T>,
+    repair: RepairPolicy,
+    provisional_preview: bool,
+}
 
-    pub fn response(&self) -> &LanguageResponse {
-        &self.response
-    }
-
-    pub fn attempt(&self) -> StructuredOutputAttemptKind {
-        self.attempt
-    }
-
-    pub fn was_repaired(&self) -> bool {
-        matches!(self.attempt, StructuredOutputAttemptKind::Repair)
-    }
-
-    pub fn into_value(self) -> T {
-        self.value
-    }
-
-    pub fn into_parts(self) -> (T, Value, String, LanguageResponse) {
-        (self.value, self.json, self.raw_output, self.response)
+impl<T> Clone for Output<T> {
+    fn clone(&self) -> Self {
+        Self {
+            mode: self.mode,
+            structured: self.structured.clone(),
+            decoder: self.decoder.clone(),
+            repair: self.repair,
+            provisional_preview: self.provisional_preview,
+        }
     }
 }
 
-/// One tool-free repair step with inherited call-scoped controls.
-///
-/// The step engine must charge this as an additional model step in the same
-/// [`RunBudget`](crate::RunBudget) and usage ledger before executing it.
-/// `CallOptions` is cloned from the failed attempt, preserving its cancellation
-/// token and never extending its deadline.
+impl<T> fmt::Debug for Output<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Output")
+            .field("mode", &self.mode)
+            .field("repair", &self.repair)
+            .field("provisional_preview", &self.provisional_preview)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Output<String> {
+    /// Return the final assistant text.
+    pub fn text() -> Self {
+        Self {
+            mode: OutputMode::Text,
+            structured: Ok(None),
+            decoder: Arc::new(|value| match value {
+                Value::String(text) => Ok(text),
+                value => Ok(value.to_string()),
+            }),
+            repair: RepairPolicy::Disabled,
+            provisional_preview: false,
+        }
+    }
+
+    /// Decode a JSON object without requiring a Rust schema type.
+    pub fn json() -> Output<Value> {
+        let mut output = Output::from_schema(
+            OutputMode::Json,
+            "json_output".into(),
+            json!({"type": "object"}),
+            None,
+            |_: &Value, value: &Value| {
+                if value.is_object() {
+                    Ok(())
+                } else {
+                    Err(SchemaValidationError::new("expected a JSON object"))
+                }
+            },
+        );
+        output = output.with_provider_strict(false);
+        output
+    }
+
+    /// Derive and validate a JSON Schema for `T`. Requires the `json-schema` feature or
+    /// a caller-supplied validator via [`Output::with_schema`].
+    pub fn object<T: DeserializeOwned + JsonSchema + 'static>() -> Output<T> {
+        Self::structured_from_schema(
+            sanitize_schema_name(T::schema_name().as_ref()),
+            schema_for::<T>(),
+            Some("result"),
+        )
+    }
+
+    /// Validate an array and decode its elements. Use [`crate::RunStream::element_stream`]
+    /// to consume elements after the array has passed whole-output validation.
+    pub fn array<T: DeserializeOwned + JsonSchema + 'static>() -> Output<Vec<T>> {
+        let mut output = Self::structured_from_schema(
+            sanitize_schema_name(&format!("{}_list", T::schema_name())),
+            schema_for::<Vec<T>>(),
+            Some("elements"),
+        );
+        output.mode = OutputMode::Array;
+        output
+    }
+
+    /// Decode one of the supplied string labels.
+    pub fn choice(choices: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self::choice_with_guidance(choices.into_iter().map(Into::into).collect(), None)
+    }
+
+    pub(crate) fn choice_with_guidance(values: Vec<String>, guidance: Option<&str>) -> Self {
+        let schema = Self::choice_schema(&values, guidance);
+        let allowed = values.into_iter().collect::<BTreeSet<_>>();
+        if allowed.is_empty() || allowed.iter().any(|value| value.trim().is_empty()) {
+            let mut output = Self::text();
+            output.structured = Err(Arc::new(Error::invalid_input(
+                "structured choices require non-blank options",
+            )));
+            return output;
+        }
+        let output = Self::from_schema(
+            OutputMode::Choice,
+            "choice".to_owned(),
+            schema,
+            Some("result"),
+            move |_: &Value, value: &Value| {
+                if value
+                    .as_str()
+                    .is_some_and(|choice| allowed.contains(choice))
+                {
+                    Ok(())
+                } else {
+                    Err(SchemaValidationError::new(
+                        "expected one of the configured choices",
+                    ))
+                }
+            },
+        );
+        match guidance {
+            Some(text) => output.with_description(text),
+            None => output,
+        }
+    }
+
+    pub(crate) fn choice_schema(values: &[String], guidance: Option<&str>) -> Value {
+        let mut schema = json!({ "type": "string", "enum": values });
+        if let Some(guidance) = guidance {
+            schema["description"] = Value::String(guidance.to_owned());
+        }
+        schema
+    }
+
+    pub(crate) fn structured_from_schema<T: DeserializeOwned + 'static>(
+        name: String,
+        schema: Value,
+        wrapper_key: Option<&'static str>,
+    ) -> Output<T> {
+        let spec = StructuredOutputSpec {
+            name,
+            description: None,
+            schema,
+            strict: true,
+        };
+        Output {
+            mode: OutputMode::Object,
+            structured: compile_schema(spec, wrapper_key)
+                .map(Some)
+                .map_err(Arc::new),
+            decoder: Arc::new(decode_json::<T>),
+            repair: RepairPolicy::Disabled,
+            provisional_preview: false,
+        }
+    }
+}
+
+impl<T: DeserializeOwned + 'static> Output<T> {
+    /// Use a caller-supplied local schema and validator, with or without `json-schema`.
+    pub fn with_schema(
+        name: impl Into<String>,
+        schema: Value,
+        validator: impl OutputSchemaValidator + 'static,
+    ) -> Self {
+        Self::from_schema(OutputMode::Object, name.into(), schema, None, validator)
+    }
+
+    fn from_schema(
+        mode: OutputMode,
+        name: String,
+        schema: Value,
+        wrapper_key: Option<&'static str>,
+        validator: impl OutputSchemaValidator + 'static,
+    ) -> Self {
+        let spec = StructuredOutputSpec {
+            name: sanitize_schema_name(&name),
+            description: None,
+            schema,
+            strict: true,
+        };
+        let structured = check_schema_budget(&spec.schema).and_then(|()| {
+            validator.validate_schema(&spec.schema).map_err(|error| {
+                Error::invalid_input("invalid local output schema").with_source(error)
+            })?;
+            Ok(Some(Arc::new(StructuredConfig {
+                spec,
+                validator: Arc::new(validator),
+                wrapper_key,
+            })))
+        });
+        Self {
+            mode,
+            structured: structured.map_err(Arc::new),
+            decoder: Arc::new(decode_json::<T>),
+            repair: RepairPolicy::Disabled,
+            provisional_preview: false,
+        }
+    }
+}
+
+impl<T> Output<T> {
+    pub fn mode(&self) -> OutputMode {
+        self.mode
+    }
+
+    /// Local schema and provider strictness hint, before candidate wire lowering.
+    pub fn spec(&self) -> Option<&StructuredOutputSpec> {
+        self.structured
+            .as_ref()
+            .ok()?
+            .as_ref()
+            .map(|config| &config.spec)
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.edit_spec(|spec| spec.name = sanitize_schema_name(&name.into()));
+        self
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.edit_spec(|spec| spec.description = Some(description.into()));
+        self
+    }
+
+    /// Change the provider strictness hint. Local validation still uses the original schema.
+    pub fn with_provider_strict(mut self, strict: bool) -> Self {
+        self.edit_spec(|spec| spec.strict = strict);
+        self
+    }
+
+    fn edit_spec(&mut self, edit: impl FnOnce(&mut StructuredOutputSpec)) {
+        if let Ok(Some(config)) = &mut self.structured {
+            edit(&mut Arc::make_mut(config).spec);
+        }
+    }
+
+    pub fn with_repair(mut self, policy: RepairPolicy) -> Self {
+        self.repair = policy;
+        self
+    }
+
+    pub fn repair_once(self) -> Self {
+        self.with_repair(RepairPolicy::OneAttempt)
+    }
+
+    pub fn repair_policy(&self) -> RepairPolicy {
+        self.repair
+    }
+
+    /// Emit unvalidated, attempt-scoped JSON previews as the model streams.
+    pub fn with_provisional_preview(mut self, enabled: bool) -> Self {
+        self.provisional_preview = enabled;
+        self
+    }
+
+    pub(crate) fn provisional_preview(&self) -> bool {
+        self.provisional_preview
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        self.structured.as_ref().map(|_| ()).map_err(|error| {
+            Error::invalid_input("invalid structured output configuration")
+                .with_source(Arc::clone(error))
+        })
+    }
+
+    pub(crate) fn set_request_spec(&mut self, spec: StructuredOutputSpec) -> Result<(), Error> {
+        if self.spec().is_some() {
+            return Err(Error::configuration(
+                "request structured output conflicts with the configured Output",
+            ));
+        }
+        self.structured = Ok(Some(compile_schema(spec, None)?));
+        self.mode = OutputMode::Json;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_wire(
+        &self,
+        request: &mut LanguageRequest,
+        rules: StructuredOutputSchemaRules,
+    ) -> Result<Option<PreparedWireSchema>, Error> {
+        let Some(config) = self.structured.as_ref().ok().and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        let prepared = PreparedWireSchema::prepare(rules, &config.spec.schema, config.wrapper_key)
+            .map_err(|err| {
+                Error::unsupported("structured output schema is incompatible with model rules")
+                    .with_source(err)
+            })?;
+        request.structured_output = Some(StructuredOutputSpec {
+            schema: prepared.schema().clone(),
+            ..config.spec.clone()
+        });
+        Ok(Some(prepared))
+    }
+
+    pub(crate) fn try_map<U>(
+        self,
+        map: impl Fn(T) -> Result<U, Error> + Send + Sync + 'static,
+    ) -> Output<U>
+    where
+        T: 'static,
+    {
+        let decoder = self.decoder;
+        Output {
+            mode: self.mode,
+            structured: self.structured,
+            repair: self.repair,
+            provisional_preview: self.provisional_preview,
+            decoder: Arc::new(move |value| decoder(value).and_then(&map)),
+        }
+    }
+
+    pub(crate) fn decode_text(&self, text: String) -> Result<T, Error> {
+        (self.decoder)(Value::String(text))
+    }
+
+    pub(crate) fn decode_structured(
+        &self,
+        response: &LanguageResponse,
+        prepared: &PreparedWireSchema,
+        text: String,
+        attempt: StructuredOutputAttemptKind,
+    ) -> Result<(T, Value), StructuredOutputError> {
+        if let Some((kind, message)) = classify_response(response) {
+            return Err(StructuredOutputError::response_failure(
+                kind,
+                attempt,
+                message,
+                response.clone(),
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err(StructuredOutputError::response_failure(
+                StructuredOutputFailureKind::MissingOutput,
+                attempt,
+                "the final response contains no structured-output text",
+                response.clone(),
+            ));
+        }
+        let parsed = serde_json::from_str(&text).map_err(|source| {
+            StructuredOutputError::invalid_json(attempt, response.clone(), text.clone(), source)
+        })?;
+        let json = prepared.unwrap_value(parsed).map_err(|err| {
+            StructuredOutputError::response_failure(
+                StructuredOutputFailureKind::SchemaMismatch,
+                attempt,
+                err.to_string(),
+                response.clone(),
+            )
+        })?;
+        if let Ok(Some(config)) = &self.structured {
+            config
+                .validator
+                .validate(&config.spec.schema, &json)
+                .map_err(|source| {
+                    StructuredOutputError::schema_mismatch(
+                        attempt,
+                        response.clone(),
+                        text.clone(),
+                        json.clone(),
+                        source,
+                    )
+                })?;
+        }
+        let value = (self.decoder)(json.clone()).map_err(|source| {
+            StructuredOutputError::typed_decode_mismatch(
+                attempt,
+                response.clone(),
+                text,
+                json.clone(),
+                source,
+            )
+        })?;
+        Ok((value, json))
+    }
+}
+
+fn decode_json<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
+    serde_json::from_value(value).map_err(|error| {
+        Error::structured_output("structured output typed decode failed").with_source(error)
+    })
+}
+
+fn check_schema_budget(schema: &Value) -> Result<(), Error> {
+    if !schema.is_object() && !schema.is_boolean() {
+        return Err(Error::invalid_input(
+            "expected a JSON Schema object or boolean",
+        ));
+    }
+    validate_schema_budget(schema).map_err(|error| {
+        Error::invalid_input("structured output schema exceeds runtime limits").with_source(error)
+    })
+}
+
+fn compile_schema(
+    spec: StructuredOutputSpec,
+    wrapper_key: Option<&'static str>,
+) -> Result<Arc<StructuredConfig>, Error> {
+    check_schema_budget(&spec.schema)?;
+    #[cfg(feature = "json-schema")]
+    {
+        let validator = JsonSchemaValidator::new(&spec.schema).map_err(|error| {
+            Error::invalid_input("invalid local output schema").with_source(error)
+        })?;
+        Ok(Arc::new(StructuredConfig {
+            spec,
+            validator: Arc::new(validator),
+            wrapper_key,
+        }))
+    }
+    #[cfg(not(feature = "json-schema"))]
+    {
+        let _ = wrapper_key;
+        Err(Error::configuration(
+            "schema-derived structured output requires the json-schema feature or a custom validator",
+        ))
+    }
+}
+
+fn sanitize_schema_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if name.is_empty() {
+        "output".to_owned()
+    } else {
+        name
+    }
+}
+
+/// The rejected candidate and the repair prompt seeded from its assistant response.
 #[derive(Debug)]
 pub struct StructuredOutputRepair {
-    request: LanguageRequest,
-    call_options: CallOptions,
     initial_failure: StructuredOutputError,
 }
 
 impl StructuredOutputRepair {
-    pub fn request(&self) -> &LanguageRequest {
-        &self.request
-    }
-
-    pub fn call_options(&self) -> &CallOptions {
-        &self.call_options
+    pub(crate) fn new(initial_failure: StructuredOutputError) -> Self {
+        Self { initial_failure }
     }
 
     pub fn initial_failure(&self) -> &StructuredOutputError {
         &self.initial_failure
     }
 
-    pub fn into_parts(self) -> (LanguageRequest, CallOptions, StructuredOutputError) {
-        (self.request, self.call_options, self.initial_failure)
-    }
-}
-
-/// The single owner of structured-output schema, shaping, and final validation.
-pub struct OutputDescriptor<T> {
-    spec: StructuredOutputSpec,
-    repair_policy: RepairPolicy,
-    validator: Arc<dyn OutputSchemaValidator>,
-    output: PhantomData<fn() -> T>,
-}
-
-impl<T> Clone for OutputDescriptor<T> {
-    fn clone(&self) -> Self {
-        Self {
-            spec: self.spec.clone(),
-            repair_policy: self.repair_policy,
-            validator: Arc::clone(&self.validator),
-            output: PhantomData,
-        }
-    }
-}
-
-impl<T> fmt::Debug for OutputDescriptor<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OutputDescriptor")
-            .field("spec", &self.spec)
-            .field("repair_policy", &self.repair_policy)
-            .field("output_type", &std::any::type_name::<T>())
-            .finish_non_exhaustive()
-    }
-}
-
-impl<T> OutputDescriptor<T> {
-    /// Create a descriptor backed by an application-supplied JSON Schema validator.
-    pub fn new<V>(
-        name: impl Into<String>,
-        schema: Value,
-        validator: V,
-    ) -> Result<Self, OutputDescriptorError>
-    where
-        V: OutputSchemaValidator + 'static,
-    {
-        let name = name.into();
-        if name.trim().is_empty() {
-            return Err(OutputDescriptorError::EmptyName);
-        }
-        if !schema.is_object() && !schema.is_boolean() {
-            return Err(OutputDescriptorError::InvalidSchemaShape);
-        }
-        validator
-            .validate_schema(&schema)
-            .map_err(OutputDescriptorError::InvalidSchema)?;
-
-        Ok(Self {
-            spec: StructuredOutputSpec {
-                name,
-                description: None,
-                schema,
-                strict: true,
-            },
-            repair_policy: RepairPolicy::Disabled,
-            validator: Arc::new(validator),
-            output: PhantomData,
-        })
-    }
-
-    /// Create a typed JSON descriptor using the always-valid JSON Schema `true`.
-    ///
-    /// This still performs strict JSON parsing and typed decoding, but intentionally
-    /// imposes no additional shape beyond what `T` accepts.
-    pub fn typed_json(name: impl Into<String>) -> Result<Self, OutputDescriptorError> {
-        Self::new(name, Value::Bool(true), AnyJsonValidator)
-    }
-
-    pub fn with_description(mut self, description: impl Into<String>) -> Self {
-        let description = description.into();
-        self.spec.description = if description.trim().is_empty() {
-            None
-        } else {
-            Some(description)
-        };
-        self
-    }
-
-    /// Set the provider-native strictness hint without weakening final validation.
-    pub fn with_provider_strict(mut self, strict: bool) -> Self {
-        self.spec.strict = strict;
-        self
-    }
-
-    pub fn with_repair_policy(mut self, repair_policy: RepairPolicy) -> Self {
-        self.repair_policy = repair_policy;
-        self
-    }
-
-    pub fn spec(&self) -> &StructuredOutputSpec {
-        &self.spec
-    }
-
-    pub fn repair_policy(&self) -> RepairPolicy {
-        self.repair_policy
-    }
-
-    /// Make this descriptor the sole structured-output shape for one request.
-    pub fn shape_request(&self, mut request: LanguageRequest) -> LanguageRequest {
-        request.structured_output = Some(self.spec.clone());
-        request
-    }
-
-    /// Mark a streamed partial value as explicitly not schema-validated.
-    pub fn unvalidated_partial(&self, value: Value) -> PartialStructuredOutput {
-        PartialStructuredOutput::unvalidated(value)
-    }
-
-    /// Strictly consume the initial model response.
-    pub fn consume_response(
-        &self,
-        response: LanguageResponse,
-    ) -> Result<StructuredOutputResult<T>, StructuredOutputError>
-    where
-        T: DeserializeOwned,
-    {
-        self.consume(response, StructuredOutputAttemptKind::Initial)
-    }
-
-    /// Strictly consume the single repair response.
-    ///
-    /// Failures from this method are never eligible for another repair.
-    pub fn consume_repair_response(
-        &self,
-        response: LanguageResponse,
-    ) -> Result<StructuredOutputResult<T>, StructuredOutputError>
-    where
-        T: DeserializeOwned,
-    {
-        self.consume(response, StructuredOutputAttemptKind::Repair)
-    }
-
-    /// Build the only permitted repair step, consuming the initial failure.
-    ///
-    /// Repair call options require model-enforced tool suppression.
-    /// Disabled policies, non-parse/schema failures, and failures from an
-    /// existing repair attempt are returned unchanged.
-    pub fn plan_repair(
-        &self,
-        mut request: LanguageRequest,
-        failure: StructuredOutputError,
-        call_options: &CallOptions,
-    ) -> Result<StructuredOutputRepair, StructuredOutputError> {
-        if !self.repair_policy.allows(&failure) {
-            return Err(failure);
-        }
-
-        if let Some(response) = failure.response()
-            && let Some(message) = response.project_assistant_history().into_message()
+    pub(crate) fn append_messages(&self, messages: &mut Vec<Message>) {
+        if let Some(text) = self
+            .initial_failure
+            .response()
+            .and_then(LanguageResponse::output_text)
         {
-            request.messages.push(message);
+            messages.push(Message::assistant(text));
         }
-        request
-            .messages
-            .push(Message::text(MessageRole::User, REPAIR_INSTRUCTION));
-        request.tools.clear();
-        request.tool_choice = None;
-        request.structured_output = Some(self.spec.clone());
-
-        Ok(StructuredOutputRepair {
-            request,
-            call_options: call_options.clone().with_tools_disabled(true),
-            initial_failure: failure,
-        })
-    }
-
-    fn consume(
-        &self,
-        response: LanguageResponse,
-        attempt: StructuredOutputAttemptKind,
-    ) -> Result<StructuredOutputResult<T>, StructuredOutputError>
-    where
-        T: DeserializeOwned,
-    {
-        if let Some((kind, message)) = classify_response(&response) {
-            return Err(StructuredOutputError::response_failure(
-                kind, attempt, message, response,
-            ));
-        }
-
-        let raw_output = response
-            .content()
-            .iter()
-            .filter_map(|part| match part {
-                ContentPart::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
-
-        if raw_output.trim().is_empty() {
-            return Err(StructuredOutputError::response_failure(
-                StructuredOutputFailureKind::MissingOutput,
-                attempt,
-                "the final response contains no structured-output text",
-                response,
-            ));
-        }
-
-        let json = match serde_json::from_str::<Value>(&raw_output) {
-            Ok(json) => json,
-            Err(source) => {
-                return Err(StructuredOutputError::invalid_json(
-                    attempt, response, raw_output, source,
-                ));
-            }
-        };
-
-        if let Err(source) = self.validator.validate(&self.spec.schema, &json) {
-            return Err(StructuredOutputError::schema_mismatch(
-                attempt, response, raw_output, json, source,
-            ));
-        }
-
-        let value = match serde_json::from_value::<T>(json.clone()) {
-            Ok(value) => value,
-            Err(source) => {
-                return Err(StructuredOutputError::typed_decode_mismatch(
-                    attempt, response, raw_output, json, source,
-                ));
-            }
-        };
-
-        Ok(StructuredOutputResult {
-            value,
-            json,
-            raw_output,
-            response,
-            attempt,
-        })
+        messages.push(Message::user(REPAIR_INSTRUCTION));
     }
 }
 
@@ -748,44 +907,5 @@ pub(crate) fn classify_response(
         ))
     } else {
         None
-    }
-}
-
-#[cfg(test)]
-mod redaction_tests {
-    use super::*;
-    use siumai_core::{LanguageCompletionReason, LanguageTermination, Usage};
-
-    #[test]
-    fn debug_and_display_redact_raw_output_and_parsed_json() {
-        let secret = "CANARY_SECRET_MODEL_PAYLOAD_99812";
-        let response = LanguageResponse::new(
-            LanguageTermination::Completed(LanguageCompletionReason::Stop),
-            vec![ContentPart::Text {
-                text: format!("{{\"secret\":\"{secret}\"}}"),
-            }],
-            Usage::default(),
-        )
-        .expect("valid test response");
-        let err = StructuredOutputError::schema_mismatch(
-            StructuredOutputAttemptKind::Initial,
-            response,
-            format!("{{\"secret\":\"{secret}\"}}"),
-            serde_json::json!({ "secret": secret }),
-            SchemaValidationError::new("schema violation at /secret"),
-        );
-
-        let dbg = format!("{err:?}");
-        let disp = format!("{err}");
-        assert!(
-            !dbg.contains(secret),
-            "Debug leaked raw model payload: {dbg}"
-        );
-        assert!(
-            !disp.contains(secret),
-            "Display leaked raw model payload: {disp}"
-        );
-        assert!(err.raw_output().unwrap().contains(secret));
-        assert!(err.parsed_value().is_some());
     }
 }

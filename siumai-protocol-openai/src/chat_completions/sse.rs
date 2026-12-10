@@ -14,6 +14,8 @@ use siumai_core::{
     StreamTerminal, ToolCall, Usage, UsageUpdate, UsageUpdateKind,
 };
 
+use super::response::output_token_limit_reached;
+use crate::openai_error::SanitizedJsonError;
 use crate::outbound::{
     MAX_OUTPUT_BYTES, MAX_TOOL_CALLS, charge_bytes, generated_identity, json_size,
     serialize_tool_arguments, sse_frame,
@@ -60,7 +62,7 @@ impl ToolCallState {
                         ErrorKind::ProtocolViolation,
                         "streamed Chat Completions tool arguments did not form complete JSON",
                     )
-                    .with_source(source)
+                    .with_source(SanitizedJsonError::from(source))
                 })?;
             if &streamed_arguments != call.arguments() {
                 return Err(protocol_violation(
@@ -78,6 +80,7 @@ struct UsageProjection {
     completion_tokens: Option<u64>,
     total_tokens: Option<u64>,
     cached_tokens: Option<u64>,
+    prompt_audio_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
     completion_audio_tokens: Option<u64>,
 }
@@ -89,6 +92,7 @@ impl UsageProjection {
             completion_tokens: usage.output_tokens.value(),
             total_tokens: usage.total_tokens.value(),
             cached_tokens: usage.cache_read_tokens.value(),
+            prompt_audio_tokens: usage.audio_input_tokens.value(),
             reasoning_tokens: usage.reasoning_tokens.value(),
             completion_audio_tokens: usage.audio_output_tokens.value(),
         }
@@ -99,6 +103,7 @@ impl UsageProjection {
             && self.completion_tokens.is_none()
             && self.total_tokens.is_none()
             && self.cached_tokens.is_none()
+            && self.prompt_audio_tokens.is_none()
             && self.reasoning_tokens.is_none()
             && self.completion_audio_tokens.is_none()
     }
@@ -111,6 +116,7 @@ impl UsageProjection {
             completion_tokens: merge(self.completion_tokens, incoming.completion_tokens),
             total_tokens: merge(self.total_tokens, incoming.total_tokens),
             cached_tokens: merge(self.cached_tokens, incoming.cached_tokens),
+            prompt_audio_tokens: merge(self.prompt_audio_tokens, incoming.prompt_audio_tokens),
             reasoning_tokens: merge(self.reasoning_tokens, incoming.reasoning_tokens),
             completion_audio_tokens: merge(
                 self.completion_audio_tokens,
@@ -125,13 +131,17 @@ impl UsageProjection {
         insert_optional_u64(&mut usage, "completion_tokens", self.completion_tokens);
         insert_optional_u64(&mut usage, "total_tokens", self.total_tokens);
 
-        if let Some(cached_tokens) = self.cached_tokens {
+        let mut prompt_details = Map::new();
+        insert_optional_u64(&mut prompt_details, "cached_tokens", self.cached_tokens);
+        insert_optional_u64(
+            &mut prompt_details,
+            "audio_tokens",
+            self.prompt_audio_tokens,
+        );
+        if !prompt_details.is_empty() {
             usage.insert(
                 "prompt_tokens_details".to_string(),
-                Value::Object(Map::from_iter([(
-                    "cached_tokens".to_string(),
-                    Value::from(cached_tokens),
-                )])),
+                Value::Object(prompt_details),
             );
         }
 
@@ -620,18 +630,22 @@ impl ChatCompletionsSseEncoder {
                 "completed Chat Completions stream ended with an open content part",
             ));
         }
-        if self.tool_calls.values().any(|state| !state.completed) {
+        let finish_reason = finish_reason_value(response.termination())?;
+        let truncated = output_token_limit_reached(response.termination());
+        if self.tool_calls.values().any(|state| {
+            !state.completed
+                && (!truncated || serde_json::from_str::<Value>(&state.arguments).is_ok())
+        }) {
             return Err(protocol_violation(
                 "completed Chat Completions stream ended with unfinished tool input",
             ));
         }
         let model = self.resolve_response_model(response)?;
-        let finish_reason = finish_reason_value(response.termination())?;
         let projection = self
             .usage
             .merge(response.usage(), UsageUpdateKind::Snapshot);
 
-        let mut frames = self.terminal_content_frames(response, model)?;
+        let mut frames = self.terminal_content_frames(response, model, truncated)?;
         frames.push(data_frame(&chunk_payload(
             self.wire_id(),
             self.created,
@@ -662,6 +676,7 @@ impl ChatCompletionsSseEncoder {
         &self,
         response: &LanguageResponse,
         model: Option<&str>,
+        truncated: bool,
     ) -> Result<Vec<Bytes>, Error> {
         let mut frames = Vec::new();
         let mut tool_ids = BTreeSet::new();
@@ -713,8 +728,12 @@ impl ChatCompletionsSseEncoder {
                             "Chat Completions terminal response contained a duplicate tool call ID",
                         ));
                     }
+                    let state = self.tool_calls.get(call.id());
+                    if truncated && state.is_some_and(|state| !state.completed) {
+                        continue;
+                    }
                     let arguments = serialize_tool_arguments(call)?;
-                    if let Some(state) = self.tool_calls.get(call.id()) {
+                    if let Some(state) = state {
                         state.validate_completion(call)?;
                         continue;
                     }

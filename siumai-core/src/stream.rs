@@ -16,8 +16,9 @@ use crate::language::{
     DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT, LanguageResponse, OpaqueProviderItem,
     PartialLanguageOutput, PartialLanguageOutputPart,
 };
+use crate::model::ModelDescriptor;
 use crate::options::Cancellation;
-use crate::provider::ModelId;
+use crate::provider::{ModelId, RouteId};
 use crate::tool::{ExecutionOwner, ToolCall, ToolResult};
 use crate::usage::Usage;
 
@@ -29,6 +30,9 @@ use crate::usage::Usage;
 pub struct LanguageStream {
     inner: Pin<Box<dyn Stream<Item = LanguageStreamEvent> + Send + 'static>>,
     cancellation: Cancellation,
+    executed_descriptor: Option<ModelDescriptor>,
+    executed_route: Option<RouteId>,
+    restricts_partial_text: bool,
 }
 
 impl fmt::Debug for LanguageStream {
@@ -36,6 +40,9 @@ impl fmt::Debug for LanguageStream {
         formatter
             .debug_struct("LanguageStream")
             .field("is_cancelled", &self.cancellation.is_cancelled())
+            .field("executed_descriptor", &self.executed_descriptor)
+            .field("executed_route", &self.executed_route)
+            .field("restricts_partial_text", &self.restricts_partial_text)
             .finish_non_exhaustive()
     }
 }
@@ -49,12 +56,103 @@ impl Stream for LanguageStream {
 }
 
 impl LanguageStream {
+    /// Record the concrete executing model descriptor and optional Registry route
+    /// that established this stream and propagate them to the terminal response.
+    pub fn with_execution_identity(
+        self,
+        descriptor: ModelDescriptor,
+        route: Option<RouteId>,
+    ) -> Self {
+        let d = descriptor.clone();
+        let r = route.clone();
+        let mut mapped = self.map_events(move |event| match event {
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                    response: Box::new(response.with_execution_identity(d.clone(), r.clone())),
+                })
+            }
+            other => other,
+        });
+        mapped.executed_descriptor = Some(descriptor);
+        mapped.executed_route = route;
+        mapped
+    }
+
+    /// Record the executing identity only when an inner candidate has not already
+    /// stamped one, and propagate it to the terminal response when unstamped.
+    ///
+    /// Identity is recorded atomically so an outer fallback wrapper never grafts
+    /// its primary route onto an inner direct candidate that already stamped
+    /// `(descriptor, None)`.
+    pub fn ensure_execution_identity(
+        self,
+        descriptor: ModelDescriptor,
+        route: Option<RouteId>,
+    ) -> Self {
+        if self.executed_descriptor.is_some() {
+            return self;
+        }
+        let d = descriptor.clone();
+        let r = route.clone();
+        let mut mapped = self.map_events(move |event| match event {
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                    response: Box::new(response.ensure_execution_identity(d.clone(), r.clone())),
+                })
+            }
+            other => other,
+        });
+        mapped.executed_descriptor = Some(descriptor);
+        mapped.executed_route = route;
+        mapped
+    }
+
+    pub(crate) fn inherit_execution_identity(
+        mut self,
+        descriptor: Option<ModelDescriptor>,
+        route: Option<RouteId>,
+    ) -> Self {
+        if let Some(descriptor) = descriptor {
+            self.executed_descriptor = Some(descriptor);
+            self.executed_route = route;
+        } else if route.is_some() {
+            self.executed_route = route;
+        }
+        self
+    }
+
+    /// Return the actual executing model descriptor when recorded.
+    pub fn executed_descriptor(&self) -> Option<&ModelDescriptor> {
+        self.executed_descriptor.as_ref()
+    }
+
+    /// Return the actual executing Registry route when recorded.
+    pub fn executed_route(&self) -> Option<&RouteId> {
+        self.executed_route.as_ref()
+    }
+
+    /// Whether output policy restricts which text can be retained on interruption.
+    ///
+    /// Live deltas are not necessarily approved. On failure or cancellation,
+    /// use only the partial content supplied by the terminal event or its
+    /// error rather than reconstructing content from those deltas.
+    pub fn restricts_partial_text(&self) -> bool {
+        self.restricts_partial_text
+    }
+
+    pub(crate) fn restrict_partial_text(mut self) -> Self {
+        self.restricts_partial_text = true;
+        self
+    }
+
     /// Preserve the established stream lifecycle while adding outer route
     /// context to provider failures.
     pub fn with_route_context(self, route: crate::RouteId) -> Self {
-        established_stream(Cancellation::new(), move |_| {
-            self.map(move |event| Ok(with_route_context(event, &route)))
-        })
+        let route = self.executed_route.clone().unwrap_or(route);
+        let executed_route = Some(route.clone());
+        let mut mapped = self.map_events(move |event| with_route_context(event, &route));
+        mapped.executed_route = executed_route;
+        mapped
     }
 
     /// Map canonical events without introducing a second cancellation boundary.
@@ -63,16 +161,30 @@ impl LanguageStream {
         self,
         map: impl FnMut(LanguageStreamEvent) -> LanguageStreamEvent + Send + 'static,
     ) -> Self {
+        let cancellation = self.cancellation.clone();
+        let executed_descriptor = self.executed_descriptor.clone();
+        let executed_route = self.executed_route.clone();
+        let restricts_partial_text = self.restricts_partial_text;
         Self {
-            cancellation: self.cancellation.clone(),
+            cancellation,
             inner: Box::pin(self.map(map)),
+            executed_descriptor,
+            executed_route,
+            restricts_partial_text,
         }
     }
 }
 
 fn with_route_context(event: LanguageStreamEvent, route: &crate::RouteId) -> LanguageStreamEvent {
     match event {
-        LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
+        LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                response: Box::new(response.ensure_executed_route(route.clone())),
+            })
+        }
+        LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial })
+            if error.context().route.is_none() =>
+        {
             LanguageStreamEvent::Terminal(StreamTerminal::Failed {
                 error: error.with_route(route.clone()),
                 partial,
@@ -90,9 +202,7 @@ impl Drop for LanguageStream {
 
 /// Events emitted after a language stream has been established.
 ///
-/// Debug formatting uses the redacted representations of citations, usage,
-/// provider opaque items, and terminal responses.
-#[derive(Debug)]
+/// Debug formatting reports event metadata without exposing content payloads.
 #[non_exhaustive]
 pub enum LanguageStreamEvent {
     Started {
@@ -141,6 +251,89 @@ pub enum LanguageStreamEvent {
     ProviderOpaque(OpaqueProviderItem),
     Usage(UsageUpdate),
     Terminal(StreamTerminal),
+}
+
+impl fmt::Debug for LanguageStreamEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (variant, id) = match self {
+            Self::Started { id, model } => {
+                return formatter
+                    .debug_struct("Started")
+                    .field("id_bytes", &id.as_ref().map(String::len))
+                    .field("model", model)
+                    .finish();
+            }
+            Self::TextStart { id } => ("TextStart", id),
+            Self::TextDelta { id, delta } => return debug_delta(formatter, "TextDelta", id, delta),
+            Self::TextEnd { id } => ("TextEnd", id),
+            Self::ReasoningStart { id } => ("ReasoningStart", id),
+            Self::ReasoningDelta { id, delta } => {
+                return debug_delta(formatter, "ReasoningDelta", id, delta);
+            }
+            Self::ReasoningEnd { id } => ("ReasoningEnd", id),
+            Self::ToolInputStart { id, name, .. } => {
+                return formatter
+                    .debug_struct("ToolInputStart")
+                    .field("id_bytes", &id.len())
+                    .field("name_bytes", &name.len())
+                    .finish();
+            }
+            Self::ToolInputDelta { id, delta } => {
+                return debug_delta(formatter, "ToolInputDelta", id, delta);
+            }
+            Self::ToolCall(call) => {
+                return formatter
+                    .debug_struct("ToolCall")
+                    .field("id_bytes", &call.id().len())
+                    .field("name_bytes", &call.name().len())
+                    .finish_non_exhaustive();
+            }
+            Self::ToolResult(result) => {
+                return formatter
+                    .debug_struct("ToolResult")
+                    .field("id_bytes", &result.call_id.len())
+                    .field("name_bytes", &result.name.len())
+                    .finish_non_exhaustive();
+            }
+            Self::Citation(citation) => {
+                return formatter.debug_tuple("Citation").field(citation).finish();
+            }
+            Self::Refusal { reason } => {
+                return formatter
+                    .debug_struct("Refusal")
+                    .field("reason_bytes", &reason.as_ref().map(String::len))
+                    .finish();
+            }
+            Self::ProviderDeferred { id, .. } => ("ProviderDeferred", id),
+            Self::ProviderOpaque(item) => {
+                return formatter
+                    .debug_struct("ProviderOpaque")
+                    .field("encoded_json_bytes", &item.encoded_json_bytes())
+                    .finish_non_exhaustive();
+            }
+            Self::Usage(update) => return formatter.debug_tuple("Usage").field(update).finish(),
+            Self::Terminal(terminal) => {
+                return formatter.debug_tuple("Terminal").field(terminal).finish();
+            }
+        };
+        formatter
+            .debug_struct(variant)
+            .field("id_bytes", &id.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn debug_delta(
+    formatter: &mut fmt::Formatter<'_>,
+    variant: &str,
+    id: &str,
+    delta: &str,
+) -> fmt::Result {
+    formatter
+        .debug_struct(variant)
+        .field("id_bytes", &id.len())
+        .field("delta_bytes", &delta.len())
+        .finish()
 }
 
 impl LanguageStreamEvent {
@@ -208,7 +401,6 @@ impl From<Usage> for UsageUpdate {
 }
 
 /// Exactly one terminal outcome for an observed established stream.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum StreamTerminal {
     /// The stream reached a successful protocol terminal. The response
@@ -227,6 +419,29 @@ pub enum StreamTerminal {
         reason: String,
         partial: Option<PartialLanguageOutput>,
     },
+}
+
+impl fmt::Debug for StreamTerminal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Completed { response } => formatter
+                .debug_struct("Completed")
+                .field("content_items", &response.content().len())
+                .field("usage", response.usage())
+                .finish_non_exhaustive(),
+            Self::Failed { error, partial } => formatter
+                .debug_struct("Failed")
+                .field("error_kind", &error.kind())
+                .field("partial", partial)
+                .field("has_error_partial", &error.partial().is_some())
+                .finish_non_exhaustive(),
+            Self::Cancelled { reason, partial } => formatter
+                .debug_struct("Cancelled")
+                .field("reason_bytes", &reason.len())
+                .field("partial", partial)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl StreamTerminal {
@@ -416,10 +631,22 @@ pub trait LanguageStreamDecoder {
 
 /// Convert a protocol/runtime source into the public terminal-event contract.
 ///
-/// Source errors occur after establishment and therefore become `Failed` events.
-/// EOF without a terminal becomes `Failed(UnexpectedEof)`. Once a terminal event
-/// is emitted the source is dropped immediately and cannot emit another event.
+/// Source errors become `Failed` or `Cancelled` events after establishment.
+/// EOF without a terminal becomes `Failed(UnexpectedEof)`. The source is
+/// dropped before the terminal event is yielded.
 pub fn established_stream<S, F>(cancellation: Cancellation, source: F) -> LanguageStream
+where
+    F: FnOnce(Cancellation) -> S,
+    S: Stream<Item = Result<LanguageStreamEvent, Error>> + Send + 'static,
+{
+    established_stream_with_partial_policy(cancellation, false, source)
+}
+
+pub(crate) fn established_stream_with_partial_policy<S, F>(
+    cancellation: Cancellation,
+    restricts_partial_text: bool,
+    source: F,
+) -> LanguageStream
 where
     F: FnOnce(Cancellation) -> S,
     S: Stream<Item = Result<LanguageStreamEvent, Error>> + Send + 'static,
@@ -428,77 +655,56 @@ where
     let lifecycle_cancellation = stream_cancellation.clone();
     let source = source(stream_cancellation.clone());
     let inner = Box::pin(async_stream::stream! {
-        let source = source.fuse();
-        let cancelled = lifecycle_cancellation.token().cancelled_owned().fuse();
-        pin_mut!(source, cancelled);
-        let mut lifecycle = StreamLifecycle::default();
-        let mut observation = PartialObservation::default();
+        let terminal = {
+            let source = source.fuse();
+            let cancelled = lifecycle_cancellation.token().cancelled_owned().fuse();
+            pin_mut!(source, cancelled);
+            let mut observation = PartialObservation::default();
 
-        loop {
-            select_biased! {
-                _ = cancelled => {
-                    let terminal = LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+            let terminal = loop {
+                select_biased! {
+                    _ = cancelled => break StreamTerminal::Cancelled {
                         reason: "call cancelled".to_string(),
-                        partial: observation.finish(),
-                    });
-                    let _ = lifecycle.record(&terminal);
-                    yield terminal;
-                    break;
-                },
-                item = source.next() => {
-                    match item {
-                        Some(Ok(mut event)) => {
-                            observation.complete_terminal(&mut event);
-                            if let Err(contract_error) = lifecycle.record(&event) {
-                                yield LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                                    error: Error::from(contract_error),
-                                    partial: observation.finish(),
-                                });
-                                break;
-                            }
-                            let is_terminal = event.terminal().is_some();
-                            if !is_terminal {
-                                observation.observe(&event);
-                            }
-                            yield event;
-                            if is_terminal {
-                                break;
-                            }
-                        }
-                        Some(Err(error)) => {
-                            let partial = observation.finish();
-                            let terminal = if error.kind() == ErrorKind::Cancelled {
-                                LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
-                                    reason: error.message().to_string(),
-                                    partial,
-                                })
-                            } else {
-                                LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                                    error,
-                                    partial,
-                                })
+                        partial: None,
+                    },
+                    item = source.next() => match item {
+                        Some(Ok(LanguageStreamEvent::Terminal(terminal))) => {
+                            break match terminal.validate() {
+                                Ok(()) => terminal,
+                                Err(error) => StreamTerminal::Failed {
+                                    error: Error::from(error),
+                                    partial: None,
+                                },
                             };
-                            let _ = lifecycle.record(&terminal);
-                            yield terminal;
-                            break;
                         }
-                        None => {
-                            let terminal = LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                                error: Error::unexpected_eof(),
-                                partial: observation.finish(),
-                            });
-                            let _ = lifecycle.record(&terminal);
-                            yield terminal;
-                            break;
+                        Some(Ok(event)) => {
+                            observation.observe(&event, restricts_partial_text);
+                            yield event;
                         }
+                        Some(Err(mut error)) if error.kind() == ErrorKind::Cancelled => {
+                            break StreamTerminal::Cancelled {
+                                reason: error.message().to_string(),
+                                partial: error.take_partial().filter(|partial| partial.validate().is_ok()),
+                            };
+                        }
+                        Some(Err(error)) => break StreamTerminal::Failed { error, partial: None },
+                        None => break StreamTerminal::Failed {
+                            error: Error::unexpected_eof(),
+                            partial: None,
+                        },
                     }
                 }
-            }
-        }
+            };
+            observation.complete_terminal(terminal)
+        };
+        yield LanguageStreamEvent::Terminal(terminal);
     });
     LanguageStream {
         inner,
         cancellation: stream_cancellation,
+        executed_descriptor: None,
+        executed_route: None,
+        restricts_partial_text,
     }
 }
 
@@ -585,13 +791,18 @@ struct PartialObservation {
     reasoning_parts: BTreeMap<String, usize>,
     usage: Usage,
     has_usage: bool,
-    observed_text_bytes: usize,
-    disabled: bool,
+    observed_content_bytes: usize,
+    content_disabled: bool,
 }
 
 impl PartialObservation {
-    fn observe(&mut self, event: &LanguageStreamEvent) {
-        if self.disabled {
+    fn observe(&mut self, event: &LanguageStreamEvent, restricts_partial_text: bool) {
+        if let LanguageStreamEvent::Usage(update) = event {
+            update.merge_token_counts(&mut self.usage);
+            self.has_usage = true;
+            return;
+        }
+        if self.content_disabled || restricts_partial_text {
             return;
         }
         match event {
@@ -607,29 +818,28 @@ impl PartialObservation {
             LanguageStreamEvent::ReasoningDelta { id, delta } => {
                 self.push_delta(id, delta, true);
             }
-            LanguageStreamEvent::Refusal { reason } => {
-                if self.reserve_part(reason.as_ref().map_or(0, String::len)) {
-                    self.parts.push(PartialLanguageOutputPart::Refusal {
-                        reason: reason.clone(),
-                    });
-                }
+            LanguageStreamEvent::Refusal { reason }
+                if self.reserve_part(reason.as_ref().map_or(0, String::len)) =>
+            {
+                self.parts.push(PartialLanguageOutputPart::Refusal {
+                    reason: reason.clone(),
+                });
             }
-            LanguageStreamEvent::Usage(update) => self.observe_usage(update),
             _ => {}
         }
     }
 
-    fn complete_terminal(&mut self, event: &mut LanguageStreamEvent) {
-        let LanguageStreamEvent::Terminal(terminal) = event else {
-            return;
-        };
+    fn complete_terminal(self, terminal: StreamTerminal) -> StreamTerminal {
         match terminal {
-            StreamTerminal::Failed { partial, .. } | StreamTerminal::Cancelled { partial, .. } => {
-                if partial.is_none() {
-                    *partial = self.finish();
-                }
-            }
-            StreamTerminal::Completed { .. } => {}
+            StreamTerminal::Failed { error, partial } => StreamTerminal::Failed {
+                partial: self.finish(partial, error.partial()),
+                error,
+            },
+            StreamTerminal::Cancelled { reason, partial } => StreamTerminal::Cancelled {
+                reason,
+                partial: self.finish(partial, None),
+            },
+            terminal @ StreamTerminal::Completed { .. } => terminal,
         }
     }
 
@@ -642,7 +852,7 @@ impl PartialObservation {
         if let Some(index) = existing {
             return Some(*index);
         }
-        if !self.reserve_part(0) {
+        if !self.reserve_part(id.len()) {
             return None;
         }
         let index = self.parts.len();
@@ -673,23 +883,20 @@ impl PartialObservation {
             | PartialLanguageOutputPart::Reasoning { text } => text.len(),
             PartialLanguageOutputPart::Refusal { .. } => return,
         };
-        let Some(item_bytes) = current_bytes.checked_add(delta.len()) else {
-            self.disable();
-            return;
-        };
+        let item_bytes = id
+            .len()
+            .saturating_add(current_bytes)
+            .saturating_add(delta.len());
         if item_bytes > DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT {
             self.disable();
             return;
         }
-        let Some(total_bytes) = self.observed_text_bytes.checked_add(delta.len()) else {
-            self.disable();
-            return;
-        };
+        let total_bytes = self.observed_content_bytes.saturating_add(delta.len());
         if total_bytes > DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT {
             self.disable();
             return;
         }
-        self.observed_text_bytes = total_bytes;
+        self.observed_content_bytes = total_bytes;
         match &mut self.parts[index] {
             PartialLanguageOutputPart::Text { text }
             | PartialLanguageOutputPart::Reasoning { text } => text.push_str(delta),
@@ -704,51 +911,56 @@ impl PartialObservation {
             self.disable();
             return false;
         }
-        let Some(total_bytes) = self.observed_text_bytes.checked_add(bytes) else {
-            self.disable();
-            return false;
-        };
+        let total_bytes = self.observed_content_bytes.saturating_add(bytes);
         if total_bytes > DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT {
             self.disable();
             return false;
         }
-        self.observed_text_bytes = total_bytes;
+        self.observed_content_bytes = total_bytes;
         true
     }
 
-    fn observe_usage(&mut self, update: &UsageUpdate) {
-        update.merge_token_counts(&mut self.usage);
-        let provider = &update.usage.provider;
-        match update.kind {
-            UsageUpdateKind::Snapshot if !provider.is_empty() => {
-                self.usage.provider.clone_from(provider);
-            }
-            UsageUpdateKind::Delta => {
-                for (key, value) in provider {
-                    self.usage.provider.insert(key.clone(), value.clone());
-                }
-            }
-            UsageUpdateKind::Snapshot => {}
+    fn finish(
+        mut self,
+        terminal: Option<PartialLanguageOutput>,
+        error: Option<&PartialLanguageOutput>,
+    ) -> Option<PartialLanguageOutput> {
+        for partial in terminal.as_ref().into_iter().chain(error) {
+            self.usage.reconcile_token_snapshot(partial.usage());
+            self.has_usage = true;
         }
-        self.has_usage = true;
-    }
-
-    fn finish(&self) -> Option<PartialLanguageOutput> {
-        if self.disabled || (self.parts.is_empty() && !self.has_usage) {
+        let content = terminal
+            .or_else(|| error.cloned())
+            .map_or(self.parts, |partial| partial.into_parts().0);
+        if content.is_empty() && !self.has_usage {
             return None;
         }
-        PartialLanguageOutput::new(self.parts.clone(), self.usage.clone()).ok()
+        bounded_partial(content, self.usage, self.has_usage)
     }
 
     fn disable(&mut self) {
-        self.disabled = true;
+        self.content_disabled = true;
         self.parts.clear();
         self.text_parts.clear();
         self.reasoning_parts.clear();
-        self.usage = Usage::default();
-        self.has_usage = false;
-        self.observed_text_bytes = 0;
+        self.observed_content_bytes = 0;
     }
+}
+
+pub(crate) fn bounded_partial(
+    content: Vec<PartialLanguageOutputPart>,
+    usage: Usage,
+    has_usage: bool,
+) -> Option<PartialLanguageOutput> {
+    PartialLanguageOutput::new(content, usage.clone())
+        .or_else(|error| {
+            if has_usage {
+                PartialLanguageOutput::new(Vec::new(), usage)
+            } else {
+                Err(error)
+            }
+        })
+        .ok()
 }
 
 #[cfg(test)]
@@ -808,6 +1020,22 @@ mod tests {
             [LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. })]
                 if error.context().route.as_ref().map(crate::RouteId::as_str)
                     == Some("production")
+        ));
+    }
+
+    #[tokio::test]
+    async fn outer_route_preserves_an_already_recorded_stream_failure_route() {
+        let inner = crate::RouteId::new("inner").unwrap();
+        let outer = crate::RouteId::new("outer").unwrap();
+        let source = stream::iter([Err(
+            Error::new(ErrorKind::Provider, "request failed").with_route(inner.clone())
+        )]);
+        let mut stream =
+            established_stream(Cancellation::new(), |_| source).with_route_context(outer);
+        assert!(matches!(
+            stream.next().await,
+            Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. }))
+                if error.context().route.as_ref() == Some(&inner)
         ));
     }
 
@@ -965,6 +1193,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_source_error_reconciles_its_partial_with_observed_usage() {
+        let partial = PartialLanguageOutput::new(
+            vec![PartialLanguageOutputPart::Text {
+                text: "source partial".into(),
+            }],
+            Usage::default().with_output_tokens(3),
+        )
+        .unwrap();
+        let source = stream::iter([
+            Ok(LanguageStreamEvent::Usage(UsageUpdate::delta(
+                Usage::default().with_input_tokens(0),
+            ))),
+            Err(Error::cancelled("provider cancelled").with_partial(partial)),
+        ]);
+        let mut stream = established_stream(Cancellation::new(), |_| source);
+        assert!(matches!(
+            stream.next().await,
+            Some(LanguageStreamEvent::Usage(_))
+        ));
+        assert!(matches!(
+            stream.next().await,
+            Some(LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                partial: Some(partial), ..
+            })) if partial.output_text().as_deref() == Some("source partial")
+                && partial.usage().input_tokens_opt() == Some(0)
+                && partial.usage().output_tokens_opt() == Some(3)
+                && partial.usage().total_tokens_opt().is_none()
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_terminal_reconciles_all_usage_sources_without_replacing_terminal_content() {
+        let terminal_partial = PartialLanguageOutput::new(
+            vec![PartialLanguageOutputPart::Text {
+                text: "terminal partial".into(),
+            }],
+            Usage::default().with_output_tokens(4),
+        )
+        .unwrap();
+        let error_partial =
+            PartialLanguageOutput::new(Vec::new(), Usage::default().with_cache_read_tokens(2))
+                .unwrap();
+        let source = stream::iter([
+            Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                Usage::default().with_input_tokens(6).with_output_tokens(5),
+            ))),
+            Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                error: Error::new(ErrorKind::Provider, "failure").with_partial(error_partial),
+                partial: Some(terminal_partial),
+            })),
+        ]);
+        let mut stream = established_stream(Cancellation::new(), |_| source);
+        assert!(matches!(
+            stream.next().await,
+            Some(LanguageStreamEvent::Usage(_))
+        ));
+        assert!(matches!(
+            stream.next().await,
+            Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                partial: Some(partial), ..
+            })) if partial.output_text().as_deref() == Some("terminal partial")
+                && partial.usage().input_tokens_opt() == Some(6)
+                && partial.usage().output_tokens_opt() == Some(5)
+                && partial.usage().cache_read_tokens_opt() == Some(2)
+        ));
+    }
+
+    #[test]
+    fn partial_observation_bounds_retained_ids_and_does_not_store_provider_usage() {
+        let mut per_item = PartialObservation::default();
+        per_item.observe(
+            &LanguageStreamEvent::TextDelta {
+                id: "a".repeat(DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT),
+                delta: "over limit including id".into(),
+            },
+            false,
+        );
+        assert!(per_item.content_disabled);
+        assert!(per_item.text_parts.is_empty());
+
+        let mut total = PartialObservation {
+            observed_content_bytes: DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT - 1,
+            ..PartialObservation::default()
+        };
+        total.observe(
+            &LanguageStreamEvent::ReasoningStart { id: "id".into() },
+            false,
+        );
+        assert!(total.content_disabled);
+        assert!(total.reasoning_parts.is_empty());
+        for kind in [UsageUpdateKind::Snapshot, UsageUpdateKind::Delta] {
+            total.observe(
+                &LanguageStreamEvent::Usage(UsageUpdate::new(
+                    kind,
+                    Usage::default()
+                        .with_output_tokens(2)
+                        .with_provider_value("private", json!({"payload": true})),
+                )),
+                false,
+            );
+            assert!(total.usage.provider.is_empty());
+        }
+        let partial = total.finish(None, None).unwrap();
+        assert!(partial.content().is_empty());
+        assert_eq!(partial.usage().output_tokens_opt(), Some(4));
+    }
+
+    #[test]
+    fn event_debug_redacts_payloads_and_terminal_diagnostics() {
+        let secret = "private-stream-fixture";
+        let id = secret.to_owned();
+        let delta = secret.to_owned();
+        let events = [
+            LanguageStreamEvent::TextDelta {
+                id: id.clone(),
+                delta: delta.clone(),
+            },
+            LanguageStreamEvent::ReasoningDelta {
+                id: id.clone(),
+                delta: delta.clone(),
+            },
+            LanguageStreamEvent::ToolInputDelta { id, delta },
+            LanguageStreamEvent::Refusal {
+                reason: Some(secret.into()),
+            },
+            LanguageStreamEvent::ToolResult(ToolResult {
+                call_id: secret.into(),
+                name: "result".into(),
+                outcome: ToolOutcome::Success {
+                    value: json!({"content": secret}),
+                },
+            }),
+            LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                reason: secret.into(),
+                partial: None,
+            }),
+            LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                error: Error::new(ErrorKind::Provider, secret),
+                partial: None,
+            }),
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                response: Box::new(
+                    LanguageResponse::incomplete(
+                        vec![ContentPart::text(secret)],
+                        LanguageIncompleteReason::Other(secret.into()),
+                        Usage::default(),
+                    )
+                    .unwrap(),
+                ),
+            }),
+        ];
+        for (event, variant) in events.iter().zip([
+            "TextDelta",
+            "ReasoningDelta",
+            "ToolInputDelta",
+            "Refusal",
+            "ToolResult",
+            "Cancelled",
+            "Failed",
+            "Completed",
+        ]) {
+            let debug = format!("{event:?}");
+            assert!(debug.contains(variant));
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
+
+    #[tokio::test]
     async fn provider_tool_results_are_first_class_stream_events() {
         let result = ToolResult {
             call_id: "call_1".to_string(),
@@ -1046,6 +1442,45 @@ mod tests {
         assert!(stream.next().await.is_some());
         drop(stream);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn canonical_terminal_releases_the_source_before_the_consumer_polls_again() {
+        let response = LanguageResponse::incomplete(
+            Vec::new(),
+            LanguageIncompleteReason::MaxOutputTokens,
+            Usage::default(),
+        )
+        .unwrap();
+        for terminal in [
+            StreamTerminal::Completed {
+                response: Box::new(response),
+            },
+            StreamTerminal::Failed {
+                error: Error::new(ErrorKind::Provider, "failure"),
+                partial: None,
+            },
+            StreamTerminal::Cancelled {
+                reason: "cancelled".into(),
+                partial: None,
+            },
+        ] {
+            let marker = Arc::new(());
+            let upstream_marker = Arc::clone(&marker);
+            let mut stream = established_stream(Cancellation::new(), |_| {
+                async_stream::stream! {
+                    let _marker = upstream_marker;
+                    yield Ok(LanguageStreamEvent::Terminal(terminal));
+                    std::future::pending::<()>().await;
+                }
+            });
+            assert_eq!(Arc::strong_count(&marker), 2);
+            assert!(matches!(
+                stream.next().await,
+                Some(LanguageStreamEvent::Terminal(_))
+            ));
+            assert_eq!(Arc::strong_count(&marker), 1);
+        }
     }
 
     #[tokio::test]

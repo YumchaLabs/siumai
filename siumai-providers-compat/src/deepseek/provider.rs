@@ -114,7 +114,7 @@ pub struct DeepSeekProvider {
 impl DeepSeekProvider {
     /// Construct the default provider using `DEEPSEEK_API_KEY`.
     pub fn from_env() -> Result<Self, DeepSeekConfigError> {
-        let key = crate::internal::env::nonblank("DEEPSEEK_API_KEY")
+        let key = siumai_compat_core::env::nonblank("DEEPSEEK_API_KEY")
             .ok_or(DeepSeekConfigError::MissingApiKey)?;
         Self::builder(DeepSeekCredential::api_key(key)).build()
     }

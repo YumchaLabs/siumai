@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
-use serde::{Deserialize, Deserializer};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::MessagesAssignedServiceTier;
@@ -34,12 +36,18 @@ pub(crate) struct UsageWire {
     pub speed: Option<String>,
     pub inference_geo: Option<String>,
     pub server_tool_use: Option<Value>,
+    pub iterations: Option<Vec<MessagesUsageIteration>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
 
 impl UsageWire {
     pub fn merge(&mut self, update: Self) {
+        if self.served_fallback().is_none() && update.served_fallback().is_some() {
+            self.cache_creation_input_tokens = None;
+            self.cache_read_input_tokens = None;
+            self.extra.remove("cache_creation");
+        }
         merge_optional(&mut self.input_tokens, update.input_tokens);
         merge_optional(&mut self.output_tokens, update.output_tokens);
         merge_optional(
@@ -58,7 +66,15 @@ impl UsageWire {
         merge_optional(&mut self.speed, update.speed);
         merge_optional(&mut self.inference_geo, update.inference_geo);
         merge_optional(&mut self.server_tool_use, update.server_tool_use);
+        merge_optional(&mut self.iterations, update.iterations);
         self.extra.extend(update.extra);
+    }
+
+    pub fn served_fallback(&self) -> Option<&MessagesUsageIteration> {
+        self.iterations
+            .as_ref()?
+            .iter()
+            .rfind(|iteration| iteration.kind == MessagesUsageIterationKind::FallbackMessage)
     }
 
     pub fn provider_details(&self) -> Map<String, Value> {
@@ -99,12 +115,138 @@ impl UsageWire {
         if let Some(server_tool_use) = &self.server_tool_use {
             details.insert("server_tool_use".to_string(), server_tool_use.clone());
         }
+        if let Some(iterations) = &self.iterations {
+            details.insert("iterations".to_string(), serde_json::json!(iterations));
+        }
         details
     }
+}
 
-    pub fn iterations(&self) -> Option<&Value> {
-        self.extra.get("iterations")
+/// The model work attributed to one entry in Anthropic Messages usage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessagesUsageIterationKind {
+    Compaction,
+    Message,
+    AdvisorMessage,
+    FallbackMessage,
+    Other(String),
+}
+
+impl Serialize for MessagesUsageIterationKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(match self {
+            Self::Compaction => "compaction",
+            Self::Message => "message",
+            Self::AdvisorMessage => "advisor_message",
+            Self::FallbackMessage => "fallback_message",
+            Self::Other(value) => value,
+        })
     }
+}
+
+impl<'de> Deserialize<'de> for MessagesUsageIterationKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct IterationKindVisitor;
+
+        impl Visitor<'_> for IterationKindVisitor {
+            type Value = MessagesUsageIterationKind;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an Anthropic usage iteration type string")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(match value {
+                    "compaction" => MessagesUsageIterationKind::Compaction,
+                    "message" => MessagesUsageIterationKind::Message,
+                    "advisor_message" => MessagesUsageIterationKind::AdvisorMessage,
+                    "fallback_message" => MessagesUsageIterationKind::FallbackMessage,
+                    other => MessagesUsageIterationKind::Other(other.to_owned()),
+                })
+            }
+        }
+
+        deserializer.deserialize_str(IterationKindVisitor)
+    }
+}
+
+/// Cache creation tokens attributed to each TTL in a usage iteration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct MessagesIterationCacheCreation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral_5m_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral_1h_input_tokens: Option<u64>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+impl MessagesIterationCacheCreation {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ephemeral_5m_input_tokens.is_none()
+            && self.ephemeral_1h_input_tokens.is_none()
+            && self.extra.is_empty()
+    }
+
+    pub(crate) fn total(&self) -> Option<u64> {
+        if !self.extra.is_empty() {
+            return None;
+        }
+        self.ephemeral_5m_input_tokens?
+            .checked_add(self.ephemeral_1h_input_tokens?)
+    }
+}
+
+impl<'de> Deserialize<'de> for MessagesIterationCacheCreation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut extra = BTreeMap::<String, Value>::deserialize(deserializer)?;
+        let mut take_count = |field| {
+            let count = extra.get(field).and_then(Value::as_u64)?;
+            extra.remove(field);
+            Some(count)
+        };
+        Ok(Self {
+            ephemeral_5m_input_tokens: take_count("ephemeral_5m_input_tokens"),
+            ephemeral_1h_input_tokens: take_count("ephemeral_1h_input_tokens"),
+            extra,
+        })
+    }
+}
+
+/// Per-model billing details from the Anthropic Messages `usage.iterations` array.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct MessagesUsageIteration {
+    #[serde(rename = "type")]
+    pub kind: MessagesUsageIterationKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_creation: Option<MessagesIterationCacheCreation>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone)]

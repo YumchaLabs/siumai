@@ -14,6 +14,25 @@ const MAX_CLASSIFIER_NODES: usize = 128;
 const MAX_CLASSIFIER_TEXT_BYTES: usize = 8 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 256;
 
+/// A JSON decoding cause that retains the error location without retaining payload text.
+#[derive(Debug, thiserror::Error)]
+#[error("JSON {category:?} error at line {line}, column {column}")]
+pub(crate) struct SanitizedJsonError {
+    category: serde_json::error::Category,
+    line: usize,
+    column: usize,
+}
+
+impl From<serde_json::Error> for SanitizedJsonError {
+    fn from(error: serde_json::Error) -> Self {
+        Self {
+            category: error.classify(),
+            line: error.line(),
+            column: error.column(),
+        }
+    }
+}
+
 /// Matchable metadata carried by an OpenAI-family error envelope.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenAiErrorMetadata {
@@ -118,6 +137,7 @@ fn classify_identifier(identifier: &str) -> Option<ErrorKind> {
         | "prompt_too_long" => Some(ErrorKind::ContextWindowExceeded),
         "rate_limit_exceeded"
         | "rate_limit_error"
+        | "rate_limited"
         | "concurrency_limit_exceeded"
         | "concurrency_limit_error"
         | "too_many_requests" => Some(ErrorKind::RateLimited),
@@ -126,6 +146,7 @@ fn classify_identifier(identifier: &str) -> Option<ErrorKind> {
         | "billing_hard_limit_reached"
         | "quota_exceeded" => Some(ErrorKind::QuotaExceeded),
         "timeout" | "timeout_error" | "request_timeout" => Some(ErrorKind::Timeout),
+        "cancelled" | "canceled" => Some(ErrorKind::Cancelled),
         "invalid_input" | "invalid_parameter" | "invalid_request_error" => {
             Some(ErrorKind::InvalidInput)
         }

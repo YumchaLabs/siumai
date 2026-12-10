@@ -1,12 +1,7 @@
-use std::sync::Arc;
-
 use serde_json::{Value, json};
-use siumai_core::{CallOptions, LanguageRequest, Message, ReplayDomain, ReplayDomainId};
+use siumai_core::{LanguageRequest, Message, ReplayDomain, ReplayDomainId};
 use siumai_provider_bedrock::{BedrockCredential, BedrockProvider, models};
-use siumai_runtime::{
-    JsonSchemaValidator, OutputDescriptor, RepairPolicy, StructuredOutputFailureKind,
-    StructuredOutputRunner,
-};
+use siumai_runtime::{Agent, JsonSchemaValidator, Output, RepairPolicy};
 use siumai_transport::{EndpointConfig, ProviderHttpTransportSettings};
 use wiremock::{
     Mock, MockServer,
@@ -33,13 +28,12 @@ async fn runtime_repairs_a_bedrock_schema_mismatch_with_a_followup_user_message(
         "type":"object", "properties":{"count":{"type":"integer"}},
         "required":["count"], "additionalProperties":false,
     });
-    let descriptor = OutputDescriptor::<Value>::new(
+    let output = Output::<Value>::with_schema(
         "result",
         schema.clone(),
         JsonSchemaValidator::new(&schema).unwrap(),
     )
-    .unwrap()
-    .with_repair_policy(RepairPolicy::OneAttempt);
+    .with_repair(RepairPolicy::OneAttempt);
     let target = "/model/anthropic.claude-sonnet-4-6/converse-stream";
     for (turns, text) in [(1, r#"{"count":"two"}"#), (3, r#"{"count":2}"#)] {
         Mock::given(method("POST"))
@@ -59,20 +53,24 @@ async fn runtime_repairs_a_bedrock_schema_mismatch_with_a_followup_user_message(
             .await;
     }
 
-    let result = StructuredOutputRunner::new(Arc::new(model), descriptor)
-        .generate(
-            LanguageRequest::new(vec![Message::user("Count the entries.")]),
-            CallOptions::default(),
-        )
+    let result = Agent::builder(model)
+        .output(output)
+        .build()
+        .unwrap()
+        .stream(LanguageRequest::new(vec![Message::user(
+            "Count the entries.",
+        )]))
         .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap()
+        .into_completed()
         .unwrap();
     assert!(result.was_repaired());
-    assert_eq!(
-        result.initial_failure().unwrap().kind(),
-        StructuredOutputFailureKind::SchemaMismatch
-    );
-    assert_eq!(result.output().value(), &json!({"count":2}));
-    assert_eq!(result.report().steps().len(), 2);
+    assert_eq!(result.output, json!({"count":2}));
+    assert_eq!(result.steps().len(), 2);
+    assert!(result.steps()[1].is_repair());
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);

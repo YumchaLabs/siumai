@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -32,6 +34,9 @@ class PackageFileListTests(unittest.TestCase):
             ".env.production",
             "config.local.toml",
             "credentials.json",
+            "fixtures/credentials/aws.json",
+            "fixtures/live-canary/response.json",
+            "fixtures/live_canary/response.json",
             "private-key.pem",
             "release-token.p12",
             "service-account-production.json",
@@ -126,6 +131,59 @@ class PackageFileListTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(CHECKER.PackageFileListError, "exceeds 4 bytes"):
                 CHECKER.capture_cargo_package_file_list(allow_dirty=False)
+
+    def test_packaged_licenses_must_match_package_count(self) -> None:
+        valid = (
+            b"Cargo.toml\nLICENSE-APACHE\nLICENSE-MIT\nsrc/lib.rs\n"
+            b"Cargo.toml\nLICENSE-APACHE\nLICENSE-MIT\nsrc/lib.rs\n"
+        )
+        self.assertEqual(CHECKER.validate_packaged_licenses(io.BytesIO(valid)), 2)
+
+        missing = (
+            b"Cargo.toml\nLICENSE-APACHE\nLICENSE-MIT\n"
+            b"Cargo.toml\nLICENSE-APACHE\n"
+        )
+        with self.assertRaisesRegex(
+            CHECKER.PackageFileListError, "expected 2 packaged LICENSE-MIT files, found 1"
+        ):
+            CHECKER.validate_packaged_licenses(io.BytesIO(missing))
+
+    def test_workspace_license_files_detect_missing_and_drifted_copies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate_dir = root / "crate-a"
+            crate_dir.mkdir()
+            (root / "LICENSE-MIT").write_text("mit-text\n", encoding="utf-8")
+            (root / "LICENSE-APACHE").write_text("apache-text\n", encoding="utf-8")
+            (crate_dir / "LICENSE-MIT").write_text("mit-text\n", encoding="utf-8")
+            (crate_dir / "LICENSE-APACHE").write_text("apache-text\n", encoding="utf-8")
+            metadata = json.dumps(
+                {
+                    "packages": [
+                        {
+                            "name": "crate-a",
+                            "manifest_path": str(crate_dir / "Cargo.toml"),
+                            "publish": None,
+                        }
+                    ]
+                }
+            )
+            with patch.object(CHECKER.subprocess, "check_output", return_value=metadata):
+                self.assertEqual(CHECKER.validate_workspace_license_files(root), 1)
+
+            (crate_dir / "LICENSE-MIT").write_text("drifted\n", encoding="utf-8")
+            with patch.object(CHECKER.subprocess, "check_output", return_value=metadata):
+                with self.assertRaisesRegex(
+                    CHECKER.PackageFileListError, "crate-a LICENSE-MIT differs"
+                ):
+                    CHECKER.validate_workspace_license_files(root)
+
+            (crate_dir / "LICENSE-MIT").unlink()
+            with patch.object(CHECKER.subprocess, "check_output", return_value=metadata):
+                with self.assertRaisesRegex(
+                    CHECKER.PackageFileListError, "crate-a is missing LICENSE-MIT"
+                ):
+                    CHECKER.validate_workspace_license_files(root)
 
 
 if __name__ == "__main__":

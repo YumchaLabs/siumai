@@ -5,6 +5,7 @@ pub use siumai_providers_compat::deepseek::{
     DeepSeekLanguageApi, DeepSeekLanguageModel, DeepSeekProfileError, DeepSeekProvider,
     DeepSeekProviderBuilder, DynamicCredentialSource,
 };
+pub use siumai_providers_compat::{BearerCredential, CredentialRequest};
 
 pub mod models {
     pub use siumai_providers_compat::deepseek::models::{

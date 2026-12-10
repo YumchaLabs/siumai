@@ -1,9 +1,31 @@
 //! Provider-neutral high-level execution runtime for Siumai language models.
 //!
-//! Offers both ergonomic high-level entry points ([`generate_text`], [`stream_text`],
-//! [`generate_object`], [`stream_object`], [`Agent`], [`Tool`], [`Output`]), stateful
-//! [`Conversation`] history, [`decide`] for routing, [`batch_map`] for bounded concurrency,
-//! and lower-level primitives ([`Runtime`], [`ToolLoop`], [`OutputDescriptor`]).
+//! Build a reusable [`Agent`] or start a call with [`generate_text`], [`stream_text`],
+//! [`generate_object`], or [`stream_object`]. All use the same run policies, [`RunOutcome`],
+//! and typed [`Output`] contracts.
+//!
+//! ```
+//! use siumai_core::testing::MockLanguageModel;
+//! use siumai_runtime::{Agent, Conversation, RunOutcome};
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let agent = Agent::builder(MockLanguageModel::new().with_text("Ready"))
+//!     .instructions("Reply briefly")
+//!     .max_steps(3)
+//!     .build()?;
+//! let mut stream = agent.stream("Are you ready?").await?;
+//! while let Some(event) = stream.next_event().await {
+//!     let _ = event?;
+//! }
+//! let outcome = stream.finish().await?;
+//! if let RunOutcome::Completed(result) = &outcome {
+//!     assert_eq!(result.text, "Ready");
+//!     let mut conversation = Conversation::new();
+//!     conversation.commit(&outcome)?;
+//! }
+//! # Ok(())
+//! # }
+//! ```
 
 #![deny(unsafe_code)]
 
@@ -72,19 +94,16 @@ mod call;
 mod conversation;
 mod decide;
 mod engine;
-mod history;
-mod options;
+pub mod history;
 mod output;
 mod provider_deferred;
 mod run;
-mod selection;
-mod single_step;
 mod smooth_stream;
-mod structured_run;
-mod tool_loop;
+mod step_options;
 mod usage;
 
-pub use agent::{Agent, AgentBuilder, AgentConfigError};
+pub use agent::{Agent, AgentBuilder};
+pub use approval::{ApprovalContinuation, ApprovalSuspension};
 pub use batch::{BatchOptions, batch_map, batch_map_bounded};
 pub use budget::{BudgetError, BudgetKind, BudgetLedger, RunBudget, RunBudgetBuilder, RunTimeouts};
 pub use conversation::{Conversation, ConversationError};
@@ -100,11 +119,10 @@ pub use json_schema::{
     JsonSchemaCompilationError, JsonSchemaError, JsonSchemaValidationError, JsonSchemaValidator,
     JsonSchemaViolation, validate_json,
 };
-pub use options::{ModelTarget, Runtime, RuntimeBuilder, RuntimeConfigError, StepOptions};
 pub use output::{
-    OutputDescriptor, OutputDescriptorError, OutputSchemaValidator, RepairPolicy,
-    SchemaValidationError, StructuredOutputAttemptKind, StructuredOutputError,
-    StructuredOutputFailureKind, StructuredOutputRepair, StructuredOutputResult,
+    Output, OutputMode, OutputSchemaValidator, RepairPolicy, SchemaValidationError,
+    StructuredOutputAttemptKind, StructuredOutputError, StructuredOutputFailureKind,
+    StructuredOutputRepair,
 };
 pub use partial_json::{
     ArrayElementExtractor, DEFAULT_MAX_PARTIAL_JSON_BYTES, repair_partial_json,
@@ -112,21 +130,22 @@ pub use partial_json::{
 };
 pub use provider_deferred::ProviderDeferredObservation;
 pub use run::{
-    IndeterminateEffect, ModelTransitionOutcome, ModelTransitionRecord, RunEvent, RunReport,
-    RunStopReason, RunStream, RunTerminal, RunTimeoutKind, StepRecord, SuspensionReason,
+    IndeterminateEffect, ModelTransitionOutcome, ModelTransitionRecord, RunEvent, RunOutcome,
+    RunReport, RunResult, RunStatus, RunStopReason, RunStopReport, RunStream, RunTimeoutKind,
+    StepRecord,
 };
-pub use schema_dialect::{PreparedWireSchema, SchemaDialect, SchemaDialectError, schema_for};
+pub use schema_dialect::{PreparedWireSchema, SchemaDialectError, schema_for};
 pub use sdk::{
-    FinishEvent, GenerateTextCall, GenerateTextResult, LazyModel, ModelSource, OnFinishFn,
-    OnStepFinishFn, Output, OutputMode, PrepareStepContext, PrepareStepFn, PrepareStepResult,
-    StepSummary, StopWhen, StreamPart, StreamText, StreamTextCall, generate_object, generate_text,
-    stream_object, stream_text,
+    FinishEvent, GenerateTextCall, LazyModel, ModelSource, OnFinishFn, OnStartFn, OnStepFinishFn,
+    OnStepStartFn, OnToolEndFn, OnToolStartFn, PrepareStepContext, PrepareStepFn,
+    PrepareStepResult, RunCall, RunStartEvent, StepStartEvent, StepSummary, StopWhen,
+    StreamTextCall, ToolEndEvent, ToolStartEvent, generate_object, generate_text, stream_object,
+    stream_text,
 };
-pub use selection::{StepModelContext, StepModelSelector};
 pub use smooth_stream::{SmoothChunking, SmoothStreamOptions, smooth_text_stream};
-pub use structured_run::{
-    StructuredOutputRunError, StructuredOutputRunResult, StructuredOutputRunner,
+pub use step_options::StepOptions;
+pub use tool::{
+    DeferredTool, DeferredToolSet, ToolOutcomeAction, ToolOutcomePolicy, ToolSearchOptions,
 };
-pub use tool::{DeferredTool, DeferredToolSet, ToolSearchOptions};
-pub use tool_loop::{ToolLoop, ToolOutcomeAction, ToolOutcomePolicy};
-pub use typed_tool::{IntoTool, Tool, ToolContext, ToolOutput};
+pub use typed_tool::{IntoTool, Tool, ToolContext, ToolError, ToolOutput};
+pub use usage::{StepUsageSummary, UsageCoverage};

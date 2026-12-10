@@ -2,7 +2,7 @@
 //!
 //! Model IDs remain open. These constants support explicit introspection only
 //! and never form an execution allowlist. Current IDs and lifecycle notices
-//! were checked on 2026-12-07 against the official [model catalog](https://developers.openai.com/api/docs/models)
+//! were checked on 2026-12-10 against the official [model catalog](https://developers.openai.com/api/docs/models)
 //! and [deprecation schedule](https://developers.openai.com/api/docs/deprecations).
 
 use jiff::civil::Date;
@@ -35,6 +35,20 @@ pub const GPT_6_SOL: &str = "gpt-6-sol";
 /// GPT-6 Luna model ID.
 pub const GPT_6_LUNA: &str = "gpt-6-luna";
 
+/// GPT-5.1 model ID.
+pub const GPT_5_1: &str = "gpt-5.1";
+/// GPT-5.2 model ID.
+pub const GPT_5_2: &str = "gpt-5.2";
+/// GPT-5.2 Pro model ID for Responses.
+pub const GPT_5_2_PRO: &str = "gpt-5.2-pro";
+/// GPT-5.4 model ID.
+pub const GPT_5_4: &str = "gpt-5.4";
+/// GPT-5.4 Pro model ID for Responses.
+pub const GPT_5_4_PRO: &str = "gpt-5.4-pro";
+/// GPT-5.4 Mini model ID.
+pub const GPT_5_4_MINI: &str = "gpt-5.4-mini";
+/// GPT-5.4 Nano model ID.
+pub const GPT_5_4_NANO: &str = "gpt-5.4-nano";
 /// Rolling GPT-5.5 model ID.
 pub const GPT_5_5: &str = "gpt-5.5";
 /// GPT-5.5 Pro model ID.
@@ -70,7 +84,7 @@ pub struct OpenAiModelShutdown {
     pub replacements: &'static [&'static str],
 }
 
-/// Look up shutdown advice for selected exact model IDs, verified 2026-12-07.
+/// Look up shutdown advice for selected exact model IDs, verified 2026-12-10.
 /// Unknown IDs have no advice and remain locally constructible.
 pub fn model_shutdown_advisory(model: &str) -> Option<OpenAiModelShutdown> {
     let (year, month, day, replacements): (_, _, _, &'static [&'static str]) = match model {

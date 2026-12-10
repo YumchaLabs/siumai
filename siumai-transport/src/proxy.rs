@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::{
     CredentialAudience, EndpointConfig, EndpointError, EndpointPolicy, LocalNetworkGrant,
@@ -136,7 +137,7 @@ impl fmt::Debug for ProxyEndpoint {
 #[derive(Clone)]
 pub struct ProxyBasicCredential {
     username: String,
-    password: String,
+    password: Zeroizing<String>,
 }
 
 impl ProxyBasicCredential {
@@ -149,6 +150,7 @@ impl ProxyBasicCredential {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Result<Self, TransportConfigError> {
+        let password = Zeroizing::new(password.into());
         let username = username.into();
         validate_credential_field("proxy_username", &username)?;
         if username.contains(':') {
@@ -156,7 +158,6 @@ impl ProxyBasicCredential {
                 field: "proxy_username",
             });
         }
-        let password = password.into();
         validate_credential_field("proxy_password", &password)?;
         Ok(Self { username, password })
     }
@@ -255,9 +256,9 @@ impl HttpTransportRoute {
     /// Build the opaque reqwest proxy configuration for this route.
     ///
     /// This does not expose a client or request builder. It is a narrow
-    /// workspace integration seam for HTTP stacks that retain their own
-    /// endpoint, authentication, replay, and response-boundary ownership.
-    #[doc(hidden)]
+    /// workspace integration seam for HTTP stacks (such as `siumai-mcp`) that
+    /// retain their own endpoint, authentication, replay, and response-boundary
+    /// ownership.
     pub fn build_reqwest_proxy(&self) -> Result<Option<reqwest::Proxy>, TransportConfigError> {
         let Self::TrustedConnect(route) = self else {
             return Ok(None);

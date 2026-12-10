@@ -6,8 +6,8 @@ use crate::internal::compat_delegate::{
     DualLanguageModel, delegate_language_model, with_chat_and_responses_defaults,
 };
 use crate::internal::configured::SharedTransports;
-use crate::internal::support::{model_profile, protocol_evidence, verification_date};
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProvider};
+use siumai_compat_core::support::{model_profile, protocol_evidence, verification_date};
 use siumai_core::{
     ApiModeId, ApiStability, CatalogError, GenericSupportClaim, ImageModelProvider, InvalidId,
     LanguageModelProvider, Model, ModelCatalog, ModelFamily, ModelId, ModelLifecycle,
@@ -17,7 +17,7 @@ use siumai_core::{
     ProviderRegistration, ProviderRegistrationError, ProviderScope, ProviderSupportManifest,
     ReplayDomain, ReplayDomainId, SpeechModelProvider, SupportManifestError, SupportScope,
     TypedProviderOptions, VerificationEvidence, VerifiedFidelity, VerifiedNativeSupportClaim,
-    VerifiedSupportClaim,
+    VerifiedSupportClaim, VideoModelProvider,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin, ProviderHttpTransportSettings,
@@ -37,8 +37,8 @@ use crate::minimax::options::{
 use crate::minimax::portable::{MinimaxImageModel, MinimaxSpeechModel};
 use crate::minimax::resources::{
     MinimaxFiles, MinimaxImages, MinimaxMusic, MinimaxResponses, MinimaxSpeech, MinimaxVideo,
-    MinimaxVoices, NativeRuntime, VOICE_CLONE_API_SOURCE, VOICE_DELETE_API_SOURCE,
-    VOICE_DESIGN_API_SOURCE, VOICE_LIST_API_SOURCE,
+    MinimaxVideoModel, MinimaxVoices, NativeRuntime, VOICE_CLONE_API_SOURCE,
+    VOICE_DELETE_API_SOURCE, VOICE_DESIGN_API_SOURCE, VOICE_LIST_API_SOURCE,
 };
 
 const RESOURCE_BASE_URL: &str = "https://api.minimax.io/";
@@ -82,6 +82,7 @@ pub struct MinimaxProvider {
     responses_scope: Arc<ProviderScope>,
     image_scope: Arc<ProviderScope>,
     speech_scope: Arc<ProviderScope>,
+    video_scope: Arc<ProviderScope>,
     registration: ProviderRegistration,
     messages_registration: ProviderRegistration,
     chat_registration: ProviderRegistration,
@@ -92,7 +93,7 @@ pub struct MinimaxProvider {
 impl MinimaxProvider {
     /// Construct the default provider using `MINIMAX_API_KEY`.
     pub fn from_env() -> Result<Self, MinimaxConfigError> {
-        let key = crate::internal::env::nonblank("MINIMAX_API_KEY")
+        let key = siumai_compat_core::env::nonblank("MINIMAX_API_KEY")
             .ok_or(MinimaxConfigError::MissingApiKey)?;
         Self::builder(MinimaxCredential::api_key(key)).build()
     }
@@ -163,22 +164,22 @@ impl MinimaxProvider {
         }
     }
 
-    /// Recommended composite registration: Messages language plus portable image and speech.
+    /// Recommended composite registration for Messages, image, speech, and video.
     pub fn registration(&self) -> ProviderRegistration {
         self.registration.clone()
     }
 
-    /// Composite registration using Messages for language plus portable image and speech.
+    /// Composite registration using Messages for language alongside the media families.
     pub fn messages_registration(&self) -> ProviderRegistration {
         self.messages_registration.clone()
     }
 
-    /// Composite registration using Chat Completions for language plus portable image and speech.
+    /// Composite registration using Chat Completions for language alongside the media families.
     pub fn chat_completions_registration(&self) -> ProviderRegistration {
         self.chat_registration.clone()
     }
 
-    /// Composite registration using Responses for language plus portable image and speech.
+    /// Composite registration using Responses for language alongside the media families.
     pub fn responses_registration(&self) -> ProviderRegistration {
         self.responses_registration.clone()
     }
@@ -204,6 +205,11 @@ impl MinimaxProvider {
     /// Provider-native MiniMax H3 V2 task operations.
     pub fn video(&self) -> MinimaxVideo {
         MinimaxVideo::new(self.native.clone())
+    }
+
+    /// Acquire a portable MiniMax video model for the H3 V2 API.
+    pub fn video_model(&self, model: ModelId) -> Result<MinimaxVideoModel, ModelLookupError> {
+        VideoModelProvider::video_model(self, model)
     }
 
     /// Provider-native image generation operations.
@@ -282,6 +288,18 @@ impl ImageModelProvider for MinimaxProvider {
 
     fn image_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         MinimaxProvider::image_model(self, model)
+    }
+}
+
+impl VideoModelProvider for MinimaxProvider {
+    type Model = MinimaxVideoModel;
+
+    fn video_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        Ok(MinimaxVideoModel::new(
+            self.native.clone(),
+            self.video_scope.clone(),
+            model,
+        ))
     }
 }
 
@@ -499,6 +517,7 @@ impl MinimaxProviderBuilder {
         )?;
         let image_scope = Arc::new(media_scope(IMAGE_PROTOCOL_ID, IMAGE_API_MODE_ID)?);
         let speech_scope = Arc::new(media_scope(SPEECH_PROTOCOL_ID, SPEECH_API_MODE_ID)?);
+        let video_scope = Arc::new(media_scope("minimax-video", "video-generation-v2")?);
         let image_profile = media_support_profile(
             resource_is_verified,
             ModelFamily::Image,
@@ -585,7 +604,20 @@ impl MinimaxProviderBuilder {
                 }
             }),
         );
-        let media_registration = image_registration.merge(speech_registration)?;
+        let media_registration = image_registration.merge(speech_registration)?.bind_video(
+            video_scope.clone(),
+            Arc::new({
+                let native = native.clone();
+                let video_scope = video_scope.clone();
+                move |model| {
+                    Ok(Arc::new(MinimaxVideoModel::new(
+                        native.clone(),
+                        video_scope.clone(),
+                        model,
+                    )))
+                }
+            }),
+        )?;
         let messages_registration = messages.registration().merge(media_registration.clone())?;
         let registration = messages_registration.clone();
         let chat_registration = openai
@@ -605,6 +637,7 @@ impl MinimaxProviderBuilder {
             responses_scope,
             image_scope,
             speech_scope,
+            video_scope,
             registration,
             messages_registration,
             chat_registration,

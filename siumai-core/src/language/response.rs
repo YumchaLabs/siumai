@@ -4,134 +4,17 @@ use super::message::{
 };
 use super::opaque::{OpaqueProviderBudget, OpaqueProviderItemError};
 use super::output::{
-    LanguageCompletionReason, LanguageIncompleteReason, LanguageTermination, PartialLanguageOutput,
-    concatenate_text_parts,
+    LanguageCompletionReason, LanguageIncompleteReason, LanguageTermination, concatenate_text_parts,
 };
-use crate::error::{Error as SiumaiError, PublicDiagnosticText};
-use crate::provider::ModelId;
+use crate::error::PublicDiagnosticText;
+use crate::model::ModelDescriptor;
+use crate::provider::{ModelId, RouteId};
 use crate::usage::Usage;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use thiserror::Error;
-/// A direct language-call failure plus optional bounded observational output.
-pub struct LanguageCallError {
-    inner: Box<LanguageCallErrorInner>,
-}
-
-struct LanguageCallErrorInner {
-    error: SiumaiError,
-    partial: Option<PartialLanguageOutput>,
-}
-
-impl LanguageCallError {
-    pub fn new(mut error: SiumaiError, partial: Option<PartialLanguageOutput>) -> Self {
-        // Maintain a single owner for `partial`: move any partial attached to the
-        // inner `SiumaiError` into `LanguageCallError` so `partial()`, `into_parts()`,
-        // and `into_error()` never disagree.
-        let inner_partial = error.take_partial();
-        let partial = partial.or(inner_partial);
-        Self {
-            inner: Box::new(LanguageCallErrorInner { error, partial }),
-        }
-    }
-
-    pub fn error(&self) -> &SiumaiError {
-        &self.inner.error
-    }
-
-    pub fn kind(&self) -> crate::ErrorKind {
-        self.inner.error.kind()
-    }
-
-    pub fn message(&self) -> &str {
-        self.inner.error.message()
-    }
-
-    pub fn context(&self) -> &crate::ErrorContext {
-        self.inner.error.context()
-    }
-
-    pub fn detail(&self) -> Option<&crate::ErrorDetail> {
-        self.inner.error.detail()
-    }
-
-    pub fn diagnostics(&self) -> Option<&crate::ResponseDiagnostics> {
-        self.inner.error.diagnostics()
-    }
-
-    pub fn sensitive_response(&self) -> Option<&crate::SensitiveResponse> {
-        self.inner.error.sensitive_response()
-    }
-
-    pub fn sensitive_source(&self) -> Option<&crate::SensitiveErrorSource> {
-        self.inner.error.sensitive_source()
-    }
-
-    pub fn partial(&self) -> Option<&PartialLanguageOutput> {
-        self.inner.partial.as_ref()
-    }
-
-    /// Add Registry route context without changing the partial observation.
-    pub fn with_route(mut self, route: crate::RouteId) -> Self {
-        self.inner.error = self.inner.error.with_route(route);
-        self
-    }
-
-    /// Discard the partial observation and return the underlying sanitized error.
-    pub fn into_error(self) -> SiumaiError {
-        self.inner.error
-    }
-
-    pub fn into_parts(self) -> (SiumaiError, Option<PartialLanguageOutput>) {
-        (self.inner.error, self.inner.partial)
-    }
-}
-
-impl From<SiumaiError> for LanguageCallError {
-    fn from(error: SiumaiError) -> Self {
-        Self::new(error, None)
-    }
-}
-
-impl fmt::Display for LanguageCallError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.error.fmt(formatter)
-    }
-}
-
-impl fmt::Debug for LanguageCallError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LanguageCallError")
-            .field("error", &self.inner.error)
-            .field("has_partial", &self.inner.partial.is_some())
-            .field(
-                "partial_items",
-                &self
-                    .inner
-                    .partial
-                    .as_ref()
-                    .map(|partial| partial.content().len()),
-            )
-            .field(
-                "partial_encoded_json_bytes",
-                &self
-                    .inner
-                    .partial
-                    .as_ref()
-                    .map(|partial| partial.encoded_json_bytes()),
-            )
-            .finish()
-    }
-}
-
-impl std::error::Error for LanguageCallError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.inner.error)
-    }
-}
 
 /// Stable request/result warning categories emitted without changing call success semantics.
 ///
@@ -176,7 +59,7 @@ impl Warning {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct LanguageResponse {
     id: Option<String>,
     model: Option<ModelId>,
@@ -187,6 +70,22 @@ pub struct LanguageResponse {
     warnings: Vec<Warning>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     provider: BTreeMap<String, Value>,
+    #[serde(skip)]
+    executed_descriptor: Option<ModelDescriptor>,
+    #[serde(skip)]
+    executed_route: Option<RouteId>,
+}
+
+impl PartialEq for LanguageResponse {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.model == other.model
+            && self.termination == other.termination
+            && self.content == other.content
+            && self.usage == other.usage
+            && self.warnings == other.warnings
+            && self.provider == other.provider
+    }
 }
 
 impl fmt::Debug for LanguageResponse {
@@ -200,6 +99,8 @@ impl fmt::Debug for LanguageResponse {
             .field("usage", &self.usage)
             .field("warnings", &self.warnings)
             .field("provider_entries", &self.provider.len())
+            .field("executed_descriptor", &self.executed_descriptor)
+            .field("executed_route", &self.executed_route)
             .finish()
     }
 }
@@ -229,6 +130,8 @@ impl LanguageResponse {
             usage,
             warnings: Vec::new(),
             provider: BTreeMap::new(),
+            executed_descriptor: None,
+            executed_route: None,
         };
         response.validate()?;
         Ok(response)
@@ -268,6 +171,70 @@ impl LanguageResponse {
     pub fn with_provider_metadata(mut self, provider: BTreeMap<String, Value>) -> Self {
         self.provider = provider;
         self
+    }
+
+    /// Replace the response content parts while preserving response metadata,
+    /// provider metadata, warnings, and recorded execution identity.
+    pub fn with_content(
+        mut self,
+        content: Vec<ContentPart>,
+    ) -> Result<Self, LanguageResponseError> {
+        self.content = content;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Record the concrete executing model descriptor and optional Registry route
+    /// that produced this response.
+    pub fn with_execution_identity(
+        mut self,
+        descriptor: ModelDescriptor,
+        route: Option<RouteId>,
+    ) -> Self {
+        self.executed_descriptor = Some(descriptor);
+        self.executed_route = route;
+        self
+    }
+
+    /// Record the executing identity only when an inner candidate (such as a
+    /// nested fallback chain) has not already stamped one.
+    ///
+    /// Identity is recorded atomically: once an inner candidate has recorded its
+    /// executing descriptor (even with `route = None` for a direct unrouted
+    /// model), an outer wrapper will not graft a different candidate's route
+    /// onto it. Registry wrappers that explicitly dispatch an inner model under
+    /// a route should call [`Self::ensure_executed_route`].
+    pub fn ensure_execution_identity(
+        mut self,
+        descriptor: ModelDescriptor,
+        route: Option<RouteId>,
+    ) -> Self {
+        if self.executed_descriptor.is_none() {
+            self.executed_descriptor = Some(descriptor);
+            self.executed_route = route;
+        }
+        self
+    }
+
+    /// Attach a Registry route to this response when no route has been recorded
+    /// yet. Intended for Registry route wrappers that explicitly executed an
+    /// inner model under a configured route.
+    pub fn ensure_executed_route(mut self, route: RouteId) -> Self {
+        if self.executed_route.is_none() {
+            self.executed_route = Some(route);
+        }
+        self
+    }
+
+    /// Return the actual executing model descriptor when recorded by a fallback
+    /// chain, route wrapper, or provider.
+    pub fn executed_descriptor(&self) -> Option<&ModelDescriptor> {
+        self.executed_descriptor.as_ref()
+    }
+
+    /// Return the actual executing Registry route when recorded.
+    pub fn executed_route(&self) -> Option<&RouteId> {
+        self.executed_route.as_ref()
     }
 
     pub fn id(&self) -> Option<&str> {

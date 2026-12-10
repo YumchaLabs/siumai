@@ -4,9 +4,9 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error, ErrorKind, ExecutionOwner,
-    LanguageCallError, LanguageResponse, LanguageStreamDecoder, LanguageStreamEvent, ModelId,
-    OpaqueProviderItem, PartialLanguageOutput, ProviderScope, PublicDiagnosticText,
-    ResponseDiagnostics, StreamTerminal, ToolCall, Usage, UsageUpdate,
+    LanguageResponse, LanguageStreamDecoder, LanguageStreamEvent, ModelId, OpaqueProviderItem,
+    PartialLanguageOutput, ProviderScope, PublicDiagnosticText, ResponseDiagnostics,
+    StreamTerminal, ToolCall, Usage, UsageUpdate,
 };
 
 use super::language::{
@@ -35,8 +35,8 @@ pub struct InteractionsStreamDecoder {
     started: bool,
     open_steps: BTreeMap<usize, OpenStep>,
     finished_steps: BTreeMap<usize, Value>,
-    usage: Option<InteractionUsageWire>,
-    step_usage: Option<Usage>,
+    usage: Option<(usize, InteractionUsageWire)>,
+    step_usage: BTreeMap<usize, Usage>,
     done_seen: bool,
 }
 
@@ -66,7 +66,7 @@ impl InteractionsStreamDecoder {
             open_steps: BTreeMap::new(),
             finished_steps: BTreeMap::new(),
             usage: None,
-            step_usage: None,
+            step_usage: BTreeMap::new(),
             done_seen: false,
         }
     }
@@ -198,10 +198,7 @@ impl InteractionsStreamDecoder {
         })?;
         let mut events = state.apply_delta(event.delta)?;
         if let Some(usage) = event.metadata.and_then(|metadata| metadata.total_usage) {
-            self.usage = Some(usage.clone());
-            events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
-                decode_usage(Some(usage))?,
-            )));
+            events.push(self.record_usage_snapshot(event.index, usage)?);
         }
         Ok(events)
     }
@@ -243,21 +240,34 @@ impl InteractionsStreamDecoder {
         }
         self.finished_steps.insert(event.index, raw);
         if let Some(usage) = event.usage {
-            self.usage = Some(usage.clone());
-            events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
-                decode_usage(Some(usage))?,
-            )));
+            events.push(self.record_usage_snapshot(event.index, usage)?);
         } else if let Some(step_usage) = event.step_usage {
             let step_usage = decode_usage(Some(step_usage))?;
-            let aggregate = self
-                .step_usage
-                .as_ref()
-                .map(|existing| existing.checked_add(&step_usage))
-                .unwrap_or_else(|| step_usage.clone());
-            self.step_usage = Some(aggregate.clone());
+            self.step_usage.insert(event.index, step_usage.clone());
             events.push(LanguageStreamEvent::Usage(UsageUpdate::delta(step_usage)));
         }
         Ok(events)
+    }
+
+    fn record_usage_snapshot(
+        &mut self,
+        index: usize,
+        wire: InteractionUsageWire,
+    ) -> Result<LanguageStreamEvent, Error> {
+        let usage = decode_usage(Some(wire.clone()))?;
+        self.usage = Some((index, wire));
+        Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(usage)))
+    }
+
+    fn trailing_step_usage(&self, snapshot: Option<Usage>) -> Option<Usage> {
+        let covered = self.usage.as_ref().map(|(index, _)| *index);
+        self.step_usage
+            .iter()
+            .filter(|&(&index, _)| covered.is_none_or(|covered| index > covered))
+            .map(|(_, usage)| usage)
+            .fold(snapshot, |total, usage| {
+                Some(total.map_or_else(|| usage.clone(), |total| total.checked_add(usage)))
+            })
     }
 
     fn completed(
@@ -311,25 +321,38 @@ impl InteractionsStreamDecoder {
                     ));
                 }
             };
-            if interaction.usage.is_some() {
-                self.usage = interaction.usage;
+            if let Some(usage) = interaction.usage {
+                self.usage = Some((0, usage));
+                self.step_usage.clear();
             }
             return Ok(self.terminal_events(self.failure_terminal(error), model));
         }
 
         let has_terminal_steps = interaction.steps.is_some();
+        let has_terminal_usage = interaction.usage.is_some();
         let streamed_steps = || self.finished_steps.values().cloned().collect();
         let wire = InteractionWire {
             id: self.interaction_id.clone(),
             status,
             model: Some(model.as_str().to_string()),
             steps: interaction.steps.unwrap_or_else(streamed_steps),
-            usage: interaction.usage.or_else(|| self.usage.clone()),
+            usage: interaction
+                .usage
+                .or_else(|| self.usage.as_ref().map(|(_, wire)| wire.clone())),
             service_tier: interaction.service_tier,
             created: interaction.created,
             updated: interaction.updated,
         };
-        let has_usage = wire.usage.is_some();
+        let fallback_usage = if has_terminal_usage {
+            None
+        } else {
+            self.trailing_step_usage(
+                wire.usage
+                    .clone()
+                    .map(|usage| decode_usage(Some(usage)))
+                    .transpose()?,
+            )
+        };
         let streamed = if has_terminal_steps && !self.finished_steps.is_empty() {
             if wire.steps.is_empty() {
                 return Err(Error::protocol_violation(
@@ -353,8 +376,8 @@ impl InteractionsStreamDecoder {
                 "Gemini streamed steps disagree with the terminal interaction",
             ));
         }
-        if !has_usage && let Some(step_usage) = self.step_usage.clone() {
-            response = replace_outcome_usage(response, step_usage)?;
+        if let Some(usage) = fallback_usage {
+            response = replace_outcome_usage(response, usage)?;
         }
         Ok(self.terminal_events(terminal_event(response), model))
     }
@@ -456,15 +479,13 @@ impl InteractionsStreamDecoder {
         for step in self.open_steps.values() {
             content.extend(step.partial_content());
         }
-        let usage = self
+        let snapshot = self
             .usage
-            .clone()
-            .map(|usage| decode_usage(Some(usage)))
+            .as_ref()
+            .map(|(_, wire)| decode_usage(Some(wire.clone())))
             .transpose()
-            .ok()
-            .flatten()
-            .or_else(|| self.step_usage.clone())
-            .unwrap_or_default();
+            .ok()?;
+        let usage = self.trailing_step_usage(snapshot).unwrap_or_default();
         crate::generate_content::partial_output(&content, &usage)
     }
 
@@ -555,6 +576,7 @@ enum OpenStep {
         text: String,
         signature: String,
         reasoning_started: bool,
+        summary_delta_seen: bool,
     },
     FunctionCall {
         raw: Value,
@@ -663,6 +685,7 @@ impl OpenStep {
                 text,
                 signature,
                 reasoning_started: true,
+                summary_delta_seen: false,
             },
             events,
         ))
@@ -761,6 +784,7 @@ impl OpenStep {
                     id,
                     text,
                     reasoning_started,
+                    summary_delta_seen,
                     ..
                 },
                 "thought_summary",
@@ -777,6 +801,7 @@ impl OpenStep {
                     Error::protocol_violation("Gemini thought summary delta omitted text")
                 })?;
                 push_bounded(text, delta, MAX_STREAM_TEXT_BYTES, "thought summary")?;
+                *summary_delta_seen |= !delta.is_empty();
                 let mut events = Vec::new();
                 if !*reasoning_started {
                     *reasoning_started = true;
@@ -885,13 +910,15 @@ impl OpenStep {
                 text,
                 signature,
                 reasoning_started,
+                summary_delta_seen,
             } => {
-                if !text.is_empty() {
+                if summary_delta_seen {
                     raw["summary"] = json!([{"type": "text", "text": text}]);
                 }
                 if !signature.is_empty() {
                     raw["signature"] = Value::String(signature);
                 }
+                ensure_step_size(&raw)?;
                 let events = reasoning_started
                     .then(|| LanguageStreamEvent::ReasoningEnd { id })
                     .into_iter()
@@ -966,28 +993,28 @@ impl OpenStep {
     }
 }
 
-fn terminal_event(response: Result<LanguageResponse, LanguageCallError>) -> StreamTerminal {
+fn terminal_event(response: Result<LanguageResponse, Error>) -> StreamTerminal {
     match response {
         Ok(response) => StreamTerminal::Completed {
             response: Box::new(response),
         },
-        Err(error) if error.kind() == ErrorKind::Cancelled => {
-            let (error, partial) = error.into_parts();
+        Err(mut error) if error.kind() == ErrorKind::Cancelled => {
+            let partial = error.take_partial();
             StreamTerminal::Cancelled {
                 reason: error.message().to_string(),
                 partial,
             }
         }
-        Err(error) => {
-            let (error, partial) = error.into_parts();
+        Err(mut error) => {
+            let partial = error.take_partial();
             StreamTerminal::Failed { error, partial }
         }
     }
 }
 
 fn outcomes_match(
-    streamed: &Result<LanguageResponse, LanguageCallError>,
-    terminal: &Result<LanguageResponse, LanguageCallError>,
+    streamed: &Result<LanguageResponse, Error>,
+    terminal: &Result<LanguageResponse, Error>,
 ) -> bool {
     match (streamed, terminal) {
         (Ok(streamed), Ok(terminal)) => {
@@ -1043,18 +1070,17 @@ fn replace_usage(response: LanguageResponse, usage: Usage) -> Result<LanguageRes
 }
 
 fn replace_outcome_usage(
-    outcome: Result<LanguageResponse, LanguageCallError>,
+    outcome: Result<LanguageResponse, Error>,
     usage: Usage,
-) -> Result<Result<LanguageResponse, LanguageCallError>, Error> {
+) -> Result<Result<LanguageResponse, Error>, Error> {
     match outcome {
         Ok(response) => replace_usage(response, usage).map(Ok),
-        Err(error) => {
-            let (error, partial) = error.into_parts();
-            let partial = partial.and_then(|partial| {
+        Err(mut error) => {
+            let partial = error.take_partial().and_then(|partial| {
                 let (content, _) = partial.into_parts();
                 PartialLanguageOutput::new(content, usage).ok()
             });
-            Ok(Err(LanguageCallError::new(error, partial)))
+            Ok(Err(error.with_optional_partial(partial)))
         }
     }
 }
@@ -1784,6 +1810,82 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+    }
+
+    #[test]
+    fn thought_without_summary_deltas_preserves_native_summary_items() {
+        let thought = json!({
+            "type":"thought", "signature":"signature", "summary":[
+                {"type":"text","text":"first"},
+                {"type":"image","uri":"https://example.test/summary.png"},
+                {"type":"text","text":"second"}
+            ]
+        });
+        let mut decoder = decoder();
+        let frames = [
+            json!({"event_type":"interaction.created","interaction":{"id":"thought-summary"}}),
+            json!({"event_type":"step.start","index":0,"step":thought}),
+            json!({"event_type":"step.stop","index":0}),
+            json!({"event_type":"interaction.completed","interaction":{"id":"thought-summary","status":"completed","steps":[thought]}}),
+        ];
+        let events: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| decoder.decode(&frame.to_string()).unwrap())
+            .collect();
+        assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::ReasoningDelta { delta, .. } if delta == "first\nsecond")));
+        assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::ProviderOpaque(item) if item.data() == &thought)));
+        assert!(matches!(
+            events.last().and_then(LanguageStreamEvent::terminal),
+            Some(StreamTerminal::Completed { .. })
+        ));
+    }
+
+    #[test]
+    fn terminal_usage_adds_only_steps_after_the_last_cumulative_snapshot() {
+        for expected_terminal in [None, Some(30)] {
+            let mut decoder = decoder();
+            decoder
+                .decode(
+                    r#"{"event_type":"interaction.created","interaction":{"id":"usage-steps"}}"#,
+                )
+                .unwrap();
+            for index in 0..3 {
+                decoder.decode(&json!({"event_type":"step.start","index":index,"step":{"type":"model_output","content":[]}}).to_string()).unwrap();
+                if index == 1 {
+                    decoder.decode(&json!({
+                        "event_type":"step.delta","index":index,"delta":{"type":"text","text":"step"},
+                        "metadata":{"total_usage":{"total_tokens":12}}
+                    }).to_string()).unwrap();
+                }
+                decoder
+                    .decode(
+                        &json!({
+                            "event_type":"step.stop","index":index,"step_usage":{"total_tokens":5}
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+            }
+            let mut interaction = json!({"id":"usage-steps","status":"completed"});
+            if let Some(terminal_usage) = expected_terminal {
+                interaction["usage"] = json!({"total_tokens":terminal_usage});
+            }
+            let events = decoder
+                .decode(
+                    &json!({"event_type":"interaction.completed","interaction":interaction})
+                        .to_string(),
+                )
+                .unwrap();
+            let Some(StreamTerminal::Completed { response }) =
+                events.last().and_then(LanguageStreamEvent::terminal)
+            else {
+                panic!("expected a completed interaction");
+            };
+            assert_eq!(
+                response.usage().total_tokens_opt(),
+                Some(expected_terminal.unwrap_or(17))
+            );
+        }
     }
 
     #[test]

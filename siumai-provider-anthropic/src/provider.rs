@@ -5,18 +5,18 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jiff::civil::Date;
 use rand::{TryRng, rngs::SysRng};
-use siumai_core::{
-    ApiStability, CallOptions, Error, InvalidId, LanguageCallError, LanguageModel,
-    LanguageModelProvider, LanguageRequest, LanguageResponse, LanguageStream, Model,
-    ModelDescriptor, ModelId, ModelLookupError, NativeSupportScope, NativeSurfaceId,
-    NativeSurfaceKind, NativeVerificationEvidence, OfficialSource, ProfileError, Provider,
-    ProviderInstanceId, ProviderOptionError, ProviderRegistration, ProviderSupportManifest,
-    ReplayDomain, ReplayDomainId, SupportManifestError, TypedProviderOptions, VerificationDate,
-    VerifiedFidelity, VerifiedNativeSupportClaim,
-};
-use siumai_providers_compat::anthropic_compatible::{
+use siumai_compat_core::anthropic_compatible::{
     AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProfile,
     AnthropicCompatibleProvider,
+};
+use siumai_core::{
+    ApiStability, CallOptions, Error, InvalidId, LanguageModel, LanguageModelProvider,
+    LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor, ModelId,
+    ModelLookupError, NativeSupportScope, NativeSurfaceId, NativeSurfaceKind,
+    NativeVerificationEvidence, OfficialSource, ProfileError, Provider, ProviderInstanceId,
+    ProviderOptionError, ProviderRegistration, ProviderSupportManifest, ReplayDomain,
+    ReplayDomainId, SupportManifestError, TypedProviderOptions, VerificationDate, VerifiedFidelity,
+    VerifiedNativeSupportClaim,
 };
 use siumai_transport::{
     AuthApplier, EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
@@ -50,6 +50,7 @@ pub struct AnthropicProvider {
     language: AnthropicCompatibleProvider,
     native: Arc<NativeRuntime>,
     support_manifest: Arc<ProviderSupportManifest>,
+    default_automatic_cache: bool,
 }
 
 impl AnthropicProvider {
@@ -74,7 +75,10 @@ impl AnthropicProvider {
     ) -> Result<AnthropicLanguageModel, ModelLookupError> {
         self.language
             .language(model)
-            .map(|inner| AnthropicLanguageModel { inner })
+            .map(|inner| AnthropicLanguageModel {
+                inner,
+                default_automatic_cache: self.default_automatic_cache,
+            })
     }
 
     pub fn registration(&self) -> ProviderRegistration {
@@ -119,7 +123,10 @@ impl LanguageModelProvider for AnthropicProvider {
     fn language_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         self.language
             .language_model(model)
-            .map(|inner| AnthropicLanguageModel { inner })
+            .map(|inner| AnthropicLanguageModel {
+                inner,
+                default_automatic_cache: self.default_automatic_cache,
+            })
     }
 }
 
@@ -322,6 +329,7 @@ impl AnthropicProviderBuilder {
             .with_auth(auth)
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
+        let default_automatic_cache = self.defaults.automatic_cache_ttl().is_some();
         let language =
             AnthropicCompatibleProvider::builder_with_transport(profile, transport.clone())
                 .with_provider_instance(instance_id)
@@ -338,6 +346,7 @@ impl AnthropicProviderBuilder {
             language,
             native,
             support_manifest,
+            default_automatic_cache,
         })
     }
 }
@@ -346,6 +355,7 @@ impl AnthropicProviderBuilder {
 #[derive(Clone)]
 pub struct AnthropicLanguageModel {
     inner: AnthropicCompatibleLanguageModel,
+    default_automatic_cache: bool,
 }
 
 impl AnthropicLanguageModel {
@@ -358,7 +368,7 @@ impl AnthropicLanguageModel {
         &self,
         request: LanguageRequest,
         options: AnthropicMessagesOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         self.prewarm_cache_with_call_options(request, options, CallOptions::default())
             .await
     }
@@ -368,21 +378,22 @@ impl AnthropicLanguageModel {
         mut request: LanguageRequest,
         options: AnthropicMessagesOptions,
         call_options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let call_options = call_options.resolve_deadline().map_err(Error::from)?;
         if call_options.has_provider_options() {
             return Err(Error::new(
                 siumai_core::ErrorKind::InvalidInput,
                 "Anthropic cache prewarming accepts one explicit provider-option layer",
-            )
-            .into());
+            ));
         }
-        if options.automatic_cache_ttl().is_none() && !has_explicit_cache_marker(&request)? {
+        if options.automatic_cache_ttl().is_none()
+            && !self.default_automatic_cache
+            && !has_explicit_cache_marker(&request)?
+        {
             return Err(Error::new(
                 siumai_core::ErrorKind::InvalidInput,
                 "Anthropic cache prewarming requires automatic caching or an explicit cache annotation",
-            )
-            .into());
+            ));
         }
         request.generation.max_output_tokens = Some(0);
         let call_options = call_options
@@ -410,11 +421,15 @@ impl LanguageModel for AnthropicLanguageModel {
         true
     }
 
+    fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
+        siumai_core::StructuredOutputSchemaRules::closed_object()
+    }
+
     async fn generate(
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let options = options.resolve_deadline().map_err(Error::from)?;
         crate::projection::validate_compaction_call_options(self, &options)?;
         let mut request = request;

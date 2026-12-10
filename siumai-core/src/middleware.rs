@@ -4,7 +4,7 @@
 //! its [`ModelDescriptor`], Registry [`RouteId`], configured-instance identity,
 //! stream cancellation, and terminal invariants.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -13,14 +13,19 @@ use futures::StreamExt;
 
 use crate::error::Error;
 use crate::language::{
-    ContentPart, GenerationConfig, LanguageCallError, LanguageRequest, LanguageResponse, Message,
+    ContentPart, GenerationConfig, LanguageRequest, LanguageResponse, Message,
     PartialLanguageOutput, PartialLanguageOutputPart,
 };
-use crate::model::{LanguageModel, Model, ModelDescriptor};
+use crate::model::{
+    EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, ImageLimits, ImageModel,
+    ImageRequest, ImageResponse, LanguageModel, Model, ModelDescriptor,
+    StructuredOutputSchemaRules,
+};
 use crate::options::CallOptions;
 use crate::provider::RouteId;
 use crate::stream::{
-    LanguageStream, LanguageStreamEvent, StreamTerminal, established_stream, replay_response_events,
+    LanguageStream, LanguageStreamEvent, StreamTerminal, established_stream,
+    established_stream_with_partial_policy, replay_response_events,
 };
 
 mod cache;
@@ -29,7 +34,7 @@ mod observer;
 
 pub use crate::fallback::{
     FallbackConfigError, FallbackEvent, FallbackLanguageModel, FallbackLanguageModelBuilder,
-    FallbackObserver, FallbackPolicy,
+    FallbackObserver, FallbackPlan, FallbackPolicy,
 };
 pub use cache::{CacheMiddleware, InMemoryResponseCache, ResponseCache};
 pub use guardrail::{GuardrailDecision, GuardrailMiddleware, GuardrailMiddlewareBuilder};
@@ -42,6 +47,7 @@ pub struct NextGenerate<'a> {
     rest: &'a [Arc<dyn LanguageModelMiddleware>],
     tools_disabled: bool,
     simulated_stream: bool,
+    force_uncached: bool,
 }
 
 impl<'a> NextGenerate<'a> {
@@ -50,15 +56,15 @@ impl<'a> NextGenerate<'a> {
         self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let tools_disabled = self.tools_disabled || options.tools_disabled();
-        let options = options.with_tools_disabled(tools_disabled);
+        let mut options = options.with_tools_disabled(tools_disabled);
         let Some((first, tail)) = self.rest.split_first() else {
+            options.simulated_stream = self.simulated_stream;
             return self.model.generate(request, options).await;
         };
-        let (request, options) = first
-            .transform_request(request, options, self.model.descriptor())
-            .map_err(LanguageCallError::from)?;
+        let (request, options) =
+            first.transform_request(request, options, self.model.descriptor())?;
         let tools_disabled = tools_disabled || options.tools_disabled();
         let options = options.with_tools_disabled(tools_disabled);
         let next = NextGenerate {
@@ -66,6 +72,7 @@ impl<'a> NextGenerate<'a> {
             rest: tail,
             tools_disabled,
             simulated_stream: self.simulated_stream,
+            force_uncached: self.force_uncached,
         };
         first.wrap_generate(request, options, next).await
     }
@@ -86,6 +93,7 @@ pub struct NextStream<'a> {
     model: &'a dyn LanguageModel,
     rest: &'a [Arc<dyn LanguageModelMiddleware>],
     tools_disabled: bool,
+    force_uncached: bool,
 }
 
 impl<'a> NextStream<'a> {
@@ -108,6 +116,7 @@ impl<'a> NextStream<'a> {
             model: self.model,
             rest: tail,
             tools_disabled,
+            force_uncached: self.force_uncached,
         };
         first.wrap_stream(request, options, next).await
     }
@@ -119,7 +128,7 @@ impl<'a> NextStream<'a> {
         self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let tools_disabled = self.tools_disabled || options.tools_disabled();
         let options = options.with_tools_disabled(tools_disabled);
         let next = NextGenerate {
@@ -127,6 +136,7 @@ impl<'a> NextStream<'a> {
             rest: self.rest,
             tools_disabled,
             simulated_stream: true,
+            force_uncached: self.force_uncached,
         };
         next.run(request, options).await
     }
@@ -168,7 +178,7 @@ pub trait LanguageModelMiddleware: Send + Sync {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         next.run(request, options).await
     }
 
@@ -183,14 +193,19 @@ pub trait LanguageModelMiddleware: Send + Sync {
     }
 }
 
+const MAX_WRAPPED_FALLBACK_DEPTH: usize = 16;
+
 /// A [`LanguageModel`] decorated with an ordered chain of [`LanguageModelMiddleware`].
 ///
 /// Cloning is cheap (`Arc`-backed). The wrapper preserves the inner model's
-/// [`ModelDescriptor`], Registry [`RouteId`], and configured-instance identity.
+/// [`ModelDescriptor`], Registry [`RouteId`], fallback plan (with each candidate
+/// wrapped by the same outer middleware layers), and configured-instance identity.
 #[derive(Clone)]
 pub struct WrappedLanguageModel {
     inner: Arc<dyn LanguageModel>,
     middlewares: Arc<[Arc<dyn LanguageModelMiddleware>]>,
+    wrapped_fallback_candidates: Option<Arc<[Arc<dyn LanguageModel>]>>,
+    force_uncached: bool,
 }
 
 impl fmt::Debug for WrappedLanguageModel {
@@ -205,6 +220,64 @@ impl fmt::Debug for WrappedLanguageModel {
 }
 
 impl WrappedLanguageModel {
+    fn from_parts(
+        inner: Arc<dyn LanguageModel>,
+        middlewares: Arc<[Arc<dyn LanguageModelMiddleware>]>,
+        depth: usize,
+        force_uncached: bool,
+    ) -> Self {
+        let mut memo = HashMap::new();
+        Self::from_parts_memoized(inner, middlewares, depth, force_uncached, &mut memo)
+    }
+
+    fn from_parts_memoized(
+        inner: Arc<dyn LanguageModel>,
+        middlewares: Arc<[Arc<dyn LanguageModelMiddleware>]>,
+        depth: usize,
+        force_uncached: bool,
+        memo: &mut HashMap<(usize, usize, bool), Arc<dyn LanguageModel>>,
+    ) -> Self {
+        let propagate_uncached = force_uncached || inner.requires_uncached_response();
+        let wrapped_fallback_candidates = if depth < MAX_WRAPPED_FALLBACK_DEPTH
+            && !middlewares.is_empty()
+        {
+            inner.fallback_plan().map(|plan| {
+                let candidates: Vec<Arc<dyn LanguageModel>> = plan
+                    .candidates()
+                    .iter()
+                    .map(|candidate| {
+                        let key = (
+                            Arc::as_ptr(candidate).cast::<()>() as usize,
+                            depth + 1,
+                            propagate_uncached,
+                        );
+                        if let Some(cached) = memo.get(&key) {
+                            return Arc::clone(cached);
+                        }
+                        let wrapped: Arc<dyn LanguageModel> = Arc::new(Self::from_parts_memoized(
+                            Arc::clone(candidate),
+                            Arc::clone(&middlewares),
+                            depth + 1,
+                            propagate_uncached,
+                            memo,
+                        ));
+                        memo.insert(key, Arc::clone(&wrapped));
+                        wrapped
+                    })
+                    .collect();
+                Arc::from(candidates)
+            })
+        } else {
+            None
+        };
+        Self {
+            inner,
+            middlewares,
+            wrapped_fallback_candidates,
+            force_uncached,
+        }
+    }
+
     /// Wrap a concrete [`LanguageModel`] with an empty middleware stack.
     pub fn new<M>(model: M) -> Self
     where
@@ -215,10 +288,7 @@ impl WrappedLanguageModel {
 
     /// Wrap an already type-erased [`Arc<dyn LanguageModel>`].
     pub fn from_shared(model: Arc<dyn LanguageModel>) -> Self {
-        Self {
-            inner: model,
-            middlewares: Arc::from([]),
-        }
+        Self::from_parts(model, Arc::from([]), 0, false)
     }
 
     /// Append one middleware layer to the pipeline.
@@ -234,10 +304,7 @@ impl WrappedLanguageModel {
         let mut next = Vec::with_capacity(self.middlewares.len() + 1);
         next.extend(self.middlewares.iter().cloned());
         next.push(middleware);
-        Self {
-            inner: self.inner,
-            middlewares: Arc::from(next),
-        }
+        Self::from_parts(self.inner, Arc::from(next), 0, self.force_uncached)
     }
 
     /// Append a dynamic list of middleware layers to the pipeline.
@@ -247,10 +314,7 @@ impl WrappedLanguageModel {
     {
         let mut next = self.middlewares.to_vec();
         next.extend(middlewares);
-        Self {
-            inner: self.inner,
-            middlewares: Arc::from(next),
-        }
+        Self::from_parts(self.inner, Arc::from(next), 0, self.force_uncached)
     }
 
     /// Return the underlying wrapped model handle.
@@ -293,12 +357,13 @@ impl LanguageModel for WrappedLanguageModel {
         &self,
         request: LanguageRequest,
         options: CallOptions,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         let next = NextGenerate {
             model: self.inner.as_ref(),
             rest: &self.middlewares,
             tools_disabled: options.tools_disabled(),
-            simulated_stream: false,
+            simulated_stream: options.simulated_stream,
+            force_uncached: self.force_uncached,
         };
         next.run(request, options).await
     }
@@ -312,6 +377,7 @@ impl LanguageModel for WrappedLanguageModel {
             model: self.inner.as_ref(),
             rest: &self.middlewares,
             tools_disabled: options.tools_disabled(),
+            force_uncached: self.force_uncached,
         };
         next.run(request, options).await
     }
@@ -320,8 +386,353 @@ impl LanguageModel for WrappedLanguageModel {
         self.inner.supports_tool_suppression()
     }
 
+    fn structured_output_schema_rules(&self) -> StructuredOutputSchemaRules {
+        self.inner.structured_output_schema_rules()
+    }
+
+    fn fallback_plan(&self) -> Option<FallbackPlan<'_>> {
+        let plan = self.inner.fallback_plan()?;
+        if let Some(candidates) = self.wrapped_fallback_candidates.as_deref() {
+            Some(FallbackPlan::new(
+                candidates,
+                plan.policy(),
+                plan.observer(),
+            ))
+        } else {
+            Some(plan)
+        }
+    }
+
     fn requires_uncached_response(&self) -> bool {
-        requires_uncached_response(self.inner.as_ref(), &self.middlewares)
+        self.force_uncached || requires_uncached_response(self.inner.as_ref(), &self.middlewares)
+    }
+}
+
+/// Continuation for [`EmbeddingModelMiddleware`].
+pub struct NextEmbed<'a> {
+    model: &'a dyn EmbeddingModel,
+    rest: &'a [Arc<dyn EmbeddingModelMiddleware>],
+}
+
+impl<'a> NextEmbed<'a> {
+    pub async fn run(
+        self,
+        request: EmbeddingRequest,
+        options: CallOptions,
+    ) -> Result<EmbeddingResponse, Error> {
+        let Some((first, tail)) = self.rest.split_first() else {
+            return self.model.embed(request, options).await;
+        };
+        let next = NextEmbed {
+            model: self.model,
+            rest: tail,
+        };
+        first.wrap_embed(request, options, next).await
+    }
+
+    pub fn descriptor(&self) -> &ModelDescriptor {
+        self.model.descriptor()
+    }
+
+    pub fn route_id(&self) -> Option<&RouteId> {
+        self.model.route_id()
+    }
+}
+
+/// Composable interceptor around [`EmbeddingModel`] calls.
+#[async_trait]
+pub trait EmbeddingModelMiddleware: Send + Sync {
+    async fn wrap_embed<'a>(
+        &'a self,
+        request: EmbeddingRequest,
+        options: CallOptions,
+        next: NextEmbed<'a>,
+    ) -> Result<EmbeddingResponse, Error> {
+        next.run(request, options).await
+    }
+}
+
+/// An [`EmbeddingModel`] decorated with an ordered chain of [`EmbeddingModelMiddleware`].
+#[derive(Clone)]
+pub struct WrappedEmbeddingModel {
+    inner: Arc<dyn EmbeddingModel>,
+    middlewares: Arc<[Arc<dyn EmbeddingModelMiddleware>]>,
+}
+
+impl fmt::Debug for WrappedEmbeddingModel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WrappedEmbeddingModel")
+            .field("descriptor", self.inner.descriptor())
+            .field("route_id", &self.inner.route_id())
+            .field("middleware_count", &self.middlewares.len())
+            .finish()
+    }
+}
+
+impl WrappedEmbeddingModel {
+    /// Wrap a concrete [`EmbeddingModel`] with an empty middleware stack.
+    pub fn new<M>(model: M) -> Self
+    where
+        M: EmbeddingModel + 'static,
+    {
+        Self::from_shared(Arc::new(model))
+    }
+
+    /// Wrap an already type-erased [`Arc<dyn EmbeddingModel>`].
+    pub fn from_shared(model: Arc<dyn EmbeddingModel>) -> Self {
+        Self {
+            inner: model,
+            middlewares: Arc::from([]),
+        }
+    }
+
+    /// Append one middleware layer to the pipeline.
+    pub fn layer<L>(self, middleware: L) -> Self
+    where
+        L: EmbeddingModelMiddleware + 'static,
+    {
+        self.layer_shared(Arc::new(middleware))
+    }
+
+    /// Append one already shared middleware layer to the pipeline.
+    pub fn layer_shared(self, middleware: Arc<dyn EmbeddingModelMiddleware>) -> Self {
+        let mut next = Vec::with_capacity(self.middlewares.len() + 1);
+        next.extend(self.middlewares.iter().cloned());
+        next.push(middleware);
+        Self {
+            inner: self.inner,
+            middlewares: Arc::from(next),
+        }
+    }
+
+    /// Append a dynamic list of middleware layers to the pipeline.
+    pub fn layers<I>(self, middlewares: I) -> Self
+    where
+        I: IntoIterator<Item = Arc<dyn EmbeddingModelMiddleware>>,
+    {
+        let mut next = self.middlewares.to_vec();
+        next.extend(middlewares);
+        Self {
+            inner: self.inner,
+            middlewares: Arc::from(next),
+        }
+    }
+
+    /// Return the underlying wrapped model handle.
+    pub fn inner(&self) -> &Arc<dyn EmbeddingModel> {
+        &self.inner
+    }
+
+    /// Return the number of installed middleware layers.
+    pub fn middleware_count(&self) -> usize {
+        self.middlewares.len()
+    }
+}
+
+/// Start wrapping a concrete [`EmbeddingModel`] in composable middleware layers.
+pub fn wrap_embedding_model<M>(model: M) -> WrappedEmbeddingModel
+where
+    M: EmbeddingModel + 'static,
+{
+    WrappedEmbeddingModel::new(model)
+}
+
+/// Start wrapping an erased [`Arc<dyn EmbeddingModel>`] in composable middleware layers.
+pub fn wrap_shared_embedding_model(model: Arc<dyn EmbeddingModel>) -> WrappedEmbeddingModel {
+    WrappedEmbeddingModel::from_shared(model)
+}
+
+impl Model for WrappedEmbeddingModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn route_id(&self) -> Option<&RouteId> {
+        self.inner.route_id()
+    }
+}
+
+#[async_trait]
+impl EmbeddingModel for WrappedEmbeddingModel {
+    fn limits(&self) -> EmbeddingLimits {
+        self.inner.limits()
+    }
+
+    async fn embed(
+        &self,
+        request: EmbeddingRequest,
+        options: CallOptions,
+    ) -> Result<EmbeddingResponse, Error> {
+        let next = NextEmbed {
+            model: self.inner.as_ref(),
+            rest: &self.middlewares,
+        };
+        next.run(request, options).await
+    }
+}
+
+/// Continuation for [`ImageModelMiddleware`].
+pub struct NextGenerateImage<'a> {
+    model: &'a dyn ImageModel,
+    rest: &'a [Arc<dyn ImageModelMiddleware>],
+}
+
+impl<'a> NextGenerateImage<'a> {
+    pub async fn run(
+        self,
+        request: ImageRequest,
+        options: CallOptions,
+    ) -> Result<ImageResponse, Error> {
+        let Some((first, tail)) = self.rest.split_first() else {
+            return self.model.generate_image(request, options).await;
+        };
+        let next = NextGenerateImage {
+            model: self.model,
+            rest: tail,
+        };
+        first.wrap_generate_image(request, options, next).await
+    }
+
+    pub fn descriptor(&self) -> &ModelDescriptor {
+        self.model.descriptor()
+    }
+
+    pub fn route_id(&self) -> Option<&RouteId> {
+        self.model.route_id()
+    }
+}
+
+/// Composable interceptor around [`ImageModel`] generation calls.
+#[async_trait]
+pub trait ImageModelMiddleware: Send + Sync {
+    async fn wrap_generate_image<'a>(
+        &'a self,
+        request: ImageRequest,
+        options: CallOptions,
+        next: NextGenerateImage<'a>,
+    ) -> Result<ImageResponse, Error> {
+        next.run(request, options).await
+    }
+}
+
+/// An [`ImageModel`] decorated with an ordered chain of [`ImageModelMiddleware`].
+#[derive(Clone)]
+pub struct WrappedImageModel {
+    inner: Arc<dyn ImageModel>,
+    middlewares: Arc<[Arc<dyn ImageModelMiddleware>]>,
+}
+
+impl fmt::Debug for WrappedImageModel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WrappedImageModel")
+            .field("descriptor", self.inner.descriptor())
+            .field("route_id", &self.inner.route_id())
+            .field("middleware_count", &self.middlewares.len())
+            .finish()
+    }
+}
+
+impl WrappedImageModel {
+    /// Wrap a concrete [`ImageModel`] with an empty middleware stack.
+    pub fn new<M>(model: M) -> Self
+    where
+        M: ImageModel + 'static,
+    {
+        Self::from_shared(Arc::new(model))
+    }
+
+    /// Wrap an already type-erased [`Arc<dyn ImageModel>`].
+    pub fn from_shared(model: Arc<dyn ImageModel>) -> Self {
+        Self {
+            inner: model,
+            middlewares: Arc::from([]),
+        }
+    }
+
+    /// Append one middleware layer to the pipeline.
+    pub fn layer<L>(self, middleware: L) -> Self
+    where
+        L: ImageModelMiddleware + 'static,
+    {
+        self.layer_shared(Arc::new(middleware))
+    }
+
+    /// Append one already shared middleware layer to the pipeline.
+    pub fn layer_shared(self, middleware: Arc<dyn ImageModelMiddleware>) -> Self {
+        let mut next = Vec::with_capacity(self.middlewares.len() + 1);
+        next.extend(self.middlewares.iter().cloned());
+        next.push(middleware);
+        Self {
+            inner: self.inner,
+            middlewares: Arc::from(next),
+        }
+    }
+
+    /// Append a dynamic list of middleware layers to the pipeline.
+    pub fn layers<I>(self, middlewares: I) -> Self
+    where
+        I: IntoIterator<Item = Arc<dyn ImageModelMiddleware>>,
+    {
+        let mut next = self.middlewares.to_vec();
+        next.extend(middlewares);
+        Self {
+            inner: self.inner,
+            middlewares: Arc::from(next),
+        }
+    }
+
+    /// Return the underlying wrapped model handle.
+    pub fn inner(&self) -> &Arc<dyn ImageModel> {
+        &self.inner
+    }
+
+    /// Return the number of installed middleware layers.
+    pub fn middleware_count(&self) -> usize {
+        self.middlewares.len()
+    }
+}
+
+/// Start wrapping a concrete [`ImageModel`] in composable middleware layers.
+pub fn wrap_image_model<M>(model: M) -> WrappedImageModel
+where
+    M: ImageModel + 'static,
+{
+    WrappedImageModel::new(model)
+}
+
+/// Start wrapping an erased [`Arc<dyn ImageModel>`] in composable middleware layers.
+pub fn wrap_shared_image_model(model: Arc<dyn ImageModel>) -> WrappedImageModel {
+    WrappedImageModel::from_shared(model)
+}
+
+impl Model for WrappedImageModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn route_id(&self) -> Option<&RouteId> {
+        self.inner.route_id()
+    }
+}
+
+#[async_trait]
+impl ImageModel for WrappedImageModel {
+    fn limits(&self) -> ImageLimits {
+        self.inner.limits()
+    }
+
+    async fn generate_image(
+        &self,
+        request: ImageRequest,
+        options: CallOptions,
+    ) -> Result<ImageResponse, Error> {
+        let next = NextGenerateImage {
+            model: self.inner.as_ref(),
+            rest: &self.middlewares,
+        };
+        next.run(request, options).await
     }
 }
 
@@ -590,13 +1001,16 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         match next.run(request, options).await {
             Ok(response) => Ok(self.transform_response(response)),
-            Err(call_err) => {
-                let (error, partial) = call_err.into_parts();
-                let partial = partial.and_then(|p| self.transform_partial(p));
-                Err(LanguageCallError::new(error, partial))
+            Err(mut error) => {
+                if let Some(partial) = error.take_partial()
+                    && let Some(transformed) = self.transform_partial(partial)
+                {
+                    error = error.with_partial(transformed);
+                }
+                Err(error)
             }
         }
     }
@@ -626,8 +1040,11 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
         let close_tag = self.close_tag.clone();
         let start_with_reasoning = self.start_with_reasoning;
         let middleware = self.clone();
+        let executed_descriptor = upstream.executed_descriptor().cloned();
+        let executed_route = upstream.executed_route().cloned();
+        let restricts_partial_text = upstream.restricts_partial_text();
 
-        Ok(established_stream(cancel, move |_| {
+        Ok(established_stream_with_partial_policy(cancel, restricts_partial_text, move |_| {
             async_stream::stream! {
                 let mut upstream = upstream;
                 let mut parts: BTreeMap<String, ReasoningPartStreamState> = BTreeMap::new();
@@ -706,11 +1123,10 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
                             for out in emitted.drain(..) {
                                 yield Ok(out);
                             }
-                            let partial = partial
-                                .or_else(|| error.take_partial())
-                                .and_then(|p| middleware.transform_partial(p));
+                            let partial = partial.and_then(|partial| middleware.transform_partial(partial));
+                            let error_partial = error.take_partial().and_then(|partial| middleware.transform_partial(partial));
                             yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                                error,
+                                error: error.with_optional_partial(error_partial),
                                 partial,
                             }));
                         }
@@ -737,7 +1153,8 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
                     }
                 }
             }
-        }))
+        })
+        .inherit_execution_identity(executed_descriptor, executed_route))
     }
 }
 
@@ -787,13 +1204,16 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
         request: LanguageRequest,
         options: CallOptions,
         next: NextGenerate<'a>,
-    ) -> Result<LanguageResponse, LanguageCallError> {
+    ) -> Result<LanguageResponse, Error> {
         match next.run(request, options).await {
             Ok(response) => Ok(Self::transform_response(response)),
-            Err(call_err) => {
-                let (error, partial) = call_err.into_parts();
-                let partial = partial.and_then(Self::transform_partial);
-                Err(LanguageCallError::new(error, partial))
+            Err(mut error) => {
+                if let Some(partial) = error.take_partial()
+                    && let Some(transformed) = Self::transform_partial(partial)
+                {
+                    error = error.with_partial(transformed);
+                }
+                Err(error)
             }
         }
     }
@@ -817,7 +1237,11 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
             }
         };
 
-        Ok(established_stream(cancel, move |_| {
+        let executed_descriptor = upstream.executed_descriptor().cloned();
+        let executed_route = upstream.executed_route().cloned();
+        let restricts_partial_text = upstream.restricts_partial_text();
+
+        Ok(established_stream_with_partial_policy(cancel, restricts_partial_text, move |_| {
             async_stream::stream! {
                 let mut upstream = upstream;
                 let mut strippers: BTreeMap<String, StreamingFenceStripper> = BTreeMap::new();
@@ -915,11 +1339,10 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
                                     yield Ok(LanguageStreamEvent::TextEnd { id });
                                 }
                             }
-                            let partial = partial
-                                .or_else(|| error.take_partial())
-                                .and_then(Self::transform_partial);
+                            let partial = partial.and_then(Self::transform_partial);
+                            let error_partial = error.take_partial().and_then(Self::transform_partial);
                             yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                                error,
+                                error: error.with_optional_partial(error_partial),
                                 partial,
                             }));
                         }
@@ -955,7 +1378,8 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
                     }
                 }
             }
-        }))
+        })
+        .inherit_execution_identity(executed_descriptor, executed_route))
     }
 }
 
@@ -983,13 +1407,13 @@ impl LanguageModelMiddleware for SimulateStreamingMiddleware {
         next: NextStream<'a>,
     ) -> Result<LanguageStream, Error> {
         let cancellation = options.cancellation().clone();
-        let response = next
-            .run_generate(request, options)
-            .await
-            .map_err(Error::from)?;
+        let response = next.run_generate(request, options).await?;
+        let executed_descriptor = response.executed_descriptor().cloned();
+        let executed_route = response.executed_route().cloned();
         Ok(established_stream(cancellation, move |_| {
             replay_response_events(response, None, false)
-        }))
+        })
+        .inherit_execution_identity(executed_descriptor, executed_route))
     }
 }
 
@@ -1001,27 +1425,10 @@ fn rebuild_response_with_content(
     original: &LanguageResponse,
     content: Vec<ContentPart>,
 ) -> LanguageResponse {
-    let mut rebuilt = match LanguageResponse::new(
-        original.termination().clone(),
-        content,
-        original.usage().clone(),
-    ) {
-        Ok(resp) => resp,
-        Err(_) => return original.clone(),
-    };
-    if let Some(id) = original.id() {
-        rebuilt = rebuilt.with_id(id);
-    }
-    if let Some(model) = original.model() {
-        rebuilt = rebuilt.with_model(model.clone());
-    }
-    if !original.warnings().is_empty() {
-        rebuilt = rebuilt.with_warnings(original.warnings().to_vec());
-    }
-    if !original.provider_metadata().is_empty() {
-        rebuilt = rebuilt.with_provider_metadata(original.provider_metadata().clone());
-    }
-    rebuilt
+    original
+        .clone()
+        .with_content(content)
+        .unwrap_or_else(|_| original.clone())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1450,7 +1857,7 @@ mod tests {
             &self,
             request: LanguageRequest,
             _options: CallOptions,
-        ) -> Result<LanguageResponse, LanguageCallError> {
+        ) -> Result<LanguageResponse, Error> {
             let mut text = self.response_text.clone();
             if let Some(temp) = request.generation.temperature {
                 text.push_str(&format!("|temp={temp}"));
@@ -1680,7 +2087,7 @@ mod tests {
                 &self,
                 _request: LanguageRequest,
                 _options: CallOptions,
-            ) -> Result<LanguageResponse, LanguageCallError> {
+            ) -> Result<LanguageResponse, Error> {
                 unreachable!()
             }
             async fn stream(
@@ -1840,7 +2247,7 @@ mod tests {
                 &self,
                 _request: LanguageRequest,
                 options: CallOptions,
-            ) -> Result<LanguageResponse, LanguageCallError> {
+            ) -> Result<LanguageResponse, Error> {
                 self.saw_disabled
                     .store(options.tools_disabled(), Ordering::SeqCst);
                 Ok(LanguageResponse::new(
@@ -1957,7 +2364,7 @@ mod tests {
                 &self,
                 _request: LanguageRequest,
                 _options: CallOptions,
-            ) -> Result<LanguageResponse, LanguageCallError> {
+            ) -> Result<LanguageResponse, Error> {
                 let partial = PartialLanguageOutput::new(
                     vec![PartialLanguageOutputPart::Text {
                         text: "<think>hidden</think>shown".to_string(),
@@ -1965,10 +2372,7 @@ mod tests {
                     Usage::default(),
                 )
                 .unwrap();
-                Err(LanguageCallError::new(
-                    Error::new(ErrorKind::Unavailable, "boom"),
-                    Some(partial),
-                ))
+                Err(Error::new(ErrorKind::Unavailable, "boom").with_partial(partial))
             }
             async fn stream(
                 &self,
