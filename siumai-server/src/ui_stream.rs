@@ -1,20 +1,18 @@
-//! Vercel AI SDK UI Message Stream Protocol v1 for `useChat`.
+//! Vercel AI SDK 7.1.4 UI Message Stream Protocol v1 for `useChat`.
+//!
+//! Wire schema: <https://github.com/vercel/ai/blob/6df3f0b/packages/ai/src/ui-message-stream/ui-message-chunks.ts>.
 
 use std::fmt;
-use std::io;
-use std::pin::Pin;
 
-use futures::{Stream, StreamExt};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use siumai_core::{
     Citation, ExecutionOwner, LanguageCompletionReason, LanguageIncompleteReason,
     LanguageTermination, ToolCall, ToolOutcome, ToolResult,
 };
-use siumai_runtime::{StreamPart, StreamText};
 
-use crate::DEFAULT_SSE_EVENT_LIMIT_BYTES;
-use crate::json::write_bounded_json;
+use crate::json::bounded_sse_frame;
+use crate::{DEFAULT_SSE_EVENT_LIMIT_BYTES, GatewayLimits, JsonEncodingError};
 
 mod messages;
 mod run;
@@ -31,18 +29,54 @@ pub const UI_MESSAGE_STREAM_HEADER: &str = "x-vercel-ai-ui-message-stream";
 pub const UI_MESSAGE_STREAM_VERSION: &str = "v1";
 pub const UI_MESSAGE_STREAM_DONE: &str = "data: [DONE]\n\n";
 
-const MAX_JSON_DEPTH: usize = 128;
 const TOOL_EXECUTION_FAILED_TEXT: &str = "The tool execution failed.";
+const MAX_DATA_TYPE_BYTES: usize = 64;
+
+/// Encoding of streamed tool input deltas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiToolInputEncoding {
+    Json,
+    Text,
+}
+
+/// Text or attachment in an experimental steering message.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum UiSteeringPart {
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    File {
+        media_type: String,
+        url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_reference: Option<std::collections::BTreeMap<String, String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+}
 
 /// A downstream UI chunk. Its diagnostic representation shows the variant name.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum UiMessageChunk {
     Start {
-        #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
         #[serde(
-            rename = "messageMetadata",
             default,
             deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
@@ -52,104 +86,224 @@ pub enum UiMessageChunk {
     StartStep,
     TextStart {
         id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
     },
     TextDelta {
         id: String,
         delta: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
     },
     TextEnd {
         id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        citations: Option<Vec<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
     },
     ReasoningStart {
         id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
     },
     ReasoningDelta {
         id: String,
         delta: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
     },
     ReasoningEnd {
         id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
     },
     ToolInputStart {
-        #[serde(rename = "toolCallId")]
         tool_call_id: String,
-        #[serde(rename = "toolName")]
         tool_name: String,
-        #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input_encoding: Option<UiToolInputEncoding>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         provider_executed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dynamic: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
     ToolInputDelta {
-        #[serde(rename = "toolCallId")]
         tool_call_id: String,
-        #[serde(rename = "inputTextDelta")]
         input_text_delta: String,
     },
     ToolInputAvailable {
-        #[serde(rename = "toolCallId")]
         tool_call_id: String,
-        #[serde(rename = "toolName")]
         tool_name: String,
         input: Value,
-        #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         provider_executed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dynamic: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    ToolInputError {
+        tool_call_id: String,
+        tool_name: String,
+        input: Value,
+        error_text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_executed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dynamic: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
     ToolApprovalRequest {
-        #[serde(rename = "approvalId")]
         approval_id: String,
-        #[serde(rename = "toolCallId")]
         tool_call_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        approval_descriptor: Option<Value>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        input_schema_input: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        is_automatic: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
     },
     ToolApprovalResponse {
-        #[serde(rename = "approvalId")]
         approval_id: String,
         approved: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_executed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
     },
     ToolOutputAvailable {
-        #[serde(rename = "toolCallId")]
         tool_call_id: String,
         output: Value,
-        #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         provider_executed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preliminary: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dynamic: Option<bool>,
     },
     ToolOutputError {
-        #[serde(rename = "toolCallId")]
         tool_call_id: String,
-        #[serde(rename = "errorText")]
         error_text: String,
-        #[serde(rename = "providerExecuted", skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         provider_executed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_metadata: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dynamic: Option<bool>,
     },
     ToolOutputDenied {
-        #[serde(rename = "toolCallId")]
         tool_call_id: String,
     },
     SourceUrl {
-        #[serde(rename = "sourceId")]
         source_id: String,
         url: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    SourceDocument {
+        source_id: String,
+        media_type: String,
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    File {
+        url: String,
+        media_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    ReasoningFile {
+        url: String,
+        media_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    Custom {
+        kind: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider_metadata: Option<Value>,
+    },
+    SteeringMessage {
+        id: String,
+        parts: Vec<UiSteeringPart>,
+    },
+    MessageMetadata {
+        message_metadata: Value,
     },
     FinishStep,
+    ResetStep,
     Finish {
-        #[serde(rename = "finishReason", skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         finish_reason: Option<String>,
         #[serde(
-            rename = "messageMetadata",
             default,
             deserialize_with = "deserialize_present_json",
             skip_serializing_if = "Option::is_none"
         )]
         message_metadata: Option<Value>,
     },
-    Abort,
+    Abort {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     Error {
-        #[serde(rename = "errorText")]
         error_text: String,
+    },
+    #[serde(untagged)]
+    Data {
+        /// The identifier suffix in `data-<name>`.
+        #[serde(
+            rename = "type",
+            serialize_with = "serialize_data_type",
+            deserialize_with = "deserialize_data_type"
+        )]
+        data_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        data: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transient: Option<bool>,
     },
 }
 
@@ -167,25 +321,35 @@ impl fmt::Debug for UiMessageChunk {
             Self::ToolInputStart { .. } => "ToolInputStart",
             Self::ToolInputDelta { .. } => "ToolInputDelta",
             Self::ToolInputAvailable { .. } => "ToolInputAvailable",
+            Self::ToolInputError { .. } => "ToolInputError",
             Self::ToolApprovalRequest { .. } => "ToolApprovalRequest",
             Self::ToolApprovalResponse { .. } => "ToolApprovalResponse",
             Self::ToolOutputAvailable { .. } => "ToolOutputAvailable",
             Self::ToolOutputError { .. } => "ToolOutputError",
             Self::ToolOutputDenied { .. } => "ToolOutputDenied",
             Self::SourceUrl { .. } => "SourceUrl",
+            Self::SourceDocument { .. } => "SourceDocument",
+            Self::File { .. } => "File",
+            Self::ReasoningFile { .. } => "ReasoningFile",
+            Self::Custom { .. } => "Custom",
+            Self::SteeringMessage { .. } => "SteeringMessage",
+            Self::MessageMetadata { .. } => "MessageMetadata",
             Self::FinishStep => "FinishStep",
+            Self::ResetStep => "ResetStep",
             Self::Finish { .. } => "Finish",
-            Self::Abort => "Abort",
+            Self::Abort { .. } => "Abort",
             Self::Error { .. } => "Error",
+            Self::Data { .. } => "Data",
         })
     }
 }
 
-/// Values published in the opening UI message chunk.
+/// Values published in the opening UI chunk and limits for its SSE response.
 #[derive(Clone, Default)]
 pub struct UiStreamOptions {
     pub message_id: Option<String>,
     pub message_metadata: Option<Value>,
+    pub limits: GatewayLimits,
 }
 
 impl fmt::Debug for UiStreamOptions {
@@ -194,214 +358,58 @@ impl fmt::Debug for UiStreamOptions {
             .debug_struct("UiStreamOptions")
             .field("has_message_id", &self.message_id.is_some())
             .field("has_message_metadata", &self.message_metadata.is_some())
+            .field("limits", &self.limits)
             .finish()
     }
 }
 
 /// Encode one JSON `data:` frame under the server's default SSE event limit.
-pub fn encode_ui_message_chunk_sse(chunk: &UiMessageChunk) -> Result<String, serde_json::Error> {
-    let mut frame = b"data: ".to_vec();
-    write_ui_message_chunk_json(chunk, &mut frame)?;
-    frame.extend_from_slice(b"\n\n");
-    String::from_utf8(frame)
-        .map_err(|_| serde_json::Error::io(io::Error::other("UI message chunk was not UTF-8")))
-}
-
-fn write_ui_message_chunk_json(
-    chunk: &UiMessageChunk,
-    output: impl io::Write,
-) -> Result<(), serde_json::Error> {
-    let limit = DEFAULT_SSE_EVENT_LIMIT_BYTES - b"data: \n\n".len();
-    let json_payload = match chunk {
-        UiMessageChunk::Start {
-            message_metadata, ..
-        }
-        | UiMessageChunk::Finish {
-            message_metadata, ..
-        } => message_metadata.as_ref(),
-        UiMessageChunk::ToolInputAvailable { input, .. } => Some(input),
-        UiMessageChunk::ToolOutputAvailable { output, .. } => Some(output),
-        _ => None,
-    };
-    let mut value_limit = limit;
-    if let Some(value) = json_payload
-        && !json_value_within_limits(value, &mut value_limit, 0)
-    {
-        return Err(serde_json::Error::io(io::Error::other(
-            "UI message chunk exceeded the JSON limits",
-        )));
-    }
-    write_bounded_json(chunk, output, limit)
-}
-
-/// Project the runtime's full stream into UI chunks on the same cursor.
-///
-/// The last completed step supplies the finish reason. Usage and citations
-/// without a URL have no chunk in this projection.
-pub fn project_stream_text_to_ui_chunks<O: Send + 'static>(
-    mut stream: StreamText<O>,
-    options: UiStreamOptions,
-) -> Pin<Box<dyn Stream<Item = UiMessageChunk> + Send>> {
-    Box::pin(async_stream::stream! {
-        yield UiMessageChunk::Start {
-            message_id: options.message_id,
-            message_metadata: options.message_metadata,
-        };
-        let mut saw_error = false;
-        let mut refusal_seq: usize = 0;
-        let mut step = run::UiStep::default();
-        {
-            let mut parts = std::pin::pin!(stream.full_stream());
-
-            while let Some(part) = parts.next().await {
-                let chunks: Result<Vec<UiMessageChunk>, run::InvalidStep> = match part {
-                    StreamPart::StepStart { step_index, .. } => {
-                        step = run::UiStep::with_index(step_index);
-                        Ok(vec![UiMessageChunk::StartStep])
-                    }
-                    StreamPart::Refusal { reason } => {
-                        let id = format!("refusal-{refusal_seq}");
-                        refusal_seq += 1;
-                        step.observe_refusal(id, reason)
-                    }
-                    StreamPart::Error(_) => {
-                        saw_error = true;
-                        yield stream_error_chunk();
-                        break;
-                    }
-                    StreamPart::TextStart { id } => {
-                        step.model_chunks(siumai_core::LanguageStreamEvent::TextStart { id })
-                    }
-                    StreamPart::TextDelta { id, delta } => {
-                        step.model_chunks(siumai_core::LanguageStreamEvent::TextDelta { id, delta })
-                    }
-                    StreamPart::TextEnd { id } => {
-                        step.model_chunks(siumai_core::LanguageStreamEvent::TextEnd { id })
-                    }
-                    StreamPart::ReasoningStart { id } => {
-                        step.model_chunks(siumai_core::LanguageStreamEvent::ReasoningStart { id })
-                    }
-                    StreamPart::ReasoningDelta { id, delta } => step
-                        .model_chunks(siumai_core::LanguageStreamEvent::ReasoningDelta { id, delta }),
-                    StreamPart::ReasoningEnd { id } => {
-                        step.model_chunks(siumai_core::LanguageStreamEvent::ReasoningEnd { id })
-                    }
-                    StreamPart::ToolInputStart { id, name, owner } => step.model_chunks(
-                        siumai_core::LanguageStreamEvent::ToolInputStart { id, name, owner },
-                    ),
-                    StreamPart::ToolInputDelta { id, delta } => step
-                        .model_chunks(siumai_core::LanguageStreamEvent::ToolInputDelta { id, delta }),
-                    StreamPart::ToolCall(call) => {
-                        let mut chunks = Vec::new();
-                        step.publish_call(call, &mut chunks).map(|()| chunks)
-                    }
-                    StreamPart::ToolResult(result) => {
-                        step.record_or_publish_result(result, run::ResultSource::Local)
-                    }
-                    StreamPart::Citation(citation) => {
-                        step.model_chunks(siumai_core::LanguageStreamEvent::Citation(citation))
-                    }
-                    StreamPart::StepFinish { record, .. } => step.finish(&record).map(|mut chunks| {
-                        chunks.push(UiMessageChunk::FinishStep);
-                        chunks
-                    }),
-                    _ => continue,
-                };
-                match chunks {
-                    Ok(chunks) => {
-                        for chunk in chunks {
-                            yield chunk;
-                        }
-                    }
-                    Err(_) => {
-                        saw_error = true;
-                        yield stream_error_chunk();
-                        break;
-                    }
-                }
-            }
-        }
-
-        if saw_error {
-            return;
-        }
-
-        // Run final validation (and optional structured-output repair) before
-        // signaling success to the browser client. When `repair_once()` repaired
-        // invalid initial output, project the validated repaired text in a final
-        // step before `Finish` so the browser receives consistent validated content.
-        match stream.finish().await {
-            Ok(result) => {
-                if result.was_repaired && !result.text.is_empty() {
-                    let id = "repair-0".to_owned();
-                    yield UiMessageChunk::StartStep;
-                    yield UiMessageChunk::TextStart { id: id.clone() };
-                    yield UiMessageChunk::TextDelta {
-                        id: id.clone(),
-                        delta: result.text,
-                    };
-                    yield UiMessageChunk::TextEnd { id };
-                    yield UiMessageChunk::FinishStep;
-                }
-                yield UiMessageChunk::Finish {
-                    finish_reason: Some(ui_finish_reason(&result.finish_reason).to_owned()),
-                    message_metadata: None,
-                };
-            }
-            Err(_) => yield stream_error_chunk(),
-        };
+pub fn encode_ui_message_chunk_sse(chunk: &UiMessageChunk) -> Result<String, JsonEncodingError> {
+    let frame = bounded_sse_frame(None, chunk, DEFAULT_SSE_EVENT_LIMIT_BYTES)?;
+    String::from_utf8(frame).map_err(|_| {
+        JsonEncodingError::Serialization(serde_json::Error::io(std::io::Error::other(
+            "UI message frame was not UTF-8",
+        )))
     })
 }
 
 /// Stream a runtime response to `useChat` using the default message options.
 #[cfg(feature = "axum")]
-pub fn into_ui_message_sse_response<O: Send + 'static>(
-    stream: StreamText<O>,
+pub fn into_ui_message_sse_response<T: Send + 'static>(
+    stream: siumai_runtime::RunStream<T>,
 ) -> axum::response::Response {
     into_ui_message_sse_response_with_options(stream, UiStreamOptions::default())
 }
 
-/// Stream a runtime response to `useChat` with an optional message ID and metadata.
+/// Stream a runtime response to `useChat` with explicit message options and limits.
 #[cfg(feature = "axum")]
-pub fn into_ui_message_sse_response_with_options<O: Send + 'static>(
-    stream: StreamText<O>,
+pub fn into_ui_message_sse_response_with_options<T: Send + 'static>(
+    stream: siumai_runtime::RunStream<T>,
     options: UiStreamOptions,
-) -> axum::response::Response {
-    chunks_response(project_stream_text_to_ui_chunks(stream, options))
-}
-
-/// Stream a runtime run to `useChat`, including pending local tool approvals.
-#[cfg(feature = "axum")]
-pub fn into_run_ui_message_sse_response(
-    stream: siumai_runtime::RunStream,
-    options: UiStreamOptions,
-) -> axum::response::Response {
-    chunks_response(project_run_stream_to_ui_chunks(stream, options))
-}
-
-#[cfg(feature = "axum")]
-fn chunks_response(
-    mut chunks: Pin<Box<dyn Stream<Item = UiMessageChunk> + Send>>,
 ) -> axum::response::Response {
     use std::convert::Infallible;
 
     use axum::{body::Body, http::HeaderValue};
+    use futures::StreamExt;
 
+    let limit = options.limits.sse_event_bytes();
+    let mut chunks = project_run_stream_to_ui_chunks(stream, options);
     let frames = async_stream::stream! {
         while let Some(chunk) = chunks.next().await {
-            match encode_ui_message_chunk_sse(&chunk) {
-                Ok(frame) => yield Ok::<_, Infallible>(frame),
+            match bounded_sse_frame(None, &chunk, limit) {
+                Ok(frame) => yield Ok::<_, Infallible>(axum::body::Bytes::from(frame)),
                 Err(_) => {
-                    yield Ok(concat!(
+                    // This fixed error and the DONE marker fit every valid GatewayLimits value.
+                    yield Ok(axum::body::Bytes::from_static(concat!(
                         "data: ",
                         r#"{"type":"error","errorText":"The response could not be encoded."}"#,
                         "\n\n"
-                    ).to_owned());
+                    ).as_bytes()));
                     break;
                 }
             }
         }
-        yield Ok(UI_MESSAGE_STREAM_DONE.to_owned());
+        yield Ok(axum::body::Bytes::from_static(UI_MESSAGE_STREAM_DONE.as_bytes()));
     };
     let mut response = crate::axum::data_sse_response(Body::from_stream(frames));
     response.headers_mut().insert(
@@ -416,6 +424,11 @@ fn tool_input_start_chunk(id: String, name: String, owner: &ExecutionOwner) -> U
         tool_call_id: id,
         tool_name: name,
         provider_executed: provider_executed(owner),
+        input_encoding: None,
+        provider_metadata: None,
+        tool_metadata: None,
+        dynamic: None,
+        title: None,
     }
 }
 
@@ -426,6 +439,10 @@ fn tool_input_chunk(call: ToolCall) -> UiMessageChunk {
         tool_name: call.name,
         input: call.input.into_value(),
         provider_executed: provider_executed(&call.owner),
+        provider_metadata: None,
+        tool_metadata: None,
+        dynamic: None,
+        title: None,
     }
 }
 
@@ -434,6 +451,7 @@ fn citation_chunk(citation: Citation) -> Option<UiMessageChunk> {
         source_id: citation.source_id,
         url: citation.url?,
         title: citation.title,
+        provider_metadata: None,
     })
 }
 
@@ -447,21 +465,36 @@ fn refusal_chunks(id: String, reason: Option<String>) -> [UiMessageChunk; 3] {
 fn text_chunks(id: String, text: String, reasoning: bool) -> [UiMessageChunk; 3] {
     if reasoning {
         [
-            UiMessageChunk::ReasoningStart { id: id.clone() },
+            UiMessageChunk::ReasoningStart {
+                id: id.clone(),
+                provider_metadata: None,
+            },
             UiMessageChunk::ReasoningDelta {
                 id: id.clone(),
                 delta: text,
+                provider_metadata: None,
             },
-            UiMessageChunk::ReasoningEnd { id },
+            UiMessageChunk::ReasoningEnd {
+                id,
+                provider_metadata: None,
+            },
         ]
     } else {
         [
-            UiMessageChunk::TextStart { id: id.clone() },
+            UiMessageChunk::TextStart {
+                id: id.clone(),
+                provider_metadata: None,
+            },
             UiMessageChunk::TextDelta {
                 id: id.clone(),
                 delta: text,
+                provider_metadata: None,
             },
-            UiMessageChunk::TextEnd { id },
+            UiMessageChunk::TextEnd {
+                id,
+                provider_metadata: None,
+                citations: None,
+            },
         ]
     }
 }
@@ -474,19 +507,26 @@ fn provider_executed(owner: &ExecutionOwner) -> Option<bool> {
     }
 }
 
-fn tool_result_chunk(result: ToolResult) -> UiMessageChunk {
-    let tool_call_id = result.call_id;
-    match result.outcome {
+fn tool_result_chunk(result: &ToolResult) -> UiMessageChunk {
+    let tool_call_id = result.call_id.clone();
+    match &result.outcome {
         ToolOutcome::Success { value } => UiMessageChunk::ToolOutputAvailable {
             tool_call_id,
-            output: value,
+            output: value.clone(),
+            preliminary: None,
             provider_executed: None,
+            provider_metadata: None,
+            tool_metadata: None,
+            dynamic: None,
         },
         ToolOutcome::Denied { .. } => UiMessageChunk::ToolOutputDenied { tool_call_id },
         _ => UiMessageChunk::ToolOutputError {
             tool_call_id,
             error_text: TOOL_EXECUTION_FAILED_TEXT.to_owned(),
             provider_executed: None,
+            provider_metadata: None,
+            tool_metadata: None,
+            dynamic: None,
         },
     }
 }
@@ -517,26 +557,26 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
-// Count a lower bound on the bytes while checking the depth before using serde_json's serializer.
-fn json_value_within_limits(value: &Value, remaining: &mut usize, depth: usize) -> bool {
-    if depth >= MAX_JSON_DEPTH || *remaining == 0 {
-        return false;
+fn serialize_data_type<S: Serializer>(name: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    if !valid_data_type(name) {
+        return Err(serde::ser::Error::custom("invalid UI data type"));
     }
-    *remaining -= 1;
-    match value {
-        Value::String(text) => {
-            let Some(remaining_bytes) = remaining.checked_sub(text.len()) else {
-                return false;
-            };
-            *remaining = remaining_bytes;
-            true
-        }
-        Value::Array(values) => values
-            .iter()
-            .all(|value| json_value_within_limits(value, remaining, depth + 1)),
-        Value::Object(values) => values
-            .values()
-            .all(|value| json_value_within_limits(value, remaining, depth + 1)),
-        _ => true,
-    }
+    serializer.serialize_str(&format!("data-{name}"))
+}
+
+fn deserialize_data_type<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let kind = String::deserialize(deserializer)?;
+    let name = kind
+        .strip_prefix("data-")
+        .filter(|name| valid_data_type(name));
+    name.map(str::to_owned)
+        .ok_or_else(|| serde::de::Error::custom("invalid UI data type"))
+}
+
+fn valid_data_type(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_DATA_TYPE_BYTES
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }

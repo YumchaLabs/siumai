@@ -32,6 +32,8 @@ impl fmt::Display for GatewayBodyRole {
 #[derive(Error)]
 #[non_exhaustive]
 pub enum GatewayBodyReadError {
+    #[error("gateway request body must use application/json")]
+    UnsupportedMediaType,
     #[error("gateway {role} body exceeded its configured byte limit")]
     LimitExceeded {
         role: GatewayBodyRole,
@@ -54,6 +56,7 @@ pub enum GatewayBodyReadError {
 impl fmt::Debug for GatewayBodyReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnsupportedMediaType => formatter.write_str("UnsupportedMediaType"),
             Self::LimitExceeded { role, limit_bytes } => formatter
                 .debug_struct("LimitExceeded")
                 .field("role", role)
@@ -76,6 +79,7 @@ impl fmt::Debug for GatewayBodyReadError {
 impl GatewayBodyReadError {
     pub const fn role(&self) -> GatewayBodyRole {
         match self {
+            Self::UnsupportedMediaType => GatewayBodyRole::Request,
             Self::LimitExceeded { role, .. }
             | Self::ReadFailed { role, .. }
             | Self::InvalidJson { role, .. } => *role,
@@ -84,6 +88,7 @@ impl GatewayBodyReadError {
 
     pub const fn status_code(&self) -> StatusCode {
         match self {
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::LimitExceeded {
                 role: GatewayBodyRole::Request,
                 ..
@@ -113,6 +118,7 @@ impl GatewayBodyReadError {
 
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::UnsupportedMediaType => "unsupported_request_content_type",
             Self::LimitExceeded {
                 role: GatewayBodyRole::Request,
                 ..
@@ -142,6 +148,7 @@ impl GatewayBodyReadError {
 
     pub fn user_message(&self, policy: &GatewayPolicy) -> String {
         match (self, policy.error_detail()) {
+            (Self::UnsupportedMediaType, _) => "request body must use application/json".into(),
             (Self::LimitExceeded { role, limit_bytes }, GatewayErrorDetail::Public) => {
                 format!("{role} body exceeded the configured limit of {limit_bytes} bytes")
             }

@@ -7,7 +7,7 @@ use futures::TryStreamExt;
 use serde_json::json;
 use siumai_core::{
     Citation, ContentPart, ErrorKind, ExecutionOwner, LanguageCompletionReason, LanguageResponse,
-    LanguageStreamEvent, Message, ReasoningEffort, ToolCall, Usage,
+    LanguageStreamEvent, MediaPart, Message, ReasoningEffort, ToolCall, Usage,
 };
 use siumai_server::{
     DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
@@ -208,6 +208,36 @@ async fn server_bounds_gemini_json_and_complete_frames_below_codec_limits() {
         error.message(),
         "Gemini GenerateContent SSE frame exceeded the server byte limit"
     );
+}
+
+#[tokio::test]
+async fn gemini_budgets_base64_expansion_before_projecting_inline_media() {
+    let response = |limit: usize| {
+        LanguageResponse::completed(
+            vec![ContentPart::Media(MediaPart::bytes(
+                "image/png",
+                vec![0; limit * 3 / 4],
+            ))],
+            LanguageCompletionReason::Stop,
+            Usage::default(),
+        )
+        .unwrap()
+    };
+    let error = encode_language_response_as_gemini_json(
+        &response(DEFAULT_JSON_RESPONSE_LIMIT_BYTES),
+        MODEL,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+
+    let error = encode_language_stream_as_gemini_sse(
+        source([complete(response(DEFAULT_SSE_EVENT_LIMIT_BYTES))]),
+        MODEL,
+    )
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResponseLimit);
 }
 
 #[cfg(feature = "axum")]
