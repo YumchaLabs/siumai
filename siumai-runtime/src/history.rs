@@ -1,4 +1,4 @@
-//! Cross-provider projection for provider-neutral conversation history.
+//! Provider-neutral conversation history, compaction, and replay projection.
 //!
 //! A [`LanguageRequest`](siumai_core::LanguageRequest) is intentionally more
 //! expressive than the wire format accepted by any one provider.  In
@@ -8,12 +8,366 @@
 //! is rejected before any provider call is made.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
-use siumai_core::{ContentPart, LanguageRequest, Message, MessagePart, OpaqueProviderItem};
+use siumai_core::{
+    ContentPart, ExecutionOwner, LanguageRequest, Message, MessagePart, MessageRole,
+    MessageValidationError, ModelDescriptor, OpaqueProviderItem, ProviderItemRelation, ToolOutcome,
+    ToolResult,
+};
 use thiserror::Error;
 
-use crate::options::ModelTarget;
+pub use crate::usage::{StepUsageSummary, UsageCoverage};
+
+/// A contiguous group of messages that can be kept or removed together.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Exchange<'a> {
+    messages: &'a [Message],
+}
+
+impl<'a> Exchange<'a> {
+    /// Borrow the original messages in chronological order.
+    pub fn messages(&self) -> &'a [Message] {
+        self.messages
+    }
+}
+
+impl fmt::Debug for Exchange<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Exchange")
+            .field("message_count", &self.messages.len())
+            .finish()
+    }
+}
+
+/// Group consecutive messages into user-led exchanges.
+///
+/// Messages before the first user message form a leading exchange. When tool
+/// links cross user messages, the exchanges at both ends and between them
+/// become one contiguous exchange. Opaque envelopes link through shared
+/// identities in the same replay scope or through a matching portable call ID.
+pub fn group_exchanges(messages: &[Message]) -> Vec<Exchange<'_>> {
+    exchange_ranges(messages)
+        .into_iter()
+        .map(|range| Exchange {
+            messages: &messages[range],
+        })
+        .collect()
+}
+
+/// The original history divided at an exchange boundary.
+#[derive(Clone, Copy, PartialEq)]
+pub struct SplitMessages<'a> {
+    /// The leading system and developer messages in their original order.
+    pub instructions: &'a [Message],
+    /// Messages preceding the requested recent exchanges.
+    pub older: &'a [Message],
+    /// Messages in the requested recent exchanges.
+    pub recent: &'a [Message],
+}
+
+impl fmt::Debug for SplitMessages<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SplitMessages")
+            .field("instruction_count", &self.instructions.len())
+            .field("older_message_count", &self.older.len())
+            .field("recent_message_count", &self.recent.len())
+            .finish()
+    }
+}
+
+/// Separate the instruction prefix and up to `keep_last_exchanges` recent exchanges.
+///
+/// Zero places the entire conversation body in [`SplitMessages::older`].
+pub fn split_messages(messages: &[Message], keep_last_exchanges: usize) -> SplitMessages<'_> {
+    let prefix = messages
+        .iter()
+        .take_while(|message| {
+            matches!(message.role(), MessageRole::System | MessageRole::Developer)
+        })
+        .count();
+    let (instructions, body) = messages.split_at(prefix);
+    let ranges = exchange_ranges(body);
+    let first_recent = ranges.len().saturating_sub(keep_last_exchanges);
+    let boundary = ranges
+        .get(first_recent)
+        .map_or(body.len(), |range| range.start);
+    let (older, recent) = body.split_at(boundary);
+    SplitMessages {
+        instructions,
+        older,
+        recent,
+    }
+}
+
+/// Retention and redaction settings for [`prune_messages`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneOptions {
+    /// The number of recent exchanges to keep verbatim.
+    pub keep_last_exchanges: usize,
+    /// Remove complete older exchanges without replay-critical state.
+    pub drop_older_exchanges: bool,
+    /// Remove reasoning parts from retained older exchanges.
+    pub strip_older_reasoning: bool,
+    /// Redact older tool results whose JSON encoding exceeds this byte limit.
+    pub max_older_tool_result_bytes: Option<usize>,
+}
+
+/// Compact older exchanges and retain the instruction prefix and recent exchanges verbatim.
+///
+/// Exchanges containing instructions, opaque items, future roles or content, or unresolved tool
+/// calls are kept. Redaction preserves tool IDs, names, annotations, and outcome classifications.
+pub fn prune_messages(messages: &[Message], options: PruneOptions) -> Vec<Message> {
+    let split = split_messages(messages, options.keep_last_exchanges);
+    let known_results = collect_result_ids(messages);
+    let mut retained = split.instructions.to_vec();
+    for exchange in group_exchanges(split.older) {
+        let exchange = exchange.messages();
+        if options.drop_older_exchanges
+            && !exchange
+                .iter()
+                .any(|message| protects_exchange(message, &known_results))
+        {
+            continue;
+        }
+        let first = retained.len();
+        retained.extend_from_slice(exchange);
+        let older = &mut retained[first..];
+        if options.strip_older_reasoning {
+            for message in older.iter_mut() {
+                message
+                    .content_mut()
+                    .retain(|part| !matches!(part.content(), ContentPart::Reasoning { .. }));
+            }
+        }
+        if let Some(maximum) = options.max_older_tool_result_bytes {
+            for part in older.iter_mut().flat_map(Message::content_mut) {
+                if let ContentPart::ToolResult(result) = part.content_mut()
+                    && crate::tool::tool_result_bytes(result).is_ok_and(|bytes| bytes > maximum)
+                {
+                    redact_tool_result(&mut result.outcome);
+                }
+            }
+        }
+    }
+    retained.extend_from_slice(split.recent);
+    retained
+}
+
+fn protects_exchange(message: &Message, results: &BTreeSet<&str>) -> bool {
+    !matches!(
+        message.role(),
+        MessageRole::User | MessageRole::Assistant | MessageRole::Tool
+    ) || message.content().iter().any(|part| match part.content() {
+        ContentPart::ToolCall(call) => !results.contains(call.id()),
+        ContentPart::Text { .. }
+        | ContentPart::Reasoning { .. }
+        | ContentPart::Media(_)
+        | ContentPart::Citation(_)
+        | ContentPart::Refusal { .. }
+        | ContentPart::ToolResult(_) => false,
+        _ => true,
+    })
+}
+
+fn redact_tool_result(outcome: &mut ToolOutcome) {
+    const REDACTED: &str = "[tool output pruned]";
+    match outcome {
+        ToolOutcome::Success { value } => *value = serde_json::Value::String(REDACTED.into()),
+        ToolOutcome::ExecutionFailed {
+            message, details, ..
+        } => {
+            *message = REDACTED.into();
+            *details = None;
+        }
+        ToolOutcome::Denied { reason } | ToolOutcome::Cancelled { reason } => {
+            *reason = REDACTED.into()
+        }
+        _ => {}
+    }
+}
+
+/// Replace tool outcomes in message and content order.
+///
+/// The callback can inspect each result. Its call ID, tool name, position, and
+/// annotations are preserved. Provider-opaque content is left intact.
+pub fn map_tool_results(messages: &mut [Message], mut map: impl FnMut(&ToolResult) -> ToolOutcome) {
+    for part in messages.iter_mut().flat_map(Message::content_mut) {
+        if let ContentPart::ToolResult(result) = part.content_mut() {
+            result.outcome = map(result);
+        }
+    }
+}
+
+/// A role or tool-link violation in a conversation history.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum HistoryValidationError {
+    /// A local call is still waiting for its tool result.
+    #[error("local tool call at {location:?} has no result")]
+    UnresolvedToolCall { location: ProjectionLocation },
+    /// The message contains content incompatible with its role.
+    #[error("invalid history message at index {message_index}")]
+    InvalidMessage {
+        message_index: usize,
+        #[source]
+        source: MessageValidationError,
+    },
+    /// The same local call identity was declared twice.
+    #[error("duplicate tool call at {duplicate:?} (first call at {first:?})")]
+    DuplicateToolCall {
+        first: ProjectionLocation,
+        duplicate: ProjectionLocation,
+    },
+    /// The tool result has no earlier local call in the history.
+    #[error("tool result at {location:?} has no preceding call")]
+    OrphanedToolResult { location: ProjectionLocation },
+    /// More than one result refers to the same local call.
+    #[error("duplicate tool result at {duplicate:?} (first result at {first:?})")]
+    DuplicateToolResult {
+        first: ProjectionLocation,
+        duplicate: ProjectionLocation,
+    },
+    /// The tool result names a different tool than its call.
+    #[error("tool result at {result:?} names a different tool than its call at {call:?}")]
+    ToolResultNameMismatch {
+        call: ProjectionLocation,
+        result: ProjectionLocation,
+    },
+}
+
+/// Validate message roles and the order, identity, and names of portable tool links.
+///
+/// Every local call must have a result. Provider-native links are checked at their respective
+/// provider and projection boundaries.
+pub fn validate_messages(messages: &[Message]) -> Result<(), HistoryValidationError> {
+    struct SeenCall<'a> {
+        location: ProjectionLocation,
+        name: &'a str,
+        needs_result: bool,
+        result: Option<ProjectionLocation>,
+    }
+
+    let mut calls = BTreeMap::new();
+    for (message_index, message) in messages.iter().enumerate() {
+        message
+            .validate()
+            .map_err(|source| HistoryValidationError::InvalidMessage {
+                message_index,
+                source,
+            })?;
+
+        for (content_index, part) in message.content().iter().enumerate() {
+            let location = ProjectionLocation::message_content(message_index, content_index);
+            match part.content() {
+                ContentPart::ToolCall(call) => {
+                    let seen = SeenCall {
+                        location,
+                        name: call.name(),
+                        needs_result: call.owner() == &ExecutionOwner::Local,
+                        result: None,
+                    };
+                    if let Some(first) = calls.insert(call.id(), seen) {
+                        return Err(HistoryValidationError::DuplicateToolCall {
+                            first: first.location,
+                            duplicate: location,
+                        });
+                    }
+                }
+                ContentPart::ToolResult(result) => {
+                    let call = calls
+                        .get_mut(result.call_id.as_str())
+                        .ok_or(HistoryValidationError::OrphanedToolResult { location })?;
+                    if let Some(first) = call.result {
+                        return Err(HistoryValidationError::DuplicateToolResult {
+                            first,
+                            duplicate: location,
+                        });
+                    }
+                    if result.name != call.name {
+                        return Err(HistoryValidationError::ToolResultNameMismatch {
+                            call: call.location,
+                            result: location,
+                        });
+                    }
+                    call.result = Some(location);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(call) = calls
+        .values()
+        .filter(|call| call.needs_result && call.result.is_none())
+        .min_by_key(|call| (call.location.message_index(), call.location.content_index()))
+    {
+        return Err(HistoryValidationError::UnresolvedToolCall {
+            location: call.location,
+        });
+    }
+    Ok(())
+}
+
+fn exchange_ranges(messages: &[Message]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut linked_through = 0;
+    for (index, (message, link)) in messages.iter().zip(message_links(messages)).enumerate() {
+        if index > linked_through && message.role() == MessageRole::User {
+            ranges.push(start..index);
+            start = index;
+        }
+        linked_through = linked_through.max(link);
+    }
+    if start < messages.len() {
+        ranges.push(start..messages.len());
+    }
+    ranges
+}
+
+fn message_links(messages: &[Message]) -> Vec<usize> {
+    // Each entry is the furthest index linked directly to that message.
+    let mut links = vec![0; messages.len()];
+    let mut tool_starts = BTreeMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        for part in message.content() {
+            let id = match part.content() {
+                ContentPart::ToolCall(call) => call.id(),
+                ContentPart::ToolResult(result) => result.call_id.as_str(),
+                _ => continue,
+            };
+            let first = *tool_starts.entry(id).or_insert(index);
+            links[first] = index;
+        }
+    }
+
+    let mut provider_starts = BTreeMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        for part in message.content() {
+            let ContentPart::ProviderOpaque(item) = part.content() else {
+                continue;
+            };
+            let scope = item.provenance().scope();
+            let ids = item
+                .item_id()
+                .into_iter()
+                .chain(item.relations().iter().map(ProviderItemRelation::target_id));
+            for id in ids {
+                let first = *provider_starts.entry((scope, id)).or_insert(index);
+                links[first] = links[first].max(index);
+                if let Some(&tool_index) = tool_starts.get(id) {
+                    let first = index.min(tool_index);
+                    links[first] = links[first].max(index.max(tool_index));
+                }
+            }
+        }
+    }
+    links
+}
 
 /// How a history projection handles representational loss.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +422,7 @@ pub enum ProjectionLossReason {
     UnsupportedContentPart,
 }
 
-/// Location of a projection diagnostic in the input request.
+/// Location of a content part in the input history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ProjectionLocation {
@@ -209,7 +563,7 @@ impl HistoryProjectionError {
     }
 }
 
-/// Project a request from one model target to another.
+/// Project a request from one model descriptor to another.
 ///
 /// Matching provider/platform/protocol/API mode and an exact non-secret replay
 /// domain are treated as one replay boundary. Foreign or unresolved state is
@@ -219,8 +573,8 @@ impl HistoryProjectionError {
 /// converted into request options by this function.
 pub fn project_history(
     request: LanguageRequest,
-    source: &ModelTarget,
-    target: &ModelTarget,
+    source: &ModelDescriptor,
+    target: &ModelDescriptor,
     policy: ProjectionPolicy,
 ) -> Result<ProjectedHistory, HistoryProjectionError> {
     project_history_from(request, Some(source), target, policy)
@@ -228,8 +582,8 @@ pub fn project_history(
 
 pub(crate) fn project_history_from(
     request: LanguageRequest,
-    source: Option<&ModelTarget>,
-    target: &ModelTarget,
+    source: Option<&ModelDescriptor>,
+    target: &ModelDescriptor,
     policy: ProjectionPolicy,
 ) -> Result<ProjectedHistory, HistoryProjectionError> {
     let same_domain =
@@ -248,8 +602,8 @@ pub(crate) fn project_history_from(
         structured_output,
     } = request;
 
-    let result_ids = collect_result_ids(&messages);
-    let call_dispositions = collect_call_dispositions(&messages, &result_ids, same_domain);
+    let call_dispositions =
+        collect_call_dispositions(&messages, &collect_result_ids(&messages), same_domain);
     let mut losses = Vec::new();
     let mut projected_messages = Vec::with_capacity(messages.len());
 
@@ -360,16 +714,16 @@ pub(crate) fn project_history_from(
     Ok(projected)
 }
 
-fn opaque_matches_target(item: &OpaqueProviderItem, target: &ModelTarget) -> bool {
+fn opaque_matches_target(item: &OpaqueProviderItem, target: &ModelDescriptor) -> bool {
     item.provenance().matches_replay_target(target.scope())
 }
 
-fn collect_result_ids(messages: &[Message]) -> BTreeSet<String> {
+fn collect_result_ids(messages: &[Message]) -> BTreeSet<&str> {
     messages
         .iter()
         .flat_map(Message::content)
         .filter_map(|part| match part.content() {
-            ContentPart::ToolResult(result) => Some(result.call_id.clone()),
+            ContentPart::ToolResult(result) => Some(result.call_id.as_str()),
             _ => None,
         })
         .collect()
@@ -386,7 +740,7 @@ enum ToolCallDisposition {
 
 fn collect_call_dispositions(
     messages: &[Message],
-    result_ids: &BTreeSet<String>,
+    result_ids: &BTreeSet<&str>,
     same_domain: bool,
 ) -> BTreeMap<String, ToolCallDisposition> {
     let mut dispositions = BTreeMap::new();
@@ -566,17 +920,18 @@ mod tests {
     use serde_json::json;
     use siumai_core::{
         Citation, ContentAnnotationTarget, ContentPart, LanguageRequest, Message,
-        MessageAnnotationTarget, MessagePart, MessageRole, ModelId, OpaqueProviderItem, ProtocolId,
-        ProviderId, ProviderProvenance, ReplayDomain, ReplayDomainId, ToolCall, ToolOutcome,
-        ToolResult, TypedProviderAnnotation,
+        MessageAnnotationTarget, MessagePart, MessageRole, ModelFamily, ModelId,
+        OpaqueProviderItem, ProtocolId, ProviderId, ProviderProvenance, ReplayDomain,
+        ReplayDomainId, ToolCall, ToolOutcome, ToolResult, TypedProviderAnnotation,
     };
 
     use super::*;
 
-    fn target(provider: &str, protocol: &str, model: &str) -> ModelTarget {
-        ModelTarget::new(
+    fn target(provider: &str, protocol: &str, model: &str) -> ModelDescriptor {
+        ModelDescriptor::new(
             ProviderId::new(provider).expect("test provider id"),
             ModelId::new(model).expect("test model id"),
+            ModelFamily::Language,
         )
         .with_protocol(ProtocolId::new(protocol).expect("test protocol id"))
         .with_replay_domain(ReplayDomain::custom(

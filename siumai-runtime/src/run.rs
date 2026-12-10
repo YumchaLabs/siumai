@@ -1,97 +1,57 @@
-//! Observable lifecycle and terminal algebra for one high-level run.
+//! Observability, reports, and streaming consumers for the run engine.
 
 use std::fmt;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use futures::Stream;
-use serde::{Deserialize, Deserializer, Serialize};
+use futures::future::BoxFuture;
+use futures::{Stream, StreamExt};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use siumai_core::{
-    AssistantHistoryOmission, Cancellation, Error, LanguageResponse, LanguageStreamEvent, Message,
-    PartialLanguageOutput, ToolCall, ToolOutcome, ToolResult, Usage,
+    AssistantHistoryOmission, Cancellation, Error, ErrorKind, LanguageResponse,
+    LanguageStreamEvent, LanguageTermination, Message, ModelDescriptor, PartialLanguageOutput,
+    PublicDiagnosticText, RouteId, ToolCall, ToolOutcome, ToolResult, Usage, Warning,
 };
+use tokio::sync::mpsc;
 
-use crate::provider_deferred::{ProviderDeferredLedger, ProviderDeferredObservation};
-use crate::tool::ToolExecutionError;
+use crate::provider_deferred::ProviderDeferredLedger;
+use crate::tool::{ApprovalRequest, ToolExecutionError};
 use crate::{
-    BudgetError, BudgetLedger, ModelTarget, ProjectionLoss, ProjectionPolicy, ProjectionScope,
+    ApprovalSuspension, ArrayElementExtractor, BudgetError, BudgetLedger, OutputMode,
+    ProjectionLoss, ProjectionPolicy, ProjectionScope, ProviderDeferredObservation,
+    SmoothStreamOptions, StepUsageSummary, StructuredOutputFailureKind, smooth_text_stream,
 };
 
-/// Whether a requested model transition was committed to the run.
+/// Settlement of a proposed model step or one candidate in a fallback plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ModelTransitionOutcome {
     Applied,
     Rejected,
+    Failed(ErrorKind),
 }
 
-/// Auditable history projection performed before one destination model step.
+/// Projection and execution evidence for a model transition or fallback candidate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelTransitionRecord {
-    step: u32,
-    source: ModelTarget,
-    target: ModelTarget,
-    policy: ProjectionPolicy,
-    scope: ProjectionScope,
-    outcome: ModelTransitionOutcome,
-    losses: Vec<ProjectionLoss>,
+    pub step: u32,
+    pub attempt: usize,
+    pub source: Option<ModelDescriptor>,
+    pub target: ModelDescriptor,
+    pub route: Option<RouteId>,
+    pub policy: ProjectionPolicy,
+    pub scope: ProjectionScope,
+    pub outcome: ModelTransitionOutcome,
+    pub losses: Vec<ProjectionLoss>,
 }
 
 impl ModelTransitionRecord {
-    pub(crate) fn new(
-        step: u32,
-        source: ModelTarget,
-        target: ModelTarget,
-        policy: ProjectionPolicy,
-        scope: ProjectionScope,
-        outcome: ModelTransitionOutcome,
-        losses: Vec<ProjectionLoss>,
-    ) -> Self {
-        Self {
-            step,
-            source,
-            target,
-            policy,
-            scope,
-            outcome,
-            losses,
-        }
-    }
-
-    pub const fn step(&self) -> u32 {
-        self.step
-    }
-
-    pub const fn source(&self) -> &ModelTarget {
-        &self.source
-    }
-
-    pub const fn target(&self) -> &ModelTarget {
-        &self.target
-    }
-
-    pub const fn policy(&self) -> ProjectionPolicy {
-        self.policy
-    }
-
-    pub const fn scope(&self) -> ProjectionScope {
-        self.scope
-    }
-
-    pub const fn outcome(&self) -> ModelTransitionOutcome {
-        self.outcome
-    }
-
-    pub fn losses(&self) -> &[ProjectionLoss] {
-        &self.losses
-    }
-
-    pub const fn is_applied(&self) -> bool {
-        matches!(self.outcome, ModelTransitionOutcome::Applied)
-    }
-
-    pub const fn is_rejected(&self) -> bool {
-        matches!(self.outcome, ModelTransitionOutcome::Rejected)
+    pub fn is_applied(&self) -> bool {
+        self.outcome == ModelTransitionOutcome::Applied
     }
 
     pub fn is_lossy(&self) -> bool {
@@ -99,191 +59,181 @@ impl ModelTransitionRecord {
     }
 }
 
-/// A completed model step retained in deterministic execution order.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// One completed model step, including its local tool results in model order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepRecord {
     index: u32,
-    target: ModelTarget,
     response: LanguageResponse,
     tool_results: Vec<ToolResult>,
-    assistant_history_omissions: Vec<AssistantHistoryOmission>,
-}
-
-#[derive(Deserialize)]
-struct StepRecordWire {
-    index: u32,
-    target: ModelTarget,
-    response: LanguageResponse,
-    tool_results: Vec<ToolResult>,
-    assistant_history_omissions: Vec<AssistantHistoryOmission>,
-}
-
-impl<'de> Deserialize<'de> for StepRecord {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = StepRecordWire::deserialize(deserializer)?;
-        let record = Self::new(wire.index, wire.target, wire.response, wire.tool_results);
-        if wire.assistant_history_omissions != record.assistant_history_omissions {
-            return Err(serde::de::Error::custom(
-                "invalid assistant-history omission records",
-            ));
-        }
-        Ok(record)
-    }
+    usage: Usage,
+    is_repair: bool,
 }
 
 impl StepRecord {
-    pub fn new(
+    pub(crate) fn new(
         index: u32,
-        target: ModelTarget,
         response: LanguageResponse,
         tool_results: Vec<ToolResult>,
+        usage: Usage,
+        is_repair: bool,
     ) -> Self {
-        let assistant_history_omissions = response.project_assistant_history().omissions().to_vec();
         Self {
             index,
-            target,
             response,
             tool_results,
-            assistant_history_omissions,
+            usage,
+            is_repair,
         }
     }
 
     pub fn index(&self) -> u32 {
         self.index
     }
-
-    pub fn target(&self) -> &ModelTarget {
-        &self.target
-    }
-
     pub fn response(&self) -> &LanguageResponse {
         &self.response
     }
-
     pub fn tool_results(&self) -> &[ToolResult] {
         &self.tool_results
     }
-
-    pub fn assistant_history_omissions(&self) -> &[AssistantHistoryOmission] {
-        &self.assistant_history_omissions
-    }
-}
-
-/// Provider-neutral trace accumulated during a run.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunReport {
-    initial_target: ModelTarget,
-    messages: Vec<Message>,
-    steps: Vec<StepRecord>,
-    model_transitions: Vec<ModelTransitionRecord>,
-    usage: Usage,
-    usage_settled: bool,
-    budget: BudgetLedger,
-    provider_deferred: ProviderDeferredLedger,
-}
-
-impl RunReport {
-    pub fn new(initial_target: ModelTarget, messages: Vec<Message>) -> Self {
-        Self {
-            initial_target,
-            messages,
-            steps: Vec::new(),
-            model_transitions: Vec::new(),
-            usage: Usage::default(),
-            usage_settled: false,
-            budget: BudgetLedger::default(),
-            provider_deferred: ProviderDeferredLedger::default(),
-        }
-    }
-
-    pub fn initial_target(&self) -> &ModelTarget {
-        &self.initial_target
-    }
-
-    pub fn messages(&self) -> &[Message] {
-        &self.messages
-    }
-
-    pub fn steps(&self) -> &[StepRecord] {
-        &self.steps
-    }
-
-    pub fn current_target(&self) -> &ModelTarget {
-        self.model_transitions
-            .iter()
-            .rev()
-            .find(|transition| transition.is_applied())
-            .map_or(&self.initial_target, ModelTransitionRecord::target)
-    }
-
-    pub fn model_transitions(&self) -> &[ModelTransitionRecord] {
-        &self.model_transitions
-    }
-
     pub fn usage(&self) -> &Usage {
         &self.usage
     }
-
-    pub fn budget(&self) -> &BudgetLedger {
-        &self.budget
+    pub fn is_repair(&self) -> bool {
+        self.is_repair
     }
 
-    pub fn provider_deferred(&self) -> &[ProviderDeferredObservation] {
-        self.provider_deferred.observations()
+    pub fn executed_descriptor(&self) -> Option<&ModelDescriptor> {
+        self.response.executed_descriptor()
+    }
+    pub fn executed_route(&self) -> Option<&RouteId> {
+        self.response.executed_route()
     }
 
-    pub fn final_response(&self) -> Option<&LanguageResponse> {
-        self.steps.last().map(StepRecord::response)
-    }
-
-    pub(crate) fn messages_mut(&mut self) -> &mut Vec<Message> {
-        &mut self.messages
-    }
-
-    pub(crate) fn replace_messages(&mut self, messages: Vec<Message>) {
-        self.messages = messages;
-    }
-
-    pub(crate) fn steps_mut(&mut self) -> &mut Vec<StepRecord> {
-        &mut self.steps
-    }
-
-    pub(crate) fn model_transitions_mut(&mut self) -> &mut Vec<ModelTransitionRecord> {
-        &mut self.model_transitions
-    }
-
-    pub(crate) fn accumulate_usage(&mut self, usage: &Usage) {
-        self.usage = if !self.usage_settled {
-            usage.clone()
-        } else {
-            self.usage.checked_add(usage)
-        };
-        self.usage_settled = true;
-    }
-
-    pub(crate) fn budget_mut(&mut self) -> &mut BudgetLedger {
-        &mut self.budget
-    }
-
-    pub(crate) fn provider_deferred_ledger(&self) -> &ProviderDeferredLedger {
-        &self.provider_deferred
-    }
-
-    pub(crate) fn replace_provider_deferred_ledger(&mut self, ledger: ProviderDeferredLedger) {
-        self.provider_deferred = ledger;
+    pub fn assistant_history_omissions(&self) -> Vec<AssistantHistoryOmission> {
+        self.response
+            .project_assistant_history()
+            .omissions()
+            .to_vec()
     }
 }
 
-/// Why a run is quiescent but not complete.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum SuspensionReason {
-    AwaitingApproval { call_ids: Vec<String> },
-    AwaitingProvider { pending: usize },
+/// Shared trace of a completed, stopped, or suspended run.
+///
+/// The transcript includes input messages and committed assistant and tool messages, with any
+/// history replacements made by `prepare_step`. Agent instructions and repair-only messages
+/// are request-scoped and are excluded. A suspended approval step is available separately on
+/// the continuation until it can be settled atomically.
+#[derive(Clone, Default)]
+pub struct RunReport {
+    pub(crate) messages: Vec<Message>,
+    pub(crate) steps: Vec<StepRecord>,
+    pub(crate) model_transitions: Vec<ModelTransitionRecord>,
+    pub(crate) usage_summary: StepUsageSummary,
+    pub(crate) warnings: Vec<Warning>,
+    pub(crate) executed_descriptor: Option<ModelDescriptor>,
+    pub(crate) executed_route: Option<RouteId>,
+    pub(crate) budget: BudgetLedger,
+    pub(crate) provider_deferred: ProviderDeferredLedger,
+}
+
+impl fmt::Debug for RunReport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RunReport")
+            .field("message_count", &self.messages.len())
+            .field("step_count", &self.steps.len())
+            .field("executed_descriptor", &self.executed_descriptor)
+            .field("executed_route", &self.executed_route)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RunReport {
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+    pub fn steps(&self) -> &[StepRecord] {
+        &self.steps
+    }
+    pub fn total_usage(&self) -> &Usage {
+        self.usage_summary.total_usage()
+    }
+    pub fn usage_summary(&self) -> &StepUsageSummary {
+        &self.usage_summary
+    }
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+    pub fn model_transitions(&self) -> &[ModelTransitionRecord] {
+        &self.model_transitions
+    }
+    pub fn executed_descriptor(&self) -> Option<&ModelDescriptor> {
+        self.executed_descriptor.as_ref()
+    }
+    pub fn executed_route(&self) -> Option<&RouteId> {
+        self.executed_route.as_ref()
+    }
+    pub fn budget(&self) -> &BudgetLedger {
+        &self.budget
+    }
+    pub fn provider_deferred(&self) -> &[ProviderDeferredObservation] {
+        self.provider_deferred.observations()
+    }
+    pub fn final_response(&self) -> Option<&LanguageResponse> {
+        self.steps.last().map(StepRecord::response)
+    }
+}
+
+/// A validated final output with its transcript and execution provenance.
+pub struct RunResult<T> {
+    pub output: T,
+    pub text: String,
+    pub finish_reason: LanguageTermination,
+    pub(crate) report: RunReport,
+}
+
+impl<T> fmt::Debug for RunResult<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RunResult")
+            .field("text_bytes", &self.text.len())
+            .field("finish_reason", &self.finish_reason)
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> std::ops::Deref for RunResult<T> {
+    type Target = RunReport;
+    fn deref(&self) -> &RunReport {
+        &self.report
+    }
+}
+
+impl<T> RunResult<T> {
+    pub fn output(&self) -> &T {
+        &self.output
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn finish_reason(&self) -> &LanguageTermination {
+        &self.finish_reason
+    }
+    pub fn into_output(self) -> T {
+        self.output
+    }
+    pub fn response(&self) -> &LanguageResponse {
+        self.report
+            .final_response()
+            .expect("a completed run has a final model step")
+    }
+    pub fn was_repaired(&self) -> bool {
+        self.report.steps.iter().any(StepRecord::is_repair)
+    }
+    pub fn report(&self) -> &RunReport {
+        &self.report
+    }
 }
 
 /// Runtime-owned timeout classification.
@@ -297,17 +247,396 @@ pub enum RunTimeoutKind {
     Tool,
 }
 
-/// Explicit policy stop after a known tool outcome or host condition.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The condition that prevented a run from producing a final output.
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum RunStopReason {
+    Predicate,
+    Budget(BudgetError),
+    TimedOut {
+        kind: RunTimeoutKind,
+        partial: Option<Box<PartialLanguageOutput>>,
+    },
     ToolOutcome {
         call_id: String,
         outcome: ToolOutcome,
     },
-    HostPolicy {
-        reason: String,
+    AwaitingProvider {
+        pending: usize,
     },
+}
+
+/// Known work retained when a run stops before final output.
+#[derive(Debug, Clone)]
+pub struct RunStopReport {
+    pub reason: RunStopReason,
+    pub report: RunReport,
+}
+
+impl RunStopReport {
+    fn into_error(self) -> Error {
+        match self.reason {
+            RunStopReason::Budget(error) => {
+                Error::new(ErrorKind::LimitExceeded, "run budget exhausted").with_source(error)
+            }
+            RunStopReason::TimedOut { partial, .. } => {
+                Error::new(ErrorKind::Timeout, "run timed out")
+                    .with_optional_partial(partial.map(|partial| *partial))
+            }
+            RunStopReason::ToolOutcome { .. } => Error::tool("run stopped after a tool outcome"),
+            RunStopReason::AwaitingProvider { .. } => {
+                Error::unsupported("run is awaiting a provider-side continuation")
+            }
+            RunStopReason::Predicate => Error::new(
+                ErrorKind::PartialResult,
+                "run stopped at a business predicate",
+            ),
+        }
+    }
+}
+
+/// The single outcome produced by generation, streaming, or approval resumption.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RunOutcome<T> {
+    Completed(RunResult<T>),
+    Suspended(ApprovalSuspension<T>),
+    Stopped(RunStopReport),
+}
+
+impl<T> RunOutcome<T> {
+    pub fn report(&self) -> &RunReport {
+        match self {
+            Self::Completed(result) => result.report(),
+            Self::Suspended(suspension) => suspension.report(),
+            Self::Stopped(stopped) => &stopped.report,
+        }
+    }
+
+    /// Require a completed output when the caller cannot handle pauses or partial reports.
+    pub fn into_completed(self) -> Result<RunResult<T>, Error> {
+        match self {
+            Self::Completed(result) => Ok(result),
+            Self::Suspended(_) => Err(Error::new(
+                ErrorKind::Authorization,
+                "run is awaiting tool approval",
+            )),
+            Self::Stopped(stopped) => Err(stopped.into_error()),
+        }
+    }
+
+    pub fn status(&self) -> RunStatus {
+        match self {
+            Self::Completed(_) => RunStatus::Completed,
+            Self::Suspended(_) => RunStatus::Suspended,
+            Self::Stopped(_) => RunStatus::Stopped,
+        }
+    }
+}
+
+/// The settlement represented by a finish callback or terminal stream event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunStatus {
+    Completed,
+    Suspended,
+    Stopped,
+    Failed,
+}
+
+/// A canonical event from one run. Structured text is emitted only after validation.
+#[non_exhaustive]
+pub enum RunEvent {
+    Started {
+        descriptor: ModelDescriptor,
+        route: Option<RouteId>,
+    },
+    StepStarted {
+        index: u32,
+        descriptor: ModelDescriptor,
+        route: Option<RouteId>,
+        is_repair: bool,
+    },
+    ModelTransition {
+        transition: Box<ModelTransitionRecord>,
+    },
+    Model {
+        step: u32,
+        event: LanguageStreamEvent,
+    },
+    TextDelta {
+        step: u32,
+        delta: String,
+    },
+    ToolPrepared {
+        step: u32,
+        ordinal: usize,
+        call: ToolCall,
+    },
+    ToolStarted {
+        step: u32,
+        ordinal: usize,
+        call: ToolCall,
+    },
+    ToolProgress {
+        call_id: String,
+        tool_name: String,
+        payload: Value,
+    },
+    ToolCompleted {
+        step: u32,
+        ordinal: usize,
+        result: ToolResult,
+    },
+    ToolFailed {
+        step: u32,
+        ordinal: usize,
+        call_id: String,
+        kind: ErrorKind,
+    },
+    ApprovalRequested {
+        request: Box<ApprovalRequest>,
+    },
+    ApprovalDecided {
+        call_id: String,
+        approved: bool,
+    },
+    RepairStarted {
+        attempt: u32,
+        failure: StructuredOutputFailureKind,
+    },
+    ProvisionalOutput {
+        attempt: u32,
+        value: Value,
+    },
+    OutputValidated {
+        attempt: u32,
+        value: Value,
+    },
+    Usage {
+        step: u32,
+        usage: Usage,
+    },
+    StepFinished {
+        record: Box<StepRecord>,
+    },
+    Terminal {
+        status: RunStatus,
+        reason: Option<Box<RunStopReason>>,
+    },
+}
+
+impl fmt::Debug for RunEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Started { .. } => "Started",
+            Self::StepStarted { .. } => "StepStarted",
+            Self::ModelTransition { .. } => "ModelTransition",
+            Self::Model { .. } => "Model",
+            Self::TextDelta { .. } => "TextDelta",
+            Self::ToolPrepared { .. } => "ToolPrepared",
+            Self::ToolStarted { .. } => "ToolStarted",
+            Self::ToolProgress { .. } => "ToolProgress",
+            Self::ToolCompleted { .. } => "ToolCompleted",
+            Self::ToolFailed { .. } => "ToolFailed",
+            Self::ApprovalRequested { .. } => "ApprovalRequested",
+            Self::ApprovalDecided { .. } => "ApprovalDecided",
+            Self::RepairStarted { .. } => "RepairStarted",
+            Self::ProvisionalOutput { .. } => "ProvisionalOutput",
+            Self::OutputValidated { .. } => "OutputValidated",
+            Self::Usage { .. } => "Usage",
+            Self::StepFinished { .. } => "StepFinished",
+            Self::Terminal { .. } => "Terminal",
+        };
+        formatter.debug_struct(name).finish_non_exhaustive()
+    }
+}
+
+/// Pull-driven stream. All views advance the same cursor and `finish()` drains any remainder.
+///
+/// One terminal event reports completion, suspension, or a policy/budget stop. An execution
+/// failure is the last item as `Err`. Dropping an active stream cancels in-flight work.
+pub struct RunStream<T = String> {
+    driver: Option<BoxFuture<'static, Result<RunOutcome<T>, Error>>>,
+    events: mpsc::Receiver<RunEvent>,
+    outcome: Option<Result<Box<RunOutcome<T>>, Arc<Error>>>,
+    cancellation: Cancellation,
+    mode: OutputMode,
+    terminal_seen: bool,
+}
+
+impl<T> fmt::Debug for RunStream<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RunStream")
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> RunStream<T> {
+    pub(crate) fn new(
+        driver: BoxFuture<'static, Result<RunOutcome<T>, Error>>,
+        events: mpsc::Receiver<RunEvent>,
+        cancellation: Cancellation,
+        mode: OutputMode,
+    ) -> Self {
+        Self {
+            driver: Some(driver),
+            events,
+            outcome: None,
+            cancellation,
+            mode,
+            terminal_seen: false,
+        }
+    }
+
+    /// Step, model, tool, approval, repair, usage, and terminal events.
+    pub fn full_stream(&mut self) -> &mut Self {
+        self
+    }
+
+    /// Read the next canonical event from the shared stream cursor.
+    pub async fn next_event(&mut self) -> Option<Result<RunEvent, Error>> {
+        self.next().await
+    }
+
+    /// Incremental assistant text. Structured runs emit only canonical validated JSON.
+    pub fn text_stream(&mut self) -> impl Stream<Item = Result<String, Error>> + Send + '_
+    where
+        T: Send,
+    {
+        self.filter_map(|event| async {
+            match event {
+                Ok(RunEvent::TextDelta { delta, .. }) => Some(Ok(delta)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+    }
+
+    pub fn smooth_text_stream(
+        &mut self,
+        options: SmoothStreamOptions,
+    ) -> impl Stream<Item = Result<String, Error>> + Send + '_
+    where
+        T: Send,
+    {
+        smooth_text_stream(self.text_stream(), options)
+    }
+
+    /// Parsed previews when enabled on [`crate::Output`], followed by the validated JSON.
+    /// Use [`Self::full_stream`] for the attempt index of each preview.
+    pub fn partial_output_stream(&mut self) -> impl Stream<Item = Result<Value, Error>> + Send + '_
+    where
+        T: Send,
+    {
+        self.filter_map(|event| async {
+            match event {
+                Ok(
+                    RunEvent::ProvisionalOutput { value, .. }
+                    | RunEvent::OutputValidated { value, .. },
+                ) => Some(Ok(value)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+    }
+
+    /// Drain remaining events and return the same outcome available to a generation caller.
+    pub async fn finish(mut self) -> Result<RunOutcome<T>, Error> {
+        while self.next().await.is_some() {}
+        match self.outcome.take() {
+            Some(Ok(outcome)) => Ok(*outcome),
+            Some(Err(error)) => Err(Arc::try_unwrap(error).unwrap_or_else(snapshot_error)),
+            None => Err(Error::unexpected_eof()),
+        }
+    }
+}
+
+impl<T: DeserializeOwned + Send> RunStream<Vec<T>> {
+    /// Yield the elements of a validated [`crate::Output::array`] in order.
+    pub fn element_stream(&mut self) -> impl Stream<Item = Result<T, Error>> + Send + '_ {
+        async_stream::stream! {
+            while let Some(event) = self.next().await {
+                match event {
+                    Ok(RunEvent::TextDelta { delta, .. }) if self.mode == OutputMode::Array => {
+                        let mut extractor = ArrayElementExtractor::with_limit(None, delta.len());
+                        let elements = extractor.push_delta(&delta);
+                        for value in elements.into_iter().chain(extractor.finish()) {
+                            yield serde_json::from_value(value).map_err(|error| {
+                                Error::structured_output("validated array element could not be decoded").with_source(error)
+                            });
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => yield Err(error),
+                }
+            }
+        }
+    }
+}
+
+impl<T> Stream for RunStream<T> {
+    type Item = Result<RunEvent, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.terminal_seen {
+            return Poll::Ready(None);
+        }
+        // Do not poll the driver past an available event. Dropping after a lifecycle
+        // event thus prevents work that would only begin on the next consumer poll.
+        if let Poll::Ready(Some(event)) = self.events.poll_recv(cx) {
+            return Poll::Ready(Some(Ok(event)));
+        }
+        if let Some(driver) = &mut self.driver
+            && let Poll::Ready(outcome) = driver.as_mut().poll(cx)
+        {
+            self.driver = None;
+            self.outcome = Some(outcome.map(Box::new).map_err(Arc::new));
+        }
+        if let Poll::Ready(Some(event)) = self.events.poll_recv(cx) {
+            return Poll::Ready(Some(Ok(event)));
+        }
+        if self.outcome.is_none() {
+            return Poll::Pending;
+        }
+        self.terminal_seen = true;
+        Poll::Ready(self.outcome.as_ref().map(|outcome| match outcome {
+            Ok(outcome) => Ok(RunEvent::Terminal {
+                status: outcome.status(),
+                reason: match outcome.as_ref() {
+                    RunOutcome::Stopped(stopped) => Some(Box::new(stopped.reason.clone())),
+                    _ => None,
+                },
+            }),
+            Err(error) => Err(snapshot_error(Arc::clone(error))),
+        }))
+    }
+}
+
+impl<T> Drop for RunStream<T> {
+    fn drop(&mut self) {
+        if self.driver.is_some() {
+            self.cancellation.cancel();
+        }
+    }
+}
+
+pub(crate) fn snapshot_error(error: Arc<Error>) -> Error {
+    let message =
+        PublicDiagnosticText::new(error.message()).unwrap_or_else(|_| "run failed".into());
+    let mut snapshot = Error::new(error.kind(), message).with_context(error.context().clone());
+    if let Some(detail) = error.detail() {
+        snapshot = snapshot.with_detail(detail.clone());
+    }
+    if let Some(diagnostics) = error.diagnostics() {
+        snapshot = snapshot.with_diagnostics(diagnostics.clone());
+    }
+    if let Some(partial) = error.partial() {
+        snapshot = snapshot.with_partial(partial.clone());
+    }
+    snapshot.with_source(error)
 }
 
 /// An effect that crossed dispatch but has no reliable completed checkpoint.
@@ -389,293 +718,5 @@ impl fmt::Debug for IndeterminateToolError {
             .debug_struct("IndeterminateToolError")
             .field("effect", &self.effect)
             .finish_non_exhaustive()
-    }
-}
-
-/// Exactly one terminal outcome for an observed high-level run.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum RunTerminal {
-    Completed {
-        report: Box<RunReport>,
-    },
-    Stopped {
-        reason: RunStopReason,
-        report: Box<RunReport>,
-    },
-    Suspended {
-        reason: SuspensionReason,
-        report: Box<RunReport>,
-    },
-    BudgetExceeded {
-        error: BudgetError,
-        report: Box<RunReport>,
-    },
-    TimedOut {
-        kind: RunTimeoutKind,
-        partial: Option<PartialLanguageOutput>,
-        report: Box<RunReport>,
-    },
-    Indeterminate {
-        effect: IndeterminateEffect,
-        report: Box<RunReport>,
-    },
-    HistoryProjectionRejected {
-        transition: Box<ModelTransitionRecord>,
-        report: Box<RunReport>,
-    },
-    ResumeConflict {
-        reason: String,
-    },
-    Failed {
-        error: Error,
-        partial: Option<PartialLanguageOutput>,
-        report: Box<RunReport>,
-    },
-    Cancelled {
-        reason: String,
-        partial: Option<PartialLanguageOutput>,
-        report: Box<RunReport>,
-    },
-}
-
-impl RunTerminal {
-    pub fn report(&self) -> Option<&RunReport> {
-        match self {
-            Self::Completed { report }
-            | Self::Stopped { report, .. }
-            | Self::Suspended { report, .. }
-            | Self::BudgetExceeded { report, .. }
-            | Self::TimedOut { report, .. }
-            | Self::Indeterminate { report, .. }
-            | Self::HistoryProjectionRejected { report, .. }
-            | Self::Failed { report, .. }
-            | Self::Cancelled { report, .. } => Some(report),
-            Self::ResumeConflict { .. } => None,
-        }
-    }
-
-    pub fn is_completed(&self) -> bool {
-        matches!(self, Self::Completed { .. })
-    }
-
-    pub fn partial(&self) -> Option<&PartialLanguageOutput> {
-        match self {
-            Self::TimedOut { partial, .. }
-            | Self::Failed { partial, .. }
-            | Self::Cancelled { partial, .. } => partial.as_ref(),
-            _ => None,
-        }
-    }
-}
-
-/// Events emitted by the shared step engine.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum RunEvent {
-    Started {
-        target: ModelTarget,
-    },
-    StepStarted {
-        index: u32,
-        target: ModelTarget,
-    },
-    /// A non-terminal event from one established provider stream.
-    Model {
-        step: u32,
-        event: LanguageStreamEvent,
-    },
-    ToolPrepared {
-        step: u32,
-        ordinal: usize,
-        call: ToolCall,
-    },
-    ToolCompleted {
-        step: u32,
-        ordinal: usize,
-        result: ToolResult,
-    },
-    StepFinished {
-        record: Box<StepRecord>,
-    },
-    ModelTransition {
-        transition: Box<ModelTransitionRecord>,
-    },
-    Terminal(RunTerminal),
-}
-
-impl RunEvent {
-    pub fn terminal(&self) -> Option<&RunTerminal> {
-        match self {
-            Self::Terminal(terminal) => Some(terminal),
-            _ => None,
-        }
-    }
-}
-
-/// Established run stream with structured cancellation and one terminal.
-pub struct RunStream {
-    inner: Pin<Box<dyn Stream<Item = RunEvent> + Send + 'static>>,
-    cancellation: Cancellation,
-}
-
-impl fmt::Debug for RunStream {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RunStream")
-            .field("is_cancelled", &self.cancellation.is_cancelled())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Stream for RunStream {
-    type Item = RunEvent;
-
-    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(context)
-    }
-}
-
-impl Drop for RunStream {
-    fn drop(&mut self) {
-        self.cancellation.cancel();
-    }
-}
-
-pub(crate) fn established_run_stream<S>(
-    cancellation: Cancellation,
-    source: S,
-    initial_report: RunReport,
-) -> RunStream
-where
-    S: Stream<Item = Result<RunEvent, Error>> + Send + 'static,
-{
-    let checked = CheckedRunStream {
-        source: Box::pin(source),
-        terminal_seen: false,
-        done: false,
-        initial_report: Some(initial_report),
-    };
-    RunStream {
-        inner: Box::pin(checked),
-        cancellation,
-    }
-}
-
-struct CheckedRunStream<S> {
-    source: Pin<Box<S>>,
-    terminal_seen: bool,
-    done: bool,
-    initial_report: Option<RunReport>,
-}
-
-impl<S> Stream for CheckedRunStream<S>
-where
-    S: Stream<Item = Result<RunEvent, Error>>,
-{
-    type Item = RunEvent;
-
-    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.done {
-            return Poll::Ready(None);
-        }
-        if self.terminal_seen {
-            self.done = true;
-            return Poll::Ready(None);
-        }
-
-        match self.source.as_mut().poll_next(context) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(event))) => {
-                if event.terminal().is_some() {
-                    self.terminal_seen = true;
-                }
-                Poll::Ready(Some(event))
-            }
-            Poll::Ready(Some(Err(error))) => {
-                self.terminal_seen = true;
-                Poll::Ready(Some(RunEvent::Terminal(RunTerminal::Failed {
-                    error,
-                    partial: None,
-                    report: Box::new(self.take_initial_report()),
-                })))
-            }
-            Poll::Ready(None) => {
-                self.terminal_seen = true;
-                Poll::Ready(Some(RunEvent::Terminal(RunTerminal::Failed {
-                    error: Error::unexpected_eof(),
-                    partial: None,
-                    report: Box::new(self.take_initial_report()),
-                })))
-            }
-        }
-    }
-}
-
-impl<S> CheckedRunStream<S> {
-    fn take_initial_report(&mut self) -> RunReport {
-        self.initial_report
-            .take()
-            .expect("run lifecycle consumes its fallback report at most once")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use futures::StreamExt;
-    use siumai_core::{ModelId, ProviderId};
-
-    use super::*;
-
-    fn report() -> RunReport {
-        RunReport::new(
-            ModelTarget::new(
-                ProviderId::new("test").unwrap(),
-                ModelId::new("model").unwrap(),
-            ),
-            Vec::new(),
-        )
-    }
-
-    #[tokio::test]
-    async fn eof_without_terminal_becomes_one_failed_terminal() {
-        let events =
-            established_run_stream(Cancellation::new(), futures::stream::empty(), report())
-                .collect::<Vec<_>>()
-                .await;
-
-        assert!(matches!(
-            events.as_slice(),
-            [RunEvent::Terminal(RunTerminal::Failed { error, .. })]
-                if error.kind() == siumai_core::ErrorKind::UnexpectedEof
-        ));
-    }
-
-    #[tokio::test]
-    async fn source_error_becomes_terminal_and_later_events_are_not_observed() {
-        let source = futures::stream::iter(vec![
-            Err(Error::protocol_violation("broken run source")),
-            Ok(RunEvent::Terminal(RunTerminal::Completed {
-                report: Box::new(report()),
-            })),
-        ]);
-        let events = established_run_stream(Cancellation::new(), source, report())
-            .collect::<Vec<_>>()
-            .await;
-
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            &events[0],
-            RunEvent::Terminal(RunTerminal::Failed { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn dropping_run_stream_cancels_owned_work() {
-        let cancellation = Cancellation::new();
-        let stream =
-            established_run_stream(cancellation.clone(), futures::stream::pending(), report());
-        drop(stream);
-        assert!(cancellation.is_cancelled());
     }
 }

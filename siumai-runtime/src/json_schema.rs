@@ -1,14 +1,14 @@
 //! Optional standards-based JSON Schema validation for structured output.
 //!
 //! Enable the `json-schema` feature to compile a schema once and reuse it through
-//! [`JsonSchemaValidator`] or [`crate::OutputDescriptor`]. This adapter performs no network or
+//! [`JsonSchemaValidator`] or [`crate::Output`]. This adapter performs no network or
 //! filesystem access: external `$ref` targets are rejected, while references bundled into the
 //! schema document continue to work.
 //!
 //! ```rust
 //! use serde::Deserialize;
 //! use serde_json::json;
-//! use siumai_runtime::{JsonSchemaValidator, OutputDescriptor};
+//! use siumai_runtime::{JsonSchemaValidator, Output};
 //!
 //! #[derive(Deserialize)]
 //! struct Person {
@@ -23,8 +23,8 @@
 //!     "additionalProperties": false
 //! });
 //! let validator = JsonSchemaValidator::new(&schema)?;
-//! let descriptor = OutputDescriptor::<Person>::new("person", schema, validator)?;
-//! # let _ = descriptor;
+//! let output = Output::<Person>::with_schema("person", schema, validator);
+//! # let _ = output;
 //! # Ok(())
 //! # }
 //! ```

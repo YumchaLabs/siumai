@@ -98,3 +98,5 @@ fn validate_context_value(
     }
     Ok(())
 }
+
+pub use crate::engine::{ApprovalContinuation, ApprovalSuspension};

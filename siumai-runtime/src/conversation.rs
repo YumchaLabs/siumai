@@ -5,9 +5,12 @@ use std::fmt;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::error::Category;
-use siumai_core::{ContentPart, Error, ErrorKind, MediaData, Message, MessageRole};
+use siumai_core::{
+    ContentPart, Error, ErrorKind, MediaData, Message, MessageRole, ModelDescriptor,
+};
 
-use crate::{Agent, GenerateTextResult, ModelSource, ModelTarget, generate_text};
+use crate::history::{HistoryValidationError, validate_messages};
+use crate::{Agent, ModelSource, RunOutcome, RunReport, RunResult, generate_text};
 
 const DEFAULT_MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_MESSAGES: usize = 2_048;
@@ -16,6 +19,10 @@ const DEFAULT_MAX_MESSAGES: usize = 2_048;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConversationError {
+    #[error("an approval suspension has no settled turn to commit")]
+    Suspended,
+    #[error("the run transcript is not replayable")]
+    InvalidHistory(#[from] HistoryValidationError),
     #[error("conversation contains URL-backed media")]
     MediaUrls,
     #[error("conversation JSON exceeds the {maximum}-byte limit")]
@@ -63,7 +70,7 @@ impl ConversationError {
 pub struct Conversation {
     messages: Vec<Message>,
     #[serde(skip)]
-    source: Option<ModelTarget>,
+    source: Option<ModelDescriptor>,
 }
 
 #[derive(Serialize)]
@@ -220,20 +227,22 @@ impl Conversation {
         &mut self,
         model: M,
         user_message: impl Into<String>,
-    ) -> Result<GenerateTextResult<String>, Error> {
+    ) -> Result<RunResult<String>, Error> {
         let result = generate_text(model)
             .messages(self.next_messages(Message::user(user_message)))
             .with_conversation_history(self.source.clone())
-            .await?;
-        self.commit_turn(0, result)
+            .await?
+            .into_completed()?;
+        self.commit_report(result.report()).map_err(commit_error)?;
+        Ok(result)
     }
 
     /// Send a user text message through an agent and commit the successful turn.
-    pub async fn send_with_agent(
+    pub async fn send_with_agent<T: Send + 'static>(
         &mut self,
-        agent: &Agent,
+        agent: &Agent<T>,
         user_message: impl Into<String>,
-    ) -> Result<GenerateTextResult<String>, Error> {
+    ) -> Result<RunResult<T>, Error> {
         self.send_message_with_agent(agent, Message::user(user_message))
             .await
     }
@@ -242,16 +251,18 @@ impl Conversation {
     ///
     /// Agent instructions apply to each call. Stored history includes the conversation's
     /// existing messages and the messages appended during the successful turn.
-    pub async fn send_message_with_agent(
+    pub async fn send_message_with_agent<T: Send + 'static>(
         &mut self,
-        agent: &Agent,
+        agent: &Agent<T>,
         message: Message,
-    ) -> Result<GenerateTextResult<String>, Error> {
+    ) -> Result<RunResult<T>, Error> {
         let result = agent
             .generate(self.next_messages(message))
             .with_conversation_history(self.source.clone())
-            .await?;
-        self.commit_turn(agent.instruction_count(), result)
+            .await?
+            .into_completed()?;
+        self.commit_report(result.report()).map_err(commit_error)?;
+        Ok(result)
     }
 
     fn next_messages(&self, message: Message) -> Vec<Message> {
@@ -276,25 +287,32 @@ impl Conversation {
         Ok(())
     }
 
-    fn commit_turn(
-        &mut self,
-        instruction_count: usize,
-        result: GenerateTextResult<String>,
-    ) -> Result<GenerateTextResult<String>, Error> {
-        let messages = result
-            .messages
-            .get(instruction_count..)
-            .filter(|messages| !messages.is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Internal,
-                    "generation result is missing the conversation turn",
-                )
-            })?;
-        self.messages = messages.to_vec();
-        self.source = result.steps().last().map(|step| step.target().clone());
-        Ok(result)
+    /// Replace this conversation with the run's full, validated transcript.
+    ///
+    /// Pass the conversation's messages plus the new user turn to the run. Completed
+    /// and stopped outcomes carry their settled transcript, including any compaction
+    /// performed by `prepare_step`. Resume a suspended turn before committing it.
+    pub fn commit<T>(&mut self, outcome: &RunOutcome<T>) -> Result<(), ConversationError> {
+        if matches!(outcome, RunOutcome::Suspended(_)) {
+            return Err(ConversationError::Suspended);
+        }
+        self.commit_report(outcome.report())
     }
+
+    fn commit_report(&mut self, report: &RunReport) -> Result<(), ConversationError> {
+        validate_messages(report.messages())?;
+        self.messages = report.messages().to_vec();
+        self.source = report.executed_descriptor().cloned();
+        Ok(())
+    }
+}
+
+fn commit_error(error: ConversationError) -> Error {
+    Error::new(
+        ErrorKind::InvalidInput,
+        "conversation turn could not be committed",
+    )
+    .with_source(error)
 }
 
 struct SnapshotReader {

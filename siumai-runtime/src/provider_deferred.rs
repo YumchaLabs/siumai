@@ -7,10 +7,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
-use siumai_core::{OpaqueProviderItem, ProviderScope};
+use siumai_core::{ModelDescriptor, OpaqueProviderItem, ProviderScope};
 use thiserror::Error;
-
-use crate::ModelTarget;
 
 const MAX_CORRELATION_ID_BYTES: usize = 1_024;
 
@@ -145,7 +143,7 @@ impl ProviderDeferredLedger {
         &self.observations
     }
 
-    pub(crate) fn begin_step(&self, step: u32, target: &ModelTarget) -> ProviderDeferredStep {
+    pub(crate) fn begin_step(&self, step: u32, target: &ModelDescriptor) -> ProviderDeferredStep {
         ProviderDeferredStep {
             step,
             target_scope: target.scope().clone(),

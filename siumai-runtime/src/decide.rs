@@ -16,9 +16,7 @@ use siumai_core::{
     CallOptions, Cancellation, Error, LanguageResponse, Message, ReasoningEffort, Usage,
 };
 
-use crate::{
-    GenerateTextCall, ModelSource, Output, OutputMode, RepairPolicy, SchemaDialect, generate_text,
-};
+use crate::{GenerateTextCall, ModelSource, Output, RepairPolicy, generate_text};
 
 const MAX_CHOICES: usize = 64;
 const MAX_CHOICE_TEXT_BYTES: usize = 64 * 1024;
@@ -83,7 +81,7 @@ impl<T> fmt::Debug for DecideResult<T> {
 }
 
 type Decision<T> = (T, Option<String>);
-type DecisionOutput<T> = fn(Vec<DecideChoice>, bool) -> Result<OutputMode<Decision<T>>, Error>;
+type DecisionOutput<T> = fn(Vec<DecideChoice>, bool) -> Result<Output<Decision<T>>, Error>;
 
 #[derive(Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(JsonSchema))]
@@ -270,12 +268,6 @@ impl<T, M> DecideCall<T, M> {
         self
     }
 
-    /// Override the wire JSON Schema dialect.
-    pub fn schema_dialect(mut self, dialect: SchemaDialect) -> Self {
-        self.call = self.call.schema_dialect(dialect);
-        self
-    }
-
     /// Execute this decision using the structured-output generation path.
     pub fn send(self) -> BoxFuture<'static, Result<DecideResult<T>, Error>>
     where
@@ -283,13 +275,15 @@ impl<T, M> DecideCall<T, M> {
     {
         Box::pin(async move {
             let output = (self.output)(self.choices, self.with_reason)?.with_repair(self.repair);
-            let result = self.call.output(output).await?;
+            let result = self.call.output(output).await?.into_completed()?;
+            let usage = result.total_usage().clone();
+            let response = result.response().clone();
             let (value, reason) = result.output;
             Ok(DecideResult {
                 value,
                 reason,
-                usage: result.total_usage,
-                response: result.response,
+                usage,
+                response,
             })
         })
     }
@@ -311,7 +305,7 @@ fn binary_choices() -> [DecideChoice; 2] {
 fn labeled_output(
     choices: Vec<DecideChoice>,
     with_reason: bool,
-) -> Result<OutputMode<Decision<String>>, Error> {
+) -> Result<Output<Decision<String>>, Error> {
     if !(2..=MAX_CHOICES).contains(&choices.len()) {
         return Err(Error::invalid_input("decide requires 2 to 64 choices"));
     }

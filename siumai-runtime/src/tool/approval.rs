@@ -3,10 +3,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use serde::{Deserialize, Deserializer, Serialize};
-use siumai_core::{ToolBindingIdentity, ToolCall};
+use siumai_core::{ModelDescriptor, RouteId, ToolBindingIdentity, ToolCall};
 use thiserror::Error;
-
-use crate::ModelTarget;
 
 use super::{RecoveryPolicy, ToolEffect, ToolExecutionRequest};
 
@@ -61,7 +59,8 @@ impl<'de> Deserialize<'de> for ApprovalPolicyFingerprint {
 pub struct ApprovalRequest {
     step: u32,
     ordinal: usize,
-    target: ModelTarget,
+    target: ModelDescriptor,
+    route: Option<RouteId>,
     call: ToolCall,
     binding: ToolBindingIdentity,
     canonical_arguments_digest: String,
@@ -74,13 +73,15 @@ impl ApprovalRequest {
     pub(crate) fn from_frozen(
         step: u32,
         ordinal: usize,
-        target: ModelTarget,
+        target: ModelDescriptor,
+        route: Option<RouteId>,
         request: &ToolExecutionRequest,
     ) -> Self {
         Self {
             step,
             ordinal,
             target,
+            route,
             call: request.call().clone(),
             binding: request.binding_identity().clone(),
             canonical_arguments_digest: request.canonical_arguments_digest(),
@@ -98,8 +99,16 @@ impl ApprovalRequest {
         self.ordinal
     }
 
-    pub fn target(&self) -> &ModelTarget {
+    pub fn target(&self) -> &ModelDescriptor {
         &self.target
+    }
+
+    pub fn route(&self) -> Option<&RouteId> {
+        self.route.as_ref()
+    }
+
+    pub fn call_id(&self) -> &str {
+        self.call.id()
     }
 
     pub fn call(&self) -> &ToolCall {

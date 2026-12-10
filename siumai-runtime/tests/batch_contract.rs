@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::future::{pending, ready};
 use std::task::Poll;
@@ -167,7 +169,10 @@ async fn batch_collects_item_errors_and_accepts_model_call_builders() {
     })
     .await
     .unwrap();
-    let output: Vec<_> = results.into_iter().map(|item| item.unwrap().text).collect();
+    let output: Vec<_> = results
+        .into_iter()
+        .map(|item| item.unwrap().into_completed().unwrap().text)
+        .collect();
     assert_eq!(output, ["first", "second"]);
 }
 

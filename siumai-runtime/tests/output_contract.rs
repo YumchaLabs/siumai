@@ -1,14 +1,15 @@
-use std::time::{Duration, Instant};
+#![deny(unsafe_code)]
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
-    CallOptions, Cancellation, ContentPart, LanguageCompletionReason, LanguageIncompleteReason,
-    LanguageRequest, LanguageResponse, Message, MessageRole, ToolChoice, ToolSpec, Usage,
+    ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageResponse, Usage,
 };
 use siumai_runtime::{
-    OutputDescriptor, OutputSchemaValidator, RepairPolicy, SchemaValidationError,
-    StructuredOutputAttemptKind, StructuredOutputFailureKind,
+    Output, OutputSchemaValidator, RepairPolicy, RunOutcome, SchemaValidationError,
+    StructuredOutputAttemptKind, StructuredOutputError, StructuredOutputFailureKind, generate_text,
 };
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -55,234 +56,229 @@ fn person_validator() -> impl OutputSchemaValidator {
     }
 }
 
-fn descriptor() -> OutputDescriptor<Person> {
-    OutputDescriptor::new("person", person_schema(), person_validator()).unwrap()
+fn person_output() -> Output<Person> {
+    Output::with_schema("person", person_schema(), person_validator())
 }
 
-fn text_response(text: impl Into<String>) -> LanguageResponse {
-    LanguageResponse::completed(
-        vec![ContentPart::Text { text: text.into() }],
-        LanguageCompletionReason::Stop,
-        Usage::default(),
-    )
-    .unwrap()
+fn structured_error(error: &Error) -> &StructuredOutputError {
+    assert_eq!(error.kind(), ErrorKind::StructuredOutput);
+    error
+        .sensitive_source()
+        .unwrap()
+        .expose()
+        .downcast_ref()
+        .unwrap()
 }
 
-fn request() -> LanguageRequest {
-    LanguageRequest::new(vec![Message::text(MessageRole::User, "Describe Ada")])
-}
-
-#[test]
-fn valid_output_is_strictly_parsed_schema_validated_and_typed() {
-    let descriptor = descriptor();
-    let shaped = descriptor.shape_request(request());
-
-    assert_eq!(shaped.structured_output.as_ref(), Some(descriptor.spec()));
-
-    let result = descriptor
-        .consume_response(text_response(r#"{"name":"Ada","age":36}"#))
+#[tokio::test]
+async fn caller_validation_checks_local_schema_and_decodes_to_the_requested_type() {
+    let model = MockLanguageModel::new().with_text(r#"{ "name": "Ada", "age": 36 }"#);
+    let output = person_output();
+    let spec = output.spec().unwrap().clone();
+    assert_eq!(output.repair_policy(), RepairPolicy::Disabled);
+    assert_eq!(output.repair_policy().max_additional_steps(), 0);
+    let result = generate_text(model.clone())
+        .prompt("Describe Ada")
+        .output(output)
+        .await
+        .unwrap()
+        .into_completed()
         .unwrap();
-
+    assert_eq!(model.last_request().unwrap().structured_output, Some(spec));
     assert_eq!(
-        result.value(),
-        &Person {
-            name: "Ada".to_string(),
-            age: 36,
+        result.output,
+        Person {
+            name: "Ada".into(),
+            age: 36
         }
     );
-    assert_eq!(result.json(), &json!({"name": "Ada", "age": 36}));
-    assert_eq!(result.attempt(), StructuredOutputAttemptKind::Initial);
+    assert_eq!(result.text, r#"{"name":"Ada","age":36}"#);
     assert!(!result.was_repaired());
 }
 
-#[test]
-fn refusal_is_non_repairable_even_if_it_contains_text() {
-    let response = LanguageResponse::completed(
+#[tokio::test]
+async fn refusal_content_filter_and_missing_output_never_use_repair() {
+    let refusal = LanguageResponse::completed(
         vec![
             ContentPart::Refusal {
-                reason: Some("unsafe request".to_string()),
+                reason: Some("cannot follow the request".into()),
             },
-            ContentPart::Text {
-                text: r#"{"name":"Ada","age":36}"#.to_string(),
-            },
+            ContentPart::text(r#"{"name":"Ada","age":36}"#),
         ],
         LanguageCompletionReason::Refusal,
         Usage::default(),
     )
     .unwrap();
-
-    let error = descriptor().consume_response(response).unwrap_err();
-
-    assert_eq!(error.kind(), StructuredOutputFailureKind::Refusal);
-    assert!(!error.is_repair_eligible());
-    assert!(error.response().is_some());
-}
-
-#[test]
-fn content_filter_is_non_repairable() {
-    let response = LanguageResponse::incomplete(
+    let blocked = LanguageResponse::incomplete(
         Vec::new(),
         LanguageIncompleteReason::ContentFilter,
         Usage::default(),
     )
     .unwrap();
-
-    let error = descriptor().consume_response(response).unwrap_err();
-
-    assert_eq!(error.kind(), StructuredOutputFailureKind::ContentFilter);
-    assert!(!error.is_repair_eligible());
-}
-
-#[test]
-fn missing_output_is_non_repairable() {
-    let response = LanguageResponse::completed(
-        vec![ContentPart::Text {
-            text: "   \n".to_string(),
-        }],
+    let missing = LanguageResponse::completed(
+        vec![ContentPart::text("   \n")],
         LanguageCompletionReason::Stop,
         Usage::default(),
     )
     .unwrap();
+    for (response, kind) in [
+        (refusal, StructuredOutputFailureKind::Refusal),
+        (blocked, StructuredOutputFailureKind::ContentFilter),
+        (missing, StructuredOutputFailureKind::MissingOutput),
+    ] {
+        let model = MockLanguageModel::new().with_response(response);
+        let error = generate_text(model.clone())
+            .prompt("Describe Ada")
+            .output(person_output().repair_once())
+            .await
+            .unwrap_err();
+        let error = structured_error(&error);
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.attempt(), StructuredOutputAttemptKind::Initial);
+        assert!(!error.is_repair_eligible());
+        assert!(error.response().is_some());
+        assert_eq!(model.call_count(), 1);
+    }
+}
 
-    let error = descriptor().consume_response(response).unwrap_err();
+#[tokio::test]
+async fn invalid_json_requires_opt_in_and_receives_only_one_repair_attempt() {
+    let model = MockLanguageModel::new()
+        .with_text("```json\n{}\n```")
+        .with_text("{");
+    let error = generate_text(model.clone())
+        .prompt("Describe Ada")
+        .output(person_output())
+        .await
+        .unwrap_err();
+    let error = structured_error(&error);
+    assert_eq!(error.kind(), StructuredOutputFailureKind::InvalidJson);
+    assert_eq!(error.raw_output(), Some("```json\n{}\n```"));
+    assert!(error.is_repair_eligible());
+    assert_eq!(model.call_count(), 1);
 
-    assert_eq!(error.kind(), StructuredOutputFailureKind::MissingOutput);
+    let model = MockLanguageModel::new()
+        .with_text("not JSON")
+        .with_text("{")
+        .with_json(json!({"name": "Ada", "age": 36}));
+    let error = generate_text(model.clone())
+        .prompt("Describe Ada")
+        .output(person_output().repair_once())
+        .await
+        .unwrap_err();
+    let error = structured_error(&error);
+    assert_eq!(error.kind(), StructuredOutputFailureKind::InvalidJson);
+    assert_eq!(error.attempt(), StructuredOutputAttemptKind::Repair);
     assert!(!error.is_repair_eligible());
+    assert_eq!(model.call_count(), 2);
+    assert_eq!(model.remaining_turns(), 1);
 }
 
-#[test]
-fn transport_failure_is_non_repairable() {
-    let error = siumai_runtime::StructuredOutputError::from_transport(
-        siumai_core::Error::new(siumai_core::ErrorKind::Transport, "connection failed"),
-        StructuredOutputAttemptKind::Initial,
-    );
-
-    assert_eq!(error.kind(), StructuredOutputFailureKind::TransportFailure);
-    assert!(!error.is_repair_eligible());
-    assert!(std::error::Error::source(&error).is_some());
-}
-
-#[test]
-fn invalid_json_is_repairable_only_on_the_initial_attempt() {
-    let descriptor = descriptor();
-    let initial = descriptor
-        .consume_response(text_response("```json\n{}\n```"))
+#[tokio::test]
+async fn schema_validation_errors_preserve_the_parsed_value_for_the_caller() {
+    let input = json!({"name":"Ada","age":"old"});
+    let error = generate_text(MockLanguageModel::new().with_json(input.clone()))
+        .prompt("Describe Ada")
+        .output(person_output())
+        .await
         .unwrap_err();
-
-    assert_eq!(initial.kind(), StructuredOutputFailureKind::InvalidJson);
-    assert!(initial.is_repair_eligible());
-    assert_eq!(initial.raw_output(), Some("```json\n{}\n```"));
-
-    let repair = descriptor
-        .consume_repair_response(text_response("{"))
-        .unwrap_err();
-    assert_eq!(repair.kind(), StructuredOutputFailureKind::InvalidJson);
-    assert_eq!(repair.attempt(), StructuredOutputAttemptKind::Repair);
-    assert!(!repair.is_repair_eligible());
-}
-
-#[test]
-fn schema_mismatch_retains_parsed_json_and_is_repairable() {
-    let error = descriptor()
-        .consume_response(text_response(r#"{"name":"Ada","age":"old"}"#))
-        .unwrap_err();
-
+    let error = structured_error(&error);
     assert_eq!(error.kind(), StructuredOutputFailureKind::SchemaMismatch);
-    assert_eq!(
-        error.parsed_value(),
-        Some(&json!({"name": "Ada", "age": "old"}))
-    );
+    assert_eq!(error.parsed_value(), Some(&input));
     assert!(error.is_repair_eligible());
 }
 
-#[test]
-fn schema_valid_but_typed_decode_mismatch_is_not_repairable() {
-    let descriptor =
-        OutputDescriptor::<PersonWithCountry>::new("person", person_schema(), person_validator())
-            .unwrap();
-
-    let error = descriptor
-        .consume_response(text_response(r#"{"name":"Ada","age":36}"#))
-        .unwrap_err();
-
+#[tokio::test]
+async fn schema_valid_typed_decode_mismatch_is_repairable() {
+    let model = MockLanguageModel::new()
+        .with_json(json!({"name":"Ada","age":36}))
+        .with_json(json!({"name":"Ada","age":36,"country":"UK"}));
+    let output =
+        Output::<PersonWithCountry>::with_schema("person", person_schema(), person_validator());
+    let result = generate_text(model.clone())
+        .prompt("Describe Ada")
+        .max_steps(2)
+        .output(output.repair_once())
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
     assert_eq!(
-        error.kind(),
-        StructuredOutputFailureKind::TypedDecodeMismatch
+        result.output,
+        PersonWithCountry {
+            name: "Ada".into(),
+            age: 36,
+            country: "UK".into()
+        }
     );
-    assert!(!error.is_repair_eligible());
+    assert!(result.was_repaired());
+    assert_eq!(model.recorded_tools_disabled(), [false, true]);
 }
 
-#[test]
-fn repair_is_disabled_by_default() {
-    let descriptor = descriptor();
-    let failure = descriptor
-        .consume_response(text_response("not-json"))
+#[tokio::test]
+async fn structured_call_errors_remain_provider_errors_with_partial_evidence() {
+    let model =
+        MockLanguageModel::new().with_error(Error::new(ErrorKind::Transport, "connection failed"));
+    let error = generate_text(model.clone())
+        .prompt("Describe Ada")
+        .output(person_output().repair_once())
+        .await
         .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Transport);
+    assert_eq!(model.call_count(), 1);
 
-    assert_eq!(descriptor.repair_policy(), RepairPolicy::Disabled);
-    assert_eq!(descriptor.repair_policy().max_additional_steps(), 0);
-
-    let returned = descriptor
-        .plan_repair(request(), failure, &CallOptions::default())
-        .unwrap_err();
-    assert_eq!(returned.kind(), StructuredOutputFailureKind::InvalidJson);
+    let model = MockLanguageModel::new().with_stream_error(
+        ["invalid fragment"],
+        Error::new(ErrorKind::Provider, "provider failed"),
+    );
+    let mut stream = siumai_runtime::stream_text(model.clone())
+        .prompt("Describe Ada")
+        .output(person_output().repair_once())
+        .await
+        .unwrap();
+    let mut saw_failure = false;
+    while let Some(event) = stream.next_event().await {
+        match event {
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::Provider);
+                assert_eq!(
+                    error.partial().unwrap().output_text().as_deref(),
+                    Some("invalid fragment")
+                );
+                saw_failure = true;
+            }
+            Ok(
+                siumai_runtime::RunEvent::RepairStarted { .. }
+                | siumai_runtime::RunEvent::TextDelta { .. },
+            ) => panic!("an interrupted candidate must stay uncommitted"),
+            Ok(_) => {}
+        }
+    }
+    assert!(saw_failure);
+    assert_eq!(
+        stream.finish().await.unwrap_err().kind(),
+        ErrorKind::Provider
+    );
+    assert_eq!(model.call_count(), 1);
 }
 
-#[test]
-fn enabled_repair_is_tool_free_and_inherits_deadline_and_cancellation() {
-    let descriptor = descriptor().with_repair_policy(RepairPolicy::OneAttempt);
-    let failure = descriptor
-        .consume_response(text_response("not-json"))
-        .unwrap_err();
-    let mut original = request();
-    original.tools.push(
-        ToolSpec::new(
-            "lookup",
-            Some("Look up a record".to_string()),
-            json!({"type": "object"}),
-        )
-        .unwrap(),
-    );
-    original.tool_choice = Some(ToolChoice::Required);
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let cancellation = Cancellation::new();
-    let options = CallOptions::default()
-        .with_deadline(deadline)
-        .with_cancellation(cancellation.clone());
-
-    let repair = descriptor.plan_repair(original, failure, &options).unwrap();
-
-    assert_eq!(descriptor.repair_policy().max_additional_steps(), 1);
-    assert!(repair.request().tools.is_empty());
-    assert!(repair.request().tool_choice.is_none());
-    assert!(repair.call_options().tools_disabled());
+#[tokio::test]
+async fn provider_returned_tool_calls_during_repair_never_dispatch_or_settle_as_output() {
+    let model = MockLanguageModel::new()
+        .with_text("invalid")
+        .with_tool_call("lookup", json!({}));
+    let result: Result<RunOutcome<Person>, Error> = generate_text(model.clone())
+        .prompt("Describe Ada")
+        .output(person_output().repair_once())
+        .await;
+    let error = result.unwrap_err();
     assert_eq!(
-        repair.request().structured_output.as_ref(),
-        Some(descriptor.spec())
-    );
-    assert_eq!(repair.call_options().deadline(), Some(deadline));
-    assert_eq!(
-        repair.initial_failure().kind(),
-        StructuredOutputFailureKind::InvalidJson
+        structured_error(&error).kind(),
+        StructuredOutputFailureKind::UnexpectedToolCall
     );
     assert_eq!(
-        repair
-            .request()
-            .messages
-            .iter()
-            .map(Message::role)
-            .collect::<Vec<_>>(),
-        vec![MessageRole::User, MessageRole::Assistant, MessageRole::User,]
+        structured_error(&error).attempt(),
+        StructuredOutputAttemptKind::Repair
     );
-
-    cancellation.cancel();
-    assert!(repair.call_options().cancellation().is_cancelled());
-}
-
-#[test]
-fn partial_output_is_explicitly_unvalidated() {
-    let partial = descriptor().unvalidated_partial(json!({"name": "Ada"}));
-
-    assert_eq!(partial.value(), &json!({"name": "Ada"}));
+    assert_eq!(model.recorded_tools_disabled(), [false, true]);
 }

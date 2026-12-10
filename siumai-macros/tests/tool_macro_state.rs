@@ -1,23 +1,37 @@
-use std::future::{Future, poll_fn, ready};
-use std::pin::Pin;
+#![deny(unsafe_code)]
+
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use schemars::JsonSchema;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use siumai_macros::tool;
+use siumai_runtime::__private::siumai_core::testing::MockLanguageModel;
 use siumai_runtime::__private::siumai_core::{
-    CallOptions, Cancellation, ContentPart, Error, ErrorKind, LanguageCompletionReason,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, Model, ModelDescriptor,
-    ModelFamily, ModelId, ProviderId, ToolCall, ToolOutcome, Usage,
+    CallOptions, Cancellation, ErrorKind, ToolCall, ToolOutcome,
 };
 use siumai_runtime::tool::{ToolExecutionError, ToolSet};
 use siumai_runtime::{
-    Agent, IndeterminateEffect, IntoTool, RunBudget, RunTimeouts, Runtime, Tool, ToolContext,
-    generate_text,
+    Agent, IndeterminateEffect, IntoTool, RunBudget, RunTimeouts, Tool, ToolContext, generate_text,
 };
 use tokio::sync::Notify;
+
+fn model_calling(name: &str, arguments: impl IntoIterator<Item = Value>) -> MockLanguageModel {
+    let calls = arguments
+        .into_iter()
+        .enumerate()
+        .map(|(index, arguments)| {
+            ToolCall::local(format!("call-{index}"), name, arguments).unwrap()
+        })
+        .collect();
+    MockLanguageModel::new()
+        .with_tool_calls(calls)
+        .with_text("Done")
+}
 
 #[tool]
 async fn next_number(#[state] counter: Arc<AtomicUsize>) -> usize {
@@ -47,8 +61,24 @@ fn call_id(ctx: ToolContext) -> String {
 }
 
 #[tool]
-fn add_offset(value: u32, #[state] offset: u32) -> u32 {
-    value + offset
+fn add_offset(value: u32, #[state] add_offset: u32) -> u32 {
+    value + add_offset
+}
+
+#[tool]
+async fn pair<T>(#[state] prefix: T, value: T) -> (T, T)
+where
+    T: Clone + DeserializeOwned + JsonSchema + Serialize + Send + Sync + 'static,
+{
+    (prefix, value)
+}
+
+#[tool]
+fn array_length<const N: usize>(values: [u32; N]) -> usize
+where
+    [u32; N]: DeserializeOwned + JsonSchema,
+{
+    values.len()
 }
 
 #[tool]
@@ -99,80 +129,24 @@ fn blocking_write(#[state] state: Arc<BlockingState>, ctx: ToolContext) {
     state.finished.notify_one();
 }
 
-struct ToolCallModel {
-    descriptor: ModelDescriptor,
-    response: LanguageResponse,
-}
-
-impl Model for ToolCallModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-}
-
-type ModelFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
-
-impl LanguageModel for ToolCallModel {
-    fn generate<'a, 'async_trait>(
-        &'a self,
-        _: LanguageRequest,
-        _: CallOptions,
-    ) -> ModelFuture<'async_trait, LanguageResponse, Error>
-    where
-        'a: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(ready(Ok(self.response.clone())))
-    }
-
-    fn stream<'a, 'async_trait>(
-        &'a self,
-        _: LanguageRequest,
-        _: CallOptions,
-    ) -> ModelFuture<'async_trait, LanguageStream, Error>
-    where
-        'a: 'async_trait,
-        Self: 'async_trait,
-    {
-        unreachable!("this fixture uses non-streaming generation")
-    }
-}
-
 async fn invoke(tool: impl IntoTool, arguments: impl IntoIterator<Item = Value>) -> Vec<Value> {
     let binding = tool.into_tool().unwrap();
-    let model = tool_call_model(binding.name(), arguments);
+    let model = model_calling(binding.name(), arguments);
     generate_text(model)
         .prompt("Call the tool")
         .tool(binding)
-        .max_steps(1)
         .await
         .unwrap()
+        .into_completed()
+        .unwrap()
+        .steps()[0]
         .tool_results()
-        .into_iter()
+        .iter()
         .map(|result| match &result.outcome {
             ToolOutcome::Success { value } => value.clone(),
             other => panic!("expected tool success, got {other:?}"),
         })
         .collect()
-}
-
-fn tool_call_model(name: &str, arguments: impl IntoIterator<Item = Value>) -> ToolCallModel {
-    let calls = arguments.into_iter().enumerate().map(|(index, arguments)| {
-        ContentPart::ToolCall(ToolCall::local(format!("call-{index}"), name, arguments).unwrap())
-    });
-    ToolCallModel {
-        descriptor: ModelDescriptor::new(
-            ProviderId::new("test-provider").unwrap(),
-            ModelId::new("test-model").unwrap(),
-            ModelFamily::Language,
-        ),
-        response: LanguageResponse::completed(
-            calls.collect(),
-            LanguageCompletionReason::ToolCalls,
-            Usage::default(),
-        )
-        .unwrap(),
-    }
 }
 
 fn assert_schema_fields(tool: &Tool, expected: &[&str]) {
@@ -191,12 +165,14 @@ fn assert_schema_fields(tool: &Tool, expected: &[&str]) {
 #[tokio::test]
 async fn state_is_reused_across_calls_and_excluded_from_input() {
     let counter = Arc::new(AtomicUsize::new(0));
-    let single = next_number(Arc::clone(&counter));
+    let direct_counter = Arc::new(AtomicUsize::new(7));
+    assert_eq!(next_number(Arc::clone(&direct_counter)).await, 7);
+    let single = next_number_tool(Arc::clone(&counter));
     assert_schema_fields(&single, &[]);
     assert_eq!(invoke(single.clone(), [json!({}), json!({})]).await, [0, 1]);
     assert_eq!(invoke(single, [json!({})]).await, [2]);
 
-    let multiple = tenant_lookup(Arc::clone(&counter), "tenant".into());
+    let multiple = tenant_lookup_tool(Arc::clone(&counter), "tenant".into());
     assert_schema_fields(&multiple, &["user_id"]);
     assert_eq!(
         invoke(multiple, [json!({"user_id": "a"}), json!({"user_id": "b"})]).await,
@@ -207,15 +183,17 @@ async fn state_is_reused_across_calls_and_excluded_from_input() {
 
 #[tokio::test]
 async fn synchronous_tools_support_plain_arguments_context_and_state() {
-    assert_eq!(invoke(double, [json!({"value": 2})]).await, [4]);
-    assert_eq!(invoke(double(), [json!({"value": 3})]).await, [6]);
-    assert_eq!(invoke(call_id, [json!({})]).await, ["call-0"]);
+    assert_eq!(double(2), 4);
+    assert_eq!(invoke(double_tool, [json!({"value": 2})]).await, [4]);
+    assert_eq!(invoke(double_tool(), [json!({"value": 3})]).await, [6]);
+    assert_eq!(invoke(call_id_tool, [json!({})]).await, ["call-0"]);
 
-    let offset = add_offset(10);
+    assert_eq!(add_offset(2, 10), 12);
+    let offset = add_offset_tool(10);
     assert_schema_fields(&offset, &["value"]);
     assert_eq!(invoke(offset, [json!({"value": 2})]).await, [12]);
 
-    let prefix = prefix_call_id("before:".into(), ":after".into());
+    let prefix = prefix_call_id_tool("before:".into(), ":after".into());
     assert_schema_fields(&prefix, &[]);
     assert_eq!(
         invoke(prefix, [json!({}), json!({})]).await,
@@ -224,12 +202,27 @@ async fn synchronous_tools_support_plain_arguments_context_and_state() {
 }
 
 #[tokio::test]
+async fn bounded_generic_tools_support_inference_and_explicit_arguments() {
+    assert_eq!(pair(3_u32, 7).await, (3, 7));
+    let inferred = pair_tool(3_u32);
+    assert_schema_fields(&inferred, &["value"]);
+    assert_eq!(
+        invoke(inferred, [json!({"value": 7})]).await,
+        [json!([3, 7])]
+    );
+    assert_eq!(
+        invoke(array_length_tool::<2>, [json!({"values": [3, 7]})]).await,
+        [2]
+    );
+}
+
+#[tokio::test]
 async fn blocking_tools_return_typed_results_and_version_injected_state() {
-    let old = blocking_add(10);
+    let old = blocking_add_tool(10);
     assert_schema_fields(&old, &["value"]);
     assert_eq!(old.as_binding().unwrap().revision(), "lookup-v2");
     assert_eq!(invoke(old.clone(), [json!({"value": 2})]).await, [12]);
-    let replacement = blocking_add(20).with_revision("lookup-v3");
+    let replacement = blocking_add_tool(20).with_revision("lookup-v3");
     assert_eq!(
         invoke(replacement.clone(), [json!({"value": 2})]).await,
         [22]
@@ -269,16 +262,16 @@ fn a_queued_blocking_tool_does_not_start_after_the_deadline() {
             .unwrap();
 
         let executions = Arc::new(AtomicUsize::new(0));
-        let tool = queued_write(executions.clone());
-        let model = tool_call_model("queued_write", [json!({})]);
+        let tool = queued_write_tool(executions.clone());
+        let model = model_calling("queued_write", [json!({})]);
         let deadline = Instant::now() + Duration::from_millis(200);
-        let mut call = Box::pin(
+        let mut call = Box::pin(async move {
             generate_text(model)
                 .prompt("write")
                 .tool(tool)
                 .call_options(CallOptions::default().with_deadline(deadline))
-                .send(),
-        );
+                .await
+        });
         let queued = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
         assert!(queued.is_pending());
 
@@ -290,6 +283,8 @@ fn a_queued_blocking_tool_does_not_start_after_the_deadline() {
         let error = tokio::time::timeout(watchdog, call)
             .await
             .unwrap()
+            .unwrap()
+            .into_completed()
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Timeout);
         assert!(IndeterminateEffect::from_error(&error).is_none());
@@ -309,9 +304,11 @@ async fn blocking_state_observes_timeout_and_cancellation_after_dispatch() {
             release: Mutex::new(receiver),
             cancelled: AtomicBool::new(false),
         });
-        let binding = blocking_write(state.clone()).try_into_binding().unwrap();
+        let binding = blocking_write_tool(state.clone())
+            .try_into_binding()
+            .unwrap();
         let identity = binding.identity().clone();
-        let model = tool_call_model(binding.name(), [json!({})]);
+        let model = model_calling(binding.name(), [json!({})]);
         let tool_timeout = if cancel {
             Duration::from_secs(5)
         } else {
@@ -325,19 +322,19 @@ async fn blocking_state_observes_timeout_and_cancellation_after_dispatch() {
             tool_timeout,
         )
         .unwrap();
-        let runtime = Runtime::builder()
-            .with_run_budget(RunBudget::builder().timeouts(timeouts).build().unwrap())
-            .build();
-        let agent = Agent::from_tool_loop(
-            runtime.tool_loop(Arc::new(model), ToolSet::from_bindings([binding]).unwrap()),
-        );
+        let agent = Agent::builder(model)
+            .tool(binding)
+            .budget(RunBudget::builder().timeouts(timeouts).build().unwrap())
+            .build()
+            .unwrap();
         let cancellation = Cancellation::new();
-        let call = tokio::spawn(
+        let caller_cancellation = cancellation.clone();
+        let call = tokio::spawn(async move {
             agent
                 .generate("write")
-                .cancellation(cancellation.clone())
-                .send(),
-        );
+                .cancellation(caller_cancellation)
+                .await
+        });
         tokio::time::timeout(watchdog, state.entered.notified())
             .await
             .unwrap();

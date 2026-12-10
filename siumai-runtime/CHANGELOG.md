@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- [**breaking**] Use `Agent::generate` and `Agent::stream` or the free call builders for all runs. Both return the same `RunOutcome<T>` directly or via `RunStream<T>::finish`. Configure `Output<T>` on the agent or per call. `RunBudget` owns hard limits, and `StopWhen` owns semantic stops.
+- `prepare_step` is asynchronous and fallible. It can replace history, instructions, the model, active tools, tool choice, provider options, and generation settings. The start, step, tool, and finish callbacks are shared across call modes.
+- Structured streams emit committed JSON after validation and optional attempt-tagged previews during generation. Repair counts as a tool-free step. Fallback projects history and lowers the wire schema for each candidate and reports the executing model and route.
+
+### Added
+
+- Resume a single-use approval suspension with `resume` or `resume_stream` and one decision per pending call. The original deadline and budget apply through resumption.
+- Group, split, prune, map, and validate history with `history` helpers. `Conversation::commit` uses the settled transcript, and `StepUsageSummary` distinguishes unknown, partial, and complete token coverage.
+
 ## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
 
 ### Added

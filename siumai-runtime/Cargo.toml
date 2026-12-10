@@ -12,9 +12,6 @@ readme = "../README.md"
 keywords = ["llm", "ai", "runtime", "agents"]
 categories = ["api-bindings"]
 
-[lib]
-doctest = false
-
 [package.metadata.docs.rs]
 no-default-features = true
 features = ["json-schema"]
