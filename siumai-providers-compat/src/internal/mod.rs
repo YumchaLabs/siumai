@@ -41,3 +41,11 @@ pub(crate) mod media;
     feature = "xai"
 ))]
 pub(crate) mod support;
+
+#[cfg(any(
+    feature = "alibaba",
+    feature = "minimax",
+    feature = "volcengine",
+    feature = "xai"
+))]
+pub mod video;

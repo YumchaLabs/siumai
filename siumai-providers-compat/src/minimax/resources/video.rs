@@ -2,11 +2,19 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use siumai_core::{CallOptions, Error, ErrorKind};
+use siumai_compat_core::media::contextualize;
+use siumai_core::{
+    CallOptions, Error, ErrorKind, MediaData, Model, ModelDescriptor, ModelFamily, ModelId,
+    ModelOperation, ProviderScope, VideoJobId, VideoJobState, VideoJobStatus, VideoModel,
+    VideoRequest,
+};
 use siumai_transport::{ReplaySafety, RequestBody};
+
+use crate::internal::video as portable;
 
 use super::common::{
     BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
@@ -66,6 +74,21 @@ impl MinimaxVideoRatio {
             Self::Portrait3By4 => "3:4",
             Self::Portrait9By16 => "9:16",
         }
+    }
+
+    fn parse(value: &str) -> Result<Self, Error> {
+        [
+            Self::Adaptive,
+            Self::Wide21By9,
+            Self::Landscape16By9,
+            Self::Landscape4By3,
+            Self::Square,
+            Self::Portrait3By4,
+            Self::Portrait9By16,
+        ]
+        .into_iter()
+        .find(|ratio| ratio.as_str() == value)
+        .ok_or_else(|| invalid_input("MiniMax video aspect ratio is unsupported"))
     }
 }
 
@@ -909,6 +932,131 @@ impl MinimaxVideoDeleteResult {
 #[derive(Clone)]
 pub struct MinimaxVideo {
     runtime: Arc<NativeRuntime>,
+}
+
+/// A portable MiniMax video model backed by the H3 V2 API.
+///
+/// The required native settings default to 768P and five seconds. Text-only requests
+/// default to 16:9. A reference image conditions generation and accepts a URL or bytes.
+#[derive(Debug, Clone)]
+pub struct MinimaxVideoModel {
+    video: MinimaxVideo,
+    descriptor: ModelDescriptor,
+}
+
+impl MinimaxVideoModel {
+    pub(crate) fn new(
+        runtime: Arc<NativeRuntime>,
+        scope: Arc<ProviderScope>,
+        model: ModelId,
+    ) -> Self {
+        let descriptor = ModelDescriptor::from_scope(
+            scope,
+            model,
+            ModelFamily::Video,
+            runtime.instance_id.clone(),
+        );
+        Self {
+            video: MinimaxVideo::new(runtime),
+            descriptor,
+        }
+    }
+}
+
+impl Model for MinimaxVideoModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+}
+
+#[async_trait]
+impl VideoModel for MinimaxVideoModel {
+    async fn submit_video(
+        &self,
+        request: VideoRequest,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            portable::validate_call(&options)?;
+            let seconds = u8::try_from(request.duration_seconds().unwrap_or(5)).map_err(|_| {
+                invalid_input("MiniMax H3 video duration must be between 4 and 15 seconds")
+            })?;
+            let mut native = MinimaxVideoRequest::new(
+                self.model_id().as_str(),
+                request.prompt(),
+                MinimaxVideoResolution::P768,
+                seconds,
+            )?;
+            if let Some(image) = request.reference_image() {
+                let source = if matches!(image.data, MediaData::Bytes(_)) {
+                    MinimaxVideoMediaSource::new(portable::image_data_uri(
+                        image,
+                        MAX_MEDIA_REFERENCE_BYTES,
+                    )?)?
+                } else {
+                    MinimaxVideoMediaSource::new(portable::reference_url(
+                        image,
+                        MAX_MEDIA_REFERENCE_BYTES,
+                    )?)?
+                };
+                native = native.with_input(MinimaxVideoInput::ReferenceImage(source));
+            }
+            if let Some(ratio) = request.aspect_ratio() {
+                native = native.with_ratio(MinimaxVideoRatio::parse(ratio)?);
+            } else if request.reference_image().is_none() {
+                native = native.with_ratio(MinimaxVideoRatio::Landscape16By9);
+            }
+            let job = self.video.create_with_options(native, options).await?;
+            portable::status(self, job.task_id().as_str(), VideoJobState::Queued)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::SubmitVideo, self.descriptor()))
+    }
+
+    async fn video_status(
+        &self,
+        id: &VideoJobId,
+        options: CallOptions,
+    ) -> Result<VideoJobStatus, Error> {
+        async {
+            portable::validate_call(&options)?;
+            let task_id = MinimaxVideoTaskId::new(id.as_str())?;
+            let task = self.video.query_with_options(&task_id, options).await?;
+            let state = match task.status() {
+                MinimaxVideoTaskStatus::Queued => VideoJobState::Queued,
+                MinimaxVideoTaskStatus::Running => VideoJobState::Running,
+                MinimaxVideoTaskStatus::Succeeded => VideoJobState::Succeeded,
+                MinimaxVideoTaskStatus::Failed => VideoJobState::Failed,
+                MinimaxVideoTaskStatus::Cancelled => VideoJobState::Cancelled,
+                MinimaxVideoTaskStatus::Other(_) => {
+                    return Err(protocol_violation(
+                        "MiniMax video response has an unknown task status",
+                    ));
+                }
+            };
+            let mut status = portable::status(self, id.as_str(), state)?;
+            if let Some(usage) = task.usage() {
+                status.usage = status
+                    .usage
+                    .with_input_tokens(usage.prompt_tokens())
+                    .with_output_tokens(usage.completion_tokens())
+                    .with_total_tokens(usage.total_tokens());
+            }
+            match state {
+                VideoJobState::Succeeded => status.videos.push(portable::artifact(
+                    task.output_url(),
+                    task.duration_seconds().map(u32::from),
+                )?),
+                VideoJobState::Failed => {
+                    status.failure_message = Some("MiniMax video generation failed".to_owned())
+                }
+                _ => {}
+            }
+            Ok(status)
+        }
+        .await
+        .map_err(|error| contextualize(error, ModelOperation::GetVideoStatus, self.descriptor()))
+    }
 }
 
 impl MinimaxVideo {

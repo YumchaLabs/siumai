@@ -19,7 +19,7 @@ use siumai_core::{
     ProviderId, ProviderInstanceId, ProviderOptionError, ProviderProfile, ProviderRegistration,
     ProviderRegistrationError, ProviderSupportManifest, ReplayDomain, SpeechModel,
     SpeechModelProvider, SupportManifestError, TranscriptionModel, TranscriptionModelProvider,
-    TypedProviderOptions,
+    TypedProviderOptions, VideoModelProvider,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, OfficialOrigin, ProviderHttpTransportSettings,
@@ -39,7 +39,7 @@ use super::media::{
     TRANSCRIPTION_SOURCE, XaiImageModel, XaiSpeechModel, XaiTranscriptionModel,
 };
 use super::models;
-use super::video::{VIDEO_SOURCE, VIDEO_VERIFIED_ON, XaiVideoJobs};
+use super::video::{VIDEO_SOURCE, VIDEO_VERIFIED_ON, XaiVideoJobs, XaiVideoModel};
 
 const OFFICIAL_REPLAY_DOMAIN_ID: &str = "xai-public-api";
 
@@ -76,7 +76,7 @@ pub struct XaiProvider {
     speech: Arc<MediaRuntime>,
     transcription: Arc<MediaRuntime>,
     files: XaiFiles,
-    video_jobs: XaiVideoJobs,
+    video: Arc<MediaRuntime>,
     support_manifest: Arc<ProviderSupportManifest>,
 }
 
@@ -162,7 +162,12 @@ impl XaiProvider {
 
     /// Return the provider-owned xAI asynchronous video-generation resource.
     pub fn video_jobs(&self) -> XaiVideoJobs {
-        self.video_jobs.clone()
+        XaiVideoJobs::new(self.video.transport.clone())
+    }
+
+    /// Acquire a portable Grok Video model.
+    pub fn video_model(&self, model: ModelId) -> Result<XaiVideoModel, ModelLookupError> {
+        VideoModelProvider::video_model(self, model)
     }
 
     /// Concrete Registry registration for the recommended Responses route.
@@ -205,6 +210,14 @@ impl LanguageModelProvider for XaiProvider {
 
     fn language_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         self.language.language_model(model).map(XaiLanguageModel)
+    }
+}
+
+impl VideoModelProvider for XaiProvider {
+    type Model = XaiVideoModel;
+
+    fn video_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        Ok(XaiVideoModel::new(self.video.clone(), model))
     }
 }
 
@@ -374,10 +387,18 @@ impl XaiProviderBuilder {
         let transcription_scope = Arc::new(media_scope(
             (PROVIDER_ID, PLATFORM_ID),
             &endpoint,
-            replay_domain,
+            replay_domain.clone(),
             verified_endpoint,
             TRANSCRIPTION_PROTOCOL_ID,
             TRANSCRIPTION_API_MODE_ID,
+        )?);
+        let video_scope = Arc::new(media_scope(
+            (PROVIDER_ID, PLATFORM_ID),
+            &endpoint,
+            replay_domain,
+            verified_endpoint,
+            "xai-video",
+            "video-jobs",
         )?);
         let image_profile = MediaProfile {
             id: "xai-image",
@@ -440,11 +461,15 @@ impl XaiProviderBuilder {
             transport: media_transport.clone(),
         });
         let transcription = Arc::new(MediaRuntime {
-            instance_id,
+            instance_id: instance_id.clone(),
             scope: transcription_scope,
             transport: media_transport.clone(),
         });
-        let video_jobs = XaiVideoJobs::new(media_transport.clone());
+        let video = Arc::new(MediaRuntime {
+            instance_id,
+            scope: video_scope,
+            transport: media_transport.clone(),
+        });
         let files = XaiFiles::new(media_transport);
         let image_registration = ProviderRegistration::from_image(image.scope.clone(), {
             let runtime = image.clone();
@@ -468,7 +493,14 @@ impl XaiProviderBuilder {
             });
         let media_registration = image_registration
             .merge(speech_registration)?
-            .merge(transcription_registration)?;
+            .merge(transcription_registration)?
+            .bind_video(
+                video.scope.clone(),
+                Arc::new({
+                    let runtime = video.clone();
+                    move |model| Ok(Arc::new(XaiVideoModel::new(runtime.clone(), model)))
+                }),
+            )?;
         let responses_registration =
             language_responses_registration.merge(media_registration.clone())?;
         let chat_registration = language_chat_registration.merge(media_registration)?;
@@ -513,7 +545,7 @@ impl XaiProviderBuilder {
             speech,
             transcription,
             files,
-            video_jobs,
+            video,
             support_manifest,
         })
     }

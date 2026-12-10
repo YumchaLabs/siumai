@@ -23,6 +23,8 @@ use wiremock::{
 mod converse;
 #[path = "bedrock_contract/eventstream.rs"]
 mod eventstream;
+#[path = "bedrock_contract/image_edit.rs"]
+mod image_edit;
 #[path = "bedrock_contract/invoke.rs"]
 mod invoke;
 #[path = "bedrock_contract/rerank.rs"]
@@ -69,7 +71,7 @@ fn official_endpoints_validate_regions_and_publish_family_identity() {
             format!("bedrock-runtime.{region}.{suffix}")
         );
         assert_eq!(provider.provider_id().as_str(), "amazon-bedrock");
-        assert_eq!(provider.profile().verified_claims().unwrap().len(), 3);
+        assert_eq!(provider.profile().verified_claims().unwrap().len(), 4);
         let language = provider
             .language("arn:aws:bedrock:eu-west-1:123456789012:inference-profile/vendor.future-v2:0")
             .unwrap();

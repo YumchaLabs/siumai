@@ -1,7 +1,7 @@
 //! Rust-first configured OpenAI provider surface.
 //!
 //! Responses and Chat Completions are explicit language-model types backed by one
-//! clone-cheap provider runtime. The same provider owns portable embedding, image,
+//! clone-cheap provider runtime. The same provider owns portable embedding, image generation and editing,
 //! buffered speech, and final-result transcription adapters plus typed native
 //! resources. The default language-model path is Responses.
 
@@ -11,6 +11,7 @@ mod credential;
 mod embedding;
 mod http_error;
 mod image;
+mod image_edit;
 mod language_execution;
 mod mode;
 mod model;
@@ -54,9 +55,10 @@ async fn wait_for_deadline(deadline: Option<std::time::Instant>) {
 
 pub use annotations::OpenAiContentOptions;
 pub use catalog::{
-    GPT_5_5, GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL,
-    GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL, GPT_AUDIO_1_5,
-    GPT_LIVE_1_1, GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI, OpenAiModelClass,
+    GPT_5_1, GPT_5_2, GPT_5_2_PRO, GPT_5_4, GPT_5_4_MINI, GPT_5_4_NANO, GPT_5_4_PRO, GPT_5_5,
+    GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL, GPT_6_1_TERRA,
+    GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL, GPT_AUDIO_1_5, GPT_LIVE_1_1,
+    GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI, OpenAiModelClass,
     OpenAiModelShutdown, classify_model, model_shutdown_advisory,
 };
 pub use credential::{OpenAiCredential, OpenAiCredentialError};
@@ -71,6 +73,7 @@ pub use image::{
     GPT_IMAGE_2_6_SUNBURST, GPT_IMAGE_2_2026_04_21, OpenAiImageGenerationQuality, OpenAiImageModel,
     OpenAiImageOptions, OpenAiImageResponseFormat, OpenAiImageStyle,
 };
+pub use image_edit::{OpenAiImageEditModel, OpenAiImageEditOptions, OpenAiImageEditQuality};
 pub use mode::OpenAiApiMode;
 pub use model::{OpenAiChatCompletionsModel, OpenAiResponsesModel};
 pub use options::{

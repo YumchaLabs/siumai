@@ -7,6 +7,14 @@
 
 mod internal;
 
+#[cfg(any(
+    feature = "alibaba",
+    feature = "minimax",
+    feature = "volcengine",
+    feature = "xai"
+))]
+pub use internal::video::wait_for_video;
+
 #[cfg(feature = "openai-compatible")]
 pub use openai_compatible::{
     BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,

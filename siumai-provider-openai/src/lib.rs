@@ -9,7 +9,7 @@
 //!   Responses for the portable language contract;
 //! - [`OpenAiProvider::chat_completions`] keeps the explicit Chat Completions
 //!   protocol path;
-//! - embedding, image, buffered speech, and final-result transcription use the
+//! - embedding, image generation, image editing, buffered speech, and final-result transcription use the
 //!   corresponding portable model-family traits.
 //!
 //! Product-specific lifecycles remain owned by this crate. Use
@@ -43,12 +43,16 @@
 //! chunking, known speakers, token logprobs, and keyword and language hints
 //! according to the model. [Images API][images-api] · [Speech API][speech-api]
 //! · [Transcriptions API][transcription-api]
+//! [`OpenAiProvider::image_edit`] uploads image bytes and an optional transparent-is-editable
+//! PNG mask. Configure the edit with [`OpenAiImageEditOptions`]. The mask applies to the first
+//! image when a request includes multiple inputs. [Image Edits API][image-edits-api]
 //!
 //! [shutdown]: https://developers.openai.com/api/docs/deprecations
 //! [responses-api]: https://developers.openai.com/api/reference/resources/responses/methods/create
 //! [chat-api]: https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
 //! [web-search]: https://developers.openai.com/api/docs/guides/tools-web-search#chat-completions
 //! [images-api]: https://developers.openai.com/api/reference/resources/images/methods/generate
+//! [image-edits-api]: https://developers.openai.com/api/reference/resources/images/methods/edit
 //! [speech-api]: https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create
 //! [transcription-api]: https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create
 //!

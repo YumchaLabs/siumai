@@ -32,6 +32,7 @@ pub use provider::{
     MINIMAX_REPLAY_AUDIENCE, MinimaxConfigError, MinimaxLanguageApi, MinimaxLanguageModel,
     MinimaxProvider, MinimaxProviderBuilder,
 };
+pub use resources::MinimaxVideoModel;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

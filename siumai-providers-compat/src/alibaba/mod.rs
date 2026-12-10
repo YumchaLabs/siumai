@@ -38,6 +38,7 @@ pub use provider::{
     AlibabaProvider, AlibabaProviderBuilder, AlibabaWorkspaceEndpoint,
     AlibabaWorkspaceEndpointError, LEGACY_SINGAPORE_ORIGIN,
 };
+pub use video::AlibabaVideoModel;
 
 /// Explicit opt-in surface for the unstable asynchronous video-job contract.
 pub mod experimental {

@@ -17,7 +17,7 @@ pub mod xai {
     pub use super::super::video::{
         VIDEO_SOURCE, VIDEO_VERIFIED_ON, XaiVideoArtifact, XaiVideoAspectRatio,
         XaiVideoCreateRequest, XaiVideoImage, XaiVideoJob, XaiVideoJobId, XaiVideoJobState,
-        XaiVideoJobs, XaiVideoResolution,
+        XaiVideoJobs, XaiVideoModel, XaiVideoResolution,
     };
 
     pub mod models {
