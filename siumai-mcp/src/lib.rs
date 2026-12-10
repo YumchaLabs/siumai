@@ -1,4 +1,4 @@
-//! Lifecycle-safe Model Context Protocol tool integration.
+//! Bounded Model Context Protocol sessions and tool bindings.
 //!
 //! MCP servers are untrusted tool-definition and execution peers. This crate
 //! keeps their service alive, bounds discovery and results, and projects tools
@@ -9,13 +9,17 @@
 #![deny(unsafe_code)]
 
 mod catalog;
-mod client;
 mod config;
 mod error;
+mod limits;
+mod schema;
+mod session;
 mod transport;
 
 pub use catalog::{McpCatalogFingerprint, McpToolCatalog, McpToolDefinition};
-pub use client::{McpClient, McpProgress};
-pub use config::{McpClientConfig, McpHttpEndpointPolicy, McpLimits, McpToolPolicy};
+pub use config::{McpHttpConfig, McpHttpEndpointPolicy, McpSessionConfig, McpToolPolicy};
 pub use error::McpError;
+pub use limits::McpLimits;
+pub use rmcp::model as protocol;
+pub use session::{McpProgress, McpSession};
 pub use siumai_transport::{HttpTransportRoute, ProxyBasicCredential, ProxyEndpoint};

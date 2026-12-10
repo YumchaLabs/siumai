@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Replace `McpClient` with `McpSession` and export runtime bindings through
+  `McpToolCatalog::into_tool_set()`.
+- Compose HTTP origin authentication, routing, limits, tool policy, and deadlines with `McpHttpConfig`.
+- Validate tool arguments locally before approval and distinguish undispatched calls, confirmed
+  peer errors, and indeterminate effects.
+
+### Added
+
+- Expose bounded resources, resource templates, prompts, Roots, and elicitation through MCP sessions.
+- Apply deadlines and cancellation across connection setup, discovery, and calls. Forward MCP
+  progress notifications to the runtime stream.
+
 ## [0.11.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0-beta.12...v0.11.0) - 2026-12-07
 
 ### Added

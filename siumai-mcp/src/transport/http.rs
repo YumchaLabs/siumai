@@ -6,16 +6,17 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, InvalidHeaderValue,
-    WWW_AUTHENTICATE,
+    ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE,
 };
 use reqwest::dns::{Addrs, Name, Resolve as ReqwestResolve, Resolving};
 use reqwest::redirect;
 use rmcp::model::{ClientJsonRpcMessage, JsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::common::client_side_sse::NeverRetry;
 use rmcp::transport::streamable_http_client::{
     AuthRequiredError, InsufficientScopeError, SseError, StreamableHttpClient,
-    StreamableHttpClientTransportConfig, StreamableHttpError, StreamableHttpPostResponse,
+    StreamableHttpClientTransportConfig, StreamableHttpClientWorker, StreamableHttpError,
+    StreamableHttpPostResponse,
 };
 use siumai_transport::framing::{SseDecoder, SseEvent};
 use siumai_transport::{
@@ -23,8 +24,11 @@ use siumai_transport::{
     TransportConfigError, TransportLimits,
 };
 use sse_stream::Sse;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::McpSensitiveDetails;
+use crate::limits::fits_json;
+use crate::session::DispatchState;
 
 const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
 const JSON_MIME_TYPE: &str = "application/json";
@@ -34,7 +38,7 @@ const HEADER_LAST_EVENT_ID: &str = "last-event-id";
 /// HTTP failure retained behind the explicit MCP sensitive-source boundary.
 pub(crate) enum McpHttpClientError {
     Request(reqwest::Error),
-    InvalidBearerToken(InvalidHeaderValue),
+    Interrupted,
     Route(TransportConfigError),
     Peer(EndpointError),
     MessageTooLarge {
@@ -56,9 +60,7 @@ impl fmt::Debug for McpHttpClientError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request(_) => formatter.write_str("McpHttpClientError::Request([REDACTED])"),
-            Self::InvalidBearerToken(_) => {
-                formatter.write_str("McpHttpClientError::InvalidBearerToken")
-            }
+            Self::Interrupted => formatter.write_str("McpHttpClientError::Interrupted"),
             Self::Route(error) => formatter
                 .debug_tuple("McpHttpClientError::Route")
                 .field(error)
@@ -90,7 +92,7 @@ impl fmt::Display for McpHttpClientError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request(_) => formatter.write_str("MCP HTTP request failed"),
-            Self::InvalidBearerToken(_) => formatter.write_str("MCP bearer token is invalid"),
+            Self::Interrupted => formatter.write_str("MCP HTTP request was interrupted"),
             Self::Route(_) => formatter.write_str("MCP HTTP route configuration failed"),
             Self::Peer(_) => formatter.write_str("MCP HTTP peer validation failed"),
             Self::MessageTooLarge { maximum } => {
@@ -110,11 +112,10 @@ impl std::error::Error for McpHttpClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Request(error) => Some(error),
-            Self::InvalidBearerToken(error) => Some(error),
             Self::Route(error) => Some(error),
             Self::Peer(error) => Some(error),
             Self::InvalidJsonRpc { source, .. } => Some(source),
-            Self::MessageTooLarge { .. } | Self::HttpStatus { .. } => None,
+            Self::Interrupted | Self::MessageTooLarge { .. } | Self::HttpStatus { .. } => None,
         }
     }
 }
@@ -140,7 +141,7 @@ fn collect_sensitive_details(
                     details.endpoint = error.url().map(|url| Arc::from(url.as_str()));
                 }
             }
-            McpHttpClientError::InvalidBearerToken(_)
+            McpHttpClientError::Interrupted
             | McpHttpClientError::Route(_)
             | McpHttpClientError::Peer(_) => {}
             McpHttpClientError::MessageTooLarge { .. } => {}
@@ -197,6 +198,8 @@ pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     network_endpoint: Option<ProxyEndpoint>,
     max_message_bytes: usize,
+    lifetime: CancellationToken,
+    origin_headers: HeaderMap,
 }
 
 struct McpGuardedDnsResolver {
@@ -272,6 +275,8 @@ impl BoundedHttpClient {
             client,
             network_endpoint,
             max_message_bytes,
+            lifetime: CancellationToken::new(),
+            origin_headers: HeaderMap::new(),
         })
     }
 
@@ -300,7 +305,10 @@ impl BoundedHttpClient {
         last_event_id: Option<&str>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> reqwest::RequestBuilder {
-        let mut request = self.client.request(method, uri);
+        let mut request = self
+            .client
+            .request(method, uri)
+            .headers(self.origin_headers.clone());
         if let Some(session_id) = session_id {
             request = request.header(HEADER_SESSION_ID, session_id);
         }
@@ -394,94 +402,10 @@ impl StreamableHttpClient for BoundedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        let session_was_attached = session_id.is_some();
-        let encoded = serde_json::to_vec(&message).map_err(StreamableHttpError::Deserialize)?;
-        if encoded.len() > self.max_message_bytes {
-            return Err(StreamableHttpError::Client(
-                McpHttpClientError::MessageTooLarge {
-                    maximum: self.max_message_bytes,
-                },
-            ));
-        }
-        let request = self
-            .request(
-                reqwest::Method::POST,
-                uri.as_ref(),
-                session_id.as_deref(),
-                auth_token.as_deref(),
-                None,
-                custom_headers,
-            )
-            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "))
-            .header(CONTENT_TYPE, JSON_MIME_TYPE)
-            .body(encoded);
-        let response = self
-            .send(request)
-            .await
-            .map_err(StreamableHttpError::Client)?;
-
-        if let Some(error) = authentication_error(&response)? {
-            return Err(error);
-        }
-        let status = response.status();
-        if matches!(
-            status,
-            reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::NO_CONTENT
-        ) {
-            return Ok(StreamableHttpPostResponse::Accepted);
-        }
-        if status == reqwest::StatusCode::NOT_FOUND && session_was_attached {
-            return Err(StreamableHttpError::SessionExpired);
-        }
-        let content_type = content_type(&response);
-        let response_session_id = session_id_header(&response);
-        if !status.is_success() {
-            let body = self
-                .bounded_body(response)
-                .await
-                .map_err(StreamableHttpError::Client)?;
-            if content_type.as_deref().is_some_and(is_json_content_type)
-                && let Ok(message) = serde_json::from_slice::<ServerJsonRpcMessage>(&body)
-                && matches!(message, JsonRpcMessage::Error(_))
-            {
-                return Ok(StreamableHttpPostResponse::Json(
-                    message,
-                    response_session_id,
-                ));
-            }
-            return Err(StreamableHttpError::Client(
-                McpHttpClientError::HttpStatus {
-                    status: status.as_u16(),
-                    endpoint: uri,
-                    body: body.into(),
-                },
-            ));
-        }
-        match content_type.as_deref() {
-            Some(value) if is_sse_content_type(value) => Ok(StreamableHttpPostResponse::Sse(
-                bounded_sse_stream(response, max_sse_event_size.min(self.max_message_bytes)),
-                response_session_id,
-            )),
-            Some(value) if is_json_content_type(value) => {
-                let body = self
-                    .bounded_body(response)
-                    .await
-                    .map_err(StreamableHttpError::Client)?;
-                match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
-                    Ok(message) => Ok(StreamableHttpPostResponse::Json(
-                        message,
-                        response_session_id,
-                    )),
-                    Err(source) => Err(StreamableHttpError::Client(
-                        McpHttpClientError::InvalidJsonRpc {
-                            endpoint: uri,
-                            body: body.into(),
-                            source,
-                        },
-                    )),
-                }
-            }
-            _ => Err(StreamableHttpError::UnexpectedContentType(content_type)),
+        tokio::select! {
+            biased;
+            () = self.lifetime.cancelled() => Err(StreamableHttpError::Client(McpHttpClientError::Interrupted)),
+            result = self.post_bounded(uri, message, session_id, auth_token, custom_headers, max_sse_event_size) => result,
         }
     }
 
@@ -492,32 +416,8 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<Self::Error>> {
-        let request = self.request(
-            reqwest::Method::DELETE,
-            uri.as_ref(),
-            Some(session_id.as_ref()),
-            auth_token.as_deref(),
-            None,
-            custom_headers,
-        );
-        let response = self
-            .send(request)
+        self.delete_bounded(uri, session_id, auth_token, custom_headers)
             .await
-            .map_err(StreamableHttpError::Client)?;
-        if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
-            return Ok(());
-        }
-        if let Some(error) = authentication_error(&response)? {
-            return Err(error);
-        }
-        if response.status().is_success() {
-            return Ok(());
-        }
-        Err(StreamableHttpError::Client(
-            self.status_error(uri, response)
-                .await
-                .map_err(StreamableHttpError::Client)?,
-        ))
     }
 
     async fn get_stream(
@@ -548,6 +448,190 @@ impl StreamableHttpClient for BoundedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        self.get_bounded(
+            uri,
+            session_id,
+            last_event_id,
+            auth_token,
+            custom_headers,
+            max_sse_event_size,
+        )
+        .await
+    }
+}
+
+impl BoundedHttpClient {
+    async fn post_bounded(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<McpHttpClientError>> {
+        let session_was_attached = session_id.is_some();
+        let dispatch = DispatchState::from_message(&message);
+        if !fits_json(&message, self.max_message_bytes) {
+            return Err(StreamableHttpError::Client(
+                McpHttpClientError::MessageTooLarge {
+                    maximum: self.max_message_bytes,
+                },
+            ));
+        }
+        let encoded = serde_json::to_vec(&message).map_err(StreamableHttpError::Deserialize)?;
+        let length = encoded.len();
+        let body = match dispatch.clone() {
+            Some(dispatch) => reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+                // DNS, TLS, and the transport queue may stall before HTTP requests their body.
+                dispatch
+                    .begin_submission()
+                    .then_some(encoded)
+                    .ok_or(McpHttpClientError::Interrupted)
+            })),
+            None => reqwest::Body::from(encoded),
+        };
+        let request = self
+            .request(
+                reqwest::Method::POST,
+                uri.as_ref(),
+                session_id.as_deref(),
+                auth_token.as_deref(),
+                None,
+                custom_headers,
+            )
+            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "))
+            .header(CONTENT_TYPE, JSON_MIME_TYPE)
+            .header(CONTENT_LENGTH, length)
+            .body(body);
+        let send = self.send(request);
+        let response = match dispatch {
+            Some(dispatch) => tokio::select! {
+                biased;
+                () = dispatch.stopped() => Err(McpHttpClientError::Interrupted),
+                result = send => result,
+            },
+            None => send.await,
+        }
+        .map_err(StreamableHttpError::Client)?;
+
+        if let Some(error) = authentication_error(&response)? {
+            return Err(error);
+        }
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND && session_was_attached {
+            return Err(StreamableHttpError::SessionExpired);
+        }
+        let content_type = content_type(&response);
+        let response_session_id = session_id_header(&response);
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(StreamableHttpPostResponse::Accepted);
+        }
+        if !status.is_success() {
+            let body = self
+                .bounded_body(response)
+                .await
+                .map_err(StreamableHttpError::Client)?;
+            if content_type.as_deref().is_some_and(is_json_content_type)
+                && let Ok(message) = serde_json::from_slice::<ServerJsonRpcMessage>(&body)
+                && matches!(message, JsonRpcMessage::Error(_))
+            {
+                return Ok(StreamableHttpPostResponse::Json(
+                    message,
+                    response_session_id,
+                ));
+            }
+            return Err(StreamableHttpError::Client(
+                McpHttpClientError::HttpStatus {
+                    status: status.as_u16(),
+                    endpoint: uri,
+                    body: body.into(),
+                },
+            ));
+        }
+        match content_type.as_deref() {
+            Some(value) if is_sse_content_type(value) => Ok(StreamableHttpPostResponse::Sse(
+                bounded_sse_stream(
+                    response,
+                    max_sse_event_size.min(self.max_message_bytes),
+                    self.lifetime.clone(),
+                ),
+                response_session_id,
+            )),
+            Some(value) if is_json_content_type(value) => {
+                let body = self
+                    .bounded_body(response)
+                    .await
+                    .map_err(StreamableHttpError::Client)?;
+                if status == reqwest::StatusCode::ACCEPTED && body.is_empty() {
+                    return Ok(StreamableHttpPostResponse::Accepted);
+                }
+                match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
+                    Ok(message) => Ok(StreamableHttpPostResponse::Json(
+                        message,
+                        response_session_id,
+                    )),
+                    Err(source) => Err(StreamableHttpError::Client(
+                        McpHttpClientError::InvalidJsonRpc {
+                            endpoint: uri,
+                            body: body.into(),
+                            source,
+                        },
+                    )),
+                }
+            }
+            _ if status == reqwest::StatusCode::ACCEPTED => {
+                Ok(StreamableHttpPostResponse::Accepted)
+            }
+            _ => Err(StreamableHttpError::UnexpectedContentType(None)),
+        }
+    }
+
+    async fn delete_bounded(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<McpHttpClientError>> {
+        let request = self.request(
+            reqwest::Method::DELETE,
+            uri.as_ref(),
+            Some(session_id.as_ref()),
+            auth_token.as_deref(),
+            None,
+            custom_headers,
+        );
+        let response = self
+            .send(request)
+            .await
+            .map_err(StreamableHttpError::Client)?;
+        if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(());
+        }
+        if let Some(error) = authentication_error(&response)? {
+            return Err(error);
+        }
+        if response.status().is_success() {
+            return Ok(());
+        }
+        Err(StreamableHttpError::Client(
+            self.status_error(uri, response)
+                .await
+                .map_err(StreamableHttpError::Client)?,
+        ))
+    }
+
+    async fn get_bounded(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<McpHttpClientError>>
+    {
         let request = self
             .request(
                 reqwest::Method::GET,
@@ -580,11 +664,12 @@ impl StreamableHttpClient for BoundedHttpClient {
             .as_deref()
             .is_some_and(|value| is_sse_content_type(value) || is_json_content_type(value))
         {
-            return Err(StreamableHttpError::UnexpectedContentType(content_type));
+            return Err(StreamableHttpError::UnexpectedContentType(None));
         }
         Ok(bounded_sse_stream(
             response,
             max_sse_event_size.min(self.max_message_bytes),
+            self.lifetime.clone(),
         ))
     }
 }
@@ -640,6 +725,7 @@ fn is_sse_content_type(value: &str) -> bool {
 fn bounded_sse_stream(
     response: reqwest::Response,
     maximum: usize,
+    lifetime: CancellationToken,
 ) -> BoxStream<'static, Result<Sse, SseError>> {
     let byte_stream = response.bytes_stream().boxed();
     let decoder = SseDecoder::new(&TransportLimits {
@@ -679,6 +765,7 @@ fn bounded_sse_stream(
             }
         },
     )
+    .take_until(lifetime.cancelled_owned())
     .boxed()
 }
 
@@ -697,26 +784,28 @@ pub(crate) fn http_transport(
     uri: &str,
     max_message_bytes: usize,
     route: &HttpTransportRoute,
-    bearer_token: Option<String>,
+    origin_headers: HeaderMap,
+    lifetime: CancellationToken,
 ) -> Result<StreamableHttpClientTransport<BoundedHttpClient>, McpHttpClientError> {
-    let mut config = http_transport_config(uri, max_message_bytes);
-    if let Some(token) = bearer_token {
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(McpHttpClientError::InvalidBearerToken)?;
-        authorization.set_sensitive(true);
-        config.custom_headers.insert(AUTHORIZATION, authorization);
-    }
-    let client = BoundedHttpClient::with_route(max_message_bytes, route)?;
-    Ok(StreamableHttpClientTransport::with_client(client, config))
+    let config = http_transport_config(uri, max_message_bytes);
+    let mut client = BoundedHttpClient::with_route(max_message_bytes, route)?;
+    client.lifetime = lifetime.clone();
+    client.origin_headers = origin_headers;
+    Ok(StreamableHttpClientTransport::spawn_with_ct(
+        StreamableHttpClientWorker::new(client, config),
+        lifetime.child_token(),
+    ))
 }
 
 fn http_transport_config(
     uri: &str,
     max_message_bytes: usize,
 ) -> StreamableHttpClientTransportConfig {
-    StreamableHttpClientTransportConfig::with_uri(uri)
+    let mut config = StreamableHttpClientTransportConfig::with_uri(uri)
         .max_sse_event_size(max_message_bytes)
-        .reinit_on_expired_session(false)
+        .reinit_on_expired_session(false);
+    config.retry_config = Arc::new(NeverRetry::default());
+    config
 }
 #[cfg(test)]
 mod tests {
@@ -933,16 +1022,27 @@ mod tests {
     async fn http_transport_sends_bearer_on_initialize() {
         let (address, server) =
             spawn_plain_proxy(Some(fixed_response(403, "text/plain", b"test"))).await;
-        let transport = http_transport(
-            &format!("http://{address}/mcp"),
-            1024,
-            &HttpTransportRoute::Direct,
-            Some("mcp-bearer-canary".to_string()),
-        )
-        .unwrap();
+        let config = crate::McpHttpConfig::new(format!("http://{address}/mcp"))
+            .with_bearer_token("mcp-bearer-canary")
+            .unwrap()
+            .with_header("x-mcp-api-key", "mcp-key-canary")
+            .unwrap()
+            .with_endpoint_policy(crate::McpHttpEndpointPolicy::AllowHttpLoopback)
+            .with_limits(
+                crate::McpLimits::default()
+                    .with_max_message_bytes(1024)
+                    .unwrap(),
+            )
+            .with_connect_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .with_discovery_timeout(std::time::Duration::from_secs(3))
+            .unwrap()
+            .with_call_timeout(std::time::Duration::from_secs(4))
+            .unwrap()
+            .with_route(HttpTransportRoute::Direct);
 
         let deadline = std::time::Duration::from_secs(5);
-        let result = tokio::time::timeout(deadline, ().serve(transport))
+        let result = tokio::time::timeout(deadline, crate::McpSession::connect_http(config))
             .await
             .unwrap();
         assert!(result.is_err());
@@ -954,20 +1054,131 @@ mod tests {
             header(&request, "authorization"),
             Some("Bearer mcp-bearer-canary")
         );
+        assert_eq!(header(&request, "x-mcp-api-key"), Some("mcp-key-canary"));
+        let error = result.unwrap_err();
+        assert!(!format!("{error:?} | {error}").contains("mcp-bearer-canary"));
+        assert!(!format!("{error:?} | {error}").contains("mcp-key-canary"));
     }
 
     #[test]
     fn invalid_bearer_is_rejected_without_exposing_the_token() {
-        let error = http_transport(
-            "https://mcp.example.invalid",
-            1024,
-            &HttpTransportRoute::Direct,
-            Some("invalid-bearer-canary\r\nInjected: value".to_string()),
-        )
-        .err()
-        .expect("invalid bearer token is rejected before creating the transport");
-        assert!(matches!(error, McpHttpClientError::InvalidBearerToken(_)));
+        let error = crate::McpHttpConfig::new("https://mcp.example.invalid")
+            .with_bearer_token("invalid-bearer-canary\r\nInjected: value")
+            .unwrap_err();
+        assert!(matches!(error, crate::McpError::InvalidHttpHeader));
         assert!(!format!("{error:?} {error}").contains("invalid-bearer-canary"));
+    }
+
+    #[tokio::test]
+    async fn authenticated_http_session_applies_limits_and_cancels_an_in_flight_read() {
+        use std::time::Duration;
+
+        use serde_json::{Value, json};
+        use siumai_core::{CallOptions, Cancellation, ErrorKind};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        use crate::{McpError, McpHttpConfig, McpHttpEndpointPolicy, McpLimits, McpSession};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let cancellation = Cancellation::new();
+        let cancel_read = cancellation.clone();
+        let server = async move {
+            for method in [
+                "initialize",
+                "notifications/initialized",
+                "resources/list",
+                "resources/read",
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut head = String::new();
+                loop {
+                    let start = head.len();
+                    assert!(stream.read_line(&mut head).await.unwrap() > 0);
+                    if &head[start..] == "\r\n" {
+                        break;
+                    }
+                }
+                assert_eq!(header(&head, "authorization"), Some("Bearer fixture-token"));
+                let length = header(&head, "content-length").unwrap().parse().unwrap();
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["method"], method);
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": {"resources": {}},
+                        "serverInfo": {"name": "http-fixture", "version": "1"}
+                    }),
+                    "notifications/initialized" => {
+                        stream
+                            .write_all(&fixed_response(202, JSON_MIME_TYPE, b""))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    "resources/list" => json!({"resources": [
+                        {"name": "one", "uri": "file:///one"}, {"name": "two", "uri": "file:///two"}
+                    ]}),
+                    "resources/read" => {
+                        assert_eq!(request["params"]["uri"], "file:///one");
+                        cancel_read.cancel();
+                        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+                        break;
+                    }
+                    _ => unreachable!(),
+                };
+                let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                stream
+                    .write_all(&fixed_response(
+                        200,
+                        JSON_MIME_TYPE,
+                        &serde_json::to_vec(&response).unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        };
+        let client = async {
+            let config = McpHttpConfig::new(url)
+                .with_bearer_token("fixture-token")
+                .unwrap()
+                .with_endpoint_policy(McpHttpEndpointPolicy::AllowHttpLoopback)
+                .with_route(HttpTransportRoute::Direct)
+                .with_limits(McpLimits::default().with_max_resources(1).unwrap())
+                .with_connect_timeout(Duration::from_secs(2))
+                .unwrap()
+                .with_discovery_timeout(Duration::from_secs(3))
+                .unwrap()
+                .with_call_timeout(Duration::from_secs(4))
+                .unwrap();
+            let session = McpSession::connect_http(config).await.unwrap();
+            assert!(matches!(
+                session.list_resources().await,
+                Err(McpError::EntryLimitExceeded { maximum: 1, .. })
+            ));
+            let options = CallOptions::default().with_cancellation(cancellation);
+            assert_eq!(
+                session
+                    .read_resource_with_options("file:///one", options)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Cancelled
+            );
+            assert!(matches!(
+                session.list_resources().await,
+                Err(McpError::Closed)
+            ));
+            session.close().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -1505,7 +1716,8 @@ mod tests {
             StreamableHttpError::Client(McpHttpClientError::InvalidJsonRpc { .. })
         ));
         let details = sensitive_details(&source);
-        let error = crate::McpError::ListTools(
+        let error = crate::error::operation_error(
+            "tool discovery",
             siumai_core::Error::new(
                 siumai_core::ErrorKind::Protocol,
                 "MCP HTTP response decoding failed",
