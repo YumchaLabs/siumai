@@ -1,6 +1,6 @@
 //! Provider-neutral conversation history, compaction, and replay projection.
 //!
-//! A [`LanguageRequest`](siumai_core::LanguageRequest) is intentionally more
+//! A [`LanguageRequest`] is intentionally more
 //! expressive than the wire format accepted by any one provider.  In
 //! particular, it may contain provider-native opaque items. This module makes
 //! the boundary explicit: a continuation in the same replay domain is

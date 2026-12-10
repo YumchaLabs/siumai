@@ -6,14 +6,14 @@ crate::selectors::vendor_selectors! {
     ///
     /// On first resolution that initializes the shared provider, the environment slot captures a
     /// static snapshot of `AWS_*` credentials. For long-lived services with rotating temporary
-    /// STS credentials, configure a dynamic [`BedrockCredentialSource`](crate::providers::aws_bedrock::BedrockCredentialSource)
+    /// STS credentials, configure a dynamic [`BedrockCredentialSource`]
     /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
     embedding: EmbeddingSelector,
     /// Select an Amazon Bedrock image generation model using the shared Bedrock provider.
     ///
     /// On first resolution that initializes the shared provider, the environment slot captures a
     /// static snapshot of `AWS_*` credentials. For long-lived services with rotating temporary
-    /// STS credentials, configure a dynamic [`BedrockCredentialSource`](crate::providers::aws_bedrock::BedrockCredentialSource)
+    /// STS credentials, configure a dynamic [`BedrockCredentialSource`]
     /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
     image: ImageSelector,
     /// Select an Amazon Bedrock image editing model using the shared Bedrock provider.
