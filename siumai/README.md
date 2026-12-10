@@ -169,7 +169,7 @@ See the [middleware and SmoothStream example](https://github.com/YumchaLabs/sium
 
 | Downstream protocol | `siumai::server` API |
 |---|---|
-| Vercel AI SDK UI Message Stream Protocol v1 (`x-vercel-ai-ui-message-stream: v1`) | Convert `useChat` history with `convert_ui_messages_to_model_messages`. Project text or agent runs with `into_ui_message_sse_response` or `into_run_ui_message_sse_response`. |
+| Vercel AI SDK UI Message Stream Protocol v1 (`x-vercel-ai-ui-message-stream: v1`) | Convert `useChat` history with `convert_ui_messages_to_model_messages`. Project text or agent runs from `RunStream<T>` with `into_ui_message_sse_response` (`server-ui`). |
 | OpenAI `/v1/chat/completions` | `decode_openai_chat_request`, `into_openai_chat_json_response`, `into_openai_chat_sse_response` (`openai-sse`) |
 | OpenAI `/v1/responses` | `decode_openai_responses_request`, `into_openai_responses_json_response`, `into_openai_responses_sse_response` (`openai-responses-sse`) |
 | Anthropic `/v1/messages` | `decode_anthropic_messages_request`, `into_anthropic_messages_json_response` / `into_anthropic_messages_sse_response`, and `_with_mode(..., MessagesProjectionMode::CrossProtocol)` (`anthropic-sse`) |

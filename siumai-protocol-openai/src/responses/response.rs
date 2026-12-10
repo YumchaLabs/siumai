@@ -9,10 +9,11 @@ use siumai_core::{
     LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageTermination,
     ModelId, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart,
     ProviderItemRelation, ProviderProvenance, ProviderScope, ResponseDiagnostics, ToolCall, Usage,
-    Warning, WarningKind,
+    UsageUpdateKind, UsageValue, Warning, WarningKind,
 };
 
 use crate::openai_error::classify_stream_error;
+use crate::usage::merge_observed_count;
 
 use super::wire::{
     AnnotationWire, ItemStatus, MessageItemWire, OutputContentPart, OutputItem, ResponseStatus,
@@ -480,22 +481,41 @@ pub(crate) fn decode_usage(wire: &ResponseUsageWire) -> Usage {
             usage = usage.with_provider_value("orchestration_output_tokens", value);
         }
     }
-    let orchestration = wire
+    let orchestration_breakdown = wire
         .input_tokens_details
         .as_ref()
         .and_then(|details| details.orchestration_input_tokens)
-        .unwrap_or(0)
-        .saturating_add(
+        .zip(
             wire.output_tokens_details
                 .as_ref()
-                .and_then(|details| details.orchestration_output_tokens)
-                .unwrap_or(0),
+                .and_then(|details| details.orchestration_output_tokens),
         );
-    if orchestration > 0 {
-        usage = usage.with_orchestration_tokens(orchestration);
-    }
+    let orchestration_total = match orchestration_breakdown {
+        Some((input, output)) => input.checked_add(output),
+        None => wire
+            .extra
+            .get("orchestration_tokens")
+            .and_then(Value::as_u64),
+    };
+    usage = usage.with_orchestration_tokens(orchestration_total);
     crate::usage::record_token_breakdown(&mut usage);
     usage
+}
+
+pub(super) fn merge_usage(current: &mut Usage, incoming: &Usage, kind: UsageUpdateKind) {
+    let merge = |current: &mut UsageValue, incoming: UsageValue| {
+        *current = merge_observed_count(current.value(), incoming.value(), kind).into();
+    };
+    merge(&mut current.input_tokens, incoming.input_tokens);
+    merge(&mut current.output_tokens, incoming.output_tokens);
+    merge(&mut current.total_tokens, incoming.total_tokens);
+    merge(&mut current.cache_read_tokens, incoming.cache_read_tokens);
+    merge(&mut current.cache_write_tokens, incoming.cache_write_tokens);
+    merge(&mut current.reasoning_tokens, incoming.reasoning_tokens);
+    merge(
+        &mut current.orchestration_tokens,
+        incoming.orchestration_tokens,
+    );
 }
 
 fn response_metadata(native: &ResponseWire) -> Value {
@@ -574,53 +594,67 @@ fn response_termination(
     }
 }
 
+pub(super) fn append_partial_content(
+    item: &OutputItem,
+    content: &mut Vec<PartialLanguageOutputPart>,
+) {
+    match item {
+        OutputItem::Message(message) => {
+            for part in &message.content {
+                match part {
+                    OutputContentPart::Text(text) => {
+                        content.push(PartialLanguageOutputPart::Text {
+                            text: text.text.clone(),
+                        });
+                    }
+                    OutputContentPart::Refusal(refusal) => {
+                        content.push(PartialLanguageOutputPart::Refusal {
+                            reason: Some(refusal.refusal.clone()),
+                        });
+                    }
+                    OutputContentPart::Unknown(_) => {}
+                }
+            }
+        }
+        OutputItem::Reasoning(reasoning) => {
+            content.extend(
+                reasoning
+                    .summary
+                    .iter()
+                    .chain(reasoning.content.iter())
+                    .map(|part| PartialLanguageOutputPart::Reasoning {
+                        text: part.text.clone(),
+                    }),
+            );
+        }
+        OutputItem::FunctionCall(_)
+        | OutputItem::CustomToolCall(_)
+        | OutputItem::Program(_)
+        | OutputItem::ProgramOutput(_)
+        | OutputItem::ProviderTool(_)
+        | OutputItem::Unknown(_) => {}
+    }
+}
+
 fn project_partial_output(
     response: &ResponseWire,
 ) -> Result<Option<PartialLanguageOutput>, siumai_core::PartialLanguageOutputError> {
     let mut content = Vec::new();
     for item in &response.output {
-        match item {
-            OutputItem::Message(message) => {
-                for part in &message.content {
-                    match part {
-                        OutputContentPart::Text(text) => {
-                            content.push(PartialLanguageOutputPart::Text {
-                                text: text.text.clone(),
-                            });
-                        }
-                        OutputContentPart::Refusal(refusal) => {
-                            content.push(PartialLanguageOutputPart::Refusal {
-                                reason: Some(refusal.refusal.clone()),
-                            });
-                        }
-                        OutputContentPart::Unknown(_) => {}
-                    }
-                }
-            }
-            OutputItem::Reasoning(reasoning) => {
-                content.extend(
-                    reasoning
-                        .summary
-                        .iter()
-                        .chain(reasoning.content.iter())
-                        .map(|part| PartialLanguageOutputPart::Reasoning {
-                            text: part.text.clone(),
-                        }),
-                );
-            }
-            OutputItem::FunctionCall(_)
-            | OutputItem::CustomToolCall(_)
-            | OutputItem::Program(_)
-            | OutputItem::ProgramOutput(_)
-            | OutputItem::ProviderTool(_)
-            | OutputItem::Unknown(_) => {}
-        }
+        append_partial_content(item, &mut content);
     }
     let usage = response
         .usage
         .as_ref()
         .map(decode_usage)
         .unwrap_or_default();
+    partial_output(content, usage)
+}
+
+pub(super) fn partial_output(
+    content: Vec<PartialLanguageOutputPart>,
+    usage: Usage,
+) -> Result<Option<PartialLanguageOutput>, siumai_core::PartialLanguageOutputError> {
     if content.is_empty() && usage == Usage::default() {
         Ok(None)
     } else {

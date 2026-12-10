@@ -17,7 +17,7 @@ use crate::{BudgetError, BudgetKind, PreparedWireSchema, RunEvent, RunStopReason
 
 use super::{
     Halt, ModelStep, RepairDefaults, RunEngine, RunMode, WaitResult, checked_deadline,
-    classify_deadline, wait_for,
+    classify_deadline, local_history_ids, wait_for,
 };
 
 pub(super) enum ModelCall {
@@ -64,8 +64,11 @@ pub(super) async fn invoke(
     step_deadline: Instant,
 ) -> Result<ModelCall, Halt> {
     let cancellation = options.cancellation().clone();
-    let (deadline, kind) =
-        classify_deadline(total_deadline, step_deadline, RunTimeoutKind::ModelStep);
+    let (deadline, kind) = classify_deadline(
+        total_deadline,
+        Some(step_deadline),
+        RunTimeoutKind::ModelStep,
+    );
     let call = async {
         let descriptor = model.descriptor().clone();
         let route = model.route_id().cloned();
@@ -151,7 +154,11 @@ impl<T> RunEngine<T> {
                 return Err(failure);
             }
         };
+        self.ensure_allowed_route(response.executed_route())
+            .map_err(Halt::from)?;
         self.set_execution_identity(&response);
+        self.local_call_ids
+            .extend(local_history_ids(&flight.transcript));
         self.report.messages = flight.transcript;
         self.history_source = response.executed_descriptor().cloned();
         for part in response.content() {
@@ -202,37 +209,49 @@ impl<T> RunEngine<T> {
     ) -> Result<LanguageResponse, Halt> {
         let mut first = true;
         let timeouts = self.config.budget.timeouts();
+        let restricts_partial_text = stream.restricts_partial_text();
         loop {
             let (timeout, local_kind) = if first {
                 (timeouts.first_chunk(), RunTimeoutKind::FirstChunk)
             } else {
                 (timeouts.inter_chunk(), RunTimeoutKind::InterChunk)
             };
-            let (deadline, kind) =
-                classify_deadline(self.deadline, step_deadline, RunTimeoutKind::ModelStep);
+            let (deadline, kind) = classify_deadline(
+                self.deadline,
+                Some(step_deadline),
+                RunTimeoutKind::ModelStep,
+            );
             let chunk_deadline = checked_deadline(Instant::now(), timeout);
-            let (deadline, kind) = if chunk_deadline < deadline {
-                (chunk_deadline, local_kind)
-            } else {
-                (deadline, kind)
-            };
+            let (deadline, kind) =
+                if let Some(chunk_deadline) = chunk_deadline.filter(|chunk| *chunk < deadline) {
+                    (chunk_deadline, local_kind)
+                } else {
+                    (deadline, kind)
+                };
             let event = match wait_for(stream.next(), &self.cancellation, deadline, kind).await {
                 WaitResult::Ready(Some(event)) => event,
                 WaitResult::Ready(None) => {
                     return Err(Error::unexpected_eof()
-                        .with_optional_partial(observed.partial())
+                        .with_optional_partial(observed.partial(restricts_partial_text, None))
                         .into());
                 }
-                WaitResult::TimedOut(kind) => return Err(Halt::timeout(kind, observed.partial())),
+                WaitResult::TimedOut(kind) => {
+                    return Err(Halt::timeout(
+                        kind,
+                        observed.partial(restricts_partial_text, None),
+                    ));
+                }
                 WaitResult::Cancelled => {
                     return Err(Error::cancelled("run was cancelled during model streaming")
-                        .with_optional_partial(observed.partial())
+                        .with_optional_partial(observed.partial(restricts_partial_text, None))
                         .into());
                 }
             };
             first = false;
             match event {
                 LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                    self.ensure_allowed_route(response.executed_route())
+                        .map_err(Halt::from)?;
                     if scope.wire.is_none() {
                         let final_text = response.output_text().unwrap_or_default();
                         if observed.emitted_text_bytes == 0 {
@@ -255,7 +274,9 @@ impl<T> RunEngine<T> {
                                 return Err(Error::protocol_violation(
                                     "model stream text diverged from terminal response",
                                 )
-                                .with_optional_partial(observed.partial())
+                                .with_optional_partial(
+                                    observed.partial(restricts_partial_text, None),
+                                )
                                 .into());
                             }
                             let prefix_hash = Sha256::digest(
@@ -269,7 +290,9 @@ impl<T> RunEngine<T> {
                                 return Err(Error::protocol_violation(
                                     "model stream text diverged from terminal response",
                                 )
-                                .with_optional_partial(observed.partial())
+                                .with_optional_partial(
+                                    observed.partial(restricts_partial_text, None),
+                                )
                                 .into());
                             }
                             if observed.emitted_text_bytes < final_text.len() {
@@ -291,14 +314,19 @@ impl<T> RunEngine<T> {
                     return Ok(*response);
                 }
                 LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
-                    let partial = partial
-                        .or_else(|| error.partial().cloned())
-                        .or_else(|| observed.partial());
+                    for snapshot in [error.partial(), partial.as_ref()].into_iter().flatten() {
+                        observed.usage.observe_snapshot(snapshot.usage());
+                    }
+                    let approved = partial.or_else(|| error.partial().cloned());
+                    let partial = observed.partial(restricts_partial_text, approved);
                     return Err(error.with_optional_partial(partial).into());
                 }
                 LanguageStreamEvent::Terminal(StreamTerminal::Cancelled { partial, .. }) => {
+                    if let Some(partial) = &partial {
+                        observed.usage.observe_snapshot(partial.usage());
+                    }
                     return Err(Error::cancelled("model stream was cancelled")
-                        .with_optional_partial(partial.or_else(|| observed.partial()))
+                        .with_optional_partial(observed.partial(restricts_partial_text, partial))
                         .into());
                 }
                 LanguageStreamEvent::Terminal(_) => {
@@ -414,18 +442,31 @@ struct ObservedStream {
 }
 
 impl ObservedStream {
-    fn partial(&self) -> Option<PartialLanguageOutput> {
-        let text = &self.text[..self
-            .text
-            .floor_char_boundary(self.text.len().min(MAX_PARTIAL_TEXT_BYTES))];
-        let content = (!text.is_empty()).then(|| PartialLanguageOutputPart::Text {
-            text: text.to_owned(),
-        });
-        let usage = self.usage.current().cloned().unwrap_or_default();
-        if content.is_none() && usage == Usage::default() {
+    fn partial(
+        &self,
+        restricts_partial_text: bool,
+        terminal: Option<PartialLanguageOutput>,
+    ) -> Option<PartialLanguageOutput> {
+        let content = if let Some(terminal) = terminal {
+            terminal.into_parts().0
+        } else if !restricts_partial_text && !self.text.is_empty() {
+            let end = self
+                .text
+                .floor_char_boundary(self.text.len().min(MAX_PARTIAL_TEXT_BYTES));
+            vec![PartialLanguageOutputPart::Text {
+                text: self.text[..end].to_owned(),
+            }]
+        } else {
+            Vec::new()
+        };
+        let mut usage = self.usage.current().cloned().unwrap_or_default();
+        usage.provider.clear();
+        if content.is_empty() && usage == Usage::default() {
             return None;
         }
-        PartialLanguageOutput::new(content.into_iter().collect(), usage).ok()
+        PartialLanguageOutput::new(content, usage.clone())
+            .or_else(|_| PartialLanguageOutput::new(Vec::new(), usage))
+            .ok()
     }
 }
 

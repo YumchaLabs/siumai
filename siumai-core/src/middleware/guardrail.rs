@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::stream::bounded_partial;
 use crate::{
     CallOptions, ContentPart, Error, ErrorKind, LanguageIncompleteReason, LanguageRequest,
     LanguageResponse, LanguageStream, LanguageStreamEvent, ModelDescriptor, PartialLanguageOutput,
@@ -188,7 +189,7 @@ impl LanguageModelMiddleware for GuardrailMiddleware {
         let guardrail = self.clone();
         let mut accumulated = Some(String::new());
         let mut observed_usage = None;
-        Ok(upstream.map_events(move |event| match event {
+        let guarded = upstream.map_events(move |event| match event {
             LanguageStreamEvent::TextDelta { ref delta, .. } => {
                 if let Some(text) = &mut accumulated
                     && !append_text(text, delta)
@@ -234,7 +235,8 @@ impl LanguageModelMiddleware for GuardrailMiddleware {
                 LanguageStreamEvent::Terminal(terminal)
             }
             _ => event,
-        }))
+        });
+        Ok(guarded.restrict_partial_text())
     }
 }
 
@@ -338,7 +340,14 @@ impl OutputPolicy<'_> {
         usage: Option<&Usage>,
     ) -> Option<PartialLanguageOutput> {
         match partial {
-            Some(partial) if self.permits_partial(&partial, text) => Some(partial),
+            Some(partial) if self.permits_partial(&partial, text) => {
+                let counts = reconciled_usage(usage, partial.usage());
+                if &counts == partial.usage() {
+                    Some(partial)
+                } else {
+                    bounded_partial(partial.into_parts().0, counts, true)
+                }
+            }
             Some(partial) => usage_only(reconciled_usage(usage, partial.usage())),
             None => usage
                 .cloned()

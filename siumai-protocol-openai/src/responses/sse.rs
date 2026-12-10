@@ -9,19 +9,19 @@ use siumai_core::{
     Citation, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind, ExecutionOwner,
     LanguageCompletionReason, LanguageStreamEvent, LanguageTermination, ModelId,
     PartialLanguageOutput, PartialLanguageOutputPart, StreamTerminal, ToolCall, Usage,
-    UsageUpdateKind, UsageValue,
+    UsageUpdateKind,
 };
 
 use crate::outbound::{
     MAX_OUTPUT_BYTES, charge_bytes, generated_identity, json_size, protocol_violation,
     serialize_tool_arguments, sse_frame, unsupported, validate_identifier, validate_tool_identity,
 };
-use crate::usage::merge_observed_count;
 
 use super::outbound::{
     Output, ResponseIdentity, ResponseStatus, annotation, check_item_count, project_output,
     response_id, response_value,
 };
+use super::response::merge_usage;
 
 const MAX_TURN_EVENT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -843,17 +843,6 @@ fn failure_code(kind: ErrorKind) -> &'static str {
         ErrorKind::Unavailable => "server_error",
         _ => "upstream_error",
     }
-}
-
-fn merge_usage(current: &mut Usage, incoming: &Usage, kind: UsageUpdateKind) {
-    let merge = |current: &mut UsageValue, incoming: UsageValue| {
-        *current = merge_observed_count(current.value(), incoming.value(), kind).into();
-    };
-    merge(&mut current.input_tokens, incoming.input_tokens);
-    merge(&mut current.output_tokens, incoming.output_tokens);
-    merge(&mut current.total_tokens, incoming.total_tokens);
-    merge(&mut current.cache_read_tokens, incoming.cache_read_tokens);
-    merge(&mut current.reasoning_tokens, incoming.reasoning_tokens);
 }
 
 struct Frames {

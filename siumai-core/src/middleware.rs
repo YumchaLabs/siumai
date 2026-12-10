@@ -24,7 +24,8 @@ use crate::model::{
 use crate::options::CallOptions;
 use crate::provider::RouteId;
 use crate::stream::{
-    LanguageStream, LanguageStreamEvent, StreamTerminal, established_stream, replay_response_events,
+    LanguageStream, LanguageStreamEvent, StreamTerminal, established_stream,
+    established_stream_with_partial_policy, replay_response_events,
 };
 
 mod cache;
@@ -57,8 +58,9 @@ impl<'a> NextGenerate<'a> {
         options: CallOptions,
     ) -> Result<LanguageResponse, Error> {
         let tools_disabled = self.tools_disabled || options.tools_disabled();
-        let options = options.with_tools_disabled(tools_disabled);
+        let mut options = options.with_tools_disabled(tools_disabled);
         let Some((first, tail)) = self.rest.split_first() else {
+            options.simulated_stream = self.simulated_stream;
             return self.model.generate(request, options).await;
         };
         let (request, options) =
@@ -360,7 +362,7 @@ impl LanguageModel for WrappedLanguageModel {
             model: self.inner.as_ref(),
             rest: &self.middlewares,
             tools_disabled: options.tools_disabled(),
-            simulated_stream: false,
+            simulated_stream: options.simulated_stream,
             force_uncached: self.force_uncached,
         };
         next.run(request, options).await
@@ -1040,8 +1042,9 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
         let middleware = self.clone();
         let executed_descriptor = upstream.executed_descriptor().cloned();
         let executed_route = upstream.executed_route().cloned();
+        let restricts_partial_text = upstream.restricts_partial_text();
 
-        Ok(established_stream(cancel, move |_| {
+        Ok(established_stream_with_partial_policy(cancel, restricts_partial_text, move |_| {
             async_stream::stream! {
                 let mut upstream = upstream;
                 let mut parts: BTreeMap<String, ReasoningPartStreamState> = BTreeMap::new();
@@ -1120,11 +1123,10 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
                             for out in emitted.drain(..) {
                                 yield Ok(out);
                             }
-                            let partial = partial
-                                .or_else(|| error.take_partial())
-                                .and_then(|p| middleware.transform_partial(p));
+                            let partial = partial.and_then(|partial| middleware.transform_partial(partial));
+                            let error_partial = error.take_partial().and_then(|partial| middleware.transform_partial(partial));
                             yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                                error,
+                                error: error.with_optional_partial(error_partial),
                                 partial,
                             }));
                         }
@@ -1237,8 +1239,9 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
 
         let executed_descriptor = upstream.executed_descriptor().cloned();
         let executed_route = upstream.executed_route().cloned();
+        let restricts_partial_text = upstream.restricts_partial_text();
 
-        Ok(established_stream(cancel, move |_| {
+        Ok(established_stream_with_partial_policy(cancel, restricts_partial_text, move |_| {
             async_stream::stream! {
                 let mut upstream = upstream;
                 let mut strippers: BTreeMap<String, StreamingFenceStripper> = BTreeMap::new();
@@ -1336,11 +1339,10 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
                                     yield Ok(LanguageStreamEvent::TextEnd { id });
                                 }
                             }
-                            let partial = partial
-                                .or_else(|| error.take_partial())
-                                .and_then(Self::transform_partial);
+                            let partial = partial.and_then(Self::transform_partial);
+                            let error_partial = error.take_partial().and_then(Self::transform_partial);
                             yield Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                                error,
+                                error: error.with_optional_partial(error_partial),
                                 partial,
                             }));
                         }

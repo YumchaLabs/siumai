@@ -1,6 +1,8 @@
 #![cfg(feature = "alibaba")]
 #![deny(unsafe_code)]
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use siumai_core::{CallOptions, ErrorKind, ReplayDomain, ReplayDomainId};
 use siumai_providers_compat::alibaba::{
@@ -243,6 +245,80 @@ async fn typed_video_snapshot_omits_signed_url_and_repolls_before_materializatio
 }
 
 #[tokio::test]
+async fn materialize_applies_one_relative_timeout_to_refresh_and_download() {
+    let server = MockServer::start().await;
+    let completion = json!({
+        "output": {
+            "task_id": "deadline-task",
+            "task_status": "SUCCEEDED",
+            "video_url": format!("{}/assets/deadline-task.mp4", server.uri())
+        }
+    });
+    Mock::given(method("POST"))
+        .and(path(CREATE_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&completion))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tasks/deadline-task"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(300))
+                .set_body_json(&completion),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/assets/deadline-task.mp4"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(300))
+                .set_body_bytes(b"delayed-video"),
+        )
+        .mount(&server)
+        .await;
+
+    let model = provider(&server, AlibabaVideoDownloadPolicy::LoopbackExplicit)
+        .video(WAN_2_7_I2V)
+        .unwrap();
+    let job = model
+        .create(
+            AlibabaVideoRequest::text("deadline fixture"),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(job.status().is_successful());
+    assert!(job.video_url().is_some());
+
+    let error = model
+        .materialize(
+            &job,
+            CallOptions::default()
+                .with_timeout(Duration::from_millis(50))
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Timeout);
+
+    let restored: AlibabaVideoJob =
+        serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+    assert!(restored.video_url().is_none());
+    let error = model
+        .materialize(
+            &restored,
+            CallOptions::default()
+                .with_timeout(Duration::from_millis(450))
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Timeout);
+}
+
+#[tokio::test]
 async fn typed_video_job_snapshots_update_on_cancel_and_keep_future_models_callable() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -308,6 +384,15 @@ async fn video_validation_and_foreign_call_options_fail_before_wire() {
 
     let error = model
         .create(AlibabaVideoRequest::new(), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    let error = model
+        .create(
+            AlibabaVideoRequest::image("hello", "data:image/png;base64,"),
+            CallOptions::default(),
+        )
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);

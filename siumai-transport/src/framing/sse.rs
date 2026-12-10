@@ -64,11 +64,15 @@ pub enum SseFrameError {
     UnexpectedEof,
 }
 
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
 /// Stateful decoder for arbitrary byte-chunk boundaries.
 pub struct SseDecoder {
     max_frame_bytes: usize,
     max_event_bytes: usize,
     max_events: usize,
+    bom_done: bool,
+    bom_matched: u8,
     line: Vec<u8>,
     saw_carriage_return: bool,
     event_type: Option<String>,
@@ -112,6 +116,8 @@ impl SseDecoder {
             max_frame_bytes: limits.max_frame_bytes,
             max_event_bytes: limits.max_event_bytes,
             max_events: limits.max_events_per_stream,
+            bom_done: false,
+            bom_matched: 0,
             line: Vec::new(),
             saw_carriage_return: false,
             event_type: None,
@@ -126,33 +132,53 @@ impl SseDecoder {
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, SseFrameError> {
         let mut events = Vec::new();
-        for byte in chunk {
+        for &byte in chunk {
+            if !self.bom_done {
+                let expected = UTF8_BOM[usize::from(self.bom_matched)];
+                if byte == expected {
+                    self.bom_matched += 1;
+                    if usize::from(self.bom_matched) == UTF8_BOM.len() {
+                        self.bom_done = true;
+                        self.bom_matched = 0;
+                    }
+                    continue;
+                }
+                let matched = usize::from(self.bom_matched);
+                self.bom_done = true;
+                self.bom_matched = 0;
+                for &buffered in &UTF8_BOM[..matched] {
+                    self.push_line_byte(buffered)?;
+                }
+            }
             if self.saw_carriage_return {
                 self.saw_carriage_return = false;
-                if *byte == b'\n' {
+                if byte == b'\n' {
                     continue;
                 }
             }
-            match *byte {
+            match byte {
                 b'\r' => {
                     self.process_line(&mut events)?;
                     self.saw_carriage_return = true;
                 }
                 b'\n' => self.process_line(&mut events)?,
-                byte => {
-                    if self.line.len() >= self.max_frame_bytes {
-                        return Err(SseFrameError::FrameTooLarge);
-                    }
-                    self.line.push(byte);
-                }
+                byte => self.push_line_byte(byte)?,
             }
         }
         Ok(events)
     }
 
+    fn push_line_byte(&mut self, byte: u8) -> Result<(), SseFrameError> {
+        if self.line.len() >= self.max_frame_bytes {
+            return Err(SseFrameError::FrameTooLarge);
+        }
+        self.line.push(byte);
+        Ok(())
+    }
+
     /// Return `true` when buffered line or event bytes have not reached an SSE event boundary.
     pub fn has_pending_event(&self) -> bool {
-        !self.line.is_empty() || self.event_type.is_some() || self.has_data
+        self.bom_matched > 0 || !self.line.is_empty() || self.event_type.is_some() || self.has_data
     }
 
     pub fn finish(self) -> Result<(), SseFrameError> {
@@ -342,5 +368,38 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(!format!("{:?}", events[0]).contains("canary"));
         assert!(!format!("{decoder:?}").contains("canary"));
+    }
+
+    #[test]
+    fn strips_single_leading_utf8_bom_across_chunk_boundaries() {
+        let mut decoder = SseDecoder::new(&limits());
+        assert!(decoder.push(&[0xEF]).unwrap().is_empty());
+        assert!(decoder.has_pending_event());
+        assert!(decoder.push(&[0xBB, 0xBF]).unwrap().is_empty());
+        let events = decoder.push(b"data: hello\n\n").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data(), "hello");
+        decoder.finish().unwrap();
+
+        // A second BOM after the first is not stripped, so the field is ignored as unknown.
+        let mut double_bom = SseDecoder::new(&limits());
+        let events = double_bom
+            .push(b"\xEF\xBB\xBF\xEF\xBB\xBFdata: ignored\n\ndata: second\n\n")
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data(), "second");
+        double_bom.finish().unwrap();
+
+        // Non-BOM UTF-8 starting with 0xEF is preserved intact.
+        let mut non_bom = SseDecoder::new(&limits());
+        let events = non_bom.push("，\ndata: ok\n\n".as_bytes()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data(), "ok");
+        non_bom.finish().unwrap();
+
+        // Truncated BOM at EOF is rejected as incomplete.
+        let mut truncated = SseDecoder::new(&limits());
+        truncated.push(&[0xEF, 0xBB]).unwrap();
+        assert_eq!(truncated.finish(), Err(SseFrameError::UnexpectedEof));
     }
 }

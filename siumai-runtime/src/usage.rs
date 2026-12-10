@@ -127,7 +127,7 @@ impl CallUsageReconciler {
         self.current.unwrap_or_default()
     }
 
-    fn observe_snapshot(&mut self, snapshot: &Usage) {
+    pub(crate) fn observe_snapshot(&mut self, snapshot: &Usage) {
         match &mut self.current {
             Some(current) => reconcile_snapshot(current, snapshot),
             None => self.current = Some(snapshot.clone()),

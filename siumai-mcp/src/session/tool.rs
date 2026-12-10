@@ -9,7 +9,7 @@ use rmcp::service::{RequestHandle, RoleClient, ServiceError};
 use serde_json::{Value, json};
 use siumai_core::{CallOptions, Cancellation, Error, ErrorKind};
 use siumai_runtime::ToolContext;
-use siumai_runtime::tool::{EffectCertainty, ToolExecutionError};
+use siumai_runtime::tool::{EffectCertainty, ToolEffect, ToolExecutionError};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -25,6 +25,7 @@ impl McpSession {
         name: &str,
         arguments: Value,
         fingerprint: &McpCatalogFingerprint,
+        effect: ToolEffect,
         context: ToolContext,
     ) -> Result<siumai_runtime::ToolOutput, ToolExecutionError> {
         let failure = |message: &str, certainty| {
@@ -67,10 +68,7 @@ impl McpSession {
         let pending = match self.start_request(request, &control).await {
             Ok(pending) => pending,
             Err(RequestFailure::RemoteError(error)) => {
-                return Ok(siumai_runtime::ToolOutput::recoverable_error(format!(
-                    "MCP peer returned a JSON-RPC error (code {})",
-                    error.code.0
-                )));
+                return remote_rpc_outcome(effect, error, &failure);
             }
             Err(RequestFailure::NotDispatched(source)) => {
                 return Err(failure(
@@ -93,10 +91,7 @@ impl McpSession {
                 )
             })?,
             Err(RequestFailure::RemoteError(error)) => {
-                return Ok(siumai_runtime::ToolOutput::recoverable_error(format!(
-                    "MCP peer returned a JSON-RPC error (code {})",
-                    error.code.0
-                )));
+                return remote_rpc_outcome(effect, error, &failure);
             }
             Err(RequestFailure::NotDispatched(source)) => {
                 return Err(failure(
@@ -132,8 +127,26 @@ impl McpSession {
     }
 }
 
+fn is_pre_execution_rpc_error(code: i32) -> bool {
+    matches!(code, -32700 | -32600 | -32601 | -32602)
+}
+
+fn remote_rpc_outcome(
+    effect: ToolEffect,
+    error: ErrorData,
+    failure: &impl Fn(&str, EffectCertainty) -> ToolExecutionError,
+) -> Result<siumai_runtime::ToolOutput, ToolExecutionError> {
+    let message = format!("MCP peer returned a JSON-RPC error (code {})", error.code.0);
+    if effect == ToolEffect::ReadOnly || is_pre_execution_rpc_error(error.code.0) {
+        Ok(siumai_runtime::ToolOutput::recoverable_error(message))
+    } else {
+        Err(failure(&message, EffectCertainty::Indeterminate))
+    }
+}
+
 fn decode_tool_result(reply: ServerResult) -> Option<CallToolResult> {
     // rmcp decodes contentless results as other variants of its untagged result enum.
+    // TaskAckResult represents an accepted background task, not a completed tool outcome.
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct MetaOnly {
@@ -142,17 +155,16 @@ fn decode_tool_result(reply: ServerResult) -> Option<CallToolResult> {
     }
 
     let mut result = CallToolResult::default();
-    let (result_type, meta) = match reply {
+    let meta = match reply {
         ServerResult::CallToolResult(result) => return Some(result),
-        ServerResult::EmptyResult(_) => (None, None),
-        ServerResult::TaskAckResult(ack) => (Some(ack.result_type), ack.meta),
+        ServerResult::EmptyResult(_) => None,
+        ServerResult::TaskAckResult(_) => return None,
         ServerResult::CustomResult(custom) => {
             let MetaOnly { meta } = serde_json::from_value(custom.0).ok()?;
-            (None, Some(meta))
+            Some(meta)
         }
         _ => return None,
     };
-    result.result_type = result_type;
     result.meta = meta;
     Some(result)
 }

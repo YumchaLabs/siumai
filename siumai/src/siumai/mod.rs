@@ -2,7 +2,7 @@
 //!
 //! `Siumai::builder()` preserves the ergonomic provider construction journey without
 //! duplicating per-provider typestate stages. A configured hub binds concrete family models
-//! and exposes its provider's native resources through dereferencing.
+//! and exposes its provider's native resources through dereferencing or [`Siumai::provider`].
 
 use std::fmt;
 use std::ops::Deref;
@@ -17,7 +17,10 @@ use siumai_core::{
 /// A typed hub around one concrete configured provider.
 ///
 /// Family selectors return concrete model handles when `P` implements the corresponding provider
-/// trait. Native provider methods can be called directly on the hub.
+/// trait. Native provider methods can be called directly on the hub unless a family selector
+/// has the same name. Call the parameterless native methods through [`Self::provider`] in
+/// that case, such as `hub.provider().video()` and `hub.provider().speech()` for MiniMax, or
+/// `hub.provider().speech()` and `hub.provider().transcription()` for xAI.
 pub struct Siumai<P = ()> {
     provider: Arc<P>,
 }

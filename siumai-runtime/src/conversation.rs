@@ -228,8 +228,9 @@ impl Conversation {
         model: M,
         user_message: impl Into<String>,
     ) -> Result<RunResult<String>, Error> {
+        let messages = self.next_messages(Message::user(user_message))?;
         let result = generate_text(model)
-            .messages(self.next_messages(Message::user(user_message)))
+            .messages(messages)
             .with_conversation_history(self.source.clone())
             .await?
             .into_completed()?;
@@ -256,8 +257,9 @@ impl Conversation {
         agent: &Agent<T>,
         message: Message,
     ) -> Result<RunResult<T>, Error> {
+        let messages = self.next_messages(message)?;
         let result = agent
-            .generate(self.next_messages(message))
+            .generate(messages)
             .with_conversation_history(self.source.clone())
             .await?
             .into_completed()?;
@@ -265,10 +267,13 @@ impl Conversation {
         Ok(result)
     }
 
-    fn next_messages(&self, message: Message) -> Vec<Message> {
+    fn next_messages(&self, message: Message) -> Result<Vec<Message>, Error> {
         let mut messages = self.messages.clone();
         messages.push(message);
-        messages
+        validate_messages(&messages).map_err(|error| {
+            Error::invalid_input("conversation history is not replayable").with_source(error)
+        })?;
+        Ok(messages)
     }
 
     fn snapshot(&self) -> Snapshot<'_> {

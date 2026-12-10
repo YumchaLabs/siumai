@@ -4,7 +4,7 @@ use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
 use http::Method;
-use http::header::{ACCEPT, HeaderValue};
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
@@ -344,6 +344,8 @@ impl OpenAiImageEditModel {
         request: &ImageEditRequest,
         options: &OpenAiImageEditOptions,
     ) -> Result<RequestPlan, Error> {
+        let max_request_bytes = self.runtime.transport.limits().max_request_bytes;
+        validate_json_request_budget(self.model_id().as_str(), request, max_request_bytes)?;
         let mut body = Map::new();
         body.insert(
             "model".to_owned(),
@@ -356,11 +358,14 @@ impl OpenAiImageEditModel {
         let images = request
             .images()
             .iter()
-            .map(json_image_ref)
+            .map(|input| json_image_ref(input, None))
             .collect::<Result<Vec<_>, _>>()?;
         body.insert("images".to_owned(), Value::Array(images));
         if let Some(mask) = request.mask() {
-            body.insert("mask".to_owned(), json_image_ref(&mask.input)?);
+            body.insert(
+                "mask".to_owned(),
+                json_image_ref(&mask.input, Some(mask.input.media_type.as_str()))?,
+            );
         }
         if let Some(size) = request.size() {
             body.insert(
@@ -377,8 +382,21 @@ impl OpenAiImageEditModel {
         }
         let headers = RequestHeaders::new()
             .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
+            .and_then(|headers| {
+                headers.try_insert(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            })
             .map_err(request_plan_error)?;
-        let body = RequestBody::json(&Value::Object(body)).map_err(request_plan_error)?;
+        let mut encoded = BoundedJsonWriter::new(max_request_bytes);
+        serde_json::to_writer(&mut encoded, &Value::Object(body)).map_err(|error| {
+            if encoded.exceeded {
+                request_plan_error(siumai_transport::RequestBuildError::BodyTooLarge {
+                    maximum: max_request_bytes,
+                })
+            } else {
+                serialize_error(error)
+            }
+        })?;
+        let body = RequestBody::bytes(encoded.into_bytes());
         RequestPlan::new(
             Method::POST,
             RequestTarget::new(TARGET).map_err(request_plan_error)?,
@@ -495,12 +513,90 @@ fn default_filename(media_type: &str) -> &'static str {
     }
 }
 
-fn json_image_ref(input: &ImageEditInput) -> Result<Value, Error> {
+fn validate_json_request_budget(
+    model_id: &str,
+    request: &ImageEditRequest,
+    max_request_bytes: usize,
+) -> Result<(), Error> {
+    let mut minimum_bytes = model_id
+        .len()
+        .checked_add(request.prompt().len())
+        .and_then(|total| total.checked_add(32));
+    let mut add_input = |input: &ImageEditInput| {
+        let contribution = match &input.data {
+            MediaData::Url(url) => Some(url.len()),
+            MediaData::Bytes(bytes) => bytes
+                .len()
+                .div_ceil(3)
+                .checked_mul(4)
+                .and_then(|b64| b64.checked_add(input.media_type.len()))
+                .and_then(|len| len.checked_add("data:;base64,".len())),
+            _ => Some(0),
+        };
+        minimum_bytes = minimum_bytes
+            .zip(contribution)
+            .and_then(|(total, extra)| total.checked_add(extra));
+    };
+    for image in request.images() {
+        add_input(image);
+    }
+    if let Some(mask) = request.mask() {
+        add_input(&mask.input);
+    }
+    if minimum_bytes.is_none_or(|total| total > max_request_bytes) {
+        return Err(request_plan_error(
+            siumai_transport::RequestBuildError::BodyTooLarge {
+                maximum: max_request_bytes,
+            },
+        ));
+    }
+    Ok(())
+}
+
+struct BoundedJsonWriter {
+    buffer: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedJsonWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buffer: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buffer
+    }
+}
+
+impl std::io::Write for BoundedJsonWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.buffer.len().saturating_add(buf.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("request body limit exceeded"));
+        }
+        self.buffer.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_image_ref(
+    input: &ImageEditInput,
+    expected_media_type: Option<&str>,
+) -> Result<Value, Error> {
     let image_url = match &input.data {
         MediaData::Url(url) => {
-            if !is_supported_image_edit_url(url) {
+            if !is_supported_image_edit_url(url, expected_media_type) {
                 return Err(Error::invalid_input(
-                    "OpenAI image edit URLs must use https:// or data:image/ URLs",
+                    "OpenAI image edit URLs must use valid https:// URLs without credentials or valid data:image/ base64 URLs",
                 ));
             }
             url.clone()
@@ -525,14 +621,114 @@ fn json_image_ref(input: &ImageEditInput) -> Result<Value, Error> {
     Ok(json!({ "image_url": image_url }))
 }
 
-fn is_supported_image_edit_url(url: &str) -> bool {
-    if url.is_empty() || url.chars().any(char::is_control) {
+fn is_supported_image_edit_url(url: &str, expected_media_type: Option<&str>) -> bool {
+    if url.is_empty()
+        || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || url.contains('#')
+    {
         return false;
     }
-    if let Some(rest) = url.strip_prefix("https://") {
-        return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
+    if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        let Ok(uri) = http::Uri::try_from(url) else {
+            return false;
+        };
+        let Some(authority) = uri.authority() else {
+            return false;
+        };
+        return uri
+            .scheme_str()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+            && !authority.as_str().contains('@')
+            && !authority.host().is_empty();
     }
-    url.starts_with("data:image/") && url.contains(";base64,")
+    let Some(rest) = url
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .map(|_| &url[5..])
+    else {
+        return false;
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return false;
+    };
+    let Some(mime) = meta.strip_suffix(";base64") else {
+        return false;
+    };
+    if !is_valid_image_mime_type(mime) {
+        return false;
+    }
+    if let Some(expected) = expected_media_type
+        && !mime.eq_ignore_ascii_case(expected)
+    {
+        return false;
+    }
+    is_valid_non_empty_base64(payload)
+}
+
+fn is_valid_image_mime_type(mime: &str) -> bool {
+    let Some(subtype) = mime
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("image/"))
+        .map(|_| &mime[6..])
+    else {
+        return false;
+    };
+    !subtype.is_empty()
+        && subtype.len() <= 64
+        && subtype
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'_'))
+}
+
+fn is_valid_non_empty_base64(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    fn decode_sextet(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let last_chunk_start = bytes.len() - 4;
+    for (offset, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = offset * 4 == last_chunk_start;
+        if decode_sextet(chunk[0]).is_none() {
+            return false;
+        }
+        let Some(b) = decode_sextet(chunk[1]) else {
+            return false;
+        };
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if b & 0x0f != 0 {
+                    return false;
+                }
+            }
+            (c, b'=') if is_last => {
+                let Some(c) = decode_sextet(c) else {
+                    return false;
+                };
+                if c & 0x03 != 0 {
+                    return false;
+                }
+            }
+            (c, d) => {
+                if decode_sextet(c).is_none() || decode_sextet(d).is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
@@ -603,4 +799,49 @@ fn rejected(path: &str, reason: &str) -> ProviderOptionError {
 
 fn option_error(source: ProviderOptionError) -> Error {
     Error::invalid_input("provider options are invalid for OpenAI image edits").with_source(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siumai_core::{ImageEditMask, MaskSemantics};
+
+    #[test]
+    fn json_image_ref_rejects_userinfo_urls_bad_base64_and_mask_mime_mismatch() {
+        let with_userinfo =
+            ImageEditInput::from_url("image/png", "https://user:secret@example.com/a.png").unwrap();
+        assert!(json_image_ref(&with_userinfo, None).is_err());
+
+        let empty_b64 = ImageEditInput::from_url("image/png", "data:image/png;base64,").unwrap();
+        assert!(json_image_ref(&empty_b64, None).is_err());
+
+        let bad_b64 = ImageEditInput::from_url("image/png", "data:image/png;base64,!!!").unwrap();
+        assert!(json_image_ref(&bad_b64, None).is_err());
+
+        let wrong_mask_mime =
+            ImageEditInput::from_url("image/png", "data:image/jpeg;base64,AAAA").unwrap();
+        assert!(json_image_ref(&wrong_mask_mime, Some("image/png")).is_err());
+
+        let valid_mask =
+            ImageEditInput::from_url("image/png", "data:image/png;base64,AAAA").unwrap();
+        assert!(json_image_ref(&valid_mask, Some("image/png")).is_ok());
+
+        let valid_https =
+            ImageEditInput::from_url("image/png", "https://example.com/image.png").unwrap();
+        assert!(json_image_ref(&valid_https, None).is_ok());
+    }
+
+    #[test]
+    fn json_request_budget_rejects_oversized_mixed_inputs_before_base64() {
+        let url_image = ImageEditInput::from_url("image/png", "https://example.com/a.png").unwrap();
+        let bytes_image = ImageEditInput::from_bytes("image/png", vec![1u8; 4096]).unwrap();
+        let request = ImageEditRequest::new("edit", vec![url_image, bytes_image])
+            .unwrap()
+            .with_mask(ImageEditMask::new(
+                ImageEditInput::from_url("image/png", "data:image/png;base64,AAAA").unwrap(),
+                MaskSemantics::TransparentIsEditable,
+            ));
+        let error = validate_json_request_budget("gpt-image-1.5", &request, 1024).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
 }

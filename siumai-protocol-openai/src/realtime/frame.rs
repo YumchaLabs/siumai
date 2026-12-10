@@ -8,11 +8,24 @@ use std::fmt;
 /// OpenAI currently defines all Realtime application messages as JSON text
 /// frames. A binary variant is retained so transports can report a typed
 /// protocol violation instead of attempting UTF-8 recovery implicitly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RealtimeInputFrame<'a> {
     Text(&'a str),
     Binary(&'a [u8]),
+}
+
+impl fmt::Debug for RealtimeInputFrame<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (variant, bytes) = match self {
+            Self::Text(text) => ("Text", text.len()),
+            Self::Binary(bytes) => ("Binary", bytes.len()),
+        };
+        formatter
+            .debug_struct(variant)
+            .field("bytes", &bytes)
+            .finish()
+    }
 }
 
 impl<'a> From<&'a str> for RealtimeInputFrame<'a> {

@@ -431,25 +431,24 @@ where
 {
     established_stream(cancellation, move |_| {
         async_stream::try_stream! {
+            const POST_DONE_TAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
             let mut body = body;
             let mut framing = SseDecoder::new(&limits);
             let mut terminal = None;
-            let mut hold_terminal = |event: LanguageStreamEvent| {
-                if terminal.is_some() {
-                    return Err(Error::new(
-                        ErrorKind::Protocol,
-                        "Gemini stream decoder emitted events after terminal settlement",
-                    )
-                    .with_context(context.clone()));
-                }
-                if event.terminal().is_some() {
-                    terminal = Some(event);
-                    Ok(None)
+            let mut settled_with_done = false;
+            loop {
+                let next_chunk = if settled_with_done && !framing.has_pending_event() {
+                    match tokio::time::timeout(POST_DONE_TAIL_TIMEOUT, body.next()).await {
+                        Ok(chunk) => chunk,
+                        Err(_) => break,
+                    }
                 } else {
-                    Ok(Some(event))
-                }
-            };
-            while let Some(chunk) = body.next().await {
+                    body.next().await
+                };
+                let Some(chunk) = next_chunk else {
+                    break;
+                };
                 let chunk = chunk.map_err(|error| error.with_context(context.clone()))?;
                 // A framing failure on a later line must preserve earlier frames in this chunk.
                 for line in chunk.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
@@ -457,13 +456,26 @@ where
                         .push(line)
                         .map_err(|source| sse_error(source).with_context(context.clone()))?;
                     for frame in frames {
+                        let is_done = frame.data().trim() == "[DONE]";
                         let events = protocol
                             .decode(frame.data())
                             .map_err(|error| error.with_context(context.clone()))?;
                         for event in events {
-                            if let Some(event) = hold_terminal(event)? {
+                            if terminal.is_some() {
+                                Err(Error::new(
+                                    ErrorKind::Protocol,
+                                    "Gemini stream decoder emitted events after terminal settlement",
+                                )
+                                .with_context(context.clone()))?;
+                            }
+                            if event.terminal().is_some() {
+                                terminal = Some(event);
+                            } else {
                                 yield event;
                             }
+                        }
+                        if terminal.is_some() && is_done {
+                            settled_with_done = true;
                         }
                     }
                 }
@@ -476,7 +488,16 @@ where
                 .finish()
                 .map_err(|error| error.with_context(context.clone()))?;
             for event in events {
-                if let Some(event) = hold_terminal(event)? {
+                if terminal.is_some() {
+                    Err(Error::new(
+                        ErrorKind::Protocol,
+                        "Gemini stream decoder emitted events after terminal settlement",
+                    )
+                    .with_context(context.clone()))?;
+                }
+                if event.terminal().is_some() {
+                    terminal = Some(event);
+                } else {
                     yield event;
                 }
             }
@@ -1386,5 +1407,48 @@ mod tests {
         .unwrap();
         assert_eq!(options.namespace().as_str(), "google");
         assert!(ToolSpec::new("lookup", None, serde_json::json!({"type": "object"})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn interactions_sse_settles_after_done_without_waiting_for_http_eof() {
+        let completed = concat!(
+            "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"model\":\"future-model\"}}\n\n",
+            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+            "event: done\ndata: [DONE]\n\n"
+        );
+        let body =
+            futures::stream::once(
+                async move { Ok(bytes::Bytes::from_static(completed.as_bytes())) },
+            )
+            .chain(futures::stream::pending());
+        let decoder = InteractionsStreamDecoder::new(
+            siumai_core::ProviderScope::new(siumai_core::ProviderId::new("google").unwrap()),
+            ModelId::new("future-model").unwrap(),
+        );
+        let mut stream = decode_sse_events(
+            siumai_core::Cancellation::new(),
+            Box::pin(body),
+            siumai_transport::TransportLimits::default(),
+            decoder,
+            ErrorContext::default(),
+            |_| {},
+        );
+        let events = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut collected = Vec::new();
+            while let Some(event) = stream.next().await {
+                collected.push(event);
+            }
+            collected
+        })
+        .await
+        .expect("Interactions SSE must settle once terminal and [DONE] arrive");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })
+                if response.output_text().as_deref() == Some("hello")
+        )));
     }
 }

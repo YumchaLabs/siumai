@@ -11,6 +11,7 @@ use super::ChatCompletionsDialect;
 use super::reasoning::preserve_reasoning_details;
 use super::wire::{AssistantMessageWire, ChatResponseWire, ToolCallWire, UsageWire};
 use crate::bounds::is_http_url;
+use crate::openai_error::SanitizedJsonError;
 
 const MAX_PROVIDER_METADATA_ENTRIES: usize = 32;
 const MAX_PROVIDER_METADATA_KEY_BYTES: usize = 128;
@@ -39,18 +40,20 @@ pub fn decode_response(
     }
     let choice = wire.choices.into_iter().next().expect("length was checked");
     let model = parse_model(wire.model.as_deref(), requested_model)?;
-    let content = decode_message(scope, &model, choice.message, dialect)?;
     let termination = choice
         .finish_reason
         .as_deref()
         .map(decode_finish_reason)
         .ok_or_else(|| protocol_error("Chat Completions response omitted its finish reason"))?;
+    let audio_output_observed = has_audio_output(&choice.message.extra);
+    let content = decode_message(scope, &model, choice.message, dialect, &termination)?;
 
     let termination = with_refusal_termination(termination, &content);
-    let usage = match wire.usage {
+    let mut usage = match wire.usage {
         Some(usage) => decode_usage(usage, dialect)?,
         None => Usage::default(),
     };
+    preserve_audio_usage_scope(&mut usage, audio_output_observed);
     build_response(
         wire.id,
         model,
@@ -85,11 +88,12 @@ pub(crate) fn build_response(
     Ok(response)
 }
 
-pub(crate) fn decode_message(
+fn decode_message(
     scope: &ProviderScope,
     model: &ModelId,
     message: AssistantMessageWire,
     dialect: &ChatCompletionsDialect,
+    termination: &LanguageTermination,
 ) -> Result<Vec<ContentPart>, Error> {
     let mut content = Vec::new();
     if let Some(value) = message.content {
@@ -126,7 +130,9 @@ pub(crate) fn decode_message(
         });
     }
     for call in message.tool_calls {
-        content.push(ContentPart::ToolCall(decode_tool_call(call)?));
+        if let Some(call) = decode_tool_call(call, termination)? {
+            content.push(ContentPart::ToolCall(call));
+        }
     }
     Ok(content)
 }
@@ -295,7 +301,10 @@ fn opaque_content(
     })
 }
 
-pub(crate) fn decode_tool_call(call: ToolCallWire) -> Result<ToolCall, Error> {
+fn decode_tool_call(
+    call: ToolCallWire,
+    termination: &LanguageTermination,
+) -> Result<Option<ToolCall>, Error> {
     if call.kind != "function" || call.id.is_empty() || call.function.name.is_empty() {
         return Err(protocol_error(
             "Chat Completions tool call identity or type was invalid",
@@ -307,20 +316,44 @@ pub(crate) fn decode_tool_call(call: ToolCallWire) -> Result<ToolCall, Error> {
             "Chat Completions tool arguments exceeded the byte limit",
         ));
     }
-    let arguments = serde_json::from_str(&call.function.arguments).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "Chat Completions tool arguments were not complete JSON",
-        )
-        .with_source(source)
-    })?;
-    ToolCall::local(call.id, call.function.name, arguments).map_err(|source| {
-        Error::new(
-            ErrorKind::Protocol,
-            "Chat Completions tool call violated the canonical tool contract",
-        )
-        .with_source(source)
-    })
+    let Some(arguments) = parse_tool_arguments(
+        &call.function.arguments,
+        termination,
+        "Chat Completions tool arguments were not complete JSON",
+    )?
+    else {
+        return Ok(None);
+    };
+    ToolCall::local(call.id, call.function.name, arguments)
+        .map(Some)
+        .map_err(|source| {
+            Error::new(
+                ErrorKind::Protocol,
+                "Chat Completions tool call violated the canonical tool contract",
+            )
+            .with_source(source)
+        })
+}
+
+pub(super) fn parse_tool_arguments(
+    arguments: &str,
+    termination: &LanguageTermination,
+    error_message: &'static str,
+) -> Result<Option<Value>, Error> {
+    match serde_json::from_str(arguments) {
+        Ok(arguments) => Ok(Some(arguments)),
+        Err(_) if output_token_limit_reached(termination) => Ok(None),
+        Err(source) => {
+            Err(protocol_error(error_message).with_source(SanitizedJsonError::from(source)))
+        }
+    }
+}
+
+pub(super) fn output_token_limit_reached(termination: &LanguageTermination) -> bool {
+    matches!(
+        termination,
+        LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens)
+    )
 }
 
 pub(crate) fn decode_finish_reason(value: &str) -> LanguageTermination {
@@ -440,6 +473,16 @@ pub(crate) fn merge_usage(current: &mut Usage, update: Usage) {
     crate::usage::record_token_breakdown(current);
 }
 
+pub(super) fn has_audio_output(extra: &BTreeMap<String, Value>) -> bool {
+    extra.get("audio").is_some_and(|audio| !audio.is_null())
+}
+
+pub(super) fn preserve_audio_usage_scope(usage: &mut Usage, audio_output_observed: bool) {
+    if audio_output_observed && usage.audio_output_tokens.is_unknown() {
+        usage.text_output_tokens = UsageValue::Unknown;
+    }
+}
+
 fn usage_value(value: Option<u64>) -> UsageValue {
     value.map_or(UsageValue::Unknown, UsageValue::Known)
 }
@@ -546,7 +589,7 @@ fn json_decode_error(source: serde_json::Error) -> Error {
         ErrorKind::Protocol,
         "provider returned malformed Chat Completions JSON",
     )
-    .with_source(source)
+    .with_source(SanitizedJsonError::from(source))
 }
 
 pub(crate) fn protocol_error(message: &'static str) -> Error {

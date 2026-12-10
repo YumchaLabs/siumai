@@ -62,28 +62,18 @@ pub(crate) fn bounded_sse_frame(
     limit: usize,
 ) -> Result<Vec<u8>, JsonEncodingError> {
     let mut output = Vec::new();
-    let mut writer = BoundedJsonWriter::new(limit, Some(&mut output));
-    // Reserve the delimiter in the same budget as the event and data lines.
-    writer.check_space(b"\n\n".len())?;
-    writer.limit -= b"\n\n".len();
-    let result = (|| {
-        if let Some(event) = event {
-            writer.append(b"event: ")?;
-            writer.append(event.as_bytes())?;
-            writer.append(b"\n")?;
-        }
-        writer.append(b"data: ")?;
-        writer.write_json(value)
-    })();
-    result.map_err(|error| match error {
-        JsonEncodingError::LimitExceeded { .. } => {
-            JsonEncodingError::LimitExceeded { limit_bytes: limit }
-        }
-        error => error,
-    })?;
-    writer.limit = limit;
-    writer.append(b"\n\n")?;
+    BoundedJsonWriter::new(limit, Some(&mut output)).write_sse_frame(event, value)?;
     Ok(output)
+}
+
+pub(crate) fn sse_frame_size(
+    event: &str,
+    value: &(impl Serialize + ?Sized),
+    limit: usize,
+) -> Result<usize, JsonEncodingError> {
+    let mut writer = BoundedJsonWriter::new(limit, None);
+    writer.write_sse_frame(Some(event), value)?;
+    Ok(writer.len)
 }
 
 struct BoundedJsonWriter<'a> {
@@ -98,6 +88,34 @@ struct BoundedJsonWriter<'a> {
 }
 
 impl<'a> BoundedJsonWriter<'a> {
+    fn write_sse_frame(
+        &mut self,
+        event: Option<&str>,
+        value: &(impl Serialize + ?Sized),
+    ) -> Result<(), JsonEncodingError> {
+        let limit = self.limit;
+        // Reserve the delimiter in the same budget as the event and data lines.
+        self.check_space(b"\n\n".len())?;
+        self.limit -= b"\n\n".len();
+        let result = (|| {
+            if let Some(event) = event {
+                self.append(b"event: ")?;
+                self.append(event.as_bytes())?;
+                self.append(b"\n")?;
+            }
+            self.append(b"data: ")?;
+            self.write_json(value)
+        })();
+        self.limit = limit;
+        result.map_err(|error| match error {
+            JsonEncodingError::LimitExceeded { .. } => {
+                JsonEncodingError::LimitExceeded { limit_bytes: limit }
+            }
+            error => error,
+        })?;
+        self.append(b"\n\n")
+    }
+
     fn new(limit: usize, output: Option<&'a mut Vec<u8>>) -> Self {
         Self {
             output,

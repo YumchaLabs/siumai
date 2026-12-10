@@ -254,9 +254,24 @@ impl RunBudget {
     }
 
     /// Select the earliest total deadline without extending a caller deadline.
+    ///
+    /// An unrepresentable total duration does not constrain a caller deadline. Without one,
+    /// it uses a representable far-future deadline.
     pub fn deadline_from(&self, now: Instant, caller_deadline: Option<Instant>) -> Instant {
-        let budget_deadline = now.checked_add(self.timeouts.total).unwrap_or(now);
-        caller_deadline.map_or(budget_deadline, |deadline| deadline.min(budget_deadline))
+        let mut duration = self.timeouts.total;
+        if let Some(budget_deadline) = now.checked_add(duration) {
+            return caller_deadline
+                .map_or(budget_deadline, |deadline| deadline.min(budget_deadline));
+        }
+        if let Some(deadline) = caller_deadline {
+            return deadline;
+        }
+        loop {
+            duration /= 2;
+            if let Some(deadline) = now.checked_add(duration) {
+                return deadline;
+            }
+        }
     }
 }
 
@@ -659,6 +674,23 @@ mod tests {
         let now = Instant::now();
         let caller = now + Duration::from_secs(1);
         assert_eq!(budget.deadline_from(now, Some(caller)), caller);
+    }
+
+    #[test]
+    fn overflowing_total_timeout_preserves_caller_deadline_or_remains_far_in_future() {
+        let timeouts = RunTimeouts::new(
+            Duration::MAX,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let budget = RunBudget::builder().timeouts(timeouts).build().unwrap();
+        let now = Instant::now();
+        let caller = now + Duration::from_secs(1);
+        assert_eq!(budget.deadline_from(now, Some(caller)), caller);
+        assert!(budget.deadline_from(now, None) > caller);
     }
 
     #[test]

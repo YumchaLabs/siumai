@@ -7,8 +7,9 @@ use siumai_core::{
 };
 
 use super::language::{
-    UsageMetadataWire, encoded_json_size, is_code_part, normalize_response_parts, partial_output,
-    project_response_part, project_response_value, valid_bounded_text,
+    MAX_RESPONSE_BODY_BYTES, UsageMetadataWire, compatible_text_part, encoded_json_size,
+    is_code_part, merge_response_text, partial_output, project_response_part,
+    project_response_value, valid_bounded_text,
 };
 
 pub(super) const MAX_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -31,6 +32,7 @@ pub struct GenerateContentStreamDecoder {
     candidate_metadata_bytes: usize,
     grounding: Option<GroundingMetadata>,
     parts: Vec<Value>,
+    part_bytes: usize,
     finish_reason: Option<String>,
     prompt_blocked: bool,
     candidate_seen: bool,
@@ -68,6 +70,7 @@ impl GenerateContentStreamDecoder {
             candidate_metadata_bytes: 2,
             grounding: None,
             parts: Vec::new(),
+            part_bytes: 0,
             finish_reason: None,
             prompt_blocked: false,
             candidate_seen: false,
@@ -337,7 +340,10 @@ impl GenerateContentStreamDecoder {
         part: Value,
         events: &mut Vec<LanguageStreamEvent>,
     ) -> Result<(), Error> {
-        ensure_value_limit(&part, MAX_STREAM_METADATA_BYTES)?;
+        let bytes = encoded_len(&part)?;
+        ensure_size_limit(bytes, MAX_STREAM_METADATA_BYTES)?;
+        ensure_size_limit(self.part_bytes + bytes, MAX_RESPONSE_BODY_BYTES)?;
+        self.part_bytes += bytes;
         let code_part = is_code_part(&part);
         let text = part.get("text").and_then(Value::as_str).map(str::to_string);
         let reasoning = part.get("thought").and_then(Value::as_bool) == Some(true);
@@ -345,6 +351,7 @@ impl GenerateContentStreamDecoder {
         if let Some(text) = text
             && !code_part
         {
+            let companion = !compatible_text_part(&part);
             let part_index = self.append_part(part)?;
             let kind = if reasoning {
                 TextKind::Reasoning
@@ -352,6 +359,26 @@ impl GenerateContentStreamDecoder {
                 TextKind::Text
             };
             self.open_text(kind, part_index, events);
+            if companion {
+                let mut projected = Vec::new();
+                project_response_part(
+                    &self.parts[part_index],
+                    &self.scope,
+                    &self.requested_model,
+                    self.response_id.as_deref(),
+                    0,
+                    part_index,
+                    &mut projected,
+                    &mut Vec::new(),
+                )?;
+                // Forward the native part before its portable delta so SSE can emit it atomically.
+                events.extend(projected.into_iter().filter_map(|part| match part {
+                    ContentPart::ProviderOpaque(item) => {
+                        Some(LanguageStreamEvent::ProviderOpaque(item))
+                    }
+                    _ => None,
+                }));
+            }
             if !text.is_empty() {
                 let id = self
                     .open_text
@@ -414,19 +441,10 @@ impl GenerateContentStreamDecoder {
     }
 
     fn append_part(&mut self, part: Value) -> Result<usize, Error> {
-        if let Some(previous) = self.parts.last().cloned() {
-            let normalized = normalize_response_parts(vec![previous, part.clone()])?;
-            if normalized.len() == 1 {
-                let index = self.parts.len() - 1;
-                let normalized = normalized.into_iter().next().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Internal,
-                        "Gemini stream text normalization returned no part",
-                    )
-                })?;
-                self.parts[index] = normalized;
-                return Ok(index);
-            }
+        if let Some(previous) = self.parts.last_mut()
+            && merge_response_text(previous, &part)
+        {
+            return Ok(self.parts.len() - 1);
         }
         if self.parts.len() >= MAX_STREAM_PARTS {
             return Err(Error::new(
@@ -508,10 +526,7 @@ impl GenerateContentStreamDecoder {
                 );
             }
             candidate.insert("index".to_string(), Value::from(0));
-            candidate.insert(
-                "content".to_string(),
-                json!({"role": "model", "parts": self.parts}),
-            );
+            candidate.insert("content".to_string(), json!({"role": "model"}));
             candidate.insert(
                 "finishReason".to_string(),
                 Value::String(finish_reason.clone()),
@@ -521,18 +536,22 @@ impl GenerateContentStreamDecoder {
                 Value::Array(vec![Value::Object(candidate)]),
             );
         }
-        project_response_value(&Value::Object(root), &self.scope, &self.requested_model)
+        project_response_value(
+            &Value::Object(root),
+            &self.scope,
+            &self.requested_model,
+            Some(&self.parts),
+        )
     }
 
     fn partial_output(&self) -> Option<PartialLanguageOutput> {
-        let parts = normalize_response_parts(self.parts.clone()).ok()?;
         let model = self
             .response_model
             .as_ref()
             .unwrap_or(&self.requested_model);
         let mut content = Vec::new();
         let mut warnings = Vec::new();
-        for (part_index, part) in parts.iter().enumerate() {
+        for (part_index, part) in self.parts.iter().enumerate() {
             project_response_part(
                 part,
                 &self.scope,

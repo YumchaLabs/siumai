@@ -97,7 +97,7 @@ impl fmt::Debug for XaiVideoImage {
 }
 
 /// Typed creation request for one xAI video job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct XaiVideoCreateRequest {
     model: ModelId,
     prompt: String,
@@ -105,6 +105,20 @@ pub struct XaiVideoCreateRequest {
     aspect_ratio: Option<XaiVideoAspectRatio>,
     resolution: Option<XaiVideoResolution>,
     image: Option<XaiVideoImage>,
+}
+
+impl fmt::Debug for XaiVideoCreateRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("XaiVideoCreateRequest")
+            .field("model", &self.model)
+            .field("prompt_bytes", &self.prompt.len())
+            .field("duration_seconds", &self.duration_seconds)
+            .field("aspect_ratio", &self.aspect_ratio)
+            .field("resolution", &self.resolution)
+            .field("image", &self.image)
+            .finish()
+    }
 }
 
 impl XaiVideoCreateRequest {
@@ -585,6 +599,18 @@ mod tests {
 
     use super::*;
     use crate::xai::{XaiCredential, XaiProvider};
+
+    #[test]
+    fn create_request_debug_redacts_prompt_and_image_url() {
+        let request = XaiVideoCreateRequest::new("future-video-model", "private prompt")
+            .unwrap()
+            .with_image_url("https://example.com/image.png?token=private-token")
+            .unwrap();
+        let debug = format!("{request:?}");
+        assert!(debug.contains("prompt_bytes: 14"));
+        assert!(!debug.contains("private prompt"));
+        assert!(!debug.contains("private-token"));
+    }
 
     #[tokio::test]
     async fn create_and_retrieve_typed_video_job() {

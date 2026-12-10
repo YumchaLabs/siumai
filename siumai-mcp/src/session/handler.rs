@@ -5,7 +5,7 @@ use rmcp::ClientHandler;
 use rmcp::model::{
     ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction,
     ElicitationCapability, ErrorData, FormElicitationCapability, Implementation, JsonRpcMessage,
-    ServerNotification, UrlElicitationCapability,
+    RequestId, ServerNotification, UrlElicitationCapability,
 };
 #[allow(deprecated)]
 use rmcp::model::{ListRootsResult, Root};
@@ -102,6 +102,7 @@ pub(super) struct SessionHandler {
     lifetime: CancellationToken,
     timeout: Duration,
     result_limit: usize,
+    message_limit: usize,
 }
 
 impl SessionHandler {
@@ -116,8 +117,27 @@ impl SessionHandler {
                 .limits
                 .max_result_bytes()
                 .min(config.limits.max_message_bytes()),
+            message_limit: config.limits.max_message_bytes(),
         }
     }
+}
+
+fn fits_json_rpc_response<R: Serialize>(id: &RequestId, result: &R, maximum: usize) -> bool {
+    #[derive(Serialize)]
+    struct BorrowedJsonRpcResponse<'a, R: Serialize> {
+        jsonrpc: &'static str,
+        id: &'a RequestId,
+        result: &'a R,
+    }
+
+    fits_json(
+        &BorrowedJsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result,
+        },
+        maximum,
+    )
 }
 
 impl ClientHandler for SessionHandler {
@@ -142,7 +162,7 @@ impl ClientHandler for SessionHandler {
     #[allow(deprecated)]
     async fn list_roots(
         &self,
-        _context: RequestContext<RoleClient>,
+        context: RequestContext<RoleClient>,
     ) -> Result<ListRootsResult, ErrorData> {
         let Some(roots) = &self.roots else {
             return Err(ErrorData::method_not_found::<
@@ -153,14 +173,19 @@ impl ClientHandler for SessionHandler {
         struct BorrowedListRoots<'a> {
             roots: &'a [Root],
         }
-        if !fits_json(&BorrowedListRoots { roots }, self.result_limit) {
+        let borrowed = BorrowedListRoots { roots };
+        if !fits_json(&borrowed, self.result_limit)
+            || !fits_json_rpc_response(&context.id, &borrowed, self.message_limit)
+        {
             return Err(ErrorData::internal_error(
                 "configured MCP roots exceed the response limit",
                 None,
             ));
         }
         let result = ListRootsResult::new(roots.to_vec());
-        if !fits_json(&result, self.result_limit) {
+        if !fits_json(&result, self.result_limit)
+            || !fits_json_rpc_response(&context.id, &result, self.message_limit)
+        {
             return Err(ErrorData::internal_error(
                 "configured MCP roots exceed the response limit",
                 None,
@@ -188,7 +213,9 @@ impl ClientHandler for SessionHandler {
             () = tokio::time::sleep(self.timeout) => ElicitResult::new(ElicitationAction::Cancel),
             result = async { handler(request, cancellation.0.clone()).await } => result,
         };
-        if !fits_json(&result, self.result_limit) {
+        if !fits_json(&result, self.result_limit)
+            || !fits_json_rpc_response(&context.id, &result, self.message_limit)
+        {
             return Err(ErrorData::internal_error(
                 "MCP elicitation response exceeds the result limit",
                 None,

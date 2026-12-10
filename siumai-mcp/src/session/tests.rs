@@ -1031,3 +1031,103 @@ async fn configured_roots_and_bounded_elicitation_use_the_client_handler() {
     assert!(cancellation.is_cancelled());
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn side_effectful_internal_rpc_error_and_task_ack_are_indeterminate() {
+    let (session, mut peer) = MockPeer::connect(trusted_config()).await;
+    let set = bindings(&session, &mut peer).await;
+
+    // Post-submission JSON-RPC internal error (-32603) on a side-effectful tool is indeterminate.
+    let (error, ()) = tokio::join!(
+        async {
+            generate_text(LookupModel::new())
+                .prompt("Look up Rust")
+                .tool_set(set.clone())
+                .await
+                .unwrap_err()
+        },
+        async {
+            let call = peer.expect_call().await;
+            peer.send(json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "error": {"code": -32603, "message": "private-internal-crash"}
+            }))
+            .await;
+        },
+    );
+    assert_eq!(
+        IndeterminateEffect::from_error(&error)
+            .expect(
+                "internal RPC error after submission on side-effectful tool must be indeterminate"
+            )
+            .call_id,
+        "call-1"
+    );
+    assert!(!format!("{error:?} {error}").contains("private-internal-crash"));
+
+    // Asynchronous TaskAckResult is not a completed tool outcome.
+    let (error, ()) = tokio::join!(
+        async {
+            generate_text(LookupModel::new())
+                .prompt("Look up Rust")
+                .tool_set(set)
+                .await
+                .unwrap_err()
+        },
+        async {
+            let call = peer.expect_call().await;
+            peer.reply(
+                &call,
+                json!({
+                    "task": {
+                        "taskId": "task-1",
+                        "status": "working",
+                        "createdAt": "2026-01-01T00:00:00Z",
+                        "lastUpdatedAt": "2026-01-01T00:00:00Z"
+                    }
+                }),
+            )
+            .await;
+        },
+    );
+    assert_eq!(
+        IndeterminateEffect::from_error(&error)
+            .expect("TaskAckResult must not be treated as tool success")
+            .call_id,
+        "call-1"
+    );
+
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn roots_handler_accounts_for_json_rpc_envelope_limit() {
+    use crate::protocol::Root;
+
+    // Bare `{"roots":[{"uri":"file:///a"}]}` is 31 bytes, while the full JSON-RPC envelope
+    // `{"jsonrpc":"2.0","id":"roots-envelope","result":{"roots":[{"uri":"file:///a"}]}}` is 80 bytes.
+    // Wait: McpLimits minimum max_message_bytes may be higher, so pad URI to cross the envelope boundary.
+    let limits = McpLimits::default()
+        .with_max_message_bytes(1024)
+        .unwrap()
+        .with_max_result_bytes(1024)
+        .unwrap();
+    let uri = format!("file:///{}", "a".repeat(990));
+    let config = McpSessionConfig::default()
+        .with_limits(limits)
+        .with_roots([Root::new(uri)]);
+    let (io, mut peer) = MockPeer::setup();
+    let (session, _) = tokio::join!(MockPeer::connect_io(io, config), peer.initialize());
+    let session = session.unwrap();
+    peer.send(json!({"jsonrpc": "2.0", "id": "roots-envelope-limit", "method": "roots/list"}))
+        .await;
+    let reply = peer.receive().await.unwrap();
+    assert_eq!(reply["id"], "roots-envelope-limit");
+    assert!(
+        reply["error"].is_object(),
+        "roots reply exceeding max_message_bytes with JSON-RPC envelope must return bounded JSON-RPC error"
+    );
+    session.close().await.unwrap();
+}

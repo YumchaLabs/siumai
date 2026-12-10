@@ -216,3 +216,65 @@ fn fallback_event(event: GatewayEvent, limit: usize) -> Bytes {
         "\n\n",
     ).as_bytes()))
 }
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+    use serde_json::{Value, json};
+    use siumai_core::stream::established_stream;
+    use siumai_core::{
+        CallOptions, Citation, LanguageStreamEvent, StreamTerminal, Usage, UsageUpdate,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn default_language_sse_omits_provider_details_and_cancellation_reason() {
+        let cancellation = CallOptions::default().cancellation().clone();
+        let stream = established_stream(cancellation, |_| {
+            futures::stream::iter([
+                Ok(LanguageStreamEvent::Usage(UsageUpdate::delta(
+                    Usage::default()
+                        .with_output_tokens(3_u64)
+                        .with_provider_value("details", "private-usage"),
+                ))),
+                Ok(LanguageStreamEvent::Citation(Citation {
+                    source_id: "source-1".into(),
+                    title: None,
+                    url: None,
+                    start: None,
+                    end: None,
+                    provider: [("details".into(), json!("private-citation"))].into(),
+                })),
+                Ok(LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                    reason: "private-cancellation".into(),
+                    partial: None,
+                })),
+            ])
+        });
+        let bytes = language_sse(stream)
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        let events: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+
+        assert!(!body.contains("private-"));
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "model.usage");
+        assert_eq!(events[0]["data"]["usage"]["kind"], "Delta");
+        assert_eq!(events[0]["data"]["usage"]["usage"]["output_tokens"], 3);
+        assert_eq!(events[0]["losses"][0]["code"], "provider_usage_omitted");
+        assert_eq!(events[1]["type"], "model.citation");
+        assert_eq!(events[1]["data"]["citation"]["source_id"], "source-1");
+        assert_eq!(events[1]["losses"][0]["code"], "provider_citation_omitted");
+        assert_eq!(events[2]["type"], "model.cancelled");
+        assert_eq!(events[2]["data"]["reason"], "model generation cancelled");
+    }
+}

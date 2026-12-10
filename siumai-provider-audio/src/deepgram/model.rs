@@ -32,6 +32,8 @@ const LISTEN_TARGET: &str = "v1/listen";
 const SENSITIVE_BODY_LIMIT: usize = 64 * 1024;
 
 /// Lightweight final-result transcription handle over a shared Deepgram runtime.
+///
+/// Aura speech and Flux models are rejected before sending a prerecorded request.
 #[derive(Clone)]
 pub struct DeepgramTranscriptionModel {
     pub(crate) runtime: Arc<ProviderRuntime>,
@@ -57,15 +59,11 @@ impl DeepgramTranscriptionModel {
         request: &TranscriptionRequest,
         options: &DeepgramTranscriptionOptions,
     ) -> Result<RequestPlan, Error> {
-        if matches!(
-            self.model_id().as_str(),
-            super::models::realtime::FLUX
-                | super::models::realtime::FLUX_GENERAL_EN
-                | super::models::realtime::FLUX_GENERAL_MULTI
-        ) {
+        let model = self.model_id().as_str();
+        if model == "aura" || model.starts_with("aura-") || super::models::is_flux(model) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "Deepgram Flux realtime models are not callable through the prerecorded /v1/listen adapter",
+                "Deepgram Aura and Flux models are not callable through the prerecorded /v1/listen adapter",
             ));
         }
         if request.prompt().is_some() {
@@ -858,14 +856,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prerecorded_adapter_rejects_known_flux_realtime_models_before_transport() {
-        let server = mockito::Server::new_async().await;
+    async fn prerecorded_adapter_rejects_aura_and_flux_models_before_transport() {
+        let server = wiremock::MockServer::start().await;
+        let provider = provider_at(&server.uri());
         for model_id in [
             super::super::models::realtime::FLUX,
             super::super::models::realtime::FLUX_GENERAL_EN,
             super::super::models::realtime::FLUX_GENERAL_MULTI,
+            "flux-fixture-voice",
+            super::super::models::speech::AURA_2_APOLLO_EN,
+            "aura-2-fixture-voice",
         ] {
-            let error = provider_at(&server.url())
+            let error = provider
                 .transcription(model_id)
                 .unwrap()
                 .transcribe(
@@ -876,5 +878,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Unsupported);
         }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

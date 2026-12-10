@@ -1,5 +1,90 @@
 #![deny(unsafe_code)]
 
+#[cfg(feature = "azure-openai")]
+#[test]
+fn azure_facade_exports_the_language_mode_without_a_compat_feature() {
+    use siumai::azure_openai::{AzureOpenAiProvider, OpenAiCompatibleApiMode};
+
+    let provider = AzureOpenAiProvider::builder()
+        .with_endpoint("https://fixture.openai.azure.com")
+        .with_api_key("fixture-key")
+        .build()
+        .unwrap();
+    let mode = OpenAiCompatibleApiMode::Responses;
+    assert_eq!(
+        provider
+            .language_model_with_mode(mode, "fixture")
+            .unwrap()
+            .api_mode(),
+        mode,
+    );
+}
+
+#[cfg(feature = "deepseek")]
+#[test]
+fn deepseek_facade_exports_the_dynamic_credential_contract() {
+    use siumai::deepseek::{
+        BearerCredential, CredentialRequest, CredentialSourceError, DeepSeekCredential,
+        DeepSeekProvider, DynamicCredentialSource,
+    };
+
+    struct FixtureSource;
+
+    #[async_trait::async_trait]
+    impl DynamicCredentialSource for FixtureSource {
+        async fn load(
+            &self,
+            _: CredentialRequest,
+        ) -> Result<BearerCredential, CredentialSourceError> {
+            Ok(BearerCredential::new("fixture-key"))
+        }
+    }
+
+    let provider = DeepSeekProvider::builder(DeepSeekCredential::dynamic(std::sync::Arc::new(
+        FixtureSource,
+    )))
+    .build()
+    .unwrap();
+    assert!(
+        siumai::Siumai::from_provider(provider)
+            .language("fixture")
+            .is_ok()
+    );
+}
+
+#[cfg(feature = "xai")]
+#[test]
+fn xai_facade_exports_the_credential_contract_and_concrete_video_model() {
+    use siumai::xai::{
+        BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
+        XaiCredential, XaiProvider, XaiSpeechModel, XaiTranscriptionModel, XaiVideoModel,
+    };
+
+    struct FixtureSource;
+
+    #[async_trait::async_trait]
+    impl DynamicCredentialSource for FixtureSource {
+        async fn load(
+            &self,
+            _: CredentialRequest,
+        ) -> Result<BearerCredential, CredentialSourceError> {
+            Ok(BearerCredential::new("fixture-key"))
+        }
+    }
+
+    let provider = XaiProvider::builder(XaiCredential::dynamic(std::sync::Arc::new(FixtureSource)))
+        .build()
+        .unwrap();
+    let hub = siumai::Siumai::from_provider(provider);
+    let video: XaiVideoModel = hub.video("fixture").unwrap();
+    assert_eq!(
+        siumai::Model::descriptor(&video).model().as_str(),
+        "fixture"
+    );
+    let _: XaiSpeechModel = hub.provider().speech();
+    let _: XaiTranscriptionModel = hub.provider().transcription();
+}
+
 #[cfg(all(feature = "openai-compatible", feature = "runtime", feature = "macros"))]
 #[siumai::tool(read_only)]
 /// Look up the current temperature in Celsius for a city.

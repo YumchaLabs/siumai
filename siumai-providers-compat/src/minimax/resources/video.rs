@@ -19,6 +19,7 @@ use crate::internal::video as portable;
 use super::common::{
     BaseResponse, NativeResponseEnvelope, NativeRuntime, json_body, native_responses, target,
 };
+use super::files::MinimaxFileId;
 use super::validation::{invalid_input, is_bounded_trimmed, protocol_error, protocol_violation};
 
 const GENERATION_TARGET: &str = "v2/video_generation";
@@ -94,7 +95,7 @@ impl MinimaxVideoRatio {
 
 /// Provider media reference used by H3 V2 multimodal inputs.
 ///
-/// The value may be a public URL, a supported data URI, or an `mm_file://`
+/// The value may be an HTTP(S) URL, a base64 data URI, or an `mm_file://`
 /// reference. Its contents are intentionally omitted from `Debug`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct MinimaxVideoMediaSource(String);
@@ -103,6 +104,11 @@ impl MinimaxVideoMediaSource {
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
         validate_bounded_text(&value, MAX_MEDIA_REFERENCE_BYTES)?;
+        if !is_video_input_source(&value) {
+            return Err(invalid_input(
+                "MiniMax video media source is invalid or unsupported",
+            ));
+        }
         Ok(Self(value))
     }
 
@@ -902,12 +908,24 @@ impl MinimaxVideoDeleteAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MinimaxVideoDeleteResult {
     task_id: MinimaxVideoTaskId,
     action: MinimaxVideoDeleteAction,
     status: Option<String>,
     extra: BTreeMap<String, Value>,
+}
+
+impl fmt::Debug for MinimaxVideoDeleteResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MinimaxVideoDeleteResult")
+            .field("task_id", &self.task_id)
+            .field("action", &self.action)
+            .field("status", &self.status)
+            .field("extra_fields", &self.extra.len())
+            .finish()
+    }
 }
 
 impl MinimaxVideoDeleteResult {
@@ -1041,6 +1059,9 @@ impl VideoModel for MinimaxVideoModel {
                     .with_input_tokens(usage.prompt_tokens())
                     .with_output_tokens(usage.completion_tokens())
                     .with_total_tokens(usage.total_tokens());
+                if let Some(seconds) = usage.output_seconds() {
+                    status.usage = status.usage.with_provider_value("output_seconds", seconds);
+                }
             }
             match state {
                 VideoJobState::Succeeded => status.videos.push(portable::artifact(
@@ -1389,12 +1410,51 @@ fn validate_bounded_text(value: &str, maximum: usize) -> Result<(), Error> {
     Ok(())
 }
 
+fn is_video_input_source(value: &str) -> bool {
+    if let Some(id) = value.strip_prefix("mm_file://") {
+        return id.parse::<MinimaxFileId>().is_ok();
+    }
+    portable::is_base64_data_uri(value) || portable::is_request_http_url(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn source(value: &str) -> MinimaxVideoMediaSource {
         MinimaxVideoMediaSource::new(value).expect("media source")
+    }
+
+    #[test]
+    fn media_source_validates_http_data_and_uploaded_file_references() {
+        for valid in [
+            "http://example.com/video.mp4",
+            "https://example.com/video.mp4?signature=example",
+            "data:image/png;base64,YQ==",
+            "mm_file://123",
+        ] {
+            assert_eq!(source(valid).as_str(), valid);
+        }
+        for invalid in [
+            "relative/path",
+            "https:/example.com/video.mp4",
+            "https://user:pass@example.com/video.mp4",
+            "data:image/png;base64,",
+            "data:image/png;base64,abc!",
+            "data:image/png;base64,Y===",
+            "data:;base64,YQ==",
+            "mm_file://",
+            "mm_file://0",
+            "mm_file://not-a-file-id",
+            "mm_file://123/path",
+            "mm_file://123?query=example",
+            "mm_file://123#fragment",
+        ] {
+            assert_eq!(
+                MinimaxVideoMediaSource::new(invalid).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]
@@ -1491,6 +1551,25 @@ mod tests {
         assert!(!debug.contains("signed.example"));
         assert!(!debug.contains("secret prompt"));
         assert!(!debug.contains("secret provider detail"));
+    }
+
+    #[test]
+    fn delete_result_debug_redacts_extra_keys_and_values() {
+        let response: DeleteEnvelope = serde_json::from_value(serde_json::json!({
+            "task_id": "video-42",
+            "action": "deleted",
+            "status": "succeeded",
+            "private-key": {"url": "https://example.com/video.mp4?token=private-token"}
+        }))
+        .unwrap();
+        let result = response
+            .into_result(&MinimaxVideoTaskId::new("video-42").unwrap())
+            .unwrap();
+        let debug = format!("{result:?}");
+        assert!(debug.contains("extra_fields: 1"));
+        assert!(!debug.contains("private-key"));
+        assert!(!debug.contains("private-token"));
+        assert!(result.extra().contains_key("private-key"));
     }
 
     #[test]

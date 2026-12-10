@@ -357,6 +357,16 @@ impl AlibabaVideoRequest {
             if media.url.trim().is_empty() {
                 return Err(AlibabaVideoRequestError::EmptyMediaUrl { index });
             }
+            let is_inline = match &media.media_type {
+                AlibabaVideoMediaType::FirstFrame
+                | AlibabaVideoMediaType::LastFrame
+                | AlibabaVideoMediaType::ReferenceImage => is_inline_image(&media.url),
+                AlibabaVideoMediaType::Other(_) => portable::is_base64_data_uri(&media.url),
+                _ => false,
+            };
+            if !is_inline && !portable::is_request_http_url(&media.url) {
+                return Err(AlibabaVideoRequestError::InvalidMediaUrl { index });
+            }
             if media
                 .duration
                 .is_some_and(|value| !value.is_finite() || value <= 0.0)
@@ -372,14 +382,32 @@ impl AlibabaVideoRequest {
             return Err(AlibabaVideoRequestError::EmptyLegacyImageUrl);
         }
         if self
+            .legacy_image_url
+            .as_deref()
+            .is_some_and(|value| !is_inline_image(value) && !portable::is_request_http_url(value))
+        {
+            return Err(AlibabaVideoRequestError::InvalidLegacyImageUrl);
+        }
+        if self
             .audio_url
             .as_ref()
             .is_some_and(|value| value.trim().is_empty())
         {
             return Err(AlibabaVideoRequestError::EmptyAudioUrl);
         }
+        if self
+            .audio_url
+            .as_deref()
+            .is_some_and(|value| !portable::is_request_http_url(value))
+        {
+            return Err(AlibabaVideoRequestError::InvalidAudioUrl);
+        }
         self.parameters.validate()
     }
+}
+
+fn is_inline_image(value: &str) -> bool {
+    value.starts_with("data:image/") && portable::is_base64_data_uri(value)
 }
 
 impl fmt::Debug for AlibabaVideoRequest {
@@ -448,12 +476,18 @@ pub enum AlibabaVideoRequestError {
     EmptyMediaType { index: usize },
     #[error("Alibaba video media item {index} has an empty URL")]
     EmptyMediaUrl { index: usize },
+    #[error("Alibaba video media item {index} has an invalid media source")]
+    InvalidMediaUrl { index: usize },
     #[error("Alibaba video media item {index} has an invalid duration")]
     InvalidMediaDuration { index: usize },
     #[error("Alibaba legacy image URL must not be empty")]
     EmptyLegacyImageUrl,
+    #[error("Alibaba legacy image URL has an invalid media source")]
+    InvalidLegacyImageUrl,
     #[error("Alibaba video audio URL must not be empty")]
     EmptyAudioUrl,
+    #[error("Alibaba video audio URL has an invalid media source")]
+    InvalidAudioUrl,
     #[error("Alibaba video size must not be empty")]
     EmptySize,
     #[error("Alibaba video resolution must not be empty")]
@@ -779,6 +813,10 @@ impl AlibabaVideoModel {
         job: &AlibabaVideoJob,
         options: CallOptions,
     ) -> Result<Vec<u8>, Error> {
+        let options = options
+            .resolve_deadline()
+            .map_err(Error::from)
+            .map_err(|error| self.contextualize(error))?;
         self.validate_job(job)?;
         reject_provider_options(&options).map_err(|error| self.contextualize(error))?;
         let refreshed = if job.status().is_successful() && job.video_url().is_none() {
@@ -1004,10 +1042,18 @@ impl AlibabaVideoModel {
         };
         let mut status = portable::status(self, job.id().as_str(), state)?;
         status.metadata.request_id = job.request_id().map(str::to_owned);
+        let usage = job.usage();
+        for (key, value) in [("duration", usage.duration), ("SR", usage.super_resolution)] {
+            if let Some(value) = value {
+                status.usage = status
+                    .usage
+                    .with_provider_value(key, serde_json::json!(value));
+            }
+        }
         match job.status() {
             AlibabaVideoJobStatus::Completed => status.videos.push(portable::artifact(
                 job.video_url(),
-                job.usage()
+                usage
                     .output_video_duration
                     .and_then(|seconds| portable::whole_seconds(f64::from(seconds))),
             )?),
@@ -1201,6 +1247,66 @@ mod tests {
             Err(AlibabaVideoRequestError::ConflictingGeometry)
         );
         assert!(AlibabaVideoRequest::new().validate().is_err());
+    }
+
+    #[test]
+    fn video_inputs_require_http_urls_or_nonempty_base64_data() {
+        for valid in [
+            "http://example.com/image.png",
+            "https://example.com/image.png?signature=example",
+            "data:image/png;base64,cmVm",
+            "data:image/png;base64,YQ==",
+        ] {
+            AlibabaVideoRequest::image("prompt", valid)
+                .validate()
+                .unwrap();
+        }
+        for invalid in [
+            "/relative/image.png",
+            "https:/example.com/image.png",
+            "https:/example.com/image.png?redirect=https://example.com",
+            "https:///example.com/image.png",
+            "https://user:pass@example.com/image.png",
+            "https://@example.com/image.png",
+            "file:///image.png",
+            "data:image/png;base64,",
+            "data:image/png;base64,Y===",
+            "data:image/png;base64,not+base64!",
+            "data:;base64,YQ==",
+        ] {
+            assert_eq!(
+                AlibabaVideoRequest::image("prompt", invalid).validate(),
+                Err(AlibabaVideoRequestError::InvalidMediaUrl { index: 0 })
+            );
+            assert_eq!(
+                AlibabaVideoRequest::new()
+                    .with_legacy_image_url(invalid)
+                    .validate(),
+                Err(AlibabaVideoRequestError::InvalidLegacyImageUrl)
+            );
+            assert_eq!(
+                AlibabaVideoRequest::new()
+                    .with_audio_url(invalid)
+                    .validate(),
+                Err(AlibabaVideoRequestError::InvalidAudioUrl)
+            );
+        }
+        assert_eq!(
+            AlibabaVideoRequest::new()
+                .with_audio_url("data:audio/wav;base64,YQ==")
+                .validate(),
+            Err(AlibabaVideoRequestError::InvalidAudioUrl)
+        );
+        for media in [
+            AlibabaVideoMedia::driving_audio("data:audio/wav;base64,YQ=="),
+            AlibabaVideoMedia::reference_video("data:video/mp4;base64,YQ=="),
+            AlibabaVideoMedia::first_frame("data:audio/wav;base64,YQ=="),
+        ] {
+            assert_eq!(
+                AlibabaVideoRequest::new().with_media(media).validate(),
+                Err(AlibabaVideoRequestError::InvalidMediaUrl { index: 0 })
+            );
+        }
     }
 
     #[test]

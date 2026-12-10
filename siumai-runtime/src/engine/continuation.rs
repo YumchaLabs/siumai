@@ -1,6 +1,6 @@
 //! Single-use approval state and decisions supplied by the host.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::time::Instant;
 
@@ -44,6 +44,7 @@ impl<T> ApprovalSuspension<T> {
                     engine,
                     step,
                     requests,
+                    step_emitted_text_bytes: 0,
                 }),
             },
         }
@@ -60,6 +61,10 @@ impl<T> ApprovalSuspension<T> {
     }
     pub fn into_continuation(self) -> ApprovalContinuation<T> {
         self.continuation
+    }
+
+    pub(crate) fn set_step_emitted_text_bytes(&mut self, bytes: usize) {
+        self.continuation.state.step_emitted_text_bytes = bytes;
     }
 }
 
@@ -92,6 +97,7 @@ struct SuspendedState<T> {
     engine: RunEngine<T>,
     step: Box<PendingStep>,
     requests: Vec<ApprovalRequest>,
+    step_emitted_text_bytes: usize,
 }
 
 impl<T> fmt::Debug for ApprovalContinuation<T> {
@@ -133,7 +139,7 @@ impl<T> ApprovalContinuation<T> {
     fn prepare_resume(
         self,
         decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
-    ) -> Result<(RunEngine<T>, Stage), Error> {
+    ) -> Result<(RunEngine<T>, Stage, usize), Error> {
         let mut by_id = BTreeMap::new();
         for (id, decision) in decisions {
             let id = id.as_ref();
@@ -159,13 +165,19 @@ impl<T> ApprovalContinuation<T> {
                 "one or more pending calls are missing an approval decision",
             ));
         }
-        let SuspendedState { engine, step, .. } = *self.state;
+        let SuspendedState {
+            engine,
+            step,
+            step_emitted_text_bytes,
+            ..
+        } = *self.state;
         Ok((
             engine,
             Stage::Resume {
                 step,
                 decisions: by_id,
             },
+            step_emitted_text_bytes,
         ))
     }
 }
@@ -175,7 +187,7 @@ impl<T: Send + 'static> ApprovalContinuation<T> {
         self,
         decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
     ) -> Result<RunOutcome<T>, Error> {
-        let (mut engine, stage) = self.prepare_resume(decisions)?;
+        let (mut engine, stage, _) = self.prepare_resume(decisions)?;
         engine.mode = RunMode::Generate;
         engine.drive(Ok(stage)).await
     }
@@ -184,9 +196,8 @@ impl<T: Send + 'static> ApprovalContinuation<T> {
         self,
         decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
     ) -> Result<RunStream<T>, Error> {
-        let (mut engine, stage) = self.prepare_resume(decisions)?;
-        let receiver = engine.open_events();
-        Ok(engine.into_stream(receiver, Ok(stage)))
+        let (engine, stage, step_emitted_text_bytes) = self.prepare_resume(decisions)?;
+        Ok(engine.into_stream(Ok(stage), VecDeque::new(), step_emitted_text_bytes))
     }
 }
 

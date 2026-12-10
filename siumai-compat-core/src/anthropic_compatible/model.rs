@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures_util::Stream;
 use http::header::ACCEPT;
 use http::{Method, StatusCode};
 use serde::Deserialize;
@@ -15,8 +16,7 @@ use siumai_protocol_anthropic::messages::{
     resolve_effective_reasoning,
 };
 use siumai_transport::{
-    RequestBody, RequestPlan, TransportByteStream, TransportLimits, TransportResponse,
-    TransportStreamResponse,
+    RequestBody, RequestPlan, TransportLimits, TransportResponse, TransportStreamResponse,
 };
 
 use crate::http::{
@@ -259,22 +259,26 @@ impl LanguageModel for AnthropicCompatibleLanguageModel {
     }
 }
 
-fn decode_sse_stream(
+fn decode_sse_stream<S, B>(
     cancellation: siumai_core::Cancellation,
-    body: TransportByteStream,
+    body: S,
     limits: TransportLimits,
     mut protocol: MessagesStreamDecoder,
     context: ErrorContext,
-) -> LanguageStream {
+) -> LanguageStream
+where
+    S: Stream<Item = Result<B, Error>> + Send + 'static,
+    B: AsRef<[u8]> + Send + 'static,
+{
     established_stream(cancellation, move |_| {
         async_stream::try_stream! {
-            let mut framing = SseFrames::new(body, &limits, "provider returned an invalid Anthropic Messages SSE stream");
+            let mut framing = SseFrames::new(Box::pin(body), &limits, "provider returned an invalid Anthropic Messages SSE stream");
             let with_context = |error: Error| error.with_context(context.clone());
+            let mut held_terminal = None;
             while let Some(frames) = framing.next_batch().await.map_err(with_context)? {
                 let mut pending_events = Vec::new();
-                let mut terminal_in_batch = false;
                 for frame in frames {
-                    if terminal_in_batch {
+                    if held_terminal.is_some() {
                         Err(Error::new(
                             ErrorKind::Protocol,
                             "Anthropic Messages stream emitted an SSE frame after terminal settlement",
@@ -294,19 +298,21 @@ fn decode_sse_stream(
                         )
                         .with_context(context.clone()))?;
                     }
-                    terminal_in_batch |= terminal_position.is_some();
                     for mut event in events {
                         contextualize_terminal_error(&mut event, &context);
-                        pending_events.push(event);
+                        if event.terminal().is_some() {
+                            held_terminal = Some(event);
+                        } else {
+                            pending_events.push(event);
+                        }
                     }
-                }
-                if terminal_in_batch {
-                    framing.finish().map_err(with_context)?;
                 }
                 for event in pending_events {
                     yield event;
                 }
-                if terminal_in_batch {
+                if !framing.has_pending_event() && let Some(event) = held_terminal.take() {
+                    framing.finish().map_err(with_context)?;
+                    yield event;
                     return;
                 }
             }
@@ -323,6 +329,57 @@ fn decode_sse_stream(
             }
         }
     })
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn terminal_drains_only_the_buffered_sse_tail() {
+    use futures_util::{StreamExt, stream};
+    use siumai_core::{
+        Cancellation, LanguageStreamEvent, ProviderId, ProviderScope, StreamTerminal,
+    };
+
+    const MESSAGE: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stream\",",
+        "\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fixture\",\"usage\":{\"input_tokens\":1}}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    for (suffix, continuation, succeeds) in [
+        ("", "", true),
+        (": keep-", "alive\n\n", true),
+        ("data: {\"type\":\"message_", "stop\"}\n\n", false),
+    ] {
+        let scope = ProviderScope::new(ProviderId::new("test-compatible").unwrap());
+        let decoder = MessagesStreamDecoder::new(scope, ModelId::new("fixture").unwrap());
+        let body = stream::iter([Ok(format!("{MESSAGE}{suffix}")), Ok(continuation.into())])
+            .chain(stream::pending());
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            decode_sse_stream(
+                Cancellation::new(),
+                body,
+                TransportLimits::default(),
+                decoder,
+                ErrorContext::default(),
+            )
+            .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("terminal settlement must not wait for HTTP EOF");
+        let terminals = events
+            .iter()
+            .filter_map(LanguageStreamEvent::terminal)
+            .collect::<Vec<_>>();
+        match terminals.as_slice() {
+            [StreamTerminal::Completed { .. }] if succeeds => {}
+            [StreamTerminal::Failed { error, .. }] if !succeeds => {
+                assert_eq!(error.kind(), ErrorKind::Protocol);
+                assert!(error.to_string().contains("after terminal settlement"));
+            }
+            other => panic!("unexpected terminals: {other:?}"),
+        }
+    }
 }
 
 fn option_error(source: ProviderOptionError) -> Error {

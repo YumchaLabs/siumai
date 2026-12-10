@@ -1,5 +1,6 @@
 //! Step preparation and ordered candidate selection.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -24,7 +25,7 @@ use super::{Halt, RepairDefaults, RunEngine, WaitResult, checked_deadline, wait_
 
 const MAX_FALLBACK_DEPTH: usize = 16;
 
-enum CandidateHalt {
+pub(super) enum CandidateHalt {
     Halt(Halt),
     RouteViolation(Error),
 }
@@ -35,6 +36,12 @@ impl From<CandidateHalt> for Halt {
             CandidateHalt::Halt(halt) => halt,
             CandidateHalt::RouteViolation(error) => error.into(),
         }
+    }
+}
+
+impl From<Halt> for CandidateHalt {
+    fn from(halt: Halt) -> Self {
+        Self::Halt(halt)
     }
 }
 
@@ -81,6 +88,10 @@ impl<T> RunEngine<T> {
             .filter(|plan| !plan.candidates().is_empty());
         let primary = first_leaf_candidate(model.as_ref());
         let step = self.prepare_step(index, overrides, primary)?;
+        let options = step.inherited_options.as_ref().unwrap_or(&self.options);
+        if plan.is_some() && (step.is_repair || options.tools_disabled()) {
+            validate_fallback_tool_suppression(model.as_ref(), 0, &mut HashSet::new())?;
+        }
         if let Some(repair) = &self.repair {
             self.events
                 .emit(RunEvent::RepairStarted {
@@ -114,7 +125,9 @@ impl<T> RunEngine<T> {
         } else {
             self.ensure_allowed_route(model.route_id())
                 .map_err(Halt::from)?;
-            self.attempt_candidate(&step, &model, 0, None, false).await
+            self.attempt_candidate(&step, &model, 0, None, false)
+                .await
+                .map_err(Halt::from)
         }
     }
 
@@ -220,7 +233,7 @@ impl<T> RunEngine<T> {
             .provider_options
             .unwrap_or_else(|| self.config.step_options.clone());
         let deadline = checked_deadline(Instant::now(), self.config.budget.timeouts().model_step())
-            .min(self.deadline);
+            .map_or(self.deadline, |deadline| deadline.min(self.deadline));
         Ok(PreparedStep {
             index,
             request,
@@ -282,7 +295,7 @@ impl<T> RunEngine<T> {
         attempt: usize,
         fallback_options: Option<(FallbackPlan<'_>, bool)>,
         record_all: bool,
-    ) -> Result<InFlightStep, Halt> {
+    ) -> Result<InFlightStep, CandidateHalt> {
         self.check_active()?;
         let mut transition = ModelTransitionRecord {
             step: step.index,
@@ -307,11 +320,11 @@ impl<T> RunEngine<T> {
                 transition.scope = error.scope();
                 transition.losses = error.losses().to_vec();
                 self.record_transition(transition).await;
-                return Err(
+                return Err(Halt::from(
                     Error::unsupported("history is incompatible with the selected model")
-                        .with_source(error)
-                        .into(),
-                );
+                        .with_source(error),
+                )
+                .into());
             }
         };
         transition.scope = scope;
@@ -329,12 +342,15 @@ impl<T> RunEngine<T> {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.record_transition(transition).await;
-                return Err(error.into());
+                return Err(Halt::from(error).into());
             }
         };
         if self.report.budget.model_steps() == step.index {
-            self.delegation.budget.charge_step()?;
-            self.report.budget.charge_model_step(&self.config.budget)?;
+            self.delegation.budget.charge_step().map_err(Halt::from)?;
+            self.report
+                .budget
+                .charge_model_step(&self.config.budget)
+                .map_err(Halt::from)?;
         }
         let repair_defaults = (wire.is_some()
             && !step.is_repair
@@ -357,6 +373,7 @@ impl<T> RunEngine<T> {
         transition.outcome = match &result {
             Ok(call) => {
                 (transition.target, transition.route) = call.execution_identity(candidate.as_ref());
+                self.ensure_allowed_route(transition.route.as_ref())?;
                 ModelTransitionOutcome::Applied
             }
             Err(halt) => ModelTransitionOutcome::Failed(halt.kind()),
@@ -381,16 +398,18 @@ impl<T> RunEngine<T> {
                 })
                 .await;
         }
-        result.map(|call| InFlightStep {
-            call,
-            wire,
-            transcript,
-            tools: step.tools.clone(),
-            index: step.index,
-            suppressed: step.suppressed,
-            is_repair: step.is_repair,
-            repair_defaults,
-        })
+        result
+            .map_err(CandidateHalt::from)
+            .map(|call| InFlightStep {
+                call,
+                wire,
+                transcript,
+                tools: step.tools.clone(),
+                index: step.index,
+                suppressed: step.suppressed,
+                is_repair: step.is_repair,
+                repair_defaults,
+            })
     }
 
     fn prepare_candidate(
@@ -437,7 +456,10 @@ impl<T> RunEngine<T> {
 }
 
 impl<T> RunEngine<T> {
-    fn ensure_allowed_route(&self, route: Option<&RouteId>) -> Result<(), CandidateHalt> {
+    pub(super) fn ensure_allowed_route(
+        &self,
+        route: Option<&RouteId>,
+    ) -> Result<(), CandidateHalt> {
         if let Some(allowed) = &self.config.allowed_route
             && route.is_some_and(|actual| actual != allowed)
         {
@@ -491,8 +513,8 @@ impl<T> RunEngine<T> {
                         record_all,
                     )
                     .await
-                    .map_err(CandidateHalt::Halt)
                 };
+                self.events.check_startup_budget()?;
                 let halt = match attempt_result {
                     Ok(prepared) => {
                         if plan.observer().is_some() {
@@ -563,5 +585,36 @@ impl<T> RunEngine<T> {
                 .into(),
             ))
         })
+    }
+}
+
+fn validate_fallback_tool_suppression(
+    model: &dyn LanguageModel,
+    depth: usize,
+    visited: &mut HashSet<(*const (), usize)>,
+) -> Result<(), Error> {
+    if !visited.insert((std::ptr::from_ref(model).cast::<()>(), depth)) {
+        return Ok(());
+    }
+    if let Some(plan) = model
+        .fallback_plan()
+        .filter(|plan| !plan.candidates().is_empty())
+    {
+        if depth >= MAX_FALLBACK_DEPTH {
+            return Err(Error::invalid_input(
+                "model fallback plan exceeds maximum nesting depth",
+            ));
+        }
+        if plan.candidates().len() > siumai_core::fallback::MAX_FALLBACK_CANDIDATES {
+            return Err(Error::invalid_input(
+                "model fallback plan exceeds the candidate limit",
+            ));
+        }
+        for candidate in plan.candidates() {
+            validate_fallback_tool_suppression(candidate.as_ref(), depth + 1, visited)?;
+        }
+        Ok(())
+    } else {
+        validate_tool_suppression(model, &CallOptions::default().with_tools_disabled(true))
     }
 }

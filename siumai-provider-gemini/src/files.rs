@@ -165,7 +165,7 @@ impl fmt::Debug for GeminiFile {
             .field("size_bytes", &self.size_bytes)
             .field("state", &self.state)
             .field("source", &self.source)
-            .field("uri", &self.uri)
+            .field("uri", &self.uri.as_ref().map(|_| "[REDACTED]"))
             .field("download_uri", &self.download_uri)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
@@ -750,5 +750,31 @@ mod tests {
         get.assert_async().await;
         list.assert_async().await;
         delete.assert_async().await;
+    }
+
+    #[test]
+    fn gemini_file_debug_redacts_uri() {
+        let file = GeminiFile {
+            name: GeminiFileName::new("files/abc-123").unwrap(),
+            display_name: None,
+            mime_type: Some("text/plain".to_string()),
+            size_bytes: Some(12),
+            state: GeminiFileState::Active,
+            source: GeminiFileSource::Uploaded,
+            uri: Some("https://gateway.example/files/abc?sig=uri-secret-canary".to_string()),
+            download_uri: Some(GeminiDownloadUri(
+                "https://gateway.example/download/abc?sig=download-secret-canary".to_string(),
+            )),
+            created_at: None,
+            updated_at: None,
+            expires_at: None,
+            sha256_base64: None,
+            video_duration: None,
+            processing_error: None,
+        };
+        let debug = format!("{file:?}");
+        assert!(!debug.contains("uri-secret-canary"));
+        assert!(!debug.contains("download-secret-canary"));
+        assert!(debug.contains("[REDACTED]"));
     }
 }

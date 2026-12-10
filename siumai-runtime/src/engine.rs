@@ -6,16 +6,16 @@ mod model_step;
 mod prepare;
 mod tool_dispatch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use siumai_core::{
-    CallOptions, Cancellation, ContentPart, Error, ErrorKind, GenerationConfig, LanguageModel,
-    LanguageRequest, LanguageResponse, LanguageTermination, Message, ModelDescriptor,
-    PartialLanguageOutput, ToolResult, Usage,
+    CallOptions, Cancellation, ContentPart, Error, ErrorKind, ExecutionOwner, GenerationConfig,
+    LanguageModel, LanguageRequest, LanguageResponse, LanguageTermination, Message,
+    ModelDescriptor, PartialLanguageOutput, ToolResult, Usage,
 };
 use tokio::sync::mpsc;
 
@@ -35,6 +35,7 @@ use self::model_step::InFlightStep;
 use self::tool_dispatch::{ToolDispatchContext, dispatch_tools};
 
 const EVENT_CAPACITY: usize = 64;
+const MAX_STARTUP_EVENTS: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) enum RunMode {
@@ -59,6 +60,7 @@ pub(crate) struct RunEngine<T> {
     report: RunReport,
     repair: Option<RepairStep>,
     events: Events,
+    local_call_ids: BTreeSet<String>,
 }
 
 impl<T> RunEngine<T> {
@@ -92,6 +94,7 @@ impl<T> RunEngine<T> {
             messages: std::mem::take(&mut request.messages),
             ..RunReport::default()
         };
+        let local_call_ids = local_history_ids(&report.messages).collect();
         Ok(Self {
             config,
             output,
@@ -109,6 +112,7 @@ impl<T> RunEngine<T> {
             report,
             repair: None,
             events: Events::default(),
+            local_call_ids,
         })
     }
 
@@ -130,6 +134,7 @@ impl<T> RunEngine<T> {
     }
 
     fn check_active(&self) -> Result<(), Halt> {
+        self.events.check_startup_budget()?;
         if self.cancellation.is_cancelled() {
             return Err(Halt::cancelled());
         }
@@ -164,7 +169,7 @@ impl<T> RunEngine<T> {
         if let Some(hook) = &self.config.callbacks.step_finish {
             hook(&record);
         }
-        if self.events.0.is_some() {
+        if let Events::Live(_) = &self.events {
             self.events
                 .emit(RunEvent::StepFinished {
                     record: Box::new(record.clone()),
@@ -300,34 +305,40 @@ impl<T: Send + 'static> RunEngine<T> {
     }
 
     pub(crate) async fn stream(mut self) -> Result<RunStream<T>, Error> {
-        let receiver = self.open_events();
+        let startup = Arc::new(Mutex::new(StartupEvents::default()));
+        self.events = Events::Startup(Arc::clone(&startup));
         let initial = self
             .start()
             .await
             .map(|flight| Stage::Model(Box::new(flight)));
+        let initial = self.events.check_startup_budget().and(initial);
         if let Err(Halt::Failed(error)) = initial {
             self.notify_finish(RunStatus::Failed, "", None, Some(&error));
             return Err(error);
         }
-        Ok(self.into_stream(receiver, initial))
-    }
-
-    fn open_events(&mut self) -> mpsc::Receiver<RunEvent> {
-        let (sender, receiver) = mpsc::channel(EVENT_CAPACITY);
-        self.events = Events(Some(sender), false);
-        receiver
+        let buffered = std::mem::take(&mut startup.lock().expect("startup event lock").queue);
+        Ok(self.into_stream(initial, buffered, 0))
     }
 
     fn into_stream(
         mut self,
-        receiver: mpsc::Receiver<RunEvent>,
         initial: Result<Stage, Halt>,
+        buffered: VecDeque<RunEvent>,
+        step_emitted_text_bytes: usize,
     ) -> RunStream<T> {
+        let (sender, receiver) = mpsc::channel(EVENT_CAPACITY);
         self.mode = RunMode::Stream;
-        self.events.1 = true;
+        self.events = Events::Live(sender);
         let mode = self.output.mode();
         let cancellation = self.cancellation.clone();
-        RunStream::new(Box::pin(self.drive(initial)), receiver, cancellation, mode)
+        RunStream::new(
+            Box::pin(self.drive(initial)),
+            receiver,
+            cancellation,
+            mode,
+            buffered,
+            step_emitted_text_bytes,
+        )
     }
 
     async fn drive(mut self, initial: Result<Stage, Halt>) -> Result<RunOutcome<T>, Error> {
@@ -560,14 +571,56 @@ fn has_local_calls(response: &LanguageResponse) -> bool {
     local_call_count(response) > 0
 }
 
+fn local_history_ids(messages: &[Message]) -> impl Iterator<Item = String> + '_ {
+    messages
+        .iter()
+        .flat_map(Message::content)
+        .filter_map(|part| match part.content() {
+            ContentPart::ToolCall(call) if call.owner() == &ExecutionOwner::Local => {
+                Some(call.id().to_owned())
+            }
+            _ => None,
+        })
+}
+
 #[derive(Clone, Default)]
-struct Events(Option<mpsc::Sender<RunEvent>>, bool);
+enum Events {
+    #[default]
+    Disabled,
+    Startup(Arc<Mutex<StartupEvents>>),
+    Live(mpsc::Sender<RunEvent>),
+}
+
+#[derive(Default)]
+struct StartupEvents {
+    queue: VecDeque<RunEvent>,
+    overflowed: bool,
+}
 
 impl Events {
+    fn check_startup_budget(&self) -> Result<(), Halt> {
+        if matches!(self, Self::Startup(startup) if startup.lock().expect("startup event lock").overflowed)
+        {
+            return Err(
+                Error::new(ErrorKind::LimitExceeded, "run startup event limit exceeded").into(),
+            );
+        }
+        Ok(())
+    }
+
     async fn emit(&self, event: RunEvent) {
-        if let Some(sender) = &self.0 {
-            let _ = sender.send(event).await;
-            if self.1 {
+        match self {
+            Self::Disabled => {}
+            Self::Startup(startup) => {
+                let mut startup = startup.lock().expect("startup event lock");
+                if startup.queue.len() < MAX_STARTUP_EVENTS {
+                    startup.queue.push_back(event);
+                } else {
+                    startup.overflowed = true;
+                }
+            }
+            Self::Live(sender) => {
+                let _ = sender.send(event).await;
                 // Yield once so the pull-driven consumer can act on lifecycle events
                 // before the next operation begins. The stream also drains tool progress.
                 let mut yielded = false;
@@ -606,6 +659,10 @@ impl Halt {
     fn indeterminate(effect: IndeterminateEffect) -> Self {
         let source = std::io::Error::other("tool dispatch checkpoint unavailable");
         effect.into_tool_error(source).into()
+    }
+
+    fn is_indeterminate(&self) -> bool {
+        matches!(self, Self::Failed(error) if IndeterminateEffect::from_dispatch_error(error).is_some())
     }
 
     fn kind(&self) -> ErrorKind {
@@ -658,18 +715,18 @@ async fn wait_for<T>(
     }
 }
 
-fn checked_deadline(now: Instant, duration: Duration) -> Instant {
-    now.checked_add(duration).unwrap_or(now)
+fn checked_deadline(now: Instant, duration: Duration) -> Option<Instant> {
+    now.checked_add(duration)
 }
 
 fn classify_deadline(
     total: Instant,
-    local: Instant,
+    local: Option<Instant>,
     kind: RunTimeoutKind,
 ) -> (Instant, RunTimeoutKind) {
-    if total <= local {
-        (total, RunTimeoutKind::Total)
-    } else {
+    if let Some(local) = local.filter(|local| *local < total) {
         (local, kind)
+    } else {
+        (total, RunTimeoutKind::Total)
     }
 }

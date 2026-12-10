@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use siumai_core::{
@@ -214,7 +215,7 @@ impl ServerGateway {
         if trust.route() != &route.route {
             return Err(ServerGatewayError::TrustRouteMismatch);
         }
-        if !model_matches_route(self.model.as_ref(), &route.route, 0) {
+        if !model_matches_route(self.model.as_ref(), &route.route) {
             return Err(ServerGatewayError::ModelRouteMismatch);
         }
 
@@ -234,22 +235,37 @@ impl ServerGateway {
 
 const MAX_GATEWAY_FALLBACK_DEPTH: usize = 16;
 
-fn model_matches_route(model: &dyn LanguageModel, route: &RouteId, depth: usize) -> bool {
-    if model
-        .route_id()
-        .is_some_and(|model_route| model_route != route)
-    {
-        return false;
+fn model_matches_route(model: &(dyn LanguageModel + 'static), route: &RouteId) -> bool {
+    fn visit(
+        model: &(dyn LanguageModel + 'static),
+        route: &RouteId,
+        depth: usize,
+        matched: &mut HashSet<(*const dyn LanguageModel, usize)>,
+    ) -> bool {
+        let key = (std::ptr::from_ref(model), depth);
+        if matched.contains(&key) {
+            return true;
+        }
+        if model
+            .route_id()
+            .is_some_and(|model_route| model_route != route)
+        {
+            return false;
+        }
+        if let Some(plan) = model.fallback_plan()
+            && (depth >= MAX_GATEWAY_FALLBACK_DEPTH
+                || !plan
+                    .candidates()
+                    .iter()
+                    .all(|candidate| visit(candidate.as_ref(), route, depth + 1, matched)))
+        {
+            return false;
+        }
+        matched.insert(key);
+        true
     }
-    let Some(plan) = model.fallback_plan() else {
-        return true;
-    };
-    if depth >= MAX_GATEWAY_FALLBACK_DEPTH {
-        return false;
-    }
-    plan.candidates()
-        .iter()
-        .all(|candidate| model_matches_route(candidate.as_ref(), route, depth + 1))
+
+    visit(model, route, 0, &mut HashSet::new())
 }
 
 fn resolve_options(options: CallOptions) -> Result<CallOptions, ServerGatewayError> {
@@ -262,14 +278,15 @@ fn resolve_options(options: CallOptions) -> Result<CallOptions, ServerGatewayErr
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
     use siumai_core::stream::established_stream;
     use siumai_core::{
-        ContentPart, LanguageCompletionReason, LanguageStream, LanguageStreamEvent, Message,
-        MessageRole, Model, ModelDescriptor, ModelFamily, ModelId, ProviderId, StreamTerminal,
-        Usage,
+        ContentPart, FallbackPlan, FallbackPolicy, LanguageCompletionReason, LanguageStream,
+        LanguageStreamEvent, Message, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId,
+        ProviderId, StreamTerminal, Usage,
     };
     use siumai_runtime::approval::TrustIdentity;
     use siumai_runtime::tool::{ApprovalDecision, ApprovalDecisionError};
@@ -626,5 +643,91 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(error, ServerGatewayError::ModelRouteMismatch));
         }
+    }
+
+    struct RouteGraphModel {
+        model: RoutedGatewayModel,
+        candidates: Vec<Arc<dyn LanguageModel>>,
+        policy: FallbackPolicy,
+        checks: Arc<AtomicUsize>,
+    }
+
+    impl Model for RouteGraphModel {
+        fn descriptor(&self) -> &ModelDescriptor {
+            self.model.descriptor()
+        }
+
+        fn route_id(&self) -> Option<&RouteId> {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            self.model.route_id()
+        }
+    }
+
+    #[async_trait]
+    impl LanguageModel for RouteGraphModel {
+        async fn generate(
+            &self,
+            request: LanguageRequest,
+            options: CallOptions,
+        ) -> Result<LanguageResponse, Error> {
+            self.model.generate(request, options).await
+        }
+
+        async fn stream(
+            &self,
+            request: LanguageRequest,
+            options: CallOptions,
+        ) -> Result<LanguageStream, Error> {
+            self.model.stream(request, options).await
+        }
+
+        fn fallback_plan(&self) -> Option<FallbackPlan<'_>> {
+            (!self.candidates.is_empty())
+                .then(|| FallbackPlan::new(&self.candidates, &self.policy, None))
+        }
+    }
+
+    fn route_graph_node(
+        route: &RouteId,
+        checks: &Arc<AtomicUsize>,
+        candidates: Vec<Arc<dyn LanguageModel>>,
+    ) -> Arc<dyn LanguageModel> {
+        Arc::new(RouteGraphModel {
+            model: RoutedGatewayModel {
+                descriptor: NeverCalledModel::new().descriptor,
+                route: route.clone(),
+            },
+            candidates,
+            policy: FallbackPolicy::default(),
+            checks: Arc::clone(checks),
+        })
+    }
+
+    #[test]
+    fn shared_fallback_dag_checks_each_node_once_at_the_same_depth() {
+        let route = RouteId::new("tools").unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let mut root = route_graph_node(&route, &checks, Vec::new());
+        for _ in 0..8 {
+            root = route_graph_node(&route, &checks, vec![root; 4]);
+        }
+        assert!(model_matches_route(root.as_ref(), &route));
+        assert_eq!(checks.load(Ordering::Relaxed), 9);
+    }
+
+    #[test]
+    fn shared_fallback_checked_shallow_is_still_rejected_at_depth_limit() {
+        let route = RouteId::new("tools").unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let leaf = route_graph_node(&route, &checks, Vec::new());
+        let shared = route_graph_node(&route, &checks, vec![leaf]);
+        let mut deep = Arc::clone(&shared);
+        for _ in 0..MAX_GATEWAY_FALLBACK_DEPTH - 1 {
+            deep = route_graph_node(&route, &checks, vec![deep]);
+        }
+        assert!(model_matches_route(deep.as_ref(), &route));
+
+        let root = route_graph_node(&route, &checks, vec![shared, deep]);
+        assert!(!model_matches_route(root.as_ref(), &route));
     }
 }

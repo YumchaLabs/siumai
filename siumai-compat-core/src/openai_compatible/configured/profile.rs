@@ -4,7 +4,7 @@ use std::sync::Arc;
 use siumai_core::{
     ApiModeId, ApiStability, GenericSupportClaim, ModelFamily, ModelId, PlatformId, ProfileId,
     ProtocolId, ProviderId, ProviderProfile, ProviderScope, ReplayDomain, ReplayDomainId,
-    SupportScope,
+    StructuredOutputSchemaRules, SupportScope,
 };
 use siumai_protocol_openai::chat_completions::{
     API_MODE_ID as CHAT_API_MODE_ID, ChatCompletionsDialect, PROTOCOL_ID as CHAT_PROTOCOL_ID,
@@ -80,6 +80,7 @@ pub struct OpenAiCompatibleProfile {
     recommended_mode: OpenAiCompatibleApiMode,
     recommended_scope: Arc<ProviderScope>,
     tool_suppression_error: fn(&ModelId) -> Option<&'static str>,
+    pub(crate) structured_output_schema_rules: StructuredOutputSchemaRules,
 }
 
 impl OpenAiCompatibleProfile {
@@ -368,6 +369,7 @@ impl OpenAiCompatibleProfile {
             recommended_mode,
             recommended_scope,
             tool_suppression_error: UNVERIFIED_SUPPRESSION,
+            structured_output_schema_rules: StructuredOutputSchemaRules::generic(),
         })
     }
 
@@ -421,6 +423,17 @@ impl OpenAiCompatibleProfile {
         if let Some(responses) = &mut self.responses {
             responses.wire_dialect = wire_dialect;
         }
+        self
+    }
+
+    /// Declare the structured-output schema rules shared by this profile's language modes.
+    ///
+    /// Profiles default to generic JSON Schema, independent of their provider identifier.
+    pub fn with_structured_output_schema_rules(
+        mut self,
+        rules: StructuredOutputSchemaRules,
+    ) -> Self {
+        self.structured_output_schema_rules = rules;
         self
     }
 

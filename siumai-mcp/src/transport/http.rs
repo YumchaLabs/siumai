@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
@@ -28,7 +29,7 @@ use sse_stream::Sse;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::McpSensitiveDetails;
-use crate::limits::fits_json;
+use crate::limits::{McpLimits, fits_json};
 use crate::session::DispatchState;
 
 const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
@@ -199,6 +200,7 @@ pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     network_endpoint: Option<ProxyEndpoint>,
     max_message_bytes: usize,
+    close_timeout: Duration,
     lifetime: CancellationToken,
     origin_headers: HeaderMap,
 }
@@ -276,6 +278,7 @@ impl BoundedHttpClient {
             client,
             network_endpoint,
             max_message_bytes,
+            close_timeout: McpLimits::default().close_timeout(),
             lifetime: CancellationToken::new(),
             origin_headers: HeaderMap::new(),
         })
@@ -610,24 +613,30 @@ impl BoundedHttpClient {
             None,
             custom_headers,
         );
-        let response = self
-            .send(request)
-            .await
-            .map_err(StreamableHttpError::Client)?;
-        if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
-            return Ok(());
-        }
-        if let Some(error) = authentication_error(&response)? {
-            return Err(error);
-        }
-        if response.status().is_success() {
-            return Ok(());
-        }
-        Err(StreamableHttpError::Client(
-            self.status_error(uri, response)
+        // DELETE runs during session teardown when `self.lifetime` is already cancelled, so it
+        // uses its own bounded cleanup deadline across both send and any error-body read.
+        tokio::time::timeout(self.close_timeout, async {
+            let response = self
+                .send(request)
                 .await
-                .map_err(StreamableHttpError::Client)?,
-        ))
+                .map_err(StreamableHttpError::Client)?;
+            if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+                return Ok(());
+            }
+            if let Some(error) = authentication_error(&response)? {
+                return Err(error);
+            }
+            if response.status().is_success() {
+                return Ok(());
+            }
+            Err(StreamableHttpError::Client(
+                self.status_error(uri, response)
+                    .await
+                    .map_err(StreamableHttpError::Client)?,
+            ))
+        })
+        .await
+        .map_err(|_| StreamableHttpError::Client(McpHttpClientError::Interrupted))?
     }
 
     async fn get_bounded(
@@ -663,11 +672,13 @@ impl BoundedHttpClient {
             return Err(error);
         }
         if !response.status().is_success() {
-            return Err(StreamableHttpError::Client(
-                self.status_error(uri, response)
-                    .await
-                    .map_err(StreamableHttpError::Client)?,
-            ));
+            let status_error = tokio::select! {
+                biased;
+                () = self.lifetime.cancelled() => Err(McpHttpClientError::Interrupted),
+                result = self.status_error(uri, response) => result,
+            }
+            .map_err(StreamableHttpError::Client)?;
+            return Err(StreamableHttpError::Client(status_error));
         }
         let content_type = content_type(&response);
         if !content_type.as_deref().is_some_and(is_sse_content_type) {
@@ -792,12 +803,14 @@ fn to_sse(event: SseEvent) -> Sse {
 pub(crate) fn http_transport(
     uri: &str,
     max_message_bytes: usize,
+    close_timeout: Duration,
     route: &HttpTransportRoute,
     origin_headers: HeaderMap,
     lifetime: CancellationToken,
 ) -> Result<StreamableHttpClientTransport<BoundedHttpClient>, McpHttpClientError> {
     let config = http_transport_config(uri, max_message_bytes);
     let mut client = BoundedHttpClient::with_route(max_message_bytes, route)?;
+    client.close_timeout = close_timeout;
     client.lifetime = lifetime.clone();
     client.origin_headers = origin_headers;
     Ok(StreamableHttpClientTransport::spawn_with_ct(
@@ -1888,5 +1901,72 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_uses_close_timeout_and_get_error_body_respects_cancellation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = Arc::<str>::from(format!("http://{addr}/mcp"));
+
+        let server = tokio::spawn(async move {
+            // Connection 1: slow DELETE (never responds until dropped)
+            let (mut stream1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream1.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut client = BoundedHttpClient::new(4096).unwrap();
+        client.close_timeout = Duration::from_millis(80);
+        // Even with lifetime already cancelled (as during session teardown), DELETE must run
+        // under its independent close_timeout and fail promptly instead of hanging.
+        client.lifetime.cancel();
+        let started = std::time::Instant::now();
+        let error = client
+            .delete_bounded(url.clone(), Arc::from("sess-1"), None, HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StreamableHttpError::Client(McpHttpClientError::Interrupted)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server.abort();
+
+        // Connection 2: GET returns 500 headers immediately, then stalls error body; cancelling
+        // lifetime must abort the stalled error-body read promptly.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let url2 = Arc::<str>::from(format!("http://{addr2}/mcp"));
+        let server2 = tokio::spawn(async move {
+            let (mut stream2, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream2.read(&mut buf).await;
+            stream2
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\npart")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client2 = BoundedHttpClient::new(4096).unwrap();
+        let cancel_handle = client2.lifetime.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_handle.cancel();
+        });
+        let started = std::time::Instant::now();
+        let error = client2
+            .get_bounded(url2, None, None, None, HashMap::new(), 4096)
+            .await
+            .err()
+            .expect("cancelled GET error-body read must return an error");
+        assert!(matches!(
+            error,
+            StreamableHttpError::Client(McpHttpClientError::Interrupted)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server2.abort();
     }
 }

@@ -595,6 +595,8 @@ pub struct CallOptions {
     retry: RetryIntent,
     selected_route_context: Option<RouteId>,
     tools_disabled: bool,
+    pub(crate) simulated_stream: bool,
+    pub(crate) strip_mismatched_fallback_options: bool,
     exact_provider_options: Vec<ExactProviderOptionEntry>,
 }
 

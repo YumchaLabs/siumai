@@ -15,6 +15,7 @@ pub mod anthropic_compatible {
 pub mod aws_bedrock;
 #[cfg(feature = "azure-openai")]
 pub mod azure_openai {
+    pub use siumai_providers_compat::OpenAiCompatibleApiMode;
     pub use siumai_providers_compat::presets::PresetConfigError;
     pub use siumai_providers_compat::presets::azure_openai::*;
 

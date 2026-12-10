@@ -7,14 +7,14 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use siumai_core::{
-    ContentPart, Error, LanguageCompletionReason, LanguageInput, LanguageModel,
+    ContentPart, Error, ExecutionOwner, LanguageCompletionReason, LanguageInput, LanguageModel,
     LanguageTermination, ToolOutcome,
 };
 
 use crate::sdk::{RunConfig, run_config_methods};
 use crate::tool::{EffectCertainty, ToolArgumentError, ToolExecutionError};
 use crate::{
-    GenerateTextCall, IndeterminateEffect, ModelSource, Output, RunOutcome, RunResult,
+    GenerateTextCall, IndeterminateEffect, ModelSource, Output, RunOutcome, RunResult, StepRecord,
     StreamTextCall, Tool, ToolContext, ToolOutput, schema_for,
 };
 
@@ -208,10 +208,9 @@ fn delegation_completed<T>(result: &RunResult<T>) -> bool {
                 ContentPart::ToolResult(result) => {
                     matches!(result.outcome, ToolOutcome::Success { .. })
                 }
-                ContentPart::ToolCall(call) => step
-                    .tool_results()
-                    .iter()
-                    .any(|result| result.call_id == call.id()),
+                ContentPart::ToolCall(call) => {
+                    delegated_tool_completed(step, call.owner(), call.id(), call.name())
+                }
                 ContentPart::ProviderOpaque(item) => {
                     crate::history::classify_opaque_loss(item).1
                         != crate::ProjectionSeverity::Blocking
@@ -219,4 +218,88 @@ fn delegation_completed<T>(result: &RunResult<T>) -> bool {
                 _ => true,
             })
     })
+}
+
+fn delegated_tool_completed(
+    step: &StepRecord,
+    owner: &ExecutionOwner,
+    id: &str,
+    name: &str,
+) -> bool {
+    let matches_call = |result: &siumai_core::ToolResult| {
+        result.call_id == id
+            && result.name == name
+            && matches!(result.outcome, ToolOutcome::Success { .. })
+    };
+    match owner {
+        ExecutionOwner::Local => step.tool_results().iter().any(matches_call),
+        ExecutionOwner::Provider { .. } => step
+            .response()
+            .content()
+            .iter()
+            .any(|part| matches!(part, ContentPart::ToolResult(result) if matches_call(result))),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use siumai_core::{LanguageResponse, ProviderId, ToolResult, Usage};
+
+    use super::*;
+
+    #[test]
+    fn delegation_matches_provider_results_in_the_response_not_local_results() {
+        let step = StepRecord::new(
+            1,
+            LanguageResponse::completed(
+                vec![ContentPart::ToolResult(ToolResult {
+                    call_id: "remote-id".into(),
+                    name: "search".into(),
+                    outcome: ToolOutcome::Success { value: json!(42) },
+                })],
+                LanguageCompletionReason::Stop,
+                Usage::default(),
+            )
+            .unwrap(),
+            vec![ToolResult {
+                call_id: "local-id".into(),
+                name: "lookup".into(),
+                outcome: ToolOutcome::Success { value: json!(42) },
+            }],
+            Usage::default(),
+            false,
+        );
+        let provider = ExecutionOwner::Provider {
+            provider: ProviderId::new("test").unwrap(),
+        };
+        assert!(delegated_tool_completed(
+            &step,
+            &provider,
+            "remote-id",
+            "search"
+        ));
+        assert!(!delegated_tool_completed(
+            &step,
+            &provider,
+            "remote-id",
+            "lookup"
+        ));
+        assert!(!delegated_tool_completed(
+            &step, &provider, "local-id", "lookup"
+        ));
+        assert!(delegated_tool_completed(
+            &step,
+            &ExecutionOwner::Local,
+            "local-id",
+            "lookup"
+        ));
+        assert!(!delegated_tool_completed(
+            &step,
+            &ExecutionOwner::Local,
+            "remote-id",
+            "search"
+        ));
+    }
 }

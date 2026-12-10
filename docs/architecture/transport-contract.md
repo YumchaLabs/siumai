@@ -312,12 +312,13 @@ sensitive access and are captured only within fixed limits.
 MCP applies the same ownership rules at its integration boundary. Streamable HTTP defaults to
 `SystemProxy` and delegates ambient proxy selection to reqwest. The host can select `Direct` to
 ignore ambient proxies, or configure one explicit trusted CONNECT proxy with
-`McpClientConfig::with_http_transport_route(...)`. MCP owns its HTTPS endpoint policy, origin
+`McpHttpConfig::with_route(...)`. MCP owns its HTTPS endpoint policy, origin
 bearer authentication, message limits, session lifecycle, and never-replay behavior. POST,
 GET/SSE, and DELETE/session-close requests all use the selected route. Proxy Basic authentication
 is sent during CONNECT and MCP-origin authentication is sent inside the tunnel. Rotating proxy
-credentials requires rebuilding the configured MCP client. Configure these routes and limits
-through `McpClientConfig`. Provider transport settings and credentials apply to provider requests.
+credentials requires opening a new `McpSession` with updated `McpHttpConfig`. Configure HTTP
+routes and limits through `McpHttpConfig`. Provider transport settings and credentials apply
+only to provider requests.
 
 Streamable HTTP disables automatic redirects, client retries, and rmcp session reinitialization.
 JSON responses and error bodies are byte-bounded before decoding.

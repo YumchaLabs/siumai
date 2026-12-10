@@ -15,7 +15,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use siumai_core::{
     CallOptions, ImageEditInput, MediaData, Model, ModelFamily, ModelId, ProviderRegistration,
-    VideoJobId, VideoJobState, VideoModel, VideoModelProvider, VideoPollOptions, VideoRequest,
+    VideoJobId, VideoJobState, VideoJobStatus, VideoModel, VideoModelProvider, VideoPollOptions,
+    VideoRequest,
 };
 #[cfg(any(feature = "minimax", feature = "volcengine", feature = "xai"))]
 use siumai_core::{ReplayDomain, ReplayDomainId};
@@ -97,7 +98,7 @@ async fn mock_status(server: &MockServer, route: &str, states: [Value; 3], failu
         .await;
 }
 
-async fn assert_lifecycle(model: Arc<dyn VideoModel>, request: VideoRequest) {
+async fn assert_lifecycle(model: Arc<dyn VideoModel>, request: VideoRequest) -> VideoJobStatus {
     let submitted = model
         .submit_video(request, CallOptions::default())
         .await
@@ -110,6 +111,7 @@ async fn assert_lifecycle(model: Arc<dyn VideoModel>, request: VideoRequest) {
         .unwrap();
     assert_eq!(queued.state, VideoJobState::Queued);
     assert!(queued.videos.is_empty());
+    assert!(queued.usage.provider.is_empty());
     let completed = wait_for_video(
         model.as_ref(),
         &submitted.id,
@@ -149,6 +151,7 @@ async fn assert_lifecycle(model: Arc<dyn VideoModel>, request: VideoRequest) {
             .unwrap()
             .contains(PRIVATE_ERROR)
     );
+    completed
 }
 
 #[cfg(feature = "alibaba")]
@@ -169,15 +172,19 @@ async fn alibaba_portable_video_uses_the_native_wan_task_and_video_only_registra
         "parameters": {"ratio":"16:9", "duration":5, "resolution":"720P"}
     }), json!({"output":{"task_id":JOB, "task_status":"PENDING"}})).await;
     mock_status(&server, "/api/v1/tasks", [
-        json!({"output":{"task_id":JOB, "task_status":"PENDING"}}),
+        json!({"output":{"task_id":JOB, "task_status":"PENDING"}, "usage":{}}),
         json!({"output":{"task_id":JOB, "task_status":"RUNNING"}}),
-        json!({"output":{"task_id":JOB, "task_status":"SUCCEEDED", "video_url":VIDEO_URL}, "usage":{"output_video_duration":5.0}}),
+        json!({"output":{"task_id":JOB, "task_status":"SUCCEEDED", "video_url":VIDEO_URL}, "usage":{"output_video_duration":5.0, "duration":6.5, "SR":720.0}}),
     ], json!({"output":{"task_id":FAILED_JOB, "task_status":"FAILED", "code":"InvalidInput", "message":PRIVATE_ERROR}})).await;
-    assert_lifecycle(
+    let completed = assert_lifecycle(
         model,
         request(ImageEditInput::from_url("image/png", IMAGE_URL).unwrap()),
     )
     .await;
+    assert_eq!(completed.usage.provider["duration"], json!(6.5));
+    assert_eq!(completed.usage.provider["SR"], json!(720.0));
+    assert_eq!(completed.usage.provider.len(), 2);
+    assert!(completed.usage.total_tokens.is_unknown());
 }
 
 #[cfg(feature = "volcengine")]
@@ -284,13 +291,19 @@ async fn minimax_portable_video_projects_h3_reference_input_and_queries_v2() {
         "ratio":"16:9", "duration":5, "resolution":"768P"
     }), json!({"task_id":JOB})).await;
     mock_status(&server, "/v2/query/video_generation", [
-        json!({"task":{"id":JOB, "status":"queued"}}),
+        json!({"task":{"id":JOB, "status":"queued", "usage":{}}}),
         json!({"task":{"id":JOB, "status":"running"}}),
-        json!({"task":{"id":JOB, "status":"succeeded", "content":{"url":VIDEO_URL}, "duration":5}}),
+        json!({"task":{"id":JOB, "status":"succeeded", "content":{"url":VIDEO_URL}, "duration":5,
+            "usage":{"output_seconds":0, "completion_tokens":42}}}),
     ], json!({"task":{"id":FAILED_JOB, "status":"failed", "error":{"message":PRIVATE_ERROR}}})).await;
-    assert_lifecycle(
+    let completed = assert_lifecycle(
         model,
         request(ImageEditInput::from_bytes("image/png", b"ref".as_slice()).unwrap()),
     )
     .await;
+    assert_eq!(completed.usage.provider["output_seconds"], json!(0));
+    assert_eq!(completed.usage.provider.len(), 1);
+    assert_eq!(completed.usage.output_tokens_opt(), Some(42));
+    assert!(completed.usage.input_tokens.is_unknown());
+    assert!(completed.usage.total_tokens.is_unknown());
 }

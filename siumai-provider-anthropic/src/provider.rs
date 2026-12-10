@@ -50,6 +50,7 @@ pub struct AnthropicProvider {
     language: AnthropicCompatibleProvider,
     native: Arc<NativeRuntime>,
     support_manifest: Arc<ProviderSupportManifest>,
+    default_automatic_cache: bool,
 }
 
 impl AnthropicProvider {
@@ -74,7 +75,10 @@ impl AnthropicProvider {
     ) -> Result<AnthropicLanguageModel, ModelLookupError> {
         self.language
             .language(model)
-            .map(|inner| AnthropicLanguageModel { inner })
+            .map(|inner| AnthropicLanguageModel {
+                inner,
+                default_automatic_cache: self.default_automatic_cache,
+            })
     }
 
     pub fn registration(&self) -> ProviderRegistration {
@@ -119,7 +123,10 @@ impl LanguageModelProvider for AnthropicProvider {
     fn language_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         self.language
             .language_model(model)
-            .map(|inner| AnthropicLanguageModel { inner })
+            .map(|inner| AnthropicLanguageModel {
+                inner,
+                default_automatic_cache: self.default_automatic_cache,
+            })
     }
 }
 
@@ -322,6 +329,7 @@ impl AnthropicProviderBuilder {
             .with_auth(auth)
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
+        let default_automatic_cache = self.defaults.automatic_cache_ttl().is_some();
         let language =
             AnthropicCompatibleProvider::builder_with_transport(profile, transport.clone())
                 .with_provider_instance(instance_id)
@@ -338,6 +346,7 @@ impl AnthropicProviderBuilder {
             language,
             native,
             support_manifest,
+            default_automatic_cache,
         })
     }
 }
@@ -346,6 +355,7 @@ impl AnthropicProviderBuilder {
 #[derive(Clone)]
 pub struct AnthropicLanguageModel {
     inner: AnthropicCompatibleLanguageModel,
+    default_automatic_cache: bool,
 }
 
 impl AnthropicLanguageModel {
@@ -376,7 +386,10 @@ impl AnthropicLanguageModel {
                 "Anthropic cache prewarming accepts one explicit provider-option layer",
             ));
         }
-        if options.automatic_cache_ttl().is_none() && !has_explicit_cache_marker(&request)? {
+        if options.automatic_cache_ttl().is_none()
+            && !self.default_automatic_cache
+            && !has_explicit_cache_marker(&request)?
+        {
             return Err(Error::new(
                 siumai_core::ErrorKind::InvalidInput,
                 "Anthropic cache prewarming requires automatic caching or an explicit cache annotation",

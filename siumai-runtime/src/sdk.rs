@@ -296,6 +296,7 @@ pub(crate) struct RunConfig {
     pub(crate) prepare_step: Option<PrepareStepFn>,
     pub(crate) callbacks: Callbacks,
     config_error: Option<Arc<Error>>,
+    call_options_error: Option<Arc<Error>>,
 }
 
 impl Default for RunConfig {
@@ -320,13 +321,18 @@ impl Default for RunConfig {
             prepare_step: None,
             callbacks: Callbacks::default(),
             config_error: None,
+            call_options_error: None,
         }
     }
 }
 
 impl RunConfig {
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if let Some(error) = &self.config_error {
+        if let Some(error) = self
+            .config_error
+            .as_ref()
+            .or(self.call_options_error.as_ref())
+        {
             return Err(crate::run::snapshot_error(error.clone()));
         }
         if self.budget.max_steps() == 0 {
@@ -363,6 +369,21 @@ impl RunConfig {
             Err(error) => {
                 self.config_error.get_or_insert_with(|| Arc::new(error));
                 None
+            }
+        }
+    }
+
+    pub(crate) fn replace_call_options(&mut self, options: CallOptions) {
+        self.call_options = options;
+        self.call_options_error = None;
+    }
+
+    pub(crate) fn set_timeout(&mut self, timeout: std::time::Duration) {
+        match self.call_options.clone().with_timeout(timeout) {
+            Ok(options) => self.call_options = options,
+            Err(error) => {
+                self.call_options_error
+                    .get_or_insert_with(|| Arc::new(Error::from(error)));
             }
         }
     }
@@ -546,19 +567,11 @@ macro_rules! run_config_methods {
             self
         }
         pub fn call_options(mut self, options: siumai_core::CallOptions) -> Self {
-            self.config.call_options = options;
+            self.config.replace_call_options(options);
             self
         }
         pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
-            let options = self
-                .config
-                .call_options
-                .clone()
-                .with_timeout(timeout)
-                .map_err(siumai_core::Error::from);
-            if let Some(options) = self.config.record(options) {
-                self.config.call_options = options;
-            }
+            self.config.set_timeout(timeout);
             self
         }
         pub fn cancellation(mut self, cancellation: siumai_core::Cancellation) -> Self {

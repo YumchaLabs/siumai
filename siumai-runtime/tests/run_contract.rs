@@ -32,6 +32,7 @@ use siumai_runtime::{
 struct ScriptStep {
     handshake_delay: Duration,
     handshake_error: bool,
+    stream_route: Option<siumai_core::RouteId>,
     events: Vec<(Duration, LanguageStreamEvent)>,
 }
 
@@ -40,6 +41,7 @@ impl ScriptStep {
         Self {
             handshake_delay: Duration::ZERO,
             handshake_error: false,
+            stream_route: None,
             events: events
                 .into_iter()
                 .map(|event| (Duration::ZERO, event))
@@ -51,6 +53,7 @@ impl ScriptStep {
         Self {
             handshake_delay: Duration::ZERO,
             handshake_error: false,
+            stream_route: None,
             events,
         }
     }
@@ -59,6 +62,7 @@ impl ScriptStep {
         Self {
             handshake_delay: Duration::ZERO,
             handshake_error: true,
+            stream_route: None,
             events: Vec::new(),
         }
     }
@@ -161,7 +165,8 @@ impl LanguageModel for ScriptedModel {
         self.stream_calls.fetch_add(1, Ordering::SeqCst);
         let cancellation = options.cancellation().clone();
         let script = self.submit(request, options).await?;
-        Ok(established_stream(cancellation, move |_| {
+        let stream_route = script.stream_route;
+        let stream = established_stream(cancellation, move |_| {
             async_stream::stream! {
                 for (delay, event) in script.events {
                     if !delay.is_zero() {
@@ -170,7 +175,12 @@ impl LanguageModel for ScriptedModel {
                     yield Ok(event);
                 }
             }
-        }))
+        });
+        Ok(if let Some(route) = stream_route {
+            stream.ensure_execution_identity(self.descriptor.clone(), Some(route))
+        } else {
+            stream
+        })
     }
 }
 
@@ -367,6 +377,335 @@ where
 
 fn agent(model: Arc<ScriptedModel>, tools: ToolSet) -> AgentBuilder {
     Agent::builder(model).tool_set(tools)
+}
+
+#[tokio::test]
+async fn unauthorized_stream_identity_fails_at_establishment() {
+    let mut step = terminal_step(final_response("must not be streamed"));
+    step.stream_route = Some(siumai_core::RouteId::new("other").unwrap());
+    let model = ScriptedModel::new([step]);
+    let error = Agent::builder(model)
+        .allowed_route(siumai_core::RouteId::new("allowed").unwrap())
+        .build()
+        .unwrap()
+        .stream(user_request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Configuration);
+}
+
+#[tokio::test]
+async fn streamed_text_and_structured_terminals_cannot_change_to_an_unauthorized_route() {
+    async fn assert_blocked<T: Send + 'static>(mut stream: siumai_runtime::RunStream<T>) {
+        while let Some(event) = stream.next_event().await {
+            match event {
+                Ok(
+                    RunEvent::TextDelta { .. }
+                    | RunEvent::OutputValidated { .. }
+                    | RunEvent::StepFinished { .. },
+                ) => panic!("unauthorized output was published"),
+                Ok(_) => {}
+                Err(error) => assert_eq!(error.kind(), ErrorKind::Configuration),
+            }
+        }
+        assert_eq!(
+            stream.finish().await.err().unwrap().kind(),
+            ErrorKind::Configuration
+        );
+    }
+    let builder = || {
+        let allowed = siumai_core::RouteId::new("allowed").unwrap();
+        let actual = siumai_core::RouteId::new("other").unwrap();
+        let model = ScriptedModel::new([]);
+        let response = final_response(r#"{"secret":true}"#)
+            .with_execution_identity(model.descriptor().clone(), Some(actual));
+        model
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(terminal_step(response));
+        Agent::builder(model).allowed_route(allowed)
+    };
+    assert_blocked(
+        builder()
+            .build()
+            .unwrap()
+            .stream(user_request())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_blocked(
+        builder()
+            .output(siumai_runtime::Output::json())
+            .build()
+            .unwrap()
+            .stream(user_request())
+            .await
+            .unwrap(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn guarded_interruption_and_cleared_terminal_never_restore_observed_text() {
+    use siumai_core::middleware::{GuardrailDecision, GuardrailMiddleware, wrap_language_model};
+
+    for interruption in ["timeout", "caller cancellation", "failed terminal"] {
+        let mut events = vec![
+            (
+                Duration::ZERO,
+                LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                    Usage::default().with_input_tokens(3),
+                )),
+            ),
+            (
+                Duration::ZERO,
+                LanguageStreamEvent::TextStart { id: "text".into() },
+            ),
+            (
+                Duration::ZERO,
+                LanguageStreamEvent::TextDelta {
+                    id: "text".into(),
+                    delta: "private".into(),
+                },
+            ),
+        ];
+        let mut error = Error::new(ErrorKind::Provider, "provider failure");
+        let partial = if interruption == "failed terminal" {
+            error = error.with_partial(
+                PartialLanguageOutput::new(Vec::new(), Usage::default().with_cache_read_tokens(2))
+                    .unwrap(),
+            );
+            Some(partial_output("private", 7))
+        } else {
+            None
+        };
+        let delay = if interruption == "failed terminal" {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(60)
+        };
+        events.push((
+            delay,
+            LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }),
+        ));
+        let model = ScriptedModel::new([ScriptStep::delayed(events)]);
+        let guarded = wrap_language_model(model).layer(
+            GuardrailMiddleware::builder()
+                .after_stream_text(|_, _| GuardrailDecision::Reject {
+                    reason: "private policy".into(),
+                })
+                .build(),
+        );
+        let cancellation = Cancellation::new();
+        let budget = budget_with_timeouts(
+            Duration::MAX,
+            Duration::MAX,
+            Duration::MAX,
+            Duration::from_millis(100),
+            Duration::MAX,
+        );
+        let mut stream = Agent::builder(guarded)
+            .budget(budget)
+            .build()
+            .unwrap()
+            .stream(user_request())
+            .cancellation(cancellation.clone())
+            .await
+            .unwrap();
+        while let Some(event) = stream.next_event().await {
+            if interruption == "caller cancellation"
+                && matches!(event, Ok(RunEvent::TextDelta { .. }))
+            {
+                cancellation.cancel();
+            }
+        }
+        let partial = match stream.finish().await {
+            Ok(RunOutcome::Stopped(stopped)) if interruption == "timeout" => {
+                let RunStopReason::TimedOut {
+                    kind: RunTimeoutKind::InterChunk,
+                    partial: Some(partial),
+                } = stopped.reason
+                else {
+                    panic!("expected an inter-chunk timeout with usage");
+                };
+                *partial
+            }
+            Err(error) => {
+                assert_eq!(
+                    error.kind(),
+                    if interruption == "caller cancellation" {
+                        ErrorKind::Cancelled
+                    } else {
+                        ErrorKind::Provider
+                    }
+                );
+                error.partial().unwrap().clone()
+            }
+            _ => panic!("expected interrupted stream"),
+        };
+        assert!(partial.content().is_empty(), "{interruption}");
+        assert_eq!(partial.usage().input_tokens, UsageValue::Known(3));
+        if interruption == "failed terminal" {
+            assert_eq!(partial.usage().total_tokens, UsageValue::Known(7));
+            assert_eq!(partial.usage().cache_read_tokens, UsageValue::Known(2));
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejected_terminal_without_usage_does_not_restore_guarded_deltas() {
+    use siumai_core::middleware::{GuardrailDecision, GuardrailMiddleware, wrap_language_model};
+
+    let model = ScriptedModel::new([ScriptStep::immediate(vec![
+        LanguageStreamEvent::TextStart { id: "text".into() },
+        LanguageStreamEvent::TextDelta {
+            id: "text".into(),
+            delta: "private".into(),
+        },
+        LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(final_response("private")),
+        }),
+    ])]);
+    let guarded = wrap_language_model(model).layer(
+        GuardrailMiddleware::builder()
+            .after_response(|_, _| GuardrailDecision::Reject {
+                reason: "private policy".into(),
+            })
+            .build(),
+    );
+    let error = Agent::new(guarded)
+        .stream(user_request())
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap_err();
+    assert!(error.partial().is_none());
+}
+
+#[tokio::test]
+async fn approval_resume_neither_repeats_step_text_nor_dispatches_a_duplicate_id() {
+    let executions = Arc::new(AtomicUsize::new(0));
+    let binding = ToolBinding::from_fn(tool_spec("verify"), "v1", |_| Ok(()), {
+        let executions = executions.clone();
+        move |_| {
+            let executions = executions.clone();
+            async move {
+                executions.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutcome::Success { value: Value::Null })
+            }
+        }
+    })
+    .unwrap();
+    let call = local_call("unique", "verify", json!({}));
+    let response = LanguageResponse::completed(
+        vec![
+            ContentPart::text("checking"),
+            ContentPart::ToolCall(call.clone()),
+        ],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = ScriptedModel::new([
+        terminal_step(response),
+        terminal_step(tool_response(vec![call])),
+    ]);
+    let mut stream = agent(model.clone(), ToolSet::from_bindings([binding]).unwrap())
+        .build()
+        .unwrap()
+        .stream(user_request())
+        .await
+        .unwrap();
+    let text = stream
+        .text_stream()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(text.concat(), "checking");
+    let RunOutcome::Suspended(suspension) = stream.finish().await.unwrap() else {
+        panic!("approval must suspend");
+    };
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    let mut resumed = suspension
+        .resume_stream([("unique", ApprovalDecision::Approve)])
+        .unwrap();
+    let replayed = resumed.text_stream().collect::<Vec<_>>().await;
+    assert_eq!(
+        replayed.len(),
+        1,
+        "only the terminal error should be returned"
+    );
+    assert_eq!(
+        replayed[0].as_ref().unwrap_err().kind(),
+        ErrorKind::ProtocolViolation
+    );
+    assert_eq!(
+        resumed.finish().await.unwrap_err().kind(),
+        ErrorKind::ProtocolViolation
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(model.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn dropping_the_smoother_preserves_a_partially_yielded_utf8_delta() {
+    let model = ScriptedModel::new([terminal_step(final_response("é🙂tail"))]);
+    let mut run = Agent::new(model).stream(user_request()).await.unwrap();
+    {
+        let mut smooth =
+            std::pin::pin!(run.smooth_text_stream(siumai_runtime::SmoothStreamOptions::char()));
+        assert_eq!(smooth.next().await.unwrap().unwrap(), "é");
+    }
+    let tail = run
+        .text_stream()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(tail.concat(), "🙂tail");
+    assert_eq!(
+        run.finish().await.unwrap().into_completed().unwrap().text,
+        "é🙂tail"
+    );
+}
+
+#[tokio::test]
+async fn unrepresentable_local_timeouts_do_not_expire_before_model_or_tool() {
+    let binding = executable_binding("verify", |_| {
+        boxed_tool_future(async { Ok(ToolOutcome::Success { value: Value::Null }) })
+    });
+    let model = ScriptedModel::new([
+        terminal_step(tool_response(vec![local_call(
+            "unique",
+            "verify",
+            json!({}),
+        )])),
+        terminal_step(final_response("ready")),
+    ]);
+    let budget = budget_with_timeouts(
+        Duration::MAX,
+        Duration::MAX,
+        Duration::MAX,
+        Duration::MAX,
+        Duration::MAX,
+    );
+    let outcome = agent(model, ToolSet::from_bindings([binding]).unwrap())
+        .budget(budget)
+        .build()
+        .unwrap()
+        .stream(user_request())
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(outcome.into_completed().unwrap().text, "ready");
 }
 
 async fn collect_run(

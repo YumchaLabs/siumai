@@ -6,12 +6,12 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
-    Cancellation, ContentPart, Error, ErrorKind, LanguageIncompleteReason, LanguageResponse,
-    Message, ToolOutcome, Usage,
+    Cancellation, ContentPart, Error, ErrorKind, LanguageCompletionReason,
+    LanguageIncompleteReason, LanguageResponse, Message, ToolCall, ToolOutcome, Usage,
 };
 use siumai_runtime::tool::{
     ApprovalDecider, ApprovalDecision, ApprovalDecisionFuture, ApprovalPolicyFingerprint,
-    ApprovalRequest, ToolConcurrency, ToolEffect,
+    ApprovalRequest, ToolConcurrency, ToolEffect, ToolExecutionError,
 };
 use siumai_runtime::{
     Agent, IndeterminateEffect, Output, RunOutcome, RunStopReason, StopWhen, Tool, generate_text,
@@ -240,4 +240,73 @@ async fn cancelling_a_parent_retains_the_interrupted_child_write_identity() {
         assert_eq!(effect.binding_fingerprint, fingerprint);
         assert_eq!(effect.reason, "tool execution was cancelled after dispatch");
     }
+}
+
+#[tokio::test]
+async fn fatal_parallel_tool_stop_retains_the_active_delegated_write_evidence() {
+    let entered = Arc::new(Notify::new());
+    let write = Tool::dynamic_unvalidated("write", "write", json!({"type": "object"}), {
+        let entered = entered.clone();
+        move |_, _| {
+            entered.notify_one();
+            std::future::pending()
+        }
+    });
+    let fingerprint = write.as_binding().unwrap().identity().fingerprint.clone();
+    let child = Agent::builder(MockLanguageModel::new().with_tool_call_id(
+        "child-write",
+        "write",
+        json!({}),
+    ))
+    .tool(write)
+    .build()
+    .unwrap();
+    let fatal =
+        Tool::dynamic_unvalidated("fail", "fail", json!({"type": "object"}), move |_, _| {
+            let entered = entered.clone();
+            async move {
+                entered.notified().await;
+                Err(ToolExecutionError::fatal(Error::tool("fatal sibling")))
+            }
+        })
+        .read_only()
+        .parallel_safe();
+    let response = LanguageResponse::completed(
+        vec![
+            ContentPart::ToolCall(ToolCall::local("failure", "fail", json!({})).unwrap()),
+            ContentPart::ToolCall(
+                ToolCall::local("delegate-1", "delegate", json!({"prompt": "write"})).unwrap(),
+            ),
+            ContentPart::ToolCall(
+                ToolCall::local("not-started", "delegate", json!({"prompt": "skip"})).unwrap(),
+            ),
+        ],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    let agent = Agent::builder(MockLanguageModel::new().with_response(response))
+        .tool(fatal)
+        .tool(
+            child
+                .as_tool("delegate", "delegate")
+                .read_only()
+                .parallel_safe(),
+        )
+        .budget(
+            siumai_runtime::RunBudget::builder()
+                .max_concurrent_tools(2)
+                .build()
+                .unwrap(),
+        )
+        .on_tool_start(|event| assert_ne!(event.call.id(), "not-started"))
+        .build()
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(3), agent.generate("delegate"))
+        .await
+        .unwrap()
+        .unwrap_err();
+    let effect = IndeterminateEffect::from_error(&error).expect("retain the in-flight child write");
+    assert_eq!(effect.call_id, "child-write");
+    assert_eq!(effect.binding_fingerprint, fingerprint);
 }

@@ -18,6 +18,7 @@ use siumai_compat_core::media::{
     accept_headers, buffered_speech_response, contextualize, execute, post_json,
 };
 
+use super::models;
 use super::options::ElevenLabsSpeechOptions;
 use super::provider::{ProviderRuntime, normalized_voice_id};
 
@@ -25,6 +26,8 @@ use super::{REQUEST_ID_HEADERS, SENSITIVE_BODY_LIMIT, native_status_error_kind};
 const DEFAULT_OUTPUT_FORMAT: &str = "mp3_44100_128";
 
 /// Lightweight ElevenLabs speech model sharing one configured provider runtime.
+///
+/// Known Scribe models are rejected before sending a speech synthesis request.
 #[derive(Clone)]
 pub struct ElevenLabsSpeechModel {
     runtime: Arc<ProviderRuntime>,
@@ -50,10 +53,14 @@ impl ElevenLabsSpeechModel {
         request: &SpeechRequest,
         options: &ElevenLabsSpeechOptions,
     ) -> Result<PreparedSpeechRequest, Error> {
-        if matches!(
-            self.model_id().as_str(),
-            super::models::MUSIC_V2_5 | super::models::ELEVEN_TEXT_TO_SOUND_V3
-        ) {
+        let model = self.model_id().as_str();
+        if models::is_transcription(model) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "ElevenLabs Scribe models are not callable through the text-to-speech adapter",
+            ));
+        }
+        if matches!(model, models::MUSIC_V2_5 | models::ELEVEN_TEXT_TO_SOUND_V3) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "ElevenLabs music and sound-effects models are not callable through the text-to-speech adapter",
@@ -73,10 +80,7 @@ impl ElevenLabsSpeechModel {
             "text".to_string(),
             Value::String(request.text().to_string()),
         );
-        body.insert(
-            "model_id".to_string(),
-            Value::String(self.model_id().as_str().to_string()),
-        );
+        body.insert("model_id".to_string(), Value::String(model.to_string()));
         if let Some(language) = request.language() {
             body.insert(
                 "language_code".to_string(),
@@ -93,7 +97,7 @@ impl ElevenLabsSpeechModel {
             None => Map::new(),
         };
         if let Some(speed) = request.speed() {
-            if self.model_id().as_str() == super::models::ELEVEN_V4 {
+            if model == models::ELEVEN_V4 {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "Eleven v4 does not support speaking speed",
@@ -507,17 +511,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tts_adapter_rejects_known_music_and_sfx_models_before_transport() {
+    async fn tts_adapter_rejects_known_non_tts_models_before_transport() {
         let server = MockServer::start().await;
-        for model_id in [models::MUSIC_V2_5, models::ELEVEN_TEXT_TO_SOUND_V3] {
-            let error = provider(&server)
+        let provider = provider(&server);
+        let request = SpeechRequest::new("hello").unwrap();
+        for model_id in [
+            models::MUSIC_V2_5,
+            models::ELEVEN_TEXT_TO_SOUND_V3,
+            models::SCRIBE_V2,
+            models::SCRIBE_V3_LIVE,
+        ] {
+            let error = provider
                 .speech(model_id)
                 .unwrap()
-                .synthesize(SpeechRequest::new("hello").unwrap(), CallOptions::default())
+                .synthesize(request.clone(), CallOptions::default())
                 .await
                 .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{model_id}");
         }
         assert!(server.received_requests().await.unwrap().is_empty());
+
+        let future = provider.speech("scribe_future_fixture").unwrap();
+        assert!(
+            future
+                .plan(&request, &ElevenLabsSpeechOptions::new())
+                .is_ok()
+        );
     }
 }

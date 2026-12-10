@@ -765,6 +765,80 @@ async fn cross_provider_options_are_strict_by_default_and_stripped_only_on_opt_i
 }
 
 #[tokio::test]
+async fn nested_fallback_strips_required_options_against_each_leaf() {
+    for streaming in [false, true] {
+        let first = selecting_options(
+            MockLanguageModel::new().with_provider_id("openai"),
+            |selected| {
+                assert_eq!(selected.typed().next().unwrap().value()["mode"], "keep");
+                Err(Error::new(ErrorKind::Unavailable, "primary unavailable"))
+            },
+        );
+        let different = selecting_options(
+            MockLanguageModel::new().with_provider_id("anthropic"),
+            |selected| {
+                assert!(selected.typed().next().is_none());
+                Err(Error::new(
+                    ErrorKind::Unavailable,
+                    "nested primary unavailable",
+                ))
+            },
+        );
+        let final_candidate = selecting_options(first.clone(), |selected| {
+            assert_eq!(selected.typed().next().unwrap().value()["mode"], "keep");
+            Ok(text_response("preserved"))
+        });
+        let options = CallOptions::default()
+            .with_provider_options_for(&first, &OpenAiFixtureOptions { mode: "keep" })
+            .unwrap();
+        let nested = FallbackLanguageModel::builder(different)
+            .fallback(final_candidate)
+            .build()
+            .unwrap();
+        let model = FallbackLanguageModel::builder(first)
+            .fallback(wrap_language_model(nested))
+            .policy(FallbackPolicy::default().strip_mismatched_provider_options(true))
+            .build()
+            .unwrap();
+        if streaming {
+            let terminal = model
+                .stream(prompt(), options)
+                .await
+                .unwrap()
+                .fold(None, |_, event| async { Some(event) })
+                .await;
+            assert!(matches!(
+                terminal,
+                Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+                    if response.output_text().as_deref() == Some("preserved")
+            ));
+        } else {
+            let response = model.generate(prompt(), options).await.unwrap();
+            assert_eq!(response.output_text().as_deref(), Some("preserved"));
+        }
+    }
+}
+
+#[test]
+fn out_of_range_option_preparation_cannot_panic_in_observer() {
+    let first = MockLanguageModel::new().with_provider_id("openai");
+    let different = MockLanguageModel::new().with_provider_id("anthropic");
+    let (events, observer) = observations();
+    let model = FallbackLanguageModel::builder(first.clone())
+        .observer(observer)
+        .build()
+        .unwrap();
+    let options = CallOptions::default()
+        .with_provider_options_for(&first, &OpenAiFixtureOptions { mode: "first" })
+        .unwrap();
+    let error = model
+        .options_for_candidate(usize::MAX, &different, options)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn required_provider_options_are_checked_even_when_candidates_ignore_them() {
     for stream in [false, true] {
         let primary = MockLanguageModel::new()

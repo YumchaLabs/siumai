@@ -32,7 +32,7 @@ pub enum CredentialRequest {
     AfterUnauthorized,
 }
 
-/// A bearer credential with optional proactive-refresh time.
+/// A bearer credential with optional expiry.
 #[derive(Clone)]
 pub struct BearerCredential {
     secret: SecretString,
@@ -192,7 +192,7 @@ impl OpenAiCompatibleCredential {
     #[doc(hidden)]
     pub fn into_auth(self) -> Arc<dyn AuthApplier> {
         match self {
-            Self::Static(credential) => BEARER_HEADER.into_applier(credential.secret),
+            Self::Static(credential) => Arc::new(StaticBearerAuth(credential)),
             Self::Dynamic(source) => {
                 Arc::new(RefreshingBearerAuth(DynamicCredentialManager::new(source)))
             }
@@ -214,7 +214,71 @@ impl fmt::Debug for OpenAiCompatibleCredential {
     }
 }
 
+struct StaticBearerAuth(BearerCredential);
+
+#[async_trait]
+impl AuthApplier for StaticBearerAuth {
+    async fn apply(
+        &self,
+        _context: AuthContext<'_>,
+        _refresh: AuthRefresh,
+    ) -> Result<CredentialPatch, Error> {
+        if !self.0.is_usable(Duration::ZERO) {
+            return Err(Error::new(
+                ErrorKind::Authentication,
+                "static bearer credential has expired",
+            )
+            .with_source(CredentialSourceError::expired()));
+        }
+        BEARER_HEADER.patch(&self.0.secret)
+    }
+}
+
 struct RefreshingBearerAuth(DynamicCredentialManager);
+
+#[cfg(test)]
+#[tokio::test]
+async fn static_auth_retains_expiry_and_rejects_before_submission() {
+    use http::Method;
+    use siumai_core::CallOptions;
+    use siumai_transport::{EndpointConfig, ProviderTransport, RequestPlan, RequestTarget};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/credential"))
+        .and(header("authorization", "Bearer current-test-token"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let transport = |credential| {
+        ProviderTransport::builder(EndpointConfig::local_explicit(server.uri()).unwrap())
+            .with_auth(OpenAiCompatibleCredential::Static(credential).into_auth())
+            .build()
+            .unwrap()
+    };
+    let plan = || RequestPlan::new(Method::GET, RequestTarget::new("credential").unwrap());
+    let now = Instant::now();
+    let expired = BearerCredential::new("expired-test-token").with_expiry(now);
+    let error = transport(expired)
+        .execute(plan(), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Authentication);
+    assert!(!format!("{error:?} {error}").contains("expired-test-token"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let current =
+        BearerCredential::new("current-test-token").with_expiry(now + Duration::from_secs(60));
+    let response = transport(current)
+        .execute(plan(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    server.verify().await;
+}
 
 #[async_trait]
 impl AuthApplier for RefreshingBearerAuth {

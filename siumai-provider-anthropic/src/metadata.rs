@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde_json::Value;
 use siumai_core::{LanguageResponse, Usage};
@@ -34,13 +35,26 @@ pub enum AnthropicAssignedInferenceGeo {
 }
 
 /// Anthropic-owned usage metadata that has no provider-neutral equivalent.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AnthropicResponseUsage {
     assigned_service_tier: Option<AnthropicAssignedServiceTier>,
     speed: Option<AnthropicAssignedSpeed>,
     inference_geo: Option<AnthropicAssignedInferenceGeo>,
     iterations: Option<Vec<MessagesUsageIteration>>,
     raw: BTreeMap<String, Value>,
+}
+
+impl fmt::Debug for AnthropicResponseUsage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicResponseUsage")
+            .field("assigned_service_tier", &self.assigned_service_tier)
+            .field("speed", &self.speed)
+            .field("inference_geo", &self.inference_geo)
+            .field("iteration_count", &self.iterations.as_ref().map(Vec::len))
+            .field("raw_field_count", &self.raw.len())
+            .finish()
+    }
 }
 
 impl AnthropicResponseUsage {
@@ -77,12 +91,24 @@ impl AnthropicResponseUsage {
 }
 
 /// Typed view over Anthropic-specific response metadata.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AnthropicResponseMetadata {
     usage: Option<AnthropicResponseUsage>,
     container: Option<Value>,
     context_management: Option<Value>,
     raw: BTreeMap<String, Value>,
+}
+
+impl fmt::Debug for AnthropicResponseMetadata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicResponseMetadata")
+            .field("usage", &self.usage)
+            .field("has_container", &self.container.is_some())
+            .field("has_context_management", &self.context_management.is_some())
+            .field("raw_field_count", &self.raw.len())
+            .finish()
+    }
 }
 
 impl AnthropicResponseMetadata {
@@ -263,5 +289,10 @@ mod tests {
         assert_eq!(usage.raw().get("future"), Some(&json!(7)));
         assert_eq!(metadata.container(), Some(&json!({ "id": "container_1" })));
         assert_eq!(metadata.raw().get("future"), Some(&json!(true)));
+        let rendered = format!("{metadata:?} {usage:?}");
+        assert!(!rendered.contains("container_1"));
+        assert!(!rendered.contains("future"));
+        assert!(rendered.contains("raw_field_count"));
+        assert!(rendered.contains("has_container: true"));
     }
 }

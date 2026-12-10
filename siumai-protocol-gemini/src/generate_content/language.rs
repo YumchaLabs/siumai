@@ -37,7 +37,7 @@ const MAX_CANDIDATES: usize = 1;
 pub(super) const MAX_RESPONSE_ID_BYTES: usize = 4 * 1024;
 pub(super) const MAX_METADATA_TEXT_BYTES: usize = 4 * 1024;
 pub(super) const MAX_PROVIDER_METADATA_BYTES: usize = 1024 * 1024;
-const MAX_MODALITY_ENTRIES: usize = 32;
+pub(super) const MAX_MODALITY_ENTRIES: usize = 32;
 const MAX_MODALITY_BYTES: usize = 64;
 pub(super) const MAX_STOP_SEQUENCES: usize = 5;
 const MAX_GROUNDING_URI_BYTES: usize = 16 * 1024;
@@ -529,7 +529,7 @@ pub fn decode_language_response(
         )
         .with_source(source)
     })?;
-    let portable = project_response_value(&native, scope, requested_model)?;
+    let portable = project_response_value(&native, scope, requested_model, None)?;
     Ok(DecodedGenerateContent { native, portable })
 }
 
@@ -803,21 +803,25 @@ fn encode_assistant_message<'a>(
                 .map(ProviderItemRelation::target_id)
                 .or(native_id);
             if let Some(local_id) = local_id {
-                assistant.record_call(local_id, ReplayedCall {
-                    name,
-                    native_id,
-                    position: opaque_index,
-                })?;
-                if let Some((index, sibling)) = message
-                    .content()
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, candidate)| match candidate.content() {
-                        ContentPart::ToolCall(call) if call.id() == local_id => {
-                            Some((index, call))
-                        }
-                        _ => None,
-                    })
+                assistant.record_call(
+                    local_id,
+                    ReplayedCall {
+                        name,
+                        native_id,
+                        position: opaque_index,
+                    },
+                )?;
+                if let Some((index, sibling)) =
+                    message
+                        .content()
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, candidate)| match candidate.content() {
+                            ContentPart::ToolCall(call) if call.id() == local_id => {
+                                Some((index, call))
+                            }
+                            _ => None,
+                        })
                 {
                     if sibling.name() != name || sibling.arguments() != &arguments {
                         return Err(Error::invalid_input(
@@ -838,29 +842,19 @@ fn encode_assistant_message<'a>(
             {
                 suppressed.insert(index);
             }
-        } else if raw.get("thought").and_then(Value::as_bool) == Some(true)
+        } else if !is_code_part(raw)
             && let Some(text) = raw.get("text").and_then(Value::as_str)
-            && let Some((index, _)) = message
-                .content()
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index != opaque_index && !suppressed.contains(index))
-                .find(|(_, candidate)| {
-                    matches!(candidate.content(), ContentPart::Reasoning { text: sibling } if sibling == text)
-                })
+            && let Some(index) = opaque_index.checked_sub(1)
         {
-            suppressed.insert(index);
-        } else if let Some(text) = raw.get("text").and_then(Value::as_str)
-            && let Some((index, _)) = message
-                .content()
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index != opaque_index && !suppressed.contains(index))
-                .find(|(_, candidate)| {
-                    matches!(candidate.content(), ContentPart::Text { text: sibling } if sibling == text)
-                })
-        {
-            suppressed.insert(index);
+            let thought = raw.get("thought").and_then(Value::as_bool) == Some(true);
+            let matches_companion = match message.content()[index].content() {
+                ContentPart::Reasoning { text: sibling } => thought && sibling == text,
+                ContentPart::Text { text: sibling } => !thought && sibling == text,
+                _ => false,
+            };
+            if matches_companion {
+                suppressed.insert(index);
+            }
         }
     }
 
@@ -1255,6 +1249,7 @@ pub(crate) fn project_response_value(
     native: &Value,
     scope: &ProviderScope,
     requested_model: &ModelId,
+    streamed_parts: Option<&[Value]>,
 ) -> Result<Result<LanguageResponse, Error>, Error> {
     let wire = serde_json::from_value::<GenerateContentResponseWire>(native.clone()).map_err(
         |source| {
@@ -1318,7 +1313,13 @@ pub(crate) fn project_response_value(
                 "Gemini response candidate exceeded the content-part limit",
             ));
         }
-        let parts = normalize_response_parts(content_wire.parts)?;
+        let normalized;
+        let parts = if let Some(parts) = streamed_parts {
+            parts
+        } else {
+            normalized = normalize_response_parts(content_wire.parts)?;
+            &normalized
+        };
         let mut projected = Vec::new();
         let mut warnings = Vec::new();
         for (part_index, part) in parts.iter().enumerate() {
@@ -1439,36 +1440,29 @@ pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, 
             MAX_PROVIDER_METADATA_BYTES,
             "Gemini response part exceeded the protocol value limit",
         )?;
-        let merge_text = part.get("text").and_then(Value::as_str).map(|text| {
-            (
-                text,
-                part.get("thought")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            )
-        });
-        if let Some((text, thought)) = merge_text
-            && let Some(previous) = normalized.last_mut()
-            && previous.get("text").and_then(Value::as_str).is_some()
-            && previous
-                .get("thought")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                == thought
-            && compatible_text_part(previous)
-            && compatible_text_part(&part)
+        if let Some(previous) = normalized.last_mut()
+            && merge_response_text(previous, &part)
         {
-            let previous_text = previous
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            previous["text"] = Value::String(previous_text + text);
             continue;
         }
         normalized.push(part);
     }
     Ok(normalized)
+}
+
+pub(super) fn merge_response_text(previous: &mut Value, next: &Value) -> bool {
+    let is_thought = |part: &Value| part.get("thought").and_then(Value::as_bool) == Some(true);
+    if compatible_text_part(previous)
+        && compatible_text_part(next)
+        && is_thought(previous) == is_thought(next)
+        && let Some(Value::String(previous)) = previous.get_mut("text")
+        && let Some(next) = next.get("text").and_then(Value::as_str)
+    {
+        previous.push_str(next);
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn compatible_text_part(part: &Value) -> bool {
@@ -1501,14 +1495,19 @@ pub(crate) fn project_response_part(
             content.push(ContentPart::Reasoning {
                 text: text.to_string(),
             });
-            content.push(ContentPart::ProviderOpaque(opaque_part(
-                part, scope, model, None, None,
-            )?));
+            // Merged plain reasoning needs no opaque companion once it outgrows one wire part.
+            if !compatible_text_part(part)
+                || encoded_json_size(part).is_ok_and(|size| size <= MAX_PROVIDER_METADATA_BYTES)
+            {
+                content.push(ContentPart::ProviderOpaque(opaque_part(
+                    part, scope, model, None, None,
+                )?));
+            }
         } else {
             content.push(ContentPart::Text {
                 text: text.to_string(),
             });
-            if part.get("thoughtSignature").is_some() || part.get("partMetadata").is_some() {
+            if !compatible_text_part(part) {
                 content.push(ContentPart::ProviderOpaque(opaque_part(
                     part, scope, model, None, None,
                 )?));
@@ -1757,6 +1756,10 @@ pub(crate) fn decode_usage(wire: Option<UsageMetadataWire>) -> Result<Usage, Err
 
     let audio_input = sum_modality(wire.prompt_tokens_details.as_deref(), "AUDIO")?;
     let audio_output = sum_modality(wire.candidates_tokens_details.as_deref(), "AUDIO")?;
+    let text_output = match wire.candidates_tokens_details.as_deref() {
+        Some(details) => sum_modality(Some(details), "TEXT")?,
+        None => wire.candidates_token_count,
+    };
     let cached = wire
         .cached_content_token_count
         .or(sum_all_modalities(wire.cache_tokens_details.as_deref())?);
@@ -1768,7 +1771,7 @@ pub(crate) fn decode_usage(wire: Option<UsageMetadataWire>) -> Result<Usage, Err
                 .and_then(|(prompt, cached)| prompt.checked_sub(cached)),
         )
         .with_output_tokens(wire.candidates_token_count)
-        .with_text_output_tokens(wire.candidates_token_count)
+        .with_text_output_tokens(text_output)
         .with_total_tokens(wire.total_token_count)
         .with_reasoning_tokens(wire.thoughts_token_count)
         .with_cache_read_tokens(cached)
@@ -1818,7 +1821,9 @@ pub(crate) fn decode_usage(wire: Option<UsageMetadataWire>) -> Result<Usage, Err
     Ok(usage)
 }
 
-fn validate_modality_entries(entries: Option<&[ModalityTokenCountWire]>) -> Result<(), Error> {
+pub(super) fn validate_modality_entries(
+    entries: Option<&[ModalityTokenCountWire]>,
+) -> Result<(), Error> {
     if entries.is_some_and(|entries| {
         entries.len() > MAX_MODALITY_ENTRIES
             || entries.iter().any(|entry| {

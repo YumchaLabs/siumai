@@ -104,13 +104,17 @@ impl ToolDispatchContext<'_> {
         let mut pending = VecDeque::from(requests);
         let mut active = FuturesUnordered::<BoxToolFuture>::new();
         let mut active_by_binding = BTreeMap::<String, usize>::new();
+        let batch_cancellation = self.cancellation.child();
         let mut policy_stop: Option<(usize, Halt)> = None;
+        let mut fatal_stop: Option<Halt> = None;
         let max_concurrent = self.budget_limits.max_concurrent_tools();
 
         loop {
-            while policy_stop.is_none() && active.len() < max_concurrent {
+            while fatal_stop.is_none() && policy_stop.is_none() && active.len() < max_concurrent {
                 if let Some(stop) = self.pre_dispatch_stop() {
-                    return Some(stop);
+                    fatal_stop = Some(stop);
+                    batch_cancellation.cancel();
+                    break;
                 }
                 let eligible = pending.iter().position(|candidate| {
                     let key = binding_key(candidate.call.request());
@@ -125,7 +129,8 @@ impl ToolDispatchContext<'_> {
                 };
                 let key = binding_key(request.call.request());
                 *active_by_binding.entry(key).or_default() += 1;
-                let context = self.attempt_context();
+                let mut context = self.attempt_context();
+                context.cancellation = batch_cancellation.clone();
                 active.push(Box::pin(context.run(request)));
             }
 
@@ -140,17 +145,17 @@ impl ToolDispatchContext<'_> {
                 *count = count.saturating_sub(1);
             }
             let progress = self.process_attempt(attempt).await;
-            results.extend(progress.results.iter().cloned());
+            let ordinal = progress
+                .results
+                .first()
+                .map_or(usize::MAX, |result| result.ordinal);
+            results.extend(progress.results);
             results.sort_unstable_by_key(|result| result.ordinal);
             if let Some(stop) = progress.stop {
                 match stop {
                     Halt::Stop(ref reason)
                         if matches!(reason.as_ref(), RunStopReason::ToolOutcome { .. }) =>
                     {
-                        let ordinal = progress
-                            .results
-                            .first()
-                            .map_or(usize::MAX, |result| result.ordinal);
                         let replace = policy_stop
                             .as_ref()
                             .is_none_or(|(current, _)| ordinal < *current);
@@ -158,12 +163,19 @@ impl ToolDispatchContext<'_> {
                             policy_stop = Some((ordinal, stop));
                         }
                     }
-                    terminal => return Some(terminal),
+                    terminal => {
+                        if fatal_stop.as_ref().is_none_or(|current| {
+                            !current.is_indeterminate() && terminal.is_indeterminate()
+                        }) {
+                            fatal_stop = Some(terminal);
+                        }
+                        batch_cancellation.cancel();
+                    }
                 }
             }
         }
 
-        policy_stop.map(|(_, stop)| stop)
+        fatal_stop.or_else(|| policy_stop.map(|(_, stop)| stop))
     }
 
     fn attempt_context(&self) -> ToolAttemptContext {
@@ -344,7 +356,7 @@ impl ToolAttemptContext {
                 call: request.call().clone(),
             })
             .await;
-        if let Some(sender) = &self.events.0 {
+        if let Events::Live(sender) = &self.events {
             call = call.with_progress_sender(sender.clone());
         }
         let dispatch = self

@@ -220,14 +220,64 @@ pub fn audio_file_part(
 ) -> Result<MultipartPart, Error> {
     let media_type = request.media_type();
     let content_type = multipart_content_type(media_type, content_type_message)?;
-    let file_name = match media_type.to_ascii_lowercase().as_str() {
+    let essence = media_type.split(';').next().unwrap_or_default().trim();
+    let file_name = match essence.to_ascii_lowercase().as_str() {
         "audio/mpeg" | "audio/mp3" => "audio.mp3",
         "audio/mp4" | "audio/x-m4a" => "audio.m4a",
         "audio/ogg" => "audio.ogg",
         "audio/flac" => "audio.flac",
         "audio/webm" => "audio.webm",
-        _ => "audio.wav",
+        "audio/wav" | "audio/wave" | "audio/x-wav" => "audio.wav",
+        _ => "audio.bin",
     };
     MultipartPart::file("file", file_name, content_type, request.audio().clone())
         .map_err(|source| Error::new(ErrorKind::InvalidInput, part_message).with_source(source))
+}
+
+#[cfg(test)]
+mod tests {
+    use siumai_transport::EndpointConfig;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn audio_multipart_extension_uses_mime_essence_and_preserves_content_type() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/audio"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let transport =
+            ProviderTransport::builder(EndpointConfig::local_explicit(server.uri()).unwrap())
+                .build()
+                .unwrap();
+        let cases = [
+            ("audio/WebM;codecs=opus", "audio.webm"),
+            ("audio/wav", "audio.wav"),
+            ("audio/future;version=1", "audio.bin"),
+        ];
+        for (media_type, _) in cases {
+            let request = TranscriptionRequest::new("fixture-audio", media_type).unwrap();
+            let part =
+                audio_file_part(&request, "invalid content type", "invalid audio part").unwrap();
+            let plan = RequestPlan::new(Method::POST, RequestTarget::new("audio").unwrap())
+                .with_body(RequestBody::multipart(MultipartBody::new(vec![part])));
+            let response = transport
+                .execute(plan, CallOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        server.verify().await;
+        let requests = server.received_requests().await.unwrap();
+        for (request, (media_type, filename)) in requests.iter().zip(cases) {
+            let body = std::str::from_utf8(&request.body).unwrap();
+            assert!(body.contains(&format!("filename=\"{filename}\"\r\n")));
+            assert!(body.contains(&format!("Content-Type: {media_type}\r\n")));
+        }
+    }
 }

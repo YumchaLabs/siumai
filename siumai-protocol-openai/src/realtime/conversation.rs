@@ -1,6 +1,6 @@
 //! OpenAI Realtime conversation wire events and stateful server decoder.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use bytes::Bytes;
 use serde_json::{Map, Value};
@@ -17,7 +17,7 @@ use super::{
 };
 
 /// A client event accepted by the OpenAI Realtime conversation endpoint.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum OpenAiRealtimeClientEvent {
     SessionUpdate {
@@ -70,6 +70,54 @@ pub enum OpenAiRealtimeClientEvent {
         event_id: Option<String>,
         fields: Map<String, Value>,
     },
+}
+
+impl fmt::Debug for OpenAiRealtimeClientEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("OpenAiRealtimeClientEvent");
+        debug.field("type", &self.event_type());
+        let event_id = match self {
+            Self::InputAudioBufferAppend { event_id, audio } => {
+                debug.field("audio_bytes", &audio.len());
+                event_id
+            }
+            Self::ConversationItemCreate {
+                event_id,
+                previous_item_id,
+                ..
+            } => {
+                debug.field("previous_item_id", previous_item_id);
+                event_id
+            }
+            Self::ConversationItemRetrieve { event_id, item_id }
+            | Self::ConversationItemTruncate {
+                event_id, item_id, ..
+            }
+            | Self::ConversationItemDelete { event_id, item_id } => {
+                debug.field("item_id", item_id);
+                event_id
+            }
+            Self::ResponseCancel {
+                event_id,
+                response_id,
+            } => {
+                debug.field("response_id", response_id);
+                event_id
+            }
+            Self::Custom {
+                event_id, fields, ..
+            } => {
+                debug.field("field_count", &fields.len());
+                event_id
+            }
+            Self::SessionUpdate { event_id, .. }
+            | Self::InputAudioBufferCommit { event_id }
+            | Self::InputAudioBufferClear { event_id }
+            | Self::ResponseCreate { event_id, .. }
+            | Self::OutputAudioBufferClear { event_id } => event_id,
+        };
+        debug.field("event_id", event_id).finish_non_exhaustive()
+    }
 }
 
 impl OpenAiRealtimeClientEvent {
@@ -190,7 +238,7 @@ impl OpenAiRealtimeClientEvent {
 }
 
 /// The lifecycle status carried by a `response.done` event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RealtimeResponseStatus {
     Completed,
@@ -198,6 +246,21 @@ pub enum RealtimeResponseStatus {
     Failed,
     Incomplete,
     Other(String),
+}
+
+impl fmt::Debug for RealtimeResponseStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Completed => formatter.write_str("Completed"),
+            Self::Cancelled => formatter.write_str("Cancelled"),
+            Self::Failed => formatter.write_str("Failed"),
+            Self::Incomplete => formatter.write_str("Incomplete"),
+            Self::Other(status) => formatter
+                .debug_struct("Other")
+                .field("bytes", &status.len())
+                .finish(),
+        }
+    }
 }
 
 impl RealtimeResponseStatus {
@@ -225,7 +288,7 @@ impl From<String> for RealtimeResponseStatus {
 }
 
 /// A function-call argument delta after it has been accepted into bounded state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FunctionCallArgumentsDeltaEvent {
     pub event_id: Option<String>,
     pub response_id: String,
@@ -236,8 +299,22 @@ pub struct FunctionCallArgumentsDeltaEvent {
     pub accumulated_bytes: usize,
 }
 
+impl fmt::Debug for FunctionCallArgumentsDeltaEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FunctionCallArgumentsDeltaEvent")
+            .field("event_id", &self.event_id)
+            .field("response_id", &self.response_id)
+            .field("item_id", &self.item_id)
+            .field("call_id", &self.call_id)
+            .field("delta_bytes", &self.delta.len())
+            .field("accumulated_bytes", &self.accumulated_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A completed function-call argument payload and its accumulated delta stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FunctionCallArgumentsDoneEvent {
     pub event_id: Option<String>,
     pub response_id: String,
@@ -247,6 +324,23 @@ pub struct FunctionCallArgumentsDoneEvent {
     pub name: String,
     pub arguments: String,
     pub accumulated_delta: Option<String>,
+}
+
+impl fmt::Debug for FunctionCallArgumentsDoneEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FunctionCallArgumentsDoneEvent")
+            .field("event_id", &self.event_id)
+            .field("response_id", &self.response_id)
+            .field("item_id", &self.item_id)
+            .field("call_id", &self.call_id)
+            .field("arguments_bytes", &self.arguments.len())
+            .field(
+                "accumulated_delta_bytes",
+                &self.accumulated_delta.as_ref().map(String::len),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl FunctionCallArgumentsDoneEvent {
@@ -259,7 +353,7 @@ impl FunctionCallArgumentsDoneEvent {
 }
 
 /// A partial function call drained when its enclosing response finishes first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IncompleteFunctionCall {
     pub response_id: String,
     pub item_id: String,
@@ -267,14 +361,41 @@ pub struct IncompleteFunctionCall {
     pub arguments_delta: String,
 }
 
+impl fmt::Debug for IncompleteFunctionCall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IncompleteFunctionCall")
+            .field("response_id", &self.response_id)
+            .field("item_id", &self.item_id)
+            .field("call_id", &self.call_id)
+            .field("arguments_delta_bytes", &self.arguments_delta.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The terminal event for one response, not for the Realtime session.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RealtimeResponseDoneEvent {
     pub event_id: Option<String>,
     pub response_id: String,
     pub status: RealtimeResponseStatus,
     pub response: Value,
     pub incomplete_function_calls: Vec<IncompleteFunctionCall>,
+}
+
+impl fmt::Debug for RealtimeResponseDoneEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RealtimeResponseDoneEvent")
+            .field("event_id", &self.event_id)
+            .field("response_id", &self.response_id)
+            .field("status", &self.status)
+            .field(
+                "incomplete_function_calls",
+                &self.incomplete_function_calls.len(),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl RealtimeResponseDoneEvent {
@@ -285,7 +406,7 @@ impl RealtimeResponseDoneEvent {
 }
 
 /// A typed OpenAI Realtime server event.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub enum OpenAiRealtimeServerEvent {
     SessionCreated {
@@ -442,6 +563,119 @@ pub enum OpenAiRealtimeServerEvent {
     Unknown(UnknownRealtimeEvent),
 }
 
+impl fmt::Debug for OpenAiRealtimeServerEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (variant, event_id, payload_bytes) = match self {
+            Self::SessionCreated { event_id, .. } => ("SessionCreated", event_id, None),
+            Self::SessionUpdated { event_id, .. } => ("SessionUpdated", event_id, None),
+            Self::InputAudioBufferSpeechStarted { event_id, .. } => {
+                ("InputAudioBufferSpeechStarted", event_id, None)
+            }
+            Self::InputAudioBufferSpeechStopped { event_id, .. } => {
+                ("InputAudioBufferSpeechStopped", event_id, None)
+            }
+            Self::InputAudioBufferCommitted { event_id, .. } => {
+                ("InputAudioBufferCommitted", event_id, None)
+            }
+            Self::InputAudioBufferCleared { event_id, .. } => {
+                ("InputAudioBufferCleared", event_id, None)
+            }
+            Self::ConversationItemCreated { event_id, .. } => {
+                ("ConversationItemCreated", event_id, None)
+            }
+            Self::ConversationItemRetrieved { event_id, .. } => {
+                ("ConversationItemRetrieved", event_id, None)
+            }
+            Self::ConversationItemDone { event_id, .. } => ("ConversationItemDone", event_id, None),
+            Self::ConversationItemTruncated { event_id, .. } => {
+                ("ConversationItemTruncated", event_id, None)
+            }
+            Self::ConversationItemDeleted { event_id, .. } => {
+                ("ConversationItemDeleted", event_id, None)
+            }
+            Self::InputAudioTranscriptionDelta {
+                event_id, delta, ..
+            } => ("InputAudioTranscriptionDelta", event_id, Some(delta.len())),
+            Self::InputAudioTranscriptionCompleted {
+                event_id,
+                transcript,
+                ..
+            } => (
+                "InputAudioTranscriptionCompleted",
+                event_id,
+                Some(transcript.len()),
+            ),
+            Self::InputAudioTranscriptionFailed { event_id, .. } => {
+                ("InputAudioTranscriptionFailed", event_id, None)
+            }
+            Self::ResponseCreated { event_id, .. } => ("ResponseCreated", event_id, None),
+            Self::ResponseOutputItemAdded { event_id, .. } => {
+                ("ResponseOutputItemAdded", event_id, None)
+            }
+            Self::ResponseOutputItemDone { event_id, .. } => {
+                ("ResponseOutputItemDone", event_id, None)
+            }
+            Self::ResponseContentPartAdded { event_id, .. } => {
+                ("ResponseContentPartAdded", event_id, None)
+            }
+            Self::ResponseContentPartDone { event_id, .. } => {
+                ("ResponseContentPartDone", event_id, None)
+            }
+            Self::ResponseOutputTextDelta {
+                event_id, delta, ..
+            } => ("ResponseOutputTextDelta", event_id, Some(delta.len())),
+            Self::ResponseOutputTextDone { event_id, text, .. } => {
+                ("ResponseOutputTextDone", event_id, Some(text.len()))
+            }
+            Self::ResponseOutputAudioTranscriptDelta {
+                event_id, delta, ..
+            } => (
+                "ResponseOutputAudioTranscriptDelta",
+                event_id,
+                Some(delta.len()),
+            ),
+            Self::ResponseOutputAudioTranscriptDone {
+                event_id,
+                transcript,
+                ..
+            } => (
+                "ResponseOutputAudioTranscriptDone",
+                event_id,
+                Some(transcript.len()),
+            ),
+            Self::ResponseOutputAudioDelta {
+                event_id, audio, ..
+            } => ("ResponseOutputAudioDelta", event_id, Some(audio.len())),
+            Self::ResponseOutputAudioDone { event_id, .. } => {
+                ("ResponseOutputAudioDone", event_id, None)
+            }
+            Self::ResponseDone(event) => {
+                return formatter.debug_tuple("ResponseDone").field(event).finish();
+            }
+            Self::ResponseFunctionCallArgumentsDelta(event) => {
+                return formatter
+                    .debug_tuple("ResponseFunctionCallArgumentsDelta")
+                    .field(event)
+                    .finish();
+            }
+            Self::ResponseFunctionCallArgumentsDone(event) => {
+                return formatter
+                    .debug_tuple("ResponseFunctionCallArgumentsDone")
+                    .field(event)
+                    .finish();
+            }
+            Self::Error(event) => return formatter.debug_tuple("Error").field(event).finish(),
+            Self::Unknown(event) => return formatter.debug_tuple("Unknown").field(event).finish(),
+        };
+        let mut debug = formatter.debug_struct(variant);
+        debug.field("event_id", event_id);
+        if let Some(bytes) = payload_bytes {
+            debug.field("payload_bytes", &bytes);
+        }
+        debug.finish_non_exhaustive()
+    }
+}
+
 impl OpenAiRealtimeServerEvent {
     /// Whether this event ends the WebSocket session.
     ///
@@ -451,7 +685,7 @@ impl OpenAiRealtimeServerEvent {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct PendingFunctionCall {
     response_id: String,
     item_id: String,
@@ -462,11 +696,21 @@ struct PendingFunctionCall {
 ///
 /// The decoder retains only bounded function-call argument deltas. It never
 /// treats `response.done` or a server `error` event as a session terminal.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct OpenAiRealtimeDecoder {
     limits: RealtimeCodecLimits,
     pending_function_calls: BTreeMap<String, PendingFunctionCall>,
     pending_argument_bytes: usize,
+}
+
+impl fmt::Debug for OpenAiRealtimeDecoder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiRealtimeDecoder")
+            .field("pending_function_calls", &self.pending_function_calls.len())
+            .field("pending_argument_bytes", &self.pending_argument_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAiRealtimeDecoder {
@@ -861,6 +1105,14 @@ impl OpenAiRealtimeDecoder {
         let call_id = required_string(object, event_type, "call_id")?;
         let name = required_string(object, event_type, "name")?;
         let arguments = required_string(object, event_type, "arguments")?;
+        let maximum = self.limits.max_function_arguments_bytes_per_call;
+        if arguments.len() > maximum {
+            return Err(RealtimeCodecError::FunctionArgumentsTooLarge {
+                call_id,
+                actual: arguments.len(),
+                maximum,
+            });
+        }
         let accumulated_delta = self
             .take_completed_call(&response_id, &item_id, &call_id, event_type)?
             .map(|pending| pending.arguments);
@@ -1004,6 +1256,127 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn realtime_debug_redacts_frames_payloads_errors_and_pending_arguments() {
+        const PRIVATE: &str = "private-payload";
+        let mut decoder = OpenAiRealtimeDecoder::default();
+        let frames = [
+            json!({"type":"session.updated", "session":{"instructions":PRIVATE}}),
+            json!({"type":"conversation.item.created", "item":{"content":[PRIVATE]}}),
+            json!({"type":"conversation.item.input_audio_transcription.completed", "item_id":"item_1", "transcript":PRIVATE}),
+            json!({"type":"conversation.item.input_audio_transcription.failed", "item_id":"item_1", "error":{"message":PRIVATE}}),
+            json!({"type":"response.output_audio.delta", "response_id":"resp_1", "item_id":"item_1", "delta":encode_audio(&Bytes::from_static(PRIVATE.as_bytes()))}),
+            json!({"type":"response.output_audio_transcript.delta", "response_id":"resp_1", "item_id":"item_1", "delta":PRIVATE}),
+            json!({"type":"response.output_text.done", "response_id":"resp_1", "item_id":"item_1", "text":PRIVATE}),
+            json!({"type":"response.function_call_arguments.delta", "response_id":"resp_1", "item_id":"item_1", "call_id":"call_1", "delta":PRIVATE}),
+            json!({"type":"response.function_call_arguments.done", "response_id":"resp_1", "item_id":"item_2", "call_id":"call_2", "name":PRIVATE, "arguments":PRIVATE}),
+            json!({"type":"error", "error":{"message":PRIVATE, "param":PRIVATE, "unknown":PRIVATE}}),
+        ];
+        for frame in frames {
+            let raw = frame.to_string();
+            let decoded = decoder.decode(raw.as_str().into()).unwrap();
+            for debug in [format!("{decoded:?}"), format!("{:?}", decoded.event)] {
+                assert!(!debug.contains(PRIVATE), "{debug}");
+            }
+            assert!(!format!("{:?}", decoded.map(|_| PRIVATE)).contains(PRIVATE));
+        }
+        assert_eq!(decoder.pending_function_calls(), 1);
+        let debug = format!("{decoder:?}");
+        assert!(!debug.contains(PRIVATE), "{debug}");
+        assert!(debug.contains("pending_argument_bytes"));
+
+        let done = decoder
+            .decode(r#"{"type":"response.done","response":{"id":"resp_1","status":"completed","output":["private-payload"]}}"#.into())
+            .unwrap();
+        let OpenAiRealtimeServerEvent::ResponseDone(done) = done.event else {
+            panic!("expected response.done");
+        };
+        for debug in [
+            format!("{done:?}"),
+            format!("{:?}", done.incomplete_function_calls),
+        ] {
+            assert!(!debug.contains(PRIVATE), "{debug}");
+        }
+
+        let clients = [
+            OpenAiRealtimeClientEvent::SessionUpdate {
+                event_id: Some("evt_1".into()),
+                session: json!({"instructions":PRIVATE}),
+            },
+            OpenAiRealtimeClientEvent::InputAudioBufferAppend {
+                event_id: Some("evt_1".into()),
+                audio: Bytes::from_static(PRIVATE.as_bytes()),
+            },
+            OpenAiRealtimeClientEvent::ResponseCreate {
+                event_id: Some("evt_1".into()),
+                response: Some(json!({"instructions":PRIVATE})),
+            },
+            OpenAiRealtimeClientEvent::Custom {
+                event_type: "future.event".into(),
+                event_id: Some("evt_1".into()),
+                fields: Map::from_iter([("payload".to_owned(), json!(PRIVATE))]),
+            },
+        ];
+        for client in clients {
+            let debug = format!("{client:?}");
+            assert!(debug.contains(client.event_type()));
+            assert!(debug.contains("evt_1"));
+            assert!(!debug.contains(PRIVATE), "{debug}");
+        }
+        for frame in [
+            RealtimeInputFrame::Text(PRIVATE),
+            RealtimeInputFrame::Binary(PRIVATE.as_bytes()),
+        ] {
+            let debug = format!("{frame:?}");
+            assert!(debug.contains(&PRIVATE.len().to_string()));
+            assert!(!debug.contains(PRIVATE), "{debug}");
+        }
+    }
+
+    #[test]
+    fn oversized_done_arguments_preserve_accumulated_state() {
+        let limits = RealtimeCodecLimits {
+            max_function_arguments_bytes_per_call: 4,
+            ..RealtimeCodecLimits::default()
+        };
+        let mut decoder = OpenAiRealtimeDecoder::new(limits).unwrap();
+        decoder.decode(r#"{"type":"response.function_call_arguments.delta","response_id":"resp_1","item_id":"item_1","call_id":"call_1","delta":"1234"}"#.into()).unwrap();
+
+        let error = decoder.decode(r#"{"type":"response.function_call_arguments.done","response_id":"resp_1","item_id":"item_1","call_id":"call_1","name":"test","arguments":"123é"}"#.into()).unwrap_err();
+        assert_eq!(
+            error,
+            RealtimeCodecError::FunctionArgumentsTooLarge {
+                call_id: "call_1".into(),
+                actual: 5,
+                maximum: 4
+            }
+        );
+        assert_eq!(decoder.pending_function_calls(), 1);
+        assert_eq!(decoder.pending_function_argument_bytes(), 4);
+
+        let done = decoder.decode(r#"{"type":"response.function_call_arguments.done","response_id":"resp_1","item_id":"item_1","call_id":"call_1","name":"test","arguments":"1234"}"#.into()).unwrap();
+        let OpenAiRealtimeServerEvent::ResponseFunctionCallArgumentsDone(done) = done.event else {
+            panic!("expected function arguments done");
+        };
+        assert_eq!(done.deltas_match_final_arguments(), Some(true));
+        assert_eq!(decoder.pending_function_argument_bytes(), 0);
+    }
+
+    #[test]
+    fn invalid_audio_diagnostics_omit_encoded_bytes() {
+        let error = OpenAiRealtimeDecoder::default()
+            .decode(
+                r#"{"type":"response.output_audio.delta","response_id":"resp_1","item_id":"item_1","delta":"~AAA"}"#
+                    .into(),
+            )
+            .unwrap_err();
+        assert!(matches!(error, RealtimeCodecError::InvalidBase64 { .. }));
+        for diagnostic in [format!("{error:?}"), error.to_string()] {
+            assert!(!diagnostic.contains('~'));
+            assert!(!diagnostic.contains("126"));
+        }
+    }
 
     #[test]
     fn encodes_audio_as_base64_json_text() {

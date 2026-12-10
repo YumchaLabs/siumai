@@ -406,7 +406,8 @@ mod azure {
     use siumai_core::{
         EmbeddingModel, EmbeddingRequest, ErrorKind, ImageModel, ImageRequest, LanguageModel,
         LanguageStreamEvent, MediaData, Model, ModelFamily, ModelId, ModelLookupError, SpeechModel,
-        SpeechRequest, StreamTerminal, TranscriptionModel, TranscriptionRequest,
+        SpeechRequest, StreamTerminal, StructuredOutputSchemaRules, TranscriptionModel,
+        TranscriptionRequest,
     };
     use siumai_providers_compat::{AzureOpenAiProvider, OpenAiCompatibleApiMode};
     use wiremock::matchers::{body_json, body_partial_json};
@@ -419,6 +420,25 @@ mod azure {
             .with_api_key(KEY)
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn azure_profile_explicitly_applies_strict_schema_rules_to_both_language_modes() {
+        let provider = AzureOpenAiProvider::builder()
+            .with_endpoint("https://fixture.openai.azure.com")
+            .with_api_key(KEY)
+            .build()
+            .unwrap();
+        for mode in [
+            OpenAiCompatibleApiMode::ChatCompletions,
+            OpenAiCompatibleApiMode::Responses,
+        ] {
+            let model = provider.language_model_with_mode(mode, "fixture").unwrap();
+            assert_eq!(
+                model.structured_output_schema_rules(),
+                StructuredOutputSchemaRules::strict_object(),
+            );
+        }
     }
 
     #[tokio::test]

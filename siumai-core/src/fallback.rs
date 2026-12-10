@@ -281,13 +281,18 @@ impl FallbackLanguageModel {
         &self,
         attempt: usize,
         candidate: &dyn LanguageModel,
-        options: CallOptions,
+        mut options: CallOptions,
     ) -> Result<CallOptions, Error> {
-        let options = if attempt > 0 && self.policy.strip_mismatched_provider_options {
-            options.without_mismatched_required_provider_options(candidate)
-        } else {
-            options
-        };
+        let strip_mismatched = options.strip_mismatched_fallback_options
+            || (attempt > 0 && self.policy.strip_mismatched_provider_options);
+        if candidate.fallback_plan().is_some() {
+            options.strip_mismatched_fallback_options = strip_mismatched;
+            return Ok(options);
+        }
+        options.strip_mismatched_fallback_options = false;
+        if strip_mismatched {
+            options = options.without_mismatched_required_provider_options(candidate);
+        }
         options.provider_options_for(candidate).map_err(|source| {
             let error = Error::invalid_input("invalid provider options for fallback candidate")
                 .with_source(source);
@@ -304,16 +309,16 @@ impl FallbackLanguageModel {
     }
 
     fn observe_exhausted(&self, attempts: usize, last_error_kind: ErrorKind) {
-        if attempts > 0 {
-            self.observe(|| {
-                let last = &self.candidates[attempts - 1];
-                FallbackEvent::Exhausted {
-                    attempts,
-                    total_candidates: self.candidates.len(),
-                    last_provider: last.provider_id().clone(),
-                    last_model: last.model_id().clone(),
-                    last_error_kind,
-                }
+        if let Some(last) = attempts
+            .checked_sub(1)
+            .and_then(|index| self.candidates.get(index))
+        {
+            self.observe(|| FallbackEvent::Exhausted {
+                attempts,
+                total_candidates: self.candidates.len(),
+                last_provider: last.provider_id().clone(),
+                last_model: last.model_id().clone(),
+                last_error_kind,
             });
         }
     }

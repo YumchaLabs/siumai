@@ -1459,6 +1459,10 @@ pub(crate) struct InteractionUsageWire {
 
 impl InteractionUsageWire {
     pub(super) fn aggregate_usage(&self) -> Usage {
+        let text_output = match &self.output_tokens_by_modality {
+            Some(details) => sum_modality(details, "text"),
+            None => self.total_output_tokens,
+        };
         Usage::default()
             .with_input_tokens(self.total_input_tokens)
             .with_no_cache_input_tokens(
@@ -1468,12 +1472,27 @@ impl InteractionUsageWire {
             )
             .with_output_tokens(self.total_output_tokens)
             // Interactions reports output and thought tokens as separate counts.
-            .with_text_output_tokens(self.total_output_tokens)
+            .with_text_output_tokens(text_output)
             .with_total_tokens(self.total_tokens)
             .with_reasoning_tokens(self.total_thought_tokens)
             .with_cache_read_tokens(self.total_cached_tokens)
             .with_orchestration_tokens(self.total_tool_use_tokens)
+            .with_audio_output_tokens(
+                self.output_tokens_by_modality
+                    .as_deref()
+                    .and_then(|details| sum_modality(details, "audio")),
+            )
     }
+}
+
+fn sum_modality(details: &[ModalityTokensWire], modality: &str) -> Option<u64> {
+    details
+        .iter()
+        .filter(|entry| entry.modality.eq_ignore_ascii_case(modality))
+        .try_fold(None::<u64>, |total, entry| {
+            total.unwrap_or(0).checked_add(entry.tokens).map(Some)
+        })
+        .flatten()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1599,6 +1618,28 @@ mod tests {
             let usage = decode_usage(Some(serde_json::from_value(wire).unwrap())).unwrap();
             assert_eq!(usage.no_cache_input_tokens(), no_cache);
             assert_eq!(usage.text_output_tokens(), output);
+        }
+    }
+
+    #[test]
+    fn output_modalities_keep_text_and_audio_separate_from_the_total() {
+        for (details, expected_text) in [
+            (
+                json!([{"modality":"text","tokens":0}, {"modality":"text","tokens":2}]),
+                Some(2),
+            ),
+            (json!([{"modality":"text","tokens":0}]), Some(0)),
+            (json!([]), None),
+        ] {
+            let mut details = details.as_array().unwrap().clone();
+            details.push(json!({"modality":"Audio","tokens":4}));
+            details.push(json!({"modality":"image","tokens":3}));
+            let wire = json!({"total_output_tokens":9,"total_thought_tokens":1,"output_tokens_by_modality":details});
+            let usage = decode_usage(Some(serde_json::from_value(wire).unwrap())).unwrap();
+            assert_eq!(usage.output_tokens_opt(), Some(9));
+            assert_eq!(usage.text_output_tokens().value(), expected_text);
+            assert_eq!(usage.audio_output_tokens.value(), Some(4));
+            assert_eq!(usage.reasoning_tokens_opt(), Some(1));
         }
     }
 

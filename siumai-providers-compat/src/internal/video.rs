@@ -134,3 +134,52 @@ fn is_http_url(value: &str) -> bool {
                 && url.password().is_none()
         })
 }
+
+/// Validate a provider-bound HTTP(S) input without relying on scheme or authority normalization.
+#[cfg(any(feature = "alibaba", feature = "minimax", feature = "volcengine"))]
+pub(crate) fn is_request_http_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.is_empty()
+        || authority.contains('@')
+        || value.contains('\\')
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return false;
+    }
+
+    is_http_url(value)
+}
+
+/// Check the media type and the shape of standard base64 without decoding the payload.
+#[cfg(any(feature = "alibaba", feature = "minimax", feature = "volcengine"))]
+pub(crate) fn is_base64_data_uri(value: &str) -> bool {
+    let Some((mime, payload)) = value
+        .strip_prefix("data:")
+        .and_then(|value| value.split_once(";base64,"))
+    else {
+        return false;
+    };
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&byte))
+    };
+    let encoded = payload.trim_end_matches('=');
+    mime.split_once('/')
+        .is_some_and(|(kind, subtype)| token(kind) && token(subtype))
+        && !encoded.is_empty()
+        && matches!(
+            (encoded.len() % 4, payload.len() - encoded.len()),
+            (0, 0) | (2, 0 | 2) | (3, 0 | 1)
+        )
+        && encoded
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+}

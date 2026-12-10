@@ -209,11 +209,7 @@ impl LanguageModel for OpenAiCompatibleLanguageModel {
     }
 
     fn structured_output_schema_rules(&self) -> siumai_core::StructuredOutputSchemaRules {
-        if self.descriptor.provider().as_str() == "azure-openai" {
-            siumai_core::StructuredOutputSchemaRules::strict_object()
-        } else {
-            siumai_core::StructuredOutputSchemaRules::generic()
-        }
+        self.runtime.profile.structured_output_schema_rules
     }
 
     async fn generate(

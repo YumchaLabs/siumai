@@ -387,22 +387,24 @@ impl UiStep {
     fn complete_tool(&mut self, result: &ToolResult) -> Result<Vec<UiMessageChunk>, InvalidStep> {
         self.record_result(result, ResultSource::Local)?;
         let mut chunks = Vec::new();
-        self.publish_result(&result.call_id, ResultSource::Local, &mut chunks)?;
+        self.publish_result(&result.call_id, &mut chunks)?;
         Ok(chunks)
     }
 
     fn publish_result(
         &mut self,
         call_id: &str,
-        minimum_source: ResultSource,
         chunks: &mut Vec<UiMessageChunk>,
     ) -> Result<(), InvalidStep> {
         let tool = self.tools.get_mut(call_id).ok_or(InvalidStep)?;
         if tool.published
-            && tool
-                .result
-                .as_ref()
-                .is_some_and(|result| result.source >= minimum_source)
+            && tool.result.as_ref().is_some_and(|result| {
+                matches!(
+                    (tool.local, result.source),
+                    (true, ResultSource::Local)
+                        | (false, ResultSource::Model | ResultSource::Response)
+                )
+            })
             && let Some(result) = tool.result.take()
         {
             if tool
@@ -546,7 +548,7 @@ impl UiStep {
         for (index, part) in content.iter().enumerate() {
             if let ContentPart::ToolCall(call) = part {
                 self.publish_call(call.clone(), &mut chunks)?;
-                self.publish_result(call.id(), ResultSource::Model, &mut chunks)?;
+                self.publish_result(call.id(), &mut chunks)?;
                 continue;
             }
             if let ContentPart::Text { text } = part {
@@ -1019,5 +1021,66 @@ fn approval_request(tool_call_id: String, approval_id: String) -> UiMessageChunk
         input_schema_input: None,
         is_automatic: None,
         signature: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use siumai_core::{ExecutionOwner, ProviderId};
+
+    use super::*;
+
+    #[test]
+    fn run_pairs_early_and_terminal_only_results_after_input_publication() {
+        let mut step = UiStep::new(0, GatewayLimits::default(), true);
+        let result = |id: &str, value: &str| ToolResult {
+            call_id: id.into(),
+            name: "lookup".into(),
+            outcome: ToolOutcome::Success {
+                value: json!(value),
+            },
+        };
+        for (id, value, source) in [
+            ("early", "stale", ResultSource::Model),
+            ("early", "early-result", ResultSource::Model),
+            ("terminal", "replaced-by-terminal", ResultSource::Model),
+            ("terminal", "terminal-result", ResultSource::Response),
+        ] {
+            assert!(step.record_result(&result(id, value), source).is_ok());
+        }
+
+        let mut chunks = Vec::new();
+        for id in ["early", "terminal"] {
+            assert!(step.publish_result(id, &mut chunks).is_ok());
+        }
+        assert!(chunks.is_empty());
+
+        for id in ["early", "terminal"] {
+            chunks.extend(
+                step.model_chunks(LanguageStreamEvent::ToolInputStart {
+                    id: id.into(),
+                    name: "lookup".into(),
+                    owner: ExecutionOwner::Provider {
+                        provider: ProviderId::new("fixture").unwrap(),
+                    },
+                })
+                .unwrap_or_else(|_| panic!("valid provider input")),
+            );
+            let tool = step.tools.get_mut(id).unwrap();
+            tool.published = true;
+            tool.call_name = Some("lookup".into());
+            assert!(step.publish_result(id, &mut chunks).is_ok());
+        }
+
+        assert_eq!(
+            serde_json::to_value(chunks).unwrap(),
+            json!([
+                {"type":"tool-input-start", "toolCallId":"early", "toolName":"lookup", "providerExecuted":true},
+                {"type":"tool-output-available", "toolCallId":"early", "output":"early-result"},
+                {"type":"tool-input-start", "toolCallId":"terminal", "toolName":"lookup", "providerExecuted":true},
+                {"type":"tool-output-available", "toolCallId":"terminal", "output":"terminal-result"},
+            ])
+        );
     }
 }

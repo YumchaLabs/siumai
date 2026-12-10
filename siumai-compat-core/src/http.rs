@@ -225,12 +225,21 @@ pub(crate) fn public_provider_param(value: &str) -> Option<PublicDiagnosticText>
     if value.is_empty() || value.len() > 128 {
         return None;
     }
-    for segment in value.split('.') {
+    let mut descends_into_metadata = false;
+    let mut segments = value.split('.').peekable();
+    while let Some(segment) = segments.next() {
         if !is_valid_param_segment(segment) {
             return None;
         }
+        descends_into_metadata |= segment.starts_with("metadata[")
+            || (segment == "metadata" && segments.peek().is_some());
     }
-    PublicDiagnosticText::new(value).ok()
+    PublicDiagnosticText::new(if descends_into_metadata {
+        "metadata"
+    } else {
+        value
+    })
+    .ok()
 }
 
 #[cfg(feature = "openai-compatible")]

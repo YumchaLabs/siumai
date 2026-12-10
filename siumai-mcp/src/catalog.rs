@@ -198,6 +198,7 @@ fn build_binding(
     })?;
     let maximum = session.config().limits.max_message_bytes();
     let expected_catalog = fingerprint.clone();
+    let effect = policy.effect();
     let tool = Tool::dynamic_with_validator(
         definition.exposed_name.clone(),
         definition.description.clone().unwrap_or_default(),
@@ -209,7 +210,7 @@ fn build_binding(
             let expected_catalog = expected_catalog.clone();
             async move {
                 session
-                    .execute_bound_tool(&remote_name, arguments, &expected_catalog, context)
+                    .execute_bound_tool(&remote_name, arguments, &expected_catalog, effect, context)
                     .await
             }
         },

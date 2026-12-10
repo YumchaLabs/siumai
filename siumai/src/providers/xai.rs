@@ -21,8 +21,9 @@ pub use siumai_providers_compat::xai::{
     XaiFileUpload, XaiFiles, XaiImageModel, XaiLanguageApi, XaiLanguageModel, XaiProvider,
     XaiProviderBuilder, XaiSpeechModel, XaiTranscriptionModel, XaiVideoArtifact,
     XaiVideoAspectRatio, XaiVideoCreateRequest, XaiVideoImage, XaiVideoJob, XaiVideoJobId,
-    XaiVideoJobState, XaiVideoJobs, XaiVideoResolution,
+    XaiVideoJobState, XaiVideoJobs, XaiVideoModel, XaiVideoResolution,
 };
+pub use siumai_providers_compat::{BearerCredential, CredentialRequest};
 
 pub mod models {
     pub use siumai_providers_compat::xai::providers::xai::models::{

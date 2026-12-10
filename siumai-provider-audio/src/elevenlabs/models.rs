@@ -47,6 +47,22 @@ pub const VERIFIED: &[&str] = &[
 
 pub const VERIFIED_TRANSCRIPTION: &[&str] = &[SCRIBE_V1, SCRIBE_V2, SCRIBE_V2_MEDICAL, SCRIBE_V3];
 
+pub(crate) fn is_realtime_transcription(model: &str) -> bool {
+    matches!(model, SCRIBE_V2_REALTIME | SCRIBE_V3_LIVE)
+}
+
+pub(crate) fn is_transcription(model: &str) -> bool {
+    VERIFIED_TRANSCRIPTION.contains(&model) || is_realtime_transcription(model)
+}
+
+pub(crate) fn is_non_transcription(model: &str) -> bool {
+    VERIFIED.contains(&model)
+        || matches!(
+            model,
+            ELEVEN_V4_TURBO | ELEVEN_V3_CONVERSATIONAL | ELEVEN_TEXT_TO_SOUND_V3 | MUSIC_V2_5
+        )
+}
+
 /// Provider-published character budgets for one text-to-speech request.
 pub(crate) fn max_text_chars(model: &str) -> Option<usize> {
     match model {

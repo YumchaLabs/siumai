@@ -5,6 +5,7 @@ mod support;
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::StreamExt;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -49,6 +50,117 @@ fn descriptor(provider: &str) -> ModelDescriptor {
     )
     .with_protocol(ProtocolId::new(format!("{provider}.test")).unwrap())
     .with_replay_domain(ReplayDomain::custom(ReplayDomainId::new(provider).unwrap()))
+}
+
+#[tokio::test]
+async fn nested_first_step_fallback_yields_startup_events_beyond_the_channel_capacity() {
+    let failing =
+        || MockLanguageModel::new().with_error(Error::new(ErrorKind::Unavailable, "offline"));
+    let group = || {
+        let mut group = FallbackLanguageModel::builder(failing());
+        for _ in 0..10 {
+            group = group.fallback(failing());
+        }
+        group.build().unwrap()
+    };
+    let model = FallbackLanguageModel::builder(group())
+        .fallback(group())
+        .fallback(group())
+        .fallback(MockLanguageModel::new().with_text("ready"))
+        .build()
+        .unwrap();
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream_text(model).prompt("hello").into_future(),
+    )
+    .await
+    .expect("the handshake cannot wait for its own consumer")
+    .unwrap();
+    assert!(matches!(
+        stream.next_event().await.unwrap().unwrap(),
+        RunEvent::Started { .. }
+    ));
+    assert!(matches!(
+        stream.next_event().await.unwrap().unwrap(),
+        RunEvent::StepStarted { .. }
+    ));
+    for _ in 0..33 {
+        assert!(matches!(
+            stream.next_event().await.unwrap().unwrap(),
+            RunEvent::ModelTransition { .. }
+        ));
+        assert!(matches!(
+            stream.next_event().await.unwrap().unwrap(),
+            RunEvent::Usage { .. }
+        ));
+    }
+    assert!(matches!(
+        stream.next_event().await.unwrap().unwrap(),
+        RunEvent::ModelTransition { .. }
+    ));
+    assert_eq!(
+        stream
+            .finish()
+            .await
+            .unwrap()
+            .into_completed()
+            .unwrap()
+            .text,
+        "ready"
+    );
+}
+
+#[tokio::test]
+async fn first_step_fallback_fails_cleanly_at_the_startup_event_limit() {
+    let mut leaf = MockLanguageModel::new();
+    for _ in 0..600 {
+        leaf = leaf.with_error(Error::new(ErrorKind::Unavailable, "offline"));
+    }
+    let mut group = FallbackLanguageModel::builder(leaf.clone());
+    for _ in 1..16 {
+        group = group.fallback(leaf.clone());
+    }
+    let group = group.build().unwrap();
+    let mut branch = FallbackLanguageModel::builder(group.clone());
+    for _ in 1..16 {
+        branch = branch.fallback(group.clone());
+    }
+    let branch = branch.build().unwrap();
+    let model = FallbackLanguageModel::builder(branch.clone())
+        .fallback(branch.clone())
+        .fallback(branch)
+        .build()
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), async {
+        stream_text(model).prompt("hello").await
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(leaf.call_count(), 512);
+}
+
+#[tokio::test]
+async fn tools_disabled_rejects_an_incompatible_nested_candidate_before_primary_submission() {
+    let primary = MockLanguageModel::new().with_text("would succeed");
+    let unsupported = MockLanguageModel::new().with_tool_suppression(false);
+    let nested = FallbackLanguageModel::builder(MockLanguageModel::new())
+        .fallback(unsupported.clone())
+        .build()
+        .unwrap();
+    let model = FallbackLanguageModel::builder(primary.clone())
+        .fallback(nested)
+        .build()
+        .unwrap();
+    let error = stream_text(model)
+        .prompt("hello")
+        .call_options(CallOptions::default().with_tools_disabled(true))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_eq!(primary.call_count(), 0);
+    assert_eq!(unsupported.call_count(), 0);
 }
 
 #[tokio::test]

@@ -7,14 +7,14 @@ use serde_json::json;
 use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
     ApiModeId, CacheMiddleware, CallOptions, Cancellation, ContentPart, DefaultSettingsMiddleware,
-    Error, ErrorKind, ExecutionOwner, ExtractReasoningMiddleware, GuardrailDecision,
-    GuardrailMiddleware, InMemoryResponseCache, LanguageCompletionReason, LanguageIncompleteReason,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStreamEvent, LanguageTermination,
-    Message, Model, ModelId, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart,
-    ProtocolId, ProviderId, ProviderProvenance, ProviderScope, ReplayDomain, ReplayDomainId,
-    ResponseCache, SimulateStreamingMiddleware, StreamTerminal, StructuredOutputSpec,
-    TelemetryMiddleware, ToolCall, ToolSpec, TracingMiddleware, Usage, UsageUpdate,
-    wrap_language_model,
+    Error, ErrorKind, ExecutionOwner, ExtractJsonMiddleware, ExtractReasoningMiddleware,
+    FallbackLanguageModel, GuardrailDecision, GuardrailMiddleware, InMemoryResponseCache,
+    LanguageCompletionReason, LanguageIncompleteReason, LanguageModel, LanguageRequest,
+    LanguageResponse, LanguageStreamEvent, LanguageTermination, Message, Model, ModelId,
+    OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart, ProtocolId, ProviderId,
+    ProviderProvenance, ProviderScope, ReplayDomain, ReplayDomainId, ResponseCache, RouteId,
+    SimulateStreamingMiddleware, StreamTerminal, StructuredOutputSpec, TelemetryMiddleware,
+    ToolCall, ToolSpec, TracingMiddleware, Usage, UsageUpdate, wrap_language_model,
 };
 
 fn request() -> LanguageRequest {
@@ -458,6 +458,35 @@ async fn simulated_streaming_applies_inner_stream_text_policy_only_to_streams() 
 }
 
 #[tokio::test]
+async fn simulated_streaming_preserves_stream_text_policy_across_nested_wrappers_and_fallback() {
+    let primary = MockLanguageModel::new()
+        .with_error(Error::new(ErrorKind::Unavailable, "primary unavailable"))
+        .with_error(Error::new(ErrorKind::Unavailable, "primary unavailable"));
+    let guarded = wrap_language_model(
+        MockLanguageModel::new()
+            .with_text("blocked")
+            .with_text("blocked"),
+    )
+    .layer(stream_text_guardrail());
+    let fallback = FallbackLanguageModel::builder(primary)
+        .fallback(guarded)
+        .build()
+        .unwrap();
+    let model = wrap_language_model(fallback).layer(SimulateStreamingMiddleware::new());
+    let ordinary = model
+        .generate(request(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(ordinary.output_text().as_deref(), Some("blocked"));
+    let error = model
+        .stream(request(), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.message(), "guardrail rejected the streamed text");
+    assert!(error.partial().unwrap().content().is_empty());
+}
+
+#[tokio::test]
 async fn generate_error_partials_go_through_response_policy_and_keep_original_error() {
     let mock = MockLanguageModel::new();
     for text in [
@@ -565,6 +594,97 @@ async fn stream_guardrail_sanitizes_failure_and_cancellation_partials_with_obser
         assert_eq!(partial.usage().input_tokens_opt(), Some(0));
         assert_eq!(partial.usage().output_tokens_opt(), Some(6));
         assert_eq!(partial.usage().total_tokens_opt(), None);
+    }
+}
+
+#[tokio::test]
+async fn guarded_partial_policy_survives_rewrapping_and_blocks_observed_text_on_cancellation() {
+    for guardrail in [
+        stream_text_guardrail(),
+        GuardrailMiddleware::builder()
+            .after_response(|response, _| reject_blocked(&response.output_text().unwrap()))
+            .build(),
+    ] {
+        let primary =
+            MockLanguageModel::new().with_error(Error::new(ErrorKind::Unavailable, "unavailable"));
+        let guarded = wrap_language_model(MockLanguageModel::new().with_stream_events(vec![
+            Ok(LanguageStreamEvent::Usage(UsageUpdate::delta(
+                Usage::default().with_output_tokens(8),
+            ))),
+            text_delta("blocked text\n"),
+            completed(text_response("blocked text")),
+        ]))
+        .layer(guardrail);
+        let extracted = wrap_language_model(guarded).layer(ExtractJsonMiddleware);
+        let model = FallbackLanguageModel::builder(primary)
+            .fallback(extracted)
+            .build()
+            .unwrap();
+        let cancellation = Cancellation::new();
+        let mut stream = model
+            .stream(
+                request(),
+                CallOptions::default().with_cancellation(cancellation.clone()),
+            )
+            .await
+            .unwrap()
+            .with_route_context(RouteId::new("fixture").unwrap());
+        assert!(stream.restricts_partial_text());
+        assert!(stream.executed_descriptor().is_some());
+        assert_eq!(
+            stream.executed_route().map(RouteId::as_str),
+            Some("fixture")
+        );
+        while let Some(event) = stream.next().await {
+            match event {
+                LanguageStreamEvent::TextDelta { delta, .. } => {
+                    assert!(delta.contains("blocked"));
+                    cancellation.cancel();
+                    break;
+                }
+                LanguageStreamEvent::Terminal(_) => panic!("expected a text delta before terminal"),
+                _ => {}
+            }
+        }
+        assert!(matches!(
+            stream.next().await,
+            Some(LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                partial: Some(partial), ..
+            })) if partial.content().is_empty() && partial.usage().output_tokens_opt() == Some(8)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn stream_guardrail_keeps_approved_partial_with_reconciled_usage() {
+    let error_partial = PartialLanguageOutput::new(
+        vec![PartialLanguageOutputPart::Text {
+            text: "allowed".into(),
+        }],
+        Usage::default().with_cache_read_tokens(2),
+    )
+    .unwrap();
+    let model = wrap_language_model(MockLanguageModel::new().with_stream_events(vec![
+        text_delta("allowed"),
+        Ok(LanguageStreamEvent::Usage(UsageUpdate::delta(
+            Usage::default().with_output_tokens(6),
+        ))),
+        Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+            error: Error::new(ErrorKind::Provider, "failure").with_partial(error_partial),
+            partial: Some(partial_text("allowed")),
+        })),
+    ]))
+    .layer(stream_text_guardrail());
+    let LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) =
+        terminal_event(&model).await
+    else {
+        panic!("expected a failed terminal");
+    };
+    for partial in [partial.as_ref().unwrap(), error.partial().unwrap()] {
+        assert_eq!(partial.output_text().as_deref(), Some("allowed"));
+        assert_eq!(partial.usage().input_tokens_opt(), Some(0));
+        assert_eq!(partial.usage().output_tokens_opt(), Some(6));
+        assert_eq!(partial.usage().cache_read_tokens_opt(), Some(2));
     }
 }
 

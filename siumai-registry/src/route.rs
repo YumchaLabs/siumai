@@ -56,10 +56,22 @@ impl fmt::Display for RegistryModelContext {
 pub(crate) fn contextualize_lookup(error: ModelLookupError, route: &RouteId) -> ModelLookupError {
     match error {
         ModelLookupError::Construction { source } => ModelLookupError::Construction {
-            source: source.with_route(route.clone()),
+            source: ensure_error_route(source, route),
         },
         error => error,
     }
+}
+
+fn ensure_error_route(error: Error, route: &RouteId) -> Error {
+    if error.context().route.is_some() {
+        error
+    } else {
+        error.with_route(route.clone())
+    }
+}
+
+fn effective_route(model: &(impl Model + ?Sized), route: RouteId) -> RouteId {
+    model.route_id().cloned().unwrap_or(route)
 }
 
 fn resolve_options(options: CallOptions, route: &RouteId) -> Result<CallOptions, Error> {
@@ -126,6 +138,7 @@ pub(crate) fn with_video_route(
 }
 
 const MAX_ROUTE_FALLBACK_DEPTH: usize = 16;
+type RoutedFallbackMemo = HashMap<(usize, usize, RouteId), Arc<dyn LanguageModel>>;
 
 struct RouteLanguageModel {
     inner: Arc<dyn LanguageModel>,
@@ -135,6 +148,7 @@ struct RouteLanguageModel {
 
 impl RouteLanguageModel {
     fn new(inner: Arc<dyn LanguageModel>, route: RouteId) -> Self {
+        let route = effective_route(inner.as_ref(), route);
         let mut memo = HashMap::new();
         Self::from_parts(inner, route, 0, &mut memo)
     }
@@ -143,7 +157,7 @@ impl RouteLanguageModel {
         inner: Arc<dyn LanguageModel>,
         route: RouteId,
         depth: usize,
-        memo: &mut HashMap<(usize, usize), Arc<dyn LanguageModel>>,
+        memo: &mut RoutedFallbackMemo,
     ) -> Self {
         let routed_fallback_candidates = if depth < MAX_ROUTE_FALLBACK_DEPTH {
             inner.fallback_plan().map(|plan| {
@@ -154,13 +168,18 @@ impl RouteLanguageModel {
                         if candidate.fallback_plan().is_none() && candidate.route_id().is_some() {
                             return Arc::clone(candidate);
                         }
-                        let key = (Arc::as_ptr(candidate).cast::<()>() as usize, depth + 1);
+                        let route = effective_route(candidate.as_ref(), route.clone());
+                        let key = (
+                            Arc::as_ptr(candidate).cast::<()>() as usize,
+                            depth + 1,
+                            route.clone(),
+                        );
                         if let Some(cached) = memo.get(&key) {
                             return Arc::clone(cached);
                         }
                         let wrapped: Arc<dyn LanguageModel> = Arc::new(Self::from_parts(
                             Arc::clone(candidate),
-                            route.clone(),
+                            route,
                             depth + 1,
                             memo,
                         ));
@@ -187,7 +206,7 @@ impl Model for RouteLanguageModel {
     }
 
     fn route_id(&self) -> Option<&RouteId> {
-        self.inner.route_id().or(Some(&self.route))
+        Some(&self.route)
     }
 }
 
@@ -206,14 +225,12 @@ impl LanguageModel for RouteLanguageModel {
             )
             .await
             .map(|response| {
+                let route = response.executed_route().unwrap_or(&self.route).clone();
                 response
-                    .ensure_execution_identity(
-                        self.inner.descriptor().clone(),
-                        Some(self.route.clone()),
-                    )
-                    .ensure_executed_route(self.route.clone())
+                    .ensure_execution_identity(self.inner.descriptor().clone(), Some(route.clone()))
+                    .ensure_executed_route(route)
             })
-            .map_err(|error| error.with_route(self.route.clone()))
+            .map_err(|error| ensure_error_route(error, &self.route))
     }
 
     async fn stream(
@@ -229,14 +246,12 @@ impl LanguageModel for RouteLanguageModel {
             )
             .await
             .map(|stream| {
+                let route = stream.executed_route().unwrap_or(&self.route).clone();
                 stream
-                    .ensure_execution_identity(
-                        self.inner.descriptor().clone(),
-                        Some(self.route.clone()),
-                    )
-                    .with_route_context(self.route.clone())
+                    .ensure_execution_identity(self.inner.descriptor().clone(), Some(route.clone()))
+                    .with_route_context(route)
             })
-            .map_err(|error| error.with_route(self.route.clone()))
+            .map_err(|error| ensure_error_route(error, &self.route))
     }
 
     fn supports_tool_suppression(&self) -> bool {
@@ -274,6 +289,7 @@ macro_rules! route_model_wrapper {
 
         impl $wrapper {
             fn new(inner: Arc<dyn $trait>, route: RouteId) -> Self {
+                let route = effective_route(inner.as_ref(), route);
                 Self { inner, route }
             }
         }
@@ -306,7 +322,7 @@ macro_rules! route_model_wrapper {
                         options.with_selected_route_context(self.route.clone()),
                     )
                     .await
-                    .map_err(|error| error.with_route(self.route.clone()))
+                    .map_err(|error| ensure_error_route(error, &self.route))
             }
         }
     };
@@ -360,6 +376,7 @@ struct RouteImageEditModel {
 
 impl RouteImageEditModel {
     fn new(inner: Arc<dyn ImageEditModel>, route: RouteId) -> Self {
+        let route = effective_route(inner.as_ref(), route);
         Self { inner, route }
     }
 }
@@ -396,7 +413,7 @@ impl ImageEditModel for RouteImageEditModel {
                 options.with_selected_route_context(self.route.clone()),
             )
             .await
-            .map_err(|error| error.with_route(self.route.clone()))
+            .map_err(|error| ensure_error_route(error, &self.route))
     }
 }
 
@@ -407,6 +424,7 @@ struct RouteVideoModel {
 
 impl RouteVideoModel {
     fn new(inner: Arc<dyn VideoModel>, route: RouteId) -> Self {
+        let route = effective_route(inner.as_ref(), route);
         Self { inner, route }
     }
 }
@@ -435,7 +453,7 @@ impl VideoModel for RouteVideoModel {
                 options.with_selected_route_context(self.route.clone()),
             )
             .await
-            .map_err(|error| error.with_route(self.route.clone()))
+            .map_err(|error| ensure_error_route(error, &self.route))
     }
 
     async fn video_status(
@@ -450,6 +468,9 @@ impl VideoModel for RouteVideoModel {
                 options.with_selected_route_context(self.route.clone()),
             )
             .await
-            .map_err(|error| error.with_route(self.route.clone()))
+            .map_err(|error| ensure_error_route(error, &self.route))
     }
 }
+
+#[cfg(test)]
+mod tests;

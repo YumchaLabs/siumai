@@ -140,6 +140,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metadata_keys_stay_private_without_redacting_compatible_error_identifiers() {
+        let server = MockServer::start().await;
+        let transport =
+            ProviderTransport::builder(EndpointConfig::local_explicit(server.uri()).unwrap())
+                .build()
+                .unwrap();
+        for (index, (param, public)) in [
+            ("metadata.customer-canary", Some("metadata")),
+            ("input[0].metadata.customer-canary", Some("metadata")),
+            ("metadata[123].customer-canary", Some("metadata")),
+            ("metadata[customer-canary]", None),
+            (
+                "vendor_param[0].threshold",
+                Some("vendor_param[0].threshold"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let target = format!("metadata-{index}");
+            Mock::given(method("GET"))
+                .and(path(format!("/{target}")))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {
+                    "type": "vendor.request",
+                    "code": "vendor-invalid-field",
+                    "param": param
+                }})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let plan = RequestPlan::new(Method::GET, RequestTarget::new(target).unwrap());
+            let response = transport
+                .execute(plan, CallOptions::default())
+                .await
+                .unwrap();
+            let error = response_error(response, "provider rejected the request");
+            let diagnostics = error.diagnostics().unwrap();
+            assert_eq!(diagnostics.provider_param(), public);
+            assert_eq!(diagnostics.provider_code(), Some("vendor-invalid-field"));
+            assert_eq!(diagnostics.provider_type(), Some("vendor.request"));
+            assert!(!format!("{error:?} {error}").contains("customer-canary"));
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn private_param_and_non_identifier_resource_fields_are_dropped_from_public_diagnostics()
     {
         let server = MockServer::start().await;

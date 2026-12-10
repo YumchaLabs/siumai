@@ -1307,6 +1307,7 @@ async fn connect_session<P>(
 where
     P: SessionProtocol,
 {
+    let options = options.resolve_deadline().map_err(Error::from)?;
     if options.has_provider_options() {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -2060,7 +2061,12 @@ impl OpenAiRealtimeClientSecretResource {
         route: OpenAiRealtimeRoute,
         body: &str,
     ) -> Result<Self, OpenAiRealtimeResourceError> {
-        let wire = serde_json::from_str::<ClientSecretWire>(body)?;
+        let wire = serde_json::from_str::<ClientSecretWire>(body).map_err(|error| {
+            OpenAiRealtimeResourceError::InvalidJson {
+                line: error.line(),
+                column: error.column(),
+            }
+        })?;
         validate_client_secret(&wire.value)?;
         validate_resource_session(route, &wire.session)?;
         Ok(Self {
@@ -2120,8 +2126,10 @@ pub enum OpenAiRealtimeResourceError {
     InvalidSecret,
     #[error("OpenAI Realtime client-secret response has no session object")]
     InvalidSession,
-    #[error(transparent)]
-    InvalidJson(#[from] serde_json::Error),
+    #[error(
+        "OpenAI Realtime client-secret response is not valid JSON (line {line}, column {column})"
+    )]
+    InvalidJson { line: usize, column: usize },
 }
 
 fn validate_client_secret(value: &str) -> Result<(), OpenAiRealtimeResourceError> {
@@ -2962,5 +2970,38 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn client_secret_decode_sanitizes_json_type_errors() {
+        let body = r#"{"value":"ek_ok","expires_at":"secret-canary-token","session":{"model":"gpt-realtime"}}"#;
+        let error =
+            OpenAiRealtimeClientSecretResource::decode(OpenAiRealtimeRoute::Conversation, body)
+                .unwrap_err();
+        let rendered = format!("{error:?} {error}");
+        assert!(!rendered.contains("secret-canary-token"));
+        assert!(matches!(
+            error,
+            OpenAiRealtimeResourceError::InvalidJson { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn realtime_connect_resolves_relative_timeout() {
+        let (socket, _sent, _incoming) = mock_socket();
+        let (connector, _) = connector_with_socket(socket);
+        let options = CallOptions::default()
+            .with_timeout(std::time::Duration::MAX)
+            .unwrap();
+        let error = OpenAiRealtimeConfig::new(
+            OpenAiCredential::unauthenticated(),
+            OPENAI_REALTIME_MODEL,
+            local_endpoint(),
+        )
+        .with_connector(connector)
+        .connect(options)
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 }

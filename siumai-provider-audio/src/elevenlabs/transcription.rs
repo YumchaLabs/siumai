@@ -214,6 +214,13 @@ impl TypedProviderOptions for ElevenLabsTranscriptionOptions {
 }
 
 /// Lightweight final-result transcription model sharing one provider runtime.
+///
+/// Known realtime and non-transcription models are rejected before submission.
+/// When ElevenLabs returns a word `type` or `speaker_id`, `TranscriptionResponse::provider`
+/// contains a `words` array in provider order, including entries without timestamps
+/// (such as some audio events). Each entry contains `text`, `start`, `end`, `type`,
+/// and `speaker_id`, with missing optional values represented as JSON null.
+/// Portable segments still contain only entries with both timestamps.
 #[derive(Clone)]
 pub struct ElevenLabsTranscriptionModel {
     pub(crate) runtime: Arc<TranscriptionRuntime>,
@@ -240,10 +247,16 @@ impl ElevenLabsTranscriptionModel {
         options: &ElevenLabsTranscriptionOptions,
     ) -> Result<RequestPlan, Error> {
         let model = self.model_id().as_str();
-        if matches!(model, models::SCRIBE_V2_REALTIME | models::SCRIBE_V3_LIVE) {
+        if models::is_realtime_transcription(model) {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "ElevenLabs realtime transcription is not callable through the final-result adapter",
+            ));
+        }
+        if models::is_non_transcription(model) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "ElevenLabs non-transcription models are not callable through the final-result adapter",
             ));
         }
         let secondary_languages = options
@@ -390,6 +403,10 @@ struct WordWire {
     start: Option<f64>,
     #[serde(default)]
     end: Option<f64>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    speaker_id: Option<String>,
 }
 
 fn decode_response(
@@ -421,6 +438,26 @@ fn decode_response(
     let mut provider = BTreeMap::new();
     provider.insert("transport_attempts".to_string(), Value::from(attempts));
     provider.insert("word_count".to_string(), Value::from(wire.words.len()));
+    if wire
+        .words
+        .iter()
+        .any(|word| word.kind.is_some() || word.speaker_id.is_some())
+    {
+        let words = wire
+            .words
+            .iter()
+            .map(|word| {
+                serde_json::json!({
+                    "text": word.text,
+                    "start": word.start,
+                    "end": word.end,
+                    "type": word.kind,
+                    "speaker_id": word.speaker_id,
+                })
+            })
+            .collect();
+        provider.insert("words".to_string(), Value::Array(words));
+    }
     if let Some(probability) = wire.language_probability {
         provider.insert("language_probability".to_string(), Value::from(probability));
     }
@@ -531,8 +568,9 @@ mod tests {
                         "language_probability": 0.98,
                         "text": "hello world",
                         "words": [
-                            { "text": "hello", "start": 0.0, "end": 0.4, "type": "word" },
-                            { "text": "world", "start": 0.5, "end": 1.0, "type": "word" }
+                            { "text": "hello", "start": 0.0, "end": 0.4, "type": "word", "speaker_id": "speaker_0" },
+                            { "text": "(laughs)", "start": null, "type": "audio_event" },
+                            { "text": "world", "start": 0.5, "end": 1.0, "type": "word", "speaker_id": "speaker_1" }
                         ]
                     })),
             )
@@ -542,6 +580,7 @@ mod tests {
 
         let options = ElevenLabsTranscriptionOptions::new()
             .with_diarize(true)
+            .with_tag_audio_events(true)
             .with_timestamps_granularity(ElevenLabsTimestampGranularity::Word)
             .with_numbers_format(ElevenLabsNumbersFormat::Digits)
             .with_no_verbatim(true)
@@ -567,8 +606,18 @@ mod tests {
         assert_eq!(response.language.as_deref(), Some("en"));
         assert!(response.confidence.is_none());
         assert_eq!(response.provider["language_probability"], 0.98);
+        assert_eq!(response.provider["word_count"], 3);
+        assert_eq!(
+            response.provider["words"],
+            serde_json::json!([
+                { "text": "hello", "start": 0.0, "end": 0.4, "type": "word", "speaker_id": "speaker_0" },
+                { "text": "(laughs)", "start": null, "end": null, "type": "audio_event", "speaker_id": null },
+                { "text": "world", "start": 0.5, "end": 1.0, "type": "word", "speaker_id": "speaker_1" }
+            ])
+        );
         assert_eq!(response.duration_seconds, Some(1.0));
         assert_eq!(response.segments.len(), 2);
+        assert_eq!(response.segments[1].text, "world");
         assert_eq!(response.metadata.request_id.as_deref(), Some("request-1"));
         assert_eq!(response.usage.input_tokens, UsageValue::Unknown);
         assert_eq!(response.usage.output_tokens, UsageValue::Unknown);
@@ -580,7 +629,8 @@ mod tests {
             "name=\"model_id\"",
             models::SCRIBE_V3,
             "name=\"language_code\"",
-            "name=\"diarize\"",
+            "name=\"diarize\"\r\n\r\ntrue\r\n",
+            "name=\"tag_audio_events\"\r\n\r\ntrue\r\n",
             "name=\"timestamps_granularity\"",
             "name=\"numbers_format\"\r\n\r\ndigits\r\n",
             "name=\"no_verbatim\"\r\n\r\ntrue\r\n",
@@ -620,5 +670,36 @@ mod tests {
         let sensitive = error.sensitive_response().unwrap();
         assert!(sensitive.was_truncated());
         assert!(!format!("{error:?}").contains(secret));
+    }
+
+    #[tokio::test]
+    async fn batch_adapter_rejects_known_wrong_endpoint_models_before_transport() {
+        let server = MockServer::start().await;
+        let provider = provider(&server);
+        let request = TranscriptionRequest::new(vec![1_u8, 2, 3], "audio/mpeg").unwrap();
+        for model_id in [
+            models::ELEVEN_MULTILINGUAL_V2,
+            models::ELEVEN_V3_CONVERSATIONAL,
+            models::ELEVEN_TEXT_TO_SOUND_V3,
+            models::MUSIC_V2_5,
+            models::SCRIBE_V2_REALTIME,
+            models::SCRIBE_V3_LIVE,
+        ] {
+            let error = provider
+                .transcription(model_id)
+                .unwrap()
+                .transcribe(request.clone(), CallOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{model_id}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let future = provider.transcription("eleven_future_fixture").unwrap();
+        assert!(
+            future
+                .plan(&request, &ElevenLabsTranscriptionOptions::new())
+                .is_ok()
+        );
     }
 }

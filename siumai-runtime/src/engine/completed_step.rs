@@ -1,10 +1,6 @@
 //! Freeze the local work in an authoritative model response before dispatching any of it.
 
-use std::collections::BTreeSet;
-
-use siumai_core::{
-    ContentPart, Error, ErrorKind, ExecutionOwner, LanguageResponse, ToolOutcome, ToolResult,
-};
+use siumai_core::{ContentPart, Error, ExecutionOwner, LanguageResponse, ToolOutcome, ToolResult};
 
 use crate::tool::{
     ApprovalDecision, ApprovalPolicy, ApprovalRequest, ToolExecutionError, ToolSet,
@@ -35,20 +31,8 @@ impl<T> RunEngine<T> {
         tools: &ToolSet,
         step: u32,
     ) -> Result<ToolPlan, Halt> {
-        if let Some(allowed) = &self.config.allowed_route
-            && response
-                .executed_route()
-                .is_some_and(|actual| actual != allowed)
-        {
-            return Err(Error::new(
-                ErrorKind::Configuration,
-                "model response executed on a route that is not authorized for local tools",
-            )
-            .into());
-        }
         let mut plan = ToolPlan::default();
         let mut budget = self.report.budget.clone();
-        let mut ids = BTreeSet::new();
         let mut validated = Vec::new();
         let mut events = Vec::new();
 
@@ -61,9 +45,9 @@ impl<T> RunEngine<T> {
             })
             .enumerate()
         {
-            if !ids.insert(call.id()) {
+            if !self.local_call_ids.insert(call.id().to_owned()) {
                 return Err(Error::protocol_violation(
-                    "duplicate local tool call identifiers in model step",
+                    "duplicate local tool call identifier in run",
                 )
                 .into());
             }

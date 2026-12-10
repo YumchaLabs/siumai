@@ -18,7 +18,7 @@ use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{
     EmbeddingModelProvider, Error, ErrorContext, ImageModelProvider, LanguageModelProvider,
     ModelFamily, ModelId, ModelLookupError, Provider, ProviderId, ProviderRegistration,
-    ProviderScope, SpeechModelProvider, TranscriptionModelProvider,
+    ProviderScope, SpeechModelProvider, StructuredOutputSchemaRules, TranscriptionModelProvider,
 };
 use siumai_protocol_openai::{
     chat_completions::ChatCompletionsDialect, embedding as embedding_wire, image, speech,
@@ -347,7 +347,8 @@ impl AzureOpenAiProviderBuilder {
                 ChatCompletionsDialect::generic(),
             )?
         }
-        .with_tool_suppression(true);
+        .with_tool_suppression(true)
+        .with_structured_output_schema_rules(StructuredOutputSchemaRules::strict_object());
         let base = profile.recommended_scope();
         let embedding_scope = family_scope(
             base,

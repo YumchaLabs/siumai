@@ -194,26 +194,23 @@ impl CredentialPatch {
         {
             return Err(RequestBuildError::InvalidCredentialQuery);
         }
+        if self.query.iter().any(|(existing, _)| existing == &name) {
+            return Err(RequestBuildError::InvalidCredentialQuery);
+        }
         if self.query.len() >= MAX_CREDENTIAL_QUERY_PAIRS {
             return Err(RequestBuildError::TooManyCredentialQueryParameters {
                 maximum: MAX_CREDENTIAL_QUERY_PAIRS,
             });
         }
-        self.query.push((name, value));
-        let encoded = Zeroizing::new(
-            url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(
-                    self.query
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value.as_str())),
-                )
-                .finish(),
-        );
-        if encoded.len() > MAX_CREDENTIAL_QUERY_BYTES {
+        let encoded_len = encoded_credential_query_len(&self.query)
+            .saturating_add(usize::from(!self.query.is_empty()))
+            .saturating_add(form_urlencoded_pair_len(&name, &value));
+        if encoded_len > MAX_CREDENTIAL_QUERY_BYTES {
             return Err(RequestBuildError::CredentialQueryTooLarge {
                 maximum: MAX_CREDENTIAL_QUERY_BYTES,
             });
         }
+        self.query.push((name, value));
         Ok(self)
     }
 
@@ -222,11 +219,43 @@ impl CredentialPatch {
     }
 }
 
+fn form_urlencoded_pair_len(name: &str, value: &str) -> usize {
+    let name_len: usize = url::form_urlencoded::byte_serialize(name.as_bytes())
+        .map(str::len)
+        .sum();
+    let value_len: usize = url::form_urlencoded::byte_serialize(value.as_bytes())
+        .map(str::len)
+        .sum();
+    name_len.saturating_add(1).saturating_add(value_len)
+}
+
+fn encoded_credential_query_len(query: &[(String, Zeroizing<String>)]) -> usize {
+    query
+        .iter()
+        .enumerate()
+        .fold(0_usize, |total, (index, (name, value))| {
+            total
+                .saturating_add(usize::from(index > 0))
+                .saturating_add(form_urlencoded_pair_len(name, value))
+        })
+}
+
 pub(crate) fn append_credential_query(
     url: &mut Url,
     query: CredentialQuery,
 ) -> Result<(), RequestBuildError> {
     if !query.is_empty() {
+        for (index, (name, _)) in query.iter().enumerate() {
+            if query[..index].iter().any(|(other, _)| other == name) {
+                return Err(RequestBuildError::InvalidCredentialQuery);
+            }
+            if url
+                .query_pairs()
+                .any(|(existing, _)| existing.as_ref() == name.as_str())
+            {
+                return Err(RequestBuildError::InvalidCredentialQuery);
+            }
+        }
         let mut pairs = url.query_pairs_mut();
         for (name, value) in query {
             pairs.append_pair(&name, &value);
@@ -387,5 +416,27 @@ mod tests {
         let unprefixed = sensitive_prefixed_header_value("", "plain-canary-secret").unwrap();
         assert!(unprefixed.is_sensitive());
         assert_eq!(unprefixed.to_str().unwrap(), "plain-canary-secret");
+    }
+
+    #[test]
+    fn duplicate_credential_query_keys_are_rejected() {
+        assert_eq!(
+            CredentialPatch::new()
+                .try_insert_query("key", "first")
+                .unwrap()
+                .try_insert_query("key", "second")
+                .unwrap_err(),
+            RequestBuildError::InvalidCredentialQuery
+        );
+
+        let mut url = Url::parse("https://example.com/v1?key=existing").unwrap();
+        let (_, query, _) = CredentialPatch::new()
+            .try_insert_query("key", "injected")
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            append_credential_query(&mut url, query),
+            Err(RequestBuildError::InvalidCredentialQuery)
+        );
     }
 }

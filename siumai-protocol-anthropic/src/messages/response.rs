@@ -24,7 +24,7 @@ pub fn decode_response(
     requested_model: &ModelId,
 ) -> Result<LanguageResponse, MessagesCodecError> {
     let wire = serde_json::from_slice::<MessageResponseWire>(body)
-        .map_err(MessagesCodecError::JsonDecode)?;
+        .map_err(MessagesCodecError::json_decode)?;
     decode_response_wire(wire, scope, requested_model)
 }
 
@@ -397,12 +397,11 @@ pub(crate) fn map_stop_reason(
 }
 
 pub(crate) fn decode_usage(wire: &UsageWire) -> Usage {
-    let executor_iterations = wire.iterations.as_deref().filter(|iterations| {
-        !iterations.is_empty()
-            && !iterations
-                .iter()
-                .any(|iteration| iteration.kind == MessagesUsageIterationKind::FallbackMessage)
-    });
+    let served_fallback = wire.served_fallback();
+    let executor_iterations = wire
+        .iterations
+        .as_deref()
+        .filter(|iterations| !iterations.is_empty() && served_fallback.is_none());
     let no_cache_input =
         match aggregate_iteration_field(executor_iterations, |iteration| iteration.input_tokens) {
             IterationAggregate::Complete(sum) => UsageValue::from(sum),
@@ -419,18 +418,26 @@ pub(crate) fn decode_usage(wire: &UsageWire) -> Usage {
         aggregate_iteration_cache_field(
             executor_iterations,
             wire,
-            |iteration| iteration.cache_read_input_tokens,
+            |iteration| iteration.cache_read_input_tokens.map(UsageValue::Known),
             wire.cache_read_input_tokens,
         ),
-        wire.cache_read_input_tokens,
+        wire.cache_read_input_tokens
+            .or_else(|| served_fallback.and_then(|iteration| iteration.cache_read_input_tokens)),
     );
     let (cache_write_tokens, cache_write_for_total) = resolve_cache_bucket(
-        aggregate_iteration_cache_field(
-            executor_iterations,
-            wire,
-            |iteration| iteration.cache_creation_input_tokens,
-            wire.cache_creation_input_tokens,
-        ),
+        match served_fallback {
+            Some(iteration) if wire.cache_creation_input_tokens.is_none() => {
+                iteration_cache_write(iteration).map_or(IterationAggregate::NoneReported, |count| {
+                    IterationAggregate::Complete(count.value())
+                })
+            }
+            _ => aggregate_iteration_cache_field(
+                executor_iterations,
+                wire,
+                iteration_cache_write,
+                wire.cache_creation_input_tokens,
+            ),
+        },
         wire.cache_creation_input_tokens,
     );
     let input_tokens = UsageValue::from(
@@ -497,10 +504,21 @@ fn resolve_cache_bucket(
     }
 }
 
+fn iteration_cache_write(iteration: &MessagesUsageIteration) -> Option<UsageValue> {
+    if let Some(count) = iteration.cache_creation_input_tokens {
+        return Some(UsageValue::Known(count));
+    }
+    iteration
+        .cache_creation
+        .as_ref()
+        .filter(|breakdown| !breakdown.is_empty())
+        .map(|breakdown| UsageValue::from(breakdown.total()))
+}
+
 fn aggregate_iteration_cache_field(
     iterations: Option<&[MessagesUsageIteration]>,
     wire: &UsageWire,
-    value: impl Fn(&MessagesUsageIteration) -> Option<u64>,
+    value: impl Fn(&MessagesUsageIteration) -> Option<UsageValue>,
     wire_value: Option<u64>,
 ) -> IterationAggregate {
     let Some(iterations) = iterations else {
@@ -523,7 +541,7 @@ fn aggregate_iteration_cache_field(
         match value(iteration) {
             Some(current) => {
                 saw_present = true;
-                total = total.and_then(|sum| sum.checked_add(current));
+                total = total.and_then(|sum| sum.checked_add(current.value()?));
             }
             None => {
                 // When Anthropic emits compaction + a single message iteration whose

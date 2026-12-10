@@ -116,14 +116,17 @@ impl McpSession {
         let headers = config.origin_headers()?;
         let (url, route, session) = config.into_parts();
         let maximum = session.limits.max_message_bytes();
+        let close_timeout = session.limits.close_timeout();
         Self::connect(session, move |lifetime| {
-            http_transport(&url, maximum, &route, headers, lifetime).map_err(|error| {
-                McpError::Connect(backend_error(
-                    ErrorKind::Transport,
-                    "MCP HTTP client construction failed",
-                    error,
-                ))
-            })
+            http_transport(&url, maximum, close_timeout, &route, headers, lifetime).map_err(
+                |error| {
+                    McpError::Connect(backend_error(
+                        ErrorKind::Transport,
+                        "MCP HTTP client construction failed",
+                        error,
+                    ))
+                },
+            )
         })
         .await
     }

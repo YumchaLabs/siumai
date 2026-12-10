@@ -52,7 +52,7 @@ Callers resolve a route once and pass the returned family trait object to the sa
 used by a concrete model:
 
 ```rust,no_run
-use siumai::prelude::*;
+use siumai::{language, registry::Registry};
 
 async fn summarize(registry: &Registry) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let model = registry.language_model("primary:gpt-5")?;

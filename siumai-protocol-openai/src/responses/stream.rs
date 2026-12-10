@@ -6,15 +6,18 @@ use std::ops::Bound::{Excluded, Unbounded};
 use serde_json::{Map, Value};
 use siumai_core::{
     ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error, ErrorKind, ExecutionOwner,
-    LanguageStreamDecoder, LanguageStreamEvent, ModelId, ProviderScope, ResponseDiagnostics,
-    StreamTerminal, UsageUpdate,
+    LanguageStreamDecoder, LanguageStreamEvent, ModelId, PartialLanguageOutput,
+    PartialLanguageOutputBudget, PartialLanguageOutputPart, ProviderScope, ResponseDiagnostics,
+    StreamTerminal, Usage, UsageUpdate, UsageUpdateKind,
 };
 
 use crate::openai_error::classify_stream_error;
+use crate::outbound::json_size;
+use crate::usage::record_token_breakdown;
 
 use super::response::{
-    decode_response_wire_with_replay, decode_usage, failed_response_error, project_citation,
-    protocol_error,
+    append_partial_content, decode_usage, failed_response_error, merge_usage, partial_output,
+    project_citation, project_response, protocol_error,
 };
 use super::wire::{
     AnnotationWire, OutputContentPart, OutputItem, ResponseErrorWire, ResponseStatus, ResponseWire,
@@ -193,6 +196,25 @@ impl std::fmt::Debug for ResponsesReplayStatus {
 struct TerminalAlignment {
     terminal_to_streamed: Vec<Option<u64>>,
     streamed_to_terminal: BTreeMap<u64, usize>,
+}
+
+enum RetainedOutputItem {
+    Native(Box<OutputItem>),
+    Observed(Vec<PartialLanguageOutputPart>),
+}
+
+struct TerminalReconciliation {
+    events: Vec<LanguageStreamEvent>,
+    partial_content: Vec<PartialLanguageOutputPart>,
+}
+
+impl RetainedOutputItem {
+    fn call_id(&self) -> Option<&str> {
+        match self {
+            Self::Native(item) => item.call_id(),
+            Self::Observed(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,6 +617,7 @@ pub struct ResponsesStreamDecoder {
     turn_budget: ResponsesTurnBudget,
     wire_dialect: ResponsesWireDialect,
     terminal_response: Option<ResponseWire>,
+    observed_usage: Usage,
     response_diagnostics: ResponseDiagnostics,
     replay_status: ResponsesReplayStatus,
 }
@@ -788,6 +811,7 @@ impl ResponsesStreamDecoder {
             turn_budget: ResponsesTurnBudget::default(),
             wire_dialect: ResponsesWireDialect::default(),
             terminal_response: None,
+            observed_usage: Usage::default(),
             response_diagnostics: ResponseDiagnostics::default(),
             replay_status: ResponsesReplayStatus::default(),
         }
@@ -925,7 +949,16 @@ impl ResponsesStreamDecoder {
                 "OpenAI Responses progress event carried a terminal response status",
             ));
         }
-        self.observe_identity(response)
+        let events = self.observe_identity(response)?;
+        if let Some(usage) = &response.usage {
+            self.observe_usage(&decode_usage(usage));
+        }
+        Ok(events)
+    }
+
+    fn observe_usage(&mut self, usage: &Usage) {
+        merge_usage(&mut self.observed_usage, usage, UsageUpdateKind::Snapshot);
+        record_token_breakdown(&mut self.observed_usage);
     }
 
     fn observe_identity(
@@ -1069,9 +1102,9 @@ impl ResponsesStreamDecoder {
 
         let mut events = Vec::new();
         match &item {
-            OutputItem::Message(message) => self.finish_message(message, &mut events)?,
+            OutputItem::Message(message) => self.finish_message(message, false, &mut events)?,
             OutputItem::Reasoning(reasoning) => {
-                self.finish_reasoning_item(item_id, reasoning, &mut events)?;
+                self.finish_reasoning_item(item_id, reasoning, false, &mut events)?;
             }
             OutputItem::FunctionCall(call) => {
                 self.sync_function_call(item_id, call, &mut events)?;
@@ -1250,40 +1283,37 @@ impl ResponsesStreamDecoder {
         &mut self,
         item_id: &str,
         reasoning: &super::wire::ReasoningItemWire,
+        is_partial: bool,
         events: &mut Vec<LanguageStreamEvent>,
     ) -> Result<(), Error> {
-        self.validate_reasoning_lanes(item_id, reasoning)?;
-        for (index, part) in reasoning.summary.iter().enumerate() {
-            self.finish_reasoning_part(
-                item_id,
-                ContentLaneKind::ReasoningSummary,
-                index as u64,
-                &part.text,
-                events,
-            )?;
+        if !is_partial {
+            self.validate_reasoning_lanes(item_id, reasoning)?;
         }
-        for (index, part) in reasoning.content.iter().enumerate() {
-            self.finish_reasoning_part(
-                item_id,
-                ContentLaneKind::ReasoningContent,
-                index as u64,
-                &part.text,
-                events,
-            )?;
+        for (kind, parts) in [
+            (ContentLaneKind::ReasoningSummary, &reasoning.summary),
+            (ContentLaneKind::ReasoningContent, &reasoning.content),
+        ] {
+            for (index, part) in parts.iter().enumerate() {
+                let lane = ContentLaneId::new(item_id, kind, index as u64);
+                self.finish_reasoning_part(lane, &part.text, is_partial, events)?;
+            }
         }
         Ok(())
     }
 
     fn finish_reasoning_part(
         &mut self,
-        item_id: &str,
-        kind: ContentLaneKind,
-        index: u64,
+        lane: ContentLaneId,
         text: &str,
+        is_partial: bool,
         events: &mut Vec<LanguageStreamEvent>,
     ) -> Result<(), Error> {
-        let lane = ContentLaneId::new(item_id, kind, index);
         let streamed = self.reasoning_values.get(&lane).map(String::as_str);
+        if is_partial && streamed.is_some_and(|value| value != text && value.starts_with(text)) {
+            self.replay_status.record_provider_item_conflict();
+            self.end_reasoning(&lane, events);
+            return Ok(());
+        }
         if self.reasoning_ended.contains(&lane) && streamed != Some(text) {
             return Err(protocol_error(
                 "OpenAI reasoning output item disagreed with a completed content lane",
@@ -1525,6 +1555,12 @@ impl ResponsesStreamDecoder {
                 name: name.to_string(),
                 owner: ExecutionOwner::Local,
             });
+            if !initial_input.is_empty() {
+                events.push(LanguageStreamEvent::ToolInputDelta {
+                    id: call_id.to_string(),
+                    delta: initial_input.to_string(),
+                });
+            }
         }
         Ok(())
     }
@@ -1599,7 +1635,11 @@ impl ResponsesStreamDecoder {
         Ok(())
     }
 
-    fn validate_message_lanes(&self, message: &super::wire::MessageItemWire) -> Result<(), Error> {
+    fn validate_message_lanes(
+        &self,
+        message: &super::wire::MessageItemWire,
+        is_partial: bool,
+    ) -> Result<(), Error> {
         let mut expected = BTreeSet::new();
         for (content_index, part) in message.content.iter().enumerate() {
             let content_index = u64::try_from(content_index).map_err(|_| {
@@ -1625,27 +1665,40 @@ impl ResponsesStreamDecoder {
         }
 
         let (lower, upper) = ContentLaneId::bounds(&message.id);
+        let has_terminal_part =
+            |lane: &&ContentLaneId| !is_partial || lane.index < message.content.len() as u64;
         ensure_observed_lanes_are_covered(
-            self.text_started.range(lower.clone()..=upper.clone()),
+            self.text_started
+                .range(lower.clone()..=upper.clone())
+                .filter(has_terminal_part),
             &expected,
         )?;
         ensure_observed_lanes_are_covered(
-            self.text_ended.range(lower.clone()..=upper.clone()),
+            self.text_ended
+                .range(lower.clone()..=upper.clone())
+                .filter(has_terminal_part),
             &expected,
         )?;
         ensure_observed_lanes_are_covered(
             self.text_values
                 .range(lower.clone()..=upper.clone())
-                .map(|(lane, _)| lane),
+                .map(|(lane, _)| lane)
+                .filter(has_terminal_part),
             &expected,
         )?;
         ensure_observed_lanes_are_covered(
             self.refusals
                 .range(lower.clone()..=upper.clone())
-                .map(|(lane, _)| lane),
+                .map(|(lane, _)| lane)
+                .filter(has_terminal_part),
             &expected,
         )?;
-        ensure_observed_lanes_are_covered(self.refusal_ended.range(lower..=upper), &expected)?;
+        ensure_observed_lanes_are_covered(
+            self.refusal_ended
+                .range(lower..=upper)
+                .filter(has_terminal_part),
+            &expected,
+        )?;
 
         let (lower, upper) = CitationId::bounds(&message.id);
         for (identity, streamed) in self.citations.range(lower..=upper) {
@@ -1655,11 +1708,17 @@ impl ResponsesStreamDecoder {
             let annotation_index = usize::try_from(identity.annotation_index).map_err(|_| {
                 protocol_error("OpenAI citation annotation index exceeded the platform limit")
             })?;
+            if is_partial && content_index >= message.content.len() {
+                continue;
+            }
             let Some(OutputContentPart::Text(text)) = message.content.get(content_index) else {
                 return Err(protocol_error(
                     "OpenAI message item omitted a content lane with streamed citations",
                 ));
             };
+            if is_partial && annotation_index >= text.annotations.len() {
+                continue;
+            }
             if text.annotations.get(annotation_index) != Some(streamed) {
                 return Err(protocol_error(
                     "OpenAI message item omitted or changed a streamed citation",
@@ -1713,9 +1772,10 @@ impl ResponsesStreamDecoder {
     fn finish_message(
         &mut self,
         message: &super::wire::MessageItemWire,
+        is_partial: bool,
         events: &mut Vec<LanguageStreamEvent>,
     ) -> Result<(), Error> {
-        self.validate_message_lanes(message)?;
+        self.validate_message_lanes(message, is_partial)?;
         for (content_index, part) in message.content.iter().enumerate() {
             let content_index = u64::try_from(content_index).map_err(|_| {
                 protocol_error("OpenAI message content index exceeded the platform limit")
@@ -1725,6 +1785,19 @@ impl ResponsesStreamDecoder {
                     let lane =
                         ContentLaneId::new(&message.id, ContentLaneKind::Text, content_index);
                     let streamed = self.text_values.get(&lane).map(String::as_str);
+                    if is_partial
+                        && streamed.is_some_and(|value| {
+                            value != text.text && value.starts_with(&text.text)
+                        })
+                    {
+                        self.replay_status.record_provider_item_conflict();
+                        if self.text_ended.insert(lane.clone()) {
+                            events.push(LanguageStreamEvent::TextEnd {
+                                id: lane.event_id(),
+                            });
+                        }
+                        continue;
+                    }
                     if self.text_ended.contains(&lane) && streamed != Some(text.text.as_str()) {
                         return Err(protocol_error(
                             "OpenAI message item disagreed with a completed text lane",
@@ -1796,6 +1869,15 @@ impl ResponsesStreamDecoder {
                     let lane =
                         ContentLaneId::new(&message.id, ContentLaneKind::Refusal, content_index);
                     let streamed = self.refusals.get(&lane).map(String::as_str);
+                    if is_partial
+                        && self.emitted_refusals.contains(&lane)
+                        && streamed.is_some_and(|value| {
+                            value != refusal.refusal && value.starts_with(&refusal.refusal)
+                        })
+                    {
+                        self.replay_status.record_provider_item_conflict();
+                        continue;
+                    }
                     if self.refusal_ended.contains(&lane)
                         && streamed != Some(refusal.refusal.as_str())
                     {
@@ -1853,26 +1935,26 @@ impl ResponsesStreamDecoder {
             ));
         }
         let terminal_status = projected.status.clone();
-        let completion_events =
-            self.reconcile_terminal_items(&mut projected, &alignment, &terminal_status)?;
+        let TerminalReconciliation {
+            events: completion_events,
+            partial_content,
+        } = self.reconcile_terminal_items(&mut projected, &alignment, &terminal_status)?;
         let mut events = self.observe_identity(&projected)?;
         events.extend(completion_events);
         self.replay_status.settle_with_terminal_resource();
-        let decoded = decode_response_wire_with_replay(
-            projected.clone(),
-            &self.scope,
-            &self.requested_model,
-            self.replay_status.is_available(),
-        )?;
         if let Some(usage) = &projected.usage {
-            events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
-                decode_usage(usage),
-            )));
+            let usage = decode_usage(usage);
+            self.observe_usage(&usage);
+            events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(usage)));
         }
-        let (_, portable) = decoded.into_parts();
         let terminal = match &projected.status {
             ResponseStatus::Completed | ResponseStatus::Incomplete => {
-                let response = portable?;
+                let response = project_response(
+                    &projected,
+                    &self.scope,
+                    &self.requested_model,
+                    self.replay_status.is_available(),
+                )?;
                 events.extend(response.content().iter().filter_map(|part| match part {
                     ContentPart::ToolCall(call) => {
                         Some(LanguageStreamEvent::ToolCall(call.clone()))
@@ -1883,39 +1965,19 @@ impl ResponsesStreamDecoder {
                     response: Box::new(response),
                 }
             }
-            ResponseStatus::Cancelled => {
-                let partial = match portable {
-                    Err(mut error) => error.take_partial(),
-                    Ok(_) => {
-                        return Err(protocol_error(
-                            "cancelled Responses resource produced a successful portable response",
-                        ));
-                    }
-                };
-                StreamTerminal::Cancelled {
-                    reason: "OpenAI cancelled the Responses generation".to_string(),
-                    partial,
-                }
-            }
-            ResponseStatus::Failed => {
-                let partial = match portable {
-                    Err(mut error) => error.take_partial(),
-                    Ok(_) => {
-                        return Err(protocol_error(
-                            "failed Responses resource produced a successful portable response",
-                        ));
-                    }
-                };
-                StreamTerminal::Failed {
-                    error: failed_response_error(
-                        &projected,
-                        &self.scope,
-                        &self.requested_model,
-                        self.response_diagnostics.clone(),
-                    ),
-                    partial,
-                }
-            }
+            ResponseStatus::Cancelled => StreamTerminal::Cancelled {
+                reason: "OpenAI cancelled the Responses generation".to_string(),
+                partial: self.bounded_partial(partial_content),
+            },
+            ResponseStatus::Failed => self.failed_terminal(
+                failed_response_error(
+                    &projected,
+                    &self.scope,
+                    &self.requested_model,
+                    self.response_diagnostics.clone(),
+                ),
+                partial_content,
+            ),
             ResponseStatus::Queued | ResponseStatus::InProgress | ResponseStatus::Other(_) => {
                 return Err(protocol_error(
                     "OpenAI Responses terminal event carried a non-terminal status",
@@ -1934,6 +1996,10 @@ impl ResponsesStreamDecoder {
         let object = response.as_object_mut().ok_or_else(|| {
             protocol_error("OpenAI Responses terminal response must be a JSON object")
         })?;
+        let failed_or_cancelled = matches!(
+            object.get("status").and_then(Value::as_str),
+            Some("failed" | "cancelled")
+        );
         let output = object
             .entry("output")
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -1941,7 +2007,7 @@ impl ResponsesStreamDecoder {
             .ok_or_else(|| protocol_error("OpenAI Responses terminal output must be an array"))?;
         self.turn_budget.ensure_output_items(output.len())?;
 
-        let alignment = self.align_terminal_output(output)?;
+        let alignment = self.align_terminal_output(output, failed_or_cancelled)?;
         for (position, terminal) in output.iter_mut().enumerate() {
             let Some(output_index) = alignment.streamed_index(position) else {
                 continue;
@@ -1956,13 +2022,18 @@ impl ResponsesStreamDecoder {
                 terminal_object,
                 streamed,
                 self.completed_items.contains(&output_index),
+                failed_or_cancelled,
                 self.wire_dialect,
             )?;
         }
         Ok(alignment)
     }
 
-    fn align_terminal_output(&mut self, output: &[Value]) -> Result<TerminalAlignment, Error> {
+    fn align_terminal_output(
+        &mut self,
+        output: &[Value],
+        failed_or_cancelled: bool,
+    ) -> Result<TerminalAlignment, Error> {
         let mut call_indices = BTreeMap::<(String, String), Option<u64>>::new();
         for (output_index, item) in &self.items {
             let Some(call_id) = item.call_id() else {
@@ -2074,6 +2145,9 @@ impl ResponsesStreamDecoder {
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty());
+            if failed_or_cancelled && id.is_some() && matches!(kind, "message" | "reasoning") {
+                continue;
+            }
             let candidates = unaligned_by_kind.get(kind);
             let has_unaligned_same_kind = candidates.is_some_and(|indices| !indices.is_empty());
             let candidate = candidates.map_or(UniqueAlignmentCandidate::None, |indices| {
@@ -2153,12 +2227,94 @@ impl ResponsesStreamDecoder {
             "OpenAI emitted an error after establishing the Responses stream",
         );
         self.replay_status.settle_without_terminal_resource();
+        let content = self
+            .items
+            .values()
+            .flat_map(|item| self.observed_partial_content(item))
+            .collect();
         Ok(vec![LanguageStreamEvent::Terminal(
-            StreamTerminal::Failed {
-                error,
-                partial: None,
-            },
+            self.failed_terminal(error, content),
         )])
+    }
+
+    fn failed_terminal(
+        &self,
+        error: Error,
+        content: Vec<PartialLanguageOutputPart>,
+    ) -> StreamTerminal {
+        StreamTerminal::Failed {
+            error,
+            partial: self.bounded_partial(content),
+        }
+    }
+
+    fn bounded_partial(
+        &self,
+        content: Vec<PartialLanguageOutputPart>,
+    ) -> Option<PartialLanguageOutput> {
+        let usage = self.observed_usage.clone();
+        if content.is_empty() {
+            return partial_output(content, usage).ok().flatten();
+        }
+        let overhead = PartialLanguageOutput::new(Vec::new(), usage.clone())
+            .ok()?
+            .encoded_json_bytes();
+        let budget = PartialLanguageOutputBudget::default();
+        let mut remaining = budget.max_total_bytes().saturating_sub(overhead);
+        let mut retained = Vec::new();
+        for part in content {
+            let separator = usize::from(!retained.is_empty());
+            if retained.len() == budget.max_items() || remaining <= separator {
+                break;
+            }
+            let limit = budget.max_item_bytes().min(remaining - separator);
+            if let Ok(bytes) = json_size(&part, limit) {
+                remaining -= bytes + separator;
+                retained.push(part);
+            }
+        }
+        partial_output(retained, usage).ok().flatten()
+    }
+
+    fn observed_partial_content(&self, item: &OutputItem) -> Vec<PartialLanguageOutputPart> {
+        let Some(item_id) = item.id() else {
+            return Vec::new();
+        };
+        let (lower, upper) = ContentLaneId::bounds(item_id);
+        match item {
+            OutputItem::Message(_) => {
+                let text =
+                    self.text_values
+                        .range(lower.clone()..=upper.clone())
+                        .map(|(lane, text)| {
+                            (
+                                lane.index,
+                                PartialLanguageOutputPart::Text { text: text.clone() },
+                            )
+                        });
+                let refusals = self
+                    .refusals
+                    .range(lower..=upper)
+                    .filter(|(lane, _)| self.emitted_refusals.contains(*lane))
+                    .map(|(lane, reason)| {
+                        (
+                            lane.index,
+                            PartialLanguageOutputPart::Refusal {
+                                reason: Some(reason.clone()),
+                            },
+                        )
+                    });
+                let mut parts = text.chain(refusals).collect::<Vec<_>>();
+                parts.sort_by_key(|(index, _)| *index);
+                parts.into_iter().map(|(_, part)| part).collect()
+            }
+            OutputItem::Reasoning(_) => self
+                .reasoning_values
+                .range(lower..=upper)
+                .map(|(_, text)| PartialLanguageOutputPart::Reasoning { text: text.clone() })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn opaque_stream_event(
@@ -2195,9 +2351,11 @@ impl ResponsesStreamDecoder {
         response: &mut ResponseWire,
         alignment: &TerminalAlignment,
         status: &ResponseStatus,
-    ) -> Result<Vec<LanguageStreamEvent>, Error> {
+    ) -> Result<TerminalReconciliation, Error> {
+        let is_partial = matches!(status, ResponseStatus::Failed | ResponseStatus::Cancelled);
         let mut missing_portable_items = Vec::new();
         let mut completion_events = Vec::new();
+        let mut reconciled_observations = BTreeMap::new();
         let tracked = std::mem::take(&mut self.items);
 
         for (output_index, streamed) in tracked {
@@ -2206,12 +2364,18 @@ impl ResponsesStreamDecoder {
                 let terminal = response.output.get(index).ok_or_else(|| {
                     protocol_error("OpenAI terminal alignment exceeded the output array")
                 })?;
-                if streamed_complete {
+                let omitted_content = is_partial
+                    && match terminal {
+                        OutputItem::Message(message) => message.content.is_empty(),
+                        OutputItem::Reasoning(reasoning) => {
+                            reasoning.summary.is_empty() && reasoning.content.is_empty()
+                        }
+                        _ => false,
+                    };
+                if streamed_complete && !omitted_content {
                     compare_terminal_item(&streamed, terminal, true, &mut self.replay_status)?;
                 } else if is_portable_item(&streamed) {
-                    if matches!(status, ResponseStatus::Failed | ResponseStatus::Cancelled)
-                        && matches!(&streamed, OutputItem::FunctionCall(_))
-                    {
+                    if is_partial && matches!(&streamed, OutputItem::FunctionCall(_)) {
                         compare_item_transition(
                             &streamed,
                             terminal,
@@ -2219,7 +2383,21 @@ impl ResponsesStreamDecoder {
                             &mut self.replay_status,
                         )?;
                     } else {
-                        self.complete_portable_item(&streamed, terminal, &mut completion_events)?;
+                        self.complete_portable_item(
+                            &streamed,
+                            terminal,
+                            is_partial,
+                            &mut completion_events,
+                        )?;
+                        if is_partial {
+                            let observed = self.observed_partial_content(&streamed);
+                            let mut snapshot = Vec::new();
+                            append_partial_content(terminal, &mut snapshot);
+                            if observed != snapshot {
+                                self.replay_status.record_provider_item_conflict();
+                            }
+                            reconciled_observations.insert(index, observed);
+                        }
                     }
                 } else {
                     compare_item_transition(&streamed, terminal, true, &mut self.replay_status)?;
@@ -2229,7 +2407,8 @@ impl ResponsesStreamDecoder {
                     item @ (OutputItem::FunctionCall(_)
                     | OutputItem::Message(_)
                     | OutputItem::Reasoning(_)) => {
-                        missing_portable_items.push((output_index, item));
+                        missing_portable_items
+                            .push((output_index, RetainedOutputItem::Native(Box::new(item))));
                     }
                     OutputItem::CustomToolCall(_)
                     | OutputItem::Program(_)
@@ -2240,8 +2419,13 @@ impl ResponsesStreamDecoder {
                     }
                 }
             } else if is_portable_item(&streamed) {
-                if matches!(status, ResponseStatus::Failed | ResponseStatus::Cancelled) {
+                if is_partial {
                     self.replay_status.record_provider_item_conflict();
+                    let observed = self.observed_partial_content(&streamed);
+                    if !observed.is_empty() {
+                        missing_portable_items
+                            .push((output_index, RetainedOutputItem::Observed(observed)));
+                    }
                 } else {
                     return Err(protocol_error(
                         "OpenAI terminal response omitted an in-progress portable output item",
@@ -2252,7 +2436,7 @@ impl ResponsesStreamDecoder {
             }
         }
 
-        let mut insertions = BTreeMap::<usize, Vec<OutputItem>>::new();
+        let mut insertions = BTreeMap::<usize, Vec<RetainedOutputItem>>::new();
         if !missing_portable_items.is_empty() {
             let mut terminal_only_prefix = Vec::with_capacity(response.output.len() + 1);
             terminal_only_prefix.push(0usize);
@@ -2270,7 +2454,7 @@ impl ResponsesStreamDecoder {
                 }
             }
 
-            let mut gaps = BTreeMap::<(usize, usize), Vec<(u64, OutputItem)>>::new();
+            let mut gaps = BTreeMap::<(usize, usize), Vec<(u64, RetainedOutputItem)>>::new();
             for (output_index, item) in missing_portable_items {
                 let start = alignment
                     .previous_terminal_index(output_index)
@@ -2310,32 +2494,66 @@ impl ResponsesStreamDecoder {
                     .extend(items.into_iter().map(|(_, item)| item));
             }
         }
-        if !insertions.is_empty() {
+        let mut partial_content = Vec::new();
+        let mut append_observations = |position, item: &OutputItem, content: &mut Vec<_>| {
+            if let Some(parts) = reconciled_observations.remove(&position) {
+                content.extend(parts);
+            } else {
+                append_partial_content(item, content);
+            }
+        };
+        if insertions.is_empty() {
+            if is_partial {
+                for (index, item) in response.output.iter().enumerate() {
+                    append_observations(index, item, &mut partial_content);
+                }
+            }
+        } else {
             let terminal_output = std::mem::take(&mut response.output);
-            let terminal_len = terminal_output.len();
             let inserted = insertions.values().map(Vec::len).sum::<usize>();
             let mut merged = Vec::with_capacity(terminal_output.len().saturating_add(inserted));
-            for (position, terminal) in terminal_output.into_iter().enumerate() {
+            for (position, terminal) in terminal_output
+                .into_iter()
+                .map(Some)
+                .chain([None])
+                .enumerate()
+            {
                 if let Some(items) = insertions.remove(&position) {
-                    merged.extend(items);
+                    for item in items {
+                        match item {
+                            RetainedOutputItem::Native(item) => {
+                                if is_partial {
+                                    append_partial_content(&item, &mut partial_content);
+                                }
+                                merged.push(*item);
+                            }
+                            RetainedOutputItem::Observed(parts) => partial_content.extend(parts),
+                        }
+                    }
                 }
-                merged.push(terminal);
-            }
-            if let Some(items) = insertions.remove(&terminal_len) {
-                merged.extend(items);
+                if let Some(terminal) = terminal {
+                    if is_partial {
+                        append_observations(position, &terminal, &mut partial_content);
+                    }
+                    merged.push(terminal);
+                }
             }
             debug_assert!(insertions.is_empty());
             response.output = merged;
         }
         self.turn_budget
             .ensure_output_items(response.output.len())?;
-        Ok(completion_events)
+        Ok(TerminalReconciliation {
+            events: completion_events,
+            partial_content,
+        })
     }
 
     fn complete_portable_item(
         &mut self,
         streamed: &OutputItem,
         terminal: &OutputItem,
+        is_partial: bool,
         events: &mut Vec<LanguageStreamEvent>,
     ) -> Result<(), Error> {
         let item_id = streamed
@@ -2349,9 +2567,9 @@ impl ResponsesStreamDecoder {
         }
         compare_item_transition(streamed, terminal, true, &mut self.replay_status)?;
         match terminal {
-            OutputItem::Message(message) => self.finish_message(message, events)?,
+            OutputItem::Message(message) => self.finish_message(message, is_partial, events)?,
             OutputItem::Reasoning(reasoning) => {
-                self.finish_reasoning_item(&item_id, reasoning, events)?;
+                self.finish_reasoning_item(&item_id, reasoning, is_partial, events)?;
             }
             OutputItem::FunctionCall(call) => self.sync_function_call(&item_id, call, events)?,
             _ => unreachable!("complete_portable_item only accepts portable items"),
@@ -2364,6 +2582,7 @@ fn reconcile_terminal_item_value(
     terminal: &mut Map<String, Value>,
     streamed: &OutputItem,
     streamed_complete: bool,
+    is_partial: bool,
     dialect: ResponsesWireDialect,
 ) -> Result<(), Error> {
     let streamed_value = streamed.to_value().map_err(|source| {
@@ -2387,7 +2606,13 @@ fn reconcile_terminal_item_value(
                 dialect.allows_message_position_identity(),
             )?;
             compare_required_terminal_field(terminal, streamed, "role")?;
-            if streamed_complete {
+            let omitted_content = is_partial
+                && (terminal.get("content").is_none()
+                    || terminal
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty));
+            if streamed_complete && !omitted_content {
                 reconcile_message_content_field(terminal, streamed, dialect)?;
             }
         }

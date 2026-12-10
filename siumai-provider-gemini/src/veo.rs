@@ -411,6 +411,7 @@ impl fmt::Debug for GeminiVeoOperationMetadata {
 pub enum GeminiVeoOperationState {
     Pending,
     Succeeded(GeminiVeoResult),
+    Cancelled(GeminiVeoFailure),
     Failed(GeminiVeoFailure),
 }
 
@@ -690,23 +691,25 @@ impl GeminiVideoModel {
                 }
                 (VideoJobState::Succeeded, result.videos, None)
             }
+            DecodedVeoState::Cancelled(failure) => {
+                if let Some(code) = failure.code {
+                    provider.insert("google.video_error_code".to_string(), code.into());
+                }
+                (
+                    VideoJobState::Cancelled,
+                    Vec::new(),
+                    Some("Veo video generation was cancelled".to_string()),
+                )
+            }
             DecodedVeoState::Failed(failure) => {
                 if let Some(code) = failure.code {
                     provider.insert("google.video_error_code".to_string(), code.into());
                 }
-                if failure.code == Some(1) {
-                    (
-                        VideoJobState::Cancelled,
-                        Vec::new(),
-                        Some("Veo video generation was cancelled".to_string()),
-                    )
-                } else {
-                    (
-                        VideoJobState::Failed,
-                        Vec::new(),
-                        Some("Veo video generation failed".to_string()),
-                    )
-                }
+                (
+                    VideoJobState::Failed,
+                    Vec::new(),
+                    Some("Veo video generation failed".to_string()),
+                )
             }
         };
         Ok(VideoJobStatus {
@@ -969,6 +972,7 @@ fn decode_operation(
 
     let state = match wire.decode_state(VeoApi::Gemini)? {
         DecodedVeoState::Pending => GeminiVeoOperationState::Pending,
+        DecodedVeoState::Cancelled(failure) => GeminiVeoOperationState::Cancelled(failure),
         DecodedVeoState::Failed(failure) => GeminiVeoOperationState::Failed(failure),
         DecodedVeoState::Succeeded(result) => {
             let videos = result
@@ -1012,6 +1016,7 @@ fn check_operation_name(wire: &OperationWire, expected_name: Option<&str>) -> Re
 enum DecodedVeoState {
     Pending,
     Succeeded(DecodedVeoResult),
+    Cancelled(GeminiVeoFailure),
     Failed(GeminiVeoFailure),
 }
 
@@ -1028,10 +1033,17 @@ impl OperationWire {
             (true, Some(response), None) => {
                 Ok(DecodedVeoState::Succeeded(response.decode_result(api)?))
             }
-            (true, None, Some(error)) => Ok(DecodedVeoState::Failed(GeminiVeoFailure {
-                code: error.code,
-                details_present: error.details.is_some_and(|details| !details.is_empty()),
-            })),
+            (true, None, Some(error)) => {
+                let failure = GeminiVeoFailure {
+                    code: error.code,
+                    details_present: error.details.is_some_and(|details| !details.is_empty()),
+                };
+                if failure.code == Some(1) {
+                    Ok(DecodedVeoState::Cancelled(failure))
+                } else {
+                    Ok(DecodedVeoState::Failed(failure))
+                }
+            }
             _ => Err(Error::protocol_violation(
                 "Veo operation status contradicts its terminal payload",
             )),
@@ -1808,5 +1820,36 @@ mod tests {
         assert_eq!(status.state, VideoJobState::Cancelled);
         assert_eq!(status.provider["google.video_error_code"], 1);
         poll.assert_async().await;
+
+        let native_poll = server
+            .mock(
+                "GET",
+                "/v1beta/models/veo-3.1-generate-preview/operations/op-cancel",
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                json!({
+                    "name": format!("models/{VEO_3_1_GENERATE_PREVIEW}/operations/op-cancel"),
+                    "done": true,
+                    "error": {"code": 1, "message": "Operation cancelled"}
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let provider = provider(server.url());
+        let reference = GeminiVeoOperationRef::from_parts(
+            &provider.profile().veo_scope(),
+            ModelId::new(VEO_3_1_GENERATE_PREVIEW).unwrap(),
+            format!("models/{VEO_3_1_GENERATE_PREVIEW}/operations/op-cancel"),
+        )
+        .unwrap();
+        let op = provider.veo().get(&reference).await.unwrap();
+        assert!(matches!(
+            op.state,
+            GeminiVeoOperationState::Cancelled(GeminiVeoFailure { code: Some(1), .. })
+        ));
+        native_poll.assert_async().await;
     }
 }

@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use siumai_core::{
-    ApiModeId, Citation, ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
-    LanguageIncompleteReason, LanguageResponse, LanguageStreamEvent, LanguageTermination,
-    MediaData, MessageRole, ModelId, OpaqueProviderItem, PartialLanguageOutput,
-    PartialLanguageOutputPart, ProtocolId, ProviderId, ProviderProvenance, ProviderScope,
-    ReasoningEffort, ReplayDomain, ReplayDomainId, StreamTerminal, ToolCall, ToolChoice,
-    ToolOutcome, Usage, UsageUpdate,
+    ApiModeId, Citation, ContentPart, DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT, Error,
+    ErrorKind, ExecutionOwner, LanguageCompletionReason, LanguageIncompleteReason, LanguageRequest,
+    LanguageResponse, LanguageStreamEvent, LanguageTermination, MediaData, Message, MessageRole,
+    ModelId, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart, ProtocolId,
+    ProviderId, ProviderProvenance, ProviderScope, ReasoningEffort, ReplayDomain, ReplayDomainId,
+    StreamTerminal, ToolCall, ToolChoice, ToolOutcome, Usage, UsageUpdate, UsageValue,
 };
 use siumai_protocol_openai::responses::{
     AssistantRefusal, FunctionToolStrict, MAX_INBOUND_REQUEST_BYTES, ResponsesSseEncoder,
@@ -227,6 +227,34 @@ fn decodes_multimodal_history_function_calls_results_and_reasoning() {
     assert_eq!(format.name, "result");
     assert_eq!(format.description.as_deref(), Some("Shape"));
     assert!(format.strict);
+}
+
+#[test]
+fn assistant_text_and_function_calls_replay_in_content_order() {
+    let request = LanguageRequest::new(vec![
+        Message::assistant_parts([
+            ContentPart::text("before"),
+            ContentPart::ToolCall(tool_call()),
+            ContentPart::text("after"),
+        ])
+        .unwrap(),
+    ]);
+    let wire = encode_request(
+        &responses_scope(),
+        &model(),
+        &request,
+        false,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        wire["input"],
+        json!([
+            {"role":"assistant", "content":[{"type":"output_text", "text":"before"}]},
+            {"type":"function_call", "call_id":"call_1", "name":"lookup", "arguments":"{\"count\":1}"},
+            {"role":"assistant", "content":[{"type":"output_text", "text":"after"}]}
+        ])
+    );
 }
 
 #[test]
@@ -483,6 +511,74 @@ fn responses_json_preserves_incomplete_and_empty_output() {
         json!({"reason":"content_filter"})
     );
     assert!(encoded.get("usage").is_none());
+}
+
+#[test]
+fn responses_usage_aggregates_only_complete_orchestration_breakdowns() {
+    for (input, output, expected) in [
+        (Some(2), Some(3), UsageValue::Known(5)),
+        (Some(0), Some(0), UsageValue::Known(0)),
+        (Some(2), None, UsageValue::Unknown),
+        (None, Some(3), UsageValue::Unknown),
+        (Some(u64::MAX), Some(1), UsageValue::Unknown),
+    ] {
+        let resource = json!({
+            "id":"resp_usage", "model":model().as_str(), "status":"completed", "output":[],
+            "usage":{
+                "input_tokens_details":{"orchestration_input_tokens":input},
+                "output_tokens_details":{"orchestration_output_tokens":output}
+            }
+        });
+        let decoded = decode_response(
+            resource.to_string().as_bytes(),
+            &responses_scope(),
+            &model(),
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.portable().unwrap().usage().orchestration_tokens,
+            expected
+        );
+    }
+}
+
+#[test]
+fn responses_json_and_sse_round_trip_cache_write_and_orchestration_counts() {
+    for (cache_write, orchestration) in [(0, 9), (5, 0)] {
+        let usage = Usage::default()
+            .with_cache_write_tokens(cache_write)
+            .with_orchestration_tokens(orchestration);
+        let response =
+            LanguageResponse::completed(Vec::new(), LanguageCompletionReason::Stop, usage.clone())
+                .unwrap();
+        let json = encode_responses_response(&response, model().as_str()).unwrap();
+        assert_eq!(
+            json["usage"]["input_tokens_details"]["cache_write_tokens"],
+            cache_write
+        );
+        assert_eq!(json["usage"]["orchestration_tokens"], orchestration);
+        let decoded =
+            decode_response(json.to_string().as_bytes(), &responses_scope(), &model()).unwrap();
+        assert_eq!(decoded.portable().unwrap().usage(), &usage);
+
+        let mut encoder = ResponsesSseEncoder::new();
+        let mut frames = encoder.encode(&started()).unwrap();
+        frames.extend(
+            encoder
+                .encode(&LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                    usage.clone(),
+                )))
+                .unwrap(),
+        );
+        frames.extend(encoder.encode(&terminal(completed(Vec::new()))).unwrap());
+        let events = round_trip(&frames);
+        assert!(events.iter().any(
+            |event| matches!(event, LanguageStreamEvent::Usage(update) if update.usage() == &usage)
+        ));
+        assert!(
+            matches!(events.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) if response.usage() == &usage)
+        );
+    }
 }
 
 #[test]
@@ -883,6 +979,207 @@ fn failed_responses_stream_preserves_partial_content_and_redacts_error_diagnosti
         matches!(events.last(), Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial: Some(partial) }))
         if error.kind() == ErrorKind::RateLimited && partial.output_text().as_deref() == Some("visible"))
     );
+}
+
+fn responses_decoder_with_open_lanes() -> ResponsesStreamDecoder {
+    let mut decoder = ResponsesStreamDecoder::new(responses_scope(), model());
+    for frame in [
+        json!({"type":"response.created", "response":{
+            "id":"resp_partial", "model":model().as_str(), "status":"in_progress",
+            "output":[], "usage":{"input_tokens":7}}}),
+        json!({"type":"response.output_item.added", "output_index":0, "item":{
+            "type":"message", "id":"msg_0", "role":"assistant", "content":[]}}),
+        json!({"type":"response.output_text.delta", "item_id":"msg_0", "content_index":0, "delta":"visible"}),
+        json!({"type":"response.output_item.added", "output_index":1, "item":{
+            "type":"reasoning", "id":"rs_1", "summary":[]}}),
+        json!({"type":"response.reasoning_summary_text.delta", "item_id":"rs_1", "summary_index":0, "delta":"summary"}),
+        json!({"type":"response.output_item.added", "output_index":2, "item":{
+            "type":"function_call", "id":"fc_2", "call_id":"call_2", "name":"lookup", "arguments":"{"}}),
+    ] {
+        let events = decoder.decode(&frame.to_string()).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LanguageStreamEvent::ToolCall(_)))
+        );
+    }
+    decoder
+}
+
+#[test]
+fn responses_error_event_retains_delivered_text_reasoning_and_usage() {
+    let mut decoder = responses_decoder_with_open_lanes();
+    let events = decoder
+        .decode(
+            &json!({
+                "type":"error", "code":"rate_limit_exceeded", "message":"private provider detail"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let [
+        LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+            error,
+            partial: Some(partial),
+        }),
+    ] = events.as_slice()
+    else {
+        panic!("expected one failed terminal with partial output");
+    };
+    assert_eq!(error.kind(), ErrorKind::RateLimited);
+    assert!(matches!(partial.content(), [
+        PartialLanguageOutputPart::Text { text }, PartialLanguageOutputPart::Reasoning { text: reasoning }
+    ] if text == "visible" && reasoning == "summary"));
+    assert_eq!(partial.usage().input_tokens_opt(), Some(7));
+    assert_eq!(partial.usage().output_tokens_opt(), None);
+    assert!(decoder.terminal_response().is_none());
+    assert!(decoder.finish().unwrap().is_empty());
+}
+
+#[test]
+fn responses_failed_and_cancelled_terminals_reconcile_missing_or_shortened_lanes() {
+    for status in ["failed", "cancelled"] {
+        for (output, expected_text, expected_reasoning) in [
+            (json!([]), "visible", "summary"),
+            (
+                json!([
+                    {"type":"message", "id":"msg_0", "role":"assistant", "content":[]},
+                    {"type":"reasoning", "id":"rs_1", "summary":[]}
+                ]),
+                "visible",
+                "summary",
+            ),
+            (
+                json!([
+                    {"type":"message", "id":"msg_0", "role":"assistant", "content":[{"type":"output_text", "text":"vis"}]},
+                    {"type":"reasoning", "id":"rs_1", "summary":[{"type":"summary_text", "text":"summary extended"}]}
+                ]),
+                "visible",
+                "summary extended",
+            ),
+            (
+                json!([
+                    {"type":"reasoning", "id":"rs_1", "summary":[{"type":"summary_text", "text":"summary"}]},
+                    {"type":"message", "id":"msg_late", "role":"assistant", "content":[{"type":"output_text", "text":" later"}]}
+                ]),
+                "visible later",
+                "summary",
+            ),
+        ] {
+            let mut decoder = responses_decoder_with_open_lanes();
+            let events = decoder
+                .decode(
+                    &json!({
+                        "type":format!("response.{status}"), "response":{
+                            "id":"resp_partial", "model":model().as_str(), "status":status,
+                            "output":output, "usage":{"output_tokens":3}
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            let partial = match (
+                status,
+                events.last().and_then(LanguageStreamEvent::terminal),
+            ) {
+                (
+                    "failed",
+                    Some(StreamTerminal::Failed {
+                        partial: Some(partial),
+                        ..
+                    }),
+                )
+                | (
+                    "cancelled",
+                    Some(StreamTerminal::Cancelled {
+                        partial: Some(partial),
+                        ..
+                    }),
+                ) => partial,
+                _ => panic!("expected {status} terminal with partial output"),
+            };
+            assert_eq!(partial.output_text().as_deref(), Some(expected_text));
+            assert_eq!(
+                partial
+                    .content()
+                    .iter()
+                    .filter_map(|part| match part {
+                        PartialLanguageOutputPart::Reasoning { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                [expected_reasoning]
+            );
+            assert_eq!(partial.usage().input_tokens_opt(), Some(7));
+            assert_eq!(partial.usage().output_tokens_opt(), Some(3));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, LanguageStreamEvent::ToolCall(_)))
+            );
+            assert_eq!(
+                decoder.terminal_response().unwrap().output.len(),
+                output.as_array().unwrap().len()
+            );
+            assert!(!decoder.replay_status().is_available());
+            assert!(decoder.finish().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn responses_failure_omits_an_oversized_lane_and_keeps_other_observations() {
+    let mut decoder = responses_decoder_with_open_lanes();
+    decoder
+        .decode(
+            &json!({
+                "type":"response.output_text.delta", "item_id":"msg_0", "content_index":0,
+                "delta":"x".repeat(DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT)
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let events = decoder
+        .decode(&json!({"type":"error", "code":"server_error", "message":"failed"}).to_string())
+        .unwrap();
+    let Some(StreamTerminal::Failed {
+        error,
+        partial: Some(partial),
+    }) = events.last().and_then(LanguageStreamEvent::terminal)
+    else {
+        panic!("expected bounded partial after over-budget text");
+    };
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert!(
+        matches!(partial.content(), [PartialLanguageOutputPart::Reasoning { text }] if text == "summary")
+    );
+    assert_eq!(partial.usage().input_tokens_opt(), Some(7));
+    assert!(partial.validate().is_ok());
+}
+
+#[test]
+fn responses_emits_initial_function_arguments_once_before_later_deltas() {
+    let mut decoder = ResponsesStreamDecoder::new(responses_scope(), model());
+    let item = json!({
+        "type":"function_call", "id":"fc_1", "call_id":"call_1", "name":"lookup", "arguments":"{\"count\":"
+    });
+    let events = decoder
+        .decode(
+            &json!({"type":"response.output_item.added", "output_index":0, "item":item})
+                .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(events.as_slice(), [
+        LanguageStreamEvent::ToolInputStart { id, name, owner: ExecutionOwner::Local },
+        LanguageStreamEvent::ToolInputDelta { id: delta_id, delta }
+    ] if id == "call_1" && name == "lookup" && delta_id == id && delta == "{\"count\":"));
+
+    let events = decoder.decode(&json!({"type":"response.function_call_arguments.delta", "item_id":"fc_1", "delta":"1}"}).to_string()).unwrap();
+    assert!(
+        matches!(events.as_slice(), [LanguageStreamEvent::ToolInputDelta { id, delta }] if id == "call_1" && delta == "1}")
+    );
+    let events = decoder.decode(&json!({"type":"response.function_call_arguments.done", "item_id":"fc_1", "arguments":"{\"count\":1}"}).to_string()).unwrap();
+    assert!(events.is_empty());
 }
 
 #[test]

@@ -998,7 +998,7 @@ async fn run_orders_terminal_text_before_prepared_tools_in_each_step() {
 }
 
 #[tokio::test]
-async fn run_pairs_early_and_terminal_only_results_after_input_publication() {
+async fn incomplete_run_does_not_publish_model_results_for_unexecuted_local_calls() {
     let call = |id: &str| ToolCall::local(id, "lookup", json!({})).unwrap();
     let result = |id: &str, value: &str| ToolResult {
         call_id: id.into(),
@@ -1034,15 +1034,16 @@ async fn run_pairs_early_and_terminal_only_results_after_input_publication() {
         .unwrap();
     let chunks = run_chunks(agent.stream("Check results").await.unwrap()).await;
     assert_eq!(
-        chunks[2..6],
+        chunks,
         [
+            json!({"type":"start"}),
+            json!({"type":"start-step"}),
             json!({"type":"tool-input-available", "toolCallId":"early", "toolName":"lookup", "input":{}, "providerExecuted":false}),
-            json!({"type":"tool-output-available", "toolCallId":"early", "output":"early-result"}),
             json!({"type":"tool-input-available", "toolCallId":"terminal", "toolName":"lookup", "input":{}, "providerExecuted":false}),
-            json!({"type":"tool-output-available", "toolCallId":"terminal", "output":"terminal-result"}),
+            json!({"type":"finish-step"}),
+            json!({"type":"finish", "finishReason":"length"}),
         ]
     );
-    assert_eq!(chunks.len(), 8);
 }
 
 #[tokio::test]

@@ -74,11 +74,10 @@ pub struct DecodedRealtimeEvent<T> {
     pub raw_json: String,
 }
 
-impl<T: fmt::Debug> fmt::Debug for DecodedRealtimeEvent<T> {
+impl<T> fmt::Debug for DecodedRealtimeEvent<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("DecodedRealtimeEvent")
-            .field("event", &self.event)
             .field("event_type", &self.event_type())
             .field("raw_json_bytes", &self.raw_json.len())
             .finish_non_exhaustive()
@@ -119,7 +118,7 @@ pub struct UnknownRealtimeEvent {
 }
 
 /// An OpenAI `error` event returned as recoverable protocol data.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct OpenAiRealtimeServerError {
     pub event_id: Option<String>,
     pub message: String,
@@ -128,6 +127,18 @@ pub struct OpenAiRealtimeServerError {
     pub related_event_id: Option<String>,
     pub param: Option<Value>,
     pub details: Map<String, Value>,
+}
+
+impl fmt::Debug for OpenAiRealtimeServerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiRealtimeServerError")
+            .field("event_id", &self.event_id)
+            .field("related_event_id", &self.related_event_id)
+            .field("message_bytes", &self.message.len())
+            .field("detail_fields", &self.details.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAiRealtimeServerError {
@@ -176,7 +187,12 @@ pub(crate) fn parse_frame(
 
     let raw =
         serde_json::from_str::<Value>(text).map_err(|error| RealtimeCodecError::InvalidJson {
-            message: error.to_string(),
+            message: format!(
+                "{:?} at line {}, column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            ),
         })?;
     let Value::Object(object) = raw else {
         return Err(RealtimeCodecError::EventMustBeObject);
@@ -306,10 +322,10 @@ pub(crate) fn decode_audio(
     let decoded =
         STANDARD
             .decode(encoded.as_bytes())
-            .map_err(|error| RealtimeCodecError::InvalidBase64 {
+            .map_err(|_| RealtimeCodecError::InvalidBase64 {
                 event_type: event_type.to_owned(),
                 field,
-                message: error.to_string(),
+                message: "invalid audio encoding".to_owned(),
             })?;
 
     if decoded.len() > limits.max_decoded_audio_bytes_per_event {

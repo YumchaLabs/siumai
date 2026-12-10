@@ -43,6 +43,11 @@ pub(crate) struct UsageWire {
 
 impl UsageWire {
     pub fn merge(&mut self, update: Self) {
+        if self.served_fallback().is_none() && update.served_fallback().is_some() {
+            self.cache_creation_input_tokens = None;
+            self.cache_read_input_tokens = None;
+            self.extra.remove("cache_creation");
+        }
         merge_optional(&mut self.input_tokens, update.input_tokens);
         merge_optional(&mut self.output_tokens, update.output_tokens);
         merge_optional(
@@ -63,6 +68,13 @@ impl UsageWire {
         merge_optional(&mut self.server_tool_use, update.server_tool_use);
         merge_optional(&mut self.iterations, update.iterations);
         self.extra.extend(update.extra);
+    }
+
+    pub fn served_fallback(&self) -> Option<&MessagesUsageIteration> {
+        self.iterations
+            .as_ref()?
+            .iter()
+            .rfind(|iteration| iteration.kind == MessagesUsageIterationKind::FallbackMessage)
     }
 
     pub fn provider_details(&self) -> Map<String, Value> {
@@ -169,7 +181,7 @@ impl<'de> Deserialize<'de> for MessagesUsageIterationKind {
 }
 
 /// Cache creation tokens attributed to each TTL in a usage iteration.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct MessagesIterationCacheCreation {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +190,41 @@ pub struct MessagesIterationCacheCreation {
     pub ephemeral_1h_input_tokens: Option<u64>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
+}
+
+impl MessagesIterationCacheCreation {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ephemeral_5m_input_tokens.is_none()
+            && self.ephemeral_1h_input_tokens.is_none()
+            && self.extra.is_empty()
+    }
+
+    pub(crate) fn total(&self) -> Option<u64> {
+        if !self.extra.is_empty() {
+            return None;
+        }
+        self.ephemeral_5m_input_tokens?
+            .checked_add(self.ephemeral_1h_input_tokens?)
+    }
+}
+
+impl<'de> Deserialize<'de> for MessagesIterationCacheCreation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut extra = BTreeMap::<String, Value>::deserialize(deserializer)?;
+        let mut take_count = |field| {
+            let count = extra.get(field).and_then(Value::as_u64)?;
+            extra.remove(field);
+            Some(count)
+        };
+        Ok(Self {
+            ephemeral_5m_input_tokens: take_count("ephemeral_5m_input_tokens"),
+            ephemeral_1h_input_tokens: take_count("ephemeral_1h_input_tokens"),
+            extra,
+        })
+    }
 }
 
 /// Per-model billing details from the Anthropic Messages `usage.iterations` array.

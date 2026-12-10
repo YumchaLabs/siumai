@@ -573,6 +573,53 @@ async fn cache_prewarm_reuses_messages_with_zero_output_and_requires_cache_confi
         .await
         .expect("automatic cache prewarm");
     assert_eq!(automatic.id(), Some("msg_automatic_prewarm"));
+
+    // Provider-level default automatic caching should also satisfy prewarm_cache precheck.
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_json(json!({
+            "model": "future-model",
+            "max_tokens": 0,
+            "stream": false,
+            "cache_control": { "type": "ephemeral", "ttl": "5m" },
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "warm from defaults"}]}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_default_auto_prewarm",
+            "type": "message",
+            "role": "assistant",
+            "model": "future-model",
+            "content": [],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 4, "cache_creation_input_tokens": 6, "output_tokens": 0 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let default_cached_provider =
+        AnthropicProvider::builder(AnthropicCredential::unauthenticated())
+            .with_endpoint(
+                EndpointConfig::local_explicit(format!("{}/v1/", server.uri())).expect("endpoint"),
+            )
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("test-prewarm").expect("replay domain"),
+            ))
+            .with_default_options(
+                AnthropicMessagesOptions::new()
+                    .with_automatic_cache(AnthropicCacheTtl::FiveMinutes),
+            )
+            .build()
+            .expect("provider");
+    let from_defaults = default_cached_provider
+        .language("future-model")
+        .expect("model")
+        .prewarm_cache(
+            LanguageRequest::new(vec![Message::user("warm from defaults")]),
+            AnthropicMessagesOptions::new(),
+        )
+        .await
+        .expect("provider default automatic cache prewarm");
+    assert_eq!(from_defaults.id(), Some("msg_default_auto_prewarm"));
 }
 
 #[tokio::test]

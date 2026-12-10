@@ -19,6 +19,7 @@ use siumai_compat_core::media::{
     status_error_kind,
 };
 
+use super::models;
 use super::options::DeepgramSpeechOptions;
 use super::provider::merge_options;
 
@@ -27,6 +28,9 @@ const MAX_TEXT_CHARACTERS: usize = 2_000;
 const SENSITIVE_BODY_LIMIT: usize = 64 * 1024;
 
 /// Lightweight buffered speech model over the Deepgram Aura API.
+///
+/// A request voice overrides the handle's model ID. The selected ID cannot be
+/// a Deepgram transcription or Flux model because this adapter uses `/v1/speak`.
 #[derive(Clone)]
 pub struct DeepgramSpeechModel {
     pub(crate) runtime: Arc<MediaRuntime>,
@@ -58,6 +62,12 @@ impl DeepgramSpeechModel {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "Deepgram speech voice/model identifier is invalid",
+            ));
+        }
+        if models::is_flux(model) || models::is_prerecorded_transcription(model) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Deepgram transcription and Flux models are not callable through the Aura /v1/speak adapter",
             ));
         }
         let format = request.format().unwrap_or("mp3");
@@ -342,5 +352,51 @@ mod tests {
             .unwrap();
         let debug = format!("{:?}", provider.default_speech_model().unwrap());
         assert!(!debug.contains("secret-key"));
+    }
+
+    #[tokio::test]
+    async fn aura_adapter_rejects_wrong_endpoint_models_and_voice_overrides_before_transport() {
+        let server = wiremock::MockServer::start().await;
+        let provider = DeepgramProvider::builder(DeepgramCredential::unauthenticated())
+            .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
+            .build()
+            .unwrap();
+        let aura = provider.default_speech_model().unwrap();
+        let request = SpeechRequest::new("hello").unwrap();
+
+        for model_id in [
+            models::realtime::FLUX_GENERAL_EN,
+            "flux-fixture-voice",
+            models::transcription::NOVA_3,
+            "base-general",
+        ] {
+            let error = provider
+                .speech(model_id)
+                .unwrap()
+                .synthesize(request.clone(), CallOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{model_id}");
+
+            let error = aura
+                .synthesize(
+                    request.clone().with_voice(model_id).unwrap(),
+                    CallOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{model_id}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let future = provider.speech("future-voice").unwrap();
+        assert!(future.plan(&request, DeepgramSpeechOptions::new()).is_ok());
+        assert!(
+            aura.plan(
+                &request.with_voice("aura-2-fixture-voice").unwrap(),
+                DeepgramSpeechOptions::new(),
+            )
+            .is_ok()
+        );
     }
 }

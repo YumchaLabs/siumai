@@ -150,6 +150,7 @@ impl ProxyBasicCredential {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Result<Self, TransportConfigError> {
+        let password = Zeroizing::new(password.into());
         let username = username.into();
         validate_credential_field("proxy_username", &username)?;
         if username.contains(':') {
@@ -157,7 +158,6 @@ impl ProxyBasicCredential {
                 field: "proxy_username",
             });
         }
-        let password = Zeroizing::new(password.into());
         validate_credential_field("proxy_password", &password)?;
         Ok(Self { username, password })
     }

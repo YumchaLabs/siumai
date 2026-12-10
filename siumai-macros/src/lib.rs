@@ -188,12 +188,25 @@ fn resolve_runtime_path(override_path: Option<Path>) -> (TokenStream2, String) {
 }
 
 fn is_tool_context_type(ty: &Type) -> bool {
-    if let Type::Path(tp) = ty
-        && let Some(last) = tp.path.segments.last()
-    {
-        return last.ident == "ToolContext";
-    }
-    false
+    const CONTEXT_PATHS: &[&[&str]] = &[
+        &["ToolContext"],
+        &["siumai", "runtime", "ToolContext"],
+        &["siumai_runtime", "ToolContext"],
+        &["siumai_runtime", "tool", "ToolContext"],
+    ];
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    let segments = &path.path.segments;
+    path.qself.is_none()
+        && (path.path.leading_colon.is_none() || segments.len() > 1)
+        && CONTEXT_PATHS.iter().any(|expected| {
+            segments.len() == expected.len()
+                && segments
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(segment, name)| segment.ident == *name && segment.arguments.is_none())
+        })
 }
 
 fn parameter_type(mut ty: &Type) -> &Type {
@@ -213,6 +226,8 @@ fn parameter_type(mut ty: &Type) -> &Type {
 /// `.tool(get_weather_tool)` or `.tool(get_weather_tool())`. Use explicit generic arguments
 /// on the factory when its state parameters do not let Rust infer them. An optional
 /// `ToolContext` parameter receives runtime metadata when the runtime calls the function.
+/// Import the runtime type as `ToolContext` or use a canonical qualified path such as
+/// `siumai::runtime::ToolContext` or `siumai_runtime::ToolContext`.
 ///
 /// Parameters marked `#[state]` become constructor arguments in declaration order. Each
 /// value must be owned and implement `Clone + Send + Sync + 'static`. The tool clones these
@@ -241,6 +256,25 @@ fn parameter_type(mut ty: &Type) -> &Type {
 /// assert_eq!(greet(Arc::from("Hi"), "Sam".into()), "Hi, Sam!");
 /// let greeting = greet_tool(Arc::from("Hello"));
 /// assert_eq!(greeting.as_binding().unwrap().name(), "greet");
+/// ```
+///
+/// For parallel scheduling, the runtime requires both a read-only effect and parallel-safe
+/// concurrency. `read_only` sets both. `parallel_safe` alone leaves the tool side-effecting,
+/// so the runtime still schedules it sequentially.
+///
+/// ```
+/// use siumai_macros::tool;
+/// use siumai_runtime::tool::{ToolConcurrency, ToolEffect};
+///
+/// #[tool(read_only, parallel_safe)]
+/// fn lookup(id: u32) -> u32 {
+///     id
+/// }
+///
+/// let lookup = lookup_tool();
+/// let binding = lookup.as_binding().unwrap();
+/// assert_eq!(binding.effect(), ToolEffect::ReadOnly);
+/// assert!(matches!(binding.concurrency(), ToolConcurrency::SafeParallel { .. }));
 /// ```
 ///
 /// ```compile_fail
@@ -279,7 +313,7 @@ fn parameter_type(mut ty: &Type) -> &Type {
 /// - `name = "..."` — wire tool name (defaults to the Rust function name)
 /// - `factory = "..."` — override the generated factory function name
 /// - `read_only` — marks the tool as read-only and parallel-safe
-/// - `parallel_safe` — allows concurrent execution across tool calls
+/// - `parallel_safe` — sets the concurrency flag without changing the tool effect
 /// - `needs_approval` — requires explicit host approval before execution
 /// - `needs_approval = "path"` — use `Fn(&Value) -> bool` on the validated arguments
 /// - `to_model_output = "path"` — use `Fn(Value) -> ToolOutput` to map a successful result
@@ -629,7 +663,7 @@ mod tests {
             ),
             (
                 quote!(
-                    fn bad(first: ToolContext, second: runtime::ToolContext) {}
+                    fn bad(first: ToolContext, second: siumai_runtime::ToolContext) {}
                 ),
                 "#[tool] accepts at most one ToolContext parameter",
             ),
@@ -664,6 +698,27 @@ mod tests {
             )
             .expect_err("unsupported tool signature");
             assert_eq!(error.to_string(), diagnostic, "{function}");
+        }
+    }
+
+    #[test]
+    fn recognizes_only_supported_tool_context_paths() {
+        for ty in [
+            parse_quote!(ToolContext),
+            parse_quote!(siumai::runtime::ToolContext),
+            parse_quote!(siumai_runtime::ToolContext),
+            parse_quote!(::siumai_runtime::tool::ToolContext),
+        ] {
+            assert!(is_tool_context_type(&ty), "{ty:?}");
+        }
+        for ty in [
+            parse_quote!(::ToolContext),
+            parse_quote!(domain::ToolContext),
+            parse_quote!(domain::siumai_runtime::ToolContext),
+            parse_quote!(<Domain as Trait>::ToolContext),
+            parse_quote!(ToolContext<Domain>),
+        ] {
+            assert!(!is_tool_context_type(&ty), "{ty:?}");
         }
     }
 

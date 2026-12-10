@@ -1,5 +1,6 @@
 //! Observability, reports, and streaming consumers for the run engine.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,11 +19,12 @@ use siumai_core::{
 use tokio::sync::mpsc;
 
 use crate::provider_deferred::ProviderDeferredLedger;
+use crate::smooth_stream::{TextBuffer, wait_for_chunk};
 use crate::tool::{ApprovalRequest, ToolExecutionError};
 use crate::{
     ApprovalSuspension, ArrayElementExtractor, BudgetError, BudgetLedger, OutputMode,
     ProjectionLoss, ProjectionPolicy, ProjectionScope, ProviderDeferredObservation,
-    SmoothStreamOptions, StepUsageSummary, StructuredOutputFailureKind, smooth_text_stream,
+    SmoothStreamOptions, StepUsageSummary, StructuredOutputFailureKind,
 };
 
 /// Settlement of a proposed model step or one candidate in a fallback plan.
@@ -471,11 +473,13 @@ impl fmt::Debug for RunEvent {
 pub struct RunStream<T = String> {
     driver: Option<BoxFuture<'static, Result<RunOutcome<T>, Error>>>,
     events: mpsc::Receiver<RunEvent>,
+    startup_events: VecDeque<RunEvent>,
     outcome: Option<Result<Box<RunOutcome<T>>, Arc<Error>>>,
     cancellation: Cancellation,
     mode: OutputMode,
     terminal_seen: bool,
     step_emitted_text_bytes: usize,
+    smooth_buffer: TextBuffer,
 }
 
 impl<T> fmt::Debug for RunStream<T> {
@@ -493,15 +497,19 @@ impl<T> RunStream<T> {
         events: mpsc::Receiver<RunEvent>,
         cancellation: Cancellation,
         mode: OutputMode,
+        startup_events: VecDeque<RunEvent>,
+        step_emitted_text_bytes: usize,
     ) -> Self {
         Self {
             driver: Some(driver),
             events,
+            startup_events,
             outcome: None,
             cancellation,
             mode,
             terminal_seen: false,
-            step_emitted_text_bytes: 0,
+            step_emitted_text_bytes,
+            smooth_buffer: TextBuffer::default(),
         }
     }
 
@@ -538,30 +546,35 @@ impl<T> RunStream<T> {
     where
         T: Send,
     {
-        let text_mode = self.mode == OutputMode::Text;
         async_stream::stream! {
-            while let Some(event) = self.next().await {
-                match event {
-                    Ok(RunEvent::TextDelta { delta, .. }) => {
-                        yield Ok(delta);
-                    }
-                    Ok(RunEvent::StepFinished { record }) if text_mode => {
-                        if let Some(final_text) = record.response().output_text()
-                            && self.step_emitted_text_bytes < final_text.len()
-                            && final_text.is_char_boundary(self.step_emitted_text_bytes)
-                        {
-                            let remainder = final_text[self.step_emitted_text_bytes..].to_owned();
-                            self.step_emitted_text_bytes = final_text.len();
-                            if !remainder.is_empty() {
-                                yield Ok(remainder);
-                            }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => yield Err(error),
-                }
+            if let Some(buffered) = self.smooth_buffer.take_remaining() {
+                yield Ok(buffered);
+            }
+            while let Some(delta) = self.next_text_delta().await {
+                yield delta;
             }
         }
+    }
+
+    async fn next_text_delta(&mut self) -> Option<Result<String, Error>> {
+        while let Some(event) = self.next().await {
+            match event {
+                Ok(RunEvent::TextDelta { delta, .. }) => return Some(Ok(delta)),
+                Ok(RunEvent::StepFinished { record }) if self.mode == OutputMode::Text => {
+                    if let Some(final_text) = record.response().output_text()
+                        && self.step_emitted_text_bytes < final_text.len()
+                        && final_text.is_char_boundary(self.step_emitted_text_bytes)
+                    {
+                        let remainder = final_text[self.step_emitted_text_bytes..].to_owned();
+                        self.step_emitted_text_bytes = final_text.len();
+                        return Some(Ok(remainder));
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        None
     }
 
     pub fn smooth_text_stream(
@@ -571,7 +584,28 @@ impl<T> RunStream<T> {
     where
         T: Send,
     {
-        smooth_text_stream(self.text_stream(), options)
+        async_stream::try_stream! {
+            let mut scanned = 0;
+            let mut eof = false;
+            loop {
+                if let Some(end) = self.smooth_buffer.chunk_end(options.chunking, &mut scanned, eof) {
+                    wait_for_chunk(options.delay, std::future::pending()).await;
+                    scanned = 0;
+                    yield self.smooth_buffer.take_prefix(end);
+                } else if eof {
+                    break;
+                } else {
+                    match self.next_text_delta().await {
+                        Some(Ok(delta)) => self.smooth_buffer.append(delta),
+                        Some(Err(error)) => {
+                            self.smooth_buffer = TextBuffer::default();
+                            Err(error)?;
+                        }
+                        None => eof = true,
+                    }
+                }
+            }
+        }
     }
 
     /// Parsed previews when enabled on [`crate::Output`], followed by the validated JSON.
@@ -633,6 +667,10 @@ impl<T> Stream for RunStream<T> {
         if self.terminal_seen {
             return Poll::Ready(None);
         }
+        if let Some(event) = self.startup_events.pop_front() {
+            self.track_event(&event);
+            return Poll::Ready(Some(Ok(event)));
+        }
         // Do not poll the driver past an available event. Dropping after a lifecycle
         // event thus prevents work that would only begin on the next consumer poll.
         if let Poll::Ready(Some(event)) = self.events.poll_recv(cx) {
@@ -640,8 +678,11 @@ impl<T> Stream for RunStream<T> {
             return Poll::Ready(Some(Ok(event)));
         }
         if let Some(driver) = &mut self.driver
-            && let Poll::Ready(outcome) = driver.as_mut().poll(cx)
+            && let Poll::Ready(mut outcome) = driver.as_mut().poll(cx)
         {
+            if let Ok(RunOutcome::Suspended(suspension)) = &mut outcome {
+                suspension.set_step_emitted_text_bytes(self.step_emitted_text_bytes);
+            }
             self.driver = None;
             self.outcome = Some(outcome.map(Box::new).map_err(Arc::new));
         }

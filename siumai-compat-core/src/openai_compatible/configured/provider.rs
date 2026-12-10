@@ -684,6 +684,19 @@ mod tests {
     };
 
     #[test]
+    fn custom_azure_named_relay_does_not_inherit_strict_schema_rules() {
+        let provider = OpenAiCompatibleProvider::custom("azure-openai", "https://relay.example")
+            .unwrap()
+            .build()
+            .unwrap();
+        let model = provider.language("future-model").unwrap();
+        assert_eq!(
+            model.structured_output_schema_rules(),
+            siumai_core::StructuredOutputSchemaRules::generic(),
+        );
+    }
+
+    #[test]
     fn custom_constructor_selects_endpoint_policy_and_isolates_replay() {
         use siumai_transport::{EndpointPolicy, LocalNetworkGrant};
 

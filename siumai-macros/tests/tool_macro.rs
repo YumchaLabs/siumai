@@ -15,6 +15,18 @@ use siumai_runtime::{
 };
 use tokio::sync::Notify;
 
+mod domain {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    pub(super) struct ToolContext {
+        pub(super) label: String,
+    }
+}
+
+#[tool]
+fn describe_context(input: domain::ToolContext, ctx: ::siumai_runtime::ToolContext) -> String {
+    format!("{}:{}", input.label, ctx.call_id())
+}
+
 #[derive(Debug, Serialize)]
 struct WeatherReport {
     city: String,
@@ -30,7 +42,11 @@ async fn get_weather(city: String) -> Result<WeatherReport, String> {
     Ok(WeatherReport { city, temp_c: 23 })
 }
 
-#[tool(name = "echo_with_ctx", description = "Echo input with call id")]
+#[tool(
+    name = "echo_with_ctx",
+    description = "Echo input with call id",
+    parallel_safe
+)]
 async fn echo(message: String, ctx: ToolContext) -> serde_json::Value {
     json!({
         "call_id": ctx.call_id(),
@@ -114,6 +130,18 @@ async fn invoke(tool: impl IntoTool, arguments: Value) -> ToolOutcome {
     let results = result.steps()[0].tool_results();
     assert_eq!(results.len(), 1);
     results[0].outcome.clone()
+}
+
+#[tokio::test]
+async fn macro_keeps_domain_tool_context_in_the_model_input() {
+    let binding = describe_context_tool().into_tool().unwrap();
+    assert_eq!(binding.spec().input_schema()["required"], json!(["input"]));
+    assert_eq!(
+        invoke(binding, json!({"input": {"label": "test"}})).await,
+        ToolOutcome::Success {
+            value: json!("test:call-0")
+        }
+    );
 }
 
 #[tokio::test]
@@ -304,6 +332,10 @@ fn macro_tools_preserve_metadata_and_accept_both_bare_and_called_forms() {
         Some("Echo input with call id")
     );
     assert_eq!(echo_binding.effect(), ToolEffect::SideEffecting);
+    assert!(matches!(
+        echo_binding.concurrency(),
+        ToolConcurrency::SafeParallel { .. }
+    ));
 
     let ping_binding = ping_tool.into_tool().expect("ping converts");
     assert_eq!(ping_binding.name(), "ping");

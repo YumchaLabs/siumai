@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
+use std::error::Error as _;
 
 use serde_json::{Value, json};
 use siumai_core::{
-    ContentPart, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse,
-    LanguageStreamEvent, LanguageTermination, MediaData, MessageRole, ModelId, OpaqueProviderItem,
-    ProtocolId, ProviderId, ProviderProvenance, ProviderScope, ReasoningEffort, ReplayDomain,
-    ReplayDomainId, StreamTerminal, ToolCall, ToolChoice, ToolOutcome, Usage,
+    ContentPart, DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT, Error, ErrorKind, ExecutionOwner,
+    LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageStreamEvent,
+    LanguageTermination, MediaData, MessageRole, ModelId, OpaqueProviderItem,
+    PartialLanguageOutputPart, ProtocolId, ProviderId, ProviderProvenance, ProviderScope,
+    ReasoningEffort, ReplayDomain, ReplayDomainId, StreamTerminal, ToolCall, ToolChoice,
+    ToolOutcome, Usage, UsageUpdate, UsageValue,
 };
 use siumai_protocol_openai::chat_completions::{
     AssistantRefusal, ChatCompletionsDialect, ChatCompletionsSseEncoder,
@@ -29,6 +32,15 @@ fn model() -> ModelId {
 fn reasoning_dialect() -> ChatCompletionsDialect {
     ChatCompletionsDialect::generic()
         .with_reasoning_output_field(WireFieldName::new("reasoning_content").unwrap())
+}
+
+fn sse_data(frame: &[u8]) -> &str {
+    std::str::from_utf8(frame)
+        .unwrap()
+        .strip_prefix("data: ")
+        .unwrap()
+        .strip_suffix("\n\n")
+        .unwrap()
 }
 
 fn gemini_part() -> OpaqueProviderItem {
@@ -506,6 +518,402 @@ fn chat_json_round_trips_refusal_and_incomplete_without_inventing_usage() {
         .unwrap();
         assert_eq!(decoded.termination(), response.termination());
     }
+}
+
+#[test]
+fn chat_json_omits_truncated_tool_arguments_only_at_the_output_limit() {
+    let mut wire = json!({
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": "Some output",
+                "tool_calls": [
+                    {"id": "valid", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+                    {"id": "truncated", "type": "function", "function": {"name": "lookup", "arguments": "{\"key\":"}}
+                ]
+            },
+            "finish_reason": "length"
+        }],
+        "usage": {"completion_tokens": 10}
+    });
+    let decode = |wire: &Value| {
+        decode_response(
+            &scope(),
+            &model(),
+            &serde_json::to_vec(wire).unwrap(),
+            &reasoning_dialect(),
+        )
+    };
+    let response = decode(&wire).unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("Some output"));
+    assert_eq!(response.usage().output_tokens_opt(), Some(10));
+    assert_eq!(
+        response.termination(),
+        &LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens)
+    );
+    assert!(matches!(
+        response.content(),
+        [ContentPart::Text { .. }, ContentPart::ToolCall(call)] if call.id() == "valid"
+    ));
+
+    wire["choices"][0]["finish_reason"] = json!("tool_calls");
+    assert_eq!(decode(&wire).unwrap_err().kind(), ErrorKind::Protocol);
+}
+
+#[test]
+fn chat_sse_round_trips_truncated_tool_arguments_only_at_the_output_limit() {
+    let mut encoder = ChatCompletionsSseEncoder::new();
+    let mut decoder = ChatCompletionsStreamDecoder::new(scope(), model(), reasoning_dialect());
+    let mut strict_decoder =
+        ChatCompletionsStreamDecoder::new(scope(), model(), reasoning_dialect());
+    let valid_call = ToolCall::local("valid", "lookup", json!({})).unwrap();
+    for event in [
+        LanguageStreamEvent::Started {
+            id: None,
+            model: Some(model()),
+        },
+        LanguageStreamEvent::TextStart { id: "text".into() },
+        LanguageStreamEvent::TextDelta {
+            id: "text".into(),
+            delta: "Some output".into(),
+        },
+        LanguageStreamEvent::TextEnd { id: "text".into() },
+        LanguageStreamEvent::ToolCall(valid_call.clone()),
+        LanguageStreamEvent::ToolInputStart {
+            id: "truncated".into(),
+            name: "lookup".into(),
+            owner: ExecutionOwner::Local,
+        },
+        LanguageStreamEvent::ToolInputDelta {
+            id: "truncated".into(),
+            delta: "{\"key\":".into(),
+        },
+    ] {
+        for frame in encoder.encode(&event).unwrap() {
+            decoder.decode(sse_data(&frame)).unwrap();
+            strict_decoder.decode(sse_data(&frame)).unwrap();
+        }
+    }
+    let strict = LanguageResponse::completed(
+        vec![ContentPart::ToolCall(valid_call)],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        encoder
+            .encode(&LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                response: Box::new(strict)
+            }))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ProtocolViolation
+    );
+    strict_decoder
+        .decode(r#"{"choices":[{"index":0,"finish_reason":"tool_calls"}]}"#)
+        .unwrap();
+    assert_eq!(
+        strict_decoder.decode("[DONE]").unwrap_err().kind(),
+        ErrorKind::Protocol
+    );
+
+    let truncated = LanguageResponse::incomplete(
+        vec![
+            ContentPart::text("Some output"),
+            ContentPart::ToolCall(ToolCall::local("truncated", "lookup", json!({})).unwrap()),
+        ],
+        LanguageIncompleteReason::MaxOutputTokens,
+        Usage::default().with_output_tokens(10),
+    )
+    .unwrap();
+    let events: Vec<_> = encoder
+        .encode(&LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(truncated),
+        }))
+        .unwrap()
+        .iter()
+        .flat_map(|frame| decoder.decode(sse_data(frame)).unwrap())
+        .collect();
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            LanguageStreamEvent::ToolCall(call) => Some(call.id()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, ["valid"]);
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("expected length terminal");
+    };
+    assert_eq!(response.output_text().as_deref(), Some("Some output"));
+    assert_eq!(response.usage().output_tokens_opt(), Some(10));
+    assert_eq!(
+        response.termination(),
+        &LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens)
+    );
+    assert!(matches!(
+        response.content(),
+        [ContentPart::Text { .. }, ContentPart::ToolCall(call)] if call.id() == "valid"
+    ));
+}
+
+#[test]
+fn chat_in_band_failed_and_cancelled_terminals_keep_delivered_text_reasoning_and_usage() {
+    for code in ["server_error", "cancelled"] {
+        let mut decoder = ChatCompletionsStreamDecoder::new(scope(), model(), reasoning_dialect());
+        decoder
+            .decode(r#"{"choices":[{"index":0,"delta":{"reasoning_content":"Think "}}]}"#)
+            .unwrap();
+        let delivered = decoder.decode(r#"{"usage":{"prompt_tokens":0,"completion_tokens":4,"private_detail":"PRIVATE_USAGE"},"choices":[{"index":0,"delta":{"content":"Some output","reasoning_content":"first","tool_calls":[{"index":0,"id":"unconfirmed","function":{"name":"lookup","arguments":"{}"}}]}}]}"#).unwrap();
+        assert!(
+            delivered
+                .iter()
+                .any(|event| matches!(event, LanguageStreamEvent::ToolInputDelta { .. }))
+        );
+        let terminal = decoder
+            .decode(&json!({"error":{"code":code,"message":"PRIVATE_ERROR"}}).to_string())
+            .unwrap();
+        let partial = match terminal.as_slice() {
+            [
+                LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                    error,
+                    partial: Some(partial),
+                }),
+            ] if code == "server_error" => {
+                assert_eq!(error.kind(), ErrorKind::Unavailable);
+                partial
+            }
+            [
+                LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                    reason,
+                    partial: Some(partial),
+                }),
+            ] if code == "cancelled" => {
+                assert!(!reason.contains("PRIVATE_ERROR"));
+                partial
+            }
+            _ => panic!("unexpected terminal: {terminal:?}"),
+        };
+        assert_eq!(
+            partial.content(),
+            [
+                PartialLanguageOutputPart::Reasoning {
+                    text: "Think first".into()
+                },
+                PartialLanguageOutputPart::Text {
+                    text: "Some output".into()
+                },
+            ]
+        );
+        assert_eq!(partial.usage().input_tokens_opt(), Some(0));
+        assert_eq!(partial.usage().output_tokens_opt(), Some(4));
+        assert!(partial.usage().provider.is_empty());
+        assert!(decoder.terminal_seen());
+        assert!(decoder.finish().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn chat_failed_partial_output_respects_encoded_byte_and_utf8_boundaries() {
+    let text = "é\u{1}\n".repeat(DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT / 4);
+    let mut decoder = ChatCompletionsStreamDecoder::new(scope(), model(), reasoning_dialect());
+    decoder
+        .decode(
+            &json!({"choices":[{"index":0,"delta":{"content":text,"reasoning_content":"keep"}}]})
+                .to_string(),
+        )
+        .unwrap();
+    let terminal = decoder
+        .decode(r#"{"error":{"code":"server_error"}}"#)
+        .unwrap();
+    let [
+        LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+            partial: Some(partial),
+            ..
+        }),
+    ] = terminal.as_slice()
+    else {
+        panic!("expected bounded partial output");
+    };
+    partial.validate().unwrap();
+    let [
+        PartialLanguageOutputPart::Text { text: prefix },
+        PartialLanguageOutputPart::Reasoning { text: reasoning },
+    ] = partial.content()
+    else {
+        panic!("expected both text and reasoning");
+    };
+    assert!(!prefix.is_empty());
+    assert!(prefix.len() < text.len());
+    assert!(text.starts_with(prefix));
+    assert_eq!(reasoning, "keep");
+}
+
+#[test]
+fn chat_json_type_errors_redact_values_from_error_sources() {
+    const PRIVATE: &str = "PRIVATE_JSON_VALUE";
+    let response = decode_response(
+        &scope(),
+        &model(),
+        br#"{"choices":[{"index":"PRIVATE_JSON_VALUE","message":{},"finish_reason":"stop"}]}"#,
+        &reasoning_dialect(),
+    )
+    .unwrap_err();
+    let mut decoder = ChatCompletionsStreamDecoder::new(scope(), model(), reasoning_dialect());
+    let stream = decoder
+        .decode(r#"{"choices":[{"index":"PRIVATE_JSON_VALUE","delta":{}}]}"#)
+        .unwrap_err();
+    for error in [response, stream] {
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert!(!format!("{error:?} {error}").contains(PRIVATE));
+        let mut source = error.source();
+        while let Some(cause) = source {
+            assert!(!format!("{cause:?} {cause}").contains(PRIVATE));
+            source = cause.source();
+        }
+        let cause = error.sensitive_source().unwrap().expose();
+        assert!(!format!("{cause:?} {cause}").contains(PRIVATE));
+        assert!(cause.to_string().contains("JSON Data error at line"));
+    }
+}
+
+#[test]
+fn chat_sse_rate_limit_and_cancellation_round_trip_as_typed_terminals() {
+    for terminal in [
+        StreamTerminal::Failed {
+            error: Error::new(ErrorKind::RateLimited, "rate limit"),
+            partial: None,
+        },
+        StreamTerminal::Cancelled {
+            reason: "cancelled".into(),
+            partial: None,
+        },
+    ] {
+        let mut encoder = ChatCompletionsSseEncoder::new();
+        let mut decoder = ChatCompletionsStreamDecoder::new(scope(), model(), reasoning_dialect());
+        for frame in encoder
+            .encode(&LanguageStreamEvent::Started {
+                id: None,
+                model: Some(model()),
+            })
+            .unwrap()
+        {
+            decoder.decode(sse_data(&frame)).unwrap();
+        }
+        let expect_cancelled = matches!(&terminal, StreamTerminal::Cancelled { .. });
+        let frames = encoder
+            .encode(&LanguageStreamEvent::Terminal(terminal))
+            .unwrap();
+        let decoded = decoder.decode(sse_data(&frames[0])).unwrap();
+        if expect_cancelled {
+            assert!(matches!(
+                decoded.as_slice(),
+                [LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                    partial: None,
+                    ..
+                })]
+            ));
+        } else {
+            assert!(
+                matches!(decoded.as_slice(), [LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial: None })] if error.kind() == ErrorKind::RateLimited)
+            );
+        }
+        assert_eq!(sse_data(&frames[1]), "[DONE]");
+        assert!(decoder.terminal_seen());
+        assert!(decoder.finish().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn chat_audio_usage_round_trips_through_json_and_sse() {
+    let usage = Usage::default()
+        .with_audio_input_tokens(3)
+        .with_output_tokens(12)
+        .with_audio_output_tokens(5)
+        .with_reasoning_tokens(2);
+    let response =
+        LanguageResponse::completed(vec![], LanguageCompletionReason::Stop, usage).unwrap();
+    let json_response = encode_chat_completions_response(&response, model().as_str()).unwrap();
+    assert_eq!(
+        json_response["usage"]["prompt_tokens_details"]["audio_tokens"],
+        3
+    );
+    let decoded = decode_response(
+        &scope(),
+        &model(),
+        &serde_json::to_vec(&json_response).unwrap(),
+        &reasoning_dialect(),
+    )
+    .unwrap();
+    assert_eq!(decoded.usage().audio_input_tokens, UsageValue::Known(3));
+    assert_eq!(decoded.usage().audio_output_tokens, UsageValue::Known(5));
+    assert_eq!(decoded.usage().text_output_tokens(), UsageValue::Known(5));
+
+    let mut encoder = ChatCompletionsSseEncoder::new();
+    let mut decoder = ChatCompletionsStreamDecoder::new(scope(), model(), reasoning_dialect());
+    for frame in encoder
+        .encode(&LanguageStreamEvent::Started {
+            id: None,
+            model: Some(model()),
+        })
+        .unwrap()
+    {
+        decoder.decode(sse_data(&frame)).unwrap();
+    }
+    let frames = encoder
+        .encode(&LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+            Usage::default().with_audio_input_tokens(0),
+        )))
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    let decoded = decoder.decode(sse_data(&frames[0])).unwrap();
+    assert!(
+        matches!(decoded.as_slice(), [LanguageStreamEvent::Usage(update)] if update.usage().audio_input_tokens == UsageValue::Known(0))
+    );
+    let frames = encoder
+        .encode(&LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(response),
+        }))
+        .unwrap();
+    let mut events = frames
+        .iter()
+        .flat_map(|frame| decoder.decode(sse_data(frame)).unwrap());
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+        events.find(|event| event.terminal().is_some())
+    else {
+        panic!("expected completed terminal");
+    };
+    assert_eq!(response.usage().audio_input_tokens, UsageValue::Known(3));
+    assert_eq!(response.usage().audio_output_tokens, UsageValue::Known(5));
+    assert_eq!(response.usage().text_output_tokens(), UsageValue::Known(5));
+}
+
+#[test]
+fn chat_preserves_unknown_text_usage_when_audio_output_has_no_token_count() {
+    let response = decode_response(
+        &scope(),
+        &model(),
+        br#"{"choices":[{"index":0,"message":{"content":"hi","audio":{"id":"audio-1"}},"finish_reason":"stop"}],"usage":{"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":2}}}"#,
+        &reasoning_dialect(),
+    )
+    .unwrap();
+    assert_eq!(response.usage().audio_output_tokens, UsageValue::Unknown);
+    assert_eq!(response.usage().text_output_tokens(), UsageValue::Unknown);
+
+    let mut decoder = ChatCompletionsStreamDecoder::new(scope(), model(), reasoning_dialect());
+    decoder.decode(r#"{"choices":[{"index":0,"delta":{"content":"hi","audio":{"id":"audio-1"}},"finish_reason":"stop"}]}"#).unwrap();
+    let usage = decoder.decode(r#"{"choices":[],"usage":{"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":2}}}"#).unwrap();
+    assert!(
+        matches!(usage.as_slice(), [LanguageStreamEvent::Usage(update)] if update.usage().text_output_tokens() == UsageValue::Unknown)
+    );
+    let terminal = decoder.decode("[DONE]").unwrap();
+    assert!(matches!(
+        terminal.as_slice(),
+        [.., LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })]
+            if response.usage().text_output_tokens() == UsageValue::Unknown
+    ));
 }
 
 #[test]

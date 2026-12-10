@@ -1863,7 +1863,7 @@ pub(crate) fn transport_source_error(error: reqwest::Error) -> Error {
     } else {
         ErrorKind::Transport
     };
-    Error::new(kind, "provider transport request failed").with_source(error)
+    Error::new(kind, "provider transport request failed").with_source(error.without_url())
 }
 
 pub(crate) fn response_limit_error(
@@ -2751,5 +2751,50 @@ mod trusted_connect_tls_tests {
             0
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transport_source_error_strips_query_credentials_from_error_chain() {
+        use std::error::Error as StdError;
+
+        struct QueryAuth;
+
+        #[async_trait]
+        impl AuthApplier for QueryAuth {
+            async fn apply(
+                &self,
+                _context: AuthContext<'_>,
+                _refresh: AuthRefresh,
+            ) -> Result<CredentialPatch, Error> {
+                CredentialPatch::new()
+                    .try_insert_query("key", "query-secret-canary")
+                    .map_err(request_build_error)
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let transport = ProviderTransport::builder(
+            EndpointConfig::local_explicit(format!("http://{address}")).unwrap(),
+        )
+        .with_auth(Arc::new(QueryAuth))
+        .build()
+        .unwrap();
+        let error = transport
+            .execute(
+                RequestPlan::new(Method::GET, crate::RequestTarget::new("v1/test").unwrap()),
+                CallOptions::default().without_retry(),
+            )
+            .await
+            .unwrap_err();
+        let rendered = format!("{error:?} {error}");
+        assert!(!rendered.contains("query-secret-canary"));
+        let mut cursor = error.source();
+        while let Some(source) = cursor {
+            let source_text = format!("{source:?} {source}");
+            assert!(!source_text.contains("query-secret-canary"));
+            cursor = source.source();
+        }
     }
 }

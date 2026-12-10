@@ -2,18 +2,21 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use siumai_core::{
-    Citation, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error, ErrorKind,
-    ExecutionOwner, LanguageStreamDecoder, LanguageStreamEvent, LanguageTermination, ModelId,
-    ProviderScope, ResponseDiagnostics, StreamTerminal, ToolCall, Usage, UsageUpdate,
+    Citation, ContentPart, DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT,
+    DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error, ErrorKind, ExecutionOwner,
+    LanguageStreamDecoder, LanguageStreamEvent, LanguageTermination, ModelId,
+    PartialLanguageOutput, PartialLanguageOutputPart, ProviderScope, ResponseDiagnostics,
+    StreamTerminal, ToolCall, Usage, UsageUpdate,
 };
 
-use crate::openai_error::classify_stream_error;
+use crate::openai_error::{SanitizedJsonError, classify_stream_error};
 
 use super::reasoning::ReasoningDetailsSnapshot;
 use super::response::{
-    build_response, decode_citations, decode_finish_reason, decode_usage, merge_response_metadata,
-    merge_usage, parse_model, protocol_error, selected_response_metadata, validate_citation_bounds,
-    with_refusal_termination,
+    build_response, decode_citations, decode_finish_reason, decode_usage, has_audio_output,
+    merge_response_metadata, merge_usage, parse_model, parse_tool_arguments,
+    preserve_audio_usage_scope, protocol_error, selected_response_metadata,
+    validate_citation_bounds, with_refusal_termination,
 };
 use super::wire::{ChatStreamChunkWire, ToolCallDeltaWire};
 use super::{ChatCompletionsDialect, ChatCompletionsStreamEndPolicy};
@@ -40,6 +43,7 @@ pub struct ChatCompletionsStreamDecoder {
     tools: BTreeMap<u32, ToolAssembly>,
     order: Vec<ContentOrder>,
     usage: Usage,
+    audio_output_observed: bool,
     response_metadata: BTreeMap<String, Value>,
     termination: Option<LanguageTermination>,
     response_diagnostics: ResponseDiagnostics,
@@ -104,6 +108,7 @@ impl ChatCompletionsStreamDecoder {
             tools: BTreeMap::new(),
             order: Vec::new(),
             usage: Usage::default(),
+            audio_output_observed: false,
             response_metadata: BTreeMap::new(),
             termination: None,
             response_diagnostics: ResponseDiagnostics::default(),
@@ -143,34 +148,28 @@ impl ChatCompletionsStreamDecoder {
             return self.complete();
         }
 
-        let value = serde_json::from_str::<Value>(data).map_err(|source| {
-            Error::new(
-                ErrorKind::Protocol,
-                "provider returned malformed Chat Completions stream JSON",
-            )
-            .with_source(source)
-        })?;
+        let value = serde_json::from_str::<Value>(data).map_err(stream_json_error)?;
         if value.get("error").is_some_and(|error| !error.is_null())
             || value.get("type").and_then(Value::as_str) == Some("error")
         {
-            return Ok(vec![LanguageStreamEvent::Terminal(
-                StreamTerminal::Failed {
-                    error: classify_stream_error(
-                        &value,
-                        self.response_diagnostics.clone(),
-                        "provider reported an error after establishing the Chat Completions stream",
-                    ),
-                    partial: None,
-                },
-            )]);
+            let error = classify_stream_error(
+                &value,
+                self.response_diagnostics.clone(),
+                "provider reported an error after establishing the Chat Completions stream",
+            );
+            let partial = self.partial_output();
+            let terminal = if error.kind() == ErrorKind::Cancelled {
+                StreamTerminal::Cancelled {
+                    reason: "provider cancelled the Chat Completions stream".to_string(),
+                    partial,
+                }
+            } else {
+                StreamTerminal::Failed { error, partial }
+            };
+            return Ok(vec![LanguageStreamEvent::Terminal(terminal)]);
         }
-        let chunk = serde_json::from_value::<ChatStreamChunkWire>(value).map_err(|source| {
-            Error::new(
-                ErrorKind::Protocol,
-                "provider returned malformed Chat Completions stream JSON",
-            )
-            .with_source(source)
-        })?;
+        let chunk =
+            serde_json::from_value::<ChatStreamChunkWire>(value).map_err(stream_json_error)?;
         let mut events = Vec::new();
         self.observe_identity(&chunk, &mut events)?;
         merge_response_metadata(&mut self.response_metadata, chunk.extra)?;
@@ -187,6 +186,9 @@ impl ChatCompletionsStreamDecoder {
         }
 
         let mut choice = chunk.choices.into_iter().next();
+        self.audio_output_observed |= choice
+            .as_ref()
+            .is_some_and(|choice| has_audio_output(&choice.delta.extra));
         let usage = chunk.usage.or_else(|| {
             self.dialect
                 .supports_stream_choice_usage()
@@ -196,9 +198,12 @@ impl ChatCompletionsStreamDecoder {
         if let Some(usage) = usage {
             let update = decode_usage(usage, &self.dialect)?;
             merge_usage(&mut self.usage, update);
+            preserve_audio_usage_scope(&mut self.usage, self.audio_output_observed);
             events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
                 self.usage.clone(),
             )));
+        } else {
+            preserve_audio_usage_scope(&mut self.usage, self.audio_output_observed);
         }
         let Some(choice) = choice else {
             return Ok(events);
@@ -393,6 +398,14 @@ impl ChatCompletionsStreamDecoder {
 
         let mut completed_tools = BTreeMap::new();
         for (index, tool) in &self.tools {
+            let Some(arguments) = parse_tool_arguments(
+                &tool.arguments,
+                &termination,
+                "Chat Completions streamed tool arguments were not complete JSON",
+            )?
+            else {
+                continue;
+            };
             let id = tool.id.clone().ok_or_else(|| {
                 protocol_error("Chat Completions tool stream omitted its call ID")
             })?;
@@ -412,13 +425,6 @@ impl ChatCompletionsStreamDecoder {
                     });
                 }
             }
-            let arguments = serde_json::from_str::<Value>(&tool.arguments).map_err(|source| {
-                Error::new(
-                    ErrorKind::Protocol,
-                    "Chat Completions streamed tool arguments were not complete JSON",
-                )
-                .with_source(source)
-            })?;
             let call = ToolCall::local(id, name, arguments).map_err(|source| {
                 Error::new(
                     ErrorKind::Protocol,
@@ -459,10 +465,9 @@ impl ChatCompletionsStreamDecoder {
                     reason: self.refusals[index].clone(),
                 }),
                 ContentOrder::Tool(index) => {
-                    let call = completed_tools.get(&index).ok_or_else(|| {
-                        protocol_error("Chat Completions tool assembly was incomplete")
-                    })?;
-                    content.push(ContentPart::ToolCall(call.clone()));
+                    if let Some(call) = completed_tools.get(&index) {
+                        content.push(ContentPart::ToolCall(call.clone()));
+                    }
                 }
             }
         }
@@ -485,6 +490,28 @@ impl ChatCompletionsStreamDecoder {
             response: Box::new(response),
         }));
         Ok(events)
+    }
+
+    fn partial_output(&self) -> Option<PartialLanguageOutput> {
+        let content: Vec<_> = self
+            .order
+            .iter()
+            .filter_map(|part| match part {
+                ContentOrder::Text => Some(PartialLanguageOutputPart::Text {
+                    text: partial_text_prefix(&self.text).to_owned(),
+                }),
+                ContentOrder::Reasoning => Some(PartialLanguageOutputPart::Reasoning {
+                    text: partial_text_prefix(&self.reasoning).to_owned(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let mut usage = self.usage.clone();
+        usage.provider.clear();
+        if content.is_empty() && usage == Usage::default() {
+            return None;
+        }
+        PartialLanguageOutput::new(content, usage).ok()
     }
 }
 
@@ -522,6 +549,28 @@ impl LanguageStreamDecoder for ChatCompletionsStreamDecoder {
     fn terminal_seen(&self) -> bool {
         self.lifecycle.terminal_seen()
     }
+}
+
+fn stream_json_error(source: serde_json::Error) -> Error {
+    protocol_error("provider returned malformed Chat Completions stream JSON")
+        .with_source(SanitizedJsonError::from(source))
+}
+
+fn partial_text_prefix(text: &str) -> &str {
+    const REASONING_ITEM_OVERHEAD: usize = r#"{"Reasoning":{"text":""}}"#.len();
+    let mut remaining = DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT - REASONING_ITEM_OVERHEAD;
+    for (index, character) in text.char_indices() {
+        let encoded_bytes = match character {
+            '"' | '\\' | '\u{08}' | '\t' | '\n' | '\u{0c}' | '\r' => 2,
+            character if character <= '\u{1f}' => 6,
+            character => character.len_utf8(),
+        };
+        let Some(bytes) = remaining.checked_sub(encoded_bytes) else {
+            return &text[..index];
+        };
+        remaining = bytes;
+    }
+    text
 }
 
 fn append_tool_input(buffer: &mut String, delta: &str) -> Result<(), Error> {

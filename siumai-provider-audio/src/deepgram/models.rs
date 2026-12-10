@@ -84,3 +84,14 @@ pub const CURRENT_SPEECH_MODELS: &[&str] = speech::CURRENT;
 
 pub use speech::AURA_2_THALIA_EN;
 pub use transcription::NOVA_3;
+
+pub(crate) fn is_flux(model: &str) -> bool {
+    model == realtime::FLUX || model.starts_with("flux-")
+}
+
+pub(crate) fn is_prerecorded_transcription(model: &str) -> bool {
+    matches!(
+        model.split('-').next(),
+        Some("nova" | "enhanced" | "base" | "whisper")
+    )
+}
