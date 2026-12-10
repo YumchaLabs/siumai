@@ -439,6 +439,56 @@ mod tests {
     }
 
     #[test]
+    fn model_advisories_distinguish_rest_models_from_flux_and_accept_unknown_ids() {
+        use crate::deepgram::models;
+        use siumai_core::ModelLifecycle;
+
+        let provider = DeepgramProvider::builder(DeepgramCredential::api_key("test-key"))
+            .build()
+            .unwrap();
+        let catalog = provider.profile().provider_profile().catalog().unwrap();
+        for id in [
+            models::transcription::NOVA_3,
+            models::transcription::NOVA_3_GENERAL,
+            models::transcription::NOVA_3_MEDICAL,
+            models::speech::AURA_2_THALIA_EN,
+        ] {
+            let row = catalog
+                .iter()
+                .find(|row| row.model().as_str() == id)
+                .unwrap();
+            assert_eq!(row.lifecycle(), &ModelLifecycle::Active);
+            assert_eq!(
+                row.evidence().verified_at().value().to_string(),
+                "2026-12-10"
+            );
+        }
+        assert_eq!(models::speech::AURA_2, "aura-2");
+        assert_eq!(models::realtime::FLUX, "flux");
+        assert_eq!(
+            models::realtime::CURRENT,
+            ["flux-general-en", "flux-general-multi"]
+        );
+        assert!(
+            catalog
+                .iter()
+                .all(|row| !models::realtime::CURRENT.contains(&row.model().as_str()))
+        );
+        assert_eq!(
+            provider
+                .transcription("unlisted-stt")
+                .unwrap()
+                .model_id()
+                .as_str(),
+            "unlisted-stt"
+        );
+        assert_eq!(
+            provider.speech("unlisted-tts").unwrap().model_id().as_str(),
+            "unlisted-tts"
+        );
+    }
+
+    #[test]
     fn invalid_default_options_fail_synchronously() {
         let error = DeepgramProvider::builder(DeepgramCredential::api_key("test-key"))
             .with_default_options(DeepgramTranscriptionOptions::new().with_utt_split(f64::NAN))

@@ -32,7 +32,7 @@ const CURRENT_MODELS_SOURCE: &str = "https://platform.claude.com/docs/en/models/
 const MODEL_IDS_SOURCE: &str = "https://platform.claude.com/docs/en/models/haiku-4-5";
 const DEPRECATIONS_SOURCE: &str =
     "https://platform.claude.com/docs/en/about-claude/model-deprecations";
-const VERIFIED_ON: &str = "2026-08-06";
+const VERIFIED_ON: &str = "2026-12-10";
 
 pub(crate) fn profile(
     endpoint: EndpointConfig,
@@ -84,25 +84,21 @@ fn verified_profile(
     let messages_evidence = VerificationEvidence::new(
         OfficialSource::new(MESSAGES_SOURCE)?,
         verified_at,
-        ProtocolContractId::new("anthropic-messages-2026-08")?,
+        ProtocolContractId::new("anthropic-messages-2026-12")?,
     );
     let alias_evidence = VerificationEvidence::new(
         OfficialSource::new(MODEL_IDS_SOURCE)?,
         verified_at,
-        ProtocolContractId::new("anthropic-model-catalog-2026-08")?,
-    );
-    let refreshed_at = VerificationDate::new(
-        Date::strptime("%Y-%m-%d", "2026-12-07")
-            .map_err(AnthropicProfileError::VerificationDate)?,
+        ProtocolContractId::new("anthropic-model-catalog-2026-12")?,
     );
     let current_model_evidence = VerificationEvidence::new(
         OfficialSource::new(CURRENT_MODELS_SOURCE)?,
-        refreshed_at,
+        verified_at,
         ProtocolContractId::new("anthropic-model-catalog-2026-12")?,
     );
     let retirement_evidence = VerificationEvidence::new(
         OfficialSource::new(DEPRECATIONS_SOURCE)?,
-        refreshed_at,
+        verified_at,
         ProtocolContractId::new("anthropic-model-retirements-2026-12")?,
     );
     let mut models = current_models()

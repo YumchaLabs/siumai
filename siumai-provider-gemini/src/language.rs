@@ -79,7 +79,7 @@ impl GeminiLanguageModel {
             request.tools.clear();
             request.tool_choice = None;
         }
-        let config = protocol_config(options);
+        let config = protocol_config(options)?;
         if self
             .descriptor
             .scope()
@@ -147,10 +147,20 @@ impl GeminiLanguageModel {
     }
 
     /// Execute one direct Interactions call while retaining the complete native resource.
+    /// Use this method to start background work and obtain the ID for [`Self::get_interaction`].
     pub async fn generate_native(
         &self,
         request: LanguageRequest,
         options: CallOptions,
+    ) -> Result<DecodedInteraction, Error> {
+        self.create_interaction(request, options, true).await
+    }
+
+    async fn create_interaction(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+        allow_background: bool,
     ) -> Result<DecodedInteraction, Error> {
         let operation = ModelOperation::Generate;
         let options = options
@@ -160,6 +170,15 @@ impl GeminiLanguageModel {
         let provider_options = self
             .options(&options)
             .map_err(|error| self.contextualize(operation, error))?;
+        let background = provider_options.background == Some(true);
+        if background && !allow_background {
+            return Err(self.contextualize(
+                operation,
+                Error::unsupported(
+                    "Gemini background submission requires generate_native or streaming",
+                ),
+            ));
+        }
         let plan = self
             .plan(request, &provider_options, false, options.tools_disabled())
             .map_err(|error| self.contextualize(operation, error))?;
@@ -179,11 +198,101 @@ impl GeminiLanguageModel {
             ));
         }
         let (_, headers, body) = response.into_parts();
-        decode_language_response(&body, self.descriptor.scope(), self.model_id())
-            .map(|decoded| {
-                decoded.map_canonical(|canonical| with_response_context(canonical, &headers))
+        let decoded = decode_language_response(&body, self.descriptor.scope(), self.model_id())
+            .map_err(|error| self.contextualize(operation, error))?;
+        if background && decoded.id().is_none() {
+            return Err(self.contextualize(
+                operation,
+                Error::protocol_violation("Gemini background interaction omitted its ID"),
+            ));
+        }
+        Ok(decoded.map_canonical(|canonical| with_response_context(canonical, &headers)))
+    }
+
+    /// Retrieve a stored or background interaction by its provider-assigned ID.
+    pub async fn get_interaction(
+        &self,
+        interaction_id: impl AsRef<str>,
+        options: CallOptions,
+    ) -> Result<DecodedInteraction, Error> {
+        self.resource_interaction(interaction_id.as_ref(), Method::GET, options)
+            .await
+    }
+
+    /// Cancel a running stored or background interaction.
+    pub async fn cancel_interaction(
+        &self,
+        interaction_id: impl AsRef<str>,
+        options: CallOptions,
+    ) -> Result<DecodedInteraction, Error> {
+        self.resource_interaction(interaction_id.as_ref(), Method::POST, options)
+            .await
+    }
+
+    async fn resource_interaction(
+        &self,
+        interaction_id: &str,
+        method: Method,
+        options: CallOptions,
+    ) -> Result<DecodedInteraction, Error> {
+        if !siumai_protocol_gemini::interactions::valid_interaction_id(interaction_id) {
+            return Err(self.contextualize(
+                ModelOperation::Generate,
+                Error::invalid_input("Gemini interaction ID must be non-empty and bounded"),
+            ));
+        }
+        let operation = ModelOperation::Generate;
+        let options = options
+            .resolve_deadline()
+            .map_err(Error::from)
+            .map_err(|error| self.contextualize(operation, error))?;
+        let target = RequestTarget::new(STABLE_V1_LANGUAGE_TARGET)
+            .and_then(|target| target.with_opaque_path_segment(interaction_id))
+            .and_then(|target| {
+                if method == Method::POST {
+                    target.with_opaque_path_segment("cancel")
+                } else {
+                    Ok(target)
+                }
             })
-            .map_err(|error| self.contextualize(operation, error))
+            .map_err(request_build_error)
+            .map_err(|error| self.contextualize(operation, error))?;
+        let headers = RequestHeaders::new()
+            .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
+            .map_err(request_build_error)
+            .map_err(|error| self.contextualize(operation, error))?;
+        let replay_safety = if method == Method::GET {
+            ReplaySafety::SemanticallyIdempotent
+        } else {
+            ReplaySafety::Never
+        };
+        let plan = RequestPlan::new(method, target)
+            .with_headers(headers)
+            .with_replay_safety(replay_safety)
+            .map_err(request_build_error)
+            .map_err(|error| self.contextualize(operation, error))?;
+        let response = self
+            .runtime
+            .transport
+            .execute(plan, options)
+            .await
+            .map_err(|error| self.contextualize(operation, error))?;
+        if !response.status().is_success() {
+            return Err(self.contextualize(
+                operation,
+                response_error(response, "Gemini rejected the interaction resource request"),
+            ));
+        }
+        let (_, headers, body) = response.into_parts();
+        let decoded = decode_language_response(&body, self.descriptor.scope(), self.model_id())
+            .map_err(|error| self.contextualize(operation, error))?;
+        if decoded.id() != Some(interaction_id) {
+            return Err(self.contextualize(
+                operation,
+                Error::protocol_violation("Gemini returned a different interaction ID"),
+            ));
+        }
+        Ok(decoded.map_canonical(|canonical| with_response_context(canonical, &headers)))
     }
 }
 
@@ -218,11 +327,7 @@ impl LanguageModel for GeminiLanguageModel {
         options: CallOptions,
     ) -> Result<LanguageResponse, Error> {
         let operation = ModelOperation::Generate;
-        let options = options
-            .resolve_deadline()
-            .map_err(Error::from)
-            .map_err(|error| self.contextualize(operation, error))?;
-        self.generate_native(request, options)
+        self.create_interaction(request, options, false)
             .await?
             .into_result()
             .map_err(|error| self.contextualize_call_error(operation, error))
@@ -437,12 +542,19 @@ fn response_header(
         .map(ToOwned::to_owned)
 }
 
-fn protocol_config(options: &InteractionCallOptions) -> InteractionLanguageConfig {
-    let mut config =
-        InteractionLanguageConfig::new().with_storage(match options.storage.unwrap_or_default() {
-            GeminiInteractionStorage::Disabled => InteractionStorage::Disabled,
-            GeminiInteractionStorage::Enabled => InteractionStorage::Enabled,
-        });
+fn protocol_config(options: &InteractionCallOptions) -> Result<InteractionLanguageConfig, Error> {
+    let storage = match options.storage {
+        Some(GeminiInteractionStorage::Enabled) => InteractionStorage::Enabled,
+        None if options.background == Some(true) => InteractionStorage::Enabled,
+        _ => InteractionStorage::Disabled,
+    };
+    let mut config = InteractionLanguageConfig::new().with_storage(storage);
+    if let Some(previous_interaction_id) = options.previous_interaction_id.as_deref() {
+        config = config.with_previous_interaction_id(previous_interaction_id)?;
+    }
+    if let Some(background) = options.background {
+        config = config.with_background(background);
+    }
     if let Some(level) = options.thinking_level {
         config = config.with_thinking_level(match level {
             GeminiThinkingLevel::Minimal => InteractionThinkingLevel::Minimal,
@@ -461,13 +573,15 @@ fn protocol_config(options: &InteractionCallOptions) -> InteractionLanguageConfi
     if let Some(tier) = options.service_tier {
         config = config.with_service_tier(tier);
     }
-    config
+    Ok(config)
 }
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InteractionCallOptions {
     storage: Option<GeminiInteractionStorage>,
+    previous_interaction_id: Option<String>,
+    background: Option<bool>,
     thinking_level: Option<GeminiThinkingLevel>,
     thinking_summaries: Option<GeminiThinkingSummaries>,
     service_tier: Option<GeminiInteractionsServiceTier>,
@@ -481,6 +595,8 @@ fn merge_options(
 ) -> Result<InteractionCallOptions, ProviderOptionError> {
     let mut merged = InteractionCallOptions {
         storage: defaults.storage,
+        previous_interaction_id: defaults.previous_interaction_id.clone(),
+        background: defaults.background,
         thinking_level: defaults.thinking_level,
         thinking_summaries: defaults.thinking_summaries,
         ..Default::default()
@@ -489,6 +605,10 @@ fn merge_options(
         let value = decode_options(options)?;
         validate_interactions_tools(value.hosted_tools.as_deref().unwrap_or_default())?;
         merged.storage = value.storage.or(merged.storage);
+        merged.previous_interaction_id = value
+            .previous_interaction_id
+            .or(merged.previous_interaction_id);
+        merged.background = value.background.or(merged.background);
         merged.thinking_level = value.thinking_level.or(merged.thinking_level);
         merged.thinking_summaries = value.thinking_summaries.or(merged.thinking_summaries);
         merged.service_tier = value.service_tier.or(merged.service_tier);
@@ -551,6 +671,121 @@ mod tests {
             ))
             .build()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stored_interaction_can_continue_in_background_and_be_polled_or_cancelled() {
+        use crate::GeminiInteractionStatus;
+        use mockito::Matcher;
+        use serde_json::json;
+
+        let mut server = mockito::Server::new_async().await;
+        let id = "interaction/next";
+        let submit = server
+            .mock("POST", "/v1/interactions")
+            .match_body(Matcher::PartialJson(json!({
+                "previous_interaction_id": "interaction-first", "background": true, "store": true,
+            })))
+            .with_status(200)
+            .with_body(json!({"id": id, "status": "in_progress"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let poll = server.mock("GET", "/v1/interactions/interaction%2Fnext")
+            .with_status(200).with_body(json!({
+                "id": id, "status": "completed",
+                "steps": [{"type": "model_output", "content": [{"type": "text", "text": "done"}]}],
+            }).to_string()).expect(1).create_async().await;
+        let cancel = server
+            .mock("POST", "/v1/interactions/interaction%2Fnext/cancel")
+            .with_status(200)
+            .with_body(json!({"id": id, "status": "cancelled"}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let model = provider(server.url()).language(GEMINI_4_NEON).unwrap();
+        let typed = GeminiInteractionsOptions::new()
+            .with_previous_interaction_id("interaction-first")
+            .with_background(true);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &typed)
+            .unwrap();
+        let request = LanguageRequest::new(vec![Message::user("And what happens next?")]);
+        assert_eq!(
+            model
+                .generate(request.clone(), call.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        let started = model.generate_native(request, call).await.unwrap();
+        assert_eq!(started.id(), Some(id));
+        assert_eq!(started.status(), GeminiInteractionStatus::InProgress);
+        assert!(!started.is_terminal());
+        let completed = model
+            .get_interaction(started.id().unwrap(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(completed.status(), GeminiInteractionStatus::Completed);
+        let response = completed.into_result().unwrap();
+        assert_eq!(response.id(), Some(id));
+        assert_eq!(response.provider_metadata()["google.interaction_id"], id);
+        assert_eq!(
+            response.provider_metadata()["google.interaction_status"],
+            "completed"
+        );
+        let cancelled = model
+            .cancel_interaction(id, CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), GeminiInteractionStatus::Cancelled);
+        assert!(cancelled.is_terminal());
+        assert_eq!(
+            cancelled.into_result().unwrap_err().kind(),
+            ErrorKind::Cancelled
+        );
+        submit.assert_async().await;
+        poll.assert_async().await;
+        cancel.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn interaction_options_reject_blank_ids_and_background_without_storage() {
+        let model = provider("http://127.0.0.1:9".to_string())
+            .language(GEMINI_4_NEON)
+            .unwrap();
+        for id in ["", "  ", "\t", ".."] {
+            let options = GeminiInteractionsOptions::new().with_previous_interaction_id(id);
+            assert!(
+                CallOptions::default()
+                    .with_provider_options_for(&model, &options)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            model
+                .get_interaction("  ", CallOptions::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        let call = CallOptions::default()
+            .with_provider_options_for(
+                &model,
+                &GeminiInteractionsOptions::new().with_background(true),
+            )
+            .unwrap()
+            .with_provider_options_for(
+                &model,
+                &GeminiInteractionsOptions::new().with_storage(GeminiInteractionStorage::Disabled),
+            )
+            .unwrap();
+        let result = model
+            .generate_native(LanguageRequest::new(vec![Message::user("hello")]), call)
+            .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
     }
 
     #[tokio::test]

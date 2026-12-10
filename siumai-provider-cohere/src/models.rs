@@ -1,6 +1,7 @@
-//! Dated Cohere model hints. Model identifiers remain open input.
+//! Cohere model hints verified on 2026-12-10. Model identifiers remain open input.
+//! See the [model catalog](https://docs.cohere.com/docs/models) for serving platforms.
 
-/// Native v2 Chat model hints from the official model catalog (2026-12-07).
+/// Native v2 Chat model hints from the official model catalog (2026-12-10).
 pub mod language {
     pub const COMMAND_A_PLUS: &str = "command-a-plus-05-2026";
     pub const COMMAND_A: &str = "command-a-03-2025";
@@ -20,17 +21,33 @@ pub mod language {
         COMMAND_R7B,
         COMMAND_R,
         COMMAND_R_PLUS,
+        NORTH_MINI_CODE,
+        NORTH_SMALL_TRANSLATE,
+        TINY_AYA_GLOBAL,
+        TINY_AYA_EARTH,
+        TINY_AYA_FIRE,
+        TINY_AYA_WATER,
     ];
 
     /// Historical model IDs and Cohere's recommended successors.
     pub const DEPRECATED: &[(&str, &str)] = &[
         ("command-r-03-2024", COMMAND_R),
         ("command-r-plus-04-2024", COMMAND_R_PLUS),
-        ("command-r", COMMAND_R),
-        ("command-r-plus", COMMAND_R_PLUS),
-        ("command", COMMAND_A),
         ("command-light", COMMAND_A),
     ];
+
+    pub const RETIRED: &[(&str, &str)] = &[
+        ("command", COMMAND_A),
+        ("command-r", COMMAND_R),
+        ("command-r-plus", COMMAND_R_PLUS),
+    ];
+
+    pub const NORTH_MINI_CODE: &str = "north-mini-code-1.0";
+    pub const NORTH_SMALL_TRANSLATE: &str = "north-small-translate-1.0";
+    pub const TINY_AYA_GLOBAL: &str = "tiny-aya-global";
+    pub const TINY_AYA_EARTH: &str = "tiny-aya-earth";
+    pub const TINY_AYA_FIRE: &str = "tiny-aya-fire";
+    pub const TINY_AYA_WATER: &str = "tiny-aya-water";
 }
 
 pub mod embedding {
@@ -80,3 +97,20 @@ pub mod rerank {
 pub const CURRENT_LANGUAGE_MODELS: &[&str] = language::CURRENT;
 pub const CURRENT_EMBEDDING_MODELS: &[&str] = embedding::CURRENT;
 pub const CURRENT_RERANK_MODELS: &[&str] = rerank::CURRENT;
+
+/// Model IDs for the v2 audio transcription endpoint.
+pub mod transcription {
+    pub const TRANSCRIBE_2: &str = "cohere-transcribe-2.0";
+    pub const TRANSCRIBE_2_NANO: &str = "cohere-transcribe-2.0-nano";
+    pub const TRANSCRIBE_MARCH_2026: &str = "cohere-transcribe-03-2026";
+    pub const TRANSCRIBE_ARABIC_JULY_2026: &str = "cohere-transcribe-arabic-07-2026";
+
+    pub const CURRENT: &[&str] = &[
+        TRANSCRIBE_2,
+        TRANSCRIBE_2_NANO,
+        TRANSCRIBE_MARCH_2026,
+        TRANSCRIBE_ARABIC_JULY_2026,
+    ];
+}
+
+pub const CURRENT_TRANSCRIPTION_MODELS: &[&str] = transcription::CURRENT;

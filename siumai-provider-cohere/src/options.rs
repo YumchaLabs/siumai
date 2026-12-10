@@ -2,6 +2,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use siumai_core::{CallOptions, Model, ProviderOptionError, ProviderOptions, TypedProviderOptions};
 
+use crate::CohereTranscriptionOptions;
 use crate::provider_options::{CohereChatOptions, CohereEmbeddingOptions, CohereRerankOptions};
 
 pub(crate) fn chat_options<M: Model + ?Sized>(
@@ -23,6 +24,23 @@ pub(crate) fn rerank_options<M: Model + ?Sized>(
     model: &M,
 ) -> Result<CohereRerankOptions, ProviderOptionError> {
     merge_options(call, model, canonical_rerank_field, "Cohere rerank")
+}
+
+pub(crate) fn transcription_options<M: Model + ?Sized>(
+    call: &CallOptions,
+    model: &M,
+) -> Result<CohereTranscriptionOptions, ProviderOptionError> {
+    merge_options(
+        call,
+        model,
+        |field| match field {
+            "language" => Some("language"),
+            "temperature" => Some("temperature"),
+            "wordTimestamps" | "word_timestamps" => Some("wordTimestamps"),
+            _ => None,
+        },
+        "Cohere transcription",
+    )
 }
 
 fn merge_options<T, M>(
@@ -81,6 +99,7 @@ fn canonical_embedding_field(field: &str) -> Option<&'static str> {
         "inputType" | "input_type" => Some("inputType"),
         "truncate" => Some("truncate"),
         "outputDimension" | "output_dimension" => Some("outputDimension"),
+        "embeddingTypes" | "embedding_types" => Some("embeddingTypes"),
         _ => None,
     }
 }
@@ -103,6 +122,7 @@ fn canonical_chat_field(field: &str) -> Option<&'static str> {
         "documents" => Some("documents"),
         "responseFormat" | "response_format" => Some("responseFormat"),
         "strictTools" | "strict_tools" => Some("strictTools"),
+        "logprobs" => Some("logprobs"),
         _ => None,
     }
 }

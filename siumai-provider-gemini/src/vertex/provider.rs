@@ -9,7 +9,7 @@ use siumai_core::{
     EmbeddingModelProvider, Error as CallError, ErrorKind, ImageModelProvider, InvalidId,
     LanguageModelProvider, ModelDescriptor, ModelFamily, ModelId, ModelLookupError, Provider,
     ProviderId, ProviderInstanceId, ProviderOptionError, ProviderOptions, ProviderProfile,
-    ProviderRegistration, ProviderScope, ReplayDomain, ReplayDomainId,
+    ProviderRegistration, ProviderScope, ReplayDomain, ReplayDomainId, VideoModelProvider,
 };
 use siumai_transport::{
     AuthApplier, EndpointConfig, ProviderHttpTransportSettings, ProviderTransport,
@@ -18,6 +18,7 @@ use siumai_transport::{
 use thiserror::Error;
 
 use crate::GeminiGenerateContentOptions;
+use crate::veo::{GeminiVideoModel, VeoApi};
 
 use super::auth::{
     VertexGeminiAccessToken, VertexGeminiCredential, VertexGeminiCredentialError,
@@ -92,6 +93,15 @@ impl VertexGeminiProvider {
         self.image_model(ModelId::new(model)?)
     }
 
+    /// Acquire an asynchronous Veo model on a Vertex publisher endpoint.
+    pub fn video(&self, model: impl Into<String>) -> Result<GeminiVideoModel, ModelLookupError> {
+        self.video_model(ModelId::new(model)?)
+    }
+
+    pub fn video_model(&self, model: ModelId) -> Result<GeminiVideoModel, ModelLookupError> {
+        VideoModelProvider::video_model(self, model)
+    }
+
     /// Build the local registration for the configured endpoint's model families.
     pub fn registration(&self) -> ProviderRegistration {
         let language = self.clone();
@@ -104,6 +114,7 @@ impl VertexGeminiProvider {
         };
         let embedding = self.clone();
         let image = self.clone();
+        let video = self.clone();
         registration
             .bind_embedding(
                 scopes.embedding.clone(),
@@ -115,6 +126,11 @@ impl VertexGeminiProvider {
                 Arc::new(move |model| Ok(Arc::new(image.image_model(model)?))),
             )
             .expect("Vertex Gemini image scope belongs to this provider")
+            .bind_video(
+                scopes.video.clone(),
+                Arc::new(move |model| Ok(Arc::new(video.video_model(model)?))),
+            )
+            .expect("Vertex Gemini video scope belongs to this provider")
     }
 
     /// Return the support evidence for the configured publisher endpoint.
@@ -199,6 +215,20 @@ impl ImageModelProvider for VertexGeminiProvider {
             self.runtime.transport.clone(),
             descriptor,
         )))
+    }
+}
+
+impl VideoModelProvider for VertexGeminiProvider {
+    type Model = GeminiVideoModel;
+
+    fn video_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        let scopes = self.predict_scopes(ModelFamily::Video)?;
+        let descriptor = self.descriptor(&scopes.video, model, ModelFamily::Video)?;
+        Ok(GeminiVideoModel::new(
+            self.runtime.transport.clone(),
+            descriptor,
+            VeoApi::Vertex,
+        ))
     }
 }
 

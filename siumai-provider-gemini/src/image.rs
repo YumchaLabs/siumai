@@ -10,14 +10,16 @@ use siumai_core::{
     ProviderOptionError, ProviderOptionSelection, ProviderOptions, TypedProviderOptions,
 };
 use siumai_protocol_gemini::interactions::{
-    ImageAspectRatio as ProtocolImageAspectRatio, ImageMimeType as ProtocolImageMimeType,
-    ImageResponseFormat, ImageSize as ProtocolImageSize, STABLE_V1_CREATE_TARGET,
-    decode_image_response, encode_image_request,
+    ImageAspectRatio as ProtocolImageAspectRatio, ImageBackground,
+    ImageMimeType as ProtocolImageMimeType, ImageResponseFormat, ImageSize as ProtocolImageSize,
+    STABLE_V1_CREATE_TARGET, decode_image_response, encode_image_request,
 };
 use siumai_transport::{ReplaySafety, RequestBody, RequestHeaders, RequestPlan, RequestTarget};
 
 use crate::http::{response_error, response_request_id};
-use crate::models::{GEMINI_3_1_FLASH_LITE_IMAGE, GEMINI_3_PRO_IMAGE, GEMINI_NANO_BANANA_2_1};
+use crate::models::{
+    GEMINI_3_1_FLASH_LITE_IMAGE, GEMINI_3_PRO_IMAGE, GEMINI_NANO_BANANA_2_1, GEMINI_NANO_BANANA_3,
+};
 use crate::options::{GeminiImageAspectRatio, GeminiImageOptions, GeminiImageSize};
 use crate::provider::ProviderRuntime;
 
@@ -69,7 +71,14 @@ impl GeminiImageModel {
             validate_model_options(self.model_id(), &options)?;
         }
         let mut response_format = ImageResponseFormat::new();
-        if let Some(mime_type) = requested_media_type(request.format())? {
+        let mut mime_type = requested_media_type(request.format())?;
+        if let Some(background) = options.background {
+            response_format = response_format.with_background(background);
+            if background == ImageBackground::Transparent && mime_type.is_none() {
+                mime_type = Some(ProtocolImageMimeType::Png);
+            }
+        }
+        if let Some(mime_type) = mime_type {
             response_format = response_format.with_mime_type(mime_type);
         }
         if let Some(aspect_ratio) = options.aspect_ratio {
@@ -105,11 +114,22 @@ impl GeminiImageModel {
 
 fn validate_model_options(model: &ModelId, options: &GeminiImageOptions) -> Result<(), Error> {
     let model = model.as_str();
-    if matches!(model, GEMINI_NANO_BANANA_2_1 | GEMINI_3_PRO_IMAGE)
-        && options.image_size == Some(GeminiImageSize::Pixels512)
+    if matches!(
+        model,
+        GEMINI_NANO_BANANA_2_1 | GEMINI_3_PRO_IMAGE | GEMINI_NANO_BANANA_3
+    ) && options.image_size == Some(GeminiImageSize::Pixels512)
     {
         return Err(Error::unsupported(
             "the selected Gemini image model does not support the 512px image size",
+        ));
+    }
+    if matches!(
+        model,
+        GEMINI_NANO_BANANA_2_1 | GEMINI_3_PRO_IMAGE | GEMINI_3_1_FLASH_LITE_IMAGE
+    ) && (options.image_size == Some(GeminiImageSize::EightK) || options.background.is_some())
+    {
+        return Err(Error::unsupported(
+            "the selected Gemini image model does not support 8K or background controls",
         ));
     }
     if model == GEMINI_3_1_FLASH_LITE_IMAGE
@@ -206,9 +226,10 @@ fn requested_media_type(format: Option<&str>) -> Result<Option<ProtocolImageMime
     match format.map(str::to_ascii_lowercase).as_deref() {
         None => Ok(None),
         Some("jpg" | "jpeg" | "image/jpeg") => Ok(Some(ProtocolImageMimeType::Jpeg)),
+        Some("png" | "image/png") => Ok(Some(ProtocolImageMimeType::Png)),
         Some(_) => Err(Error::new(
             ErrorKind::Unsupported,
-            "stable-v1 Gemini Interactions accepts only explicit JPEG image output",
+            "stable-v1 Gemini Interactions supports explicit JPEG or PNG image output",
         )),
     }
 }
@@ -242,6 +263,7 @@ fn protocol_image_size(value: GeminiImageSize) -> ProtocolImageSize {
         GeminiImageSize::OneK => ProtocolImageSize::OneK,
         GeminiImageSize::TwoK => ProtocolImageSize::TwoK,
         GeminiImageSize::FourK => ProtocolImageSize::FourK,
+        GeminiImageSize::EightK => ProtocolImageSize::EightK,
     }
 }
 
@@ -258,6 +280,9 @@ fn merge_options(
         }
         if value.image_size.is_some() {
             merged.image_size = value.image_size;
+        }
+        if value.background.is_some() {
+            merged.background = value.background;
         }
     }
     if selection.raw_override().is_some() {
@@ -321,6 +346,42 @@ mod tests {
             ))
             .build()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn nano_banana_3_encodes_8k_transparent_png_and_decodes_image_bytes() {
+        use serde_json::json;
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/v1/interactions")
+            .match_body(mockito::Matcher::Json(json!({
+                "model": GEMINI_NANO_BANANA_3,
+                "input": "A paper boat",
+                "response_format": {"type": "image", "image_size": "8K", "background": "transparent", "mime_type": "image/png"}
+            })))
+            .with_status(200)
+            .with_body(json!({
+                "id": "nano-3", "status": "completed", "model": GEMINI_NANO_BANANA_3,
+                "steps": [{"type": "model_output", "content": [{"type": "image", "data": "AQID", "mime_type": "image/png"}]}]
+            }).to_string()).create_async().await;
+        let model = provider(server.url()).image(GEMINI_NANO_BANANA_3).unwrap();
+        let settings = GeminiImageOptions::new()
+            .with_image_size(GeminiImageSize::EightK)
+            .with_background(ImageBackground::Transparent);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &settings)
+            .unwrap();
+        let response = model
+            .generate_image(ImageRequest::new("A paper boat").unwrap(), call)
+            .await
+            .unwrap();
+        assert_eq!(response.metadata.model.as_ref(), Some(model.model_id()));
+        assert_eq!(response.images[0].media_type, "image/png");
+        assert_eq!(
+            response.images[0].data,
+            MediaData::Bytes(vec![1_u8, 2, 3].into())
+        );
+        mock.assert_async().await;
     }
 
     fn success_body() -> String {
@@ -605,7 +666,7 @@ mod tests {
         ))
         .unwrap();
         let claims = current.provider_profile().verified_claims().unwrap();
-        assert_eq!(claims.len(), 5);
+        assert_eq!(claims.len(), 6);
         assert!(
             claims
                 .iter()
@@ -641,7 +702,7 @@ mod tests {
         .unwrap();
         assert!(custom.provider_profile().verified_claims().is_none());
         assert!(custom.provider_profile().catalog().is_none());
-        assert_eq!(custom.provider_profile().generic_claims().unwrap().len(), 5);
+        assert_eq!(custom.provider_profile().generic_claims().unwrap().len(), 6);
     }
 
     #[tokio::test]
@@ -746,11 +807,14 @@ mod tests {
             .with_http_transport_settings(settings)
             .build()
             .unwrap();
-        let claim = &provider
+        let claim = provider
             .profile()
             .provider_profile()
             .verified_claims()
-            .unwrap()[0];
+            .unwrap()
+            .iter()
+            .find(|claim| claim.scope().family() == ModelFamily::Image)
+            .expect("Gemini profile has an image support claim");
         assert_eq!(claim.scope().api_mode().as_str(), "interactions");
     }
 }

@@ -2195,6 +2195,24 @@ fn streamed_fallback_updates_served_model_and_keeps_iteration_metadata() {
 }
 
 #[test]
+fn iteration_aggregation_keeps_missing_executor_fields_unknown() {
+    let wire = serde_json::from_value(json!({
+        "input_tokens": 100,
+        "iterations": [
+            {"type": "compaction", "input_tokens": 10, "output_tokens": 2},
+            {"type": "message", "output_tokens": 0},
+            {"type": "advisor_message", "input_tokens": 1, "output_tokens": 5, "cache_read_input_tokens": 3}
+        ]
+    })).expect("decode usage wire");
+    let usage = super::response::decode_usage(&wire);
+    assert_eq!(usage.input_tokens, UsageValue::Unknown);
+    assert_eq!(usage.output_tokens, UsageValue::Known(2));
+    assert_eq!(usage.cache_read_tokens, UsageValue::Unknown);
+    assert_eq!(usage.cache_write_tokens, UsageValue::Unknown);
+    assert_eq!(usage.total_tokens, UsageValue::Unknown);
+}
+
+#[test]
 fn advisor_iterations_do_not_duplicate_top_level_usage() {
     let body = serde_json::to_vec(&json!({
         "id": "msg_advisor_usage",

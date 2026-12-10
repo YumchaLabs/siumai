@@ -18,7 +18,7 @@ pub const PROTOCOL_ID: &str = "deepgram-prerecorded";
 pub const API_MODE_ID: &str = "prerecorded";
 pub const SPEECH_PROTOCOL_ID: &str = "deepgram-aura-tts";
 pub const SPEECH_API_MODE_ID: &str = "tts";
-pub const VERIFIED_ON: &str = "2026-12-07";
+pub const VERIFIED_ON: &str = "2026-12-10";
 pub const API_SOURCE: &str =
     "https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded";
 pub const MODEL_SOURCE: &str = "https://developers.deepgram.com/docs/models-languages-overview";

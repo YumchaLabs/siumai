@@ -1,4 +1,6 @@
-//! Deepgram model hints verified on 2026-12-07. Model identifiers remain open input.
+//! Deepgram model hints verified on 2026-12-10. Model identifiers remain open input.
+//! See the [STT model catalog](https://developers.deepgram.com/docs/models-languages-overview)
+//! and [Aura TTS model catalog](https://developers.deepgram.com/docs/tts-models).
 
 pub mod transcription {
     pub const NOVA_3: &str = "nova-3";
@@ -38,8 +40,20 @@ pub mod transcription {
     ];
 }
 
+/// Model hints for the provider's conversational streaming API.
+pub mod realtime {
+    /// Deepgram's conversational speech recognition model family.
+    pub const FLUX: &str = "flux";
+    pub const FLUX_GENERAL_EN: &str = "flux-general-en";
+    pub const FLUX_GENERAL_MULTI: &str = "flux-general-multi";
+
+    pub const CURRENT: &[&str] = &[FLUX_GENERAL_EN, FLUX_GENERAL_MULTI];
+}
+
 /// Representative REST voices from the Deepgram Aura catalog.
 pub mod speech {
+    /// Aura 2 model family. REST synthesis selects a voice-specific ID.
+    pub const AURA_2: &str = "aura-2";
     pub const AURA_2_THALIA_EN: &str = "aura-2-thalia-en";
     pub const AURA_2_APOLLO_EN: &str = "aura-2-apollo-en";
     pub const AURA_2_CELESTE_ES: &str = "aura-2-celeste-es";

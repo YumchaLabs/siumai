@@ -1,8 +1,13 @@
-//! ElevenLabs speech model hints verified on 2026-12-07. Model IDs remain open.
+//! ElevenLabs model hints verified on 2026-12-10. Model IDs remain open.
+//! See the [ElevenLabs model catalog](https://elevenlabs.io/docs/overview/models).
 
 /// Single-voice REST support is documented in the ElevenLabs TTS migration guide.
 pub const ELEVEN_V4: &str = "eleven_v4";
+/// Low-latency speech model listed for the ElevenLabs Agents Platform.
+pub const ELEVEN_V4_TURBO: &str = "eleven_v4_turbo";
 pub const ELEVEN_V3: &str = "eleven_v3";
+/// Low-latency model for the Text to Dialogue API.
+pub const ELEVEN_V3_CONVERSATIONAL: &str = "eleven_v3_conversational";
 pub const ELEVEN_MULTILINGUAL_V2: &str = "eleven_multilingual_v2";
 pub const ELEVEN_FLASH_V2_5: &str = "eleven_flash_v2_5";
 pub const ELEVEN_FLASH_V2: &str = "eleven_flash_v2";
@@ -19,6 +24,11 @@ pub const SCRIBE_V3: &str = "scribe_v3";
 pub const SCRIBE_V2_REALTIME: &str = "scribe_v2_realtime";
 /// Realtime-only successor to Scribe v2 Realtime.
 pub const SCRIBE_V3_LIVE: &str = "scribe_v3_live";
+
+/// Music generation model for the Music API.
+pub const MUSIC_V2_5: &str = "music_v2_5";
+/// Sound effects generation model for the Sound Effects API.
+pub const ELEVEN_TEXT_TO_SOUND_V3: &str = "eleven_text_to_sound_v3";
 
 pub const DEFAULT: &str = ELEVEN_MULTILINGUAL_V2;
 pub const DEFAULT_VOICE: &str = "21m00Tcm4TlvDq8ikWAM";

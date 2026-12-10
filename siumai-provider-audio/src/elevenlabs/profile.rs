@@ -21,7 +21,7 @@ pub const PROTOCOL_ID: &str = "elevenlabs-native";
 pub const API_MODE_ID: &str = "text-to-speech";
 pub const TRANSCRIPTION_PROTOCOL_ID: &str = "elevenlabs-speech-to-text";
 pub const TRANSCRIPTION_API_MODE_ID: &str = "batch-transcription";
-pub const VERIFIED_ON: &str = "2026-12-07";
+pub const VERIFIED_ON: &str = "2026-12-10";
 pub const OFFICIAL_SOURCE: &str = "https://elevenlabs.io/docs/api-reference/text-to-speech/convert";
 pub const MODEL_SOURCE: &str = "https://elevenlabs.io/docs/overview/models";
 const V4_SOURCE: &str =
@@ -256,6 +256,62 @@ fn evidence(source: &str, contract: &str) -> Result<VerificationEvidence, Eleven
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_advisories_follow_the_supported_audio_api_modes() {
+        use crate::elevenlabs::{ElevenLabsCredential, ElevenLabsProvider};
+        use siumai_core::Model;
+
+        let profile = ElevenLabsProfile::official().unwrap();
+        let catalog = profile.provider_profile().catalog().unwrap();
+        for (id, family) in [
+            (models::ELEVEN_V4, ModelFamily::Speech),
+            (models::ELEVEN_V3, ModelFamily::Speech),
+            (models::ELEVEN_MULTILINGUAL_V2, ModelFamily::Speech),
+            (models::ELEVEN_FLASH_V2_5, ModelFamily::Speech),
+            (models::SCRIBE_V2, ModelFamily::Transcription),
+        ] {
+            let row = catalog
+                .iter()
+                .find(|row| row.model().as_str() == id)
+                .unwrap();
+            assert_eq!(row.scope().family(), family);
+            assert_eq!(
+                row.evidence().verified_at().value().to_string(),
+                "2026-12-10"
+            );
+            assert_eq!(row.lifecycle(), &ModelLifecycle::Active);
+        }
+        for id in [
+            models::ELEVEN_V4_TURBO,
+            models::ELEVEN_V3_CONVERSATIONAL,
+            models::SCRIBE_V2_REALTIME,
+            models::MUSIC_V2_5,
+            models::ELEVEN_TEXT_TO_SOUND_V3,
+        ] {
+            assert!(catalog.iter().all(|row| row.model().as_str() != id));
+        }
+        let provider =
+            ElevenLabsProvider::builder(profile, ElevenLabsCredential::api_key("test-key"))
+                .build()
+                .unwrap();
+        assert_eq!(
+            provider
+                .speech("future-speech")
+                .unwrap()
+                .model_id()
+                .as_str(),
+            "future-speech"
+        );
+        assert_eq!(
+            provider
+                .transcription("future-batch")
+                .unwrap()
+                .model_id()
+                .as_str(),
+            "future-batch"
+        );
+    }
 
     #[test]
     fn official_profile_is_native_verified_and_future_models_stay_open() {

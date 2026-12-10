@@ -30,7 +30,7 @@ const MODEL_SOURCE: &str = "https://platform.claude.com/docs/en/build-with-claud
 // - https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/prompt-caching
 // - https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/structured-outputs
 const MESSAGES_VERIFIED_ON: &str = "2026-08-14";
-const MODEL_VERIFIED_ON: &str = "2026-12-07";
+const MODEL_VERIFIED_ON: &str = "2026-12-10";
 
 pub(crate) fn profile(
     endpoint: EndpointConfig,

@@ -16,8 +16,11 @@ pub const PROVIDER_ID: &str = "cohere";
 pub const PLATFORM_ID: &str = "public-api";
 pub const PROTOCOL_ID: &str = "cohere-native";
 pub const API_MODE_ID: &str = "v2";
+pub const TRANSCRIPTION_API_MODE_ID: &str = "v2-transcription";
+pub const TRANSCRIPTION_SOURCE: &str =
+    "https://docs.cohere.com/v2/reference/create-audio-transcription";
 pub const CHAT_API_MODE_ID: &str = "v2-chat";
-pub const VERIFIED_ON: &str = "2026-12-07";
+pub const VERIFIED_ON: &str = "2026-12-10";
 pub const CHAT_SOURCE: &str = "https://docs.cohere.com/v2/reference/chat";
 pub const DEPRECATIONS_SOURCE: &str = "https://docs.cohere.com/docs/deprecations";
 pub const EMBED_SOURCE: &str = "https://docs.cohere.com/v2/reference/embed";
@@ -30,16 +33,18 @@ pub struct CohereProfile {
     profile: Arc<ProviderProfile>,
     scope: Arc<ProviderScope>,
     language_scope: Arc<ProviderScope>,
+    transcription_scope: Arc<ProviderScope>,
 }
 
 impl CohereProfile {
     pub fn current() -> Result<Self, CohereProfileError> {
-        let (chat_scope, embedding_scope, rerank_scope) = family_scopes(PLATFORM_ID)?;
+        let (chat_scope, embedding_scope, rerank_scope, audio_scope) = family_scopes(PLATFORM_ID)?;
         let chat_evidence = evidence(CHAT_SOURCE, "cohere-chat-v2-2026-12")?;
         let deprecations_evidence =
             evidence(DEPRECATIONS_SOURCE, "cohere-model-deprecations-2026-12")?;
         let embedding_evidence = evidence(EMBED_SOURCE, "cohere-embed-v2-2026-12")?;
         let rerank_evidence = evidence(RERANK_SOURCE, "cohere-rerank-v2-2026-12")?;
+        let audio_evidence = evidence(TRANSCRIPTION_SOURCE, "cohere-transcription-v2-2026-12")?;
         let model_evidence = evidence(MODEL_SOURCE, "cohere-model-catalog-2026-12")?;
         let catalog =
             ModelCatalog::new(
@@ -67,6 +72,27 @@ impl CohereProfile {
                             )
                         },
                     ))
+                    .chain(
+                        crate::models::language::RETIRED
+                            .iter()
+                            .map(|(model, replacement)| {
+                                model_profile::<CohereProfileError>(
+                                    model,
+                                    &chat_scope,
+                                    [ModelOperation::Generate, ModelOperation::Stream],
+                                    ModelLifecycle::Retired {
+                                        replacement: Some(ModelId::new(*replacement)?),
+                                    },
+                                    deprecations_evidence.clone(),
+                                )
+                            }),
+                    )
+                    .chain(active_models::<CohereProfileError>(
+                        crate::models::CURRENT_TRANSCRIPTION_MODELS,
+                        &audio_scope,
+                        ModelOperation::Transcribe,
+                        &audio_evidence,
+                    ))
                     .chain(active_models::<CohereProfileError>(
                         crate::models::CURRENT_EMBEDDING_MODELS,
                         &embedding_scope,
@@ -83,6 +109,7 @@ impl CohereProfile {
             )?;
         let scope = provider_scope(&embedding_scope);
         let language_scope = provider_scope(&chat_scope);
+        let transcription_scope = provider_scope(&audio_scope);
         let profile = build_verified_profile(
             ProfileId::new(PROVIDER_ID)?,
             VerifiedFidelity::Native,
@@ -91,6 +118,7 @@ impl CohereProfile {
                 (chat_scope, chat_evidence),
                 (embedding_scope, embedding_evidence),
                 (rerank_scope, rerank_evidence),
+                (audio_scope, audio_evidence),
             ],
             catalog,
         )?;
@@ -98,14 +126,17 @@ impl CohereProfile {
             profile: Arc::new(profile),
             scope,
             language_scope,
+            transcription_scope,
         })
     }
 
     pub fn custom() -> Result<Self, CohereProfileError> {
-        let (chat_scope, embedding_scope, rerank_scope) = family_scopes("custom-cohere-v2")?;
+        let (chat_scope, embedding_scope, rerank_scope, audio_scope) =
+            family_scopes("custom-cohere-v2")?;
         let scope = provider_scope(&embedding_scope);
         let language_scope = provider_scope(&chat_scope);
-        let claims = [chat_scope, embedding_scope, rerank_scope]
+        let transcription_scope = provider_scope(&audio_scope);
+        let claims = [chat_scope, embedding_scope, rerank_scope, audio_scope]
             .into_iter()
             .map(|scope| GenericSupportClaim::new(scope, ApiStability::Experimental))
             .collect();
@@ -114,6 +145,7 @@ impl CohereProfile {
             profile: Arc::new(profile),
             scope,
             language_scope,
+            transcription_scope,
         })
     }
 
@@ -123,6 +155,10 @@ impl CohereProfile {
 
     pub(crate) fn scope(&self) -> Arc<ProviderScope> {
         self.scope.clone()
+    }
+
+    pub(crate) fn transcription_scope(&self) -> Arc<ProviderScope> {
+        self.transcription_scope.clone()
     }
 
     pub(crate) fn language_scope(&self) -> Arc<ProviderScope> {
@@ -138,7 +174,7 @@ fn evidence(source: &str, contract: &str) -> Result<VerificationEvidence, Cohere
 
 fn family_scopes(
     platform: &str,
-) -> Result<(SupportScope, SupportScope, SupportScope), CohereProfileError> {
+) -> Result<(SupportScope, SupportScope, SupportScope, SupportScope), CohereProfileError> {
     let provider = ProviderId::new(PROVIDER_ID)?;
     let platform = PlatformId::new(platform)?;
     let scope = |family, mode| {
@@ -154,6 +190,7 @@ fn family_scopes(
         scope(ModelFamily::Language, CHAT_API_MODE_ID)?,
         scope(ModelFamily::Embedding, API_MODE_ID)?,
         scope(ModelFamily::Rerank, API_MODE_ID)?,
+        scope(ModelFamily::Transcription, TRANSCRIPTION_API_MODE_ID)?,
     ))
 }
 

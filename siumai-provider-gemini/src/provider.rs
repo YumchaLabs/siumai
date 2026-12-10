@@ -38,7 +38,8 @@ use crate::profile::{
     FILES_SOURCE, GeminiProfile, GeminiProfileError, PLATFORM_ID, PROVIDER_ID, VEO_SOURCE,
 };
 use crate::speech::{GeminiSpeechModel, GeminiSpeechOptions};
-use crate::veo::GeminiVeo;
+use crate::veo::{GeminiVeo, GeminiVideoModel, VeoApi};
+use siumai_core::{ModelDescriptor, ModelFamily, VideoModelProvider};
 
 const OFFICIAL_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 const OFFICIAL_ORIGIN: &str = "https://generativelanguage.googleapis.com";
@@ -215,6 +216,15 @@ impl GeminiProvider {
         GeminiVeo::new(self.runtime.clone())
     }
 
+    /// Acquire an asynchronous Veo model on the Gemini Developer API.
+    pub fn video(&self, model: impl Into<String>) -> Result<GeminiVideoModel, ModelLookupError> {
+        self.video_model(ModelId::new(model)?)
+    }
+
+    pub fn video_model(&self, model: ModelId) -> Result<GeminiVideoModel, ModelLookupError> {
+        VideoModelProvider::video_model(self, model)
+    }
+
     /// Create the primary stable-v1 Interactions language model handle.
     pub fn language(
         &self,
@@ -250,6 +260,7 @@ impl GeminiProvider {
         let embedding_provider = self.clone();
         let image_provider = self.clone();
         let speech_provider = self.clone();
+        let video_provider = self.clone();
         ProviderRegistration::from_language(
             self.runtime.interactions_scope.clone(),
             Arc::new(move |model| {
@@ -279,6 +290,11 @@ impl GeminiProvider {
             }),
         ))
         .expect("Gemini speech registration shares one provider")
+        .bind_video(
+            self.runtime.veo_scope.clone(),
+            Arc::new(move |model| Ok(Arc::new(video_provider.video_model(model)?))),
+        )
+        .expect("Gemini video registration shares one provider")
     }
 
     /// Build a separate registration for the explicit Generate Content language mode.
@@ -374,6 +390,24 @@ impl SpeechModelProvider for GeminiProvider {
 
     fn speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         Ok(self.create_speech_model(model))
+    }
+}
+
+impl VideoModelProvider for GeminiProvider {
+    type Model = GeminiVideoModel;
+
+    fn video_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        let descriptor = ModelDescriptor::from_scope(
+            self.runtime.veo_scope.clone(),
+            model,
+            ModelFamily::Video,
+            self.runtime.instance_id.clone(),
+        );
+        Ok(GeminiVideoModel::new(
+            self.runtime.transport.clone(),
+            descriptor,
+            VeoApi::Gemini,
+        ))
     }
 }
 
@@ -668,6 +702,7 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
             NativeSurfaceKind::Resource,
             ApiStability::Stable,
             FILES_SOURCE,
+            verified_at,
             UpstreamLifecycle::new(
                 Some(UpstreamMaturity::Stable),
                 Some(UpstreamSupportStatus::Active),
@@ -679,28 +714,35 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
             NativeSurfaceKind::Job,
             ApiStability::Experimental,
             VEO_SOURCE,
+            VerificationDate::new(
+                Date::new(2026, 12, 10)
+                    .ok()
+                    .ok_or(GeminiConfigError::SupportVerificationDate)?,
+            ),
             UpstreamLifecycle::new(
                 Some(UpstreamMaturity::Preview),
-                Some(UpstreamSupportStatus::Active),
+                Some(UpstreamSupportStatus::Retired),
                 Some("preview".to_string()),
             ),
         ),
     ]
     .into_iter()
-    .map(|(surface, kind, stability, source, upstream)| {
-        Ok(VerifiedNativeSupportClaim::new(
-            NativeSupportScope::surface(
-                provider.clone(),
-                platform.clone(),
-                kind,
-                NativeSurfaceId::new(surface)?,
-            ),
-            VerifiedFidelity::Native,
-            stability,
-            NativeVerificationEvidence::new(OfficialSource::new(source)?, verified_at)
-                .with_upstream(upstream),
-        ))
-    })
+    .map(
+        |(surface, kind, stability, source, verified_at, upstream)| {
+            Ok(VerifiedNativeSupportClaim::new(
+                NativeSupportScope::surface(
+                    provider.clone(),
+                    platform.clone(),
+                    kind,
+                    NativeSurfaceId::new(surface)?,
+                ),
+                VerifiedFidelity::Native,
+                stability,
+                NativeVerificationEvidence::new(OfficialSource::new(source)?, verified_at)
+                    .with_upstream(upstream),
+            ))
+        },
+    )
     .collect::<Result<Vec<_>, GeminiConfigError>>()?;
     claims.push(VerifiedNativeSupportClaim::new(
         NativeSupportScope::surface(
