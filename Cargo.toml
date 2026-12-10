@@ -96,6 +96,7 @@ siumai-server = { version = "0.12.0", path = "siumai-server", default-features =
 # Security
 secrecy = { version = "0.10", features = ["serde"] }
 sha2 = "0.11"
+zeroize = "1"
 
 base64 = "0.23"
 

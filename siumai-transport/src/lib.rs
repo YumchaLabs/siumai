@@ -31,6 +31,7 @@ pub mod experimental;
 
 pub use auth::{
     AuthApplier, AuthContext, AuthRefresh, CredentialPatch, CredentialRevision, NoAuth,
+    sensitive_bearer_header_value, sensitive_header_value, sensitive_prefixed_header_value,
 };
 pub use endpoint::{
     CredentialAudience, EndpointConfig, EndpointPolicy, LocalNetworkGrant, OfficialOrigin,

@@ -8,6 +8,7 @@ use http::Method;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Url;
 use siumai_core::Error;
+use zeroize::Zeroizing;
 
 use crate::RequestBuildError;
 use crate::endpoint::CredentialAudience;
@@ -16,6 +17,44 @@ use crate::replay::is_transport_controlled;
 const MAX_CREDENTIAL_QUERY_PAIRS: usize = 32;
 const MAX_CREDENTIAL_QUERY_BYTES: usize = 32 * 1024;
 const MAX_AUTHENTICATED_URL_BYTES: usize = 64 * 1024;
+
+/// Build a [`HeaderValue`] directly from a secret slice and mark it sensitive so
+/// `http`, `hyper`, and `reqwest` redact it in `Debug` output and skip HPACK
+/// header-table indexing.
+pub fn sensitive_header_value(
+    secret: &str,
+) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+    let mut value = HeaderValue::from_str(secret)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// Build a sensitive [`HeaderValue`] from `prefix` and `secret` using a
+/// [`Zeroizing<String>`] scratch buffer whose heap bytes are zeroed on drop.
+pub fn sensitive_prefixed_header_value(
+    prefix: &str,
+    secret: &str,
+) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+    if prefix.is_empty() {
+        return sensitive_header_value(secret);
+    }
+    let mut buffer = Zeroizing::new(String::with_capacity(
+        prefix.len().saturating_add(secret.len()),
+    ));
+    buffer.push_str(prefix);
+    buffer.push_str(secret);
+    let mut value = HeaderValue::from_str(&buffer)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// Build a sensitive `Bearer <token>` [`HeaderValue`] using a zeroized
+/// intermediate buffer.
+pub fn sensitive_bearer_header_value(
+    token: &str,
+) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+    sensitive_prefixed_header_value("Bearer ", token)
+}
 
 /// Opaque generation identifying credential material within one auth source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,6 +136,8 @@ impl fmt::Debug for AuthContext<'_> {
     }
 }
 
+pub(crate) type CredentialQuery = Vec<(String, Zeroizing<String>)>;
+
 /// Credential headers whose values stay redacted on default surfaces.
 ///
 /// Header names returned by the selected applier become its exact protected
@@ -105,7 +146,7 @@ impl fmt::Debug for AuthContext<'_> {
 #[derive(Clone, Default)]
 pub struct CredentialPatch {
     headers: HeaderMap,
-    query: Vec<(String, String)>,
+    query: CredentialQuery,
     revision: Option<CredentialRevision>,
 }
 
@@ -142,7 +183,7 @@ impl CredentialPatch {
         value: impl Into<String>,
     ) -> Result<Self, RequestBuildError> {
         let name = name.into();
-        let value = value.into();
+        let value = Zeroizing::new(value.into());
         if name.is_empty()
             || name.len() > 256
             || value.len() > 8 * 1024
@@ -159,13 +200,15 @@ impl CredentialPatch {
             });
         }
         self.query.push((name, value));
-        let encoded = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(
-                self.query
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str())),
-            )
-            .finish();
+        let encoded = Zeroizing::new(
+            url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(
+                    self.query
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                )
+                .finish(),
+        );
         if encoded.len() > MAX_CREDENTIAL_QUERY_BYTES {
             return Err(RequestBuildError::CredentialQueryTooLarge {
                 maximum: MAX_CREDENTIAL_QUERY_BYTES,
@@ -174,16 +217,14 @@ impl CredentialPatch {
         Ok(self)
     }
 
-    pub(crate) fn into_parts(
-        self,
-    ) -> (HeaderMap, Vec<(String, String)>, Option<CredentialRevision>) {
+    pub(crate) fn into_parts(self) -> (HeaderMap, CredentialQuery, Option<CredentialRevision>) {
         (self.headers, self.query, self.revision)
     }
 }
 
 pub(crate) fn append_credential_query(
     url: &mut Url,
-    query: Vec<(String, String)>,
+    query: CredentialQuery,
 ) -> Result<(), RequestBuildError> {
     if !query.is_empty() {
         let mut pairs = url.query_pairs_mut();
@@ -324,5 +365,27 @@ mod tests {
                 maximum: MAX_AUTHENTICATED_URL_BYTES
             })
         ));
+    }
+
+    #[test]
+    fn sensitive_header_helpers_mark_values_sensitive_and_redacted() {
+        let raw = sensitive_header_value("raw-canary-secret").unwrap();
+        assert!(raw.is_sensitive());
+        assert_eq!(raw.to_str().unwrap(), "raw-canary-secret");
+        assert!(!format!("{raw:?}").contains("raw-canary-secret"));
+
+        let bearer = sensitive_bearer_header_value("bearer-canary-secret").unwrap();
+        assert!(bearer.is_sensitive());
+        assert_eq!(bearer.to_str().unwrap(), "Bearer bearer-canary-secret");
+        assert!(!format!("{bearer:?}").contains("bearer-canary-secret"));
+
+        let prefixed = sensitive_prefixed_header_value("Token ", "token-canary-secret").unwrap();
+        assert!(prefixed.is_sensitive());
+        assert_eq!(prefixed.to_str().unwrap(), "Token token-canary-secret");
+        assert!(!format!("{prefixed:?}").contains("token-canary-secret"));
+
+        let unprefixed = sensitive_prefixed_header_value("", "plain-canary-secret").unwrap();
+        assert!(unprefixed.is_sensitive());
+        assert_eq!(unprefixed.to_str().unwrap(), "plain-canary-secret");
     }
 }

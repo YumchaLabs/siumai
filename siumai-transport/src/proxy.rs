@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::{
     CredentialAudience, EndpointConfig, EndpointError, EndpointPolicy, LocalNetworkGrant,
@@ -136,7 +137,7 @@ impl fmt::Debug for ProxyEndpoint {
 #[derive(Clone)]
 pub struct ProxyBasicCredential {
     username: String,
-    password: String,
+    password: Zeroizing<String>,
 }
 
 impl ProxyBasicCredential {
@@ -156,7 +157,7 @@ impl ProxyBasicCredential {
                 field: "proxy_username",
             });
         }
-        let password = password.into();
+        let password = Zeroizing::new(password.into());
         validate_credential_field("proxy_password", &password)?;
         Ok(Self { username, password })
     }

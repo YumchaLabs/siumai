@@ -2231,6 +2231,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -2275,6 +2276,7 @@ dependencies = [
  "url",
  "urlencoding",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -2446,6 +2448,7 @@ dependencies = [
  "tokio-tungstenite",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

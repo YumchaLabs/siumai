@@ -33,6 +33,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 unicode-normalization = "0.1"
 url.workspace = true
+zeroize.workspace = true
 
 [features]
 default = []

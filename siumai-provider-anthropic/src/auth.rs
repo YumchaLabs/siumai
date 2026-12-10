@@ -2,11 +2,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{Error, ErrorKind};
 use siumai_transport::{
     AuthApplier, AuthContext, AuthRefresh, CredentialPatch, NoAuth, RequestBuildError,
+    sensitive_header_value,
 };
 use thiserror::Error as ThisError;
 
@@ -82,7 +83,7 @@ impl AuthApplier for AnthropicApiKeyAuth {
         _context: AuthContext<'_>,
         _refresh: AuthRefresh,
     ) -> Result<CredentialPatch, Error> {
-        let value = HeaderValue::from_str(self.value.expose_secret()).map_err(|source| {
+        let value = sensitive_header_value(self.value.expose_secret()).map_err(|source| {
             Error::new(
                 ErrorKind::Authentication,
                 "Anthropic API key could not be encoded as a request header",

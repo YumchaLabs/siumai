@@ -2,10 +2,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use http::header::{AUTHORIZATION, HeaderName};
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{Error, ErrorKind};
-use siumai_transport::{AuthApplier, AuthContext, AuthRefresh, CredentialPatch, RequestBuildError};
+use siumai_transport::{
+    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, RequestBuildError,
+    sensitive_bearer_header_value, sensitive_header_value,
+};
 use thiserror::Error as ThisError;
 
 const MAX_CREDENTIAL_HEADER_BYTES: usize = 16 * 1024;
@@ -33,7 +36,7 @@ impl VertexGeminiAccessToken {
     }
 
     fn patch(&self) -> Result<CredentialPatch, VertexGeminiCredentialError> {
-        let value = HeaderValue::from_str(&format!("{BEARER_PREFIX}{}", self.0.expose_secret()))
+        let value = sensitive_bearer_header_value(self.0.expose_secret())
             .map_err(|_| VertexGeminiCredentialError::InvalidAccessToken)?;
         Ok(CredentialPatch::new().try_insert(AUTHORIZATION, value)?)
     }
@@ -155,7 +158,7 @@ fn validate_api_key(key: &SecretString) -> Result<(), VertexGeminiCredentialErro
 }
 
 fn api_key_patch(key: &SecretString) -> Result<CredentialPatch, VertexGeminiCredentialError> {
-    let value = HeaderValue::from_str(key.expose_secret())
+    let value = sensitive_header_value(key.expose_secret())
         .map_err(|_| VertexGeminiCredentialError::InvalidApiKey)?;
     Ok(CredentialPatch::new().try_insert(HeaderName::from_static("x-goog-api-key"), value)?)
 }

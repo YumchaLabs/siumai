@@ -5,7 +5,10 @@ use async_trait::async_trait;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{Error, ErrorKind};
-use siumai_transport::{AuthApplier, AuthContext, AuthRefresh, CredentialPatch, RequestBuildError};
+use siumai_transport::{
+    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, RequestBuildError,
+    sensitive_bearer_header_value, sensitive_header_value,
+};
 use thiserror::Error;
 
 const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
@@ -115,7 +118,7 @@ impl AuthApplier for OpenAiAuth {
     ) -> Result<CredentialPatch, Error> {
         let mut patch = CredentialPatch::new();
         if let Some(api_key) = &self.api_key {
-            let value = HeaderValue::from_str(&format!("Bearer {}", api_key.expose_secret()))
+            let value = sensitive_bearer_header_value(api_key.expose_secret())
                 .map_err(authentication_error)?;
             patch = patch
                 .try_insert(AUTHORIZATION, value)
@@ -158,7 +161,7 @@ fn validate_optional_header(
             {
                 return Err(error);
             }
-            HeaderValue::from_str(&value).map_err(|_| error)
+            sensitive_header_value(&value).map_err(|_| error)
         })
         .transpose()
 }
@@ -196,5 +199,17 @@ mod tests {
     fn credential_validation_rejects_whitespace() {
         assert!(OpenAiCredential::api_key(" secret").validate().is_err());
         assert!(OpenAiCredential::api_key("secret ").validate().is_err());
+    }
+
+    #[test]
+    fn optional_headers_are_marked_sensitive_at_construction() {
+        let org = validate_optional_header(
+            Some("org-canary".to_owned()),
+            OpenAiCredentialError::InvalidOrganization,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(org.is_sensitive());
+        assert!(!format!("{org:?}").contains("org-canary"));
     }
 }

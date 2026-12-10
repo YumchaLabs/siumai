@@ -110,13 +110,15 @@ impl AuthApplier for GeminiApiKeyAuth {
         _context: AuthContext<'_>,
         _refresh: AuthRefresh,
     ) -> Result<CredentialPatch, CoreError> {
-        let value = HeaderValue::from_str(self.value.expose_secret()).map_err(|source| {
-            CoreError::new(
-                ErrorKind::Authentication,
-                "Gemini API key could not be encoded as a request header",
-            )
-            .with_source(source)
-        })?;
+        let value = siumai_transport::sensitive_header_value(self.value.expose_secret()).map_err(
+            |source| {
+                CoreError::new(
+                    ErrorKind::Authentication,
+                    "Gemini API key could not be encoded as a request header",
+                )
+                .with_source(source)
+            },
+        )?;
         CredentialPatch::new()
             .try_insert(HeaderName::from_static("x-goog-api-key"), value)
             .map_err(|source| {

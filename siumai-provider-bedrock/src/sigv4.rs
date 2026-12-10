@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
@@ -5,9 +6,10 @@ use jiff::Timestamp;
 use jiff::tz::Offset;
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
-use siumai_transport::{AuthContext, CredentialPatch};
+use siumai_transport::{AuthContext, CredentialPatch, sensitive_header_value};
 use url::Url;
 use urlencoding::{decode_binary, encode, encode_binary};
+use zeroize::Zeroizing;
 
 use crate::{BedrockCredentialError, BedrockSigV4Credentials};
 
@@ -49,7 +51,7 @@ struct SigningRequest<'a> {
 struct Signature<'a> {
     payload_hash: String,
     timestamp: String,
-    authorization: String,
+    authorization: Zeroizing<String>,
     session_token: Option<&'a str>,
 }
 
@@ -66,36 +68,36 @@ impl SigningRequest<'_> {
         let scope = format!("{date}/{region}/{SERVICE}/aws4_request");
         let hash = sha256_hex(self.body);
         let host = canonical_host(self.url)?;
-        let mut headers = Vec::with_capacity(5);
+        let mut headers: Vec<(&str, Cow<'_, str>)> = Vec::with_capacity(5);
         if let Some(value) = self.content_type {
             headers.push((
                 "content-type",
-                value.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
+                Cow::Owned(value.split_ascii_whitespace().collect::<Vec<_>>().join(" ")),
             ));
         }
         headers.extend([
-            ("host", host),
-            ("x-amz-content-sha256", hash.clone()),
-            ("x-amz-date", timestamp.clone()),
+            ("host", Cow::Owned(host)),
+            ("x-amz-content-sha256", Cow::Borrowed(hash.as_str())),
+            ("x-amz-date", Cow::Borrowed(timestamp.as_str())),
         ]);
         let token = credentials
             .session_token
             .as_ref()
             .map(ExposeSecret::expose_secret);
         if let Some(token) = token {
-            headers.push(("x-amz-security-token", token.to_owned()));
+            headers.push(("x-amz-security-token", Cow::Borrowed(token)));
         }
         let signed_headers = headers
             .iter()
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
             .join(";");
-        let mut canonical = format!(
+        let mut canonical = Zeroizing::new(format!(
             "{}\n{}\n{}\n",
             self.method,
             canonical_uri(self.url),
             canonical_query(self.url)
-        );
+        ));
         for (name, value) in headers {
             let _ = writeln!(canonical, "{name}:{value}");
         }
@@ -109,7 +111,16 @@ impl SigningRequest<'_> {
             &canonical,
         );
         let access_key = credentials.access_key_id.expose_secret();
-        let authorization = format!(
+        let mut authorization = Zeroizing::new(String::with_capacity(
+            ALGORITHM.len()
+                + access_key.len()
+                + scope.len()
+                + signed_headers.len()
+                + signature.len()
+                + 48,
+        ));
+        let _ = write!(
+            authorization,
             "{ALGORITHM} Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
         );
         Ok(Signature {
@@ -126,9 +137,9 @@ impl Signature<'_> {
         let mut patch = CredentialPatch::new()
             .try_insert(PAYLOAD_HASH, header(&self.payload_hash)?)?
             .try_insert(DATE, header(&self.timestamp)?)?
-            .try_insert(AUTHORIZATION, header(&self.authorization)?)?;
+            .try_insert(AUTHORIZATION, sensitive_header(&self.authorization)?)?;
         if let Some(token) = self.session_token {
-            patch = patch.try_insert(SESSION_TOKEN, header(token)?)?;
+            patch = patch.try_insert(SESSION_TOKEN, sensitive_header(token)?)?;
         }
         Ok(patch)
     }
@@ -136,6 +147,10 @@ impl Signature<'_> {
 
 fn header(value: &str) -> Result<HeaderValue, BedrockCredentialError> {
     HeaderValue::from_str(value).map_err(|_| BedrockCredentialError::InvalidSigningRequest)
+}
+
+fn sensitive_header(value: &str) -> Result<HeaderValue, BedrockCredentialError> {
+    sensitive_header_value(value).map_err(|_| BedrockCredentialError::InvalidSigningRequest)
 }
 
 fn canonical_host(url: &Url) -> Result<String, BedrockCredentialError> {
@@ -198,33 +213,40 @@ fn request_signature(
         "{ALGORITHM}\n{timestamp}\n{scope}\n{}",
         sha256_hex(canonical.as_bytes())
     );
-    let date_key = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-    let region_key = hmac_sha256(&date_key, region.as_bytes());
-    let service_key = hmac_sha256(&region_key, SERVICE.as_bytes());
-    let signing_key = hmac_sha256(&service_key, b"aws4_request");
-    lower_hex(&hmac_sha256(&signing_key, string_to_sign.as_bytes()))
+    let mut aws4_secret = Zeroizing::new(String::with_capacity(4 + secret.len()));
+    aws4_secret.push_str("AWS4");
+    aws4_secret.push_str(secret);
+    let date_key = Zeroizing::new(hmac_sha256(aws4_secret.as_bytes(), date.as_bytes()));
+    let region_key = Zeroizing::new(hmac_sha256(date_key.as_slice(), region.as_bytes()));
+    let service_key = Zeroizing::new(hmac_sha256(region_key.as_slice(), SERVICE.as_bytes()));
+    let signing_key = Zeroizing::new(hmac_sha256(service_key.as_slice(), b"aws4_request"));
+    lower_hex(&hmac_sha256(
+        signing_key.as_slice(),
+        string_to_sign.as_bytes(),
+    ))
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let hashed;
     let key = if key.len() > 64 {
-        hashed = Sha256::digest(key);
+        let digest: [u8; 32] = Sha256::digest(key).into();
+        hashed = Zeroizing::new(digest);
         hashed.as_slice()
     } else {
         key
     };
-    let mut inner_pad = [0x36; 64];
-    let mut outer_pad = [0x5c; 64];
+    let mut inner_pad = Zeroizing::new([0x36; 64]);
+    let mut outer_pad = Zeroizing::new([0x5c; 64]);
     for (index, byte) in key.iter().enumerate() {
         inner_pad[index] ^= byte;
         outer_pad[index] ^= byte;
     }
     let inner = Sha256::new()
-        .chain_update(inner_pad)
+        .chain_update(inner_pad.as_slice())
         .chain_update(message)
         .finalize();
     Sha256::new()
-        .chain_update(outer_pad)
+        .chain_update(outer_pad.as_slice())
         .chain_update(inner)
         .finalize()
         .into()
@@ -285,7 +307,7 @@ mod tests {
         assert_eq!(signed.timestamp, "20261107T010203Z");
         assert_eq!(signed.session_token, Some("fixture-session-token"));
         assert_eq!(
-            signed.authorization,
+            signed.authorization.as_str(),
             concat!(
                 "AWS4-HMAC-SHA256 Credential=FIXTUREACCESS/20261107/us-east-1/bedrock/aws4_request, ",
                 "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, ",
@@ -330,7 +352,7 @@ mod tests {
             "5a538bb149f6039a60e48b5b53c75fc4056c95498032b27f2c47f9169ba8896e"
         );
         assert_eq!(
-            signed.authorization,
+            signed.authorization.as_str(),
             concat!(
                 "AWS4-HMAC-SHA256 Credential=FIXTUREACCESS/20261207/us-east-1/bedrock/aws4_request, ",
                 "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, ",

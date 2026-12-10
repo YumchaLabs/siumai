@@ -381,9 +381,8 @@ impl McpHttpConfig {
     pub(crate) fn origin_headers(&self) -> Result<HeaderMap, McpError> {
         let mut headers = self.headers.clone();
         if let Some(token) = &self.bearer_token {
-            let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
+            let value = siumai_transport::sensitive_bearer_header_value(token.expose_secret())
                 .map_err(|_| McpError::InvalidHttpHeader)?;
-            value.set_sensitive(true);
             headers.insert(AUTHORIZATION, value);
         }
         Ok(headers)

@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{Error, ErrorKind};
-use siumai_transport::{AuthApplier, AuthContext, AuthRefresh, CredentialPatch};
+use siumai_transport::{
+    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, sensitive_prefixed_header_value,
+};
 
 pub const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
 
@@ -31,15 +33,9 @@ impl HeaderAuth {
     }
 
     pub fn patch(&self, secret: &SecretString) -> Result<CredentialPatch, Error> {
-        let secret = secret.expose_secret();
-        let value = if self.prefix.is_empty() {
-            HeaderValue::from_str(secret)
-        } else {
-            HeaderValue::from_str(&format!("{}{secret}", self.prefix))
-        }
-        .map_err(|source| {
-            Error::new(ErrorKind::Authentication, self.encoding_error).with_source(source)
-        })?;
+        let value = sensitive_prefixed_header_value(self.prefix, secret.expose_secret()).map_err(
+            |source| Error::new(ErrorKind::Authentication, self.encoding_error).with_source(source),
+        )?;
         CredentialPatch::new()
             .try_insert(self.name.clone(), value)
             .map_err(|source| {
