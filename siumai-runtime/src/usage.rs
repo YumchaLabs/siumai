@@ -1,5 +1,102 @@
 use siumai_core::{Usage, UsageUpdate, UsageUpdateKind, UsageValue};
 
+/// How much of the recorded model-step token usage the summary represents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UsageCoverage {
+    /// Every step reported input, output, and total tokens, and no sum overflowed.
+    Complete,
+    /// At least one token count was reported, and a primary count is missing or a sum overflowed.
+    Partial,
+    /// No recorded step has a known portable token count.
+    #[default]
+    Unknown,
+}
+
+const TOKEN_FIELD_COUNT: usize = 11;
+
+/// Running totals of known usage across settled model steps.
+///
+/// Coverage uses input, output, and total tokens as the primary counts. Optional
+/// breakdowns may be absent with complete coverage. Each breakdown sums its own
+/// observations, so its subtotal can reflect fewer steps than the primary counts.
+/// A known zero counts as a reported value. An overflow makes that dimension
+/// unknown for the rest of the summary and makes coverage partial.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StepUsageSummary {
+    total: Usage,
+    overflowed: [bool; TOKEN_FIELD_COUNT],
+    coverage: UsageCoverage,
+    recorded_steps: usize,
+}
+
+impl StepUsageSummary {
+    /// Record one settled step, including steps with only partial or unknown usage.
+    pub fn record(&mut self, usage: &Usage) {
+        let fields: [_; TOKEN_FIELD_COUNT] = [
+            (&mut self.total.input_tokens, usage.input_tokens),
+            (&mut self.total.output_tokens, usage.output_tokens),
+            (&mut self.total.total_tokens, usage.total_tokens),
+            (&mut self.total.reasoning_tokens, usage.reasoning_tokens),
+            (&mut self.total.cache_read_tokens, usage.cache_read_tokens),
+            (&mut self.total.cache_write_tokens, usage.cache_write_tokens),
+            (&mut self.total.audio_input_tokens, usage.audio_input_tokens),
+            (
+                &mut self.total.audio_output_tokens,
+                usage.audio_output_tokens,
+            ),
+            (
+                &mut self.total.orchestration_tokens,
+                usage.orchestration_tokens,
+            ),
+            (
+                &mut self.total.no_cache_input_tokens,
+                usage.no_cache_input_tokens,
+            ),
+            (&mut self.total.text_output_tokens, usage.text_output_tokens),
+        ];
+        let mut observed = false;
+        for ((total, incoming), overflowed) in fields.into_iter().zip(&mut self.overflowed) {
+            if incoming.is_unknown() || *overflowed {
+                continue;
+            }
+            observed = true;
+            *total = add_delta(*total, incoming);
+            *overflowed = total.is_unknown();
+        }
+        self.total.provider.extend(usage.provider.clone());
+
+        let primary_counts = [usage.input_tokens, usage.output_tokens, usage.total_tokens];
+        self.coverage = if self.coverage == UsageCoverage::Unknown && !observed {
+            UsageCoverage::Unknown
+        } else if (self.recorded_steps == 0 || self.coverage == UsageCoverage::Complete)
+            && primary_counts.iter().all(|value| !value.is_unknown())
+            && !self.overflowed.contains(&true)
+        {
+            UsageCoverage::Complete
+        } else {
+            UsageCoverage::Partial
+        };
+        self.recorded_steps = self.recorded_steps.saturating_add(1);
+    }
+
+    /// Borrow the known subtotals. A count with no observations stays unknown.
+    /// Provider details carry the latest reported value per key and do not affect coverage.
+    pub fn total_usage(&self) -> &Usage {
+        &self.total
+    }
+
+    /// Return the coverage of the recorded token observations.
+    pub const fn coverage(&self) -> UsageCoverage {
+        self.coverage
+    }
+
+    /// Return the number of recorded steps, including steps with unknown usage.
+    pub const fn recorded_steps(&self) -> usize {
+        self.recorded_steps
+    }
+}
+
 /// Reconciles every usage observation produced by one provider call.
 ///
 /// Snapshots are cumulative observations, so repeated or regressing values do
@@ -17,6 +114,10 @@ impl CallUsageReconciler {
             UsageUpdateKind::Delta => self.observe_delta(update.usage()),
             _ => {}
         }
+    }
+
+    pub(crate) fn current(&self) -> Option<&Usage> {
+        self.current.as_ref()
     }
 
     pub(crate) fn settle(mut self, terminal: Option<&Usage>) -> Usage {

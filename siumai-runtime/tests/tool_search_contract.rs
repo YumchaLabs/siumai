@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6,8 +8,8 @@ use siumai_core::testing::MockLanguageModel;
 use siumai_core::{ErrorKind, LanguageRequest, Message, ToolCall, ToolOutcome, ToolSpec};
 use siumai_runtime::tool::ToolArgumentError;
 use siumai_runtime::{
-    Agent, DeferredTool, DeferredToolSet, GenerateTextResult, PrepareStepResult, Tool, ToolOutput,
-    ToolSearchOptions, generate_text, stream_text,
+    Agent, DeferredTool, DeferredToolSet, PrepareStepResult, RunOutcome, RunResult, Tool,
+    ToolOutput, ToolSearchOptions, generate_text, stream_text,
 };
 
 fn refund_schema() -> Value {
@@ -59,7 +61,7 @@ fn tool_names(request: &LanguageRequest) -> Vec<&str> {
     request.tools.iter().map(ToolSpec::name).collect()
 }
 
-fn assert_invoice_run(model: &MockLanguageModel, result: &GenerateTextResult, streaming: bool) {
+fn assert_invoice_run(model: &MockLanguageModel, result: &RunResult<String>, streaming: bool) {
     let calls = model.recorded_calls();
     assert_eq!(calls.len(), 3);
     assert!(calls.iter().all(|call| call.is_stream == streaming));
@@ -71,7 +73,11 @@ fn assert_invoice_run(model: &MockLanguageModel, result: &GenerateTextResult, st
     let exposed = &calls[1].request.tools[1];
     assert_eq!(exposed.input_schema(), &refund_schema());
     assert_eq!(result.text(), "Refunded.");
-    let results = result.tool_results();
+    let results: Vec<_> = result
+        .steps()
+        .iter()
+        .flat_map(|step| step.tool_results())
+        .collect();
     assert_eq!(
         results[0].outcome,
         ToolOutcome::Success {
@@ -103,6 +109,8 @@ async fn generate_text_registers_full_schemas_after_discovery() {
         .tool(tool("eager", "Always visible"))
         .deferred_tools(deferred_catalog())
         .await
+        .unwrap()
+        .into_completed()
         .unwrap();
     assert_invoice_run(&model, &result, false);
 }
@@ -118,6 +126,8 @@ async fn stream_text_registers_full_schemas_after_discovery() {
         .unwrap()
         .finish()
         .await
+        .unwrap()
+        .into_completed()
         .unwrap();
     assert_invoice_run(&model, &result, true);
 }
@@ -131,15 +141,22 @@ async fn agent_supports_discovery_with_fresh_state_for_each_run() {
         .build()
         .unwrap();
 
-    let generated = agent.generate("Refund invoice inv-7.").await.unwrap();
+    let generated = agent
+        .generate("Refund invoice inv-7.")
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
     assert_invoice_run(&model, &generated, false);
     model.reset_recordings();
     let streamed = agent
-        .stream_text("Refund invoice inv-7.")
+        .stream("Refund invoice inv-7.")
         .await
         .unwrap()
         .finish()
         .await
+        .unwrap()
+        .into_completed()
         .unwrap();
     assert_invoice_run(&model, &streamed, true);
 }
@@ -210,9 +227,15 @@ async fn search_ranks_matches_and_caps_total_activation_across_queries() {
         .unwrap()
         .finish()
         .await
+        .unwrap()
+        .into_completed()
         .unwrap();
 
-    let results = result.tool_results();
+    let results: Vec<_> = result
+        .steps()
+        .iter()
+        .flat_map(|step| step.tool_results())
+        .collect();
     let matches: Vec<_> = results
         .iter()
         .map(|result| match &result.outcome {
@@ -265,11 +288,13 @@ async fn agent_prepare_step_preserves_restrictions_and_other_overrides() {
             let seen_steps = Arc::clone(&seen_steps);
             move |context| {
                 seen_steps.fetch_add(1, Ordering::Relaxed);
-                let options = PrepareStepResult::new().with_system("Step instructions");
-                if context.step_index == 0 {
-                    options.with_active_tools(["search_tools", "refund_invoice", "remote"])
-                } else {
-                    options.with_active_tools(["refund_invoice", "inventory_0", "remote"])
+                async move {
+                    let options = PrepareStepResult::new().with_system("Step instructions");
+                    Ok(if context.step_index == 0 {
+                        options.with_active_tools(["search_tools", "refund_invoice", "remote"])
+                    } else {
+                        options.with_active_tools(["refund_invoice", "inventory_0", "remote"])
+                    })
                 }
             }
         })
@@ -277,7 +302,16 @@ async fn agent_prepare_step_preserves_restrictions_and_other_overrides() {
         .unwrap();
     let input = LanguageRequest::new(vec![Message::user("Refund invoice inv-7.")])
         .with_tools([ToolSpec::new("remote", None, json!({"type": "object"})).unwrap()]);
-    assert_eq!(agent.generate(input).await.unwrap().text(), "Refunded.");
+    assert_eq!(
+        agent
+            .generate(input)
+            .await
+            .unwrap()
+            .into_completed()
+            .unwrap()
+            .text(),
+        "Refunded."
+    );
 
     let requests = model.recorded_requests();
     assert_eq!(seen_steps.load(Ordering::Relaxed), 3);
@@ -294,7 +328,9 @@ async fn a_caller_whitelist_can_still_exclude_an_activated_tool() {
     let model = invoice_run(MockLanguageModel::new());
     let error = generate_text(model.clone())
         .prompt("Refund invoice inv-7.")
-        .prepare_step(|_| PrepareStepResult::new().with_active_tools(["search_tools"]))
+        .prepare_step(|_| async {
+            Ok(PrepareStepResult::new().with_active_tools(["search_tools"]))
+        })
         .deferred_tool(refund_tool())
         .await
         .unwrap_err();
@@ -320,13 +356,19 @@ async fn a_large_catalog_sends_only_short_matches_and_activates_category_hits() 
         .prompt("Find a finance tool.")
         .deferred_tools(catalog)
         .await
+        .unwrap()
+        .into_completed()
         .unwrap();
 
     let calls = model.recorded_requests();
     assert_eq!(tool_names(&calls[0]), ["search_tools"]);
     assert_eq!(tool_names(&calls[1]), ["review", "search_tools"]);
     assert_eq!(calls[1].tools[0].description(), Some(description.as_str()));
-    let results = result.tool_results();
+    let results: Vec<_> = result
+        .steps()
+        .iter()
+        .flat_map(|step| step.tool_results())
+        .collect();
     let ToolOutcome::Success { value } = &results[0].outcome else {
         panic!("search did not return matches");
     };
@@ -343,36 +385,25 @@ async fn a_large_catalog_sends_only_short_matches_and_activates_category_hits() 
 #[tokio::test]
 async fn discovering_a_tool_does_not_grant_host_approval() {
     let model = invoice_run(MockLanguageModel::new());
-    let error = Agent::builder(model.clone())
+    let outcome = Agent::builder(model.clone())
         .deferred_tool(refund_tool().needs_approval())
         .build()
         .unwrap()
         .generate("Refund invoice inv-7.")
         .await
-        .unwrap_err();
+        .unwrap();
 
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    let RunOutcome::Suspended(suspension) = outcome else {
+        panic!("discovery cannot grant approval");
+    };
+    assert_eq!(suspension.pending_requests().len(), 1);
+    assert_eq!(
+        suspension.pending_requests()[0].call().name(),
+        "refund_invoice"
+    );
     let requests = model.recorded_requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(tool_names(&requests[1]), ["refund_invoice", "search_tools"]);
-}
-
-#[tokio::test]
-async fn low_level_agent_entry_points_reject_deferred_tools() {
-    let model = MockLanguageModel::new();
-    let agent = Agent::builder(model.clone())
-        .deferred_tool(refund_tool())
-        .build()
-        .unwrap();
-    assert_eq!(
-        agent.run("Search.").await.unwrap_err().kind(),
-        ErrorKind::Unsupported
-    );
-    assert_eq!(
-        agent.stream("Search.").await.unwrap_err().kind(),
-        ErrorKind::Unsupported
-    );
-    assert_eq!(model.call_count(), 0);
 }
 
 #[tokio::test]

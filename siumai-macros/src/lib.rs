@@ -1,8 +1,8 @@
 //! Procedural macros for defining typed Siumai tools.
 //!
-//! `#[tool]` wraps a function in a constructor returning `siumai_runtime::Tool`.
-//! The constructor accepts the function's `#[state]` parameters. The generated tool
-//! derives its input schema from the parameters supplied by the model.
+//! `#[tool]` preserves the original function and generates a separate factory returning
+//! `siumai_runtime::Tool`. The factory accepts the function's `#[state]` parameters and
+//! derives the tool's input schema from the parameters supplied by the model.
 
 #![deny(unsafe_code)]
 
@@ -10,78 +10,108 @@ use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
-    Attribute, Expr, ExprLit, FnArg, Ident, ItemFn, Lit, Meta, Pat, Path, Token, Type,
-    parse_macro_input,
+    Attribute, Expr, ExprLit, FnArg, GenericParam, Ident, ItemFn, Lit, LitStr, Meta, Pat, Path,
+    Token, Type, parse_macro_input,
 };
 
 #[derive(Default)]
 struct ToolAttrArgs {
     name: Option<String>,
+    factory: Option<Ident>,
     description: Option<String>,
     revision: Option<String>,
     read_only: bool,
     parallel_safe: bool,
-    needs_approval: bool,
+    approval: Option<ToolApproval>,
     blocking: bool,
+    strict: bool,
+    to_model_output: Option<Path>,
+    input_examples: Option<Expr>,
+    allowed_callers: Vec<LitStr>,
     runtime_crate: Option<Path>,
+}
+
+enum ToolApproval {
+    Required,
+    Predicate(Path),
 }
 
 impl Parse for ToolAttrArgs {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut args = Self::default();
-        if input.is_empty() {
-            return Ok(args);
-        }
-
         let metas = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
         for meta in metas {
-            match meta {
-                Meta::Path(path) => {
-                    if path.is_ident("read_only") {
-                        args.read_only = true;
-                    } else if path.is_ident("parallel_safe") {
-                        args.parallel_safe = true;
-                    } else if path.is_ident("needs_approval") {
-                        args.needs_approval = true;
-                    } else if path.is_ident("blocking") {
-                        args.blocking = true;
-                    } else {
-                        return Err(syn::Error::new_spanned(
-                            path,
-                            "unsupported #[tool] flag; expected `read_only`, `parallel_safe`, `needs_approval`, or `blocking`",
-                        ));
-                    }
+            let name = meta.path().get_ident().map(Ident::to_string);
+            match (name.as_deref(), meta) {
+                (Some("read_only"), Meta::Path(_)) => args.read_only = true,
+                (Some("parallel_safe"), Meta::Path(_)) => args.parallel_safe = true,
+                (Some("blocking"), Meta::Path(_)) => args.blocking = true,
+                (Some("strict"), Meta::Path(_)) => args.strict = true,
+                (Some("name"), Meta::NameValue(nv)) => {
+                    args.name = Some(expect_string_lit(&nv.value)?);
                 }
-                Meta::NameValue(nv) => {
-                    if nv.path.is_ident("name") {
-                        args.name = Some(expect_string_lit(&nv.value)?);
-                    } else if nv.path.is_ident("description") {
-                        args.description = Some(expect_string_lit(&nv.value)?);
-                    } else if nv.path.is_ident("revision") {
-                        args.revision = Some(expect_string_lit(&nv.value)?);
-                    } else if nv.path.is_ident("crate") {
-                        let raw = expect_string_lit(&nv.value)?;
-                        args.runtime_crate = Some(syn::parse_str::<Path>(&raw)?);
-                    } else {
-                        return Err(syn::Error::new_spanned(
-                            nv.path,
-                            "unsupported #[tool] argument; expected `name`, `description`, `revision`, or `crate`",
-                        ));
-                    }
+                (Some("factory"), Meta::NameValue(nv)) => {
+                    let name = expect_string_lit(&nv.value)?;
+                    let factory = syn::parse_str::<Ident>(&name).map_err(|_| {
+                        syn::Error::new_spanned(&nv.value, "expected a Rust function name")
+                    })?;
+                    args.factory = Some(factory);
                 }
-                Meta::List(list) => {
+                (Some("description"), Meta::NameValue(nv)) => {
+                    args.description = Some(expect_string_lit(&nv.value)?);
+                }
+                (Some("revision"), Meta::NameValue(nv)) => {
+                    args.revision = Some(expect_string_lit(&nv.value)?);
+                }
+                (Some("crate"), Meta::NameValue(nv)) => {
+                    args.runtime_crate = Some(expect_path(&nv.value)?);
+                }
+                (Some("to_model_output"), Meta::NameValue(nv)) => {
+                    args.to_model_output = Some(expect_path(&nv.value)?);
+                }
+                (Some("needs_approval"), meta) => {
+                    if args.approval.is_some() {
+                        return Err(syn::Error::new_spanned(meta, "duplicate `needs_approval`"));
+                    }
+                    args.approval = Some(match meta {
+                        Meta::Path(_) => ToolApproval::Required,
+                        Meta::NameValue(nv) => ToolApproval::Predicate(expect_path(&nv.value)?),
+                        _ => {
+                            return Err(syn::Error::new_spanned(
+                                meta,
+                                "use `needs_approval` or `needs_approval = \"path\"`",
+                            ));
+                        }
+                    });
+                }
+                (Some("input_examples"), Meta::NameValue(nv)) => {
+                    args.input_examples = Some(nv.value);
+                }
+                (Some("allowed_callers"), Meta::List(list)) => {
+                    args.allowed_callers = list
+                        .parse_args_with(Punctuated::<LitStr, Token![,]>::parse_terminated)?
+                        .into_iter()
+                        .collect();
+                }
+                (_, unsupported) => {
                     return Err(syn::Error::new_spanned(
-                        list,
-                        "unsupported #[tool(...)] list attribute",
+                        unsupported,
+                        "unsupported #[tool] argument",
                     ));
                 }
             }
         }
         Ok(args)
     }
+}
+
+fn expect_path(expr: &Expr) -> syn::Result<Path> {
+    syn::parse_str(&expect_string_lit(expr)?)
+        .map_err(|_| syn::Error::new_spanned(expr, "expected a Rust path"))
 }
 
 fn expect_string_lit(expr: &Expr) -> syn::Result<String> {
@@ -176,18 +206,22 @@ fn parameter_type(mut ty: &Type) -> &Type {
     }
 }
 
-/// Transform a safe `fn` or `async fn` into a constructor returning a typed Siumai `Tool`.
+/// Define an executable Siumai tool from a safe `fn` or `async fn`.
 ///
-/// The generated function preserves visibility and name. A tool without state has a
-/// zero-argument constructor, so callers can register it with `.tool(get_weather)` or
-/// `.tool(get_weather())`. An optional `ToolContext` parameter receives runtime metadata.
+/// The original function stays directly callable. The generated `<function>_tool` factory
+/// has the same visibility and generic bounds. For a stateless tool, register either
+/// `.tool(get_weather_tool)` or `.tool(get_weather_tool())`. Use explicit generic arguments
+/// on the factory when its state parameters do not let Rust infer them. An optional
+/// `ToolContext` parameter receives runtime metadata when the runtime calls the function.
 ///
 /// Parameters marked `#[state]` become constructor arguments in declaration order. Each
 /// value must be owned and implement `Clone + Send + Sync + 'static`. The tool clones these
 /// values per invocation and excludes them from the model-visible schema.
 ///
 /// The implementation may return a serializable value, `ToolOutput`, or `Result` with either
-/// success type. Use `#[tool(blocking)]` for synchronous blocking I/O or heavy CPU work. The
+/// success type. Use `ToolError` for model-visible recoverable failures or to end the run with
+/// the original SDK error. Ordinary `Result` errors become sanitized recoverable failures.
+/// Use `#[tool(blocking)]` for synchronous blocking I/O or heavy CPU work. The
 /// runtime bounds the number of blocking jobs across callers. Running synchronous code can use
 /// `ToolContext::cancellation()` to stop cooperatively after a timeout or cancellation.
 /// Plain synchronous tools run directly on the calling async task.
@@ -204,7 +238,8 @@ fn parameter_type(mut ty: &Type) -> &Type {
 ///     format!("{prefix}, {name}!")
 /// }
 ///
-/// let greeting = greet(Arc::from("Hello"));
+/// assert_eq!(greet(Arc::from("Hi"), "Sam".into()), "Hi, Sam!");
+/// let greeting = greet_tool(Arc::from("Hello"));
 /// assert_eq!(greeting.as_binding().unwrap().name(), "greet");
 /// ```
 ///
@@ -242,9 +277,15 @@ fn parameter_type(mut ty: &Type) -> &Type {
 /// # Attributes
 /// - `description = "..."` — tool description (defaults to the function's `///` doc comments)
 /// - `name = "..."` — wire tool name (defaults to the Rust function name)
+/// - `factory = "..."` — override the generated factory function name
 /// - `read_only` — marks the tool as read-only and parallel-safe
 /// - `parallel_safe` — allows concurrent execution across tool calls
 /// - `needs_approval` — requires explicit host approval before execution
+/// - `needs_approval = "path"` — use `Fn(&Value) -> bool` on the validated arguments
+/// - `to_model_output = "path"` — use `Fn(Value) -> ToolOutput` to map a successful result
+/// - `strict` — store a strict schema hint on the binding
+/// - `input_examples = [...]` — store an iterable of JSON examples on the binding
+/// - `allowed_callers("direct", "code_execution")` — store caller labels on the binding
 /// - `blocking` — runs a synchronous function on a bounded Tokio blocking pool
 /// - `revision = "..."` — sets the host-controlled binding revision (defaults to `"v1"`)
 /// - `crate = "path::to::siumai_runtime"` — override runtime crate path
@@ -259,6 +300,8 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
+/// Generated generic factories supply the type of each model-visible field to the local
+/// argument struct so its derives do not need to capture the enclosing type parameters.
 fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2> {
     match func.sig.safety {
         syn::Safety::Unsafe(unsafety) => {
@@ -275,12 +318,6 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
         }
         syn::Safety::Default => {}
     }
-    if !func.sig.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &func.sig.generics,
-            "#[tool] does not support generic parameters; use Tool::typed directly",
-        ));
-    }
     if args.blocking
         && let Some(asyncness) = func.sig.asyncness
     {
@@ -292,7 +329,16 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
 
     let vis = &func.vis;
     let fn_ident = &func.sig.ident;
-    let tool_name = args.name.unwrap_or_else(|| fn_ident.to_string());
+    let factory_ident = args
+        .factory
+        .unwrap_or_else(|| format_ident!("{}_tool", fn_ident));
+    if factory_ident.unraw() == fn_ident.unraw() {
+        return Err(syn::Error::new_spanned(
+            factory_ident,
+            "the tool factory name must differ from the original function name",
+        ));
+    }
+    let tool_name = args.name.unwrap_or_else(|| fn_ident.unraw().to_string());
     let description = args
         .description
         .unwrap_or_else(|| extract_doc_comment(&func.attrs));
@@ -301,10 +347,13 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
     let schemars_crate_str = format!("{rt_path_str}::__private::schemars");
 
     let mut arg_fields = Vec::new();
+    let mut arg_field_params = Vec::new();
+    let mut arg_field_types = Vec::new();
     let mut call_args = Vec::new();
     let mut state_params = Vec::new();
     let mut state_clones = Vec::new();
     let mut has_context = false;
+    let is_generic = !func.sig.generics.params.is_empty();
     let decoded_args = Ident::new("__args", Span::mixed_site());
     let context = Ident::new("__ctx", Span::mixed_site());
 
@@ -356,9 +405,14 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
                     "omit #[state] from ToolContext parameters injected by the runtime",
                 ));
             }
-            state_params.push(quote!(#ident: #ty));
-            state_clones.push(quote!(let #ident = ::core::clone::Clone::clone(&#ident);));
-            call_args.push(quote!(#ident));
+            let state = if ident.unraw() == fn_ident.unraw() {
+                Ident::new("__siumai_state", Span::mixed_site())
+            } else {
+                ident.clone()
+            };
+            state_params.push(quote!(#state: #ty));
+            state_clones.push(quote!(let #state = ::core::clone::Clone::clone(&#state);));
+            call_args.push(quote!(#state));
             pat_type.attrs.retain(|attr| !attr.path().is_ident("state"));
         } else if is_tool_context_type(base_ty) {
             if has_context {
@@ -375,32 +429,58 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
                 .iter()
                 .filter(|attr| attr.path().is_ident("doc"))
                 .collect();
+            let field_type = if is_generic {
+                let param =
+                    format_ident!("Arg{}", arg_field_params.len(), span = Span::mixed_site());
+                arg_field_params.push(param.clone());
+                arg_field_types.push(ty);
+                quote!(#param)
+            } else {
+                quote!(#ty)
+            };
             arg_fields.push(quote! {
                 #(#doc_attrs)*
-                #ident: #ty
+                #ident: #field_type
             });
             call_args.push(quote!(#decoded_args.#ident));
         }
     }
 
-    let args_struct_ident = format_ident!("__SiumaiToolArgs");
-    let inner_fn_ident = format_ident!("__siumai_tool_impl_{}", fn_ident);
-    let block = &func.block;
-    let return_type = &func.sig.output;
-    let doc_attrs: Vec<&Attribute> = func
+    let args_struct_ident = Ident::new("__SiumaiToolArgs", Span::mixed_site());
+    let args_params = (!arg_field_params.is_empty()).then(|| quote!(<#(#arg_field_params),*>));
+    let args_types = (!arg_field_types.is_empty()).then(|| quote!(<#(#arg_field_types),*>));
+    let cfg_attrs: Vec<&Attribute> = func
         .attrs
         .iter()
-        .filter(|attr| attr.path().is_ident("doc"))
+        .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
         .collect();
+    let factory_doc = format!("Create a tool binding for `{fn_ident}`.");
+    let (factory_generics, _, factory_bounds) = func.sig.generics.split_for_impl();
+    let generic_arguments = func
+        .sig
+        .generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            GenericParam::Type(param) => {
+                let ident = &param.ident;
+                Some(quote!(#ident))
+            }
+            GenericParam::Const(param) => {
+                let ident = &param.ident;
+                Some(quote!(#ident))
+            }
+            GenericParam::Lifetime(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let turbofish = (!generic_arguments.is_empty()).then(|| quote!(::<#(#generic_arguments),*>));
 
-    let inner_params = &func.sig.inputs;
-    let asyncness = func.sig.asyncness;
-    let await_result = asyncness.map(|_| quote!(.await));
+    let await_result = func.sig.asyncness.map(|_| quote!(.await));
 
     let invoke_expr = quote! {
         use #rt_path::__private::IntoToolResult as _;
 
-        let __tool_return = #inner_fn_ident(#(#call_args),*)#await_result;
+        let __tool_return = #fn_ident #turbofish(#(#call_args),*)#await_result;
         (&#rt_path::__private::ToolReturn::of(&__tool_return)).into_tool_result(__tool_return)
     };
 
@@ -411,8 +491,25 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
     if args.parallel_safe {
         modifiers.extend(quote! { .parallel_safe() });
     }
-    if args.needs_approval {
-        modifiers.extend(quote! { .needs_approval() });
+    match args.approval {
+        Some(ToolApproval::Required) => modifiers.extend(quote! { .needs_approval() }),
+        Some(ToolApproval::Predicate(predicate)) => {
+            modifiers.extend(quote! { .with_approval_predicate(#predicate) });
+        }
+        None => {}
+    }
+    if let Some(mapper) = args.to_model_output {
+        modifiers.extend(quote! { .with_to_model_output(#mapper) });
+    }
+    if args.strict {
+        modifiers.extend(quote! { .with_strict(true) });
+    }
+    if let Some(examples) = args.input_examples {
+        modifiers.extend(quote! { .with_input_examples(#examples) });
+    }
+    if !args.allowed_callers.is_empty() {
+        let callers = args.allowed_callers;
+        modifiers.extend(quote! { .with_allowed_callers([#(#callers),*]) });
     }
     if let Some(revision) = args.revision {
         modifiers.extend(quote! { .with_revision(#revision) });
@@ -435,26 +532,25 @@ fn expand_tool(args: ToolAttrArgs, mut func: ItemFn) -> syn::Result<TokenStream2
     };
 
     Ok(quote! {
-        #(#doc_attrs)*
-        #[allow(non_snake_case)]
-        #vis fn #fn_ident(#(#state_params),*) -> #rt_path::Tool {
-            #[allow(dead_code)]
+        #func
+
+        #(#cfg_attrs)*
+        #[doc = #factory_doc]
+        #vis fn #factory_ident #factory_generics(#(#state_params),*) -> #rt_path::Tool #factory_bounds {
             #[derive(
                 #rt_path::__private::serde::Deserialize,
                 #rt_path::__private::schemars::JsonSchema,
             )]
             #[serde(crate = #serde_crate_str)]
             #[schemars(crate = #schemars_crate_str)]
-            struct #args_struct_ident {
+            struct #args_struct_ident #args_params {
                 #(#arg_fields,)*
             }
-
-            #asyncness fn #inner_fn_ident(#inner_params) #return_type #block
 
             #rt_path::Tool::#constructor(
                 #tool_name,
                 #description,
-                move |#decoded_args: #args_struct_ident #context_param| {
+                move |#decoded_args: #args_struct_ident #args_types #context_param| {
                     #(#state_clones)*
                     async move { #invoke_expr }
                 },
@@ -539,12 +635,6 @@ mod tests {
             ),
             (
                 quote!(
-                    fn bad<T>(value: T) {}
-                ),
-                "#[tool] does not support generic parameters; use Tool::typed directly",
-            ),
-            (
-                quote!(
                     fn bad(#[state] value: impl Clone) {}
                 ),
                 "#[tool] requires a concrete type for each parameter",
@@ -586,19 +676,24 @@ mod tests {
             runtime_crate: Some(parse_quote!(runtime)),
             ..ToolAttrArgs::default()
         };
-        let expanded: ItemFn = syn::parse2(expand_tool(args, function.clone()).unwrap()).unwrap();
-        let expected: ItemFn = parse_quote! {
-            pub fn example(db: Arc<Db>, tenant: String) -> runtime::Tool {}
+        let expanded: syn::File =
+            syn::parse2(expand_tool(args, function.clone()).unwrap()).unwrap();
+        let [Item::Fn(original), Item::Fn(factory)] = expanded.items.as_slice() else {
+            panic!("expected the original function and its tool factory");
         };
-        assert_eq!(expanded.vis, expected.vis);
-        assert_eq!(expanded.sig, expected.sig);
-        let [
-            Stmt::Item(Item::Struct(schema_args)),
-            Stmt::Item(Item::Fn(inner)),
-            ..,
-        ] = expanded.block.stmts.as_slice()
-        else {
-            panic!("expected an argument struct and an implementation function");
+        let expected_original: ItemFn = parse_quote! {
+            pub async fn example(db: Arc<Db>, id: u64, ctx: ToolContext, tenant: String) {}
+        };
+        assert_eq!(original.vis, expected_original.vis);
+        assert_eq!(original.sig, expected_original.sig);
+        assert_eq!(original.block, function.block);
+        let expected: ItemFn = parse_quote! {
+            pub fn example_tool(db: Arc<Db>, tenant: String) -> runtime::Tool {}
+        };
+        assert_eq!(factory.vis, expected.vis);
+        assert_eq!(factory.sig, expected.sig);
+        let [Stmt::Item(Item::Struct(schema_args)), ..] = factory.block.stmts.as_slice() else {
+            panic!("expected an argument struct in the factory");
         };
         assert_eq!(schema_args.fields.len(), 1);
         assert_eq!(
@@ -612,13 +707,5 @@ mod tests {
                 .unwrap(),
             "id"
         );
-        assert_eq!(inner.sig.asyncness, function.sig.asyncness);
-        assert_eq!(inner.sig.inputs.len(), function.sig.inputs.len());
-        for input in &inner.sig.inputs {
-            let FnArg::Typed(input) = input else {
-                panic!("expected a typed parameter");
-            };
-            assert!(input.attrs.is_empty());
-        }
     }
 }

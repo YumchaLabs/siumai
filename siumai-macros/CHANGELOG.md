@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `#[tool]` preserves the annotated function. Register `<name>_tool` or call `<name>_tool(state)` to construct a tool. Use `factory = "..."` to choose a different factory name.
+
+### Added
+
+- Typed recoverable and fatal errors, per-call approval predicates, model output mapping, binding metadata, and live tool progress.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added

@@ -4,8 +4,10 @@
 //! typed argument deserialization, sensible quickstart defaults (`ApprovalPolicy::NotRequired`,
 //! `ToolEffect::SideEffecting`, `ToolConcurrency::Sequential`), and zero-panic validation.
 
+use std::any::Any;
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -13,9 +15,10 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use siumai_core::{Cancellation, Error, ErrorKind, ToolOutcome, ToolSpec};
-use tokio::sync::Semaphore;
+use siumai_core::{Cancellation, Error, ToolOutcome, ToolSpec};
+use tokio::sync::{Semaphore, mpsc};
 
+use crate::RunEvent;
 use crate::call::CancelOnDrop;
 use crate::schema_dialect::schema_for;
 use crate::tool::{
@@ -28,6 +31,7 @@ use crate::tool::{
 use crate::JsonSchemaValidator;
 
 const DEFAULT_PARALLEL_TOOL_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+const MAX_TOOL_PROGRESS_BYTES: usize = 16 * 1024;
 static BLOCKING_TOOL_SLOTS: Semaphore = Semaphore::const_new(64);
 
 /// Runtime metadata passed to [context-aware typed tools](Tool::typed_with_context) and dynamic tools.
@@ -39,6 +43,7 @@ pub struct ToolContext {
     idempotency_key: Option<ToolIdempotencyKey>,
     cancellation: Cancellation,
     delegation: Option<(Delegation, ToolDispatch)>,
+    progress_sender: Option<mpsc::Sender<RunEvent>>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -62,6 +67,7 @@ impl ToolContext {
             idempotency_key: request.idempotency_key().cloned(),
             cancellation: request.cancellation(),
             delegation: request.delegation().cloned(),
+            progress_sender: request.progress_sender().cloned(),
         }
     }
 
@@ -95,9 +101,48 @@ impl ToolContext {
         &self.cancellation
     }
 
+    /// Report an application-visible progress event for a streaming run.
+    ///
+    /// The payload is visible to stream readers. Reporting never waits for the reader. Events
+    /// are dropped if the invocation has ended, the receiver is unavailable or full, or the
+    /// payload exceeds 16 KiB of encoded JSON.
+    pub fn report_progress(&self, payload: Value) {
+        let Some(sender) = &self.progress_sender else {
+            return;
+        };
+        if self.cancellation.is_cancelled()
+            || serde_json::to_writer(ProgressByteLimit(MAX_TOOL_PROGRESS_BYTES), &payload).is_err()
+        {
+            return;
+        }
+        if !self.cancellation.is_cancelled() {
+            let _ = sender.try_send(RunEvent::ToolProgress {
+                call_id: self.call_id.clone(),
+                tool_name: self.tool_name.clone(),
+                payload,
+            });
+        }
+    }
+
     pub(crate) fn child_delegation(&self, max_steps: u32) -> Option<Delegation> {
         let (delegation, dispatch) = self.delegation.as_ref()?;
         delegation.child(max_steps, dispatch)
+    }
+}
+
+struct ProgressByteLimit(usize);
+
+impl io::Write for ProgressByteLimit {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("tool progress payload exceeded its byte limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -169,6 +214,56 @@ impl From<&str> for ToolOutput {
     }
 }
 
+/// An explicit tool failure with either model-visible feedback or a host error.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum ToolError {
+    /// Feedback a model can use to correct its next call.
+    #[error("tool reported a recoverable error")]
+    Recoverable {
+        message: String,
+        details: Option<Value>,
+    },
+    /// An SDK error returned to the host when the run ends.
+    #[error("tool reported a fatal error")]
+    Fatal(#[from] Error),
+}
+
+impl ToolError {
+    /// Create a recoverable failure with a message safe to share with the model.
+    pub fn recoverable(message: impl Into<String>) -> Self {
+        Self::Recoverable {
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    /// Create a recoverable failure with model-safe text and structured details.
+    pub fn recoverable_with_details(message: impl Into<String>, details: Value) -> Self {
+        Self::Recoverable {
+            message: message.into(),
+            details: Some(details),
+        }
+    }
+
+    /// End the run with the supplied SDK error.
+    pub fn fatal(error: Error) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl fmt::Debug for ToolError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Recoverable { .. } => formatter.write_str("ToolError::Recoverable(..)"),
+            Self::Fatal(error) => formatter
+                .debug_tuple("ToolError::Fatal")
+                .field(error)
+                .finish(),
+        }
+    }
+}
+
 mod typed_output {
     use super::{Serialize, ToolOutput};
 
@@ -191,14 +286,31 @@ mod typed_output {
 
 use typed_output::TypedToolOutput;
 
-fn finish_typed_tool<Out: TypedToolOutput, E>(
+/// An `Option` downcast takes the SDK error without boxing ordinary handler errors.
+fn finish_typed_tool<Out: TypedToolOutput, E: 'static>(
     result: Result<Out, E>,
-) -> Result<ToolOutput, ToolExecutionError> {
-    match result {
-        Ok(output) => output
-            .into_tool_output()
-            .map_err(ToolExecutionError::output_serialization_failed),
-        Err(_) => Ok(ToolOutput::recoverable_error("tool execution failed")),
+) -> Result<ToolOutcome, ToolExecutionError> {
+    let mut error = match result {
+        Ok(output) => {
+            return output
+                .into_tool_output()
+                .map(ToolOutput::into_outcome)
+                .map_err(ToolExecutionError::output_serialization_failed);
+        }
+        Err(error) => Some(error),
+    };
+
+    match (&mut error as &mut dyn Any)
+        .downcast_mut::<Option<ToolError>>()
+        .and_then(Option::take)
+    {
+        Some(ToolError::Recoverable { message, details }) => Ok(ToolOutcome::ExecutionFailed {
+            message,
+            retryable: false,
+            details,
+        }),
+        Some(ToolError::Fatal(error)) => Err(ToolExecutionError::fatal(error)),
+        None => Ok(ToolOutput::recoverable_error("tool execution failed").into_outcome()),
     }
 }
 
@@ -214,7 +326,6 @@ pub struct Tool {
 
 #[derive(Debug, Clone)]
 struct ToolConfigFailure {
-    kind: ErrorKind,
     summary: &'static str,
     detail: Arc<str>,
 }
@@ -222,14 +333,13 @@ struct ToolConfigFailure {
 impl ToolConfigFailure {
     fn invalid(summary: &'static str, detail: impl fmt::Display) -> Self {
         Self {
-            kind: ErrorKind::InvalidInput,
             summary,
             detail: Arc::from(detail.to_string()),
         }
     }
 
     fn into_error(self) -> Error {
-        Error::new(self.kind, self.summary).with_source(std::io::Error::other(self.detail.as_ref()))
+        Error::invalid_input(self.summary).with_source(io::Error::other(self.detail.as_ref()))
     }
 }
 
@@ -264,10 +374,11 @@ impl Tool {
     pub async fn run_blocking_tool<F, Out, E>(
         context: ToolContext,
         run: F,
-    ) -> Result<ToolOutput, ToolExecutionError>
+    ) -> Result<ToolOutcome, ToolExecutionError>
     where
         F: FnOnce() -> Result<Out, E> + Send + 'static,
         Out: TypedToolOutput,
+        E: 'static,
     {
         let failure = |message, certainty| {
             ToolExecutionError::executor_failed(context.tool_name(), message, false, certainty)
@@ -321,21 +432,11 @@ impl Tool {
         Self { inner: Ok(binding) }
     }
 
-    pub(crate) fn unsupported(summary: &'static str, error: Error) -> Self {
-        Self {
-            inner: Err(ToolConfigFailure {
-                kind: error.kind(),
-                summary,
-                detail: Arc::from(error.to_string()),
-            }),
-        }
-    }
-
     /// Define a strongly-typed async tool whose JSON Schema is derived from `Args`.
     ///
-    /// Successful handlers return a serializable value or an explicit [`ToolOutput`]. A handler's
-    /// `Err` produces the fixed tool failure message `tool execution failed`. Return
-    /// `Ok(ToolOutput::recoverable_error(message))` to provide a model-visible hint deliberately.
+    /// Successful handlers return a serializable value or an explicit [`ToolOutput`]. Use
+    /// [`ToolError`] to provide model-visible feedback or end the run with an SDK error.
+    /// Other handler error types produce the fixed tool failure message `tool execution failed`.
     /// Output serialization failures retain the serializer error for explicit inspection and
     /// use the model-visible message `tool output serialization failed`.
     ///
@@ -351,7 +452,7 @@ impl Tool {
     where
         Args: DeserializeOwned + JsonSchema + Send + 'static,
         Out: TypedToolOutput + Send + 'static,
-        E: fmt::Display + Send + 'static,
+        E: Send + 'static,
         F: Fn(Args) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Out, E>> + Send + 'static,
     {
@@ -373,7 +474,7 @@ impl Tool {
     where
         Args: DeserializeOwned + JsonSchema + Send + 'static,
         Out: TypedToolOutput + Send + 'static,
-        E: fmt::Display + Send + 'static,
+        E: Send + 'static,
         F: Fn(Args, ToolContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Out, E>> + Send + 'static,
     {
@@ -392,7 +493,7 @@ impl Tool {
     where
         Args: DeserializeOwned + JsonSchema + Send + 'static,
         F: Fn(Args, ToolContext) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<ToolOutput, ToolExecutionError>> + Send + 'static,
+        Fut: Future<Output = Result<ToolOutcome, ToolExecutionError>> + Send + 'static,
     {
         let spec = match local_tool_spec(name, description, schema_for::<Args>()) {
             Ok(spec) => spec,
@@ -437,7 +538,7 @@ impl Tool {
                             EffectCertainty::NotDispatched,
                         )
                     })?;
-                handler(args, ctx).await.map(ToolOutput::into_outcome)
+                handler(args, ctx).await
             }
         };
 
@@ -588,11 +689,64 @@ impl Tool {
         self
     }
 
+    /// Require host approval when the predicate returns `true` for the validated arguments.
+    ///
+    /// The runtime evaluates the predicate once and keeps that decision while awaiting approval.
+    /// Change the binding revision when changing the predicate's behavior.
+    pub fn with_approval_predicate(
+        mut self,
+        predicate: impl Fn(&Value) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .map(|binding| binding.with_approval_predicate(predicate));
+        self
+    }
+
     /// Explicitly opt out of interactive host approval for this tool.
     pub fn no_approval(mut self) -> Self {
         if let Ok(binding) = self.inner {
             self.inner = Ok(binding.with_approval_policy(ApprovalPolicy::NotRequired));
         }
+        self
+    }
+
+    /// Project a successful JSON-encoded result into its model-visible output.
+    ///
+    /// The mapper runs synchronously. It receives text outputs as JSON strings. Change the
+    /// binding revision when changing the mapper's behavior.
+    pub fn with_to_model_output(
+        mut self,
+        map: impl Fn(Value) -> ToolOutput + Send + Sync + 'static,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .map(|binding| binding.with_output_mapper(move |value| map(value).into_outcome()));
+        self
+    }
+
+    /// Record strict schema adherence on the underlying binding.
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.inner = self.inner.map(|binding| binding.with_strict(strict));
+        self
+    }
+
+    /// Record model-safe argument examples on the underlying binding.
+    pub fn with_input_examples(mut self, examples: impl IntoIterator<Item = Value>) -> Self {
+        self.inner = self
+            .inner
+            .map(|binding| binding.with_input_examples(examples));
+        self
+    }
+
+    /// Record opaque caller labels on the underlying binding.
+    pub fn with_allowed_callers(
+        mut self,
+        callers: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.inner = self
+            .inner
+            .map(|binding| binding.with_allowed_callers(callers));
         self
     }
 
@@ -640,7 +794,7 @@ impl From<ToolBinding> for Tool {
 ///
 /// Implemented for [`Tool`], [`ToolBinding`], and zero-argument factory functions
 /// `FnOnce() -> Tool` (such as functions generated by `#[tool]`), so callers can pass
-/// either `.tool(get_weather)` or `.tool(get_weather())`.
+/// either `.tool(get_weather_tool)` or `.tool(get_weather_tool())`.
 pub trait IntoTool {
     fn into_tool(self) -> Result<ToolBinding, Error>;
 }
@@ -668,8 +822,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use serde_json::json;
-    use siumai_core::{ToolCall, ToolResult};
+    use siumai_core::{ErrorKind, ToolCall, ToolResult};
 
     use super::*;
     use crate::tool::ToolSet;
@@ -818,6 +974,124 @@ mod tests {
         assert!(!debug.contains(context.call_id()));
         assert!(!debug.contains(context.tool_name()));
         assert!(debug.contains("has_idempotency_key: true"));
+    }
+
+    #[test]
+    fn tool_progress_drops_unavailable_oversized_and_cancelled_events() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let binding = weather_factory().try_into_binding().unwrap();
+        let permit = resolve(binding, json!({"city": "Tokyo"}))
+            .into_validated()
+            .unwrap()
+            .authorize_not_required()
+            .unwrap()
+            .with_progress_sender(sender);
+        let context = ToolContext::from_request(permit.request());
+
+        let oversized_when_escaped = Value::String("\n".repeat(MAX_TOOL_PROGRESS_BYTES / 2));
+        context.report_progress(oversized_when_escaped);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let boundary = Value::String("x".repeat(MAX_TOOL_PROGRESS_BYTES - 2));
+        context.report_progress(boundary.clone());
+        context.report_progress(json!({"status": "queue already full"}));
+        let RunEvent::ToolProgress {
+            call_id,
+            tool_name,
+            payload,
+        } = receiver.try_recv().unwrap()
+        else {
+            panic!("expected progress event");
+        };
+        assert_eq!(call_id, context.call_id());
+        assert_eq!(tool_name, context.tool_name());
+        assert_eq!(payload, boundary);
+        context.cancellation().cancel();
+        context.report_progress(json!({"status": "cancelled"}));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn tool_approval_predicate_is_evaluated_after_validation_and_frozen_once() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let require_approval = Arc::new(AtomicBool::new(true));
+        let tool = weather_factory();
+        let binding = tool
+            .clone()
+            .with_approval_predicate({
+                let invocations = Arc::clone(&invocations);
+                let require_approval = Arc::clone(&require_approval);
+                move |arguments| {
+                    invocations.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(arguments["city"], "Tokyo");
+                    require_approval.load(Ordering::SeqCst)
+                }
+            })
+            .try_into_binding()
+            .unwrap();
+        assert_ne!(
+            binding.identity(),
+            tool.needs_approval().as_binding().unwrap().identity()
+        );
+        let invalid = resolve(binding.clone(), json!({}));
+        assert!(matches!(
+            invalid.into_validated(),
+            Err(ToolExecutionError::InvalidArguments { .. })
+        ));
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        let validated = resolve(binding.clone(), json!({"city": "Tokyo"}))
+            .into_validated()
+            .unwrap();
+        require_approval.store(false, Ordering::SeqCst);
+        assert_eq!(
+            validated.request().approval_policy(),
+            ApprovalPolicy::Required
+        );
+        assert!(validated.authorize_not_required().is_err());
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        let validated = resolve(binding, json!({"city": "Tokyo"}))
+            .into_validated()
+            .unwrap();
+        assert_eq!(
+            validated.request().approval_policy(),
+            ApprovalPolicy::NotRequired
+        );
+        assert!(validated.authorize_not_required().is_ok());
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn tool_binding_fingerprints_metadata_and_keeps_it_across_other_configuration() {
+        let original = weather_factory().try_into_binding().unwrap();
+        let configured = weather_factory()
+            .with_strict(true)
+            .with_input_examples([json!({"city": "Tokyo"})])
+            .with_allowed_callers(["host"])
+            .with_revision("v1")
+            .needs_approval()
+            .no_approval()
+            .try_into_binding()
+            .unwrap();
+        assert_eq!(configured.spec(), original.spec());
+        assert_ne!(configured.identity(), original.identity());
+        assert!(configured.strict());
+        assert_eq!(configured.input_examples(), &[json!({"city": "Tokyo"})]);
+        assert_eq!(configured.allowed_callers(), &["host"]);
+        assert_eq!(
+            configured
+                .with_strict(false)
+                .with_input_examples([])
+                .with_allowed_callers(std::iter::empty::<String>())
+                .identity(),
+            original.identity()
+        );
     }
 
     #[cfg(feature = "json-schema")]

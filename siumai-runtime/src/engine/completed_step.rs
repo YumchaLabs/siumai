@@ -1,313 +1,228 @@
-//! Atomic planning for one authoritative completed model step.
+//! Freeze the local work in an authoritative model response before dispatching any of it.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::time::Instant;
 
-use siumai_core::{
-    Cancellation, Error, ErrorKind, LanguageResponse, Message, ToolOutcome, ToolResult,
-};
+use siumai_core::{ContentPart, Error, ExecutionOwner, LanguageResponse, ToolOutcome, ToolResult};
 
-use crate::provider_deferred::{ProviderDeferredCommit, ProviderDeferredLedger};
 use crate::tool::{
-    ApprovalDecider, ApprovalDecision, ApprovalPolicy, ApprovalRequest, ToolExecutionError, ToolSet,
+    ApprovalDecision, ApprovalPolicy, ApprovalRequest, ToolExecutionError, ToolSet,
+    ValidatedToolCall,
 };
-use crate::tool_loop::{ToolOutcomeAction, ToolOutcomePolicy};
-use crate::{BudgetError, BudgetLedger, ModelTarget, RunBudget, RunEvent, RunTimeoutKind};
+use crate::{BudgetLedger, RunBudget, RunEvent, RunStopReason, RunTimeoutKind, ToolOutcomeAction};
 
-use super::{
-    IndexedAuthorizedCall, IndexedResult, PendingApprovalCall, ToolHandling, WaitResult,
-    execution_error_outcome, wait_for,
-};
+use super::tool_dispatch::{IndexedAuthorizedCall, IndexedResult, execution_error_outcome};
+use super::{Halt, RunEngine, WaitResult, wait_for};
 
-pub(super) struct CompletedStepPlan {
-    pub(super) response: LanguageResponse,
-    pub(super) assistant_message: Option<Message>,
-    pub(super) budget: BudgetLedger,
-    pub(super) provider_ledger: ProviderDeferredLedger,
-    pub(super) provider_pending_count: usize,
-    pub(super) requests: Vec<IndexedAuthorizedCall>,
-    pub(super) immediate_results: Vec<IndexedResult>,
-    pub(super) pending_approvals: Vec<PendingApprovalCall>,
-    pub(super) events: Vec<RunEvent>,
-    pub(super) stop: Option<(String, ToolOutcome)>,
+pub(super) struct PendingApproval {
+    pub(super) request: ApprovalRequest,
+    pub(super) validated: ValidatedToolCall,
 }
 
-pub(super) struct CompletedStepContext<'a> {
-    pub(super) step: u32,
-    pub(super) target: &'a ModelTarget,
-    pub(super) tool_handling: ToolHandling,
-    pub(super) tools: &'a ToolSet,
-    pub(super) approval_decider: &'a Arc<dyn ApprovalDecider>,
-    pub(super) cancellation: &'a Cancellation,
-    pub(super) deadline: Instant,
-    pub(super) budget_limits: &'a RunBudget,
-    pub(super) current_budget: &'a BudgetLedger,
-    pub(super) outcome_policy: ToolOutcomePolicy,
+#[derive(Default)]
+pub(super) struct ToolPlan {
+    pub(super) authorized: Vec<IndexedAuthorizedCall>,
+    pub(super) results: Vec<IndexedResult>,
+    pub(super) pending: Vec<PendingApproval>,
+    pub(super) stop: Option<RunStopReason>,
 }
 
-pub(super) enum CompletedStepPlanningError {
-    Budget(BudgetError),
-    Failed(Error),
-    TimedOut(RunTimeoutKind),
-    Cancelled,
-}
+impl<T> RunEngine<T> {
+    pub(super) async fn plan_tools(
+        &mut self,
+        response: &LanguageResponse,
+        tools: &ToolSet,
+        step: u32,
+    ) -> Result<ToolPlan, Halt> {
+        let mut plan = ToolPlan::default();
+        let mut budget = self.report.budget.clone();
+        let mut ids = BTreeSet::new();
+        let mut validated = Vec::new();
+        let mut events = Vec::new();
 
-pub(super) async fn plan_completed_step(
-    context: CompletedStepContext<'_>,
-    response: LanguageResponse,
-    provider_commit: ProviderDeferredCommit,
-) -> Result<CompletedStepPlan, CompletedStepPlanningError> {
-    let CompletedStepContext {
-        step,
-        target,
-        tool_handling,
-        tools,
-        approval_decider,
-        cancellation,
-        deadline,
-        budget_limits,
-        current_budget,
-        outcome_policy,
-    } = context;
-    let (provider_ledger, provider_step, provider_scope, provider_pending_count) =
-        provider_commit.into_parts();
-    debug_assert_eq!(provider_step, step);
-    debug_assert_eq!(&provider_scope, target.scope());
-
-    let assistant_message = response.project_assistant_history().into_message();
-    let mut budget = current_budget.clone();
-    let mut requests = Vec::new();
-    let mut immediate_results = Vec::new();
-    let mut pending_approvals = Vec::new();
-    let mut events = Vec::new();
-    let mut stop = None;
-
-    if tool_handling == ToolHandling::ObserveOnly || !crate::output::permits_local_tools(&response)
-    {
-        return Ok(CompletedStepPlan {
-            response,
-            assistant_message,
-            budget,
-            provider_ledger,
-            provider_pending_count,
-            requests,
-            immediate_results,
-            pending_approvals,
-            events,
-            stop,
-        });
-    }
-
-    let calls = response
-        .content()
-        .iter()
-        .filter_map(|part| match part {
-            siumai_core::ContentPart::ToolCall(call) => Some(call.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut call_ids = BTreeSet::new();
-    let mut resolved = Vec::with_capacity(calls.len());
-
-    for (ordinal, call) in calls.into_iter().enumerate() {
-        if !call_ids.insert(call.id().to_string()) {
-            return Err(CompletedStepPlanningError::Failed(Error::new(
-                ErrorKind::InvalidInput,
-                "completed model step contains duplicate local tool call identifiers",
-            )));
-        }
-        match tools.resolve(call.clone()) {
-            Ok(request) => {
-                let validated = request.into_validated().map_err(planning_tool_error)?;
-                resolved.push((ordinal, call, Some(validated)));
+        for (ordinal, call) in response
+            .content()
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::ToolCall(call) if call.owner() == &ExecutionOwner::Local => Some(call),
+                _ => None,
+            })
+            .enumerate()
+        {
+            if !ids.insert(call.id()) {
+                return Err(Error::protocol_violation(
+                    "duplicate local tool call identifiers in model step",
+                )
+                .into());
             }
-            Err(error @ ToolExecutionError::UnknownLocalTool { .. }) => {
-                let outcome = execution_error_outcome(error);
-                let result = ToolResult {
-                    call_id: call.id().to_string(),
-                    name: call.name().to_string(),
-                    outcome: outcome.clone(),
-                };
-                resolved.push((ordinal, call, None));
-                if stop.is_none() {
-                    charge_result(&mut budget, budget_limits, &result)?;
-                    events.push(RunEvent::ToolCompleted {
-                        step,
-                        ordinal,
-                        result: result.clone(),
-                    });
-                    immediate_results.push(IndexedResult {
-                        ordinal,
-                        result: result.clone(),
-                    });
-                    if outcome_policy.action(&outcome) == ToolOutcomeAction::Stop {
-                        stop = Some((result.call_id, outcome));
+            if tools.get(call.name()).is_none() && self.tools.get(call.name()).is_some() {
+                return Err(
+                    Error::tool("model called a local tool outside the active catalog").into(),
+                );
+            }
+            budget.charge_tool_call(call.input().encoded_json_bytes(), &self.config.budget)?;
+            match tools.resolve(call.clone()) {
+                Ok(request) => {
+                    let request = request.into_validated().map_err(invalid_tool_work)?;
+                    validated.push((ordinal, request));
+                }
+                Err(error @ ToolExecutionError::UnknownLocalTool { .. }) => {
+                    let result = ToolResult {
+                        call_id: call.id().to_owned(),
+                        name: call.name().to_owned(),
+                        outcome: execution_error_outcome(error),
+                    };
+                    if plan.stop.is_none() {
+                        self.plan_result(
+                            &mut plan,
+                            &mut budget,
+                            ordinal,
+                            result,
+                            step,
+                            &mut events,
+                        )?;
                     }
                 }
+                Err(error) => return Err(invalid_tool_work(error).into()),
             }
-            Err(error) => return Err(planning_tool_error(error)),
         }
-    }
 
-    if stop.is_some() {
-        return Ok(CompletedStepPlan {
-            response,
-            assistant_message,
-            budget,
-            provider_ledger,
-            provider_pending_count,
-            requests,
-            immediate_results,
-            pending_approvals,
-            events,
-            stop,
-        });
-    }
-
-    for (ordinal, call, request) in resolved {
-        let Some(validated) = request else {
-            continue;
-        };
-        let request = validated.request();
-        let argument_bytes = request.call().input().encoded_json_bytes();
-        budget
-            .charge_tool_call(argument_bytes, budget_limits)
-            .map_err(CompletedStepPlanningError::Budget)?;
-        events.push(RunEvent::ToolPrepared {
-            step,
-            ordinal,
-            call,
-        });
-
-        match request.approval_policy() {
-            ApprovalPolicy::NotRequired => {
-                let call = validated
-                    .authorize_not_required()
-                    .map_err(planning_authorization_error)?;
-                requests.push(IndexedAuthorizedCall { ordinal, call });
-            }
-            ApprovalPolicy::Required => {
-                let approval_request =
-                    ApprovalRequest::from_frozen(step, ordinal, target.clone(), request);
+        if plan.stop.is_none() {
+            for (ordinal, validated) in validated {
+                let call = validated.request();
+                events.push(RunEvent::ToolPrepared {
+                    step,
+                    ordinal,
+                    call: call.call().clone(),
+                });
+                if call.approval_policy() == ApprovalPolicy::NotRequired {
+                    let call = validated
+                        .authorize_not_required()
+                        .map_err(invalid_tool_work)?;
+                    plan.authorized
+                        .push(IndexedAuthorizedCall { ordinal, call });
+                    continue;
+                }
+                let descriptor = response
+                    .executed_descriptor()
+                    .unwrap_or_else(|| self.model.descriptor())
+                    .clone();
+                let request = ApprovalRequest::from_frozen(
+                    step,
+                    ordinal,
+                    descriptor,
+                    response.executed_route().cloned(),
+                    call,
+                );
+                for event in events.drain(..) {
+                    self.events.emit(event).await;
+                }
+                self.events
+                    .emit(RunEvent::ApprovalRequested {
+                        request: Box::new(request.clone()),
+                    })
+                    .await;
                 match wait_for(
-                    approval_decider.decide(&approval_request),
-                    cancellation,
-                    deadline,
+                    self.config.approval_decider.decide(&request),
+                    &self.cancellation,
+                    self.deadline,
                     RunTimeoutKind::Total,
                 )
                 .await
                 {
                     WaitResult::Ready(Ok(ApprovalDecision::Approve)) => {
-                        requests.push(IndexedAuthorizedCall {
+                        events.push(RunEvent::ApprovalDecided {
+                            call_id: call.call_id().to_owned(),
+                            approved: true,
+                        });
+                        plan.authorized.push(IndexedAuthorizedCall {
                             ordinal,
                             call: validated.authorize_host_auto_approved(),
                         });
                     }
                     WaitResult::Ready(Ok(ApprovalDecision::Deny(denial))) => {
+                        events.push(RunEvent::ApprovalDecided {
+                            call_id: call.call_id().to_owned(),
+                            approved: false,
+                        });
                         let result = ToolResult {
-                            call_id: request.call_id().to_string(),
-                            name: request.name().to_string(),
+                            call_id: call.call_id().to_owned(),
+                            name: call.name().to_owned(),
                             outcome: ToolOutcome::Denied {
                                 reason: denial.reason().to_owned(),
                             },
                         };
-                        charge_result(&mut budget, budget_limits, &result)?;
-                        events.push(RunEvent::ToolCompleted {
+                        self.plan_result(
+                            &mut plan,
+                            &mut budget,
+                            ordinal,
+                            result,
                             step,
-                            ordinal,
-                            result: result.clone(),
-                        });
-                        immediate_results.push(IndexedResult {
-                            ordinal,
-                            result: result.clone(),
-                        });
-                        if outcome_policy.action(&result.outcome) == ToolOutcomeAction::Stop {
-                            stop = Some((result.call_id.clone(), result.outcome.clone()));
+                            &mut events,
+                        )?;
+                        if plan.stop.is_some() {
                             break;
                         }
                     }
                     WaitResult::Ready(Ok(ApprovalDecision::AwaitExternal)) => {
-                        budget
-                            .reserve_pending_approval(budget_limits)
-                            .map_err(CompletedStepPlanningError::Budget)?;
-                        pending_approvals.push(PendingApprovalCall {
-                            request: validated.into_request(),
-                        });
+                        budget.reserve_pending_approval(&self.config.budget)?;
+                        plan.pending.push(PendingApproval { request, validated });
                     }
                     WaitResult::Ready(Err(error)) => {
-                        return Err(CompletedStepPlanningError::Failed(
-                            Error::new(ErrorKind::Internal, "host approval decision failed")
-                                .with_source(error),
-                        ));
+                        return Err(Error::configuration("host approval decision failed")
+                            .with_source(error)
+                            .into());
                     }
-                    WaitResult::TimedOut(kind) => {
-                        return Err(CompletedStepPlanningError::TimedOut(kind));
-                    }
-                    WaitResult::Cancelled => {
-                        return Err(CompletedStepPlanningError::Cancelled);
-                    }
+                    WaitResult::TimedOut(kind) => return Err(Halt::timeout(kind, None)),
+                    WaitResult::Cancelled => return Err(Halt::cancelled()),
                 }
             }
         }
+        self.report.budget = budget;
+        for event in events {
+            self.events.emit(event).await;
+        }
+        Ok(plan)
     }
 
-    Ok(CompletedStepPlan {
-        response,
-        assistant_message,
-        budget,
-        provider_ledger,
-        provider_pending_count,
-        requests,
-        immediate_results,
-        pending_approvals,
-        events,
-        stop,
-    })
+    pub(super) fn plan_result(
+        &self,
+        plan: &mut ToolPlan,
+        budget: &mut BudgetLedger,
+        ordinal: usize,
+        result: ToolResult,
+        step: u32,
+        events: &mut Vec<RunEvent>,
+    ) -> Result<(), Halt> {
+        charge_result(budget, &self.config.budget, &result)?;
+        if plan.stop.is_none()
+            && self.config.tool_outcome_policy.action(&result.outcome) == ToolOutcomeAction::Stop
+        {
+            plan.stop = Some(RunStopReason::ToolOutcome {
+                call_id: result.call_id.clone(),
+                outcome: result.outcome.clone(),
+            });
+        }
+        events.push(RunEvent::ToolCompleted {
+            step,
+            ordinal,
+            result: result.clone(),
+        });
+        plan.results.push(IndexedResult { ordinal, result });
+        Ok(())
+    }
 }
 
-fn planning_tool_error(error: ToolExecutionError) -> CompletedStepPlanningError {
-    CompletedStepPlanningError::Failed(
-        Error::new(
-            ErrorKind::InvalidInput,
-            "completed model step contains invalid local tool work",
-        )
-        .with_source(error),
-    )
+fn invalid_tool_work(error: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::tool("completed model step contains invalid local tool work").with_source(error)
 }
 
-fn planning_authorization_error(
-    error: impl std::error::Error + Send + Sync + 'static,
-) -> CompletedStepPlanningError {
-    CompletedStepPlanningError::Failed(
-        Error::new(
-            ErrorKind::Authorization,
-            "completed model step could not authorize local tool work",
-        )
-        .with_source(error),
-    )
-}
-
-fn charge_result(
+pub(super) fn charge_result(
     budget: &mut BudgetLedger,
     limits: &RunBudget,
     result: &ToolResult,
-) -> Result<(), CompletedStepPlanningError> {
-    budget
-        .charge_tool_result(encoded_json_bytes(result)?, limits)
-        .map_err(CompletedStepPlanningError::Budget)
-}
-
-fn encoded_json_bytes(value: &impl serde::Serialize) -> Result<usize, CompletedStepPlanningError> {
-    serde_json::to_vec(value)
-        .map(|value| value.len())
-        .map_err(|error| {
-            CompletedStepPlanningError::Failed(
-                Error::new(
-                    ErrorKind::Internal,
-                    "completed model step could not be measured for budget accounting",
-                )
-                .with_source(error),
-            )
-        })
+) -> Result<(), Halt> {
+    let bytes = crate::tool::tool_result_bytes(result).map_err(|source| {
+        Error::tool("tool result could not be measured for budget accounting").with_source(source)
+    })?;
+    budget.charge_tool_result(bytes, limits).map_err(Halt::from)
 }

@@ -1,12 +1,21 @@
+#![deny(unsafe_code)]
+
+mod support;
+
 use std::time::Duration;
 
 use serde_json::json;
 use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
     CallOptions, Cancellation, ContentPart, ErrorKind, LanguageCompletionReason, LanguageResponse,
-    Message, ReasoningEffort, Usage, UsageValue,
+    Message, Model, ReasoningEffort, StructuredOutputSchemaRules, Usage, UsageValue,
 };
-use siumai_runtime::{DecideCall, DecideChoice, SchemaDialect, decide, decide_bool};
+use siumai_runtime::{DecideCall, DecideChoice, decide, decide_bool};
+use support::FixtureModel;
+
+fn strict(model: MockLanguageModel) -> FixtureModel {
+    FixtureModel::new(model, StructuredOutputSchemaRules::strict_object())
+}
 
 fn response(text: &str, input_tokens: u64) -> LanguageResponse {
     let mut usage = Usage::default();
@@ -42,7 +51,10 @@ async fn labeled_routing_forwards_input_settings_and_usage() {
     assert_eq!(result.reason, None);
     assert_eq!(result.usage.input_tokens.value(), Some(7));
     assert!(result.usage.output_tokens.is_unknown());
-    assert_eq!(result.response, model_response);
+    assert_eq!(
+        result.response,
+        model_response.with_execution_identity(model.descriptor().clone(), None)
+    );
     let calls = model.recorded_calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].has_deadline);
@@ -73,12 +85,11 @@ async fn reasoning_requires_an_enumerated_choice_and_redacts_payloads() {
         "choice": "private-billing-label",
         "reason": "private-explanation",
     }));
-    let call = decide(model.clone())
+    let call = decide(strict(model.clone()))
         .prompt("private-prompt")
         .choice("private-billing-label", "private-guidance")
         .choice("support", "")
-        .with_reason()
-        .schema_dialect(SchemaDialect::OpenAiStrict);
+        .with_reason();
     for secret in [
         "private-prompt",
         "private-billing-label",
@@ -125,9 +136,8 @@ async fn binary_labels_and_bool_use_the_choice_schema() {
     let model = MockLanguageModel::new()
         .with_json(json!({"result": "no"}))
         .with_json(json!({"choice": "yes", "reason": "Payment received."}));
-    let negative = decide_bool(model.clone())
+    let negative = decide_bool(strict(model.clone()))
         .prompt("Is this paid?")
-        .schema_dialect(SchemaDialect::OpenAiStrict)
         .await
         .unwrap();
     assert!(!negative.value);
@@ -176,17 +186,15 @@ async fn typed_enum_decodes_serde_labels_with_and_without_reason() {
     let model = MockLanguageModel::new()
         .with_json(json!({"result": "technical_support"}))
         .with_json(json!({"choice": "sales", "reason": "Asks for a quote."}));
-    let first = decide_typed::<Route>(model.clone())
+    let first = decide_typed::<Route>(strict(model.clone()))
         .prompt("The dashboard is down.")
-        .schema_dialect(SchemaDialect::OpenAiStrict)
         .await
         .unwrap();
     assert_eq!(first.value, Route::TechnicalSupport);
     assert_eq!(first.reason, None);
-    let second = decide_typed::<Route>(model)
+    let second = decide_typed::<Route>(strict(model))
         .prompt("Can you give me a quote?")
         .with_reason()
-        .schema_dialect(SchemaDialect::OpenAiStrict)
         .await
         .unwrap();
     assert_eq!(second.value, Route::Sales);

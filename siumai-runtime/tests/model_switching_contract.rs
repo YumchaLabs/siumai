@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,8 +19,8 @@ use siumai_core::{
 };
 use siumai_runtime::tool::{ApprovalPolicy, ToolBinding, ToolSet};
 use siumai_runtime::{
-    Agent, AgentConfigError, ModelTransitionOutcome, ProjectionLossReason, ProjectionPolicy,
-    ProjectionScope, RunEvent, RunTerminal, StepModelContext, ToolLoop,
+    Agent, HistoryProjectionError, ModelTransitionOutcome, PrepareStepResult, ProjectionLossReason,
+    ProjectionPolicy, ProjectionScope, RunEvent, RunOutcome,
 };
 
 struct ScriptedModel {
@@ -255,16 +257,26 @@ fn tools() -> ToolSet {
     ToolSet::from_bindings([binding]).expect("unique tool")
 }
 
-fn switching_loop(
+fn switching_agent(
     source: Arc<ScriptedModel>,
     target: Arc<ScriptedModel>,
     policy: ProjectionPolicy,
-) -> ToolLoop {
-    let source: Arc<dyn LanguageModel> = source;
-    let target: Arc<dyn LanguageModel> = target;
-    ToolLoop::new(source, tools())
-        .with_projection_policy(policy)
-        .with_model_selector(move |_: StepModelContext<'_>| Ok(Arc::clone(&target)))
+) -> Agent {
+    Agent::builder(source)
+        .tool_set(tools())
+        .projection_policy(policy)
+        .prepare_step(move |context| {
+            let target = target.clone();
+            async move {
+                Ok(if context.step_index > 0 {
+                    PrepareStepResult::new().with_model(target)
+                } else {
+                    PrepareStepResult::new()
+                })
+            }
+        })
+        .build()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -276,13 +288,13 @@ async fn strict_portable_switch_uses_one_engine_and_records_the_transition() {
         "strong",
         [final_response("done")],
     );
-    let mut stream = switching_loop(source.clone(), target.clone(), ProjectionPolicy::Strict)
-        .stream(request_with_caller_tool(), CallOptions::default())
+    let mut stream = switching_agent(source.clone(), target.clone(), ProjectionPolicy::Strict)
+        .stream(request_with_caller_tool())
         .await
         .expect("run establishes");
     let mut events = Vec::new();
     while let Some(event) = stream.next().await {
-        events.push(event);
+        events.push(event.unwrap());
     }
 
     let transition_index = events
@@ -293,17 +305,22 @@ async fn strict_portable_switch_uses_one_engine_and_records_the_transition() {
         .iter()
         .position(|event| matches!(event, RunEvent::StepStarted { index: 1, .. }))
         .expect("second step");
-    assert!(transition_index < second_step_index);
-    let RunEvent::Terminal(RunTerminal::Completed { report }) = events.last().expect("terminal")
-    else {
-        panic!("run should complete");
-    };
+    assert!(second_step_index < transition_index);
+    assert!(matches!(
+        events.last(),
+        Some(RunEvent::Terminal {
+            status: siumai_runtime::RunStatus::Completed,
+            ..
+        })
+    ));
+    let result = stream.finish().await.unwrap().into_completed().unwrap();
+    let report = result.report();
     assert_eq!(report.steps().len(), 2);
     assert_eq!(report.model_transitions().len(), 1);
     let transition = &report.model_transitions()[0];
-    assert_eq!(transition.outcome(), ModelTransitionOutcome::Applied);
-    assert_eq!(transition.scope(), ProjectionScope::PortableOnly);
-    assert!(transition.losses().is_empty());
+    assert_eq!(transition.outcome, ModelTransitionOutcome::Applied);
+    assert_eq!(transition.scope, ProjectionScope::PortableOnly);
+    assert!(transition.losses.is_empty());
     assert_eq!(source.stream_calls.load(Ordering::SeqCst), 1);
     assert_eq!(target.stream_calls.load(Ordering::SeqCst), 1);
     assert_eq!(source.generate_calls.load(Ordering::SeqCst), 0);
@@ -345,22 +362,26 @@ async fn strict_required_loss_rejects_before_charging_or_calling_the_target() {
         "strong",
         [final_response("must not run")],
     );
-    let terminal = switching_loop(source, target.clone(), ProjectionPolicy::Strict)
-        .run(request(), CallOptions::default())
+    let terminal = switching_agent(source, target.clone(), ProjectionPolicy::Strict)
+        .stream(request())
         .await
-        .expect("run establishes");
+        .expect("run establishes")
+        .finish()
+        .await;
 
-    let RunTerminal::HistoryProjectionRejected { transition, report } = terminal else {
-        panic!("strict projection must reject");
-    };
-    assert_eq!(transition.outcome(), ModelTransitionOutcome::Rejected);
+    let error = terminal.unwrap_err();
+    let projection = error
+        .sensitive_source()
+        .unwrap()
+        .expose()
+        .downcast_ref::<HistoryProjectionError>()
+        .unwrap();
     assert!(
-        transition
+        projection
             .losses()
             .iter()
             .any(|loss| { loss.reason == ProjectionLossReason::ForeignProviderOpaque })
     );
-    assert_eq!(report.budget().model_steps(), 1);
     assert_eq!(target.stream_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -383,19 +404,19 @@ async fn best_effort_switch_drops_native_state_with_event_report_and_request_par
         "strong",
         [final_response("done")],
     );
-    let terminal = switching_loop(source, target.clone(), ProjectionPolicy::BestEffort)
-        .run(request(), CallOptions::default())
+    let terminal = switching_agent(source, target.clone(), ProjectionPolicy::BestEffort)
+        .stream(request())
         .await
-        .expect("run establishes");
+        .expect("run establishes")
+        .finish()
+        .await;
 
-    let RunTerminal::Completed { report } = terminal else {
-        panic!("best effort should complete");
-    };
+    let report = terminal.unwrap().into_completed().unwrap();
     let transition = &report.model_transitions()[0];
     assert!(transition.is_applied());
     assert!(
         transition
-            .losses()
+            .losses
             .iter()
             .any(|loss| { loss.reason == ProjectionLossReason::ForeignProviderOpaque })
     );
@@ -428,16 +449,22 @@ async fn best_effort_still_rejects_blocking_provider_state() {
         "strong",
         [final_response("must not run")],
     );
-    let terminal = switching_loop(source, target.clone(), ProjectionPolicy::BestEffort)
-        .run(request(), CallOptions::default())
+    let terminal = switching_agent(source, target.clone(), ProjectionPolicy::BestEffort)
+        .stream(request())
         .await
-        .expect("run establishes");
+        .expect("run establishes")
+        .finish()
+        .await;
 
-    let RunTerminal::HistoryProjectionRejected { transition, .. } = terminal else {
-        panic!("blocking state must reject");
-    };
+    let error = terminal.unwrap_err();
+    let projection = error
+        .sensitive_source()
+        .unwrap()
+        .expose()
+        .downcast_ref::<HistoryProjectionError>()
+        .unwrap();
     assert!(
-        transition
+        projection
             .losses()
             .iter()
             .any(|loss| { loss.reason == ProjectionLossReason::PendingApproval })
@@ -464,19 +491,19 @@ async fn same_protocol_model_switch_preserves_native_state() {
         "strong",
         [final_response("done")],
     );
-    let terminal = switching_loop(source, target.clone(), ProjectionPolicy::Strict)
-        .run(request(), CallOptions::default())
+    let terminal = switching_agent(source, target.clone(), ProjectionPolicy::Strict)
+        .stream(request())
         .await
-        .expect("run establishes");
+        .expect("run establishes")
+        .finish()
+        .await;
 
-    let RunTerminal::Completed { report } = terminal else {
-        panic!("same replay domain should complete");
-    };
+    let report = terminal.unwrap().into_completed().unwrap();
     assert_eq!(
-        report.model_transitions()[0].scope(),
+        report.model_transitions()[0].scope,
         ProjectionScope::ReplayDomain
     );
-    assert!(report.model_transitions()[0].losses().is_empty());
+    assert!(report.model_transitions()[0].losses.is_empty());
     assert!(target.requests()[0].messages.iter().any(|message| {
         message
             .content()
@@ -494,15 +521,24 @@ async fn agent_reuses_instructions_without_sharing_run_history() {
         [final_response("one"), final_response("two")],
     );
     let shared: Arc<dyn LanguageModel> = model.clone();
-    let agent = Agent::from_shared_model(shared).with_instructions("be concise");
+    let agent = Agent::builder(shared)
+        .instructions("be concise")
+        .build()
+        .unwrap();
 
     assert!(matches!(
-        agent.run("first").await.unwrap(),
-        RunTerminal::Completed { .. }
+        agent.stream("first").await.unwrap().finish().await.unwrap(),
+        RunOutcome::Completed(_)
     ));
     assert!(matches!(
-        agent.run("second").await.unwrap(),
-        RunTerminal::Completed { .. }
+        agent
+            .stream("second")
+            .await
+            .unwrap()
+            .finish()
+            .await
+            .unwrap(),
+        RunOutcome::Completed(_)
     ));
 
     let requests = model.requests();
@@ -516,7 +552,7 @@ async fn agent_reuses_instructions_without_sharing_run_history() {
 
 #[tokio::test]
 async fn agent_accepts_downstream_wrappers_converted_into_language_input() {
-    let model = ScriptedModel::new("agent", "agent.messages", "model", [final_response("done")]);
+    let model = ScriptedModel::new("agent", "agent.messages", "model", [final_response("{}")]);
     let shared: Arc<dyn LanguageModel> = model.clone();
     let request = rich_agent_request();
     let mut expected = request.clone();
@@ -524,13 +560,18 @@ async fn agent_accepts_downstream_wrappers_converted_into_language_input() {
         .messages
         .insert(0, Message::text(MessageRole::System, "be concise"));
 
-    let terminal = Agent::from_shared_model(shared)
-        .with_instructions("be concise")
-        .run(LocalAgentInput(request))
+    let terminal = Agent::builder(shared)
+        .instructions("be concise")
+        .build()
+        .unwrap()
+        .stream(LocalAgentInput(request))
         .await
-        .expect("local wrapper should use the shared language input path");
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
 
-    assert!(terminal.is_completed());
+    assert!(matches!(terminal, RunOutcome::Completed(_)));
     assert_eq!(model.requests(), vec![expected]);
 }
 
@@ -556,19 +597,42 @@ async fn agent_accepts_every_shared_language_input_form() {
     ];
     let request = LanguageRequest::new(vec![Message::text(MessageRole::User, "full request")]);
 
-    agent.run("plain string").await.expect("plain input runs");
     agent
-        .run(message.clone())
+        .stream("plain string")
         .await
-        .expect("message input runs");
+        .unwrap()
+        .finish()
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
     agent
-        .run(messages.clone())
+        .stream(message.clone())
         .await
-        .expect("message-list input runs");
+        .unwrap()
+        .finish()
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
     agent
-        .run(request.clone())
+        .stream(messages.clone())
         .await
-        .expect("complete request input runs");
+        .unwrap()
+        .finish()
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
+    agent
+        .stream(request.clone())
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
 
     assert_eq!(
         model.requests(),
@@ -599,7 +663,7 @@ async fn agent_rejects_invalid_language_input_before_model_invocation() {
     });
 
     let error = Agent::from_shared_model(shared)
-        .run(request)
+        .stream(request)
         .await
         .expect_err("invalid portable request must fail before model invocation");
 
@@ -622,15 +686,10 @@ fn agent_rejects_non_instruction_roles() {
         [final_response("unused")],
     );
     let shared: Arc<dyn LanguageModel> = model;
-    let error = Agent::from_shared_model(shared)
-        .with_instruction_messages([Message::text(MessageRole::User, "not trusted")])
+    let error = Agent::builder(shared)
+        .instruction_messages([Message::text(MessageRole::User, "not trusted")])
+        .build()
         .expect_err("user messages are per-run input, not reusable instructions");
 
-    assert!(matches!(
-        error,
-        AgentConfigError::InvalidInstructionRole {
-            index: 0,
-            role: MessageRole::User
-        }
-    ));
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
 }

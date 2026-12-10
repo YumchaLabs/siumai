@@ -1,21 +1,20 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+#![deny(unsafe_code)]
+
+mod support;
+
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use futures::StreamExt;
 use serde::Serialize;
 use serde_json::json;
-use siumai_core::stream::established_stream;
+use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
-    ApiModeId, CallOptions, ContentPart, Error, LanguageCompletionReason, LanguageModel,
-    LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent, Message, MessageRole,
-    Model, ModelDescriptor, ModelFamily, ModelId, ProviderId, ProviderOptionError, ProviderOptions,
-    RouteId, StreamTerminal, ToolCall, TypedProviderOptions, Usage,
+    ApiModeId, CallOptions, ErrorKind, Model, ModelFamily, ProviderOptionError,
+    StructuredOutputSchemaRules, TypedProviderOptions,
 };
-use siumai_runtime::{Runtime, RuntimeConfigError, StepOptions};
+use siumai_runtime::{Agent, StepOptions, generate_text, stream_text};
+use support::FixtureModel;
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct TestOptions {
     value: &'static str,
 }
@@ -25,17 +24,7 @@ impl TypedProviderOptions for TestOptions {
     const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
 }
 
-#[derive(Debug, Serialize)]
-struct OtherOptions {
-    value: &'static str,
-}
-
-impl TypedProviderOptions for OtherOptions {
-    const NAMESPACE: &'static str = "other";
-    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
-}
-
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct ChatOptions {
     value: &'static str,
 }
@@ -46,344 +35,240 @@ impl TypedProviderOptions for ChatOptions {
     const API_MODE: Option<&'static str> = Some("chat");
 }
 
-#[derive(Debug)]
-struct ScriptedModel {
-    descriptor: ModelDescriptor,
-    route: Option<RouteId>,
-    calls: Arc<AtomicUsize>,
-    observed: Arc<std::sync::Mutex<Vec<String>>>,
-    observed_calls: Arc<std::sync::Mutex<Vec<CallOptions>>>,
-}
-
-impl Model for ScriptedModel {
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
-    }
-
-    fn route_id(&self) -> Option<&RouteId> {
-        self.route.as_ref()
-    }
-}
-
-#[async_trait]
-impl LanguageModel for ScriptedModel {
-    async fn generate(
-        &self,
-        _request: LanguageRequest,
-        call: CallOptions,
-    ) -> Result<LanguageResponse, Error> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.observed_calls.lock().unwrap().push(call.clone());
-        let selection = call
-            .provider_options_for(self)
-            .map_err(provider_options_error)?;
-        let mut observed = vec!["provider".to_string()];
-        observed.extend(selection.typed().map(option_value));
-        if let Some(raw) = selection.raw_override() {
-            observed.push(option_value(raw));
-        }
-        *self.observed.lock().unwrap() = observed;
-        LanguageResponse::completed(
-            vec![ContentPart::ToolCall(
-                ToolCall::local("call-1", "dangerous", json!({"value": 1}))
-                    .expect("valid tool call"),
-            )],
-            LanguageCompletionReason::ToolCalls,
-            Usage::default(),
-        )
-        .map_err(|source| {
-            Error::new(
-                siumai_core::ErrorKind::Protocol,
-                "invalid scripted response",
-            )
-            .with_source(source)
-        })
-    }
-
-    async fn stream(
-        &self,
-        _request: LanguageRequest,
-        options: CallOptions,
-    ) -> Result<LanguageStream, Error> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.observed_calls.lock().unwrap().push(options.clone());
-        let response = LanguageResponse::completed(
-            Vec::new(),
-            LanguageCompletionReason::Stop,
-            Usage::default(),
-        )
-        .unwrap();
-        Ok(established_stream(
-            CallOptions::default().cancellation().clone(),
-            |_| {
-                futures::stream::iter(vec![Ok(LanguageStreamEvent::Terminal(
-                    StreamTerminal::Completed {
-                        response: Box::new(response),
-                    },
-                ))])
-            },
-        ))
-    }
-}
-
-fn provider_options_error(source: ProviderOptionError) -> Error {
-    Error::new(
-        siumai_core::ErrorKind::Configuration,
-        "invalid scripted provider options",
+fn fixture(provider: &str) -> FixtureModel {
+    FixtureModel::new(
+        MockLanguageModel::new()
+            .with_provider_id(provider)
+            .with_text("ready"),
+        StructuredOutputSchemaRules::generic(),
     )
-    .with_source(source)
 }
 
-fn option_value(options: &ProviderOptions) -> String {
-    options.value()["value"].as_str().unwrap().to_string()
-}
-
-fn model() -> ScriptedModel {
-    model_for("test")
-}
-
-fn model_for(provider: &str) -> ScriptedModel {
-    ScriptedModel {
-        descriptor: ModelDescriptor::new(
-            ProviderId::new(provider).unwrap(),
-            ModelId::new("model-v1").unwrap(),
-            ModelFamily::Language,
-        ),
-        route: Some(RouteId::new("production").unwrap()),
-        calls: Arc::new(AtomicUsize::new(0)),
-        observed: Arc::new(std::sync::Mutex::new(Vec::new())),
-        observed_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
-    }
-}
-
-fn model_for_mode(api_mode: &str) -> ScriptedModel {
-    let mut model = model();
-    model.descriptor = model
-        .descriptor
-        .clone()
-        .with_api_mode(ApiModeId::new(api_mode).unwrap());
-    model
-}
-
-fn request() -> LanguageRequest {
-    LanguageRequest::new(vec![Message::text(MessageRole::User, "hello")])
+fn values(model: &FixtureModel) -> Vec<String> {
+    let calls = model.options.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let selected = calls[0].provider_options_for(model).unwrap();
+    selected
+        .typed()
+        .chain(selected.raw_override())
+        .map(|option| option.value()["value"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 #[tokio::test]
-async fn default_runtime_generate_performs_one_call_and_never_executes_returned_tools() {
-    let model = model();
-    let calls = model.calls.clone();
-
-    let response = Runtime::default()
-        .generate(
-            &model,
-            request(),
-            StepOptions::default(),
-            CallOptions::default(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(response.content(), [ContentPart::ToolCall(_)]));
-}
-
-#[tokio::test]
-async fn runtime_entry_resolves_relative_timeout_and_preserves_attempt_cap() {
-    let model = model();
-    let observed = model.observed_calls.clone();
+async fn entry_resolves_relative_timeout_and_keeps_the_retry_attempt_cap() {
+    let model = fixture("test");
     let options = CallOptions::default()
         .with_timeout(Duration::from_secs(1))
         .unwrap()
         .with_max_attempts(2)
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
     let invoked_at = Instant::now();
-
-    Runtime::default()
-        .generate(&model, request(), StepOptions::default(), options)
+    let result = generate_text(model.clone())
+        .prompt("Hello")
+        .call_options(options)
         .await
+        .unwrap()
+        .into_completed()
         .unwrap();
-
+    assert_eq!(result.text, "ready");
     {
-        let observed = observed.lock().unwrap();
-        let options = observed.first().expect("one runtime call");
+        let calls = model.options.lock().unwrap();
+        let options = calls.first().expect("one model call");
         assert_eq!(options.timeout(), None);
-        assert!(options.deadline().unwrap() >= invoked_at + Duration::from_millis(925));
+        assert!(options.deadline().unwrap() >= invoked_at + Duration::from_secs(1));
         assert_eq!(options.retry().maximum_attempts(), Some(2));
     }
 
-    let error = Runtime::default()
-        .generate(
-            &model,
-            request(),
-            StepOptions::default(),
-            CallOptions::default().with_timeout(Duration::MAX).unwrap(),
-        )
+    let error = generate_text(model.clone())
+        .prompt("Hello")
+        .call_options(CallOptions::default().with_timeout(Duration::MAX).unwrap())
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), siumai_core::ErrorKind::InvalidInput);
-    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(model.mock.call_count(), 1);
 }
 
 #[tokio::test]
-async fn default_runtime_stream_performs_one_streaming_call() {
-    let model = model();
-    let calls = model.calls.clone();
-    let events = Runtime::default()
-        .stream(
-            &model,
-            request(),
-            StepOptions::default(),
-            CallOptions::default(),
+async fn builders_layer_typed_defaults_and_raw_options_for_provider_owned_merge() {
+    for streaming in [false, true] {
+        let model = fixture("test");
+        let step = StepOptions::default()
+            .with_provider_options(&model, &TestOptions { value: "step" })
+            .unwrap();
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &TestOptions { value: "call" })
+            .unwrap()
+            .with_raw_provider_options_for(&model, json!({"value": "raw"}))
+            .unwrap();
+        let agent = Agent::builder(model.clone())
+            .with_provider_option(&TestOptions { value: "agent" })
+            .step_options(step)
+            .call_options(call)
+            .build()
+            .unwrap();
+        let generated = if streaming {
+            agent.stream("Hello").await.unwrap().finish().await.unwrap()
+        } else {
+            agent.generate("Hello").await.unwrap()
+        };
+        assert_eq!(generated.into_completed().unwrap().text, "ready");
+        assert_eq!(values(&model), ["agent", "step", "call", "raw"]);
+    }
+}
+
+#[tokio::test]
+async fn step_options_stay_bound_to_the_exact_configured_handle() {
+    let configured = fixture("test");
+    let selected = fixture("test");
+    assert_eq!(configured.descriptor(), selected.descriptor());
+    let step = StepOptions::default()
+        .with_provider_options(
+            &configured,
+            &TestOptions {
+                value: "foreign instance",
+            },
         )
+        .unwrap()
+        .with_provider_options(&selected, &TestOptions { value: "selected" })
+        .unwrap();
+    let result = stream_text(selected.clone())
+        .prompt("Hello")
+        .step_options(step)
         .await
         .unwrap()
-        .collect::<Vec<_>>()
-        .await;
-
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        events.as_slice(),
-        [LanguageStreamEvent::Terminal(
-            StreamTerminal::Completed { .. }
-        )]
-    ));
+        .finish()
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
+    assert_eq!(result.text, "ready");
+    assert_eq!(values(&selected), ["selected"]);
+    assert_eq!(configured.mock.call_count(), 0);
 }
 
 #[tokio::test]
-async fn runtime_composes_defaults_without_owning_provider_merge_semantics() {
-    let model = model();
-    let observed = model.observed.clone();
-    let runtime = Runtime::builder()
-        .with_route_defaults(&model, &TestOptions { value: "route" })
-        .unwrap()
-        .with_model_defaults(&model, &TestOptions { value: "model" })
-        .unwrap()
-        .build();
-    let step = StepOptions::default()
-        .with_provider_options(&model, &TestOptions { value: "step" })
-        .unwrap();
-    let call = CallOptions::default()
-        .with_provider_options_for(&model, &TestOptions { value: "call" })
-        .unwrap()
-        .with_raw_provider_options_for(&model, json!({"value": "raw"}))
-        .unwrap();
-
-    runtime
-        .generate(&model, request(), step, call)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        *observed.lock().unwrap(),
-        vec![
-            "provider".to_string(),
-            "route".to_string(),
-            "model".to_string(),
-            "step".to_string(),
-            "call".to_string(),
-            "raw".to_string(),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn step_options_select_only_the_exact_configured_target() {
-    let model = model();
-    let other_model = model_for("other");
-    let observed = model.observed.clone();
-    let step = StepOptions::default()
-        .with_provider_options(&other_model, &OtherOptions { value: "foreign" })
-        .unwrap()
-        .with_provider_options(&model, &TestOptions { value: "selected" })
-        .unwrap();
-
-    Runtime::default()
-        .generate(&model, request(), step, CallOptions::default())
-        .await
-        .unwrap();
-
-    assert_eq!(
-        *observed.lock().unwrap(),
-        vec!["provider".to_string(), "selected".to_string()]
-    );
-}
-
-#[tokio::test]
-async fn same_label_instances_do_not_share_runtime_defaults_or_step_options() {
-    let configured = model();
-    let selected = model();
-    let observed = selected.observed.clone();
-    let runtime = Runtime::builder()
-        .with_route_defaults(&configured, &TestOptions { value: "route" })
-        .unwrap()
-        .with_model_defaults(&configured, &TestOptions { value: "model" })
-        .unwrap()
-        .build();
-    let step = StepOptions::default()
-        .with_provider_options(&configured, &TestOptions { value: "step" })
-        .unwrap();
-
-    runtime
-        .generate(&selected, request(), step, CallOptions::default())
-        .await
-        .unwrap();
-
-    assert_eq!(*observed.lock().unwrap(), vec!["provider".to_string()]);
-}
-
-#[tokio::test]
-async fn runtime_prefix_respects_the_call_option_entry_bound() {
-    let model = model();
-    let calls = model.calls.clone();
-    let runtime = Runtime::builder()
-        .with_model_defaults(&model, &TestOptions { value: "model" })
-        .unwrap()
-        .build();
+async fn configured_defaults_respect_the_call_option_entry_bound() {
+    let model = fixture("test");
     let mut call = CallOptions::default();
     for _ in 0..64 {
         call = call
             .with_provider_options_for(&model, &TestOptions { value: "call" })
             .unwrap();
     }
-
-    let error = runtime
-        .generate(&model, request(), StepOptions::default(), call)
+    let error = generate_text(model.clone())
+        .prompt("Hello")
+        .with_provider_option(&TestOptions { value: "default" })
+        .call_options(call)
         .await
         .unwrap_err();
-
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(model.mock.call_count(), 0);
     assert!(matches!(
         error
             .sensitive_source()
-            .and_then(|source| source.expose().downcast_ref::<ProviderOptionError>()),
+            .unwrap()
+            .expose()
+            .downcast_ref::<ProviderOptionError>(),
         Some(ProviderOptionError::TooManyEntries { maximum: 64 })
     ));
 }
 
-#[test]
-fn model_defaults_reject_a_foreign_provider_namespace_at_build_time() {
-    let model = model();
-    let error = Runtime::builder()
-        .with_model_defaults(&model, &OtherOptions { value: "foreign" })
+#[tokio::test]
+async fn defaults_reject_a_foreign_provider_or_api_mode_before_submission() {
+    let foreign = fixture("foreign");
+    let model = fixture("test");
+    let other_mode = FixtureModel::new(
+        MockLanguageModel::new().with_descriptor(
+            model
+                .descriptor()
+                .clone()
+                .with_api_mode(ApiModeId::new("responses").unwrap()),
+        ),
+        StructuredOutputSchemaRules::generic(),
+    );
+    let namespace_error = generate_text(foreign.clone())
+        .prompt("Hello")
+        .with_provider_option(&TestOptions { value: "foreign" })
+        .await
         .unwrap_err();
-
-    assert!(matches!(
-        error,
-        RuntimeConfigError::ProviderOptions(ProviderOptionError::NamespaceMismatch { .. })
-    ));
+    let mode_error = stream_text(other_mode.clone())
+        .prompt("Hello")
+        .with_provider_option(&ChatOptions {
+            value: "foreign mode",
+        })
+        .await
+        .unwrap_err();
+    let errors = [namespace_error, mode_error];
+    for (index, error) in errors.iter().enumerate() {
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let source = error
+            .sensitive_source()
+            .unwrap()
+            .expose()
+            .downcast_ref::<ProviderOptionError>()
+            .unwrap();
+        assert!(matches!(
+            (index, source),
+            (0, ProviderOptionError::NamespaceMismatch { .. })
+                | (1, ProviderOptionError::TargetMismatch { .. })
+        ));
+    }
+    assert_eq!(foreign.mock.call_count(), 0);
+    assert_eq!(other_mode.mock.call_count(), 0);
 }
 
-#[test]
-fn model_defaults_reject_a_foreign_api_mode_at_build_time() {
-    let model = model_for_mode("responses");
-    let error = Runtime::builder()
-        .with_model_defaults(&model, &ChatOptions { value: "foreign" })
-        .unwrap_err();
+#[tokio::test]
+async fn a_call_builder_can_clear_input_stop_sequences_and_override_tool_choice() {
+    let model = MockLanguageModel::new().with_text("ready");
+    let input = siumai_core::LanguageRequest::new(vec![siumai_core::Message::user("Hello")])
+        .with_stop_sequences(["STOP"])
+        .with_temperature(0.2)
+        .with_tool_choice(siumai_core::ToolChoice::Auto);
+    let result = generate_text(model.clone())
+        .stop_sequences(std::iter::empty::<String>())
+        .temperature(0.4)
+        .tool_choice(siumai_core::ToolChoice::None)
+        .input(input)
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
+    assert_eq!(result.text, "ready");
+    let request = model.last_request().unwrap();
+    assert!(request.generation.stop_sequences.is_empty());
+    assert_eq!(request.generation.temperature, Some(0.4));
+    assert_eq!(request.tool_choice, Some(siumai_core::ToolChoice::None));
+}
 
-    assert!(matches!(
-        error,
-        RuntimeConfigError::ProviderOptions(ProviderOptionError::TargetMismatch { .. })
-    ));
+#[tokio::test]
+async fn suppressing_tools_rejects_unexpected_local_calls_in_both_modes() {
+    for streaming in [false, true] {
+        let model = MockLanguageModel::new().with_tool_call_id("lookup", "lookup", json!({}));
+        let tool = siumai_runtime::Tool::dynamic_unvalidated(
+            "lookup",
+            "Look up data",
+            json!({"type": "object"}),
+            |_, _| async { panic!("suppressed tools must never dispatch") },
+        );
+        let agent = Agent::builder(model.clone())
+            .tool(tool)
+            .tool_choice(siumai_core::ToolChoice::None)
+            .build()
+            .unwrap();
+        let error = if streaming {
+            agent
+                .stream("Hello")
+                .await
+                .unwrap()
+                .finish()
+                .await
+                .unwrap_err()
+        } else {
+            agent.generate("Hello").await.unwrap_err()
+        };
+        assert_eq!(error.kind(), ErrorKind::Tool);
+        let request = model.last_request().unwrap();
+        assert_eq!(request.tool_choice, Some(siumai_core::ToolChoice::None));
+        assert!(request.tools.is_empty());
+    }
 }

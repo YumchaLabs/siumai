@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,8 +24,8 @@ use siumai_runtime::tool::{
     ToolBinding, ToolConcurrency, ToolEffect, ToolExecutionError, ToolSet,
 };
 use siumai_runtime::{
-    OutputDescriptor, RepairPolicy, RunBudget, RunEvent, RunReport, RunStopReason, RunTerminal,
-    RunTimeoutKind, RunTimeouts, Runtime, StructuredOutputRunError, SuspensionReason, ToolLoop,
+    Agent, AgentBuilder, BudgetError, BudgetKind, IndeterminateEffect, RunBudget, RunEvent,
+    RunOutcome, RunReport, RunStatus, RunStopReason, RunTimeoutKind, RunTimeouts,
     ToolOutcomeAction, ToolOutcomePolicy,
 };
 
@@ -76,7 +78,7 @@ impl ScriptedModel {
         Arc::new(Self {
             descriptor: ModelDescriptor::new(
                 ProviderId::new("scripted").expect("valid provider"),
-                ModelId::new("tool-loop-model").expect("valid model"),
+                ModelId::new("run-model").expect("valid model"),
                 ModelFamily::Language,
             ),
             scripts: Mutex::new(scripts.into_iter().collect()),
@@ -85,6 +87,31 @@ impl ScriptedModel {
             generate_calls: AtomicUsize::new(0),
             stream_calls: AtomicUsize::new(0),
         })
+    }
+
+    async fn submit(
+        &self,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<ScriptStep, Error> {
+        self.requests.lock().unwrap().push(request);
+        self.call_options.lock().unwrap().push(options);
+        let script = self
+            .scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "missing scripted model step"))?;
+        if !script.handshake_delay.is_zero() {
+            tokio::time::sleep(script.handshake_delay).await;
+        }
+        if script.handshake_error {
+            return Err(Error::new(
+                ErrorKind::Transport,
+                "scripted handshake failed",
+            ));
+        }
+        Ok(script)
     }
 
     fn requests(&self) -> Vec<LanguageRequest> {
@@ -110,14 +137,20 @@ impl LanguageModel for ScriptedModel {
 
     async fn generate(
         &self,
-        _request: LanguageRequest,
-        _options: CallOptions,
+        request: LanguageRequest,
+        options: CallOptions,
     ) -> Result<LanguageResponse, Error> {
         self.generate_calls.fetch_add(1, Ordering::SeqCst);
-        Err(Error::new(
-            ErrorKind::Internal,
-            "tool loop must not call generate",
-        ))
+        let script = self.submit(request, options).await?;
+        let Some((_, LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))) =
+            script.events.into_iter().last()
+        else {
+            return Err(Error::new(
+                ErrorKind::Internal,
+                "expected a scripted completed response",
+            ));
+        };
+        Ok(*response)
     }
 
     async fn stream(
@@ -126,28 +159,8 @@ impl LanguageModel for ScriptedModel {
         options: CallOptions,
     ) -> Result<LanguageStream, Error> {
         self.stream_calls.fetch_add(1, Ordering::SeqCst);
-        self.requests.lock().expect("request lock").push(request);
-        self.call_options
-            .lock()
-            .expect("options lock")
-            .push(options.clone());
-        let script = self
-            .scripts
-            .lock()
-            .expect("script lock")
-            .pop_front()
-            .ok_or_else(|| Error::new(ErrorKind::Internal, "missing scripted model step"))?;
-        if !script.handshake_delay.is_zero() {
-            tokio::time::sleep(script.handshake_delay).await;
-        }
-        if script.handshake_error {
-            return Err(Error::new(
-                ErrorKind::Transport,
-                "scripted handshake failed",
-            ));
-        }
-
         let cancellation = options.cancellation().clone();
+        let script = self.submit(request, options).await?;
         Ok(established_stream(cancellation, move |_| {
             async_stream::stream! {
                 for (delay, event) in script.events {
@@ -207,7 +220,7 @@ fn provider_deferred_item() -> OpaqueProviderItem {
     )
     .with_protocol(ProtocolId::new("native-orchestration").expect("valid protocol"))
     .with_replay_domain(ReplayDomain::custom(
-        ReplayDomainId::new("tool-loop-deferred-test").expect("valid replay domain"),
+        ReplayDomainId::new("run-deferred-test").expect("valid replay domain"),
     ));
     OpaqueProviderItem::new(
         ProviderProvenance::from_scope(descriptor.scope(), descriptor.model().clone())
@@ -352,54 +365,66 @@ where
     Box::pin(future)
 }
 
-async fn collect_terminal(
-    loop_: &ToolLoop,
-    request: LanguageRequest,
-) -> (Vec<&'static str>, RunTerminal) {
-    collect_terminal_with_options(loop_, request, CallOptions::default()).await
+fn agent(model: Arc<ScriptedModel>, tools: ToolSet) -> AgentBuilder {
+    Agent::builder(model).tool_set(tools)
 }
 
-async fn collect_terminal_with_options(
-    loop_: &ToolLoop,
+async fn collect_run(
+    builder: AgentBuilder,
     request: LanguageRequest,
-    options: CallOptions,
-) -> (Vec<&'static str>, RunTerminal) {
-    let mut stream = loop_
-        .stream(request, options)
+) -> (Vec<&'static str>, Result<RunOutcome<String>, Error>) {
+    let mut stream = builder
+        .build()
+        .unwrap()
+        .stream(request)
         .await
         .expect("first stream establishes");
     let mut trace = Vec::new();
-    while let Some(event) = stream.next().await {
-        match event {
-            RunEvent::Started { .. } => trace.push("started"),
-            RunEvent::StepStarted { .. } => trace.push("step_started"),
-            RunEvent::Model { .. } => trace.push("model"),
-            RunEvent::ToolPrepared { .. } => trace.push("tool_prepared"),
-            RunEvent::ToolCompleted { .. } => trace.push("tool_completed"),
-            RunEvent::StepFinished { .. } => trace.push("step_finished"),
-            RunEvent::Terminal(terminal) => {
-                trace.push("terminal");
-                assert!(
-                    stream.next().await.is_none(),
-                    "run stream must close immediately after its terminal"
-                );
-                return (trace, terminal);
-            }
-            _ => trace.push("other"),
+    let (status, error_kind) = loop {
+        match stream.next().await.expect("one terminal settlement") {
+            Ok(RunEvent::Started { .. }) => trace.push("started"),
+            Ok(RunEvent::StepStarted { .. }) => trace.push("step_started"),
+            Ok(RunEvent::ToolPrepared { .. }) => trace.push("tool_prepared"),
+            Ok(RunEvent::ToolCompleted { .. }) => trace.push("tool_completed"),
+            Ok(RunEvent::StepFinished { .. }) => trace.push("step_finished"),
+            Ok(RunEvent::Terminal { status, .. }) => break (Some(status), None),
+            Err(error) => break (None, Some(error.kind())),
+            Ok(_) => {}
         }
-    }
-    panic!("run stream must emit one terminal")
+    };
+    trace.push("terminal");
+    assert!(
+        stream.next().await.is_none(),
+        "the terminal item closes the stream"
+    );
+    let outcome = stream.finish().await;
+    assert_eq!(outcome.as_ref().ok().map(RunOutcome::status), status);
+    assert_eq!(outcome.as_ref().err().map(Error::kind), error_kind);
+    (trace, outcome)
 }
 
-fn completed_report(terminal: &RunTerminal) -> &RunReport {
-    match terminal {
-        RunTerminal::Completed { report } => report,
-        other => panic!("expected completed terminal, got {other:?}"),
-    }
+async fn collect_outcome(
+    builder: AgentBuilder,
+    request: LanguageRequest,
+) -> (Vec<&'static str>, RunOutcome<String>) {
+    let (trace, result) = collect_run(builder, request).await;
+    (trace, result.unwrap())
+}
+
+fn completed_report(outcome: &RunOutcome<String>) -> &RunReport {
+    assert_eq!(outcome.status(), RunStatus::Completed);
+    outcome.report()
+}
+
+fn stop_reason(outcome: &RunOutcome<String>) -> &RunStopReason {
+    let RunOutcome::Stopped(stopped) = outcome else {
+        panic!("expected a stopped run");
+    };
+    &stopped.reason
 }
 
 #[tokio::test]
-async fn run_and_stream_share_one_stream_only_execution_trace() {
+async fn generation_and_streaming_share_the_same_settled_run() {
     fn scripts() -> Vec<ScriptStep> {
         vec![
             terminal_step(tool_response(vec![local_call(
@@ -425,14 +450,16 @@ async fn run_and_stream_share_one_stream_only_execution_trace() {
     .expect("unique tool");
 
     let stream_model = ScriptedModel::new(scripts());
-    let stream_loop = ToolLoop::new(stream_model.clone(), tools.clone());
+    let stream_loop = agent(stream_model.clone(), tools.clone());
     let (trace, stream_terminal) =
-        collect_terminal(&stream_loop, request_with_untrusted_catalog()).await;
+        collect_outcome(stream_loop, request_with_untrusted_catalog()).await;
 
     let run_model = ScriptedModel::new(scripts());
-    let run_loop = ToolLoop::new(run_model.clone(), tools);
+    let run_loop = agent(run_model.clone(), tools);
     let run_terminal = run_loop
-        .run(request_with_untrusted_catalog(), CallOptions::default())
+        .build()
+        .unwrap()
+        .generate(request_with_untrusted_catalog())
         .await
         .expect("run succeeds");
 
@@ -451,16 +478,19 @@ async fn run_and_stream_share_one_stream_only_execution_trace() {
     );
     let stream_report = completed_report(&stream_terminal);
     let run_report = completed_report(&run_terminal);
-    assert_eq!(stream_report.initial_target(), run_report.initial_target());
+    assert_eq!(
+        stream_report.executed_descriptor(),
+        run_report.executed_descriptor()
+    );
     assert_eq!(stream_report.messages(), run_report.messages());
     assert_eq!(stream_report.steps(), run_report.steps());
-    assert_eq!(stream_report.usage(), run_report.usage());
+    assert_eq!(stream_report.total_usage(), run_report.total_usage());
     assert_eq!(stream_report.budget(), run_report.budget());
     assert_eq!(stream_report.steps().len(), run_report.steps().len());
     assert_eq!(stream_model.stream_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(run_model.stream_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(run_model.stream_calls.load(Ordering::SeqCst), 0);
     assert_eq!(stream_model.generate_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(run_model.generate_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(run_model.generate_calls.load(Ordering::SeqCst), 2);
 
     let requests = run_model.requests();
     assert_eq!(requests.len(), 2);
@@ -500,11 +530,11 @@ async fn caller_visible_annotated_tool_survives_later_steps_without_gaining_exec
     let hosted = provider_visible_tool_spec("web_search");
     let mut request = user_request();
     request.tools.push(hosted.clone());
-    let loop_ = ToolLoop::new(model.clone(), ToolSet::default()).with_outcome_policy(
+    let loop_ = agent(model.clone(), ToolSet::default()).tool_outcome_policy(
         ToolOutcomePolicy::default().with_execution_failed(ToolOutcomeAction::Continue),
     );
 
-    let (_, terminal) = collect_terminal(&loop_, request).await;
+    let (_, terminal) = collect_outcome(loop_, request).await;
     let report = completed_report(&terminal);
     assert!(matches!(
         report.steps()[0].tool_results()[0].outcome,
@@ -545,13 +575,15 @@ async fn known_usage_is_aggregated_without_losing_the_first_step() {
     })])
     .unwrap();
 
-    let terminal = ToolLoop::new(model, tools)
-        .run(user_request(), CallOptions::default())
+    let terminal = agent(model, tools)
+        .build()
+        .unwrap()
+        .generate(user_request())
         .await
         .unwrap();
 
     assert_eq!(
-        completed_report(&terminal).usage().total_tokens,
+        completed_report(&terminal).total_usage().total_tokens,
         UsageValue::Known(8)
     );
 }
@@ -573,7 +605,7 @@ async fn relative_timeout_and_attempt_cap_are_shared_across_model_steps() {
         })
     })])
     .unwrap();
-    let loop_ = ToolLoop::new(model.clone(), tools);
+    let loop_ = agent(model.clone(), tools);
     let options = CallOptions::default()
         .with_timeout(Duration::from_secs(1))
         .unwrap()
@@ -582,8 +614,14 @@ async fn relative_timeout_and_attempt_cap_are_shared_across_model_steps() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let invoked_at = Instant::now();
 
-    let terminal = loop_.run(user_request(), options).await.unwrap();
-    assert!(matches!(terminal, RunTerminal::Completed { .. }));
+    let terminal = loop_
+        .build()
+        .unwrap()
+        .generate(user_request())
+        .call_options(options)
+        .await
+        .unwrap();
+    assert!(matches!(terminal, RunOutcome::Completed(_)));
 
     let calls = model.call_options();
     assert_eq!(calls.len(), 2);
@@ -612,18 +650,21 @@ async fn budget_exceeded_terminal_retains_the_observed_usage() {
         .max_known_tokens(Some(4))
         .build()
         .expect("valid budget");
-    let runtime = Runtime::builder().with_run_budget(budget).build();
     let model = ScriptedModel::new([terminal_step(response)]);
-    let loop_ = ToolLoop::new(model, ToolSet::default()).with_runtime(runtime);
+    let loop_ = agent(model, ToolSet::default()).budget(budget);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(&terminal, RunTerminal::BudgetExceeded { .. }));
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
     assert_eq!(
-        terminal
-            .report()
-            .expect("budget terminal has report")
-            .usage()
-            .total_tokens,
+        stop_reason(&terminal),
+        &RunStopReason::Budget(BudgetError::Exceeded {
+            kind: BudgetKind::KnownTokens,
+            actual: 8,
+            maximum: 4,
+        })
+    );
+    assert_eq!(terminal.report().steps().len(), 1);
+    assert_eq!(
+        terminal.report().total_usage().total_tokens,
         UsageValue::Known(8)
     );
 }
@@ -653,25 +694,33 @@ async fn completed_step_planning_is_semantically_atomic_on_tool_budget_failure()
         .max_tool_calls(1)
         .build()
         .expect("valid budget");
-    let runtime = Runtime::builder().with_run_budget(budget).build();
     let model = ScriptedModel::new([terminal_step(response)]);
-    let loop_ = ToolLoop::new(model, tools).with_runtime(runtime);
+    let loop_ = agent(model, tools).budget(budget);
 
-    let (trace, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(&terminal, RunTerminal::BudgetExceeded { .. }));
-    assert_eq!(trace, vec!["started", "step_started", "terminal"]);
+    let (trace, terminal) = collect_outcome(loop_, user_request()).await;
+    assert_eq!(
+        stop_reason(&terminal),
+        &RunStopReason::Budget(BudgetError::Exceeded {
+            kind: BudgetKind::ToolCalls,
+            actual: 2,
+            maximum: 1,
+        })
+    );
+    assert_eq!(
+        trace,
+        vec!["started", "step_started", "step_finished", "terminal"]
+    );
     assert_eq!(executions.load(Ordering::SeqCst), 0);
 
-    let report = terminal
-        .report()
-        .expect("budget terminal retains consumed-call accounting");
+    let report = terminal.report();
     assert_eq!(report.messages().len(), 1);
-    assert!(report.steps().is_empty());
+    assert_eq!(report.steps().len(), 1);
+    assert!(report.steps()[0].tool_results().is_empty());
     assert!(report.provider_deferred().is_empty());
     assert_eq!(report.budget().model_steps(), 1);
     assert_eq!(report.budget().tool_calls(), 0);
     assert_eq!(report.budget().known_tokens(), 7);
-    assert_eq!(report.usage().total_tokens, UsageValue::Known(7));
+    assert_eq!(report.total_usage().total_tokens, UsageValue::Known(7));
 }
 
 #[tokio::test]
@@ -723,160 +772,112 @@ async fn completed_step_planning_is_semantically_atomic_on_late_argument_failure
     .with_approval_policy(ApprovalPolicy::NotRequired);
     let tools = ToolSet::from_bindings([binding]).expect("unique tool");
     let model = ScriptedModel::new([terminal_step(response)]);
-    let loop_ = ToolLoop::new(model, tools);
-
-    let (trace, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(
-        &terminal,
-        RunTerminal::Failed { error, .. } if error.kind() == ErrorKind::InvalidInput
-    ));
-    assert_eq!(trace, vec!["started", "step_started", "terminal"]);
+    let builder = agent(model, tools).on_finish(|event| {
+        assert_eq!(event.status, RunStatus::Failed);
+        let report = event.report;
+        assert_eq!(report.messages().len(), 1);
+        assert_eq!(report.steps().len(), 1);
+        assert!(report.steps()[0].tool_results().is_empty());
+        assert!(report.provider_deferred().is_empty());
+        assert_eq!(report.budget().model_steps(), 1);
+        assert_eq!(report.budget().tool_calls(), 0);
+        assert_eq!(report.budget().known_tokens(), 11);
+        assert_eq!(report.total_usage().total_tokens, UsageValue::Known(11));
+    });
+    let (trace, result) = collect_run(builder, user_request()).await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Tool);
+    assert_eq!(
+        trace,
+        ["started", "step_started", "step_finished", "terminal"]
+    );
     assert_eq!(executions.load(Ordering::SeqCst), 0);
-
-    let report = terminal
-        .report()
-        .expect("planning failure retains consumed-call accounting");
-    assert_eq!(report.messages().len(), 1);
-    assert!(report.steps().is_empty());
-    assert!(report.provider_deferred().is_empty());
-    assert_eq!(report.budget().model_steps(), 1);
-    assert_eq!(report.budget().tool_calls(), 0);
-    assert_eq!(report.budget().known_tokens(), 11);
-    assert_eq!(report.usage().total_tokens, UsageValue::Known(11));
 }
 
 #[tokio::test]
 async fn failed_and_cancelled_partials_never_create_steps_or_continuation_history() {
-    let failed_model = ScriptedModel::new([ScriptStep::immediate(vec![
-        LanguageStreamEvent::Usage(UsageUpdate::snapshot(
-            Usage::default().with_total_tokens(7_u64),
-        )),
-        LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-            error: Error::new(ErrorKind::Provider, "provider failed"),
-            partial: Some(partial_output("partial failure", 7)),
-        }),
-    ])]);
-    let failed_loop = ToolLoop::new(failed_model, ToolSet::default());
-    let (_, failed_terminal) = collect_terminal(&failed_loop, user_request()).await;
-    assert!(matches!(
-        failed_terminal.partial().map(PartialLanguageOutput::content),
-        Some([PartialLanguageOutputPart::Text { text }]) if text == "partial failure"
-    ));
-    assert!(!format!("{failed_terminal:?}").contains("partial failure"));
-    let failed_report = failed_terminal
-        .report()
-        .expect("failed terminal retains report");
-    assert!(failed_report.steps().is_empty());
-    assert_eq!(failed_report.usage().total_tokens, UsageValue::Known(7));
-    assert_eq!(failed_report.budget().known_tokens(), 7);
-    assert_eq!(failed_report.messages().len(), 1);
-
-    let cancelled_model = ScriptedModel::new([ScriptStep::immediate(vec![
-        LanguageStreamEvent::Usage(UsageUpdate::delta(
-            Usage::default()
-                .with_total_tokens(5_u64)
-                .with_no_cache_input_tokens(0)
-                .with_text_output_tokens(3),
-        )),
-        LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
-            reason: "provider cancelled".to_string(),
-            partial: Some(partial_output("partial cancellation", 5)),
-        }),
-    ])]);
-    let cancelled_loop = ToolLoop::new(cancelled_model, ToolSet::default());
-    let (_, cancelled_terminal) = collect_terminal(&cancelled_loop, user_request()).await;
-    assert!(matches!(
-        cancelled_terminal
-            .partial()
-            .map(PartialLanguageOutput::content),
-        Some([PartialLanguageOutputPart::Text { text }]) if text == "partial cancellation"
-    ));
-    assert!(!format!("{cancelled_terminal:?}").contains("partial cancellation"));
-    let cancelled_report = cancelled_terminal
-        .report()
-        .expect("cancelled terminal retains report");
-    assert!(cancelled_report.steps().is_empty());
-    assert_eq!(cancelled_report.usage().total_tokens, UsageValue::Known(5));
-    assert_eq!(
-        cancelled_report.usage().no_cache_input_tokens,
-        UsageValue::Known(0)
-    );
-    assert_eq!(
-        cancelled_report.usage().text_output_tokens,
-        UsageValue::Known(3)
-    );
-    assert_eq!(cancelled_report.budget().known_tokens(), 5);
-    assert_eq!(cancelled_report.messages().len(), 1);
+    for cancelled in [false, true] {
+        let (expected_kind, text, tokens) = if cancelled {
+            (ErrorKind::Cancelled, "partial cancellation", 5)
+        } else {
+            (ErrorKind::Provider, "partial failure", 7)
+        };
+        let usage = Usage::default()
+            .with_total_tokens(tokens)
+            .with_no_cache_input_tokens(0)
+            .with_text_output_tokens(3);
+        let partial = Some(partial_output(text, tokens));
+        let terminal = if cancelled {
+            StreamTerminal::Cancelled {
+                reason: "provider cancelled".into(),
+                partial,
+            }
+        } else {
+            StreamTerminal::Failed {
+                error: Error::new(expected_kind, "provider failed"),
+                partial,
+            }
+        };
+        let model = ScriptedModel::new([ScriptStep::immediate(vec![
+            LanguageStreamEvent::Usage(UsageUpdate::delta(usage.clone())),
+            LanguageStreamEvent::Terminal(terminal),
+        ])]);
+        let finished = Arc::new(AtomicUsize::new(0));
+        let builder = Agent::builder(model).on_finish({
+            let finished = finished.clone();
+            move |event| {
+                assert_eq!(event.status, RunStatus::Failed);
+                assert_eq!(event.total_usage, &usage);
+                assert!(event.report.steps().is_empty());
+                assert_eq!(event.report.messages(), &[Message::user("hello")]);
+                assert_eq!(event.report.budget().known_tokens(), tokens);
+                finished.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let (_, result) = collect_run(builder, user_request()).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), expected_kind);
+        assert_eq!(
+            error.partial().unwrap().output_text().as_deref(),
+            Some(text)
+        );
+        assert!(!format!("{error:?}").contains(text));
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]
 async fn unsettled_stream_deferred_observations_never_enter_resumable_report_state() {
-    let failed_model = ScriptedModel::new([ScriptStep::immediate(vec![
-        LanguageStreamEvent::ProviderDeferred {
-            id: "provider-state-1".to_string(),
+    for (terminal, kind) in [
+        (
+            Some(StreamTerminal::Failed {
+                error: Error::new(ErrorKind::Provider, "provider failed"),
+                partial: None,
+            }),
+            ErrorKind::Provider,
+        ),
+        (
+            Some(StreamTerminal::Cancelled {
+                reason: "provider cancelled".into(),
+                partial: None,
+            }),
+            ErrorKind::Cancelled,
+        ),
+        (None, Error::unexpected_eof().kind()),
+    ] {
+        let mut events = vec![LanguageStreamEvent::ProviderDeferred {
+            id: "provider-state-1".into(),
             state: provider_deferred_item(),
-        },
-        LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-            error: Error::new(ErrorKind::Provider, "provider failed"),
-            partial: None,
-        }),
-    ])]);
-    let (_, failed) = collect_terminal(
-        &ToolLoop::new(failed_model, ToolSet::default()),
-        user_request(),
-    )
-    .await;
-    assert!(matches!(failed, RunTerminal::Failed { .. }));
-    assert!(
-        failed
-            .report()
-            .expect("failed terminal retains report")
-            .provider_deferred()
-            .is_empty()
-    );
-
-    let cancelled_model = ScriptedModel::new([ScriptStep::immediate(vec![
-        LanguageStreamEvent::ProviderDeferred {
-            id: "provider-state-1".to_string(),
-            state: provider_deferred_item(),
-        },
-        LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
-            reason: "provider cancelled".to_string(),
-            partial: None,
-        }),
-    ])]);
-    let (_, cancelled) = collect_terminal(
-        &ToolLoop::new(cancelled_model, ToolSet::default()),
-        user_request(),
-    )
-    .await;
-    assert!(matches!(cancelled, RunTerminal::Cancelled { .. }));
-    assert!(
-        cancelled
-            .report()
-            .expect("cancelled terminal retains report")
-            .provider_deferred()
-            .is_empty()
-    );
-
-    let eof_model = ScriptedModel::new([ScriptStep::immediate(vec![
-        LanguageStreamEvent::ProviderDeferred {
-            id: "provider-state-1".to_string(),
-            state: provider_deferred_item(),
-        },
-    ])]);
-    let (_, eof) = collect_terminal(
-        &ToolLoop::new(eof_model, ToolSet::default()),
-        user_request(),
-    )
-    .await;
-    assert!(matches!(eof, RunTerminal::Failed { .. }));
-    assert!(
-        eof.report()
-            .expect("EOF failure retains report")
-            .provider_deferred()
-            .is_empty()
-    );
+        }];
+        events.extend(terminal.map(LanguageStreamEvent::Terminal));
+        let model = ScriptedModel::new([ScriptStep::immediate(events)]);
+        let builder = Agent::builder(model).on_finish(|event| {
+            assert_eq!(event.status, RunStatus::Failed);
+            assert!(event.report.provider_deferred().is_empty());
+            assert!(event.report.steps().is_empty());
+        });
+        let (_, result) = collect_run(builder, user_request()).await;
+        assert_eq!(result.unwrap_err().kind(), kind);
+    }
 }
 
 #[tokio::test]
@@ -885,165 +886,26 @@ async fn partial_usage_budget_exhaustion_preempts_provider_failure() {
         .max_known_tokens(Some(4))
         .build()
         .expect("valid budget");
-    let runtime = Runtime::builder().with_run_budget(budget).build();
     let model = ScriptedModel::new([ScriptStep::immediate(vec![LanguageStreamEvent::Terminal(
         StreamTerminal::Failed {
             error: Error::new(ErrorKind::Provider, "provider failed"),
             partial: Some(partial_output("over budget", 8)),
         },
     )])]);
-    let loop_ = ToolLoop::new(model, ToolSet::default()).with_runtime(runtime);
-
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(&terminal, RunTerminal::BudgetExceeded { .. }));
-    let report = terminal.report().expect("budget terminal retains report");
-    assert!(report.steps().is_empty());
-    assert_eq!(report.usage().total_tokens, UsageValue::Known(8));
-    assert_eq!(report.messages().len(), 1);
-}
-
-#[tokio::test]
-async fn seeded_repair_budget_exhaustion_is_a_runtime_terminal() {
-    let descriptor = OutputDescriptor::<Value>::typed_json("payload")
-        .expect("valid descriptor")
-        .with_repair_policy(RepairPolicy::OneAttempt);
-    let budget = RunBudget::builder()
-        .max_model_steps(1)
-        .build()
-        .expect("valid budget");
-    let runtime = Runtime::builder().with_run_budget(budget).build();
-    let model = ScriptedModel::new([terminal_step(final_response("{"))]);
-    let runner = runtime.structured_output(model.clone(), descriptor);
-
-    let error = runner
-        .generate(user_request(), CallOptions::default())
-        .await
-        .expect_err("repair must exhaust the shared model-step budget");
-    assert!(matches!(
-        &error,
-        StructuredOutputRunError::Runtime(terminal)
-            if matches!(terminal.as_ref(), RunTerminal::BudgetExceeded { .. })
-    ));
-    let report = error.report().expect("runtime terminal retains report");
-    assert_eq!(report.steps().len(), 1);
-    assert_eq!(report.budget().model_steps(), 1);
-    assert_eq!(model.stream_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn seeded_repair_handshake_failures_keep_the_established_report() {
-    fn descriptor() -> OutputDescriptor<Value> {
-        OutputDescriptor::<Value>::typed_json("payload")
-            .expect("valid descriptor")
-            .with_repair_policy(RepairPolicy::OneAttempt)
-    }
-
-    let failed_model = ScriptedModel::new([
-        terminal_step(final_response("{")),
-        ScriptStep::handshake_error(),
-    ]);
-    let failed = Runtime::default()
-        .structured_output(failed_model.clone(), descriptor())
-        .generate(user_request(), CallOptions::default())
-        .await
-        .expect_err("repair handshake failure must be terminal");
-    assert!(matches!(
-        &failed,
-        StructuredOutputRunError::Validation { .. }
-    ));
+    let (_, outcome) = collect_outcome(Agent::builder(model).budget(budget), user_request()).await;
     assert_eq!(
-        failed
-            .report()
-            .expect("failed terminal retains report")
-            .budget()
-            .model_steps(),
-        2
-    );
-    assert_eq!(failed_model.stream_calls.load(Ordering::SeqCst), 2);
-
-    let timed_out_model = ScriptedModel::new([
-        terminal_step(final_response("{")),
-        ScriptStep {
-            handshake_delay: Duration::from_millis(100),
-            handshake_error: false,
-            events: Vec::new(),
-        },
-    ]);
-    let timeout_runtime = runtime_with_timeouts(
-        Duration::from_secs(2),
-        Duration::from_millis(25),
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-    );
-    let timed_out = timeout_runtime
-        .structured_output(timed_out_model.clone(), descriptor())
-        .generate(user_request(), CallOptions::default())
-        .await
-        .expect_err("repair handshake timeout must be terminal");
-    assert!(matches!(
-        &timed_out,
-        StructuredOutputRunError::Runtime(terminal)
-            if matches!(
-                terminal.as_ref(),
-                RunTerminal::TimedOut {
-                    kind: RunTimeoutKind::ModelStep,
-                    ..
-                }
-            )
-    ));
-    assert_eq!(
-        timed_out
-            .report()
-            .expect("timeout terminal retains report")
-            .budget()
-            .model_steps(),
-        2
-    );
-
-    let cancelled_model = ScriptedModel::new([
-        terminal_step(final_response("{")),
-        ScriptStep {
-            handshake_delay: Duration::from_millis(100),
-            handshake_error: false,
-            events: Vec::new(),
-        },
-    ]);
-    let cancellation = Cancellation::new();
-    let cancellation_signal = cancellation.clone();
-    let cancellation_observer = cancelled_model.clone();
-    let cancel_task = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while cancellation_observer.stream_calls.load(Ordering::SeqCst) < 2 {
-                tokio::task::yield_now().await;
-            }
+        stop_reason(&outcome),
+        &RunStopReason::Budget(BudgetError::Exceeded {
+            kind: BudgetKind::KnownTokens,
+            actual: 8,
+            maximum: 4,
         })
-        .await
-        .expect("repair handshake must start");
-        cancellation_signal.cancel();
-    });
-    let cancelled = Runtime::default()
-        .structured_output(cancelled_model, descriptor())
-        .generate(
-            user_request(),
-            CallOptions::default().with_cancellation(cancellation),
-        )
-        .await
-        .expect_err("repair handshake cancellation must be terminal");
-    cancel_task.await.expect("cancellation task succeeds");
-    assert!(matches!(
-        &cancelled,
-        StructuredOutputRunError::Runtime(terminal)
-            if matches!(terminal.as_ref(), RunTerminal::Cancelled { .. })
-    ));
-    assert_eq!(
-        cancelled
-            .report()
-            .expect("cancelled terminal retains report")
-            .budget()
-            .model_steps(),
-        2
     );
+    assert_eq!(
+        outcome.report().total_usage().total_tokens,
+        UsageValue::Known(8)
+    );
+    assert!(outcome.report().steps().is_empty());
 }
 
 #[tokio::test]
@@ -1092,10 +954,9 @@ async fn parallel_read_only_results_are_ordered_and_respect_both_limits() {
         .max_concurrent_tools(3)
         .build()
         .expect("valid budget");
-    let runtime = Runtime::builder().with_run_budget(budget).build();
-    let loop_ = ToolLoop::new(model, tools).with_runtime(runtime);
+    let loop_ = agent(model, tools).budget(budget);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
     let first_step = &completed_report(&terminal).steps()[0];
     assert_eq!(maximum.load(Ordering::SeqCst), 2);
     assert_eq!(
@@ -1146,11 +1007,10 @@ async fn parallel_read_only_calls_share_the_global_limit_across_bindings() {
         .max_concurrent_tools(2)
         .build()
         .expect("valid budget");
-    let runtime = Runtime::builder().with_run_budget(budget).build();
-    let loop_ = ToolLoop::new(model, tools).with_runtime(runtime);
+    let loop_ = agent(model, tools).budget(budget);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(terminal, RunTerminal::Completed { .. }));
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
+    assert!(matches!(terminal, RunOutcome::Completed(_)));
     assert_eq!(maximum.load(Ordering::SeqCst), 2);
 }
 
@@ -1182,10 +1042,10 @@ async fn side_effecting_tools_remain_sequential_even_if_parallel_is_declared() {
         ])),
         terminal_step(final_response("done")),
     ]);
-    let loop_ = ToolLoop::new(model, tools);
+    let loop_ = agent(model, tools);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(terminal, RunTerminal::Completed { .. }));
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
+    assert!(matches!(terminal, RunOutcome::Completed(_)));
     assert_eq!(maximum.load(Ordering::SeqCst), 1);
 }
 
@@ -1212,17 +1072,14 @@ async fn required_approval_prepares_and_suspends_without_execution() {
         "charge",
         json!({ "amount": 10 }),
     )]))]);
-    let loop_ = ToolLoop::new(model, tools);
+    let loop_ = agent(model, tools);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    let _report = terminal.report().expect("suspension has report");
-    assert!(matches!(
-        &terminal,
-        RunTerminal::Suspended {
-            reason: SuspensionReason::AwaitingApproval { .. },
-            ..
-        }
-    ));
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
+    let RunOutcome::Suspended(suspension) = terminal else {
+        panic!("approval must suspend");
+    };
+    assert_eq!(suspension.pending_requests()[0].call_id(), "charge_1");
+    assert_eq!(suspension.report().budget().pending_approvals(), 1);
     assert_eq!(executions.load(Ordering::SeqCst), 0);
 }
 
@@ -1254,10 +1111,10 @@ async fn host_auto_approval_authorizes_the_frozen_binding_once() {
     ]);
     let decisions = Arc::new(AtomicUsize::new(0));
     let decider = StaticApprovalDecider::new(ApprovalDecision::Approve, Arc::clone(&decisions));
-    let loop_ = ToolLoop::new(model, tools).with_approval_decider(decider);
+    let loop_ = agent(model, tools).approval_decider(decider);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(terminal, RunTerminal::Completed { .. }));
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
+    assert!(matches!(terminal, RunOutcome::Completed(_)));
     assert_eq!(decisions.load(Ordering::SeqCst), 1);
     assert_eq!(executions.load(Ordering::SeqCst), 1);
 }
@@ -1285,10 +1142,10 @@ async fn approval_decider_is_never_called_for_not_required_bindings() {
     let decisions = Arc::new(AtomicUsize::new(0));
     let denial = ApprovalDecision::deny("must not be observed").expect("valid denial");
     let decider = StaticApprovalDecider::new(denial, Arc::clone(&decisions));
-    let loop_ = ToolLoop::new(model, tools).with_approval_decider(decider);
+    let loop_ = agent(model, tools).approval_decider(decider);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(terminal, RunTerminal::Completed { .. }));
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
+    assert!(matches!(terminal, RunOutcome::Completed(_)));
     assert_eq!(decisions.load(Ordering::SeqCst), 0);
     assert_eq!(executions.load(Ordering::SeqCst), 1);
 }
@@ -1319,11 +1176,11 @@ async fn host_denial_is_a_typed_result_and_never_dispatches() {
     let decisions = Arc::new(AtomicUsize::new(0));
     let denial = ApprovalDecision::deny("host policy denied execution").expect("valid denial");
     let decider = StaticApprovalDecider::new(denial, Arc::clone(&decisions));
-    let loop_ = ToolLoop::new(model, tools).with_approval_decider(decider);
+    let loop_ = agent(model, tools).approval_decider(decider);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    let report = terminal.report().expect("stopped run has report");
-    assert!(matches!(terminal, RunTerminal::Stopped { .. }));
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
+    let report = terminal.report();
+    assert!(matches!(terminal, RunOutcome::Stopped(_)));
     assert_eq!(decisions.load(Ordering::SeqCst), 1);
     assert_eq!(executions.load(Ordering::SeqCst), 0);
     assert!(matches!(
@@ -1362,15 +1219,12 @@ async fn approval_policy_failure_is_terminal_and_never_dispatches() {
         },
         Arc::clone(&decisions),
     );
-    let loop_ = ToolLoop::new(model, tools).with_approval_decider(decider);
+    let loop_ = agent(model, tools).approval_decider(decider);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(
-        terminal,
-        RunTerminal::Failed { ref error, .. }
-            if error.kind() == ErrorKind::Internal
-                && error.message() == "host approval decision failed"
-    ));
+    let (_, result) = collect_run(loop_, user_request()).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Configuration);
+    assert_eq!(error.message(), "host approval decision failed");
     assert_eq!(decisions.load(Ordering::SeqCst), 1);
     assert_eq!(executions.load(Ordering::SeqCst), 0);
 }
@@ -1410,15 +1264,14 @@ async fn pending_approval_policy_obeys_total_timeout_without_dispatch() {
         .timeouts(timeouts)
         .build()
         .expect("valid budget");
-    let runtime = Runtime::builder().with_run_budget(budget).build();
-    let loop_ = ToolLoop::new(model, tools)
-        .with_runtime(runtime)
-        .with_approval_decider(PendingApprovalDecider::new(None));
+    let loop_ = agent(model, tools)
+        .budget(budget)
+        .approval_decider(PendingApprovalDecider::new(None));
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
     assert!(matches!(
-        terminal,
-        RunTerminal::TimedOut {
+        stop_reason(&terminal),
+        RunStopReason::TimedOut {
             kind: RunTimeoutKind::Total,
             ..
         }
@@ -1450,16 +1303,12 @@ async fn cancellation_during_approval_policy_is_typed_and_never_dispatches() {
         json!({ "amount": 10 }),
     )]))]);
     let cancellation = Cancellation::new();
-    let loop_ = ToolLoop::new(model, tools)
-        .with_approval_decider(PendingApprovalDecider::new(Some(cancellation.clone())));
+    let loop_ = agent(model, tools)
+        .approval_decider(PendingApprovalDecider::new(Some(cancellation.clone())));
     let options = CallOptions::default().with_cancellation(cancellation);
 
-    let (_, terminal) = collect_terminal_with_options(&loop_, user_request(), options).await;
-    assert!(matches!(
-        terminal,
-        RunTerminal::Cancelled { ref reason, .. }
-            if reason == "tool loop cancelled during approval decision"
-    ));
+    let (_, result) = collect_run(loop_.call_options(options), user_request()).await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
     assert_eq!(executions.load(Ordering::SeqCst), 0);
 }
 
@@ -1480,14 +1329,16 @@ async fn dropping_after_preparation_prevents_all_later_dispatch() {
         local_call("call_2", "lookup", json!({})),
         local_call("call_3", "lookup", json!({})),
     ]))]);
-    let loop_ = ToolLoop::new(model, tools);
+    let loop_ = agent(model, tools);
     let mut stream = loop_
-        .stream(user_request(), CallOptions::default())
+        .build()
+        .unwrap()
+        .stream(user_request())
         .await
         .expect("first stream establishes");
 
     while let Some(event) = stream.next().await {
-        if matches!(event, RunEvent::ToolPrepared { .. }) {
+        if matches!(event.unwrap(), RunEvent::ToolPrepared { .. }) {
             break;
         }
     }
@@ -1513,36 +1364,32 @@ async fn total_timeout_after_preparation_prevents_dispatch() {
         "lookup",
         json!({}),
     )]))]);
-    let runtime = runtime_with_timeouts(
+    let budget = budget_with_timeouts(
         Duration::from_millis(25),
         Duration::from_secs(2),
         Duration::from_secs(2),
         Duration::from_secs(2),
         Duration::from_secs(2),
     );
-    let loop_ = ToolLoop::new(model, tools).with_runtime(runtime);
+    let loop_ = agent(model, tools).budget(budget);
     let mut stream = loop_
-        .stream(user_request(), CallOptions::default())
+        .build()
+        .unwrap()
+        .stream(user_request())
         .await
         .expect("first stream establishes");
 
     while let Some(event) = stream.next().await {
-        if matches!(event, RunEvent::ToolPrepared { .. }) {
+        if matches!(event.unwrap(), RunEvent::ToolPrepared { .. }) {
             break;
         }
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let terminal = loop {
-        match stream.next().await {
-            Some(RunEvent::Terminal(terminal)) => break terminal,
-            Some(_) => {}
-            None => panic!("run stream must emit one terminal"),
-        }
-    };
+    let terminal = stream.finish().await.unwrap();
     assert!(matches!(
-        terminal,
-        RunTerminal::TimedOut {
+        stop_reason(&terminal),
+        RunStopReason::TimedOut {
             kind: RunTimeoutKind::Total,
             ..
         }
@@ -1569,26 +1416,30 @@ async fn mixed_immediate_and_executed_results_emit_one_completion_each() {
         ])),
         terminal_step(final_response("done")),
     ]);
-    let loop_ = ToolLoop::new(model, tools).with_outcome_policy(
+    let loop_ = agent(model, tools).tool_outcome_policy(
         ToolOutcomePolicy::default().with_execution_failed(ToolOutcomeAction::Continue),
     );
     let mut stream = loop_
-        .stream(user_request(), CallOptions::default())
+        .build()
+        .unwrap()
+        .stream(user_request())
         .await
         .expect("stream establishes");
     let mut completions = Vec::new();
-    let terminal = loop {
-        match stream.next().await {
-            Some(RunEvent::ToolCompleted {
+    loop {
+        match stream.next().await.expect("one terminal event").unwrap() {
+            RunEvent::ToolCompleted {
                 ordinal, result, ..
-            }) => completions.push((ordinal, result.call_id)),
-            Some(RunEvent::Terminal(terminal)) => break terminal,
-            Some(_) => {}
-            None => panic!("run stream must emit one terminal"),
+            } => completions.push((ordinal, result.call_id)),
+            RunEvent::Terminal {
+                status: RunStatus::Completed,
+                ..
+            } => break,
+            _ => {}
         }
-    };
-
+    }
     assert!(stream.next().await.is_none());
+    let terminal = stream.finish().await.unwrap();
     assert_eq!(
         completions,
         vec![
@@ -1614,36 +1465,36 @@ async fn multiple_unknown_tools_stop_at_the_first_call_without_later_outcomes() 
         local_call("call_first", "unknown_first", json!({})),
         local_call("call_second", "unknown_second", json!({})),
     ]))]);
-    let loop_ = ToolLoop::new(model.clone(), ToolSet::default());
+    let loop_ = Agent::builder(model.clone()).tool_outcome_policy(
+        ToolOutcomePolicy::default().with_execution_failed(ToolOutcomeAction::Stop),
+    );
     let mut stream = loop_
-        .stream(user_request(), CallOptions::default())
+        .build()
+        .unwrap()
+        .stream(user_request())
         .await
         .expect("stream establishes");
     let mut completions = Vec::new();
-    let terminal = loop {
-        match stream.next().await {
-            Some(RunEvent::ToolCompleted { result, .. }) => {
+    loop {
+        match stream.next().await.expect("one terminal event").unwrap() {
+            RunEvent::ToolCompleted { result, .. } => {
                 completions.push(result.call_id);
             }
-            Some(RunEvent::Terminal(terminal)) => break terminal,
-            Some(_) => {}
-            None => panic!("run stream must emit one terminal"),
+            RunEvent::Terminal {
+                status: RunStatus::Stopped,
+                ..
+            } => break,
+            _ => {}
         }
-    };
-
+    }
+    assert!(stream.next().await.is_none());
+    let terminal = stream.finish().await.unwrap();
     assert_eq!(completions, vec!["call_first"]);
     assert!(matches!(
-        &terminal,
-        RunTerminal::Stopped {
-            reason: RunStopReason::ToolOutcome { call_id, .. },
-            ..
-        } if call_id == "call_first"
+        stop_reason(&terminal), RunStopReason::ToolOutcome { call_id, .. } if call_id == "call_first"
     ));
     assert_eq!(
-        terminal
-            .report()
-            .expect("stopped run retains report")
-            .steps()[0]
+        terminal.report().steps()[0]
             .tool_results()
             .iter()
             .map(|result| result.call_id.as_str())
@@ -1675,16 +1526,16 @@ async fn non_success_outcomes_stop_by_default_and_continue_only_by_explicit_poli
     .expect("unique tool");
 
     let stopped_model = ScriptedModel::new(scripts());
-    let stopped_loop = ToolLoop::new(stopped_model.clone(), tools.clone());
-    let (_, stopped) = collect_terminal(&stopped_loop, user_request()).await;
-    assert!(matches!(stopped, RunTerminal::Stopped { .. }));
+    let stopped_loop = agent(stopped_model.clone(), tools.clone());
+    let (_, stopped) = collect_outcome(stopped_loop, user_request()).await;
+    assert!(matches!(stopped, RunOutcome::Stopped(_)));
     assert_eq!(stopped_model.stream_calls.load(Ordering::SeqCst), 1);
 
     let continued_model = ScriptedModel::new(scripts());
-    let continued_loop = ToolLoop::new(continued_model.clone(), tools)
-        .with_outcome_policy(ToolOutcomePolicy::default().with_denied(ToolOutcomeAction::Continue));
-    let (_, continued) = collect_terminal(&continued_loop, user_request()).await;
-    assert!(matches!(continued, RunTerminal::Completed { .. }));
+    let continued_loop = agent(continued_model.clone(), tools)
+        .tool_outcome_policy(ToolOutcomePolicy::default().with_denied(ToolOutcomeAction::Continue));
+    let (_, continued) = collect_outcome(continued_loop, user_request()).await;
+    assert!(matches!(continued, RunOutcome::Completed(_)));
     assert_eq!(continued_model.stream_calls.load(Ordering::SeqCst), 2);
 }
 
@@ -1706,14 +1557,14 @@ async fn indeterminate_side_effect_becomes_an_indeterminate_run_terminal() {
         "charge",
         json!({ "amount": 10 }),
     )]))]);
-    let loop_ = ToolLoop::new(model, tools);
+    let loop_ = agent(model, tools);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    let report = terminal
-        .report()
-        .expect("indeterminate terminal has report");
-    assert!(matches!(&terminal, RunTerminal::Indeterminate { .. }));
-    let _ = report;
+    let (_, result) = collect_run(loop_, user_request()).await;
+    let error = result.unwrap_err();
+    let effect = IndeterminateEffect::from_error(&error)
+        .expect("the interrupted write must retain its identity");
+    assert_eq!(effect.call_id, "charge_1");
+    assert!(!effect.binding_fingerprint.is_empty());
 }
 
 #[tokio::test]
@@ -1723,41 +1574,42 @@ async fn client_tool_collision_fails_before_the_first_model_call() {
     })])
     .expect("unique tool");
     let model = ScriptedModel::new([terminal_step(final_response("unused"))]);
-    let loop_ = ToolLoop::new(model.clone(), tools);
+    let loop_ = agent(model.clone(), tools);
     let mut request = user_request();
     request.tools.push(tool_spec("admin"));
 
     let error = loop_
-        .stream(request, CallOptions::default())
+        .build()
+        .unwrap()
+        .stream(request)
         .await
         .expect_err("client collision must fail");
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert_eq!(model.stream_calls.load(Ordering::SeqCst), 0);
 }
 
-fn runtime_with_timeouts(
+fn budget_with_timeouts(
     total: Duration,
     model_step: Duration,
     first_chunk: Duration,
     inter_chunk: Duration,
     tool: Duration,
-) -> Runtime {
+) -> RunBudget {
     let timeouts = RunTimeouts::new(total, model_step, first_chunk, inter_chunk, tool)
         .expect("non-zero timeouts");
-    let budget = RunBudget::builder()
+    RunBudget::builder()
         .timeouts(timeouts)
         .build()
-        .expect("valid budget");
-    Runtime::builder().with_run_budget(budget).build()
+        .expect("valid budget")
 }
 
-async fn assert_model_timeout(expected: RunTimeoutKind, runtime: Runtime, step: ScriptStep) {
+async fn assert_model_timeout(expected: RunTimeoutKind, budget: RunBudget, step: ScriptStep) {
     let model = ScriptedModel::new([step]);
-    let loop_ = ToolLoop::new(model, ToolSet::default()).with_runtime(runtime);
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
+    let loop_ = agent(model, ToolSet::default()).budget(budget);
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
     assert!(matches!(
-        terminal,
-        RunTerminal::TimedOut { kind, .. } if kind == expected
+        stop_reason(&terminal),
+        RunStopReason::TimedOut { kind, .. } if *kind == expected
     ));
 }
 
@@ -1769,7 +1621,7 @@ async fn total_model_first_and_inter_chunk_timeouts_are_typed_terminals() {
 
     assert_model_timeout(
         RunTimeoutKind::Total,
-        runtime_with_timeouts(short, long, long, long, long),
+        budget_with_timeouts(short, long, long, long, long),
         ScriptStep::delayed(vec![
             (
                 Duration::ZERO,
@@ -1790,7 +1642,7 @@ async fn total_model_first_and_inter_chunk_timeouts_are_typed_terminals() {
 
     assert_model_timeout(
         RunTimeoutKind::ModelStep,
-        runtime_with_timeouts(long, short, long, long, long),
+        budget_with_timeouts(long, short, long, long, long),
         ScriptStep::delayed(vec![
             (
                 Duration::ZERO,
@@ -1811,7 +1663,7 @@ async fn total_model_first_and_inter_chunk_timeouts_are_typed_terminals() {
 
     assert_model_timeout(
         RunTimeoutKind::FirstChunk,
-        runtime_with_timeouts(long, long, short, long, long),
+        budget_with_timeouts(long, long, short, long, long),
         ScriptStep::delayed(vec![(
             delayed,
             LanguageStreamEvent::Terminal(StreamTerminal::Completed {
@@ -1823,7 +1675,7 @@ async fn total_model_first_and_inter_chunk_timeouts_are_typed_terminals() {
 
     assert_model_timeout(
         RunTimeoutKind::InterChunk,
-        runtime_with_timeouts(long, long, long, short, long),
+        budget_with_timeouts(long, long, long, short, long),
         ScriptStep::delayed(vec![
             (
                 Duration::ZERO,
@@ -1869,13 +1721,13 @@ async fn inter_chunk_timeout_preserves_observed_partial_output() {
             }),
         ),
     ])]);
-    let runtime = runtime_with_timeouts(long, long, long, short, long);
-    let loop_ = ToolLoop::new(model, ToolSet::default()).with_runtime(runtime);
+    let budget = budget_with_timeouts(long, long, long, short, long);
+    let loop_ = agent(model, ToolSet::default()).budget(budget);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
     assert!(matches!(
-        terminal,
-        RunTerminal::TimedOut {
+        stop_reason(&terminal),
+        RunStopReason::TimedOut {
             kind: RunTimeoutKind::InterChunk,
             partial: Some(partial),
             ..
@@ -1894,21 +1746,15 @@ async fn provider_timeout_remains_a_failed_run_terminal() {
             partial: Some(partial_output("provider partial", 3)),
         },
     )])]);
-    let loop_ = ToolLoop::new(model, ToolSet::default());
+    let loop_ = agent(model, ToolSet::default());
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
-    assert!(matches!(
-        terminal,
-        RunTerminal::Failed {
-            error,
-            partial: Some(partial),
-            ..
-        } if error.kind() == ErrorKind::Timeout
-            && matches!(
-                partial.content(),
-                [PartialLanguageOutputPart::Text { text }] if text == "provider partial"
-            )
-    ));
+    let (_, result) = collect_run(loop_, user_request()).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Timeout);
+    assert_eq!(
+        error.partial().unwrap().output_text().as_deref(),
+        Some("provider partial")
+    );
 }
 
 #[tokio::test]
@@ -1935,37 +1781,30 @@ async fn caller_cancellation_preserves_observed_partial_output() {
             }),
         ),
     ])]);
-    let loop_ = ToolLoop::new(model, ToolSet::default());
+    let loop_ = agent(model, ToolSet::default());
     let cancellation = Cancellation::new();
     let mut run = loop_
-        .stream(
-            user_request(),
-            CallOptions::default().with_cancellation(cancellation.clone()),
-        )
+        .build()
+        .unwrap()
+        .stream(user_request())
+        .cancellation(cancellation.clone())
         .await
         .expect("stream establishes");
-    let terminal = loop {
-        match run.next().await.expect("run emits one terminal") {
-            RunEvent::Model {
-                event: LanguageStreamEvent::TextDelta { .. },
-                ..
-            } => cancellation.cancel(),
-            RunEvent::Terminal(terminal) => break terminal,
+    let error = loop {
+        match run.next().await.expect("one terminal settlement") {
+            Ok(RunEvent::TextDelta { .. }) => cancellation.cancel(),
+            Err(error) => break error,
             _ => {}
         }
     };
-
     assert!(run.next().await.is_none());
-    assert!(matches!(
-        terminal,
-        RunTerminal::Cancelled {
-            partial: Some(partial),
-            ..
-        } if matches!(
-            partial.content(),
-            [PartialLanguageOutputPart::Text { text }] if text == "partial"
-        )
-    ));
+    for error in [error, run.finish().await.unwrap_err()] {
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(
+            error.partial().unwrap().output_text().as_deref(),
+            Some("partial")
+        );
+    }
 }
 
 #[tokio::test]
@@ -1983,19 +1822,19 @@ async fn tool_timeout_is_a_typed_terminal_for_read_only_execution() {
         "slow",
         json!({}),
     )]))]);
-    let runtime = runtime_with_timeouts(
+    let budget = budget_with_timeouts(
         Duration::from_secs(2),
         Duration::from_secs(2),
         Duration::from_secs(2),
         Duration::from_secs(2),
         Duration::from_millis(25),
     );
-    let loop_ = ToolLoop::new(model, tools).with_runtime(runtime);
+    let loop_ = agent(model, tools).budget(budget);
 
-    let (_, terminal) = collect_terminal(&loop_, user_request()).await;
+    let (_, terminal) = collect_outcome(loop_, user_request()).await;
     assert!(matches!(
-        terminal,
-        RunTerminal::TimedOut {
+        stop_reason(&terminal),
+        RunStopReason::TimedOut {
             kind: RunTimeoutKind::Tool,
             ..
         }
@@ -2005,9 +1844,11 @@ async fn tool_timeout_is_a_typed_terminal_for_read_only_execution() {
 #[tokio::test]
 async fn first_handshake_failure_is_outer_but_later_handshake_failure_is_terminal() {
     let first_model = ScriptedModel::new([ScriptStep::handshake_error()]);
-    let first_loop = ToolLoop::new(first_model, ToolSet::default());
+    let first_loop = agent(first_model, ToolSet::default());
     let error = first_loop
-        .stream(user_request(), CallOptions::default())
+        .build()
+        .unwrap()
+        .stream(user_request())
         .await
         .expect_err("first handshake failure stays outer");
     assert_eq!(error.kind(), ErrorKind::Transport);
@@ -2024,7 +1865,7 @@ async fn first_handshake_failure_is_outer_but_later_handshake_failure_is_termina
         )])),
         ScriptStep::handshake_error(),
     ]);
-    let later_loop = ToolLoop::new(later_model, tools);
-    let (_, terminal) = collect_terminal(&later_loop, user_request()).await;
-    assert!(matches!(terminal, RunTerminal::Failed { .. }));
+    let later_loop = agent(later_model, tools);
+    let (_, result) = collect_run(later_loop, user_request()).await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Transport);
 }

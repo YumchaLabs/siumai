@@ -10,9 +10,10 @@ use siumai_core::{
     Cancellation, ExecutionOwner, ToolBindingIdentity, ToolCall, ToolResult, ToolSpec,
 };
 use thiserror::Error;
+use tokio::sync::mpsc::Sender;
 
-use crate::IndeterminateEffect;
 use crate::call::CancelOnDrop;
+use crate::{IndeterminateEffect, RunEvent};
 
 use super::binding::ToolBinding;
 use super::binding::canonical_arguments_digest;
@@ -221,9 +222,11 @@ pub struct ToolExecutionRequest {
     call: ToolCall,
     idempotency_key: Option<ToolIdempotencyKey>,
     recovery_policy: RecoveryPolicy,
+    approval_policy: ApprovalPolicy,
     attempt: ToolExecutionAttempt,
     cancellation: Option<Cancellation>,
     delegation: Option<(Delegation, ToolDispatch)>,
+    progress_sender: Option<Sender<RunEvent>>,
 }
 
 impl std::fmt::Debug for ToolExecutionRequest {
@@ -254,14 +257,17 @@ impl ToolExecutionRequest {
             }
         })?;
         let recovery_policy = binding.recovery_policy();
+        let approval_policy = binding.approval_policy();
         Ok(Self {
             binding,
             call,
             idempotency_key,
             recovery_policy,
+            approval_policy,
             attempt: ToolExecutionAttempt::INITIAL,
             cancellation: None,
             delegation: None,
+            progress_sender: None,
         })
     }
 
@@ -305,8 +311,10 @@ impl ToolExecutionRequest {
         self.binding.concurrency()
     }
 
+    /// Approval policy frozen after validation. Before validation, a binding with
+    /// a predicate is conservatively treated as requiring approval.
     pub fn approval_policy(&self) -> ApprovalPolicy {
-        self.binding.approval_policy()
+        self.approval_policy
     }
 
     pub fn recovery_policy(&self) -> RecoveryPolicy {
@@ -329,6 +337,15 @@ impl ToolExecutionRequest {
         self.delegation.as_ref()
     }
 
+    pub(crate) fn with_progress_sender(mut self, sender: Sender<RunEvent>) -> Self {
+        self.progress_sender = Some(sender);
+        self
+    }
+
+    pub(crate) fn progress_sender(&self) -> Option<&Sender<RunEvent>> {
+        self.progress_sender.as_ref()
+    }
+
     /// Return whether this exact frozen request may be retried under the
     /// supplied effect evidence.
     pub fn permits_retry(&self, certainty: EffectCertainty) -> bool {
@@ -349,9 +366,10 @@ impl ToolExecutionRequest {
         })
     }
 
-    /// Validate the frozen arguments once, before approval or dispatch.
-    pub(crate) fn into_validated(self) -> Result<ValidatedToolCall, ToolExecutionError> {
+    /// Validate the frozen arguments and decide whether they require approval.
+    pub(crate) fn into_validated(mut self) -> Result<ValidatedToolCall, ToolExecutionError> {
         self.validate()?;
+        self.approval_policy = self.binding.approval_policy_for(self.arguments());
         Ok(ValidatedToolCall(self))
     }
 }
@@ -407,7 +425,7 @@ impl std::fmt::Debug for AuthorizationEvidence {
 /// Single-use proof that the exact frozen request may be dispatched.
 ///
 /// This type intentionally does not implement `Clone`. Construction and
-/// dispatch remain crate-private so public callers cannot bypass `ToolLoop`.
+/// dispatch remain crate-private so public callers cannot bypass runtime authorization.
 pub(crate) struct AuthorizedToolCall {
     request: ToolExecutionRequest,
     evidence: AuthorizationEvidence,
@@ -433,6 +451,11 @@ impl AuthorizedToolCall {
 
     pub(crate) fn request(&self) -> &ToolExecutionRequest {
         &self.request
+    }
+
+    pub(crate) fn with_progress_sender(mut self, sender: Sender<RunEvent>) -> Self {
+        self.request = self.request.with_progress_sender(sender);
+        self
     }
 
     /// Dispatch the validated, authorized call, retaining executor error certainty.
@@ -531,7 +554,7 @@ impl PartialEq for IndeterminateDelegationError {
 impl Eq for IndeterminateDelegationError {}
 
 /// Failure to resolve, validate, or dispatch a local tool call.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ToolExecutionError {
     #[error("no local binding exists for tool `{tool}`")]
@@ -558,6 +581,13 @@ pub enum ToolExecutionError {
         retryable: bool,
         certainty: EffectCertainty,
     },
+    /// An explicit host error that terminates the run.
+    #[non_exhaustive]
+    #[error("tool reported a fatal error")]
+    Fatal {
+        #[source]
+        source: siumai_core::Error,
+    },
     /// A delegated agent reported an interrupted side effect. The source is host evidence.
     #[non_exhaustive]
     #[error("delegated agent reported an indeterminate tool effect")]
@@ -570,6 +600,19 @@ pub enum ToolExecutionError {
 }
 
 impl ToolExecutionError {
+    /// End the run with the original SDK error.
+    pub fn fatal(source: siumai_core::Error) -> Self {
+        Self::Fatal { source }
+    }
+
+    /// Extract the original SDK error if this failure terminates the run.
+    pub fn into_fatal(self) -> Result<siumai_core::Error, Self> {
+        match self {
+            Self::Fatal { source } => Ok(source),
+            other => Err(other),
+        }
+    }
+
     pub(crate) fn indeterminate_delegation(
         effect: IndeterminateEffect,
         cause: siumai_core::Error,
@@ -604,9 +647,9 @@ impl ToolExecutionError {
     pub fn effect_certainty(&self) -> EffectCertainty {
         match self {
             Self::ExecutorFailed { certainty, .. } => *certainty,
-            Self::IndeterminateDelegation { .. } | Self::OutputSerializationFailed(_) => {
-                EffectCertainty::Indeterminate
-            }
+            Self::Fatal { .. }
+            | Self::IndeterminateDelegation { .. }
+            | Self::OutputSerializationFailed(_) => EffectCertainty::Indeterminate,
             _ => EffectCertainty::NotDispatched,
         }
     }

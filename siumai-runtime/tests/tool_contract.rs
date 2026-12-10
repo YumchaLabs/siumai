@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

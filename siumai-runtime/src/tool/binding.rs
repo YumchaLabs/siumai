@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use siumai_core::{ToolBindingIdentity, ToolCall, ToolSpec};
+use siumai_core::{ToolBindingIdentity, ToolCall, ToolOutcome, ToolSpec};
 use thiserror::Error;
 
 use super::execution::{
@@ -19,17 +19,58 @@ const BINDING_FINGERPRINT_VERSION: &[u8] = b"siumai.tool-binding.v3";
 const CATALOG_FINGERPRINT_VERSION: &[u8] = b"siumai.tool-catalog.v3";
 const ARGUMENT_FINGERPRINT_VERSION: &[u8] = b"siumai.tool-arguments.v1";
 
+type ApprovalPredicate = dyn Fn(&Value) -> bool + Send + Sync;
+type OutputMapper = dyn Fn(Value) -> ToolOutcome + Send + Sync;
+
+#[derive(Clone)]
+enum ApprovalRequirement {
+    Fixed(ApprovalPolicy),
+    Predicate(Arc<ApprovalPredicate>),
+}
+
+impl Default for ApprovalRequirement {
+    fn default() -> Self {
+        Self::Fixed(ApprovalPolicy::default())
+    }
+}
+
+impl ApprovalRequirement {
+    fn policy(&self) -> ApprovalPolicy {
+        match self {
+            Self::Fixed(policy) => *policy,
+            Self::Predicate(_) => ApprovalPolicy::Required,
+        }
+    }
+
+    fn for_arguments(&self, arguments: &Value) -> ApprovalPolicy {
+        match self {
+            Self::Predicate(predicate) if !predicate(arguments) => ApprovalPolicy::NotRequired,
+            _ => self.policy(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct BindingContract {
+    effect: ToolEffect,
+    concurrency: ToolConcurrency,
+    approval: ApprovalRequirement,
+    recovery_policy: RecoveryPolicy,
+    idempotency_key_provider: Option<Arc<dyn ToolIdempotencyKeyProvider>>,
+    strict: bool,
+    input_examples: Arc<[Value]>,
+    allowed_callers: Arc<[String]>,
+}
+
+#[derive(Clone)]
 struct ToolBindingInner {
     spec: ToolSpec,
     revision: Arc<str>,
     identity: ToolBindingIdentity,
     validator: Arc<dyn ToolArgumentValidator>,
     executor: Arc<dyn ToolExecutor>,
-    effect: ToolEffect,
-    concurrency: ToolConcurrency,
-    approval_policy: ApprovalPolicy,
-    recovery_policy: RecoveryPolicy,
-    idempotency_key_provider: Option<Arc<dyn ToolIdempotencyKeyProvider>>,
+    output_mapper: Option<Arc<OutputMapper>>,
+    contract: BindingContract,
 }
 
 /// Immutable, clone-cheap association between a model-visible spec and trusted host code.
@@ -52,13 +93,13 @@ impl fmt::Debug for ToolBinding {
             .debug_struct("ToolBinding")
             .field("identity", &self.inner.identity)
             .field("revision_bytes", &self.inner.revision.len())
-            .field("effect", &self.inner.effect)
-            .field("concurrency", &self.inner.concurrency)
-            .field("approval_policy", &self.inner.approval_policy)
-            .field("recovery_policy", &self.inner.recovery_policy)
+            .field("effect", &self.effect())
+            .field("concurrency", &self.concurrency())
+            .field("approval_policy", &self.approval_policy())
+            .field("recovery_policy", &self.recovery_policy())
             .field(
                 "has_stable_idempotency_key",
-                &self.inner.idempotency_key_provider.is_some(),
+                &self.has_stable_idempotency_key(),
             )
             .finish_non_exhaustive()
     }
@@ -76,17 +117,19 @@ impl ToolBinding {
         executor: Arc<dyn ToolExecutor>,
     ) -> Result<Self, ToolBindingConfigError> {
         let revision = validate_revision(revision.into())?;
-        Ok(Self::from_parts(
-            spec,
-            revision,
-            validator,
-            executor,
-            ToolEffect::default(),
-            ToolConcurrency::default(),
-            ApprovalPolicy::default(),
-            RecoveryPolicy::default(),
-            None,
-        ))
+        let contract = BindingContract::default();
+        let identity = binding_identity(&spec, &revision, &contract);
+        Ok(Self {
+            inner: Arc::new(ToolBindingInner {
+                spec,
+                revision,
+                identity,
+                validator,
+                executor,
+                output_mapper: None,
+                contract,
+            }),
+        })
     }
 
     /// Create a binding from validation and async execution closures.
@@ -105,7 +148,7 @@ impl ToolBinding {
     where
         V: Fn(&Value) -> Result<(), ToolArgumentError> + Send + Sync + 'static,
         F: Fn(ToolExecutionRequest) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<siumai_core::ToolOutcome, ToolExecutionError>> + Send + 'static,
+        Fut: Future<Output = Result<ToolOutcome, ToolExecutionError>> + Send + 'static,
     {
         Self::new(
             spec,
@@ -116,58 +159,64 @@ impl ToolBinding {
     }
 
     pub fn with_effect(self, effect: ToolEffect) -> Self {
-        self.rebuild(
-            effect,
-            self.inner.concurrency,
-            self.inner.approval_policy,
-            self.inner.recovery_policy,
-            self.inner.idempotency_key_provider.clone(),
-        )
+        self.update(|inner| inner.contract.effect = effect)
     }
 
     pub(crate) fn with_revision(self, revision: String) -> Result<Self, ToolBindingConfigError> {
         let revision = validate_revision(revision)?;
-        Ok(Self::from_parts(
-            self.inner.spec.clone(),
-            revision,
-            Arc::clone(&self.inner.validator),
-            Arc::clone(&self.inner.executor),
-            self.inner.effect,
-            self.inner.concurrency,
-            self.inner.approval_policy,
-            self.inner.recovery_policy,
-            self.inner.idempotency_key_provider.clone(),
-        ))
+        Ok(self.update(|inner| inner.revision = revision))
     }
 
     pub fn with_concurrency(self, concurrency: ToolConcurrency) -> Self {
-        self.rebuild(
-            self.inner.effect,
-            concurrency,
-            self.inner.approval_policy,
-            self.inner.recovery_policy,
-            self.inner.idempotency_key_provider.clone(),
-        )
+        self.update(|inner| inner.contract.concurrency = concurrency)
     }
 
     pub fn with_approval_policy(self, approval_policy: ApprovalPolicy) -> Self {
-        self.rebuild(
-            self.inner.effect,
-            self.inner.concurrency,
-            approval_policy,
-            self.inner.recovery_policy,
-            self.inner.idempotency_key_provider.clone(),
-        )
+        self.update(|inner| inner.contract.approval = ApprovalRequirement::Fixed(approval_policy))
+    }
+
+    /// Decide whether the validated arguments require host approval.
+    ///
+    /// The decision is frozen for the call. Change the binding revision whenever the
+    /// predicate or captured state changes its behavior.
+    pub fn with_approval_predicate(
+        self,
+        predicate: impl Fn(&Value) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.update(|inner| {
+            inner.contract.approval = ApprovalRequirement::Predicate(Arc::new(predicate));
+        })
     }
 
     pub fn with_recovery_policy(self, recovery_policy: RecoveryPolicy) -> Self {
-        self.rebuild(
-            self.inner.effect,
-            self.inner.concurrency,
-            self.inner.approval_policy,
-            recovery_policy,
-            self.inner.idempotency_key_provider.clone(),
-        )
+        self.update(|inner| inner.contract.recovery_policy = recovery_policy)
+    }
+
+    /// Record whether the host requests strict schema adherence for this tool.
+    pub fn with_strict(self, strict: bool) -> Self {
+        self.update(|inner| inner.contract.strict = strict)
+    }
+
+    /// Store model-safe examples of the tool's input arguments.
+    pub fn with_input_examples(self, examples: impl IntoIterator<Item = Value>) -> Self {
+        self.update(|inner| inner.contract.input_examples = examples.into_iter().collect())
+    }
+
+    /// Store caller labels for host or integration inspection.
+    pub fn with_allowed_callers(
+        self,
+        callers: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.update(|inner| {
+            inner.contract.allowed_callers = callers.into_iter().map(Into::into).collect();
+        })
+    }
+
+    pub(crate) fn with_output_mapper(
+        self,
+        mapper: impl Fn(Value) -> ToolOutcome + Send + Sync + 'static,
+    ) -> Self {
+        self.update(|inner| inner.output_mapper = Some(Arc::new(mapper)))
     }
 
     /// Install a binding-owned derivation seam for one stable logical-call key.
@@ -179,13 +228,7 @@ impl ToolBinding {
         self,
         provider: Arc<dyn ToolIdempotencyKeyProvider>,
     ) -> Self {
-        self.rebuild(
-            self.inner.effect,
-            self.inner.concurrency,
-            self.inner.approval_policy,
-            self.inner.recovery_policy,
-            Some(provider),
-        )
+        self.update(|inner| inner.contract.idempotency_key_provider = Some(provider))
     }
 
     /// Closure-based form of [`ToolBinding::with_stable_idempotency_key_provider`].
@@ -217,23 +260,42 @@ impl ToolBinding {
     }
 
     pub fn effect(&self) -> ToolEffect {
-        self.inner.effect
+        self.inner.contract.effect
     }
 
     pub fn concurrency(&self) -> ToolConcurrency {
-        self.inner.concurrency
+        self.inner.contract.concurrency
     }
 
+    /// Binding-level policy. Predicate-controlled bindings report `Required` here.
     pub fn approval_policy(&self) -> ApprovalPolicy {
-        self.inner.approval_policy
+        self.inner.contract.approval.policy()
+    }
+
+    pub(crate) fn approval_policy_for(&self, arguments: &Value) -> ApprovalPolicy {
+        self.inner.contract.approval.for_arguments(arguments)
     }
 
     pub fn recovery_policy(&self) -> RecoveryPolicy {
-        self.inner.recovery_policy
+        self.inner.contract.recovery_policy
     }
 
     pub fn has_stable_idempotency_key(&self) -> bool {
-        self.inner.idempotency_key_provider.is_some()
+        self.inner.contract.idempotency_key_provider.is_some()
+    }
+
+    /// Requested strict schema adherence, independent of the local argument validator.
+    pub fn strict(&self) -> bool {
+        self.inner.contract.strict
+    }
+
+    pub fn input_examples(&self) -> &[Value] {
+        &self.inner.contract.input_examples
+    }
+
+    /// Opaque caller labels stored as metadata. Local dispatch uses the binding's approval policy.
+    pub fn allowed_callers(&self) -> &[String] {
+        &self.inner.contract.allowed_callers
     }
 
     /// Return whether two handles point to the exact same frozen binding.
@@ -245,11 +307,15 @@ impl ToolBinding {
         self.inner.validator.validate(arguments)
     }
 
-    pub(crate) fn execute<'a>(
-        &'a self,
-        request: &'a ToolExecutionRequest,
-    ) -> ToolExecutionFuture<'a> {
-        self.inner.executor.execute(request)
+    pub(crate) async fn execute(
+        &self,
+        request: &ToolExecutionRequest,
+    ) -> Result<ToolOutcome, ToolExecutionError> {
+        let outcome = self.inner.executor.execute(request).await?;
+        match (outcome, &self.inner.output_mapper) {
+            (ToolOutcome::Success { value }, Some(map)) => Ok(map(value)),
+            (outcome, _) => Ok(outcome),
+        }
     }
 
     pub(crate) fn stable_idempotency_key(
@@ -257,68 +323,18 @@ impl ToolBinding {
         call: &ToolCall,
     ) -> Result<Option<ToolIdempotencyKey>, ToolIdempotencyKeyError> {
         self.inner
+            .contract
             .idempotency_key_provider
             .as_ref()
             .map(|provider| provider.stable_key(call))
             .transpose()
     }
 
-    fn rebuild(
-        &self,
-        effect: ToolEffect,
-        concurrency: ToolConcurrency,
-        approval_policy: ApprovalPolicy,
-        recovery_policy: RecoveryPolicy,
-        idempotency_key_provider: Option<Arc<dyn ToolIdempotencyKeyProvider>>,
-    ) -> Self {
-        Self::from_parts(
-            self.inner.spec.clone(),
-            Arc::clone(&self.inner.revision),
-            Arc::clone(&self.inner.validator),
-            Arc::clone(&self.inner.executor),
-            effect,
-            concurrency,
-            approval_policy,
-            recovery_policy,
-            idempotency_key_provider,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn from_parts(
-        spec: ToolSpec,
-        revision: Arc<str>,
-        validator: Arc<dyn ToolArgumentValidator>,
-        executor: Arc<dyn ToolExecutor>,
-        effect: ToolEffect,
-        concurrency: ToolConcurrency,
-        approval_policy: ApprovalPolicy,
-        recovery_policy: RecoveryPolicy,
-        idempotency_key_provider: Option<Arc<dyn ToolIdempotencyKeyProvider>>,
-    ) -> Self {
-        let identity = binding_identity(
-            &spec,
-            &revision,
-            effect,
-            concurrency,
-            approval_policy,
-            recovery_policy,
-            idempotency_key_provider.is_some(),
-        );
-        Self {
-            inner: Arc::new(ToolBindingInner {
-                spec,
-                revision,
-                identity,
-                validator,
-                executor,
-                effect,
-                concurrency,
-                approval_policy,
-                recovery_policy,
-                idempotency_key_provider,
-            }),
-        }
+    fn update(mut self, update: impl FnOnce(&mut ToolBindingInner)) -> Self {
+        let inner = Arc::make_mut(&mut self.inner);
+        update(inner);
+        inner.identity = binding_identity(&inner.spec, &inner.revision, &inner.contract);
+        self
     }
 }
 
@@ -349,7 +365,7 @@ struct FnToolExecutor<F>(F);
 impl<F, Fut> ToolExecutor for FnToolExecutor<F>
 where
     F: Fn(ToolExecutionRequest) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<siumai_core::ToolOutcome, ToolExecutionError>> + Send + 'static,
+    Fut: Future<Output = Result<ToolOutcome, ToolExecutionError>> + Send + 'static,
 {
     fn execute<'a>(&'a self, request: &'a ToolExecutionRequest) -> ToolExecutionFuture<'a> {
         Box::pin((self.0)(request.clone()))
@@ -585,24 +601,38 @@ pub enum ToolSetBuildError {
     DuplicateName { name: String },
 }
 
+/// Metadata is appended only when present so legacy bindings retain their fingerprints.
 fn binding_identity(
     spec: &ToolSpec,
     revision: &str,
-    effect: ToolEffect,
-    concurrency: ToolConcurrency,
-    approval_policy: ApprovalPolicy,
-    recovery_policy: RecoveryPolicy,
-    has_stable_idempotency_key: bool,
+    contract: &BindingContract,
 ) -> ToolBindingIdentity {
     let mut digest = Sha256::new();
     digest.update(BINDING_FINGERPRINT_VERSION);
     update_tool_spec(&mut digest, spec);
     update_string(&mut digest, revision);
-    update_effect(&mut digest, effect);
-    update_concurrency(&mut digest, concurrency);
-    update_approval_policy(&mut digest, approval_policy);
-    update_recovery_policy(&mut digest, recovery_policy);
-    digest.update([u8::from(has_stable_idempotency_key)]);
+    update_effect(&mut digest, contract.effect);
+    update_concurrency(&mut digest, contract.concurrency);
+    update_approval_policy(&mut digest, contract.approval.policy());
+    update_recovery_policy(&mut digest, contract.recovery_policy);
+    digest.update([u8::from(contract.idempotency_key_provider.is_some())]);
+    let has_predicate = matches!(contract.approval, ApprovalRequirement::Predicate(_));
+    if has_predicate
+        || contract.strict
+        || !contract.input_examples.is_empty()
+        || !contract.allowed_callers.is_empty()
+    {
+        digest.update(b"siumai.tool-binding.metadata.v1");
+        digest.update([u8::from(has_predicate), u8::from(contract.strict)]);
+        update_len(&mut digest, contract.input_examples.len());
+        for example in &*contract.input_examples {
+            CanonicalJson(example).update_digest(&mut digest);
+        }
+        update_len(&mut digest, contract.allowed_callers.len());
+        for caller in &*contract.allowed_callers {
+            update_string(&mut digest, caller);
+        }
+    }
 
     let fingerprint = digest.finalize();
     ToolBindingIdentity {
