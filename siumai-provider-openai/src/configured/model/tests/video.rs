@@ -265,7 +265,7 @@ async fn stored_http_continuation_validates_call_order_and_sends_only_new_item_o
         .with_video_output(metadata.clone());
     assert!(
         model
-            .generate_native(invalid, CallOptions::default())
+            .generate_native_input(invalid, CallOptions::default())
             .await
             .unwrap_err()
             .message()
@@ -274,7 +274,7 @@ async fn stored_http_continuation_validates_call_order_and_sends_only_new_item_o
     let missing = stored.clone().with_video_output(metadata.clone());
     assert!(
         model
-            .generate_native(missing, CallOptions::default())
+            .generate_native_input(missing, CallOptions::default())
             .await
             .unwrap_err()
             .message()
@@ -287,11 +287,35 @@ async fn stored_http_continuation_validates_call_order_and_sends_only_new_item_o
         .with_video_output(read.clone());
     assert!(
         model
-            .generate_native(interrupted, CallOptions::default())
+            .generate_native_input(interrupted, CallOptions::default())
             .await
             .unwrap_err()
             .message()
             .contains("precede the next message")
+    );
+    let persistent = crate::experimental::responses::OpenAiPersistentReasoning::new(
+        crate::experimental::responses::OpenAiPersistentReasoningDeadline::HOURS_24,
+    );
+    let renewal_options = CallOptions::default()
+        .with_provider_options_for(&model, &persistent)
+        .unwrap()
+        .with_provider_options_for(
+            &model,
+            &video_options(OpenAiVideoReadExecution::Client).with_tool(OpenAiResponsesTool::Clock),
+        )
+        .unwrap();
+    let premature = stored
+        .clone()
+        .with_reasoning_renewal()
+        .with_video_output(metadata.clone())
+        .with_video_output(read.clone());
+    assert!(
+        model
+            .generate_native_input(premature, renewal_options)
+            .await
+            .unwrap_err()
+            .message()
+            .contains("video results must precede a reasoning deadline renewal")
     );
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
@@ -305,7 +329,7 @@ async fn stored_http_continuation_validates_call_order_and_sends_only_new_item_o
         .mount(&server)
         .await;
     let result = model
-        .generate_native(
+        .generate_native_input(
             stored.with_video_output(metadata).with_video_output(read),
             CallOptions::default(),
         )
@@ -363,7 +387,7 @@ async fn stateless_http_replays_client_calls_and_new_results_in_wire_order() {
         .with_video_output(read.clone());
     assert!(
         model
-            .generate_native(stored, CallOptions::default())
+            .generate_native_input(stored, CallOptions::default())
             .await
             .unwrap_err()
             .message()
@@ -384,11 +408,13 @@ async fn stateless_http_replays_client_calls_and_new_results_in_wire_order() {
     let mut duplicate_call = client_calls().remove(1);
     duplicate_call["call_id"] = json!("call_meta");
     duplicate_call["id"] = json!("vr_duplicate");
+    let completed_duplicate = json!({"type": "video_read_call_output", "id": "vro_duplicate", "call_id": "call_meta", "execution": "client", "status": "completed", "output": "Unavailable"});
     Mock::given(method("GET"))
         .and(path("/v1/responses/resp_duplicate"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(resource("resp_duplicate", &[duplicate_call])),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(resource(
+            "resp_duplicate",
+            &[duplicate_call, completed_duplicate],
+        )))
         .expect(1)
         .mount(&server)
         .await;
@@ -403,7 +429,7 @@ async fn stateless_http_replays_client_calls_and_new_results_in_wire_order() {
         .unwrap();
     for duplicate in [batch, duplicate] {
         let error = model
-            .generate_native(input.clone().with_output(duplicate), CallOptions::default())
+            .generate_native_input(input.clone().with_output(duplicate), CallOptions::default())
             .await
             .unwrap_err();
         assert!(
@@ -430,7 +456,7 @@ async fn stateless_http_replays_client_calls_and_new_results_in_wire_order() {
         .mount(&server)
         .await;
     let response = model
-        .generate_native(input, CallOptions::default())
+        .generate_native_input(input, CallOptions::default())
         .await
         .unwrap();
     assert_eq!(response.native().id, "resp_answer");
@@ -513,7 +539,7 @@ async fn stateless_http_replays_large_hosted_output_without_core_opaque_items() 
         .mount(&server)
         .await;
     let result = model
-        .generate_native(input.clone(), CallOptions::default())
+        .generate_native_input(input.clone(), CallOptions::default())
         .await
         .unwrap();
     assert_eq!(result.native().id, "resp_follow_up");
@@ -536,7 +562,7 @@ async fn stateless_http_replays_large_hosted_output_without_core_opaque_items() 
     let error = constrained
         .responses(GPT_6_3_ASTRA)
         .unwrap()
-        .generate_native(input, CallOptions::default())
+        .generate_native_input(input, CallOptions::default())
         .await
         .unwrap_err();
     assert!(error.message().contains("byte limit"));
@@ -600,7 +626,7 @@ async fn oversized_hosted_sse_has_one_portable_terminal_and_a_replayable_native_
 }
 
 #[tokio::test]
-async fn stored_hosted_follow_up_does_not_require_media_urls_from_the_previous_response() {
+async fn hosted_video_without_inline_media_fails_portable_http_and_sse_but_keeps_stored_history() {
     let server = MockServer::start().await;
     let provider = local_provider(&server)
         .with_responses_defaults(video_options(OpenAiVideoReadExecution::Server))
@@ -615,46 +641,197 @@ async fn stored_hosted_follow_up_does_not_require_media_urls_from_the_previous_r
         .as_object_mut()
         .unwrap()
         .remove("image_url");
-    Mock::given(method("GET"))
-        .and(path("/v1/responses/resp_omitted"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(resource("resp_omitted", &output)))
-        .expect(1)
+    let prior = resource("resp_omitted", &output);
+    let source = json!({"input": [{"content": [{"type": "input_text", "text": "Describe the clip."}, {"type": "input_video_reference"}]}]});
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(body_partial_json(
+            json!({"stream": false, "input": source["input"]}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(prior.clone()))
+        .expect(2)
         .mount(&server)
         .await;
-    let batch = provider
-        .responses_resource()
-        .retrieve_output_batch(
-            "resp_omitted",
-            OpenAiResponsesRetrieveOptions::default(),
-            CallOptions::default(),
-        )
+
+    let portable_error = model
+        .generate(request.clone(), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(portable_error.kind(), ErrorKind::Unsupported);
+    assert!(portable_error.message().contains("not replayable inline"));
+    let native = model
+        .generate_native(request.clone(), CallOptions::default())
         .await
         .unwrap();
+    assert_eq!(
+        native.portable().unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    let batch = native.output_batch().unwrap();
+    assert_eq!(serde_json::to_value(batch.items()).unwrap(), json!(output));
+
+    let terminal = json!({"type": "response.completed", "response": prior});
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(body_partial_json(
+            json!({"stream": true, "input": source["input"]}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {terminal}\n\n"), "text/event-stream"),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut portable = model
+        .stream(request.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    let mut terminal_count = 0;
+    while let Some(event) = portable.next().await {
+        if let Some(terminal) = event.terminal() {
+            assert!(
+                matches!(terminal, StreamTerminal::Failed { error, .. } if error.kind() == ErrorKind::Unsupported)
+            );
+            terminal_count += 1;
+        }
+    }
+    assert_eq!(terminal_count, 1);
+    let mut stream = model
+        .stream_native(request.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    let terminal = stream.next().await.unwrap().unwrap();
+    assert!(
+        matches!(terminal.terminal(), Some(StreamTerminal::Failed { error, .. }) if error.kind() == ErrorKind::Unsupported)
+    );
+    assert!(terminal.replay_status().is_available());
+    let streamed = terminal.output_batch().unwrap();
+    assert_eq!(batch.items(), streamed.items());
+    assert!(stream.next().await.is_none());
+
     let new_message = Message::user("Summarize the title.");
     let inline = OpenAiResponsesInput::from(request)
         .with_output(batch.clone())
         .with_message(new_message.clone());
     assert!(
         model
-            .generate_native(inline, CallOptions::default())
+            .generate_native_input(inline, CallOptions::default())
             .await
             .unwrap_err()
             .message()
             .contains("requires the media URLs")
     );
+    let stored = |batch| {
+        OpenAiResponsesInput::from_previous_response(batch).with_message(new_message.clone())
+    };
+    let opposite = CallOptions::default()
+        .with_provider_options_for(&model, &video_options(OpenAiVideoReadExecution::Client))
+        .unwrap();
+    assert!(
+        model
+            .generate_native_input(stored(batch.clone()), opposite)
+            .await
+            .unwrap_err()
+            .message()
+            .contains("execution mode")
+    );
+    let no_video = local_provider(&server)
+        .build()
+        .unwrap()
+        .responses(GPT_6_3_ASTRA)
+        .unwrap();
+    assert!(
+        no_video
+            .generate_native_input(stored(batch.clone()), CallOptions::default())
+            .await
+            .unwrap_err()
+            .message()
+            .contains("require the video_read tool")
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
     Mock::given(method("POST")).and(path("/v1/responses")).and(body_json(json!({
         "model": GPT_6_3_ASTRA, "stream": false, "previous_response_id": "resp_omitted",
         "tools": [{"type": "video_read", "execution": "server"}],
         "input": [{"role": "user", "content": [{"type": "input_text", "text": "Summarize the title."}]}],
-    }))).respond_with(ResponseTemplate::new(200).set_body_json(resource("resp_follow_up", &[]))).expect(1).mount(&server).await;
-    let response = model
-        .generate_native(
-            OpenAiResponsesInput::from_previous_response(batch).with_message(new_message),
+    }))).respond_with(ResponseTemplate::new(200).set_body_json(resource("resp_follow_up", &[]))).expect(2).mount(&server).await;
+    for prior in [batch, streamed] {
+        let response = model
+            .generate_native_input(stored(prior), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.native().id, "resp_follow_up");
+    }
+}
+
+#[tokio::test]
+async fn sparse_terminal_merges_message_reasoning_video_and_clock_items_in_output_order() {
+    let server = MockServer::start().await;
+    let model = local_provider(&server)
+        .with_responses_defaults(video_options(OpenAiVideoReadExecution::Client))
+        .build()
+        .unwrap()
+        .responses(GPT_6_3_ASTRA)
+        .unwrap();
+    let [metadata, read]: [Value; 2] = client_calls().try_into().unwrap();
+    let output = [
+        json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque-state"}),
+        json!({"type": "web_search_call", "id": "ws_1", "status": "completed"}),
+        metadata,
+        json!({"type": "message", "id": "msg_anchor", "role": "assistant", "content": []}),
+        read,
+        json!({"type": "clock_call", "id": "cc_1", "call_id": "call_clock"}),
+        json!({"type": "clock_call_output", "id": "cco_1", "call_id": "call_clock", "output": "2026-12-12T10:00:00Z"}),
+        json!({"type": "message", "id": "msg_omitted", "role": "assistant", "content": []}),
+        json!({"type": "current_time_reminder", "id": "ctr_1", "current_time": "2026-12-12T10:00:00Z"}),
+    ];
+    let mut events = Vec::new();
+    for index in [0, 2, 3, 4, 5, 7, 8] {
+        let item = &output[index];
+        events.push(
+            json!({"type": "response.output_item.added", "output_index": index, "item": item}),
+        );
+        events.push(
+            json!({"type": "response.output_item.done", "output_index": index, "item": item}),
+        );
+    }
+    let sparse = [1, 3, 6, 8].map(|index| output[index].clone());
+    events.push(json!({"type": "response.completed", "response": resource("resp_mixed", &sparse)}));
+    let sse = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>();
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(body_partial_json(json!({"stream": true})))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut stream = model
+        .stream_native_input(
+            OpenAiResponsesInput::from(request()),
             CallOptions::default(),
         )
         .await
         .unwrap();
-    assert_eq!(response.native().id, "resp_follow_up");
+    let mut terminal = None;
+    while let Some(frame) = stream.next().await {
+        let frame = frame.unwrap();
+        if frame.is_terminal() {
+            assert!(terminal.replace(frame).is_none());
+        }
+    }
+    let terminal = terminal.unwrap();
+    assert_eq!(
+        terminal.native().raw_response().unwrap()["output"],
+        json!(sparse)
+    );
+    assert_eq!(terminal.replay_status().provider_item_conflicts(), 0);
+    assert_eq!(
+        serde_json::to_value(terminal.output_batch().unwrap().items()).unwrap(),
+        json!(output)
+    );
 }
 
 #[tokio::test]
@@ -721,7 +898,7 @@ async fn native_stream_and_retrieval_bind_output_batches_to_replay_domain_and_mo
     let input = OpenAiResponsesInput::from_previous_response(retrieved);
     assert!(
         other_model
-            .generate_native(input.clone(), CallOptions::default())
+            .generate_native_input(input.clone(), CallOptions::default())
             .await
             .unwrap_err()
             .message()
@@ -737,7 +914,7 @@ async fn native_stream_and_retrieval_bind_output_batches_to_replay_domain_and_mo
         .unwrap();
     assert!(
         foreign
-            .generate_native(input, CallOptions::default())
+            .generate_native_input(input, CallOptions::default())
             .await
             .unwrap_err()
             .message()
@@ -787,7 +964,7 @@ async fn background_video_enforces_inline_unstored_history_and_omits_previous_re
         .with_raw_provider_options_for(&model, json!({"store": false}))
         .unwrap();
     let result = model
-        .create_background(OpenAiResponsesInput::from(source), options)
+        .create_background_input(OpenAiResponsesInput::from(source), options)
         .await
         .unwrap();
     assert_eq!(result.resource().status.as_str(), "queued");

@@ -135,6 +135,9 @@ pub mod resources {
 
 /// OpenAI Responses models, content annotations, and native resources.
 ///
+/// Pass `LanguageRequest` to `generate_native`, `stream_native`, or `create_background`.
+/// For ordered continuation with `OpenAiResponsesInput`, use their `_input` variants.
+///
 /// Bind an uploaded recording to the configured provider before adding it to a user message.
 ///
 /// ```

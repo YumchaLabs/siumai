@@ -56,10 +56,10 @@ their annotations before appending the assistant history and the next turn.
 [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
 
 Inline data URLs have a 50 MiB limit including the prefix and base64 payload. The encoder checks
-the 20-minute clip limit and the 64 MiB request-wide decoded budget for raw PCM and uncompressed
-WAV where sample size and rate are available. OpenAI measures compressed audio, hosted files, and
-server-side history against those limits. The configured transport's request-body limit also
-applies.
+the 20-minute clip limit for raw PCM and uncompressed WAV (including extensible PCM and IEEE
+float). Known decoded audio counts toward the same 64 MiB request budget across direct audio and
+inline video results. OpenAI measures compressed audio, hosted files, and server-side history.
+The configured transport's request-body limit also applies.
 [Audio formats and limits](https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits)
 
 `OpenAiResponsesMediaIntent::File(None)` forces `input_file` for a media part. The default
@@ -80,7 +80,8 @@ does not take inline video bytes or remote video URLs on this path.
   separate from the copy OpenAI uses while processing.
 - **Client** uses `OpenAiVideoReference::Client` with an `OpenAiVideoId` (1–64 UTF-8 bytes).
   Your app resolves the ID, reads the requested media, and answers the typed calls. Use
-  `generate_native` or `stream_native` to receive the calls and submit their outputs.
+  `generate_native` or `stream_native` to receive the calls, then `generate_native_input` or
+  `stream_native_input` to submit their outputs.
 - Match execution modes on the tool and every reference. Siumai rejects `conversation` and input
   token counting with `video_read`. Background video requires `store: false`,
   inline input history, and omission of `previous_response_id`. Poll with `responses_resource()`.
@@ -105,7 +106,7 @@ async fn read_uploaded_video(
     )]);
     let tools = OpenAiResponsesOptions::default().with_tool(OpenAiVideoReadTool::server().into());
     let options = CallOptions::default().with_provider_options_for(&model, &tools)?;
-    let response = model.generate_native(input, options).await?;
+    let response = model.generate_native_input(input, options).await?;
     for item in response.video_items() {
         let _ = item.execution();
     }
@@ -121,7 +122,8 @@ For client reads, construct `OpenAiClientVideoOutput::metadata` or `::read` from
 typed call. Structured metadata includes the original frame rate (`source_fps`). Return requested
 frames as inline JPEG or PNG data URLs with strictly increasing timestamps inside the half-open
 read interval. Return requested audio as one inline WAV or M4A clip starting at the requested
-time, at least 12.5 ms long. You can omit audio for a silent source when returning frames. If you
+time, at least 12.5 ms long and ending within the requested interval (rounded up to a sample
+or media timescale tick). You can omit audio for a silent source when returning frames. If you
 can't fulfill a call, return a short `OpenAiVideoResult::Diagnostic` without local paths or private
 decoder errors. `OpenAiResponsesContentOptions::with_video` supports a cache breakpoint on the
 reference. Use `OpenAiVideoMedia::with_prompt_cache_breakpoint` to mark the whole read result and
@@ -130,7 +132,8 @@ optionally override the TTL. Preserve hosted audio, media URLs, and `compression
 ## Native HTTP continuation
 
 Continue with the same model and tools. The original request's `LanguageRequest` can be converted
-to `OpenAiResponsesInput` without losing message, media, or cache annotations. Get an immutable
+to `OpenAiResponsesInput` without losing message, media, or cache annotations. Submit that input
+with `generate_native_input`, `stream_native_input`, or `create_background_input`. Get an immutable
 output batch from a native result or a reconciled terminal frame with `.output_batch()`, or fetch
 one with `responses_resource().retrieve_output_batch(...)`. A retrieved batch uses the model ID
 from the resource. Generated batches use the requested model, which may be an alias. Replay
@@ -139,8 +142,9 @@ can only be reused on the configured provider instance that obtained them.
 
 - For **stored** continuation, start with `OpenAiResponsesInput::from_previous_response(batch)`. This sets
   `previous_response_id` and uses the batch to check call identity and order, without uploading its
-  contents. Append only the new client results with `.with_video_output(result)`, or append the
-  next user turn with `.with_message(message)` when there are no pending calls.
+  contents. Append the new client video results with `.with_video_output(result)` and function
+  or custom tool results as `Message::tool_result`. When there are no pending calls, append the
+  next user turn with `.with_message(message)`.
 - For **stateless** continuation, set `store: false` and include `OpenAiResponseInclude::ReasoningEncryptedContent`
   from the first request. Keep the previous input, append `.with_output(batch)`, then append the
   new results or messages in order. Resubmit that history without `previous_response_id`. Batches
@@ -155,15 +159,19 @@ limits each image to 50 MiB before base64 encoding, each audio data URL to 50 Mi
 aggregate inline media to less than 512 MiB, and decoded audio to 64 MiB. The service checks decoded
 audio limits that require decoding compressed media or inspecting stored history or hosted files.
 The portable opaque item limit remains 1 MiB. If a hosted video result exceeds it, the portable
-call reports `ErrorKind::ResponseLimit`. The native response and terminal frame can still carry the
-full output within transport limits. [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
+call reports `ErrorKind::ResponseLimit`. If the response omits media URLs needed for inline replay,
+portable projection reports `ErrorKind::Unsupported` rather than exposing an orphaned call. In
+both cases the native response and terminal frame remain available for stored continuation.
+[Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 ## Persistent Reasoning (beta)
 
 Set `experimental::responses::OpenAiPersistentReasoning` as a typed call option and add
 `OpenAiResponsesTool::Clock`. Do not set a fixed reasoning effort. After merging request options,
-Siumai rejects non-null effort, a missing or suppressed clock, Conversations, `truncation`, and
-enabled `multi_agent`. The portable gateway request decoder rejects `reasoning.experimental`.
+Siumai rejects non-null effort, a missing or suppressed clock, a forced non-clock tool choice,
+Conversations, `truncation`, and enabled `multi_agent`. A raw `reasoning: null` opts out; a raw
+`reasoning` object preserves the typed option unless it explicitly sets `experimental`. The
+portable gateway request decoder rejects `reasoning.experimental`.
 [OpenAI Persistent Reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
 
 ```rust
@@ -182,9 +190,9 @@ fn persistent_options(model: &OpenAiResponsesModel) -> Result<CallOptions, siuma
 
 The native `reasoning_deadline` item carries the actual UTC cutoff. `current_time_reminder`,
 `clock_call`, and `clock_call_output` record the hosted clock activity. Repeat the original
-reasoning settings and tools on continuation. To renew the deadline for a pending turn, append
-`.with_reasoning_renewal()` after the tool result to send `configuration_update` in the same input
-array.
+reasoning settings and tools on continuation. With Persistent Reasoning enabled, append
+`.with_reasoning_renewal()` once after the stored or inline prior turn and its pending tool results.
+This sends `configuration_update` in the same input array.
 `reasoning_deadline_exceeded` is an incomplete outcome, available as
 `LanguageIncompleteReason::Other("reasoning_deadline_exceeded")`. For long work, use background
 mode to poll for a terminal result independently of the HTTP timeout.

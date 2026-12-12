@@ -4,7 +4,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 use serde_json::{Map, Value};
 use siumai_core::{Error, ErrorKind};
 
-use super::super::replay::is_timing_kind;
+use super::super::replay::{is_timing_kind, timing_fields, timing_item_fields};
 use super::super::response::protocol_error;
 use super::super::video::is_video_kind;
 use super::super::wire::OutputItem;
@@ -332,6 +332,10 @@ fn reconcile_terminal_item_value(
         reconcile_video_fields(terminal, fields, streamed_complete);
         return Ok(());
     }
+    if let Some(fields) = timing_item_fields(streamed) {
+        reconcile_timing_fields(terminal, fields, streamed.kind());
+        return Ok(());
+    }
     let streamed_value = streamed.to_value().map_err(|source| {
         Error::new(
             ErrorKind::Protocol,
@@ -380,18 +384,6 @@ fn reconcile_terminal_item_value(
         Some("reasoning") if streamed_complete && dialect.preserve_completed_replay_fields => {
             normalize_optional_terminal_identity(terminal, streamed, "encrypted_content");
         }
-        Some(kind) if streamed_complete && is_timing_kind(kind) => {
-            for field in [
-                "id",
-                "call_id",
-                "deadline",
-                "reason",
-                "current_time",
-                "output",
-            ] {
-                normalize_optional_terminal_identity(terminal, streamed, field);
-            }
-        }
         _ => {}
     }
     Ok(())
@@ -402,6 +394,18 @@ pub(super) fn reconcile_video_fields(
     streamed: &Map<String, Value>,
     completed: bool,
 ) {
+    if let (Some(Value::Object(terminal)), Some(Value::Object(streamed))) =
+        (terminal.get_mut("frames"), streamed.get("frames"))
+    {
+        fill_missing_fields(terminal, streamed);
+        for field in ["crop", "size"] {
+            if let (Some(Value::Object(terminal)), Some(Value::Object(streamed))) =
+                (terminal.get_mut(field), streamed.get(field))
+            {
+                fill_missing_fields(terminal, streamed);
+            }
+        }
+    }
     if completed {
         fill_missing_fields(terminal, streamed);
         if let (Some(Value::Object(terminal)), Some(Value::Object(streamed))) =
@@ -428,7 +432,14 @@ pub(super) fn reconcile_video_fields(
             }
         }
     } else {
-        for field in ["id", "call_id", "execution", "file_id", "video_id"] {
+        for field in [
+            "id",
+            "call_id",
+            "execution",
+            "file_id",
+            "video_id",
+            "frames",
+        ] {
             if terminal.get(field).is_none_or(Value::is_null)
                 && let Some(value) = streamed.get(field).filter(|value| !value.is_null())
             {
@@ -436,6 +447,30 @@ pub(super) fn reconcile_video_fields(
             }
         }
     }
+}
+
+pub(super) fn reconcile_timing_fields(
+    later: &mut Map<String, Value>,
+    earlier: &Map<String, Value>,
+    kind: &str,
+) {
+    for field in timing_fields(kind).iter().copied().chain(["id"]) {
+        if timing_value(later.get(field)).is_none()
+            && let Some(value) = timing_value(earlier.get(field))
+        {
+            later.insert(field.to_string(), value.clone());
+        }
+    }
+}
+
+pub(super) fn timing_value(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|value| match value {
+        Value::Null => false,
+        Value::String(value) => !value.trim().is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+        _ => true,
+    })
 }
 
 fn fill_missing_fields(terminal: &mut Map<String, Value>, streamed: &Map<String, Value>) {

@@ -19,7 +19,7 @@ use super::*;
 mod audio;
 mod video;
 
-fn scope() -> ProviderScope {
+pub(super) fn scope() -> ProviderScope {
     ProviderScope::new(ProviderId::new("openai").unwrap())
         .with_platform(PlatformId::new("public-api").unwrap())
         .with_protocol(ProtocolId::new(OPENAI_RESPONSES_PROTOCOL).unwrap())
@@ -31,6 +31,79 @@ fn scope() -> ProviderScope {
 
 fn model() -> ModelId {
     ModelId::new("gpt-5.6").unwrap()
+}
+
+pub(super) fn extensible_wave(samples: u32, sample_rate: u32, float: bool) -> Vec<u8> {
+    let (subformat, bits, align) = if float {
+        (3u32, 32u16, 4u16)
+    } else {
+        (1, 16, 2)
+    };
+    let data_size = samples * u32::from(align);
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((60 + data_size).to_le_bytes());
+    wav.extend(b"WAVEfmt \x28\0\0\0\xfe\xff\x01\0");
+    wav.extend(sample_rate.to_le_bytes());
+    wav.extend((sample_rate * u32::from(align)).to_le_bytes());
+    wav.extend(align.to_le_bytes());
+    wav.extend(bits.to_le_bytes());
+    wav.extend(22u16.to_le_bytes());
+    wav.extend(bits.to_le_bytes());
+    wav.extend(4u32.to_le_bytes());
+    wav.extend(subformat.to_le_bytes());
+    wav.extend(b"\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71data");
+    wav.extend(data_size.to_le_bytes());
+    wav.resize(68 + data_size as usize, 0);
+    wav
+}
+
+#[test]
+fn incomplete_timing_items_are_invalid_in_native_and_message_history() {
+    for (item, field) in [
+        (
+            json!({"type": "reasoning_deadline", "id": "rd_1", "reason": "activated"}),
+            "deadline",
+        ),
+        (
+            json!({"type": "reasoning_deadline", "id": "rd_1", "deadline": "2026-12-13T10:00:00Z", "reason": ""}),
+            "reason",
+        ),
+        (
+            json!({"type": "current_time_reminder", "id": "ctr_1", "current_time": null}),
+            "current_time",
+        ),
+        (json!({"type": "clock_call", "id": "cc_1"}), "call IDs"),
+        (
+            json!({"type": "clock_call_output", "id": "cco_1", "call_id": "call_clock", "output": " "}),
+            "output",
+        ),
+    ] {
+        let response =
+            json!({"id": "resp_timing", "model": model(), "status": "completed", "output": [item]});
+        let decoded = decode_response(response.to_string().as_bytes(), &scope(), &model()).unwrap();
+        assert!(
+            validate_native_output(decoded.native())
+                .unwrap_err()
+                .message()
+                .contains(field)
+        );
+        let projection = decoded
+            .portable()
+            .unwrap()
+            .project_assistant_history()
+            .into_message()
+            .unwrap();
+        let error = encode_request(
+            &scope(),
+            &model(),
+            &LanguageRequest::new(vec![projection]),
+            false,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.message().contains(field));
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

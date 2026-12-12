@@ -236,6 +236,9 @@ impl OpenAiResponsesInput {
     }
 
     /// Append a beta Persistent Reasoning deadline renewal for the current turn.
+    ///
+    /// Supply Persistent Reasoning options and a stored or inline prior turn. Append one
+    /// renewal after the results of all pending function, custom, and client video calls.
     pub fn with_reasoning_renewal(self) -> Self {
         self.with_entry(Entry::RenewPersistentReasoning)
     }
@@ -250,6 +253,29 @@ impl OpenAiResponsesInput {
 }
 
 impl ResponsesInputHistory {
+    pub(super) fn previous_output(&self) -> Option<&[OutputItem]> {
+        self.previous
+            .as_ref()
+            .map(OpenAiResponsesOutputBatch::items)
+    }
+
+    pub(super) fn previous_video_execution(
+        &self,
+    ) -> Result<Option<OpenAiVideoReadExecution>, Error> {
+        let mut executions = self
+            .previous_output()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.video_item().map(OpenAiVideoItem::execution));
+        let execution = executions.next();
+        if executions.any(|mode| Some(mode) != execution) {
+            return Err(Error::invalid_input(
+                "OpenAI stored video history contains conflicting execution modes",
+            ));
+        }
+        Ok(execution)
+    }
+
     pub(super) fn prepare<'a>(
         &'a self,
         scope: &ProviderScope,
@@ -291,8 +317,6 @@ impl ResponsesInputHistory {
             .get("conversation")
             .is_some_and(|value| !value.is_null());
         let mut response_ids = BTreeSet::new();
-        let mut item_ids = BTreeSet::new();
-        let mut call_ids = BTreeSet::new();
         let mut answered = BTreeSet::new();
         let mut insertions = Vec::with_capacity(self.entries.len());
         let mut previous_message_index = 0;
@@ -320,14 +344,7 @@ impl ResponsesInputHistory {
                             "OpenAI video results must follow their output batch before the next batch",
                         ));
                     }
-                    if !response_ids.insert(batch.response_id())
-                        || batch.items().iter().any(|item| {
-                            item.id().is_some_and(|id| !item_ids.insert(id))
-                                || item.call_id().is_some_and(|id| {
-                                    !call_ids.insert((call_identity_kind(item), id))
-                                })
-                        })
-                    {
+                    if !response_ids.insert(batch.response_id()) {
                         return Err(Error::invalid_input(
                             "OpenAI inline history contains duplicate native item or call identities",
                         ));
@@ -378,15 +395,5 @@ impl ResponsesInputHistory {
             ));
         }
         Ok(insertions)
-    }
-}
-
-fn call_identity_kind(item: &OutputItem) -> &str {
-    match item.video_item() {
-        Some(OpenAiVideoItem::MetadataCall(_) | OpenAiVideoItem::ReadCall(_)) => "video_read_call",
-        Some(OpenAiVideoItem::MetadataOutput(_) | OpenAiVideoItem::ReadOutput(_)) => {
-            "video_read_call_output"
-        }
-        _ => item.kind(),
     }
 }

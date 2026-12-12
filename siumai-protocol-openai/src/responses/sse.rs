@@ -834,18 +834,13 @@ fn partial_output(
 }
 
 fn failure_code(error: &Error) -> &'static str {
-    use crate::openai_error::SERVER_IS_OVERLOADED;
-
     match error.kind() {
         ErrorKind::RateLimited => "rate_limit_exceeded",
         ErrorKind::QuotaExceeded => "insufficient_quota",
         ErrorKind::ContextWindowExceeded => "context_length_exceeded",
         ErrorKind::Timeout => "timeout",
         ErrorKind::InvalidInput => "invalid_input",
-        ErrorKind::Unavailable if error.provider_code() == Some(SERVER_IS_OVERLOADED) => {
-            SERVER_IS_OVERLOADED
-        }
-        ErrorKind::Unavailable => "server_error",
+        ErrorKind::Unavailable => crate::openai_error::unavailable_stream_error_code(error),
         _ => "upstream_error",
     }
 }

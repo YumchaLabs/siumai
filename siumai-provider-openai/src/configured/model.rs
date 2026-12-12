@@ -15,8 +15,8 @@ use siumai_protocol_openai::chat_completions::{
     encode_request_with_options_and_resolver as encode_chat_request_with_options,
 };
 use siumai_protocol_openai::responses::{
-    RequestEncodingOptions, ResponsesMediaDialect, encode_request_with_content_resolver,
-    encode_request_with_native_input,
+    RequestEncodingOptions, ResponsesMediaDialect, ResponsesNativeInput,
+    encode_request_with_content_resolver, encode_request_with_native_input,
 };
 
 use super::annotations::OpenAiAnnotationResolver;
@@ -170,8 +170,11 @@ impl OpenAiResponsesModel {
                 request,
                 &encoding,
                 &OpenAiResponsesAnnotationResolver,
-                &insertions,
-                self.runtime.transport.limits().max_request_bytes,
+                ResponsesNativeInput {
+                    insertions: &insertions,
+                    previous_output: history.previous_output().unwrap_or_default(),
+                    maximum_bytes: self.runtime.transport.limits().max_request_bytes,
+                },
             )?
         } else {
             encode_request_with_content_resolver(
@@ -202,8 +205,8 @@ impl OpenAiResponsesModel {
                 Value::Object(object)
             }
         };
-        validate_video_request(&body, native_http)?;
-        validate_persistent_reasoning(&body)?;
+        validate_video_request(&body, native_http, history.previous_video_execution()?)?;
+        validate_persistent_reasoning(&body, history.previous_output())?;
         Ok(body)
     }
 
@@ -251,7 +254,16 @@ impl OpenAiResponsesModel {
     /// Create a provider-native background response without forcing a terminal projection.
     pub async fn create_background(
         &self,
-        input: impl Into<OpenAiResponsesInput>,
+        request: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<OpenAiBackgroundResponse, Error> {
+        self.create_background_input(request.into(), options).await
+    }
+
+    /// Create a background response from ordered native Responses input.
+    pub async fn create_background_input(
+        &self,
+        input: OpenAiResponsesInput,
         options: CallOptions,
     ) -> Result<OpenAiBackgroundResponse, Error> {
         let operation = ModelOperation::Generate;
@@ -261,7 +273,7 @@ impl OpenAiResponsesModel {
             .map_err(|error| self.contextualize(operation, error))?;
         let body = self
             .prepare_http_body(
-                input.into(),
+                input,
                 &options,
                 OpenAiResponsesBodyMode::Http {
                     stream: false,
@@ -285,10 +297,19 @@ impl OpenAiResponsesModel {
     /// Generate one Responses result while retaining the provider-native resource.
     pub async fn generate_native(
         &self,
-        input: impl Into<OpenAiResponsesInput>,
+        request: LanguageRequest,
         options: CallOptions,
     ) -> Result<OpenAiResponsesResponse, Error> {
-        self.generate_responses(input.into(), options, true).await
+        self.generate_native_input(request.into(), options).await
+    }
+
+    /// Generate a native Responses result from ordered input, including native continuation.
+    pub async fn generate_native_input(
+        &self,
+        input: OpenAiResponsesInput,
+        options: CallOptions,
+    ) -> Result<OpenAiResponsesResponse, Error> {
+        self.generate_responses(input, options, true).await
     }
 
     async fn generate_responses(
@@ -334,10 +355,19 @@ impl OpenAiResponsesModel {
     /// same HTTP response and decoder state; it never issues a second provider request.
     pub async fn stream_native(
         &self,
-        input: impl Into<OpenAiResponsesInput>,
+        request: LanguageRequest,
         options: CallOptions,
     ) -> Result<OpenAiResponsesStream, Error> {
-        self.stream_responses(input.into(), options, true).await
+        self.stream_native_input(request.into(), options).await
+    }
+
+    /// Establish a native Responses stream from ordered input, including native continuation.
+    pub async fn stream_native_input(
+        &self,
+        input: OpenAiResponsesInput,
+        options: CallOptions,
+    ) -> Result<OpenAiResponsesStream, Error> {
+        self.stream_responses(input, options, true).await
     }
 
     async fn stream_responses(
@@ -775,6 +805,7 @@ fn option_error(mode: OpenAiApiMode, source: ProviderOptionError) -> Error {
 #[cfg(test)]
 mod tests {
     mod astra;
+    mod native_input;
     mod persistent_reasoning;
     mod video;
 

@@ -12,7 +12,7 @@ use serde_json::Value;
 use siumai_core::{Error, ErrorKind};
 
 use super::content::{ResponsesCacheBreakpoint, valid_file_id};
-use super::video_audio::audio_duration;
+use super::video_audio::{audio_clip, is_wav};
 use super::wire::ItemStatus;
 
 const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
@@ -342,6 +342,33 @@ impl ResponsesVideoItem {
         Ok(())
     }
 
+    pub(super) fn replay_audio_bytes(&self) -> Result<usize, Error> {
+        let Self::ReadOutput(output) = self else {
+            return Ok(0);
+        };
+        let ResponsesVideoResult::Data(media) = &output.output else {
+            return Ok(0);
+        };
+        let Some(audio) = &media.audio else {
+            return Ok(0);
+        };
+        match output.execution {
+            ResponsesVideoExecution::Server => {
+                let (_, payload) = audio_data(audio, SERVER_AUDIO_TYPES)?;
+                Ok(decoded_size(payload))
+            }
+            ResponsesVideoExecution::Client => {
+                let (mime, payload) = audio_data(audio, CLIENT_AUDIO_TYPES)?;
+                if is_wav(mime) {
+                    Ok(audio_clip(mime, &decode_data(payload)?)
+                        .map_or(0, |clip| clip.known_decoded_bytes))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+    }
+
     pub fn execution(&self) -> ResponsesVideoExecution {
         match self {
             Self::MetadataCall(call) => call.execution,
@@ -412,6 +439,7 @@ pub(super) fn is_video_kind(kind: &str) -> bool {
 #[derive(Clone)]
 pub struct ResponsesClientVideoOutput {
     result: Arc<ClientResult>,
+    decoded_audio_bytes: usize,
 }
 
 enum ClientResult {
@@ -443,6 +471,7 @@ impl ResponsesClientVideoOutput {
         validate_metadata(&output, call.execution)?;
         Ok(Self {
             result: Arc::new(ClientResult::Metadata(call.clone(), output)),
+            decoded_audio_bytes: 0,
         })
     }
 
@@ -452,13 +481,21 @@ impl ResponsesClientVideoOutput {
     ) -> Result<Self, Error> {
         validate_client_call(call.execution, &call.call_id)?;
         validate_read_call(call)?;
-        match &output {
-            ResponsesVideoResult::Diagnostic(text) => validate_diagnostic(text)?,
+        let decoded_audio_bytes = match &output {
+            ResponsesVideoResult::Diagnostic(text) => {
+                validate_diagnostic(text)?;
+                0
+            }
             ResponsesVideoResult::Data(media) => validate_client_media(call, media)?,
-        }
+        };
         Ok(Self {
             result: Arc::new(ClientResult::Read(call.clone(), output)),
+            decoded_audio_bytes,
         })
+    }
+
+    pub(super) fn decoded_audio_bytes(&self) -> usize {
+        self.decoded_audio_bytes
     }
 
     pub fn call_id(&self) -> &str {
@@ -723,7 +760,7 @@ fn audio_data<'a>(
 fn validate_client_media(
     call: &ResponsesVideoReadCall,
     media: &ResponsesVideoMedia,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     validate_media_shape(media, true)?;
     let frames = media.frames.as_deref().unwrap_or_default();
     let wants_frames = call.modalities.contains(&ResponsesVideoModality::Frames);
@@ -780,15 +817,22 @@ fn validate_client_media(
     }
     if let Some((mime, payload)) = audio {
         let bytes = decode_data(payload)?;
-        let minimum_met = audio_duration(mime, &bytes)
-            .is_some_and(|(samples, rate)| u128::from(samples) * 80 >= u128::from(rate));
-        if !minimum_met {
+        let clip = audio_clip(mime, &bytes)
+            .filter(|clip| u128::from(clip.duration) * 80 >= u128::from(clip.timescale))
+            .ok_or_else(|| {
+                Error::invalid_input(
+                    "OpenAI client video audio requires a WAV or M4A clip of at least 12.5 ms",
+                )
+            })?;
+        let interval_ticks = (call.end_seconds - call.start_seconds) * f64::from(clip.timescale);
+        if clip.duration as f64 > interval_ticks.ceil() {
             return Err(Error::invalid_input(
-                "OpenAI client video audio requires a WAV or M4A clip of at least 12.5 ms",
+                "OpenAI client video audio extends beyond the requested interval",
             ));
         }
+        return Ok(clip.known_decoded_bytes);
     }
-    Ok(())
+    Ok(0)
 }
 
 fn inline_data<'a>(url: &'a str, media_types: &[&str]) -> Result<(&'a str, &'a str), Error> {

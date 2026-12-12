@@ -531,8 +531,8 @@ impl OpenAiProfile {
     }
 
     /// Capabilities covered by the provider's model-specific evidence for this API mode.
-    /// OpenAI documents native direct audio, `video_read`, and Persistent Reasoning on Responses.
-    /// This release exposes direct audio input through the configured Responses model.
+    /// The configured Responses model supports direct audio, `video_read`, and native HTTP
+    /// continuation. Persistent Reasoning is exposed as an experimental Responses option.
     pub fn language_capabilities(
         &self,
         mode: OpenAiApiMode,

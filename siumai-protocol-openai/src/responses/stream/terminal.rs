@@ -8,10 +8,10 @@ use siumai_core::{
 use crate::openai_error::classify_stream_error;
 use crate::outbound::json_size;
 
-use super::super::replay::{is_timing_kind, validate_video_history};
+use super::super::replay::{is_timing_kind, validate_timing_item, validate_video_history};
 use super::super::response::{
-    append_partial_content, decode_usage, failed_response_error, native_projection_limited,
-    partial_output, project_response, protocol_error,
+    append_partial_content, decode_usage, failed_response_error, partial_output,
+    project_terminal_response, protocol_error,
 };
 use super::super::wire::{OutputItem, ResponseStatus, ResponseWire};
 use super::ResponsesStreamDecoder;
@@ -82,12 +82,11 @@ impl ResponsesStreamDecoder {
         }
         let terminal = match &projected.status {
             ResponseStatus::Completed | ResponseStatus::Incomplete => {
-                match project_response(
+                match project_terminal_response(
                     &projected,
                     &self.scope,
-                    &self.requested_model,
                     self.replay_status.is_available(),
-                ) {
+                )? {
                     Ok(response) => {
                         events.extend(response.content().iter().filter_map(|part| match part {
                             ContentPart::ToolCall(call) => {
@@ -99,14 +98,13 @@ impl ResponsesStreamDecoder {
                             response: Box::new(response),
                         }
                     }
-                    Err(error) if native_projection_limited(&projected, &error) => {
+                    Err(error) => {
                         let mut content = Vec::new();
                         for item in &projected.output {
                             append_partial_content(item, &mut content);
                         }
                         self.failed_terminal(error, content)
                     }
-                    Err(error) => return Err(error),
                 }
             }
             ResponseStatus::Cancelled => StreamTerminal::Cancelled {
@@ -203,7 +201,7 @@ impl ResponsesStreamDecoder {
         status: &ResponseStatus,
     ) -> Result<TerminalReconciliation, Error> {
         let is_partial = matches!(status, ResponseStatus::Failed | ResponseStatus::Cancelled);
-        let mut missing_portable_items = Vec::new();
+        let mut missing_items = Vec::new();
         let mut completion_events = Vec::new();
         let mut reconciled_observations = BTreeMap::new();
         let tracked = std::mem::take(&mut self.items);
@@ -259,14 +257,11 @@ impl ResponsesStreamDecoder {
                 }
             } else if streamed_complete {
                 match streamed {
-                    item @ (OutputItem::FunctionCall(_)
-                    | OutputItem::Message(_)
-                    | OutputItem::Reasoning(_)) => {
-                        missing_portable_items
-                            .push((output_index, RetainedOutputItem::Native(Box::new(item))));
-                    }
-                    item if is_timing_kind(item.kind()) || item.video_item().is_some() => {
-                        missing_portable_items
+                    item if is_portable_item(&item)
+                        || is_timing_kind(item.kind())
+                        || item.video_item().is_some() =>
+                    {
+                        missing_items
                             .push((output_index, RetainedOutputItem::Native(Box::new(item))));
                     }
                     _ => {
@@ -278,8 +273,7 @@ impl ResponsesStreamDecoder {
                     self.replay_status.record_provider_item_conflict();
                     let observed = self.observed_partial_content(&streamed);
                     if !observed.is_empty() {
-                        missing_portable_items
-                            .push((output_index, RetainedOutputItem::Observed(observed)));
+                        missing_items.push((output_index, RetainedOutputItem::Observed(observed)));
                     }
                 } else {
                     return Err(protocol_error(
@@ -292,7 +286,7 @@ impl ResponsesStreamDecoder {
         }
 
         let mut insertions = BTreeMap::<usize, Vec<RetainedOutputItem>>::new();
-        if !missing_portable_items.is_empty() {
+        if !missing_items.is_empty() {
             let mut terminal_only_prefix = Vec::with_capacity(response.output.len() + 1);
             terminal_only_prefix.push(0usize);
             let mut related_positions = BTreeMap::<String, Option<usize>>::new();
@@ -310,7 +304,7 @@ impl ResponsesStreamDecoder {
             }
 
             let mut gaps = BTreeMap::<(usize, usize), Vec<(u64, RetainedOutputItem)>>::new();
-            for (output_index, item) in missing_portable_items {
+            for (output_index, item) in missing_items {
                 let start = alignment
                     .previous_terminal_index(output_index)
                     .map_or(0, |position| position.saturating_add(1));
@@ -343,13 +337,7 @@ impl ResponsesStreamDecoder {
                 let indexed_positions = items
                     .iter()
                     .enumerate()
-                    .map(|(offset, (output_index, item))| {
-                        let RetainedOutputItem::Native(item) = item else {
-                            return None;
-                        };
-                        if item.video_item().is_none() && !is_timing_kind(item.kind()) {
-                            return None;
-                        }
+                    .map(|(offset, (output_index, _))| {
                         let position = usize::try_from(*output_index)
                             .ok()?
                             .checked_sub(inserted_before + offset)?;
@@ -425,7 +413,12 @@ impl ResponsesStreamDecoder {
         }
         self.turn_budget
             .ensure_output_items(response.output.len())?;
-        if validate_video_history(&response.output).is_err() {
+        if validate_video_history(&response.output).is_err()
+            || response
+                .output
+                .iter()
+                .any(|item| validate_timing_item(item).is_err())
+        {
             self.replay_status.record_provider_item_conflict();
         }
         Ok(TerminalReconciliation {
