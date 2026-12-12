@@ -2,15 +2,17 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use siumai_core::{
-    ContentAnnotationTarget, ContentAnnotations, Error, ErrorKind, ProviderAnnotationError,
-    ProviderScope, TypedProviderAnnotation,
+    ContentAnnotationTarget, ContentAnnotations, Error, ErrorKind, MessagePart,
+    ProviderAnnotationError, ProviderScope, TypedProviderAnnotation,
 };
 use siumai_protocol_openai::responses::{
     API_MODE_ID, ResponsesCacheBreakpoint, ResponsesContentAnnotationResolver,
     ResponsesContentNodeOptions, ResponsesFileReference, ResponsesMediaIntent,
+    ResponsesVideoReference,
 };
 
 pub use siumai_protocol_openai::responses::ResponsesAudioFormat as OpenAiAudioInputFormat;
+pub use siumai_protocol_openai::responses::ResponsesVideoId as OpenAiVideoId;
 
 use super::annotations::explicit_breakpoint;
 use super::options::OpenAiPromptCacheTtl;
@@ -46,6 +48,35 @@ impl fmt::Debug for OpenAiFileReference {
             .debug_struct("OpenAiFileReference")
             .field("file_id_bytes", &self.file_id().len())
             .finish_non_exhaustive()
+    }
+}
+
+/// A video available to OpenAI through the Files API or to the caller under a local ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "execution",
+    content = "reference",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+pub enum OpenAiVideoReference {
+    Server(OpenAiFileReference),
+    Client(OpenAiVideoId),
+}
+
+impl OpenAiVideoReference {
+    pub fn server(file: OpenAiFileReference) -> Self {
+        Self::Server(file)
+    }
+
+    pub fn client(id: impl Into<String>) -> Result<Self, Error> {
+        OpenAiVideoId::new(id).map(Self::Client)
+    }
+
+    /// Create an annotated part for a user message.
+    pub fn into_part(self) -> Result<MessagePart, ProviderAnnotationError> {
+        MessagePart::text("")
+            .with_provider_annotation(&OpenAiResponsesContentOptions::new().with_video(self))
     }
 }
 
@@ -106,6 +137,8 @@ pub enum OpenAiResponsesMediaIntent {
     /// Project generic file input. `None` uses the bytes or URL on the media part.
     /// `Some` uses the uploaded file on an empty text part.
     File(Option<OpenAiFileReference>),
+    /// A video reference carried on an empty text part in a user message.
+    Video(OpenAiVideoReference),
 }
 
 /// Controls attached to one Responses content node.
@@ -138,6 +171,10 @@ impl OpenAiResponsesContentOptions {
     pub fn with_media(mut self, media: OpenAiResponsesMediaIntent) -> Self {
         self.media = Some(media);
         self
+    }
+
+    pub fn with_video(self, reference: OpenAiVideoReference) -> Self {
+        self.with_media(OpenAiResponsesMediaIntent::Video(reference))
     }
 
     pub const fn cache_ttl(&self) -> Option<OpenAiPromptCacheTtl> {
@@ -211,6 +248,14 @@ impl ResponsesContentAnnotationResolver for OpenAiResponsesAnnotationResolver {
                 },
                 OpenAiResponsesMediaIntent::File(file) => {
                     ResponsesMediaIntent::File(file.map(|file| file.0))
+                }
+                OpenAiResponsesMediaIntent::Video(video) => {
+                    ResponsesMediaIntent::Video(match video {
+                        OpenAiVideoReference::Server(file) => {
+                            ResponsesVideoReference::Server(file.0)
+                        }
+                        OpenAiVideoReference::Client(id) => ResponsesVideoReference::Client(id),
+                    })
                 }
             });
         }

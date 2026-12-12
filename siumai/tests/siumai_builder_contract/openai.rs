@@ -300,14 +300,14 @@ fn real_builder_configuration_and_secret_diagnostics_are_preserved()
 }
 
 #[test]
-fn facade_exports_astra_and_typed_responses_audio_input() -> Result<(), Box<dyn std::error::Error>>
+fn facade_exports_astra_and_typed_responses_media_input() -> Result<(), Box<dyn std::error::Error>>
 {
     use siumai::core::{MessagePart, ReplayDomain, ReplayDomainId, TypedProviderAnnotation};
     use siumai::openai::models::{GPT_6_3_ASTRA, OpenAiModelClass, classify_model};
     use siumai::openai::resources::files::OpenAiFileReference;
     use siumai::openai::responses::{
         OpenAiAudioInputFormat, OpenAiAudioInputOptions, OpenAiResponsesContentOptions,
-        OpenAiResponsesMediaIntent,
+        OpenAiResponsesMediaIntent, OpenAiVideoReference,
     };
     use siumai::openai::{OpenAiApiMode, OpenAiCredential, OpenAiProvider};
 
@@ -324,7 +324,7 @@ fn facade_exports_astra_and_typed_responses_audio_input() -> Result<(), Box<dyn 
     let pcm = OpenAiAudioInputFormat::Pcm {
         sample_rate: 16_000,
     };
-    let audio = OpenAiAudioInputOptions::from_file(file).with_format(pcm);
+    let audio = OpenAiAudioInputOptions::from_file(file.clone()).with_format(pcm);
     let options =
         OpenAiResponsesContentOptions::new().with_media(OpenAiResponsesMediaIntent::Audio(audio));
     let part = MessagePart::text("").with_provider_annotation(&options)?;
@@ -334,5 +334,8 @@ fn facade_exports_astra_and_typed_responses_audio_input() -> Result<(), Box<dyn 
             .decode::<OpenAiResponsesContentOptions>()?,
         Some(options)
     );
+    let video = OpenAiResponsesContentOptions::new().with_video(OpenAiVideoReference::server(file));
+    let part = MessagePart::text("").with_provider_annotation(&video)?;
+    assert_eq!(part.annotations().decode::<OpenAiResponsesContentOptions>()?, Some(video));
     Ok(())
 }

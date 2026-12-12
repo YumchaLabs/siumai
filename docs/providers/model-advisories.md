@@ -32,6 +32,13 @@ them. Model hints carry no guarantee of account access, regional availability, o
 | Deepgram | Prerecorded Nova hints add `nova-3-pharma`. The Aura catalog adds `aura-2-apollo-en`, `aura-2-celeste-es`, `aura-2-viktoria-de`, `aura-2-agathe-fr`, `aura-2-rhea-nl`, `aura-2-livia-it`, `aura-2-izanami-ja`, and `aura-asteria-en` alongside `aura-2-thalia-en`. | [Transcription models](https://developers.deepgram.com/docs/models-languages-overview), [Aura models](https://developers.deepgram.com/docs/tts-models) |
 | ElevenLabs | `eleven_v4` has a single-voice REST speech advisory. `scribe_v2_medical` and `scribe_v3` join `scribe_v2` in the batch transcription catalog. The batch adapter rejects requests for the realtime IDs `scribe_v2_realtime` and `scribe_v3_live` before submission. | [Models](https://elevenlabs.io/docs/overview/models), [Single-voice TTS migration](https://elevenlabs.io/docs/eleven-api/guides/how-to/text-to-speech/migrate-from-openai) |
 
+## OpenAI Astra Responses
+
+The [GPT-6.3 Astra guide](openai-astra.md) records the Responses-only audio, video, native
+continuation, and beta Persistent Reasoning paths verified on 2026-12-12. Healthcare IDs such as
+`gpt-6.3-astra-healthcare` are accepted as open IDs. Verify account eligibility and the variant's
+capabilities separately against the [OpenAI Responses reference](https://developers.openai.com/api/reference/resources/responses/methods/create).
+
 ## OpenAI shutdown advice
 
 `model_shutdown_advisory` records the exact IDs, shutdown dates, and migration candidates below.

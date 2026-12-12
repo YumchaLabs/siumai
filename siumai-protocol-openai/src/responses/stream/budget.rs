@@ -1,7 +1,8 @@
 use siumai_core::{Error, ErrorKind};
 
+use super::super::replay::MAX_NATIVE_RESPONSES_ITEMS;
+
 const DEFAULT_RESPONSES_TURN_EVENT_BYTES_LIMIT: usize = 64 * 1024 * 1024;
-const DEFAULT_RESPONSES_TURN_OUTPUT_ITEM_LIMIT: usize = 16_384;
 
 #[derive(Debug)]
 pub(super) struct ResponsesTurnBudget {
@@ -15,7 +16,7 @@ impl Default for ResponsesTurnBudget {
         Self {
             event_bytes: 0,
             maximum_event_bytes: DEFAULT_RESPONSES_TURN_EVENT_BYTES_LIMIT,
-            maximum_output_items: DEFAULT_RESPONSES_TURN_OUTPUT_ITEM_LIMIT,
+            maximum_output_items: MAX_NATIVE_RESPONSES_ITEMS,
         }
     }
 }

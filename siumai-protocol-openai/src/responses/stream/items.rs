@@ -1,13 +1,17 @@
+use std::sync::Arc;
+
 use siumai_core::{Error, LanguageStreamEvent};
 
 use super::super::response::protocol_error;
+use super::super::video::VideoItemWire;
 use super::super::wire::{
     AnnotationWire, MessageItemWire, OutputContentPart, OutputItem, ReasoningTextWire,
     ToolCallerWire,
 };
+use super::alignment::reconcile_video_fields;
 use super::event::{ResponsesStreamEvent, required_u64};
 use super::tool_input::function_arguments_equal;
-use super::{ResponsesReplayStatus, ResponsesStreamDecoder};
+use super::{ResponsesReplayStatus, ResponsesStreamDecoder, ResponsesWireDialect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamItemKind {
@@ -55,6 +59,7 @@ impl ResponsesStreamDecoder {
             ));
         }
         self.item_indices.insert(item_id.to_string(), output_index);
+        self.record_video_call_identity(output_index, &item)?;
 
         let mut events = Vec::new();
         match &item {
@@ -86,7 +91,7 @@ impl ResponsesStreamDecoder {
 
     pub(super) fn output_item_done(
         &mut self,
-        event: &ResponsesStreamEvent,
+        event: &mut ResponsesStreamEvent,
     ) -> Result<Vec<LanguageStreamEvent>, Error> {
         let output_index = required_u64(event.wire(), "output_index")?;
         if self.completed_items.contains(&output_index) {
@@ -94,14 +99,15 @@ impl ResponsesStreamDecoder {
                 "OpenAI Responses stream completed an output item more than once",
             ));
         }
-        let item = event
+        let mut item = event
             .item()
             .cloned()
             .ok_or_else(|| protocol_error("OpenAI Responses output-item event omitted its item"))?;
         let item_id = item
             .id()
-            .ok_or_else(|| protocol_error("OpenAI Responses output item omitted its item ID"))?;
-        let expected_index = self.item_indices.get(item_id).copied().ok_or_else(|| {
+            .ok_or_else(|| protocol_error("OpenAI Responses output item omitted its item ID"))?
+            .to_string();
+        let expected_index = self.item_indices.get(&item_id).copied().ok_or_else(|| {
             protocol_error("OpenAI Responses completed an item that was never added")
         })?;
         if expected_index != output_index {
@@ -122,25 +128,70 @@ impl ResponsesStreamDecoder {
             protocol_error("OpenAI Responses completed an item that was never added")
         })?;
         compare_item_transition(&added, &item, false, &mut self.replay_status)?;
+        if let (OutputItem::Video(added), OutputItem::Video(done)) = (&added, &item)
+            && let (Some(added), Some(done_fields)) =
+                (added.wire().as_object(), done.wire().as_object())
+            && ["call_id", "execution", "file_id", "video_id"]
+                .iter()
+                .any(|field| {
+                    done_fields
+                        .get(*field)
+                        .is_none_or(serde_json::Value::is_null)
+                        && added.get(*field).is_some_and(|value| !value.is_null())
+                })
+        {
+            let mut fields = done_fields.clone();
+            reconcile_video_fields(&mut fields, added, false);
+            item = OutputItem::Video(Arc::new(VideoItemWire::decode(serde_json::Value::Object(
+                fields,
+            ))));
+            event.set_reconciled_item(item.clone());
+        }
+        self.record_video_call_identity(output_index, &item)?;
 
         let mut events = Vec::new();
         match &item {
             OutputItem::Message(message) => self.finish_message(message, false, &mut events)?,
             OutputItem::Reasoning(reasoning) => {
-                self.finish_reasoning_item(item_id, reasoning, false, &mut events)?;
+                self.finish_reasoning_item(&item_id, reasoning, false, &mut events)?;
             }
             OutputItem::FunctionCall(call) => {
-                self.sync_function_call(item_id, call, &mut events)?;
+                self.sync_function_call(&item_id, call, &mut events)?;
             }
             OutputItem::CustomToolCall(call) => {
-                self.validate_custom_tool_call(item_id, call)?;
+                self.validate_custom_tool_call(&item_id, call)?;
             }
             OutputItem::Program(_) | OutputItem::ProgramOutput(_) => {}
-            OutputItem::ProviderTool(_) | OutputItem::Unknown(_) => {}
+            OutputItem::Video(_) | OutputItem::ProviderTool(_) | OutputItem::Unknown(_) => {}
         }
         self.items.insert(output_index, item);
         self.completed_items.insert(output_index);
         Ok(events)
+    }
+
+    fn record_video_call_identity(
+        &mut self,
+        output_index: u64,
+        item: &OutputItem,
+    ) -> Result<(), Error> {
+        if let OutputItem::Video(_) = item
+            && let Some(call_id) = item.call_id()
+        {
+            let is_output = matches!(
+                item.kind(),
+                "video_metadata_call_output" | "video_read_call_output"
+            );
+            if self
+                .video_call_indices
+                .insert((is_output, call_id.to_string()), output_index)
+                .is_some_and(|previous| previous != output_index)
+            {
+                return Err(protocol_error(
+                    "OpenAI Responses stream reused a video call ID",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn ensure_known_item_kind(
@@ -199,7 +250,7 @@ impl ResponsesStreamDecoder {
 pub(super) fn compare_terminal_item(
     streamed: &OutputItem,
     terminal: &OutputItem,
-    compare_semantics: bool,
+    dialect: ResponsesWireDialect,
     replay_status: &mut ResponsesReplayStatus,
 ) -> Result<(), Error> {
     if streamed.kind() != terminal.kind() {
@@ -207,6 +258,7 @@ pub(super) fn compare_terminal_item(
             "OpenAI terminal response changed a streamed output item identity",
         ));
     }
+    compare_video_identity(streamed, terminal)?;
     if streamed.id() != terminal.id() {
         match streamed {
             OutputItem::FunctionCall(_) | OutputItem::Message(_) | OutputItem::Reasoning(_) => {
@@ -215,10 +267,6 @@ pub(super) fn compare_terminal_item(
             _ => replay_status.record_provider_item_conflict(),
         }
     }
-    if !compare_semantics {
-        return Ok(());
-    }
-
     match (streamed, terminal) {
         (OutputItem::FunctionCall(_), OutputItem::FunctionCall(_)) => {
             if !function_calls_semantically_equal(streamed, terminal)? {
@@ -234,7 +282,9 @@ pub(super) fn compare_terminal_item(
                     "OpenAI terminal response changed completed streamed message semantics",
                 ));
             }
-            if native_conflict {
+            if native_conflict
+                || (dialect.preserve_completed_replay_fields && streamed.phase != terminal.phase)
+            {
                 replay_status.record_provider_item_conflict();
             }
         }
@@ -265,6 +315,20 @@ pub(super) fn compare_terminal_item(
                 replay_status.record_provider_item_conflict();
             }
         }
+        (OutputItem::Video(streamed), OutputItem::Video(terminal)) if streamed != terminal => {
+            let mut earlier =
+                streamed.wire().as_object().cloned().ok_or_else(|| {
+                    protocol_error("OpenAI completed video item must be an object")
+                })?;
+            let later = terminal
+                .wire()
+                .as_object()
+                .ok_or_else(|| protocol_error("OpenAI terminal video item must be an object"))?;
+            reconcile_video_fields(&mut earlier, later, true);
+            if &earlier != later {
+                replay_status.record_provider_item_conflict();
+            }
+        }
         (streamed, terminal) if streamed != terminal => {
             replay_status.record_provider_item_conflict();
         }
@@ -284,6 +348,7 @@ pub(super) fn compare_item_transition(
             "OpenAI completed output item changed its established identity",
         ));
     }
+    compare_video_identity(added, completed)?;
     if added.id() != completed.id() {
         if allow_item_id_drift {
             replay_status.record_item_identity_conflict();
@@ -354,6 +419,7 @@ pub(super) fn compare_item_transition(
                 replay_status.record_provider_item_conflict();
             }
         }
+        (OutputItem::Video(_), OutputItem::Video(_)) => {}
         (OutputItem::ProviderTool(added), OutputItem::ProviderTool(completed)) => {
             if stable_optional_changed(added.call_id(), completed.call_id())
                 || stable_optional_changed(added.caller(), completed.caller())
@@ -372,6 +438,21 @@ pub(super) fn compare_item_transition(
             return Err(protocol_error(
                 "OpenAI completed output item changed its established type",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn compare_video_identity(earlier: &OutputItem, later: &OutputItem) -> Result<(), Error> {
+    if let (OutputItem::Video(earlier), OutputItem::Video(later)) = (earlier, later) {
+        for field in ["id", "call_id", "execution", "file_id", "video_id"] {
+            if let (Some(earlier), Some(later)) = (earlier.field(field), later.field(field))
+                && earlier != later
+            {
+                return Err(protocol_error(
+                    "OpenAI video item changed its established identity",
+                ));
+            }
         }
     }
     Ok(())

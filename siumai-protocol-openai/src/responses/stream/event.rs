@@ -2,6 +2,7 @@ use serde_json::Value;
 use siumai_core::{Error, ErrorKind, LanguageStreamEvent, StreamTerminal};
 
 use super::super::response::protocol_error;
+use super::super::video::ResponsesVideoItem;
 use super::super::wire::{
     AnnotationWire, OutputItem, ResponseErrorWire, ResponseWire, StreamEventWire,
 };
@@ -256,6 +257,19 @@ impl ResponsesStreamEvent {
         match &self.payload {
             ResponsesStreamEventPayload::Item(item) => Some(item.as_ref()),
             _ => None,
+        }
+    }
+
+    pub(super) fn set_reconciled_item(&mut self, item: OutputItem) {
+        self.payload = ResponsesStreamEventPayload::Item(Box::new(item));
+    }
+
+    /// Return a complete video item only from an output-item completion event.
+    pub fn video_item(&self) -> Option<&ResponsesVideoItem> {
+        if self.kind == ResponsesStreamEventKind::OutputItemDone {
+            self.item().and_then(OutputItem::video_item)
+        } else {
+            None
         }
     }
 

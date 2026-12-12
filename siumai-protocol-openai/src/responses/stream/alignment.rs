@@ -4,7 +4,9 @@ use std::ops::Bound::{Excluded, Unbounded};
 use serde_json::{Map, Value};
 use siumai_core::{Error, ErrorKind};
 
+use super::super::replay::is_timing_kind;
 use super::super::response::protocol_error;
+use super::super::video::is_video_kind;
 use super::super::wire::OutputItem;
 use super::items::{is_portable_item, is_portable_kind};
 use super::tool_input::function_arguments_equal;
@@ -129,6 +131,8 @@ impl ResponsesStreamDecoder {
             terminal_to_streamed: vec![None; output.len()],
             streamed_to_terminal: BTreeMap::new(),
         };
+        let mut item_ids = BTreeMap::new();
+        let mut native_call_ids = BTreeSet::new();
 
         // First bind only explicit item and call identities. Position fallback runs after every
         // explicit anchor is known, so omitted leading items cannot shift a later message onto the
@@ -151,6 +155,19 @@ impl ResponsesStreamDecoder {
                 .get("call_id")
                 .and_then(Value::as_str)
                 .filter(|call_id| !call_id.is_empty());
+
+            let is_native = is_video_kind(kind) || is_timing_kind(kind);
+            if id.is_some_and(|id| {
+                item_ids
+                    .insert(id, is_native)
+                    .is_some_and(|previous| previous || is_native)
+            }) || (is_native
+                && call_id.is_some_and(|call_id| !native_call_ids.insert((kind, call_id))))
+            {
+                return Err(protocol_error(
+                    "OpenAI terminal response duplicated a native output identity",
+                ));
+            }
 
             let by_id = id.and_then(|id| self.item_indices.get(id).copied());
             if let Some(output_index) = by_id
@@ -283,6 +300,15 @@ impl ResponsesStreamDecoder {
                         "OpenAI terminal response reordered portable output items",
                     ));
                 }
+                if [previous_output, *output_index].into_iter().any(|index| {
+                    self.items.get(&index).is_some_and(|item| {
+                        is_video_kind(item.kind()) || is_timing_kind(item.kind())
+                    })
+                }) {
+                    return Err(protocol_error(
+                        "OpenAI terminal response reordered video or timing items",
+                    ));
+                }
                 self.replay_status.record_provider_item_conflict();
             }
             previous = Some((*output_index, *terminal_index));
@@ -298,6 +324,14 @@ fn reconcile_terminal_item_value(
     is_partial: bool,
     dialect: ResponsesWireDialect,
 ) -> Result<(), Error> {
+    if let OutputItem::Video(video) = streamed {
+        let fields = video
+            .wire()
+            .as_object()
+            .ok_or_else(|| protocol_error("OpenAI streamed video item must be an object"))?;
+        reconcile_video_fields(terminal, fields, streamed_complete);
+        return Ok(());
+    }
     let streamed_value = streamed.to_value().map_err(|source| {
         Error::new(
             ErrorKind::Protocol,
@@ -319,6 +353,9 @@ fn reconcile_terminal_item_value(
                 dialect.allows_message_position_identity(),
             )?;
             compare_required_terminal_field(terminal, streamed, "role")?;
+            if streamed_complete && dialect.preserve_completed_replay_fields {
+                normalize_optional_terminal_identity(terminal, streamed, "phase");
+            }
             let omitted_content = is_partial
                 && (terminal.get("content").is_none()
                     || terminal
@@ -340,9 +377,73 @@ fn reconcile_terminal_item_value(
                 compare_tool_caller_field(terminal, streamed)?;
             }
         }
+        Some("reasoning") if streamed_complete && dialect.preserve_completed_replay_fields => {
+            normalize_optional_terminal_identity(terminal, streamed, "encrypted_content");
+        }
+        Some(kind) if streamed_complete && is_timing_kind(kind) => {
+            for field in [
+                "id",
+                "call_id",
+                "deadline",
+                "reason",
+                "current_time",
+                "output",
+            ] {
+                normalize_optional_terminal_identity(terminal, streamed, field);
+            }
+        }
         _ => {}
     }
     Ok(())
+}
+
+pub(super) fn reconcile_video_fields(
+    terminal: &mut Map<String, Value>,
+    streamed: &Map<String, Value>,
+    completed: bool,
+) {
+    if completed {
+        fill_missing_fields(terminal, streamed);
+        if let (Some(Value::Object(terminal)), Some(Value::Object(streamed))) =
+            (terminal.get_mut("output"), streamed.get("output"))
+        {
+            fill_missing_fields(terminal, streamed);
+            if let (Some(Value::Object(terminal)), Some(Value::Object(streamed))) =
+                (terminal.get_mut("audio"), streamed.get("audio"))
+            {
+                fill_missing_fields(terminal, streamed);
+            }
+            if let (Some(Value::Array(terminal)), Some(Value::Array(streamed))) =
+                (terminal.get_mut("frames"), streamed.get("frames"))
+                && terminal.len() == streamed.len()
+            {
+                for (terminal, streamed) in terminal.iter_mut().zip(streamed) {
+                    if let (Some(terminal), Some(streamed)) =
+                        (terminal.as_object_mut(), streamed.as_object())
+                        && terminal.get("timestamp_seconds") == streamed.get("timestamp_seconds")
+                    {
+                        fill_missing_fields(terminal, streamed);
+                    }
+                }
+            }
+        }
+    } else {
+        for field in ["id", "call_id", "execution", "file_id", "video_id"] {
+            if terminal.get(field).is_none_or(Value::is_null)
+                && let Some(value) = streamed.get(field).filter(|value| !value.is_null())
+            {
+                terminal.insert(field.to_string(), value.clone());
+            }
+        }
+    }
+}
+
+fn fill_missing_fields(terminal: &mut Map<String, Value>, streamed: &Map<String, Value>) {
+    for (field, value) in streamed {
+        if terminal.get(field).is_none_or(Value::is_null) {
+            terminal.insert(field.clone(), value.clone());
+        }
+    }
 }
 
 fn normalize_optional_terminal_identity(
@@ -516,8 +617,14 @@ fn record_terminal_alignment(
 }
 
 fn has_stable_call_identity(kind: &str) -> bool {
-    matches!(
-        kind,
-        "function_call" | "custom_tool_call" | "program" | "program_output"
-    )
+    is_video_kind(kind)
+        || matches!(
+            kind,
+            "function_call"
+                | "custom_tool_call"
+                | "program"
+                | "program_output"
+                | "clock_call"
+                | "clock_call_output"
+        )
 }

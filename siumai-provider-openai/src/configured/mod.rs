@@ -16,6 +16,7 @@ mod language_execution;
 mod mode;
 mod model;
 mod options;
+mod persistent_reasoning;
 mod profile;
 mod provider;
 #[cfg(feature = "openai-realtime")]
@@ -25,6 +26,7 @@ mod realtime_resource;
 /// Provider-owned lifecycle clients and their native request and response types.
 pub mod resources;
 mod responses_content;
+mod responses_input;
 mod responses_native;
 mod responses_resource;
 #[cfg(feature = "openai-responses-websocket")]
@@ -105,7 +107,14 @@ pub use realtime_resource::OpenAiRealtimeResource;
 pub use resources::*;
 pub use responses_content::{
     OpenAiAudioInputFormat, OpenAiAudioInputOptions, OpenAiFileReference,
-    OpenAiResponsesContentOptions, OpenAiResponsesMediaIntent,
+    OpenAiResponsesContentOptions, OpenAiResponsesMediaIntent, OpenAiVideoId, OpenAiVideoReference,
+};
+pub use responses_input::{
+    OpenAiClientVideoOutput, OpenAiResponsesInput, OpenAiResponsesOutputBatch, OpenAiVideoAudio,
+    OpenAiVideoCacheBreakpoint, OpenAiVideoCrop, OpenAiVideoFrame, OpenAiVideoFrameOptions,
+    OpenAiVideoFrameSize, OpenAiVideoItem, OpenAiVideoMedia, OpenAiVideoMetadata,
+    OpenAiVideoMetadataCall, OpenAiVideoMetadataCallOutput, OpenAiVideoModality,
+    OpenAiVideoReadCall, OpenAiVideoReadCallOutput, OpenAiVideoResult,
 };
 pub use responses_native::{
     OpenAiResponsesResponse, OpenAiResponsesStream, OpenAiResponsesStreamFrame,
@@ -141,10 +150,10 @@ pub use tools::{
     OpenAiInlineSkillSource, OpenAiLocalShellSkill, OpenAiMcpAllowedTools, OpenAiMcpApproval,
     OpenAiMcpApprovalFilter, OpenAiMcpEndpoint, OpenAiMcpTool, OpenAiRawTool, OpenAiResponsesTool,
     OpenAiShellEnvironment, OpenAiShellSkill, OpenAiShellTool, OpenAiToolCaller,
-    OpenAiToolNamespace, OpenAiToolSearchExecution, OpenAiToolSearchTool,
-    OpenAiWebSearchContentType, OpenAiWebSearchContextSize, OpenAiWebSearchFilters,
-    OpenAiWebSearchImageSettings, OpenAiWebSearchPreviewTool, OpenAiWebSearchPreviewVersion,
-    OpenAiWebSearchReturnTokenBudget, OpenAiWebSearchTool,
+    OpenAiToolNamespace, OpenAiToolSearchExecution, OpenAiToolSearchTool, OpenAiVideoReadExecution,
+    OpenAiVideoReadTool, OpenAiWebSearchContentType, OpenAiWebSearchContextSize,
+    OpenAiWebSearchFilters, OpenAiWebSearchImageSettings, OpenAiWebSearchPreviewTool,
+    OpenAiWebSearchPreviewVersion, OpenAiWebSearchReturnTokenBudget, OpenAiWebSearchTool,
 };
 pub use transcription::{
     GPT_4O_MINI_TRANSCRIBE, GPT_4O_MINI_TRANSCRIBE_2025_03_20, GPT_4O_MINI_TRANSCRIBE_2025_12_15,
@@ -187,6 +196,15 @@ pub mod responses {
         OpenAiResponsesStream, OpenAiResponsesStreamFrame, OpenAiServiceTier, OpenAiTextVerbosity,
         OpenAiToolCaller, OpenAiTruncation,
     };
+    pub use crate::configured::{
+        OpenAiClientVideoOutput, OpenAiResponsesInput, OpenAiResponsesOutputBatch,
+        OpenAiVideoAudio, OpenAiVideoCacheBreakpoint, OpenAiVideoCrop, OpenAiVideoFrame,
+        OpenAiVideoFrameOptions, OpenAiVideoFrameSize, OpenAiVideoId, OpenAiVideoItem,
+        OpenAiVideoMedia, OpenAiVideoMetadata, OpenAiVideoMetadataCall,
+        OpenAiVideoMetadataCallOutput, OpenAiVideoModality, OpenAiVideoReadCall,
+        OpenAiVideoReadCallOutput, OpenAiVideoReadExecution, OpenAiVideoReadTool,
+        OpenAiVideoReference, OpenAiVideoResult,
+    };
     pub use siumai_protocol_openai::responses::{
         AnnotationWire, CustomToolCallItemWire, FunctionCallItemWire, IncompleteDetailsWire,
         InputTokenDetailsWire, ItemStatus, MessageItemWire, OutputContentPart, OutputItem,
@@ -200,6 +218,12 @@ pub mod responses {
 
 /// Experimental provider-native contracts that are intentionally outside the stable families.
 pub mod experimental {
+    /// OpenAI Responses beta APIs.
+    pub mod responses {
+        pub use super::super::persistent_reasoning::{
+            OpenAiPersistentReasoning, OpenAiPersistentReasoningDeadline,
+        };
+    }
     /// Provider-native OpenAI Skills directory lifecycle.
     pub mod skills {
         pub use crate::configured::resources::skills::{

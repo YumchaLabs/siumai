@@ -4,7 +4,9 @@ use siumai_core::{
     ContentPart, Error, ErrorKind, MediaData, MediaPart, MessageRole, ProviderScope,
 };
 
-use super::content::{ResponsesAudioFormat, ResponsesFileReference, ResponsesMediaIntent};
+use super::content::{
+    ResponsesAudioFormat, ResponsesFileReference, ResponsesMediaIntent, ResponsesVideoReference,
+};
 
 const MAX_AUDIO_URL_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DECODED_AUDIO_BYTES: usize = 64 * 1024 * 1024;
@@ -77,6 +79,7 @@ impl RequestMediaEncoder {
         intent: Option<&ResponsesMediaIntent>,
         role: MessageRole,
         scope: &ProviderScope,
+        maximum_bytes: Option<usize>,
     ) -> Result<Option<Value>, Error> {
         let block = match intent {
             Some(ResponsesMediaIntent::Audio { file, format }) => {
@@ -85,7 +88,7 @@ impl RequestMediaEncoder {
                         "this Responses dialect does not support direct audio input",
                     ));
                 }
-                self.encode_audio(part, role, scope, file.as_ref(), *format)?
+                self.encode_audio(part, role, scope, file.as_ref(), *format, maximum_bytes)?
             }
             Some(ResponsesMediaIntent::File(file)) => {
                 require_user_media(role)?;
@@ -97,16 +100,30 @@ impl RequestMediaEncoder {
                     }
                     json!({"type": "input_file", "file_id": file_id(part, file, scope)?})
                 } else {
-                    encode_media(media_part(part)?, self.dialect, true)?
+                    encode_media(media_part(part)?, self.dialect, true, maximum_bytes)?
+                }
+            }
+            Some(ResponsesMediaIntent::Video(reference)) => {
+                require_user_media(role)?;
+                require_reference_anchor(part)?;
+                match reference {
+                    ResponsesVideoReference::Server(file) => json!({
+                        "type": "input_video_reference", "execution": "server", "file_id": file.file_id_for(scope)?,
+                    }),
+                    ResponsesVideoReference::Client(id) => json!({
+                        "type": "input_video_reference", "execution": "client", "video_id": id.as_str(),
+                    }),
                 }
             }
             None => match part {
                 ContentPart::Media(media)
                     if self.dialect.audio_input && is_audio(&media.media_type) =>
                 {
-                    self.encode_audio(part, role, scope, None, None)?
+                    self.encode_audio(part, role, scope, None, None, maximum_bytes)?
                 }
-                ContentPart::Media(media) => encode_media(media, self.dialect, false)?,
+                ContentPart::Media(media) => {
+                    encode_media(media, self.dialect, false, maximum_bytes)?
+                }
                 _ => return Ok(None),
             },
         };
@@ -120,6 +137,7 @@ impl RequestMediaEncoder {
         scope: &ProviderScope,
         file: Option<&ResponsesFileReference>,
         format: Option<ResponsesAudioFormat>,
+        maximum_bytes: Option<usize>,
     ) -> Result<Value, Error> {
         require_user_media(role)?;
         if let Some(format) = format {
@@ -128,7 +146,7 @@ impl RequestMediaEncoder {
         let mut block = if let Some(file) = file {
             json!({"type": "input_audio", "file_id": file_id(part, file, scope)?})
         } else {
-            let url = self.inline_audio(media_part(part)?, format)?;
+            let url = self.inline_audio(media_part(part)?, format, maximum_bytes)?;
             let mut block = json!({"type": "input_audio"});
             block["audio_url"] = Value::String(url);
             block
@@ -143,6 +161,7 @@ impl RequestMediaEncoder {
         &mut self,
         media: &MediaPart,
         format: Option<ResponsesAudioFormat>,
+        maximum_bytes: Option<usize>,
     ) -> Result<String, Error> {
         let media_type = audio_media_type(&media.media_type)?;
         if format.is_some_and(|format| format.media_type() != media_type) {
@@ -159,7 +178,9 @@ impl RequestMediaEncoder {
         match &media.data {
             MediaData::Bytes(bytes) => {
                 let encoded = base64::encoded_len(bytes.len(), true).ok_or_else(audio_url_limit)?;
-                check_audio_url_size(prefix.len().saturating_add(encoded))?;
+                let length = prefix.len().saturating_add(encoded);
+                check_audio_url_size(length)?;
+                check_request_media_size(length, maximum_bytes)?;
                 self.observe_audio_bytes(bytes, media_type, format)?;
                 let mut url = prefix;
                 STANDARD.encode_string(bytes, &mut url);
@@ -167,6 +188,7 @@ impl RequestMediaEncoder {
             }
             MediaData::Url(url) => {
                 check_audio_url_size(url.len())?;
+                check_request_media_size(url.len(), maximum_bytes)?;
                 let (header, payload) = url
                     .strip_prefix("data:")
                     .and_then(|value| value.split_once(";base64,"))
@@ -251,12 +273,17 @@ fn file_id<'a>(
     file: &'a ResponsesFileReference,
     scope: &ProviderScope,
 ) -> Result<&'a str, Error> {
+    require_reference_anchor(part)?;
+    file.file_id_for(scope)
+}
+
+fn require_reference_anchor(part: &ContentPart) -> Result<(), Error> {
     if !matches!(part, ContentPart::Text { text } if text.is_empty()) {
         return Err(Error::invalid_input(
-            "OpenAI Responses file references require an empty text content anchor",
+            "OpenAI Responses media references require an empty text content anchor",
         ));
     }
-    file.file_id_for(scope)
+    Ok(())
 }
 
 fn media_part(part: &ContentPart) -> Result<&MediaPart, Error> {
@@ -304,7 +331,7 @@ fn audio_url_limit() -> Error {
 
 // Use size and byte rate only when both come from an uncompressed RIFF/WAVE file.
 // The provider measures decoded budget for other containers, hosted files, and stored history.
-fn uncompressed_wav_size(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(super) fn uncompressed_wav_size(bytes: &[u8]) -> Option<(usize, usize)> {
     if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
         return None;
     }
@@ -334,9 +361,32 @@ fn encode_media(
     media: &MediaPart,
     dialect: ResponsesMediaDialect,
     force_file: bool,
+    maximum_bytes: Option<usize>,
 ) -> Result<Value, Error> {
+    if !dialect.video_input
+        && (media
+            .media_type
+            .split_once('/')
+            .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("video"))
+            || matches!(&media.data, MediaData::Url(url) if url.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:video/"))))
+    {
+        return Err(Error::unsupported(
+            "OpenAI Responses requires a video_read tool and a typed video reference, not inline video or a video URL",
+        ));
+    }
     let is_image = !force_file && media.media_type.starts_with("image/");
     let is_video = !force_file && media.media_type.starts_with("video/");
+    if maximum_bytes.is_some() {
+        let length = match &media.data {
+            MediaData::Bytes(bytes) => base64::encoded_len(bytes.len(), true)
+                .unwrap_or(usize::MAX)
+                .saturating_add("data:;base64,".len())
+                .saturating_add(media.media_type.len()),
+            MediaData::Url(url) => url.len(),
+            _ => 0,
+        };
+        check_request_media_size(length, maximum_bytes)?;
+    }
     match (&media.data, is_image, is_video) {
         (_, true, _) if !dialect.image_input => Err(Error::new(
             ErrorKind::Unsupported,
@@ -391,6 +441,15 @@ fn encode_media(
     }
 }
 
+fn check_request_media_size(length: usize, maximum_bytes: Option<usize>) -> Result<(), Error> {
+    if maximum_bytes.is_some_and(|maximum| length > maximum) {
+        return Err(Error::invalid_input(
+            "OpenAI native Responses media exceeds the remaining request byte limit",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,7 +461,7 @@ mod tests {
         let mut encoder = RequestMediaEncoder::new(ResponsesMediaDialect::native());
         assert!(
             encoder
-                .inline_audio(&media, None)
+                .inline_audio(&media, None, None)
                 .unwrap_err()
                 .message()
                 .contains("50 MiB")

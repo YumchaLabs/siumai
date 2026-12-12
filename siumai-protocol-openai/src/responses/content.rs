@@ -7,6 +7,7 @@ use siumai_core::{
     ReplayDomain, ReplayDomainId,
 };
 
+use super::video::ResponsesVideoId;
 use super::{API_MODE_ID, OPENAI_RESPONSES_PROTOCOL};
 
 /// One Responses prompt-cache breakpoint's lifetime override.
@@ -28,6 +29,40 @@ impl ResponsesCacheBreakpoint {
     }
 }
 
+impl Serialize for ResponsesCacheBreakpoint {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.wire().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ResponsesCacheBreakpoint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Mode {
+            #[serde(rename = "explicit")]
+            Explicit,
+        }
+        #[derive(Deserialize)]
+        enum Ttl {
+            #[serde(rename = "30m")]
+            ThirtyMinutes,
+            #[serde(rename = "12h")]
+            TwelveHours,
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(rename = "mode")]
+            _mode: Mode,
+            ttl: Option<Ttl>,
+        }
+        Ok(match Wire::deserialize(deserializer)?.ttl {
+            None => Self::Inherit,
+            Some(Ttl::ThirtyMinutes) => Self::ThirtyMinutes,
+            Some(Ttl::TwelveHours) => Self::TwelveHours,
+        })
+    }
+}
+
 /// An uploaded file ID and the complete execution scope authorized to replay it.
 /// Serialization retains the scope for annotation storage. Requests project only the file ID.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -40,12 +75,7 @@ pub struct ResponsesFileReference {
 impl ResponsesFileReference {
     pub fn new(file_id: impl Into<String>, scope: ProviderScope) -> Result<Self, Error> {
         let file_id = file_id.into();
-        if file_id.len() > 64
-            || !file_id.starts_with("file")
-            || !file_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
+        if !valid_file_id(&file_id) {
             return Err(Error::invalid_input(
                 "OpenAI Responses file IDs must start with file and contain at most 64 ASCII letters, digits, hyphens, or underscores",
             ));
@@ -81,6 +111,14 @@ impl ResponsesFileReference {
         }
         Ok(self.file_id())
     }
+}
+
+pub(super) fn valid_file_id(file_id: &str) -> bool {
+    file_id.len() <= 64
+        && file_id.starts_with("file")
+        && file_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 impl fmt::Debug for ResponsesFileReference {
@@ -256,6 +294,14 @@ pub enum ResponsesMediaIntent {
     },
     /// Encode generic file input. An uploaded file reference uses an empty text anchor.
     File(Option<ResponsesFileReference>),
+    Video(ResponsesVideoReference),
+}
+
+/// A video source referenced from an empty user text anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponsesVideoReference {
+    Server(ResponsesFileReference),
+    Client(ResponsesVideoId),
 }
 
 /// Provider-owned content annotations projected into Responses wire controls.

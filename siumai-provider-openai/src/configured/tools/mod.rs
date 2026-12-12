@@ -13,10 +13,12 @@ use serde_json::{Map, Value};
 use siumai_core::ProviderOptionError;
 
 mod application;
+mod clock;
 mod containers;
 mod file_search;
 mod image_generation;
 mod mcp;
+mod media;
 mod programmatic;
 #[cfg(test)]
 mod tests;
@@ -28,6 +30,7 @@ pub use application::{
     OpenAiInlineSkillSource, OpenAiLocalShellSkill, OpenAiShellEnvironment, OpenAiShellSkill,
     OpenAiShellTool,
 };
+pub(crate) use clock::CLOCK_TYPE;
 pub use containers::{
     OpenAiCodeInterpreterAutoContainer, OpenAiCodeInterpreterContainer, OpenAiCodeInterpreterTool,
     OpenAiContainerMemoryLimit, OpenAiContainerNetworkPolicy, OpenAiDomainSecret,
@@ -48,6 +51,8 @@ pub use mcp::{
     OpenAiMcpAllowedTools, OpenAiMcpApproval, OpenAiMcpApprovalFilter, OpenAiMcpEndpoint,
     OpenAiMcpTool,
 };
+pub use media::{OpenAiVideoReadExecution, OpenAiVideoReadTool};
+pub(crate) use media::{enabled_multi_agent, has_video_input, tool_type, validate_video_request};
 pub use programmatic::{
     OpenAiCustomTool, OpenAiCustomToolFormat, OpenAiGrammarSyntax, OpenAiToolCaller,
     OpenAiToolNamespace, OpenAiToolSearchExecution, OpenAiToolSearchTool,
@@ -83,6 +88,9 @@ pub enum OpenAiResponsesTool {
     LocalShell,
     Shell(OpenAiShellTool),
     ApplyPatch(OpenAiApplyPatchTool),
+    VideoRead(OpenAiVideoReadTool),
+    /// Hosted UTC time lookup for Responses.
+    Clock,
     ToolSearch(OpenAiToolSearchTool),
     ProgrammaticToolCalling,
     Custom(OpenAiCustomTool),
@@ -120,6 +128,8 @@ impl fmt::Debug for OpenAiResponsesTool {
             Self::LocalShell => formatter.write_str("LocalShell"),
             Self::Shell(value) => formatter.debug_tuple("Shell").field(value).finish(),
             Self::ApplyPatch(value) => formatter.debug_tuple("ApplyPatch").field(value).finish(),
+            Self::VideoRead(value) => formatter.debug_tuple("VideoRead").field(value).finish(),
+            Self::Clock => formatter.write_str("Clock"),
             Self::ToolSearch(value) => formatter.debug_tuple("ToolSearch").field(value).finish(),
             Self::ProgrammaticToolCalling => formatter.write_str("ProgrammaticToolCalling"),
             Self::Custom(value) => formatter.debug_tuple("Custom").field(value).finish(),
@@ -177,6 +187,16 @@ impl OpenAiResponsesTool {
         Self::ApplyPatch(OpenAiApplyPatchTool::default())
     }
 
+    /// Configure video understanding with OpenAI-hosted or caller-executed reads.
+    pub const fn video_read(execution: OpenAiVideoReadExecution) -> Self {
+        Self::VideoRead(OpenAiVideoReadTool::new(execution))
+    }
+
+    /// Construct the hosted clock tool.
+    pub const fn clock() -> Self {
+        Self::Clock
+    }
+
     /// Construct an MCP tool from a validated builder shape.
     pub fn mcp(tool: OpenAiMcpTool) -> Self {
         Self::Mcp(tool)
@@ -221,7 +241,11 @@ impl OpenAiResponsesTool {
             Self::WebSearchPreview(value) => value.validate(),
             Self::FileSearch(value) => value.validate(),
             Self::CodeInterpreter(value) => value.validate(),
-            Self::Computer | Self::LocalShell | Self::ProgrammaticToolCalling => Ok(()),
+            Self::Computer
+            | Self::LocalShell
+            | Self::ProgrammaticToolCalling
+            | Self::Clock
+            | Self::VideoRead(_) => Ok(()),
             Self::ComputerUsePreview(_) => Ok(()),
             Self::ApplyPatch(value) => value.validate(),
             Self::Mcp(value) => value.validate(),
@@ -298,6 +322,12 @@ impl From<OpenAiApplyPatchTool> for OpenAiResponsesTool {
     }
 }
 
+impl From<OpenAiVideoReadTool> for OpenAiResponsesTool {
+    fn from(value: OpenAiVideoReadTool) -> Self {
+        Self::VideoRead(value)
+    }
+}
+
 impl From<OpenAiShellTool> for OpenAiResponsesTool {
     fn from(value: OpenAiShellTool) -> Self {
         Self::Shell(value)
@@ -334,6 +364,8 @@ impl Serialize for OpenAiResponsesTool {
             Self::LocalShell => Ok(unit_tagged("local_shell")),
             Self::Shell(tool) => tagged("shell", tool),
             Self::ApplyPatch(tool) => tagged("apply_patch", tool),
+            Self::VideoRead(tool) => tagged("video_read", tool),
+            Self::Clock => Ok(unit_tagged(CLOCK_TYPE)),
             Self::ToolSearch(tool) => tagged("tool_search", tool),
             Self::ProgrammaticToolCalling => Ok(unit_tagged("programmatic_tool_calling")),
             Self::Custom(tool) => tagged("custom", tool),
@@ -398,6 +430,10 @@ impl<'de> Deserialize<'de> for OpenAiResponsesTool {
             "apply_patch" => {
                 decode_known_or_raw(value, |value| Ok(Self::ApplyPatch(decode_tagged(value)?)))?
             }
+            "video_read" => {
+                decode_known_or_raw(value, |value| Ok(Self::VideoRead(decode_tagged(value)?)))?
+            }
+            CLOCK_TYPE => decode_known_or_raw(value, |_| Ok(Self::Clock))?,
             "tool_search" => {
                 decode_known_or_raw(value, |value| Ok(Self::ToolSearch(decode_tagged(value)?)))?
             }

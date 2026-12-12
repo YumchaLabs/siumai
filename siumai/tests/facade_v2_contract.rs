@@ -558,6 +558,57 @@ fn direct_language_model_supports_tool_suppression() {
     assert!(model.supports_tool_suppression());
 }
 
+#[cfg(feature = "openai")]
+#[test]
+fn openai_facade_exports_astra_media_continuation_and_experimental_reasoning()
+-> Result<(), Box<dyn std::error::Error>> {
+    use siumai::core::{CallOptions, LanguageRequest, Message, MessagePart, MessageRole};
+    use siumai::openai::experimental::responses::{
+        OpenAiPersistentReasoning, OpenAiPersistentReasoningDeadline,
+    };
+    use siumai::openai::models::{GPT_6_3_ASTRA, OpenAiModelClass, classify_model};
+    use siumai::openai::responses::{
+        OpenAiAudioInputFormat, OpenAiAudioInputOptions, OpenAiResponsesContentOptions,
+        OpenAiResponsesInput, OpenAiResponsesMediaIntent, OpenAiResponsesOptions,
+        OpenAiResponsesTool, OpenAiVideoId, OpenAiVideoReadExecution, OpenAiVideoReadTool,
+        OpenAiVideoReference,
+    };
+    use siumai::openai::{OpenAiCredential, OpenAiProvider};
+
+    let provider = OpenAiProvider::builder(OpenAiCredential::api_key("fixture-key")).build()?;
+    let model = provider.responses(GPT_6_3_ASTRA)?;
+    assert_eq!(classify_model(GPT_6_3_ASTRA), OpenAiModelClass::Gpt63Astra);
+    let video = OpenAiVideoReference::Client(OpenAiVideoId::new("local-clip")?).into_part()?;
+    let audio_options =
+        OpenAiResponsesContentOptions::new().with_media(OpenAiResponsesMediaIntent::Audio(
+            OpenAiAudioInputOptions::inline().with_format(OpenAiAudioInputFormat::Pcm {
+                sample_rate: 16_000,
+            }),
+        ));
+    let audio = MessagePart::text("").with_provider_annotation(&audio_options)?;
+    assert_eq!(
+        audio
+            .annotations()
+            .decode::<OpenAiResponsesContentOptions>()?,
+        Some(audio_options)
+    );
+    let input = OpenAiResponsesInput::from(LanguageRequest::new(vec![Message::new(
+        MessageRole::User,
+        [video],
+    )]))
+    .with_message(Message::user("Describe the clip."));
+    let tools = OpenAiResponsesOptions::default()
+        .with_tool(OpenAiVideoReadTool::new(OpenAiVideoReadExecution::Client).into())
+        .with_tool(OpenAiResponsesTool::Clock);
+    let persistent = OpenAiPersistentReasoning::new(OpenAiPersistentReasoningDeadline::HOURS_24);
+    let options = CallOptions::default()
+        .with_provider_options_for(&model, &tools)?
+        .with_provider_options_for(&model, &persistent)?;
+    assert_eq!(options.provider_options_for(&model)?.typed().len(), 2);
+    drop(model.generate_native(input, options));
+    Ok(())
+}
+
 #[test]
 fn direct_language_model_preserves_guardrail_cache_policy() {
     use siumai::testing::MockLanguageModel;

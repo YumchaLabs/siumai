@@ -82,6 +82,7 @@ struct ReasoningWire {
     effort: Option<String>,
     summary: Option<String>,
     deadline: Option<IgnoredAny>,
+    experimental: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -167,7 +168,7 @@ pub fn decode_responses_request(body: &[u8]) -> Result<DecodedResponsesRequest, 
     if wire
         .reasoning
         .as_ref()
-        .is_some_and(|reasoning| reasoning.deadline.is_some())
+        .is_some_and(|reasoning| reasoning.deadline.is_some() || reasoning.experimental.is_some())
     {
         return Err(unsupported(
             "OpenAI persistent reasoning requires native handling",

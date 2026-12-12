@@ -165,7 +165,14 @@ pub mod resources {
 /// ```
 pub mod responses {
     pub use siumai_provider_openai::responses::{
-        ResponsesReplayStatus, ResponsesStreamEvent, ResponsesStreamEventKind, StreamEventWire,
+        OpenAiClientVideoOutput, OpenAiResponsesInput, OpenAiResponsesOutputBatch,
+        OpenAiVideoAudio, OpenAiVideoCacheBreakpoint, OpenAiVideoCrop, OpenAiVideoFrame,
+        OpenAiVideoFrameOptions, OpenAiVideoFrameSize, OpenAiVideoId, OpenAiVideoItem,
+        OpenAiVideoMedia, OpenAiVideoMetadata, OpenAiVideoMetadataCall,
+        OpenAiVideoMetadataCallOutput, OpenAiVideoModality, OpenAiVideoReadCall,
+        OpenAiVideoReadCallOutput, OpenAiVideoReadExecution, OpenAiVideoReadTool,
+        OpenAiVideoReference, OpenAiVideoResult, ResponsesReplayStatus, ResponsesStreamEvent,
+        ResponsesStreamEventKind, StreamEventWire,
     };
     pub use siumai_provider_openai::{
         OpenAiApplyPatchTool, OpenAiApproximateLocation, OpenAiCodeInterpreterAutoContainer,
@@ -201,6 +208,12 @@ pub mod responses {
 }
 
 pub mod experimental {
+    /// OpenAI Responses beta APIs.
+    pub mod responses {
+        pub use siumai_provider_openai::experimental::responses::{
+            OpenAiPersistentReasoning, OpenAiPersistentReasoningDeadline,
+        };
+    }
     pub mod skills {
         pub use siumai_provider_openai::experimental::skills::{
             OpenAiDeletedSkill, OpenAiDeletedSkillVersion, OpenAiSkill, OpenAiSkillFile,

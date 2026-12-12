@@ -297,4 +297,12 @@ fn inbound_portable_projection_rejects_native_audio_and_experimental_shapes() {
         .kind(),
         ErrorKind::Unsupported
     );
+    assert_eq!(
+        decode_responses_request(
+            br#"{"model":"fixture","input":"hello","reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}"#
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Unsupported
+    );
 }

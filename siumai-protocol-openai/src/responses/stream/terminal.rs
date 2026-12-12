@@ -8,9 +8,10 @@ use siumai_core::{
 use crate::openai_error::classify_stream_error;
 use crate::outbound::json_size;
 
+use super::super::replay::{is_timing_kind, validate_video_history};
 use super::super::response::{
-    append_partial_content, decode_usage, failed_response_error, partial_output, project_response,
-    protocol_error,
+    append_partial_content, decode_usage, failed_response_error, native_projection_limited,
+    partial_output, project_response, protocol_error,
 };
 use super::super::wire::{OutputItem, ResponseStatus, ResponseWire};
 use super::ResponsesStreamDecoder;
@@ -81,20 +82,31 @@ impl ResponsesStreamDecoder {
         }
         let terminal = match &projected.status {
             ResponseStatus::Completed | ResponseStatus::Incomplete => {
-                let response = project_response(
+                match project_response(
                     &projected,
                     &self.scope,
                     &self.requested_model,
                     self.replay_status.is_available(),
-                )?;
-                events.extend(response.content().iter().filter_map(|part| match part {
-                    ContentPart::ToolCall(call) => {
-                        Some(LanguageStreamEvent::ToolCall(call.clone()))
+                ) {
+                    Ok(response) => {
+                        events.extend(response.content().iter().filter_map(|part| match part {
+                            ContentPart::ToolCall(call) => {
+                                Some(LanguageStreamEvent::ToolCall(call.clone()))
+                            }
+                            _ => None,
+                        }));
+                        StreamTerminal::Completed {
+                            response: Box::new(response),
+                        }
                     }
-                    _ => None,
-                }));
-                StreamTerminal::Completed {
-                    response: Box::new(response),
+                    Err(error) if native_projection_limited(&projected, &error) => {
+                        let mut content = Vec::new();
+                        for item in &projected.output {
+                            append_partial_content(item, &mut content);
+                        }
+                        self.failed_terminal(error, content)
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             ResponseStatus::Cancelled => StreamTerminal::Cancelled {
@@ -211,7 +223,12 @@ impl ResponsesStreamDecoder {
                         _ => false,
                     };
                 if streamed_complete && !omitted_content {
-                    compare_terminal_item(&streamed, terminal, true, &mut self.replay_status)?;
+                    compare_terminal_item(
+                        &streamed,
+                        terminal,
+                        self.wire_dialect,
+                        &mut self.replay_status,
+                    )?;
                 } else if is_portable_item(&streamed) {
                     if is_partial && matches!(&streamed, OutputItem::FunctionCall(_)) {
                         compare_item_transition(
@@ -248,11 +265,11 @@ impl ResponsesStreamDecoder {
                         missing_portable_items
                             .push((output_index, RetainedOutputItem::Native(Box::new(item))));
                     }
-                    OutputItem::CustomToolCall(_)
-                    | OutputItem::Program(_)
-                    | OutputItem::ProgramOutput(_)
-                    | OutputItem::ProviderTool(_)
-                    | OutputItem::Unknown(_) => {
+                    item if is_timing_kind(item.kind()) || item.video_item().is_some() => {
+                        missing_portable_items
+                            .push((output_index, RetainedOutputItem::Native(Box::new(item))));
+                    }
+                    _ => {
                         self.replay_status.record_provider_item_conflict();
                     }
                 }
@@ -309,6 +326,7 @@ impl ResponsesStreamDecoder {
                 gaps.entry(gap).or_default().push((output_index, item));
             }
 
+            let mut inserted_before = 0usize;
             for ((start, end), mut items) in gaps {
                 items.sort_unstable_by_key(|(output_index, _)| *output_index);
                 let terminal_only_count =
@@ -322,10 +340,36 @@ impl ResponsesStreamDecoder {
                         .filter(|position| (start..end).contains(position)),
                     _ => None,
                 };
+                let indexed_positions = items
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, (output_index, item))| {
+                        let RetainedOutputItem::Native(item) = item else {
+                            return None;
+                        };
+                        if item.video_item().is_none() && !is_timing_kind(item.kind()) {
+                            return None;
+                        }
+                        let position = usize::try_from(*output_index)
+                            .ok()?
+                            .checked_sub(inserted_before + offset)?;
+                        (start..=end).contains(&position).then_some(position)
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if terminal_only_count != 0
+                    && let Some(positions) = indexed_positions
+                {
+                    inserted_before += items.len();
+                    for (position, (_, item)) in positions.into_iter().zip(items) {
+                        insertions.entry(position).or_default().push(item);
+                    }
+                    continue;
+                }
                 let insert_at = related_position.unwrap_or(end);
                 if terminal_only_count > usize::from(related_position.is_some()) {
                     self.replay_status.record_provider_item_conflict();
                 }
+                inserted_before += items.len();
                 insertions
                     .entry(insert_at)
                     .or_default()
@@ -381,6 +425,9 @@ impl ResponsesStreamDecoder {
         }
         self.turn_budget
             .ensure_output_items(response.output.len())?;
+        if validate_video_history(&response.output).is_err() {
+            self.replay_status.record_provider_item_conflict();
+        }
         Ok(TerminalReconciliation {
             events: completion_events,
             partial_content,

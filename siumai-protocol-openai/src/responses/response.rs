@@ -6,10 +6,10 @@ use std::fmt;
 use serde_json::{Value, json};
 use siumai_core::{
     Citation, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorContext, ErrorKind,
-    LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageTermination,
-    ModelId, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart,
-    ProviderItemRelation, ProviderProvenance, ProviderScope, ResponseDiagnostics, ToolCall, Usage,
-    UsageUpdateKind, UsageValue, Warning, WarningKind,
+    LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageResponseError,
+    LanguageTermination, ModelId, OpaqueProviderItem, PartialLanguageOutput,
+    PartialLanguageOutputPart, ProviderItemRelation, ProviderProvenance, ProviderScope,
+    ResponseDiagnostics, ToolCall, Usage, UsageUpdateKind, UsageValue, Warning, WarningKind,
 };
 
 use crate::openai_error::classify_stream_error;
@@ -143,12 +143,12 @@ pub(crate) fn decode_response_wire_with_replay(
     }
 
     let portable = match &native.status {
-        ResponseStatus::Completed | ResponseStatus::Incomplete => Ok(project_response(
-            &native,
-            scope,
-            requested_model,
-            include_native_replay,
-        )?),
+        ResponseStatus::Completed | ResponseStatus::Incomplete => {
+            match project_response(&native, scope, requested_model, include_native_replay) {
+                Err(error) if !native_projection_limited(&native, &error) => return Err(error),
+                outcome => outcome,
+            }
+        }
         ResponseStatus::Failed => Err(failed_call_error(
             &native,
             scope,
@@ -163,6 +163,13 @@ pub(crate) fn decode_response_wire_with_replay(
         }
     };
     Ok(DecodedResponse { native, portable })
+}
+
+pub(super) fn native_projection_limited(response: &ResponseWire, error: &Error) -> bool {
+    error.kind() == ErrorKind::ResponseLimit
+        && response.output.iter().any(|item| {
+            matches!(item, OutputItem::Video(_)) || super::replay::is_timing_kind(item.kind())
+        })
 }
 
 fn validate_resource_identity(native: &ResponseWire) -> Result<(), Error> {
@@ -237,6 +244,17 @@ pub(crate) fn project_response(
             .with_provider_metadata(provider)
     })
     .map_err(|source| {
+        if matches!(source, LanguageResponseError::OpaqueProviderItems(_))
+            && native.output.iter().any(|item| {
+                matches!(item, OutputItem::Video(_)) || super::replay::is_timing_kind(item.kind())
+            })
+        {
+            return Error::new(
+                ErrorKind::ResponseLimit,
+                "OpenAI output exceeded the portable replay budget; use native Responses",
+            )
+            .with_source(source);
+        }
         Error::new(
             ErrorKind::Protocol,
             "OpenAI Responses resource produced an invalid canonical response",
@@ -301,6 +319,11 @@ fn project_item(
         },
         OutputItem::CustomToolCall(_) => {}
         OutputItem::Program(_) | OutputItem::ProgramOutput(_) => {}
+        OutputItem::Video(_) => {
+            if super::replay::validate_replay_item(item).is_err() {
+                return Ok(());
+            }
+        }
         OutputItem::ProviderTool(_) | OutputItem::Unknown(_) => {}
     }
 
@@ -375,6 +398,19 @@ pub(crate) fn opaque_item(
     scope: &ProviderScope,
     model: &ModelId,
 ) -> Result<OpaqueProviderItem, Error> {
+    if matches!(item, OutputItem::Video(_)) {
+        crate::outbound::json_size(
+            item,
+            siumai_core::OpaqueProviderBudget::default().max_item_bytes(),
+        )
+        .map_err(|source| {
+            Error::new(
+                ErrorKind::ResponseLimit,
+                "OpenAI video output exceeded the portable replay limit; use native Responses",
+            )
+            .with_source(source)
+        })?;
+    }
     let data = item.to_value().map_err(|source| {
         Error::new(
             ErrorKind::Protocol,
@@ -632,6 +668,7 @@ pub(super) fn append_partial_content(
         | OutputItem::Program(_)
         | OutputItem::ProgramOutput(_)
         | OutputItem::ProviderTool(_)
+        | OutputItem::Video(_)
         | OutputItem::Unknown(_) => {}
     }
 }

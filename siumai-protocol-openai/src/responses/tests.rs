@@ -17,6 +17,7 @@ use crate::{PromptCacheAnnotationResolver, PromptCacheNodeOptions};
 use super::*;
 
 mod audio;
+mod video;
 
 fn scope() -> ProviderScope {
     ProviderScope::new(ProviderId::new("openai").unwrap())

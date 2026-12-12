@@ -34,6 +34,7 @@ use tool_input::ToolInputAssembly;
 pub struct ResponsesWireDialect {
     allow_message_position_identity: bool,
     allow_omitted_message_annotations: bool,
+    preserve_completed_replay_fields: bool,
 }
 
 impl ResponsesWireDialect {
@@ -42,6 +43,7 @@ impl ResponsesWireDialect {
         Self {
             allow_message_position_identity: false,
             allow_omitted_message_annotations: false,
+            preserve_completed_replay_fields: true,
         }
     }
 
@@ -50,6 +52,7 @@ impl ResponsesWireDialect {
         Self {
             allow_message_position_identity: true,
             allow_omitted_message_annotations: true,
+            preserve_completed_replay_fields: false,
         }
     }
 
@@ -174,6 +177,7 @@ pub struct ResponsesStreamDecoder {
     last_sequence: Option<u64>,
     items: BTreeMap<u64, OutputItem>,
     item_indices: BTreeMap<String, u64>,
+    video_call_indices: BTreeMap<(bool, String), u64>,
     completed_items: BTreeSet<u64>,
     text_started: BTreeSet<ContentLaneId>,
     text_ended: BTreeSet<ContentLaneId>,
@@ -223,6 +227,7 @@ impl ResponsesStreamDecoder {
             last_sequence: None,
             items: BTreeMap::new(),
             item_indices: BTreeMap::new(),
+            video_call_indices: BTreeMap::new(),
             completed_items: BTreeSet::new(),
             text_started: BTreeSet::new(),
             text_ended: BTreeSet::new(),
@@ -275,11 +280,11 @@ impl ResponsesStreamDecoder {
             )
             .with_source(source)
         })?;
-        let event = ResponsesStreamEvent::decode(wire)?;
+        let mut event = ResponsesStreamEvent::decode(wire)?;
         if !event.kind().is_terminal() {
             self.observe_sequence(event.sequence_number())?;
         }
-        let portable_events = self.decode_event(&event)?;
+        let portable_events = self.decode_event(&mut event)?;
         self.lifecycle
             .record(&portable_events)
             .map_err(Error::from)?;
@@ -310,7 +315,7 @@ impl ResponsesStreamDecoder {
 
     fn decode_event(
         &mut self,
-        event: &ResponsesStreamEvent,
+        event: &mut ResponsesStreamEvent,
     ) -> Result<Vec<LanguageStreamEvent>, Error> {
         match event.kind_str() {
             "response.created" | "response.queued" | "response.in_progress" => {

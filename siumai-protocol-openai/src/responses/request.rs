@@ -18,6 +18,10 @@ use super::content::{
     ResponsesCacheBreakpoint, ResponsesContentAnnotationResolver, ResponsesContentNodeOptions,
 };
 use super::media::{RequestMediaEncoder, ResponsesMediaDialect};
+use super::replay::{
+    MAX_NATIVE_RESPONSES_INPUT_BYTES, NativeInputBudget, measure_input_item, validate_replay_item,
+};
+use super::video::ResponsesClientVideoOutput;
 use super::wire::{OutputContentPart, OutputItem};
 use super::{API_MODE_ID, OPENAI_RESPONSES_OPAQUE_KIND, OPENAI_RESPONSES_PROTOCOL};
 use crate::inbound::{AssistantRefusal, FunctionToolStrict};
@@ -134,6 +138,7 @@ impl FunctionToolEncodingOptions {
 #[derive(Clone)]
 pub struct RequestEncodingOptions {
     stream: Option<bool>,
+    background: bool,
     tools_disabled: bool,
     extra: BTreeMap<String, Value>,
     native_tools: Vec<Value>,
@@ -146,6 +151,7 @@ impl fmt::Debug for RequestEncodingOptions {
         formatter
             .debug_struct("RequestEncodingOptions")
             .field("stream", &self.stream)
+            .field("background", &self.background)
             .field("tools_disabled", &self.tools_disabled)
             .field("extra_field_count", &self.extra.len())
             .field("native_tool_count", &self.native_tools.len())
@@ -177,6 +183,19 @@ impl RequestEncodingOptions {
 
     pub fn stream(&self) -> Option<bool> {
         self.stream
+    }
+
+    /// Encode a provider-native HTTP background request.
+    pub const fn background() -> Self {
+        Self {
+            background: true,
+            stream: Some(false),
+            tools_disabled: false,
+            extra: BTreeMap::new(),
+            native_tools: Vec::new(),
+            function_tools: BTreeMap::new(),
+            media_dialect: ResponsesMediaDialect::native(),
+        }
     }
 
     /// Omit configured tools and reject replay that can load or activate tools.
@@ -214,6 +233,7 @@ impl Default for RequestEncodingOptions {
     fn default() -> Self {
         Self {
             stream: Some(false),
+            background: false,
             tools_disabled: false,
             extra: BTreeMap::new(),
             native_tools: Vec::new(),
@@ -297,6 +317,56 @@ pub fn encode_request_with_content_resolver(
     options: &RequestEncodingOptions,
     resolver: &dyn ResponsesContentAnnotationResolver,
 ) -> Result<Value, Error> {
+    encode_request_body(scope, model, request, options, resolver, &[], None)
+}
+
+/// A provider-validated continuation item inserted before a canonical message (or at the end).
+#[doc(hidden)]
+pub struct ResponsesInputInsertion<'a> {
+    pub before_message: usize,
+    pub item: ResponsesContinuationItem<'a>,
+}
+
+/// Provider-author seam for ordered, non-portable Responses input.
+#[doc(hidden)]
+pub enum ResponsesContinuationItem<'a> {
+    Output(&'a [OutputItem]),
+    ClientVideo(&'a ResponsesClientVideoOutput),
+    RenewPersistentReasoning,
+}
+
+/// Encode canonical messages and verified native continuation entries in a single input array.
+/// The caller owns provider scope, model, and continuation-policy validation.
+#[doc(hidden)]
+pub fn encode_request_with_native_input(
+    scope: &ProviderScope,
+    model: &ModelId,
+    request: &LanguageRequest,
+    options: &RequestEncodingOptions,
+    resolver: &dyn ResponsesContentAnnotationResolver,
+    insertions: &[ResponsesInputInsertion<'_>],
+    maximum_bytes: usize,
+) -> Result<Value, Error> {
+    encode_request_body(
+        scope,
+        model,
+        request,
+        options,
+        resolver,
+        insertions,
+        Some(maximum_bytes.min(MAX_NATIVE_RESPONSES_INPUT_BYTES)),
+    )
+}
+
+fn encode_request_body(
+    scope: &ProviderScope,
+    model: &ModelId,
+    request: &LanguageRequest,
+    options: &RequestEncodingOptions,
+    resolver: &dyn ResponsesContentAnnotationResolver,
+    insertions: &[ResponsesInputInsertion<'_>],
+    maximum_bytes: Option<usize>,
+) -> Result<Value, Error> {
     request.validate().map_err(|source| {
         Error::new(ErrorKind::InvalidInput, "invalid language request").with_source(source)
     })?;
@@ -342,28 +412,13 @@ pub fn encode_request_with_content_resolver(
         }
     }
     validate_target_scope(scope)?;
-    let call_contexts = collect_native_call_contexts(&request.messages, scope)?;
-    let mut input = Vec::new();
-    let mut media = RequestMediaEncoder::new(options.media_dialect);
-    for message in &request.messages {
-        encode_message(
-            message,
-            scope,
-            &mut media,
-            &call_contexts,
-            resolver,
-            &mut input,
-        )?;
-    }
-
     let mut body = Map::new();
     body.insert("model".to_string(), Value::String(model.to_string()));
-    if options.tools_disabled {
-        validate_tools_disabled_input(&input)?;
-    }
-    body.insert("input".to_string(), Value::Array(input));
     if let Some(stream) = options.stream {
         body.insert("stream".to_string(), Value::Bool(stream));
+    }
+    if options.background {
+        body.insert("background".into(), Value::Bool(true));
     }
     insert_optional_u64(
         &mut body,
@@ -421,7 +476,7 @@ pub fn encode_request_with_content_resolver(
         })?;
         if reasoning
             .get("effort")
-            .is_some_and(|native| native.as_str() != Some(effort.as_str()))
+            .is_some_and(|native| !native.is_null() && native.as_str() != Some(effort.as_str()))
         {
             return Err(Error::invalid_input(
                 "OpenAI Responses reasoning.effort conflicts with the unified reasoning effort",
@@ -429,7 +484,106 @@ pub fn encode_request_with_content_resolver(
         }
         reasoning.insert("effort".to_string(), Value::from(effort.as_str()));
     }
+    let budget = maximum_bytes
+        .map(|maximum| {
+            body.insert("input".into(), Value::Array(Vec::new()));
+            Ok::<_, Error>(NativeInputBudget::new(
+                maximum - measure_input_item(&body, maximum)?,
+            ))
+        })
+        .transpose()?;
+    let input = encode_input(
+        scope,
+        request,
+        options.media_dialect,
+        resolver,
+        insertions,
+        budget,
+    )?;
+    if options.tools_disabled {
+        validate_tools_disabled_input(&input)?;
+    }
+    body.insert("input".into(), Value::Array(input));
     Ok(Value::Object(body))
+}
+
+fn encode_input(
+    scope: &ProviderScope,
+    request: &LanguageRequest,
+    dialect: ResponsesMediaDialect,
+    resolver: &dyn ResponsesContentAnnotationResolver,
+    insertions: &[ResponsesInputInsertion<'_>],
+    budget: Option<NativeInputBudget>,
+) -> Result<Vec<Value>, Error> {
+    let call_contexts = collect_native_call_contexts(&request.messages, scope, insertions)?;
+    let mut input = InputItems {
+        values: Vec::new(),
+        budget,
+    };
+    let mut media = RequestMediaEncoder::new(dialect);
+    let mut insertions = insertions.iter().peekable();
+    for (index, message) in request.messages.iter().map(Some).chain([None]).enumerate() {
+        while let Some(insertion) = insertions.next_if(|item| item.before_message == index) {
+            match insertion.item {
+                ResponsesContinuationItem::Output(items) => {
+                    for item in items {
+                        validate_replay_item(item)?;
+                        input.push_native(item)?;
+                    }
+                }
+                ResponsesContinuationItem::ClientVideo(output) => {
+                    let budget = input
+                        .budget
+                        .as_mut()
+                        .expect("native input is always bounded");
+                    input.values.push(budget.encode_video(output)?);
+                }
+                ResponsesContinuationItem::RenewPersistentReasoning => {
+                    let update = json!({"type": "configuration_update", "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}}});
+                    input.push(update)?;
+                }
+            }
+        }
+        if let Some(message) = message {
+            encode_message(
+                message,
+                scope,
+                &mut media,
+                &call_contexts,
+                resolver,
+                &mut input,
+            )?;
+        }
+    }
+    if insertions.next().is_some() {
+        return Err(Error::invalid_input(
+            "OpenAI native Responses input entries are out of order",
+        ));
+    }
+    Ok(input.values)
+}
+
+struct InputItems {
+    values: Vec<Value>,
+    budget: Option<NativeInputBudget>,
+}
+
+impl InputItems {
+    fn push(&mut self, value: Value) -> Result<(), Error> {
+        if let Some(budget) = &mut self.budget {
+            budget.charge(&value)?;
+        }
+        self.values.push(value);
+        Ok(())
+    }
+
+    fn push_native(&mut self, item: &OutputItem) -> Result<(), Error> {
+        if let Some(budget) = &mut self.budget {
+            budget.charge(item)?;
+        }
+        self.values.push(encode_output_item(item)?);
+        Ok(())
+    }
 }
 
 fn encode_tools(
@@ -610,6 +764,7 @@ enum NativeCallKind {
 fn collect_native_call_contexts(
     messages: &[Message],
     scope: &ProviderScope,
+    insertions: &[ResponsesInputInsertion<'_>],
 ) -> Result<BTreeMap<String, NativeCallContext>, Error> {
     let mut contexts = BTreeMap::new();
     for message in messages {
@@ -618,38 +773,50 @@ fn collect_native_call_contexts(
                 continue;
             };
             let item = replayable_item(opaque, scope)?;
-            let context = match item {
-                OutputItem::FunctionCall(call) => Some((
-                    call.call_id,
-                    NativeCallContext {
-                        kind: NativeCallKind::Function,
-                        caller: call
-                            .caller
-                            .map(|caller| serde_json::to_value(caller).unwrap_or(Value::Null)),
-                    },
-                )),
-                OutputItem::CustomToolCall(call) => Some((
-                    call.call_id,
-                    NativeCallContext {
-                        kind: NativeCallKind::Custom,
-                        caller: call
-                            .caller
-                            .map(|caller| serde_json::to_value(caller).unwrap_or(Value::Null)),
-                    },
-                )),
-                _ => None,
-            };
-            if let Some((call_id, context)) = context
-                && contexts.insert(call_id, context).is_some()
-            {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "OpenAI Responses history reused a tool call ID",
-                ));
+            collect_call_context(&mut contexts, &item)?;
+        }
+    }
+    for insertion in insertions {
+        if let ResponsesContinuationItem::Output(items) = insertion.item {
+            for item in items {
+                collect_call_context(&mut contexts, item)?;
             }
         }
     }
     Ok(contexts)
+}
+
+fn collect_call_context(
+    contexts: &mut BTreeMap<String, NativeCallContext>,
+    item: &OutputItem,
+) -> Result<(), Error> {
+    let (call_id, kind, caller) = match item {
+        OutputItem::FunctionCall(call) => (&call.call_id, NativeCallKind::Function, &call.caller),
+        OutputItem::CustomToolCall(call) => (&call.call_id, NativeCallKind::Custom, &call.caller),
+        _ => return Ok(()),
+    };
+    let context = NativeCallContext {
+        kind,
+        caller: caller
+            .as_ref()
+            .map(|caller| serde_json::to_value(caller).unwrap_or(Value::Null)),
+    };
+    if contexts.insert(call_id.clone(), context).is_some() {
+        return Err(Error::invalid_input(
+            "OpenAI Responses history reused a tool call ID",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_output_item(item: &OutputItem) -> Result<Value, Error> {
+    item.to_value().map_err(|source| {
+        Error::new(
+            ErrorKind::Protocol,
+            "failed to replay a native OpenAI Responses item",
+        )
+        .with_source(source)
+    })
 }
 
 fn encode_message(
@@ -658,7 +825,7 @@ fn encode_message(
     media: &mut RequestMediaEncoder,
     call_contexts: &BTreeMap<String, NativeCallContext>,
     resolver: &dyn ResponsesContentAnnotationResolver,
-    input: &mut Vec<Value>,
+    input: &mut InputItems,
 ) -> Result<(), Error> {
     let native_items = message
         .content()
@@ -671,17 +838,11 @@ fn encode_message(
     let suppression = NativeProjectionSuppression::from_message(message, &native_items)?;
 
     for item in native_items {
-        input.push(item.to_value().map_err(|source| {
-            Error::new(
-                ErrorKind::Protocol,
-                "failed to replay a native OpenAI Responses item",
-            )
-            .with_source(source)
-        })?);
+        input.push_native(&item)?;
     }
 
     let message_role = message.role();
-    let mut message_content = Vec::new();
+    let mut message_content = MessageContent::default();
     for (content_index, part) in message.content().iter().enumerate() {
         let node = resolver.resolve_content(part.annotations())?;
         let explicit_cache = node.breakpoint.is_some();
@@ -711,17 +872,22 @@ fn encode_message(
             ));
         }
         if !suppression.message
-            && let Some(mut block) =
-                media.encode(part.content(), node.media.as_ref(), message_role, scope)?
+            && let Some(mut block) = media.encode(
+                part.content(),
+                node.media.as_ref(),
+                message_role,
+                scope,
+                message_content.remaining(input)?,
+            )?
         {
             apply_cache_breakpoint(&mut block, node.breakpoint)?;
-            message_content.push(block);
+            message_content.push(block, input)?;
             continue;
         }
         match part.content() {
             ContentPart::Text { text } if refusal && !suppression.message => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
-                message_content.push(json!({"type": "refusal", "refusal": text}));
+                message_content.push(json!({"type": "refusal", "refusal": text}), input)?;
             }
             ContentPart::Text { text } if !suppression.message => {
                 let mut block = match message_role {
@@ -738,7 +904,7 @@ fn encode_message(
                     }
                 };
                 apply_cache_breakpoint(&mut block, node.breakpoint)?;
-                message_content.push(block);
+                message_content.push(block, input)?;
             }
             ContentPart::Text { .. } if suppression.message => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
@@ -771,7 +937,7 @@ fn encode_message(
             }
             ContentPart::ToolCall(call) => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
-                flush_message_content(input, message_role, &mut message_content)?;
+                message_content.flush(input, message_role)?;
                 input.push(json!({
                     "type": "function_call",
                     "call_id": call.id(),
@@ -780,11 +946,11 @@ fn encode_message(
                         Error::new(ErrorKind::InvalidInput, "failed to encode tool arguments")
                             .with_source(source)
                     })?,
-                }));
+                }))?;
             }
             ContentPart::ToolResult(result) => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
-                input.push(encode_tool_result(result, call_contexts)?);
+                input.push(encode_tool_result(result, call_contexts)?)?;
             }
             ContentPart::ProviderOpaque(_) => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
@@ -799,21 +965,50 @@ fn encode_message(
         }
     }
 
-    flush_message_content(input, message_role, &mut message_content)
+    message_content.flush(input, message_role)
 }
 
-fn flush_message_content(
-    input: &mut Vec<Value>,
-    role: MessageRole,
-    content: &mut Vec<Value>,
-) -> Result<(), Error> {
-    if !content.is_empty() {
-        input.push(json!({
-            "role": encode_role(role)?,
-            "content": std::mem::take(content),
-        }));
+#[derive(Default)]
+struct MessageContent {
+    blocks: Vec<Value>,
+    bytes: usize,
+}
+
+impl MessageContent {
+    fn remaining(&self, input: &InputItems) -> Result<Option<usize>, Error> {
+        input
+            .budget
+            .as_ref()
+            .map(|budget| {
+                Ok(budget
+                    .next_limit()?
+                    .saturating_sub(self.bytes + usize::from(!self.blocks.is_empty())))
+            })
+            .transpose()
     }
-    Ok(())
+
+    fn push(&mut self, block: Value, input: &InputItems) -> Result<(), Error> {
+        if let Some(remaining) = self.remaining(input)? {
+            self.bytes +=
+                measure_input_item(&block, remaining)? + usize::from(!self.blocks.is_empty());
+        }
+        self.blocks.push(block);
+        Ok(())
+    }
+
+    fn flush(&mut self, input: &mut InputItems, role: MessageRole) -> Result<(), Error> {
+        if !self.blocks.is_empty() {
+            input.push(Value::Object(Map::from_iter([
+                ("role".to_string(), Value::from(encode_role(role)?)),
+                (
+                    "content".to_string(),
+                    Value::Array(std::mem::take(&mut self.blocks)),
+                ),
+            ])))?;
+            self.bytes = 0;
+        }
+        Ok(())
+    }
 }
 
 fn replayable_item(
@@ -833,13 +1028,15 @@ fn replayable_item(
             "OpenAI Responses history contained a native item that cannot be replayed",
         ));
     }
-    serde_json::from_value::<OutputItem>(opaque.data().clone()).map_err(|source| {
+    let item = serde_json::from_value::<OutputItem>(opaque.data().clone()).map_err(|source| {
         Error::new(
             ErrorKind::Protocol,
             "stored OpenAI Responses history item is malformed",
         )
         .with_source(source)
-    })
+    })?;
+    validate_replay_item(&item)?;
+    Ok(item)
 }
 
 fn validate_target_scope(scope: &ProviderScope) -> Result<(), Error> {
