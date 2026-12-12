@@ -671,6 +671,7 @@ fn encode_assistant_message(
     steps: &mut Vec<Value>,
 ) -> Result<(), Error> {
     let mut suppressed = BTreeSet::new();
+    let mut mcp_servers = BTreeMap::new();
     for (opaque_index, part) in message.content().iter().enumerate() {
         let ContentPart::ProviderOpaque(opaque) = part.content() else {
             continue;
@@ -720,6 +721,15 @@ fn encode_assistant_message(
                     suppressed.insert(index);
                 }
             }
+            "mcp_server_tool_call" => {
+                let step = opaque.data();
+                if let Some(id) = step["id"].as_str().filter(|id| !id.is_empty())
+                    && let Some(server_name) =
+                        step["server_name"].as_str().filter(|name| !name.is_empty())
+                {
+                    mcp_servers.entry(id).or_insert(server_name);
+                }
+            }
             _ => {}
         }
     }
@@ -760,7 +770,17 @@ fn encode_assistant_message(
                     pending_model_output.push(opaque.data().clone());
                 } else {
                     flush_model_output(&mut pending_model_output, steps);
-                    steps.push(opaque.data().clone());
+                    let mut step = opaque.data().clone();
+                    if step["type"] == "mcp_server_tool_result"
+                        && step
+                            .get("server_name")
+                            .is_none_or(|name| name.is_null() || name.as_str() == Some(""))
+                        && let Some(call_id) = step["call_id"].as_str()
+                        && let Some(&server_name) = mcp_servers.get(call_id)
+                    {
+                        step["server_name"] = Value::String(server_name.to_owned());
+                    }
+                    steps.push(step);
                 }
             }
             _ => {

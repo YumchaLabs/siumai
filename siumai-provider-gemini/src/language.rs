@@ -1173,6 +1173,154 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffered_interaction_replays_native_steps_and_local_result() {
+        assert_mixed_tool_history_replay(false).await;
+    }
+
+    #[tokio::test]
+    async fn streamed_interaction_replays_native_steps_and_local_result() {
+        assert_mixed_tool_history_replay(true).await;
+    }
+
+    async fn assert_mixed_tool_history_replay(stream: bool) {
+        use crate::GeminiInteractionsControls;
+        use serde_json::json;
+        use siumai_core::{ToolOutcome, ToolResult};
+
+        let server = MockServer::start().await;
+        let model = provider(server.uri()).language(GEMINI_3_8_FLASH).unwrap();
+        let controls = GeminiInteractionsControls::new().with_hosted_tools(vec![
+            GeminiInteractionsHostedTool::GoogleSearch {
+                search_types: Vec::new(),
+            },
+        ]);
+        let options = CallOptions::default()
+            .with_provider_options_for(&model, &controls)
+            .unwrap();
+        let user = Message::user("Find a museum");
+        let user_input =
+            json!({"type":"user_input", "content":[{"type":"text", "text":"Find a museum"}]});
+        let function = ToolSpec::new("lookup", None, json!({"type":"object"})).unwrap();
+        let native_call = json!({"type":"google_search_call", "id":"search-1", "signature":"search-signature",
+            "search_type":"web_search", "arguments":{"queries":["museum"]}});
+        let native_result = json!({"type":"google_search_result", "call_id":"search-1",
+            "result":[{"url":"https://example.com/museum", "title":"Museum"}]});
+        let function_call = json!({"type":"function_call", "id":"local-1", "name":"lookup", "arguments":{"name":"museum"}});
+        let interaction = json!({"status":"requires_action", "steps":[native_call, native_result, function_call]});
+        let (accept, reply) = if stream {
+            let frames = [
+                json!({"event_type":"step.start", "index":0,
+                    "step":{"type":"google_search_call", "id":"search-1", "signature":"initial-signature"}}),
+                json!({"event_type":"step.delta", "index":0, "delta":native_call}),
+                json!({"event_type":"step.stop", "index":0}),
+                json!({"event_type":"step.start", "index":1, "step":native_result}),
+                json!({"event_type":"step.stop", "index":1}),
+                json!({"event_type":"step.start", "index":2, "step":function_call}),
+                json!({"event_type":"step.stop", "index":2}),
+                json!({"event_type":"interaction.completed", "interaction":interaction}),
+            ];
+            (
+                "text/event-stream",
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_bytes(
+                        frames
+                            .into_iter()
+                            .map(|frame| format!("data: {frame}\n\n"))
+                            .collect::<String>(),
+                    ),
+            )
+        } else {
+            (
+                "application/json",
+                ResponseTemplate::new(200).set_body_json(interaction),
+            )
+        };
+        let first_turn = Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("accept", accept))
+            .and(body_partial_json(
+                json!({"input":[user_input], "store":false}),
+            ))
+            .respond_with(reply)
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let request = LanguageRequest::new(vec![user.clone()]).with_tools([function.clone()]);
+        let response = if stream {
+            let events = model
+                .stream(request, options.clone())
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            let mut terminals = events.into_iter().filter_map(|event| match event {
+                LanguageStreamEvent::Terminal(terminal) => Some(terminal),
+                _ => None,
+            });
+            let terminal = terminals.next();
+            let Some(StreamTerminal::Completed { response }) = terminal else {
+                panic!("expected one completed Gemini stream, got {terminal:?}");
+            };
+            assert!(terminals.next().is_none());
+            *response
+        } else {
+            model.generate(request, options.clone()).await.unwrap()
+        };
+        drop(first_turn);
+
+        let calls: Vec<_> = response
+            .content()
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        let [call] = calls.as_slice() else {
+            panic!("expected only the caller-executed function call");
+        };
+        let history = response.project_assistant_history().into_message().unwrap();
+        let value = json!({"hours":"9-5"});
+        let result = Message::tool_result(ToolResult {
+            call_id: call.id().to_owned(),
+            name: call.name().to_owned(),
+            outcome: ToolOutcome::Success {
+                value: value.clone(),
+            },
+        });
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(header("accept", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status":"completed", "steps":[{"type":"model_output", "content":[{"type":"text", "text":"Museum hours: 9-5"}]}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let response = model
+            .generate(
+                LanguageRequest::new(vec![user, history, result]).with_tools([function]),
+                options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("Museum hours: 9-5"));
+        let requests = server.received_requests().await.unwrap();
+        let [_, follow_up] = requests.as_slice() else {
+            panic!("expected two Interactions requests");
+        };
+        let body: Value = serde_json::from_slice(&follow_up.body).unwrap();
+        assert_eq!(
+            body["input"],
+            json!([user_input, native_call, native_result, function_call,
+                {"type":"function_result", "call_id":"local-1", "name":"lookup", "result":value, "is_error":false}
+            ])
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn generate_and_stream_project_google_search_and_maps_citations() {
         use serde_json::json;
 
