@@ -878,7 +878,8 @@ impl OpenStep {
                         "Gemini provider-native step exceeded the stream limit",
                     ));
                 }
-                merge_delta_value(raw, delta, 0)?;
+                let replace_step_metadata = is_builtin_tool_step(raw);
+                merge_delta_value(raw, delta, 0, replace_step_metadata)?;
                 Ok(Vec::new())
             }
             _ => Err(Error::protocol_violation(
@@ -1206,7 +1207,7 @@ fn merge_model_output_delta(content: &mut Vec<Value>, delta: Value) -> Result<()
     if let Some(last) = content.last_mut()
         && last.get("type").and_then(Value::as_str) == Some(kind.as_str())
     {
-        return merge_delta_value(last, delta, 0);
+        return merge_delta_value(last, delta, 0, false);
     }
     if content.len() >= MAX_STREAM_CONTENT_PARTS {
         return Err(Error::new(
@@ -1218,7 +1219,32 @@ fn merge_model_output_delta(content: &mut Vec<Value>, delta: Value) -> Result<()
     Ok(())
 }
 
-fn merge_delta_value(target: &mut Value, delta: Value, depth: usize) -> Result<(), Error> {
+fn is_builtin_tool_step(step: &Value) -> bool {
+    matches!(
+        step.get("type").and_then(Value::as_str),
+        Some(
+            "google_search_call"
+                | "google_search_result"
+                | "code_execution_call"
+                | "code_execution_result"
+                | "url_context_call"
+                | "url_context_result"
+                | "file_search_call"
+                | "file_search_result"
+                | "google_maps_call"
+                | "google_maps_result"
+                | "mcp_server_tool_call"
+                | "mcp_server_tool_result"
+        )
+    )
+}
+
+fn merge_delta_value(
+    target: &mut Value,
+    delta: Value,
+    depth: usize,
+    replace_step_metadata: bool,
+) -> Result<(), Error> {
     if depth > 16 {
         return Err(Error::new(
             ErrorKind::ResponseLimit,
@@ -1237,18 +1263,55 @@ fn merge_delta_value(target: &mut Value, delta: Value, depth: usize) -> Result<(
                     target.entry(key).or_insert(value);
                     continue;
                 }
-                match target.get_mut(&key) {
-                    Some(existing)
-                        if matches!(
-                            key.as_str(),
-                            "id" | "call_id" | "name" | "mime_type" | "uri"
-                        ) && existing != &value =>
-                    {
-                        return Err(Error::protocol_violation(
-                            "Gemini provider-native delta changed a stable identity field",
-                        ));
+                if matches!(
+                    key.as_str(),
+                    "id" | "call_id" | "name" | "mime_type" | "uri"
+                ) {
+                    if replace_step_metadata && let Value::String(text) = &value {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        match target.get(&key) {
+                            Some(Value::String(existing)) if existing.is_empty() => {
+                                target.insert(key, value);
+                                continue;
+                            }
+                            None => {
+                                target.insert(key, value);
+                                continue;
+                            }
+                            Some(existing) if existing == &value => continue,
+                            Some(_) => {
+                                return Err(Error::protocol_violation(
+                                    "Gemini provider-native delta changed a stable identity field",
+                                ));
+                            }
+                        }
                     }
-                    Some(existing) => merge_delta_value(existing, value, depth + 1)?,
+                    match target.get(&key) {
+                        Some(existing) if existing != &value => {
+                            return Err(Error::protocol_violation(
+                                "Gemini provider-native delta changed a stable identity field",
+                            ));
+                        }
+                        Some(_) => continue,
+                        None => {
+                            target.insert(key, value);
+                            continue;
+                        }
+                    }
+                }
+                if replace_step_metadata
+                    && !matches!(key.as_str(), "arguments" | "result" | "content")
+                    && let Value::String(text) = &value
+                {
+                    if !text.is_empty() {
+                        target.insert(key, value);
+                    }
+                    continue;
+                }
+                match target.get_mut(&key) {
+                    Some(existing) => merge_delta_value(existing, value, depth + 1, false)?,
                     None => {
                         target.insert(key, value);
                     }
@@ -1655,6 +1718,197 @@ mod tests {
             )
         }));
         assert!(matches!(decoder.finish(), Ok(events) if events.is_empty()));
+    }
+
+    #[test]
+    fn streamed_builtin_steps_replace_metadata_and_keep_payload_deltas() {
+        let cases = [
+            (
+                json!({"type":"google_search_call", "id":"", "signature":"initial-signature",
+                    "search_type":"web_search", "arguments":{"queries":["first"]}}),
+                json!({"type":"google_search_call", "id":"search-1", "signature":"search-signature",
+                    "search_type":"image_search", "arguments":{"queries":["second"]}}),
+                json!({"type":"google_search_call", "id":"", "signature":"", "search_type":""}),
+                json!({"type":"google_search_call", "id":"search-1", "signature":"search-signature",
+                    "search_type":"image_search", "arguments":{"queries":["first", "second"]}}),
+            ),
+            (
+                json!({"type":"mcp_server_tool_result", "call_id":"", "server_name":"pending-server",
+                    "signature":"initial-signature", "is_error":false, "result":[]}),
+                json!({"type":"mcp_server_tool_result", "call_id":"mcp-1", "server_name":"tickets",
+                    "signature":"result-signature", "is_error":true, "result":[{"type":"text", "text":"not found"}]}),
+                json!({"type":"mcp_server_tool_result", "call_id":"", "server_name":"", "signature":""}),
+                json!({"type":"mcp_server_tool_result", "call_id":"mcp-1", "server_name":"tickets",
+                    "signature":"result-signature", "is_error":true, "result":[{"type":"text", "text":"not found"}]}),
+            ),
+            (
+                json!({"type":"code_execution_result", "call_id":"code-1", "status":"running", "result":"4"}),
+                json!({"type":"code_execution_result", "status":"completed", "result":"2\n"}),
+                json!({"type":"code_execution_result", "status":""}),
+                json!({"type":"code_execution_result", "call_id":"code-1", "status":"completed", "result":"42\n"}),
+            ),
+        ];
+        let steps: Vec<_> = cases.iter().map(|(_, _, _, expected)| expected).collect();
+        for include_terminal_steps in [false, true] {
+            let mut decoder = decoder();
+            for (index, (start, update, empty, expected)) in cases.iter().enumerate() {
+                for frame in [
+                    json!({"event_type":"step.start", "index":index, "step":start}),
+                    json!({"event_type":"step.delta", "index":index, "delta":update}),
+                    json!({"event_type":"step.delta", "index":index, "delta":empty}),
+                ] {
+                    assert!(decoder.decode(&frame.to_string()).unwrap().is_empty());
+                }
+                let events = decoder
+                    .decode(&json!({"event_type":"step.stop", "index":index}).to_string())
+                    .unwrap();
+                let [LanguageStreamEvent::ProviderOpaque(item)] = events.as_slice() else {
+                    panic!("expected one provider-native step at step.stop");
+                };
+                assert_eq!(item.data(), expected);
+            }
+            let mut interaction = json!({"status":"completed"});
+            if include_terminal_steps {
+                interaction["steps"] = json!(steps);
+            }
+            let events = decoder
+                .decode(
+                    &json!({"event_type":"interaction.completed", "interaction":interaction})
+                        .to_string(),
+                )
+                .unwrap();
+            let [StreamTerminal::Completed { response }] = events
+                .iter()
+                .filter_map(LanguageStreamEvent::terminal)
+                .collect::<Vec<_>>()
+                .as_slice()
+            else {
+                panic!("expected one completed interaction");
+            };
+            let replayed: Vec<_> = replay_content(response)
+                .into_iter()
+                .map(OpaqueProviderItem::data)
+                .collect();
+            assert_eq!(replayed, steps);
+            assert!(decoder.finish().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn streamed_builtin_step_still_rejects_conflicting_non_empty_identity_field() {
+        let mut decoder = decoder();
+        assert!(
+            decoder
+                .decode(
+                    &json!({
+                        "event_type": "step.start",
+                        "index": 0,
+                        "step": {
+                            "type": "mcp_server_tool_result",
+                            "call_id": "mcp-1",
+                            "server_name": "tickets"
+                        }
+                    })
+                    .to_string()
+                )
+                .unwrap()
+                .is_empty()
+        );
+        let error = decoder
+            .decode(
+                &json!({
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {
+                        "type": "mcp_server_tool_result",
+                        "call_id": "mcp-2"
+                    }
+                })
+                .to_string(),
+            )
+            .expect_err("conflicting non-empty call_id must fail");
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+    }
+
+    #[test]
+    fn builtin_tools_and_local_function_round_trip_in_native_step_order() {
+        use super::super::{InteractionLanguageConfig, encode_language_request};
+        use siumai_core::LanguageRequest;
+
+        let native_steps = [
+            json!({"type":"google_search_call", "id":"search-1", "signature":"search-signature",
+                "search_type":"web_search", "arguments":{"queries":["museum"]}}),
+            json!({"type":"google_search_result", "call_id":"search-1", "signature":"search-result-signature",
+                "result":[{"url":"https://example.com/museum", "title":"Museum"}]}),
+            json!({"type":"function_call", "id":"local-1", "name":"lookup", "arguments":{"name":"museum"}}),
+            json!({"type":"code_execution_call", "id":"code-1", "arguments":{"code":"print(42)"}}),
+            json!({"type":"code_execution_result", "call_id":"code-1", "result":"42\n"}),
+            json!({"type":"url_context_call", "id":"url-1", "arguments":{"urls":["https://example.com/museum"]}}),
+            json!({"type":"url_context_result", "call_id":"url-1", "result":[{"url":"https://example.com/museum", "status":"success"}]}),
+            json!({"type":"file_search_call", "id":"file-1", "arguments":{"queries":["museum"]}}),
+            json!({"type":"file_search_result", "call_id":"file-1", "result":[{"file":"guide.pdf"}]}),
+            json!({"type":"google_maps_call", "id":"maps-1", "arguments":{"queries":["museum"]}}),
+            json!({"type":"google_maps_result", "call_id":"maps-1", "result":[{"places":[{"name":"Museum"}]}]}),
+            json!({"type":"mcp_server_tool_call", "id":"mcp-1", "server_name":"tickets", "name":"lookup_ticket",
+                "signature":"mcp-signature", "arguments":{"ticket_id":"ticket-1"}}),
+        ];
+        for (call_id, server_name, expected_server) in [
+            ("mcp-1", None, Some("tickets")),
+            ("mcp-1", Some(""), Some("tickets")),
+            ("mcp-1", Some("reported-server"), Some("reported-server")),
+            ("unmatched", None, None),
+        ] {
+            let mut mcp_result = json!({"type":"mcp_server_tool_result", "call_id":call_id, "name":"lookup_ticket",
+                "signature":"mcp-result-signature", "is_error":true, "result":{"error":"not found"}});
+            if let Some(server_name) = server_name {
+                mcp_result["server_name"] = json!(server_name);
+            }
+            let mut decoder = decoder();
+            let mut events = Vec::new();
+            for (index, step) in native_steps.iter().chain([&mcp_result]).enumerate() {
+                for frame in [
+                    json!({"event_type":"step.start", "index":index, "step":step}),
+                    json!({"event_type":"step.stop", "index":index}),
+                ] {
+                    events.extend(decoder.decode(&frame.to_string()).unwrap());
+                }
+            }
+            let calls: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    LanguageStreamEvent::ToolCall(call) => Some(call),
+                    _ => None,
+                })
+                .collect();
+            let [call] = calls.as_slice() else {
+                panic!("expected only the caller-executed function call");
+            };
+            assert_eq!(call.id(), "local-1");
+            assert_eq!(call.owner(), &ExecutionOwner::Local);
+
+            let events = decoder.decode(r#"{"event_type":"interaction.completed","interaction":{"status":"requires_action"}}"#).unwrap();
+            let response = events
+                .iter()
+                .find_map(LanguageStreamEvent::terminal)
+                .unwrap();
+            let StreamTerminal::Completed { response } = response else {
+                panic!("expected a completed interaction requiring a local result");
+            };
+            let history = response.project_assistant_history().into_message().unwrap();
+            let replay = encode_language_request(
+                &LanguageRequest::new(vec![history]),
+                &decoder.requested_model,
+                &decoder.scope,
+                &InteractionLanguageConfig::default(),
+                false,
+            )
+            .unwrap();
+            if let Some(expected_server) = expected_server {
+                mcp_result["server_name"] = json!(expected_server);
+            }
+            let expected: Vec<_> = native_steps.iter().chain([&mcp_result]).collect();
+            assert_eq!(replay["input"], json!(expected));
+        }
     }
 
     #[test]
