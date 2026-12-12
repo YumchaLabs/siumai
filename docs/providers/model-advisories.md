@@ -1,8 +1,7 @@
 # Model advisory refresh
 
-This snapshot records the model hints and lifecycle evidence shipped in the 2026-12-07 provider
-refresh. The [support policy](support-policy.md) records the separate dates for protocol and
-resource claims.
+This snapshot records model hints and dated lifecycle evidence. The
+[support policy](support-policy.md) records the separate dates for protocol and resource claims.
 
 Model identifiers remain open. Catalog entries are advisory and describe basic operations in the
 listed scope. Retired, private, and unknown future IDs remain constructible locally when they
@@ -13,7 +12,7 @@ them. Model hints carry no guarantee of account access, regional availability, o
 
 | Provider and scope | Model IDs and advisory coverage | Official evidence |
 |---|---|---|
-| OpenAI language | Responses and Chat Completions catalog rows cover basic generation and streaming for `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.5`, `gpt-5.6-sol`, `gpt-5.6-terra`, and `gpt-5.6-luna`. `gpt-5.5-pro` has a Responses generation row. `gpt-5.6` retains its 2026-08-04 rolling-alias evidence. | [Models](https://developers.openai.com/api/docs/models), [GPT guide](https://developers.openai.com/api/docs/guides/latest-model) |
+| OpenAI language | Responses and Chat Completions catalog rows cover generation and streaming for `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.5`, `gpt-5.6-sol`, `gpt-5.6-terra`, and `gpt-5.6-luna`. `gpt-5.5-pro` has a Responses generation row. `gpt-5.6` retains its 2026-08-04 rolling-alias evidence. | [Models](https://developers.openai.com/api/docs/models), [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) (2026-12-12) |
 | OpenAI image generation | `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst-2026-09-08`, and `gpt-image-2.5-flare-2026-09-08` have active generation rows. | [Images API](https://developers.openai.com/api/reference/resources/images/methods/generate) |
 | OpenAI embeddings and audio | `text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002`, and the final-result transcription ID `gpt-transcribe` have refreshed active rows. `gpt-audio-1.5`, `gpt-realtime-2.1`, `gpt-realtime-2.1-mini`, `gpt-live-1.1`, and `gpt-live-transcribe` are audio and session migration hints. | [Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create), [Transcriptions API](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create), [Models](https://developers.openai.com/api/docs/models), [Deprecations](https://developers.openai.com/api/docs/deprecations) |
 | Anthropic Messages | `current_models()` returns `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2`, and `claude-haiku-5-5`. The refresh also covers `claude-fable-5-1`, `claude-fable-5`, `claude-mythos-5-2`, `claude-mythos-5-1`, `claude-mythos-5`, `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-4-6`, and `claude-haiku-4-5-20251001`. `claude-haiku-4-5` retains its 2026-08-06 rolling-alias evidence. | [Models overview](https://platform.claude.com/docs/en/models/overview), [Haiku 4.5](https://platform.claude.com/docs/en/models/haiku-4-5) |
@@ -36,10 +35,10 @@ them. Model hints carry no guarantee of account access, regional availability, o
 ## OpenAI shutdown advice
 
 `model_shutdown_advisory` records the exact IDs, shutdown dates, and migration candidates below.
-In the model catalog, the image IDs with shutdown dates through 2026-12-07 are `retired`. The
-catalog marks the listed IDs with later shutdown dates `deprecated` where it has a row for the
-ID. The helper also covers audio and Realtime IDs outside those rows. Legacy speech moves to
-Realtime, and GPT-5 Pro and o3-pro move to Responses with `reasoning.mode` set to `pro`.
+The 2026-12-12 catalog marks listed IDs with elapsed shutdown dates `retired`, including the
+GPT-5 and o3 models shut down on 2026-12-11. Rows with upcoming shutdown dates are `deprecated`.
+The helper also covers audio and Realtime IDs outside those rows. Legacy speech moves to Realtime,
+and GPT-5 Pro and o3-pro move to Responses with `reasoning.mode` set to `pro`.
 [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations)
 
 | Exact IDs | Shutdown | Replacement hints |

@@ -24,6 +24,7 @@ mod realtime;
 mod realtime_resource;
 /// Provider-owned lifecycle clients and their native request and response types.
 pub mod resources;
+mod responses_content;
 mod responses_native;
 mod responses_resource;
 #[cfg(feature = "openai-responses-websocket")]
@@ -57,8 +58,8 @@ pub use annotations::OpenAiContentOptions;
 pub use catalog::{
     GPT_5_1, GPT_5_2, GPT_5_2_PRO, GPT_5_4, GPT_5_4_MINI, GPT_5_4_NANO, GPT_5_4_PRO, GPT_5_5,
     GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL, GPT_6_1_TERRA,
-    GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL, GPT_AUDIO_1_5, GPT_LIVE_1_1,
-    GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI, OpenAiModelClass,
+    GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_3_ASTRA, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL, GPT_AUDIO_1_5,
+    GPT_LIVE_1_1, GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI, OpenAiModelClass,
     OpenAiModelShutdown, classify_model, model_shutdown_advisory,
 };
 pub use credential::{OpenAiCredential, OpenAiCredentialError};
@@ -83,7 +84,7 @@ pub use options::{
     OpenAiReasoningEffort, OpenAiReasoningMode, OpenAiReasoningSummary, OpenAiResponseInclude,
     OpenAiResponsesOptions, OpenAiServiceTier, OpenAiTextVerbosity, OpenAiTruncation,
 };
-pub use profile::OpenAiProfile;
+pub use profile::{OpenAiLanguageCapabilities, OpenAiProfile};
 pub use provider::{OpenAiConfigError, OpenAiProvider, OpenAiProviderBuilder};
 #[cfg(feature = "openai-realtime")]
 pub use realtime::{
@@ -102,6 +103,10 @@ pub use realtime::{
 #[cfg(feature = "openai-realtime")]
 pub use realtime_resource::OpenAiRealtimeResource;
 pub use resources::*;
+pub use responses_content::{
+    OpenAiAudioInputFormat, OpenAiAudioInputOptions, OpenAiFileReference,
+    OpenAiResponsesContentOptions, OpenAiResponsesMediaIntent,
+};
 pub use responses_native::{
     OpenAiResponsesResponse, OpenAiResponsesStream, OpenAiResponsesStreamFrame,
 };
@@ -170,16 +175,17 @@ pub mod responses {
         OpenAiWebSearchPreviewVersion, OpenAiWebSearchReturnTokenBudget, OpenAiWebSearchTool,
     };
     pub use crate::configured::{
-        OpenAiBackgroundResponse, OpenAiDeletedResponse, OpenAiFunctionToolOptions,
-        OpenAiReasoning, OpenAiReasoningContext, OpenAiReasoningEffort, OpenAiReasoningMode,
-        OpenAiReasoningSummary, OpenAiResponseInclude, OpenAiResponsesCompactRequest,
-        OpenAiResponsesCompaction, OpenAiResponsesInputItemsOptions,
+        OpenAiAudioInputFormat, OpenAiAudioInputOptions, OpenAiBackgroundResponse,
+        OpenAiDeletedResponse, OpenAiFileReference, OpenAiFunctionToolOptions, OpenAiReasoning,
+        OpenAiReasoningContext, OpenAiReasoningEffort, OpenAiReasoningMode, OpenAiReasoningSummary,
+        OpenAiResponseInclude, OpenAiResponsesCompactRequest, OpenAiResponsesCompaction,
+        OpenAiResponsesContentOptions, OpenAiResponsesInputItemsOptions,
         OpenAiResponsesInputItemsOrder, OpenAiResponsesInputItemsPage,
         OpenAiResponsesInputTokenCount, OpenAiResponsesInputTokenCountRequest,
-        OpenAiResponsesModel, OpenAiResponsesOptions, OpenAiResponsesResource,
-        OpenAiResponsesResponse, OpenAiResponsesRetrieveOptions, OpenAiResponsesStream,
-        OpenAiResponsesStreamFrame, OpenAiServiceTier, OpenAiTextVerbosity, OpenAiToolCaller,
-        OpenAiTruncation,
+        OpenAiResponsesMediaIntent, OpenAiResponsesModel, OpenAiResponsesOptions,
+        OpenAiResponsesResource, OpenAiResponsesResponse, OpenAiResponsesRetrieveOptions,
+        OpenAiResponsesStream, OpenAiResponsesStreamFrame, OpenAiServiceTier, OpenAiTextVerbosity,
+        OpenAiToolCaller, OpenAiTruncation,
     };
     pub use siumai_protocol_openai::responses::{
         AnnotationWire, CustomToolCallItemWire, FunctionCallItemWire, IncompleteDetailsWire,

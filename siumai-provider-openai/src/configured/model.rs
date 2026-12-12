@@ -15,7 +15,7 @@ use siumai_protocol_openai::chat_completions::{
     encode_request_with_options_and_resolver as encode_chat_request_with_options,
 };
 use siumai_protocol_openai::responses::{
-    RequestEncodingOptions, encode_request_with_options_and_resolver as encode_request_with_options,
+    RequestEncodingOptions, ResponsesMediaDialect, encode_request_with_content_resolver,
 };
 
 use super::annotations::OpenAiAnnotationResolver;
@@ -26,8 +26,9 @@ use super::language_execution::{
 };
 use super::mode::OpenAiApiMode;
 use super::options::OpenAiResponseInclude;
-use super::profile::PLATFORM_ID;
+use super::profile::{OpenAiLanguageCapabilities, PLATFORM_ID};
 use super::provider::{OpenAiMergedOptions, OpenAiRuntime};
+use super::responses_content::OpenAiResponsesAnnotationResolver;
 use super::responses_native::{OpenAiResponsesResponse, OpenAiResponsesStream};
 use super::responses_resource::OpenAiBackgroundResponse;
 #[cfg(feature = "openai-responses-websocket")]
@@ -119,22 +120,32 @@ impl OpenAiResponsesModel {
         mode: OpenAiResponsesBodyMode,
         merged: OpenAiMergedOptions,
     ) -> Result<Value, Error> {
-        let resolver = OpenAiAnnotationResolver;
+        let audio_input = self
+            .runtime
+            .profile
+            .language_capabilities(OpenAiApiMode::Responses, self.model_id().as_str())
+            .is_some_and(|capabilities| capabilities.input_audio);
         let mut encoding = match mode {
             OpenAiResponsesBodyMode::Http { stream, .. } => RequestEncodingOptions::new(stream),
             #[cfg(feature = "openai-responses-websocket")]
             OpenAiResponsesBodyMode::WebSocket { .. } => RequestEncodingOptions::websocket(),
         }
         .with_extra(merged.wire)
-        .with_tools_disabled(merged.tools_disabled);
+        .with_tools_disabled(merged.tools_disabled)
+        .with_media_dialect(ResponsesMediaDialect::native().with_audio_input(audio_input));
         for tool in merged.native_tools {
             encoding = encoding.with_native_tool(tool);
         }
         for (name, options) in merged.function_tools {
             encoding = encoding.with_function_tool_options(name, options);
         }
-        let mut body =
-            encode_request_with_options(scope, self.model_id(), request, &encoding, &resolver)?;
+        let mut body = encode_request_with_content_resolver(
+            scope,
+            self.model_id(),
+            request,
+            &encoding,
+            &OpenAiResponsesAnnotationResolver,
+        )?;
         let object = body.as_object_mut().ok_or_else(|| {
             Error::new(
                 ErrorKind::Protocol,
@@ -542,7 +553,61 @@ fn prepare_request(
         request.tool_choice = None;
     }
     validate_official_request(model, mode, &request, &merged)?;
+    if let Some(capabilities) = runtime
+        .profile
+        .language_capabilities(mode, model.model_id().as_str())
+    {
+        validate_model_controls(capabilities, mode, &request, &merged)?;
+    }
     Ok((normalize_request(mode, request)?, merged))
+}
+
+fn validate_model_controls(
+    capabilities: OpenAiLanguageCapabilities,
+    mode: OpenAiApiMode,
+    request: &LanguageRequest,
+    options: &OpenAiMergedOptions,
+) -> Result<(), Error> {
+    let reasoning = options.wire.get("reasoning");
+    let portable_effort = request.generation.reasoning.map(|value| value.as_str());
+    let effort = match mode {
+        OpenAiApiMode::Responses => reasoning
+            .and_then(|value| value.get("effort"))
+            .and_then(Value::as_str)
+            .or(portable_effort),
+        OpenAiApiMode::ChatCompletions => options
+            .wire
+            .get("reasoning_effort")
+            .map_or(portable_effort, Value::as_str),
+    };
+    if effort.is_some_and(|effort| {
+        !capabilities
+            .reasoning_efforts
+            .iter()
+            .any(|value| value.as_wire() == effort)
+    }) {
+        return Err(Error::unsupported(
+            "the selected OpenAI model supports low, medium, high, xhigh, and max reasoning effort",
+        ));
+    }
+    if !capabilities.pro
+        && reasoning
+            .and_then(|value| value.get("mode"))
+            .and_then(Value::as_str)
+            == Some("pro")
+    {
+        return Err(Error::unsupported(
+            "the selected OpenAI model does not support Pro reasoning",
+        ));
+    }
+    if !capabilities.ultrafast
+        && options.wire.get("service_tier").and_then(Value::as_str) == Some("ultrafast")
+    {
+        return Err(Error::unsupported(
+            "the selected OpenAI model does not support Ultrafast mode",
+        ));
+    }
+    Ok(())
 }
 
 fn is_official_model(model: &impl Model) -> bool {
@@ -664,6 +729,8 @@ fn option_error(mode: OpenAiApiMode, source: ProviderOptionError) -> Error {
 
 #[cfg(test)]
 mod tests {
+    mod astra;
+
     use std::sync::Mutex;
 
     use futures_util::StreamExt;

@@ -5,7 +5,9 @@
 //! portable projection so stateless reasoning and programmatic tool calling can
 //! be replayed without identity loss.
 
+mod content;
 mod inbound;
+mod media;
 mod outbound;
 mod request;
 mod response;
@@ -14,15 +16,20 @@ mod stream;
 mod wire;
 
 pub use crate::inbound::{AssistantRefusal, FunctionToolStrict, MAX_INBOUND_REQUEST_BYTES};
+pub use content::{
+    ResponsesAudioFormat, ResponsesCacheBreakpoint, ResponsesContentAnnotationResolver,
+    ResponsesContentNodeOptions, ResponsesFileReference, ResponsesMediaIntent,
+};
 pub use inbound::{DecodedResponsesRequest, decode_responses_request};
+pub use media::ResponsesMediaDialect;
 pub use outbound::encode_responses_response;
 pub use sse::ResponsesSseEncoder;
 
 #[doc(hidden)]
 pub use request::validate_tools_disabled_input;
 pub use request::{
-    FunctionToolCaller, FunctionToolEncodingOptions, RequestEncodingOptions, ResponsesMediaDialect,
-    TEXT_VERBOSITY_OPTION, encode_request, encode_request_with_options,
+    FunctionToolCaller, FunctionToolEncodingOptions, RequestEncodingOptions, TEXT_VERBOSITY_OPTION,
+    encode_request, encode_request_with_content_resolver, encode_request_with_options,
     encode_request_with_options_and_resolver, is_protected_option_field,
 };
 pub use response::{DecodedResponse, decode_response, decode_response_resource};

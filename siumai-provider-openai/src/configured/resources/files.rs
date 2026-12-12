@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use http::Method;
 use http::header::HeaderValue;
-use siumai_core::{CallOptions, Error};
+use siumai_core::{CallOptions, Error, ProviderAnnotationError};
 use siumai_protocol_openai::resources::{
     OpenAiCursorPage, OpenAiFile, OpenAiFileDeleted, OpenAiFileExpiresAfter, OpenAiFilePurpose,
     OpenAiFileUploadPurpose, OpenAiListOrder,
@@ -13,6 +13,7 @@ use siumai_transport::{
 };
 
 use super::super::provider::OpenAiRuntime;
+use super::super::{OpenAiApiMode, OpenAiFileReference};
 use super::common::{
     OpenAiBinaryContent, OpenAiNativeRuntime, invalid_input, target, target_with_query,
     target_with_segments, validate_bounded_text, validate_file_expiration, validate_resource_id,
@@ -174,6 +175,18 @@ impl OpenAiFiles {
         Self {
             runtime: OpenAiNativeRuntime::new(runtime),
         }
+    }
+
+    /// Bind an uploaded file ID locally to this provider's Responses replay scope.
+    /// Configure a replay domain with a caller scope that identifies the OpenAI account or project.
+    pub fn reference(
+        &self,
+        file_id: impl Into<String>,
+    ) -> Result<OpenAiFileReference, ProviderAnnotationError> {
+        OpenAiFileReference::bind(
+            file_id,
+            self.runtime.inner.scope(OpenAiApiMode::Responses).clone(),
+        )
     }
 
     /// Upload a file. Batch inputs require a `.jsonl` filename and are limited to 200 MB.

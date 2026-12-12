@@ -16,6 +16,8 @@ use crate::{PromptCacheAnnotationResolver, PromptCacheNodeOptions};
 
 use super::*;
 
+mod audio;
+
 fn scope() -> ProviderScope {
     ProviderScope::new(ProviderId::new("openai").unwrap())
         .with_platform(PlatformId::new("public-api").unwrap())
@@ -1883,6 +1885,103 @@ fn early_error_and_eof_are_terminal_failures_not_success() {
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     assert!(!eof.terminal_seen());
     assert!(eof.finish().is_err());
+}
+
+#[test]
+fn overload_envelopes_produce_one_sanitized_failed_terminal() {
+    const PRIVATE: &str = "private overload detail";
+    let nested = json!({"type": "service_unavailable_error", "message": PRIVATE});
+    let mut failed = progress_response("failed");
+    failed["error"] = json!({
+        "code": "server_is_overloaded", "type": "service_unavailable_error", "message": PRIVATE,
+    });
+    for (event, code, kind) in [
+        (
+            json!({"type": "error", "code": "server_is_overloaded", "message": PRIVATE}),
+            Some("server_is_overloaded"),
+            None,
+        ),
+        (
+            json!({"type": "error", "error": nested}),
+            None,
+            Some("service_unavailable_error"),
+        ),
+        (
+            json!({"type": "response.failed", "response": failed}),
+            Some("server_is_overloaded"),
+            Some("service_unavailable_error"),
+        ),
+    ] {
+        let mut decoder = ResponsesStreamDecoder::new(scope(), model()).with_response_diagnostics(
+            ResponseDiagnostics::default()
+                .with_status(200)
+                .with_retry_after(Duration::from_secs(3)),
+        );
+        let frame = decoder.decode_native(&event.to_string()).unwrap();
+        let terminals = frame
+            .portable_events()
+            .iter()
+            .filter_map(LanguageStreamEvent::terminal)
+            .collect::<Vec<_>>();
+        let [
+            StreamTerminal::Failed {
+                error,
+                partial: None,
+            },
+        ] = terminals.as_slice()
+        else {
+            panic!("expected one failed terminal");
+        };
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        let diagnostics = error.diagnostics().unwrap();
+        assert_eq!(diagnostics.status(), Some(200));
+        assert_eq!(diagnostics.retry_after(), Some(Duration::from_secs(3)));
+        assert_eq!(diagnostics.provider_code(), code);
+        assert_eq!(diagnostics.provider_type(), kind);
+        assert!(!format!("{frame:?} {error:?} {error}").contains(PRIVATE));
+        assert!(decoder.terminal_seen());
+        assert!(decoder.decode(&event.to_string()).is_err());
+        assert!(decoder.finish().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn outbound_sse_preserves_only_the_documented_overload_code() {
+    for (provider_code, expected) in [
+        (None, "server_error"),
+        (Some("private_code"), "server_error"),
+        (Some("server_is_overloaded"), "server_is_overloaded"),
+    ] {
+        let mut encoder = ResponsesSseEncoder::new().with_model(model());
+        let mut error = Error::new(ErrorKind::Unavailable, "private error detail");
+        if let Some(code) = provider_code {
+            error = error.with_diagnostics(
+                ResponseDiagnostics::default()
+                    .with_provider_code(siumai_core::PublicDiagnosticText::new(code).unwrap()),
+            );
+        }
+        let frames = encoder
+            .encode(&LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                error,
+                partial: None,
+            }))
+            .unwrap();
+        let mut decoder = ResponsesStreamDecoder::new(scope(), model());
+        for frame in frames {
+            let frame = std::str::from_utf8(&frame).unwrap();
+            assert!(!frame.contains("private error detail"));
+            let data = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            decoder.decode(data).unwrap();
+        }
+        let response = decoder.terminal_response().unwrap();
+        assert_eq!(
+            response.error.as_ref().unwrap().code.as_deref(),
+            Some(expected)
+        );
+    }
 }
 
 #[test]

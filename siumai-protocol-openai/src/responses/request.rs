@@ -5,66 +5,25 @@ use std::{
     fmt,
 };
 
-use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind, LanguageRequest, MediaData,
-    Message, MessageRole, ModelId, OpaqueProviderItem, ProviderScope, StructuredOutputSpec,
-    ToolChoice, ToolOutcome, ToolResult,
+    ContentAnnotations, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind,
+    LanguageRequest, Message, MessageRole, ModelId, OpaqueProviderItem, ProviderScope,
+    StructuredOutputSpec, ToolChoice, ToolOutcome, ToolResult,
 };
 
 use crate::{NoPromptCacheAnnotations, PromptCacheAnnotationResolver};
 
+use super::content::{
+    ResponsesCacheBreakpoint, ResponsesContentAnnotationResolver, ResponsesContentNodeOptions,
+};
+use super::media::{RequestMediaEncoder, ResponsesMediaDialect};
 use super::wire::{OutputContentPart, OutputItem};
 use super::{API_MODE_ID, OPENAI_RESPONSES_OPAQUE_KIND, OPENAI_RESPONSES_PROTOCOL};
 use crate::inbound::{AssistantRefusal, FunctionToolStrict};
 
 /// Internal merge key accepted from provider-owned typed options.
 pub const TEXT_VERBOSITY_OPTION: &str = "text_verbosity";
-
-/// Media kinds accepted by one Responses-compatible wire dialect.
-///
-/// Native OpenAI Responses accepts images and generic files. Compatible
-/// providers may opt into video input or disable generic file input without
-/// gaining authority over endpoint, authentication, or transport behavior.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResponsesMediaDialect {
-    image_input: bool,
-    video_input: bool,
-    file_input: bool,
-}
-
-impl ResponsesMediaDialect {
-    /// Native OpenAI Responses media behavior.
-    pub const fn native() -> Self {
-        Self {
-            image_input: true,
-            video_input: false,
-            file_input: true,
-        }
-    }
-
-    pub const fn with_image_input(mut self, enabled: bool) -> Self {
-        self.image_input = enabled;
-        self
-    }
-
-    pub const fn with_video_input(mut self, enabled: bool) -> Self {
-        self.video_input = enabled;
-        self
-    }
-
-    pub const fn with_file_input(mut self, enabled: bool) -> Self {
-        self.file_input = enabled;
-        self
-    }
-}
-
-impl Default for ResponsesMediaDialect {
-    fn default() -> Self {
-        Self::native()
-    }
-}
 
 /// OpenAI execution paths allowed to invoke one function tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -305,6 +264,39 @@ pub fn encode_request_with_options_and_resolver(
     options: &RequestEncodingOptions,
     resolver: &dyn PromptCacheAnnotationResolver,
 ) -> Result<Value, Error> {
+    encode_request_with_content_resolver(
+        scope,
+        model,
+        request,
+        options,
+        &CacheOnlyAnnotations(resolver),
+    )
+}
+
+struct CacheOnlyAnnotations<'a>(&'a dyn PromptCacheAnnotationResolver);
+
+impl ResponsesContentAnnotationResolver for CacheOnlyAnnotations<'_> {
+    fn resolve_content(
+        &self,
+        annotations: &ContentAnnotations,
+    ) -> Result<ResponsesContentNodeOptions, Error> {
+        let options = ResponsesContentNodeOptions::default();
+        if self.0.resolve_content(annotations)?.explicit_breakpoint() {
+            Ok(options.with_cache_breakpoint(ResponsesCacheBreakpoint::Inherit))
+        } else {
+            Ok(options)
+        }
+    }
+}
+
+/// Encode a Responses request with provider-owned media and prompt-cache annotations.
+pub fn encode_request_with_content_resolver(
+    scope: &ProviderScope,
+    model: &ModelId,
+    request: &LanguageRequest,
+    options: &RequestEncodingOptions,
+    resolver: &dyn ResponsesContentAnnotationResolver,
+) -> Result<Value, Error> {
     request.validate().map_err(|source| {
         Error::new(ErrorKind::InvalidInput, "invalid language request").with_source(source)
     })?;
@@ -352,11 +344,12 @@ pub fn encode_request_with_options_and_resolver(
     validate_target_scope(scope)?;
     let call_contexts = collect_native_call_contexts(&request.messages, scope)?;
     let mut input = Vec::new();
+    let mut media = RequestMediaEncoder::new(options.media_dialect);
     for message in &request.messages {
         encode_message(
             message,
             scope,
-            options,
+            &mut media,
             &call_contexts,
             resolver,
             &mut input,
@@ -662,9 +655,9 @@ fn collect_native_call_contexts(
 fn encode_message(
     message: &Message,
     scope: &ProviderScope,
-    options: &RequestEncodingOptions,
+    media: &mut RequestMediaEncoder,
     call_contexts: &BTreeMap<String, NativeCallContext>,
-    resolver: &dyn PromptCacheAnnotationResolver,
+    resolver: &dyn ResponsesContentAnnotationResolver,
     input: &mut Vec<Value>,
 ) -> Result<(), Error> {
     let native_items = message
@@ -690,9 +683,8 @@ fn encode_message(
     let message_role = message.role();
     let mut message_content = Vec::new();
     for (content_index, part) in message.content().iter().enumerate() {
-        let explicit_cache = resolver
-            .resolve_content(part.annotations())?
-            .explicit_breakpoint();
+        let node = resolver.resolve_content(part.annotations())?;
+        let explicit_cache = node.breakpoint.is_some();
         let refusal = part
             .annotations()
             .decode::<AssistantRefusal>()
@@ -713,6 +705,19 @@ fn encode_message(
                 "OpenAI refusal annotation requires assistant text",
             ));
         }
+        if suppression.message && node.media.is_some() {
+            return Err(Error::invalid_input(
+                "OpenAI Responses media intent cannot replace a native replay item",
+            ));
+        }
+        if !suppression.message
+            && let Some(mut block) =
+                media.encode(part.content(), node.media.as_ref(), message_role, scope)?
+        {
+            apply_cache_breakpoint(&mut block, node.breakpoint)?;
+            message_content.push(block);
+            continue;
+        }
         match part.content() {
             ContentPart::Text { text } if refusal && !suppression.message => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
@@ -732,7 +737,7 @@ fn encode_message(
                         ));
                     }
                 };
-                apply_cache_breakpoint(&mut block, explicit_cache)?;
+                apply_cache_breakpoint(&mut block, node.breakpoint)?;
                 message_content.push(block);
             }
             ContentPart::Text { .. } if suppression.message => {
@@ -747,11 +752,6 @@ fn encode_message(
                     ErrorKind::InvalidInput,
                     "reasoning history requires its native OpenAI Responses item",
                 ));
-            }
-            ContentPart::Media(media) if !suppression.message => {
-                let mut block = encode_media(media, options.media_dialect)?;
-                apply_cache_breakpoint(&mut block, explicit_cache)?;
-                message_content.push(block);
             }
             ContentPart::Media(_) if suppression.message => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
@@ -1070,80 +1070,20 @@ fn encode_tool_result(
     Ok(Value::Object(item))
 }
 
-fn encode_media(
-    media: &siumai_core::MediaPart,
-    dialect: ResponsesMediaDialect,
-) -> Result<Value, Error> {
-    let is_image = media.media_type.starts_with("image/");
-    let is_video = media.media_type.starts_with("video/");
-    match (&media.data, is_image, is_video) {
-        (_, true, _) if !dialect.image_input => Err(Error::new(
-            ErrorKind::Unsupported,
-            "this Responses dialect does not support image input",
-        )),
-        (_, _, true) if !dialect.video_input => Err(Error::new(
-            ErrorKind::Unsupported,
-            "this Responses dialect does not support video input",
-        )),
-        (_, false, false) if !dialect.file_input => Err(Error::new(
-            ErrorKind::Unsupported,
-            "this Responses dialect does not support generic file input",
-        )),
-        (MediaData::Url(url), true, _) => Ok(json!({
-            "type": "input_image",
-            "image_url": url,
-        })),
-        (MediaData::Url(url), _, true) => Ok(json!({
-            "type": "input_video",
-            "video_url": url,
-        })),
-        (MediaData::Url(url), false, false) => Ok(json!({
-            "type": "input_file",
-            "file_url": url,
-        })),
-        (MediaData::Bytes(bytes), true, _) => {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes.as_ref());
-            Ok(json!({
-                "type": "input_image",
-                "image_url": format!("data:{};base64,{encoded}", media.media_type),
-            }))
-        }
-        (MediaData::Bytes(bytes), _, true) => {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes.as_ref());
-            Ok(json!({
-                "type": "input_video",
-                "video_url": format!("data:{};base64,{encoded}", media.media_type),
-            }))
-        }
-        (MediaData::Bytes(bytes), false, false) => {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes.as_ref());
-            Ok(json!({
-                "type": "input_file",
-                "filename": media.name.as_deref().unwrap_or("input"),
-                "file_data": format!("data:{};base64,{encoded}", media.media_type),
-            }))
-        }
-        _ => Err(Error::new(
-            ErrorKind::Unsupported,
-            "OpenAI Responses does not support this media source",
-        )),
-    }
-}
-
-fn apply_cache_breakpoint(block: &mut Value, explicit: bool) -> Result<(), Error> {
-    if !explicit {
+fn apply_cache_breakpoint(
+    block: &mut Value,
+    breakpoint: Option<ResponsesCacheBreakpoint>,
+) -> Result<(), Error> {
+    let Some(breakpoint) = breakpoint else {
         return Ok(());
-    }
+    };
     let object = block.as_object_mut().ok_or_else(|| {
         Error::new(
             ErrorKind::Internal,
             "OpenAI input block encoder produced a non-object",
         )
     })?;
-    object.insert(
-        "prompt_cache_breakpoint".to_string(),
-        json!({"mode": "explicit"}),
-    );
+    object.insert("prompt_cache_breakpoint".to_string(), breakpoint.wire());
     Ok(())
 }
 

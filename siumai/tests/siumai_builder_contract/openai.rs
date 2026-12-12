@@ -298,3 +298,41 @@ fn real_builder_configuration_and_secret_diagnostics_are_preserved()
 
     Ok(())
 }
+
+#[test]
+fn facade_exports_astra_and_typed_responses_audio_input() -> Result<(), Box<dyn std::error::Error>>
+{
+    use siumai::core::{MessagePart, ReplayDomain, ReplayDomainId, TypedProviderAnnotation};
+    use siumai::openai::models::{GPT_6_3_ASTRA, OpenAiModelClass, classify_model};
+    use siumai::openai::resources::files::OpenAiFileReference;
+    use siumai::openai::responses::{
+        OpenAiAudioInputFormat, OpenAiAudioInputOptions, OpenAiResponsesContentOptions,
+        OpenAiResponsesMediaIntent,
+    };
+    use siumai::openai::{OpenAiApiMode, OpenAiCredential, OpenAiProvider};
+
+    let provider = OpenAiProvider::builder(OpenAiCredential::api_key("fixture-key"))
+        .with_replay_domain(
+            ReplayDomain::official(ReplayDomainId::new("official")?)
+                .with_caller_scope(ReplayDomainId::new("fixture-project")?),
+        )
+        .build()?;
+    let model = provider.responses(GPT_6_3_ASTRA)?;
+    assert_eq!(model.api_mode(), OpenAiApiMode::Responses);
+    assert_eq!(classify_model(GPT_6_3_ASTRA), OpenAiModelClass::Gpt63Astra);
+    let file: OpenAiFileReference = provider.files().reference("file-fixture")?;
+    let pcm = OpenAiAudioInputFormat::Pcm {
+        sample_rate: 16_000,
+    };
+    let audio = OpenAiAudioInputOptions::from_file(file).with_format(pcm);
+    let options =
+        OpenAiResponsesContentOptions::new().with_media(OpenAiResponsesMediaIntent::Audio(audio));
+    let part = MessagePart::text("").with_provider_annotation(&options)?;
+    assert_eq!(OpenAiResponsesContentOptions::API_MODE, Some("responses"));
+    assert_eq!(
+        part.annotations()
+            .decode::<OpenAiResponsesContentOptions>()?,
+        Some(options)
+    );
+    Ok(())
+}

@@ -13,6 +13,7 @@ const MAX_CLASSIFIER_DEPTH: usize = 8;
 const MAX_CLASSIFIER_NODES: usize = 128;
 const MAX_CLASSIFIER_TEXT_BYTES: usize = 8 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 256;
+pub(crate) const SERVER_IS_OVERLOADED: &str = "server_is_overloaded";
 
 /// A JSON decoding cause that retains the error location without retaining payload text.
 #[derive(Debug, thiserror::Error)]
@@ -130,6 +131,12 @@ fn classified_identifiers(identifiers: &[String]) -> Vec<ErrorKind> {
 }
 
 fn classify_identifier(identifier: &str) -> Option<ErrorKind> {
+    if matches!(
+        identifier,
+        SERVER_IS_OVERLOADED | "service_unavailable_error"
+    ) {
+        return Some(ErrorKind::Unavailable);
+    }
     match identifier.to_ascii_lowercase().as_str() {
         "context_length_exceeded"
         | "context_window_exceeded"
@@ -268,7 +275,9 @@ impl ErrorInspection {
                             }
                         }
                         "type" => {
-                            if let Some(value) = bounded_identifier(value) {
+                            if let Some(value) = bounded_identifier(value)
+                                && (depth != 0 || value != "error")
+                            {
                                 self.types.push(value.to_string());
                             }
                         }
@@ -423,6 +432,24 @@ mod tests {
             ErrorKind::Unavailable
         );
         assert_eq!(classify_http_error(503, None, None), ErrorKind::Unavailable);
+    }
+
+    #[test]
+    fn overload_classification_matches_the_documented_identifiers() {
+        assert_eq!(
+            classify_http_error(429, Some("server_is_overloaded"), None),
+            ErrorKind::Unavailable
+        );
+        assert_eq!(
+            classify_http_error(429, None, Some("service_unavailable_error")),
+            ErrorKind::Unavailable
+        );
+        for code in ["server_is_overloaded_again", "SERVER_IS_OVERLOADED"] {
+            assert_eq!(
+                classify_http_error(429, Some(code), None),
+                ErrorKind::RateLimited
+            );
+        }
     }
 
     #[test]
