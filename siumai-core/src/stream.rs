@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use futures::future::BoxFuture;
 use futures::stream;
 use futures::{FutureExt, Stream, StreamExt, pin_mut, select_biased};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,7 @@ use crate::usage::Usage;
 /// the caller's parent token.
 pub struct LanguageStream {
     inner: Pin<Box<dyn Stream<Item = LanguageStreamEvent> + Send + 'static>>,
+    buffered_event_count: usize,
     cancellation: Cancellation,
     executed_descriptor: Option<ModelDescriptor>,
     executed_route: Option<RouteId>,
@@ -53,7 +54,11 @@ impl Stream for LanguageStream {
     type Item = LanguageStreamEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(context)
+        let event = self.inner.as_mut().poll_next(context);
+        if matches!(event, Poll::Ready(Some(_))) {
+            self.buffered_event_count = self.buffered_event_count.saturating_sub(1);
+        }
+        event
     }
 }
 
@@ -147,32 +152,32 @@ impl LanguageStream {
         self
     }
 
-    /// Probe only through the first `Started` event, using the caller's event wait policy.
-    /// A failed terminal without partial output is returned as an error; all other events
-    /// commit the stream. The wait callback must poll for one event without filtering, and
-    /// receives whether it is awaiting the first event.
+    /// Probe up to the first event after an optional initial `Started`.
+    /// A failed terminal without partial output is returned as an error. Otherwise the
+    /// stream replays all events read by the probe in order.
+    ///
+    /// The callback receives whether the probe is waiting for the first event. Its future
+    /// stays pending until the caller's cancellation or deadline interrupts the probe.
     #[doc(hidden)]
-    pub async fn probe_pre_output<Failure: From<Error>>(
+    pub async fn probe_pre_output<Failure: From<Error>, Interrupt: Future<Output = Failure>>(
         mut self,
-        mut next_event: impl for<'stream> FnMut(
-            &'stream mut Self,
-            bool,
-        ) -> BoxFuture<
-            'stream,
-            Result<Option<LanguageStreamEvent>, Failure>,
-        >,
+        mut wait_interrupt: impl FnMut(bool) -> Interrupt,
     ) -> Result<Self, Failure> {
-        let unexpected_eof = Error::unexpected_eof;
-        let first = next_event(&mut self, true)
-            .await?
-            .ok_or_else(unexpected_eof)?;
-        let (preamble, decisive) = if matches!(first, LanguageStreamEvent::Started { .. }) {
-            let second = next_event(&mut self, false)
-                .await?
-                .ok_or_else(unexpected_eof)?;
-            (Some(first), second)
-        } else {
-            (None, first)
+        let mut preamble = None;
+        let decisive = loop {
+            let first = preamble.is_none();
+            let interrupted = wait_interrupt(first).fuse();
+            pin_mut!(interrupted);
+            let event = select_biased! {
+                failure = interrupted => return Err(failure),
+                event = self.next().fuse() => event,
+            }
+            .ok_or_else(Error::unexpected_eof)?;
+            if first && matches!(event, LanguageStreamEvent::Started { .. }) {
+                preamble = Some(event);
+            } else {
+                break event;
+            }
         };
         match decisive {
             LanguageStreamEvent::Terminal(StreamTerminal::Failed {
@@ -197,10 +202,21 @@ impl LanguageStream {
         preamble: Option<LanguageStreamEvent>,
         decisive: LanguageStreamEvent,
     ) -> Self {
+        self.buffered_event_count += 1 + usize::from(preamble.is_some());
         let remaining = std::mem::replace(&mut self.inner, Box::pin(stream::empty()));
         let prefix = stream::iter(preamble.into_iter().chain(std::iter::once(decisive)));
         self.inner = Box::pin(prefix.chain(remaining));
         self
+    }
+
+    /// Advance the stream by one event already read by a pre-output probe, without
+    /// polling the source. Taken events will not be emitted again by the stream.
+    #[doc(hidden)]
+    pub fn take_buffered_event(&mut self) -> Option<LanguageStreamEvent> {
+        if self.buffered_event_count == 0 {
+            return None;
+        }
+        self.next().now_or_never().flatten()
     }
 
     /// Preserve the established stream lifecycle while adding outer route
@@ -219,6 +235,7 @@ impl LanguageStream {
         self,
         map: impl FnMut(LanguageStreamEvent) -> LanguageStreamEvent + Send + 'static,
     ) -> Self {
+        let buffered_event_count = self.buffered_event_count;
         let cancellation = self.cancellation.clone();
         let executed_descriptor = self.executed_descriptor.clone();
         let executed_route = self.executed_route.clone();
@@ -226,6 +243,7 @@ impl LanguageStream {
         Self {
             cancellation,
             inner: Box::pin(self.map(map)),
+            buffered_event_count,
             executed_descriptor,
             executed_route,
             restricts_partial_text,
@@ -692,6 +710,8 @@ pub trait LanguageStreamDecoder {
 /// Source errors become `Failed` or `Cancelled` events after establishment.
 /// EOF without a terminal becomes `Failed(UnexpectedEof)`. The source is
 /// dropped before the terminal event is yielded.
+/// An invalid terminal becomes a non-replayable failure that retains any safe
+/// usage counts and the cancellation error kind, when applicable.
 pub fn established_stream<S, F>(cancellation: Cancellation, source: F) -> LanguageStream
 where
     F: FnOnce(Cancellation) -> S,
@@ -726,15 +746,7 @@ where
                         partial: None,
                     },
                     item = source.next() => match item {
-                        Some(Ok(LanguageStreamEvent::Terminal(terminal))) => {
-                            break match terminal.validate() {
-                                Ok(()) => terminal,
-                                Err(error) => StreamTerminal::Failed {
-                                    error: Error::from(error),
-                                    partial: None,
-                                },
-                            };
-                        }
+                        Some(Ok(LanguageStreamEvent::Terminal(terminal))) => break terminal,
                         Some(Ok(event)) => {
                             observation.observe(&event, restricts_partial_text);
                             yield event;
@@ -742,7 +754,7 @@ where
                         Some(Err(mut error)) if error.kind() == ErrorKind::Cancelled => {
                             break StreamTerminal::Cancelled {
                                 reason: error.message().to_string(),
-                                partial: error.take_partial().filter(|partial| partial.validate().is_ok()),
+                                partial: error.take_partial(),
                             };
                         }
                         Some(Err(error)) => break StreamTerminal::Failed { error, partial: None },
@@ -759,6 +771,7 @@ where
     });
     LanguageStream {
         inner,
+        buffered_event_count: 0,
         cancellation: stream_cancellation,
         executed_descriptor: None,
         executed_route: None,
@@ -888,6 +901,9 @@ impl PartialObservation {
     }
 
     fn complete_terminal(self, terminal: StreamTerminal) -> StreamTerminal {
+        if let Err(validation) = terminal.validate() {
+            return self.invalid_terminal(terminal, validation);
+        }
         match terminal {
             StreamTerminal::Failed { error, partial } => StreamTerminal::Failed {
                 partial: self.finish(partial, error.partial()),
@@ -898,6 +914,37 @@ impl PartialObservation {
                 partial: self.finish(partial, None),
             },
             terminal @ StreamTerminal::Completed { .. } => terminal,
+        }
+    }
+
+    fn invalid_terminal(
+        mut self,
+        terminal: StreamTerminal,
+        validation: StreamContractError,
+    ) -> StreamTerminal {
+        let error = match terminal {
+            StreamTerminal::Completed { response } => {
+                self.usage.reconcile_token_snapshot(response.usage());
+                Error::from(validation)
+            }
+            StreamTerminal::Failed { error, partial } => {
+                for partial in partial.iter().chain(error.partial()) {
+                    self.usage.reconcile_token_snapshot(partial.usage());
+                }
+                Error::from(validation)
+            }
+            StreamTerminal::Cancelled { partial, .. } => {
+                if let Some(partial) = partial {
+                    self.usage.reconcile_token_snapshot(partial.usage());
+                }
+                Error::cancelled("stream cancelled with invalid terminal partial output")
+                    .with_source(validation)
+            }
+        };
+        self.has_usage |= self.usage != Usage::default();
+        StreamTerminal::Failed {
+            error: error.with_stream_probe_failure(StreamProbeFailure::Interrupted),
+            partial: self.finish(None, None),
         }
     }
 
@@ -1031,10 +1078,54 @@ mod tests {
 
     use super::*;
     use crate::language::{
-        LanguageIncompleteReason, PartialLanguageOutputPart, ProviderProvenance,
+        LanguageCompletionReason, LanguageIncompleteReason, PartialLanguageOutputPart,
+        ProviderProvenance,
     };
     use crate::provider::{ProtocolId, ProviderId, ProviderScope, ReplayDomain, ReplayDomainId};
     use crate::tool::ToolOutcome;
+
+    #[tokio::test]
+    async fn probing_replays_the_observed_events_once_across_stream_mapping() {
+        let response = LanguageResponse::completed(
+            vec![ContentPart::text("provider output")],
+            LanguageCompletionReason::Stop,
+            Usage::default(),
+        )
+        .unwrap();
+        let source = stream::iter([
+            Ok(LanguageStreamEvent::Started {
+                id: None,
+                model: None,
+            }),
+            Ok(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                response: Box::new(response),
+            })),
+        ]);
+        let mut stream = established_stream(Cancellation::new(), |_| source);
+        assert!(stream.take_buffered_event().is_none());
+        let mut waits = Vec::new();
+        let mut stream = stream
+            .probe_pre_output(|first| {
+                waits.push(first);
+                std::future::pending::<Error>()
+            })
+            .await
+            .unwrap()
+            .with_route_context(RouteId::new("route").unwrap());
+        assert_eq!(waits, [true, false]);
+        assert!(matches!(
+            stream.take_buffered_event(),
+            Some(LanguageStreamEvent::Started { .. })
+        ));
+        assert!(matches!(
+            stream.take_buffered_event(),
+            Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+                if response.output_text().as_deref() == Some("provider output")
+                    && response.executed_route().map(RouteId::as_str) == Some("route")
+        ));
+        assert!(stream.take_buffered_event().is_none());
+        assert!(stream.next().await.is_none());
+    }
 
     #[tokio::test]
     async fn eof_without_terminal_becomes_failed_unexpected_eof() {

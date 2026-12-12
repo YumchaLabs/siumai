@@ -14,8 +14,8 @@ use crate::provider_deferred::ProviderDeferredStep;
 use crate::tool::ToolSet;
 use crate::usage::CallUsageReconciler;
 use crate::{
-    BudgetError, BudgetKind, PreparedWireSchema, RunEvent, RunStopReason, RunTimeoutKind,
-    RunTimeouts,
+    BudgetError, BudgetKind, ModelTransitionRecord, PreparedWireSchema, RunEvent, RunStopReason,
+    RunTimeoutKind, RunTimeouts,
 };
 
 use super::{
@@ -58,17 +58,17 @@ impl ModelCall {
             return Ok(self);
         };
         let stream = stream
-            .probe_pre_output(|stream, first| {
-                let cancellation = timing.cancellation.clone();
+            .probe_pre_output(|first| {
+                let cancellation = &timing.cancellation;
                 let (deadline, kind) =
                     chunk_deadline(timing.timeouts, timing.deadline, deadline, first);
-                Box::pin(async move {
-                    match wait_for(stream.next(), &cancellation, deadline, kind).await {
-                        WaitResult::Ready(event) => Ok(event),
-                        WaitResult::TimedOut(kind) => Err(Halt::timeout(kind, None)),
-                        WaitResult::Cancelled => Err(Halt::cancelled()),
+                async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => Halt::cancelled(),
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => Halt::timeout(kind, None),
                     }
-                })
+                }
             })
             .await?;
         Ok(Self::Stream { stream, deadline })
@@ -83,6 +83,7 @@ pub(super) struct StreamTiming {
 
 pub(super) struct InFlightStep {
     pub(super) call: ModelCall,
+    pub(super) pending_transition: Option<ModelTransitionRecord>,
     pub(super) wire: Option<PreparedWireSchema>,
     pub(super) transcript: Vec<Message>,
     pub(super) tools: ToolSet,
@@ -90,13 +91,6 @@ pub(super) struct InFlightStep {
     pub(super) suppressed: bool,
     pub(super) is_repair: bool,
     pub(super) repair_defaults: Option<RepairDefaults>,
-}
-
-impl InFlightStep {
-    pub(super) async fn probe_stream(mut self, timing: StreamTiming) -> Result<Self, Halt> {
-        self.call = self.call.probe_stream(timing).await?;
-        Ok(self)
-    }
 }
 
 pub(super) async fn invoke(
@@ -274,12 +268,12 @@ impl<T> RunEngine<T> {
                 WaitResult::TimedOut(kind) => {
                     return Err(Halt::timeout(
                         kind,
-                        observed.partial(restricts_partial_text, None),
+                        observed.interrupted_partial(&mut stream),
                     ));
                 }
                 WaitResult::Cancelled => {
                     return Err(Error::cancelled("run was cancelled during model streaming")
-                        .with_optional_partial(observed.partial(restricts_partial_text, None))
+                        .with_optional_partial(observed.interrupted_partial(&mut stream))
                         .into());
                 }
             };
@@ -350,17 +344,12 @@ impl<T> RunEngine<T> {
                     return Ok(*response);
                 }
                 LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
-                    for snapshot in [error.partial(), partial.as_ref()].into_iter().flatten() {
-                        observed.usage.observe_snapshot(snapshot.usage());
-                    }
-                    let approved = partial.or_else(|| error.partial().cloned());
+                    let approved = observed.observe_terminal_partial(partial, error.partial());
                     let partial = observed.partial(restricts_partial_text, approved);
                     return Err(error.with_optional_partial(partial).into());
                 }
                 LanguageStreamEvent::Terminal(StreamTerminal::Cancelled { partial, .. }) => {
-                    if let Some(partial) = &partial {
-                        observed.usage.observe_snapshot(partial.usage());
-                    }
+                    let partial = observed.observe_terminal_partial(partial, None);
                     return Err(Error::cancelled("model stream was cancelled")
                         .with_optional_partial(observed.partial(restricts_partial_text, partial))
                         .into());
@@ -499,6 +488,46 @@ struct ObservedStream {
 }
 
 impl ObservedStream {
+    fn interrupted_partial(
+        &mut self,
+        stream: &mut LanguageStream,
+    ) -> Option<PartialLanguageOutput> {
+        let mut partial = None;
+        while let Some(event) = stream.take_buffered_event() {
+            match event {
+                LanguageStreamEvent::Usage(update) => self.usage.observe(&update),
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                    self.usage.observe_snapshot(response.usage());
+                }
+                LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                    error,
+                    partial: terminal,
+                }) => {
+                    partial = self.observe_terminal_partial(terminal, error.partial());
+                }
+                LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                    partial: terminal,
+                    ..
+                }) => {
+                    partial = self.observe_terminal_partial(terminal, None);
+                }
+                _ => {}
+            }
+        }
+        self.partial(stream.restricts_partial_text(), partial)
+    }
+
+    fn observe_terminal_partial(
+        &mut self,
+        terminal: Option<PartialLanguageOutput>,
+        error: Option<&PartialLanguageOutput>,
+    ) -> Option<PartialLanguageOutput> {
+        for snapshot in error.into_iter().chain(terminal.as_ref()) {
+            self.usage.observe_snapshot(snapshot.usage());
+        }
+        terminal.or_else(|| error.cloned())
+    }
+
     fn partial(
         &self,
         restricts_partial_text: bool,

@@ -22,7 +22,10 @@ use crate::{
 };
 
 use super::model_step::{InFlightStep, invoke};
-use super::{Halt, RepairDefaults, RunEngine, RunMode, WaitResult, checked_deadline, wait_for};
+use super::{
+    Halt, RepairDefaults, RunEngine, RunMode, WaitResult, checked_deadline, classify_deadline,
+    wait_for,
+};
 
 const MAX_FALLBACK_DEPTH: usize = 16;
 
@@ -119,17 +122,19 @@ impl<T> RunEngine<T> {
             })
             .await;
 
-        if let Some(plan) = plan {
-            self.try_candidates(&step, plan, 0, false, false)
-                .await
-                .map_err(Halt::from)
+        let mut flight = if let Some(plan) = plan {
+            self.try_candidates(&step, plan, 0, false, false).await
         } else {
             self.ensure_allowed_route(model.route_id())
                 .map_err(Halt::from)?;
-            self.attempt_candidate(&step, &model, 0, None, false)
-                .await
-                .map_err(Halt::from)
+            self.attempt_candidate(&step, &model, 0, None, false).await
         }
+        .map_err(Halt::from)?;
+        if let Some(mut transition) = flight.pending_transition.take() {
+            transition.outcome = ModelTransitionOutcome::Applied;
+            self.record_transition(transition).await;
+        }
+        Ok(flight)
     }
 
     fn step_model(&self) -> &Arc<dyn LanguageModel> {
@@ -371,31 +376,58 @@ impl<T> RunEngine<T> {
             step.deadline,
         )
         .await;
-        let probe_stream = matches!(self.mode, RunMode::Stream)
-            && fallback_options
-                .is_some_and(|(plan, _)| plan.fail_over_on_pre_output_stream_errors());
-        let result = match result {
-            Ok(call) if probe_stream => {
-                self.ensure_allowed_route(call.actual_route())?;
-                call.probe_stream(self.stream_timing()).await
-            }
-            result => result,
-        };
-        transition.outcome = match &result {
-            Ok(call) => {
-                (transition.target, transition.route) = call.execution_identity(candidate.as_ref());
-                self.ensure_allowed_route(transition.route.as_ref())?;
-                ModelTransitionOutcome::Applied
-            }
-            Err(halt) => ModelTransitionOutcome::Failed(halt.kind()),
-        };
-        if record_all
+        if let Ok(call) = &result {
+            (transition.target, transition.route) = call.execution_identity(candidate.as_ref());
+            self.ensure_allowed_route(transition.route.as_ref())?;
+        }
+        let pending_transition = (record_all
             || transition.source.as_ref() != Some(&transition.target)
-            || !transition.losses.is_empty()
-        {
+            || !transition.losses.is_empty())
+        .then_some(transition);
+        let call = match result {
+            Ok(call) => call,
+            Err(halt) => {
+                return Err(self
+                    .fail_candidate(step.index, pending_transition, halt)
+                    .await);
+            }
+        };
+        Ok(InFlightStep {
+            call,
+            pending_transition,
+            wire,
+            transcript,
+            tools: step.tools.clone(),
+            index: step.index,
+            suppressed: step.suppressed,
+            is_repair: step.is_repair,
+            repair_defaults,
+        })
+    }
+
+    async fn probe_candidate(
+        &mut self,
+        flight: InFlightStep,
+    ) -> Result<InFlightStep, CandidateHalt> {
+        match flight.call.probe_stream(self.stream_timing()).await {
+            Ok(call) => Ok(InFlightStep { call, ..flight }),
+            Err(halt) => Err(self
+                .fail_candidate(flight.index, flight.pending_transition, halt)
+                .await),
+        }
+    }
+
+    async fn fail_candidate(
+        &mut self,
+        index: u32,
+        transition: Option<ModelTransitionRecord>,
+        halt: Halt,
+    ) -> CandidateHalt {
+        if let Some(mut transition) = transition {
+            transition.outcome = ModelTransitionOutcome::Failed(halt.kind());
             self.record_transition(transition).await;
         }
-        if let Err(Halt::Failed(error)) = &result
+        if let Halt::Failed(error) = &halt
             && !error.is_pre_output_stream_failure()
         {
             let usage = error
@@ -403,26 +435,14 @@ impl<T> RunEngine<T> {
                 .map(PartialLanguageOutput::usage)
                 .cloned()
                 .unwrap_or_default();
-            self.record_usage(&usage)?;
+            if let Err(limit) = self.record_usage(&usage) {
+                return limit.into();
+            }
             self.events
-                .emit(RunEvent::Usage {
-                    step: step.index,
-                    usage,
-                })
+                .emit(RunEvent::Usage { step: index, usage })
                 .await;
         }
-        result
-            .map_err(CandidateHalt::from)
-            .map(|call| InFlightStep {
-                call,
-                wire,
-                transcript,
-                tools: step.tools.clone(),
-                index: step.index,
-                suppressed: step.suppressed,
-                is_repair: step.is_repair,
-                repair_defaults,
-            })
+        halt.into()
     }
 
     fn prepare_candidate(
@@ -512,35 +532,32 @@ impl<T> RunEngine<T> {
             for (attempt, candidate) in candidates.iter().enumerate() {
                 let strip_mismatched = strip_mismatched_outer
                     || (attempt > 0 && plan.strip_mismatched_provider_options());
-                let attempt_result = if let Some(nested_plan) = candidate
+                let (result, already_probed) = if let Some(nested_plan) = candidate
                     .fallback_plan()
                     .filter(|nested| !nested.candidates().is_empty())
                 {
                     let nested = self
                         .try_candidates(step, nested_plan, depth + 1, record_all, strip_mismatched)
                         .await;
-                    match nested {
-                        Ok(prepared)
-                            if probe_stream
-                                && !nested_plan.fail_over_on_pre_output_stream_errors() =>
-                        {
-                            prepared
-                                .probe_stream(self.stream_timing())
-                                .await
-                                .map_err(CandidateHalt::from)
-                        }
-                        nested => nested,
-                    }
+                    (nested, nested_plan.fail_over_on_pre_output_stream_errors())
                 } else {
                     self.ensure_allowed_route(candidate.route_id())?;
-                    self.attempt_candidate(
-                        step,
-                        candidate,
-                        attempt,
-                        Some((plan, strip_mismatched)),
-                        record_all,
-                    )
-                    .await
+                    let leaf = self
+                        .attempt_candidate(
+                            step,
+                            candidate,
+                            attempt,
+                            Some((plan, strip_mismatched)),
+                            record_all,
+                        )
+                        .await;
+                    (leaf, false)
+                };
+                let attempt_result = match result {
+                    Ok(flight) if probe_stream && !already_probed => {
+                        self.probe_candidate(flight).await
+                    }
+                    result => result,
                 };
                 self.events.check_startup_budget()?;
                 let halt = match attempt_result {
@@ -563,7 +580,7 @@ impl<T> RunEngine<T> {
                 };
                 let next = candidates.get(attempt + 1);
                 let halt = match (halt, next) {
-                    (Halt::Failed(error), Some(next)) if plan.allows_failover(&error) => {
+                    (Halt::Failed(mut error), Some(next)) if plan.allows_failover(&error) => {
                         if plan.observer().is_some() {
                             plan.observe(FallbackEvent::AttemptFailed {
                                 attempt,
@@ -575,30 +592,19 @@ impl<T> RunEngine<T> {
                                 error_kind: error.kind(),
                             });
                         }
+                        let (deadline, kind) = classify_deadline(
+                            self.deadline,
+                            Some(step.deadline),
+                            RunTimeoutKind::ModelStep,
+                        );
                         if self.cancellation.is_cancelled() {
                             failover_interrupted(
                                 Error::cancelled("run was cancelled before fallback"),
                                 error,
                             )
                             .into()
-                        } else if Instant::now() >= step.deadline {
-                            if error.is_pre_output_stream_failure() {
-                                failover_interrupted(
-                                    Error::new(
-                                        ErrorKind::Timeout,
-                                        "run deadline elapsed before fallback",
-                                    ),
-                                    error,
-                                )
-                                .into()
-                            } else {
-                                let kind = if step.deadline == self.deadline {
-                                    RunTimeoutKind::Total
-                                } else {
-                                    RunTimeoutKind::ModelStep
-                                };
-                                Halt::timeout(kind, error.partial().cloned())
-                            }
+                        } else if Instant::now() >= deadline {
+                            Halt::timeout(kind, error.take_partial())
                         } else {
                             continue;
                         }

@@ -536,7 +536,9 @@ impl Error {
     }
 
     pub(crate) fn with_stream_probe_failure(mut self, failure: StreamProbeFailure) -> Self {
-        self.stream_probe_failure = Some(failure);
+        if self.stream_probe_failure != Some(StreamProbeFailure::Interrupted) {
+            self.stream_probe_failure = Some(failure);
+        }
         self
     }
 

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use futures::future::{BoxFuture, pending};
-use futures::{FutureExt, StreamExt, pin_mut, select_biased};
+use futures::{FutureExt, pin_mut, select_biased};
 use futures_timer::Delay;
 
 use crate::error::{Error, ErrorKind, StreamProbeFailure};
@@ -14,7 +14,7 @@ use crate::language::{LanguageRequest, LanguageResponse};
 use crate::model::{LanguageModel, Model, ModelDescriptor, StructuredOutputSchemaRules};
 use crate::options::{CallOptions, Cancellation};
 use crate::provider::{ModelId, ProviderId, RouteId};
-use crate::stream::{LanguageStream, LanguageStreamEvent};
+use crate::stream::LanguageStream;
 
 /// The maximum number of candidates in one fallback chain, including the primary.
 pub const MAX_FALLBACK_CANDIDATES: usize = 16;
@@ -86,7 +86,9 @@ impl FallbackPolicy {
     /// `Timeout`, `Transport`, and `Provider` require
     /// [`Self::fail_over_on_uncertain_failures`] or a custom predicate.
     /// Neither a custom predicate nor [`Self::allow_partial_failover`] can permit replay of
-    /// a cancelled attempt or a stream failure with partial output.
+    /// a cancelled attempt, an interrupted probe, or a stream failure with partial output.
+    /// Standalone [`FallbackLanguageModel`] probes with a deadline use the `futures-timer`
+    /// shared background timer thread.
     pub fn fail_over_on_pre_output_stream_errors(mut self, enabled: bool) -> Self {
         self.fail_over_on_pre_output_stream_errors = enabled;
         self
@@ -515,7 +517,7 @@ impl<'a> FallbackPlan<'a> {
 /// Retain the failure that preceded a cancellation or deadline interruption.
 #[doc(hidden)]
 pub fn failover_interrupted(mut interruption: Error, mut failed: Error) -> Error {
-    if failed.is_pre_output_stream_failure() {
+    if failed.stream_probe_failure().is_some() {
         interruption = interruption.with_stream_probe_failure(StreamProbeFailure::Interrupted);
     }
     if let Some(partial) = failed.take_partial() {
@@ -542,17 +544,13 @@ fn ensure_active(options: &CallOptions) -> Result<(), Error> {
     Ok(())
 }
 
-async fn next_probe_event(
-    stream: &mut LanguageStream,
-    cancellation: Cancellation,
-    deadline: Option<Instant>,
-) -> Result<Option<LanguageStreamEvent>, Error> {
+async fn wait_probe_interruption(cancellation: &Cancellation, deadline: Option<Instant>) -> Error {
     let cancelled = cancellation.cancelled().fuse();
     let elapsed = async {
         if let Some(deadline) = deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if !remaining.is_zero() {
-                Delay::new(remaining).await;
+            let now = Instant::now();
+            if now < deadline {
+                Delay::new(deadline - now).await;
             }
         } else {
             pending::<()>().await;
@@ -560,12 +558,11 @@ async fn next_probe_event(
     }
     .fuse();
     pin_mut!(cancelled, elapsed);
-    let event = select_biased! {
-        _ = cancelled => Err(Error::cancelled("language call cancelled during stream probe")),
-        _ = elapsed => Err(Error::new(ErrorKind::Timeout, "language call deadline elapsed during stream probe")),
-        event = stream.next().fuse() => Ok(event),
+    let error = select_biased! {
+        _ = cancelled => Error::cancelled("language call cancelled during stream probe"),
+        _ = elapsed => Error::new(ErrorKind::Timeout, "language call deadline elapsed during stream probe"),
     };
-    event.map_err(|error| error.with_stream_probe_failure(StreamProbeFailure::Interrupted))
+    error.with_stream_probe_failure(StreamProbeFailure::Interrupted)
 }
 
 fn debug_candidates(
@@ -648,9 +645,7 @@ impl LanguageModel for FallbackLanguageModel {
                         .stream(request, options)
                         .await?
                         .ensure_execution_identity(descriptor, route)
-                        .probe_pre_output(|stream, _| {
-                            Box::pin(next_probe_event(stream, cancellation.clone(), deadline))
-                        })
+                        .probe_pre_output(|_| wait_probe_interruption(&cancellation, deadline))
                         .await
                 })
             },
