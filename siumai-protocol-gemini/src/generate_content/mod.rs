@@ -44,8 +44,6 @@ mod language;
 mod sse;
 mod stream;
 
-pub(crate) use language::partial_output;
-
 pub use controls::{
     GenerateContentGoogleSearchConfig, GenerateContentHarmBlockMethod,
     GenerateContentHarmBlockThreshold, GenerateContentHarmCategory, GenerateContentHostedTool,

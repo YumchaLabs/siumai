@@ -7,10 +7,12 @@ use serde_json::{Map, Value, json};
 use siumai_core::{
     Citation, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
     LanguageRequest, LanguageResponse, LanguageTermination, MediaData, MediaPart, Message,
-    MessageRole, ModelId, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart,
-    ProviderItemRelation, ProviderProvenance, ProviderScope, ToolCall, ToolChoice, ToolOutcome,
-    ToolResult, ToolSpec, Usage, UsageValue, Warning, WarningKind,
+    MessageRole, ModelId, OpaqueProviderItem, ProviderItemRelation, ProviderProvenance,
+    ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, ToolSpec, Usage, Warning,
+    WarningKind,
 };
+
+use crate::partial_output;
 
 use super::controls::{
     GenerateContentHostedTool, GenerateContentMediaResolution, GenerateContentSafetySetting,
@@ -1394,44 +1396,6 @@ pub(crate) fn project_response_value(
     Ok(Ok(response))
 }
 
-pub(crate) fn partial_output(
-    content: &[ContentPart],
-    usage: &Usage,
-) -> Option<PartialLanguageOutput> {
-    let content = content
-        .iter()
-        .filter_map(|part| match part {
-            ContentPart::Text { text } => {
-                Some(PartialLanguageOutputPart::Text { text: text.clone() })
-            }
-            ContentPart::Reasoning { text } => {
-                Some(PartialLanguageOutputPart::Reasoning { text: text.clone() })
-            }
-            ContentPart::Refusal { reason } => Some(PartialLanguageOutputPart::Refusal {
-                reason: reason.clone(),
-            }),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let observed_usage = [
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.total_tokens,
-        usage.reasoning_tokens,
-        usage.cache_read_tokens,
-        usage.cache_write_tokens,
-        usage.audio_input_tokens,
-        usage.audio_output_tokens,
-        usage.orchestration_tokens,
-    ]
-    .into_iter()
-    .any(|value| matches!(value, UsageValue::Known(_)));
-    if content.is_empty() && !observed_usage {
-        return None;
-    }
-    PartialLanguageOutput::new(content, usage.clone()).ok()
-}
-
 pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, Error> {
     let mut normalized: Vec<Value> = Vec::with_capacity(parts.len());
     for part in parts {
@@ -2116,8 +2080,8 @@ pub(crate) struct ModalityTokenCountWire {
 mod tests {
     use super::*;
     use siumai_core::{
-        ApiModeId, MessagePart, PlatformId, ProtocolId, ProviderId, ReplayDomain, ReplayDomainId,
-        StructuredOutputSpec, ToolSpec,
+        ApiModeId, MessagePart, PartialLanguageOutputBudget, PlatformId, ProtocolId, ProviderId,
+        ReplayDomain, ReplayDomainId, StructuredOutputSpec, ToolSpec,
     };
 
     fn scope() -> ProviderScope {
@@ -2128,6 +2092,44 @@ mod tests {
             .with_replay_domain(ReplayDomain::official(
                 ReplayDomainId::new("google-gemini-api").unwrap(),
             ))
+    }
+
+    #[test]
+    fn failed_response_keeps_evidence_beyond_partial_output_limits() {
+        let scope = scope();
+        let model = ModelId::new("future-model").unwrap();
+        let budget = PartialLanguageOutputBudget::default();
+        let chunk = "é".repeat(budget.max_item_bytes() / 3);
+        let cases = [
+            (0..=budget.max_items())
+                .map(|index| json!({"text":"first", "thought":index % 2 == 1}))
+                .collect::<Vec<_>>(),
+            vec![json!({"text":chunk}); 2],
+        ];
+        for parts in cases {
+            for tokens in [None, Some(0), Some(7)] {
+                let body = json!({
+                    "candidates":[{"content":{"role":"model", "parts":parts}, "finishReason":"MALFORMED_FUNCTION_CALL"}],
+                    "usageMetadata":{"totalTokenCount":tokens},
+                });
+                let error =
+                    decode_language_response(&serde_json::to_vec(&body).unwrap(), &scope, &model)
+                        .unwrap()
+                        .into_result()
+                        .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Provider);
+                let partial = error.partial().unwrap();
+                partial.validate().unwrap();
+                assert_eq!(partial.usage().total_tokens_opt(), tokens);
+                if parts.len() > 2 {
+                    assert_eq!(partial.content().len(), budget.max_items());
+                } else {
+                    let text = partial.output_text().unwrap();
+                    assert!(!text.is_empty() && text.len() < chunk.len() * 2);
+                    assert!(chunk.starts_with(&text));
+                }
+            }
+        }
     }
 
     #[test]

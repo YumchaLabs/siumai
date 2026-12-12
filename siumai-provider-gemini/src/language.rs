@@ -10,14 +10,15 @@ use siumai_core::stream::established_stream;
 use siumai_core::{
     CallOptions, Error, ErrorContext, ErrorKind, LanguageModel, LanguageRequest, LanguageResponse,
     LanguageStream, LanguageStreamDecoder, LanguageStreamEvent, Model, ModelDescriptor,
-    ModelFamily, ModelId, ModelOperation, ProviderOptionError, ProviderOptionSelection,
-    ProviderOptions, StreamTerminal,
+    ModelFamily, ModelId, ModelOperation, PartialLanguageOutput, ProviderOptionError,
+    ProviderOptionSelection, ProviderOptions, StreamTerminal,
 };
 use siumai_protocol_gemini::interactions::{
     DecodedInteraction, InteractionLanguageConfig, InteractionStorage, InteractionThinkingLevel,
     InteractionThinkingSummaries, InteractionsStreamDecoder, STABLE_V1_LANGUAGE_TARGET,
     decode_language_response, encode_language_request_with_tools,
 };
+use siumai_protocol_gemini::partial_output;
 use siumai_transport::framing::SseDecoder;
 use siumai_transport::{
     ReplaySafety, RequestBody, RequestHeaders, RequestPlan, RequestTarget, TransportByteStream,
@@ -422,7 +423,7 @@ fn decode_sse_events<D>(
     cancellation: siumai_core::Cancellation,
     body: impl futures::Stream<Item = Result<bytes::Bytes, Error>> + Send + Unpin + 'static,
     limits: siumai_transport::TransportLimits,
-    mut protocol: D,
+    protocol: D,
     context: ErrorContext,
     attach_headers: impl FnOnce(&mut LanguageStreamEvent) + Send + 'static,
 ) -> LanguageStream
@@ -430,84 +431,121 @@ where
     D: LanguageStreamDecoder<ProtocolFrame = str> + Send + 'static,
 {
     established_stream(cancellation, move |_| {
-        async_stream::try_stream! {
-            const POST_DONE_TAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
-
-            let mut body = body;
-            let mut framing = SseDecoder::new(&limits);
+        async_stream::stream! {
             let mut terminal = None;
-            let mut settled_with_done = false;
-            loop {
-                let next_chunk = if settled_with_done && !framing.has_pending_event() {
-                    match tokio::time::timeout(POST_DONE_TAIL_TIMEOUT, body.next()).await {
-                        Ok(chunk) => chunk,
-                        Err(_) => break,
+            let read_error = {
+                let events = read_sse_events(body, limits, protocol, &mut terminal);
+                futures::pin_mut!(events);
+                loop {
+                    match events.next().await {
+                        Some(Ok(event)) => yield Ok(event),
+                        Some(Err(error)) => break Some(error),
+                        None => break None,
                     }
-                } else {
-                    body.next().await
-                };
-                let Some(chunk) = next_chunk else {
-                    break;
-                };
-                let chunk = chunk.map_err(|error| error.with_context(context.clone()))?;
-                // A framing failure on a later line must preserve earlier frames in this chunk.
-                for line in chunk.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
-                    let frames = framing
-                        .push(line)
-                        .map_err(|source| sse_error(source).with_context(context.clone()))?;
-                    for frame in frames {
-                        let is_done = frame.data().trim() == "[DONE]";
-                        let events = protocol
-                            .decode(frame.data())
-                            .map_err(|error| error.with_context(context.clone()))?;
-                        for event in events {
-                            if terminal.is_some() {
-                                Err(Error::new(
-                                    ErrorKind::Protocol,
-                                    "Gemini stream decoder emitted events after terminal settlement",
-                                )
-                                .with_context(context.clone()))?;
-                            }
-                            if event.terminal().is_some() {
-                                terminal = Some(event);
-                            } else {
-                                yield event;
-                            }
+                }
+            };
+            let terminal = match (terminal, read_error) {
+                (Some(terminal @ StreamTerminal::Cancelled { .. }), _) | (Some(terminal), None) => {
+                    terminal
+                }
+                (terminal, Some(error)) => {
+                    yield Err(error
+                        .with_context(context)
+                        .with_optional_partial(terminal.and_then(settled_partial)));
+                    return;
+                }
+                (None, None) => return,
+            };
+            let terminal = match terminal {
+                StreamTerminal::Failed { error, partial } => StreamTerminal::Failed {
+                    error: error.with_context(context),
+                    partial,
+                },
+                other => other,
+            };
+            let mut event = LanguageStreamEvent::Terminal(terminal);
+            attach_headers(&mut event);
+            yield Ok(event);
+        }
+    })
+}
+
+fn read_sse_events<D>(
+    mut body: impl futures::Stream<Item = Result<bytes::Bytes, Error>> + Send + Unpin,
+    limits: siumai_transport::TransportLimits,
+    mut protocol: D,
+    terminal: &mut Option<StreamTerminal>,
+) -> impl futures::Stream<Item = Result<LanguageStreamEvent, Error>>
+where
+    D: LanguageStreamDecoder<ProtocolFrame = str> + Send,
+{
+    async_stream::try_stream! {
+        const POST_DONE_TAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
+        let mut framing = SseDecoder::new(&limits);
+        let mut settled_with_done = false;
+        loop {
+            let next_chunk = if settled_with_done && !framing.has_pending_event() {
+                match tokio::time::timeout(POST_DONE_TAIL_TIMEOUT, body.next()).await {
+                    Ok(chunk) => chunk,
+                    Err(_) => break,
+                }
+            } else {
+                body.next().await
+            };
+            let Some(chunk) = next_chunk else { break };
+            let chunk = chunk?;
+            // A framing failure on a later line must preserve earlier frames in this chunk.
+            for line in chunk.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
+                for frame in framing.push(line).map_err(sse_error)? {
+                    for event in protocol.decode(frame.data())? {
+                        if let Some(event) = buffer_terminal(terminal, event)? {
+                            yield event;
                         }
-                        if terminal.is_some() && is_done {
-                            settled_with_done = true;
-                        }
+                    }
+                    if terminal.is_some() && frame.data().trim() == "[DONE]" {
+                        settled_with_done = true;
                     }
                 }
             }
-            // Interactions may send a [DONE] frame after the terminal lifecycle event.
-            framing
-                .finish()
-                .map_err(|source| sse_error(source).with_context(context.clone()))?;
-            let events = protocol
-                .finish()
-                .map_err(|error| error.with_context(context.clone()))?;
-            for event in events {
-                if terminal.is_some() {
-                    Err(Error::new(
-                        ErrorKind::Protocol,
-                        "Gemini stream decoder emitted events after terminal settlement",
-                    )
-                    .with_context(context.clone()))?;
-                }
-                if event.terminal().is_some() {
-                    terminal = Some(event);
-                } else {
-                    yield event;
-                }
-            }
-            if let Some(mut event) = terminal {
-                contextualize_terminal_error(&mut event, &context);
-                attach_headers(&mut event);
+        }
+        framing.finish().map_err(sse_error)?;
+        for event in protocol.finish()? {
+            if let Some(event) = buffer_terminal(terminal, event)? {
                 yield event;
             }
         }
-    })
+    }
+}
+
+fn buffer_terminal(
+    terminal: &mut Option<StreamTerminal>,
+    event: LanguageStreamEvent,
+) -> Result<Option<LanguageStreamEvent>, Error> {
+    if terminal.is_some() {
+        return Err(Error::new(
+            ErrorKind::Protocol,
+            "Gemini stream decoder emitted events after terminal settlement",
+        ));
+    }
+    match event {
+        LanguageStreamEvent::Terminal(event) => {
+            *terminal = Some(event);
+            Ok(None)
+        }
+        event => Ok(Some(event)),
+    }
+}
+
+fn settled_partial(terminal: StreamTerminal) -> Option<PartialLanguageOutput> {
+    match terminal {
+        StreamTerminal::Completed { response } => {
+            partial_output(response.content(), response.usage())
+                .or_else(|| PartialLanguageOutput::new(Vec::new(), response.usage().clone()).ok())
+        }
+        StreamTerminal::Failed { mut error, partial } => partial.or_else(|| error.take_partial()),
+        _ => None,
+    }
 }
 
 pub(crate) fn with_response_context(
@@ -536,20 +574,6 @@ fn attach_response_context(
         _ => return,
     };
     **response = with_response_context(response.as_ref().clone(), headers);
-}
-
-fn contextualize_terminal_error(event: &mut LanguageStreamEvent, context: &ErrorContext) {
-    let LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. }) = event else {
-        return;
-    };
-    let original = std::mem::replace(
-        error,
-        Error::new(
-            ErrorKind::Internal,
-            "stream error context replacement failed",
-        ),
-    );
-    *error = original.with_context(context.clone());
 }
 
 fn response_header(
@@ -1497,9 +1521,126 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(terminals.len(), 1);
         match terminals[0] {
-            StreamTerminal::Failed { error, .. } => assert_eq!(error.kind(), ErrorKind::Protocol),
+            StreamTerminal::Failed { error, partial } => {
+                assert_eq!(error.kind(), ErrorKind::Protocol);
+                assert_eq!(
+                    partial.as_ref().unwrap().output_text().as_deref(),
+                    Some("hello")
+                );
+            }
             other => panic!("expected a failed terminal, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn truncated_http_tail_does_not_make_settled_interactions_replayable() {
+        use serde_json::json;
+        use siumai_core::{FallbackLanguageModel, FallbackPolicy};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let fallback_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(0)
+            .mount(&fallback_server)
+            .await;
+        let fallback = provider(fallback_server.uri())
+            .language("fallback-model")
+            .unwrap();
+        for (status, details) in [
+            (
+                "completed",
+                json!({
+                    "steps": [{"type":"model_output", "content":[{"type":"text", "text":"settled"}]}],
+                    "usage": {"total_tokens":7}
+                }),
+            ),
+            ("failed", json!({"usage":{"total_tokens":0}})),
+            ("cancelled", json!({})),
+        ] {
+            let created = json!({"event_type":"interaction.created", "interaction":{}});
+            let mut interaction = details;
+            interaction["status"] = json!(status);
+            let terminal =
+                json!({"event_type":format!("interaction.{status}"), "interaction":interaction});
+            let sse = format!("data: {created}\n\ndata: {terminal}\n\n");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(socket.read_line(&mut head).await.unwrap(), 0);
+                }
+                let request_bytes: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then_some(value.trim())
+                    })
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                socket
+                    .read_exact(&mut vec![0; request_bytes])
+                    .await
+                    .unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len() + 1,
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            let primary = provider(endpoint).language("primary-model").unwrap();
+            let model = FallbackLanguageModel::builder(primary)
+                .fallback(fallback.clone())
+                .policy(
+                    FallbackPolicy::default()
+                        .fail_over_on_pre_output_stream_errors(true)
+                        .fail_over_on_uncertain_failures(true),
+                )
+                .build()
+                .unwrap();
+            let events = model
+                .stream(
+                    LanguageRequest::new(vec![Message::user("hello")]),
+                    CallOptions::default()
+                        .with_timeout(std::time::Duration::from_secs(10))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            server.await.unwrap();
+            let [
+                LanguageStreamEvent::Started { .. },
+                LanguageStreamEvent::Terminal(terminal),
+            ] = events.as_slice()
+            else {
+                panic!("expected one preamble and one {status} settlement, got {events:?}");
+            };
+            match (status, terminal) {
+                ("cancelled", StreamTerminal::Cancelled { .. }) => {}
+                ("completed" | "failed", StreamTerminal::Failed { error, partial }) => {
+                    assert_eq!(error.kind(), ErrorKind::Transport);
+                    let partial = partial.as_ref().unwrap();
+                    assert_eq!(error.partial(), Some(partial));
+                    let (text, tokens) = if status == "completed" {
+                        (Some("settled"), 7)
+                    } else {
+                        (None, 0)
+                    };
+                    assert_eq!(partial.output_text().as_deref(), text);
+                    assert_eq!(partial.usage().total_tokens_opt(), Some(tokens));
+                }
+                _ => panic!("unexpected {status} settlement: {terminal:?}"),
+            }
+        }
+        fallback_server.verify().await;
     }
 
     #[tokio::test]
@@ -1509,10 +1650,9 @@ mod tests {
 
         let prefix = concat!(
             "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"model\":\"future-model\"}}\n\n",
-            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
-            "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n",
-            "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
-            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\",",
+            "\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}],",
+            "\"usage\":{\"total_tokens\":7}}}\n\n",
         );
         let done = "event: done\ndata: [DONE]\n\n";
         for (trailing, expected) in [
@@ -1551,25 +1691,30 @@ mod tests {
                 )
                 .collect::<Vec<_>>()
                 .await;
-                let terminals: Vec<_> = events
-                    .iter()
-                    .filter_map(LanguageStreamEvent::terminal)
-                    .collect();
-                assert_eq!(terminals.len(), 1);
-                match (terminals[0], expected) {
+                let [
+                    LanguageStreamEvent::Started { .. },
+                    LanguageStreamEvent::Terminal(terminal),
+                ] = events.as_slice()
+                else {
+                    panic!(
+                        "expected a preamble and a terminal with {chunk_count} chunks, got {events:?}"
+                    );
+                };
+                match (terminal, expected) {
                     (StreamTerminal::Completed { response }, None) => {
                         assert_eq!(response.output_text().as_deref(), Some("hello"));
+                        assert_eq!(response.usage().total_tokens_opt(), Some(7));
                     }
-                    (StreamTerminal::Failed { error, .. }, Some(kind)) => {
+                    (StreamTerminal::Failed { error, partial }, Some(kind)) => {
                         assert_eq!(error.kind(), kind);
+                        let partial = partial.as_ref().unwrap();
+                        assert_eq!(partial.output_text().as_deref(), Some("hello"));
+                        assert_eq!(partial.usage().total_tokens_opt(), Some(7));
                     }
                     (terminal, _) => {
                         panic!("unexpected terminal with {chunk_count} chunks: {terminal:?}")
                     }
                 }
-                assert!(events.iter().any(|event| matches!(event,
-                    LanguageStreamEvent::TextDelta { delta, .. } if delta == "hello"
-                )));
             }
         }
     }
