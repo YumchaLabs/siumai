@@ -605,8 +605,28 @@ fn openai_facade_exports_astra_media_continuation_and_experimental_reasoning()
         .with_provider_options_for(&model, &tools)?
         .with_provider_options_for(&model, &persistent)?;
     assert_eq!(options.provider_options_for(&model)?.typed().len(), 2);
-    drop(model.generate_native(input, options));
+    drop(model.generate_native_input(input.clone(), options.clone()));
+    drop(model.stream_native_input(input.clone(), options.clone()));
+    drop(model.create_background_input(input, options));
     Ok(())
+}
+
+#[cfg(feature = "openai")]
+#[test]
+#[allow(clippy::useless_conversion)]
+fn openai_native_methods_keep_language_request_conversion_unambiguous() {
+    use siumai::core::{CallOptions, LanguageRequest, Message};
+    use siumai::openai::{OpenAiCredential, OpenAiProvider};
+
+    let provider = OpenAiProvider::builder(OpenAiCredential::api_key("fixture-key"))
+        .build()
+        .unwrap();
+    let model = provider.responses("gpt-5.6-sol").unwrap();
+    let request = LanguageRequest::new(vec![Message::user("hello")]);
+    let options = CallOptions::default();
+    drop(model.generate_native(request.clone().into(), options.clone()));
+    drop(model.stream_native(request.clone().into(), options.clone()));
+    drop(model.create_background(request.into(), options));
 }
 
 #[test]

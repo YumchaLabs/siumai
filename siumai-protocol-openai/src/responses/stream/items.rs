@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
+use serde_json::Value;
 use siumai_core::{Error, LanguageStreamEvent};
 
+use super::super::replay::{timing_fields, timing_item_fields};
 use super::super::response::protocol_error;
 use super::super::video::VideoItemWire;
 use super::super::wire::{
     AnnotationWire, MessageItemWire, OutputContentPart, OutputItem, ReasoningTextWire,
     ToolCallerWire,
 };
-use super::alignment::reconcile_video_fields;
+use super::alignment::{reconcile_timing_fields, reconcile_video_fields, timing_value};
 use super::event::{ResponsesStreamEvent, required_u64};
 use super::tool_input::function_arguments_equal;
 use super::{ResponsesReplayStatus, ResponsesStreamDecoder, ResponsesWireDialect};
@@ -127,26 +129,34 @@ impl ResponsesStreamDecoder {
         let added = self.items.get(&output_index).cloned().ok_or_else(|| {
             protocol_error("OpenAI Responses completed an item that was never added")
         })?;
-        compare_item_transition(&added, &item, false, &mut self.replay_status)?;
         if let (OutputItem::Video(added), OutputItem::Video(done)) = (&added, &item)
             && let (Some(added), Some(done_fields)) =
                 (added.wire().as_object(), done.wire().as_object())
-            && ["call_id", "execution", "file_id", "video_id"]
-                .iter()
-                .any(|field| {
-                    done_fields
-                        .get(*field)
-                        .is_none_or(serde_json::Value::is_null)
-                        && added.get(*field).is_some_and(|value| !value.is_null())
-                })
+            && (added.get("frames").is_some_and(Value::is_object)
+                || ["call_id", "execution", "file_id", "video_id"]
+                    .iter()
+                    .any(|field| {
+                        done_fields.get(*field).is_none_or(Value::is_null)
+                            && added.get(*field).is_some_and(|value| !value.is_null())
+                    }))
         {
             let mut fields = done_fields.clone();
             reconcile_video_fields(&mut fields, added, false);
-            item = OutputItem::Video(Arc::new(VideoItemWire::decode(serde_json::Value::Object(
-                fields,
-            ))));
+            if fields != *done_fields {
+                item = OutputItem::Video(Arc::new(VideoItemWire::decode(Value::Object(fields))));
+                event.set_reconciled_item(item.clone());
+            }
+        } else if let Some(added) = timing_item_fields(&added) {
+            let kind = item.kind().to_owned();
+            let fields = match &mut item {
+                OutputItem::Unknown(timing) => &mut timing.raw,
+                OutputItem::ProviderTool(timing) => &mut timing.raw,
+                _ => unreachable!("timing items retain their raw fields"),
+            };
+            reconcile_timing_fields(fields, added, &kind);
             event.set_reconciled_item(item.clone());
         }
+        compare_item_transition(&added, &item, false, &mut self.replay_status)?;
         self.record_video_call_identity(output_index, &item)?;
 
         let mut events = Vec::new();
@@ -267,6 +277,9 @@ pub(super) fn compare_terminal_item(
             _ => replay_status.record_provider_item_conflict(),
         }
     }
+    if compare_timing_fields(streamed, terminal, replay_status) {
+        return Ok(());
+    }
     match (streamed, terminal) {
         (OutputItem::FunctionCall(_), OutputItem::FunctionCall(_)) => {
             if !function_calls_semantically_equal(streamed, terminal)? {
@@ -358,6 +371,9 @@ pub(super) fn compare_item_transition(
             ));
         }
     }
+    if compare_timing_fields(added, completed, replay_status) {
+        return Ok(());
+    }
 
     match (added, completed) {
         (OutputItem::Message(added), OutputItem::Message(completed)) => {
@@ -419,7 +435,14 @@ pub(super) fn compare_item_transition(
                 replay_status.record_provider_item_conflict();
             }
         }
-        (OutputItem::Video(_), OutputItem::Video(_)) => {}
+        (OutputItem::Video(added), OutputItem::Video(completed)) => {
+            if let (Some(added), Some(completed)) =
+                (added.wire().get("frames"), completed.wire().get("frames"))
+                && video_frame_options_conflict(added, completed)
+            {
+                replay_status.record_provider_item_conflict();
+            }
+        }
         (OutputItem::ProviderTool(added), OutputItem::ProviderTool(completed)) => {
             if stable_optional_changed(added.call_id(), completed.call_id())
                 || stable_optional_changed(added.caller(), completed.caller())
@@ -441,6 +464,41 @@ pub(super) fn compare_item_transition(
         }
     }
     Ok(())
+}
+
+fn compare_timing_fields(
+    earlier: &OutputItem,
+    later: &OutputItem,
+    replay_status: &mut ResponsesReplayStatus,
+) -> bool {
+    if let (Some(earlier_fields), Some(later_fields)) =
+        (timing_item_fields(earlier), timing_item_fields(later))
+    {
+        if timing_fields(earlier.kind()).iter().any(|field| {
+            let earlier = timing_value(earlier_fields.get(*field));
+            let later = timing_value(later_fields.get(*field));
+            earlier
+                .zip(later)
+                .is_some_and(|(earlier, later)| earlier != later)
+        }) {
+            replay_status.record_provider_item_conflict();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn video_frame_options_conflict(earlier: &Value, later: &Value) -> bool {
+    match (earlier, later) {
+        (Value::Object(earlier), Value::Object(later)) => earlier.iter().any(|(key, value)| {
+            later
+                .get(key)
+                .is_some_and(|later| video_frame_options_conflict(value, later))
+        }),
+        (Value::Null, _) | (_, Value::Null) => false,
+        (earlier, later) => earlier != later,
+    }
 }
 
 fn compare_video_identity(earlier: &OutputItem, later: &OutputItem) -> Result<(), Error> {

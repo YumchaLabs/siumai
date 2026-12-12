@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use siumai_core::{
     Error, ModelFamily, ProviderOptionBindingRequirement, ProviderOptionError, TypedProviderOptions,
 };
-use siumai_protocol_openai::responses::API_MODE_ID;
+use siumai_protocol_openai::responses::{API_MODE_ID, OutputItem, ResponsesVideoExecution};
 
 use super::tools::{CLOCK_TYPE, enabled_multi_agent, tool_type};
 
@@ -20,6 +22,8 @@ impl OpenAiPersistentReasoningDeadline {
 
 /// Opt in to the Responses persistent reasoning beta through [`siumai_core::CallOptions`].
 /// Add the hosted `clock` tool and leave reasoning effort unset in the final request.
+/// Checked raw `reasoning: null` disables this option. A raw `reasoning` object keeps
+/// this option unless it explicitly supplies `experimental`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenAiPersistentReasoning {
     deadline: OpenAiPersistentReasoningDeadline,
@@ -81,30 +85,34 @@ pub(super) fn take_typed_experimental(
     Ok(Some(experimental))
 }
 
-/// Persistent reasoning is an independent typed option. Raw experimental fields still take
-/// precedence when explicitly supplied.
-pub(super) fn restore_typed_experimental(reasoning: &mut Value, experimental: Value) {
-    if reasoning.is_null() {
-        *reasoning = Value::Object(Map::new());
-    }
-    if let Some(reasoning) = reasoning.as_object_mut() {
-        reasoning.entry("experimental").or_insert(experimental);
-    }
-}
-
-pub(super) fn validate_persistent_reasoning(body: &Value) -> Result<(), Error> {
+pub(super) fn validate_persistent_reasoning(
+    body: &Value,
+    previous_output: Option<&[OutputItem]>,
+) -> Result<(), Error> {
     let reasoning = &body["reasoning"];
     let persistent = &reasoning["experimental"]["persistent"];
-    let renews = body["input"].as_array().is_some_and(|input| {
-        input.iter().any(|item| {
-            tool_type(item) == Some("configuration_update")
-                && !item["reasoning"]["experimental"]["persistent"].is_null()
-        })
+    let input = body["input"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut renewals = input.iter().enumerate().filter(|(_, item)| {
+        tool_type(item) == Some("configuration_update")
+            && !item["reasoning"]["experimental"]["persistent"].is_null()
     });
-    if persistent.is_null() && !renews {
+    if let Some((index, _)) = renewals.next() {
+        if persistent.is_null() {
+            return Err(Error::invalid_input(
+                "OpenAI reasoning deadline renewal requires Persistent Reasoning configuration",
+            ));
+        }
+        if renewals.next().is_some() {
+            return Err(Error::invalid_input(
+                "OpenAI native input accepts at most one reasoning deadline renewal",
+            ));
+        }
+        validate_renewal_history(&input[..index], previous_output)?;
+    }
+    if persistent.is_null() {
         return Ok(());
     }
-    if !persistent.is_null() && persistent["deadline"].as_str() != Some("24h") {
+    if persistent["deadline"].as_str() != Some("24h") {
         return Err(Error::invalid_input(
             "OpenAI persistent reasoning requires the 24h deadline",
         ));
@@ -114,10 +122,13 @@ pub(super) fn validate_persistent_reasoning(body: &Value) -> Result<(), Error> {
             "OpenAI persistent reasoning cannot be combined with reasoning.effort",
         ));
     }
+    let choice = &body["tool_choice"];
     if !body["tools"]
         .as_array()
         .is_some_and(|tools| tools.iter().any(|tool| tool_type(tool) == Some(CLOCK_TYPE)))
-        || body["tool_choice"].as_str() == Some("none")
+        || !(choice.is_null()
+            || matches!(choice.as_str(), Some("auto" | "required"))
+            || tool_type(choice) == Some(CLOCK_TYPE))
     {
         return Err(Error::invalid_input(
             "OpenAI persistent reasoning requires the hosted clock tool to be enabled",
@@ -139,4 +150,67 @@ pub(super) fn validate_persistent_reasoning(body: &Value) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+fn validate_renewal_history(
+    input: &[Value],
+    previous_output: Option<&[OutputItem]>,
+) -> Result<(), Error> {
+    if previous_output.is_none()
+        && !input.iter().any(|item| {
+            item["role"].as_str() == Some("assistant")
+                || matches!(tool_type(item), Some("reasoning" | "reasoning_deadline"))
+                || pending_result_kind(
+                    tool_type(item),
+                    item["execution"].as_str() == Some("client"),
+                )
+                .is_some()
+        })
+    {
+        return Err(Error::invalid_input(
+            "OpenAI reasoning deadline renewal requires a stored or inline prior turn",
+        ));
+    }
+
+    let mut pending = BTreeSet::new();
+    let mut observe = |kind, call_id, client_video| {
+        if let Some(call_id) = call_id {
+            if let Some(result_kind) = pending_result_kind(kind, client_video) {
+                pending.insert((result_kind, call_id));
+            } else if let Some(kind) = kind {
+                pending.remove(&(kind, call_id));
+            }
+        }
+    };
+    for item in previous_output.into_iter().flatten() {
+        observe(
+            Some(item.kind()),
+            item.call_id(),
+            item.video_item()
+                .is_some_and(|video| video.execution() == ResponsesVideoExecution::Client),
+        );
+    }
+    for item in input {
+        observe(
+            tool_type(item),
+            item["call_id"].as_str(),
+            item["execution"].as_str() == Some("client"),
+        );
+    }
+    if !pending.is_empty() {
+        return Err(Error::invalid_input(
+            "OpenAI pending tool results must precede a reasoning deadline renewal",
+        ));
+    }
+    Ok(())
+}
+
+fn pending_result_kind(kind: Option<&str>, client_video: bool) -> Option<&'static str> {
+    match kind {
+        Some("function_call") => Some("function_call_output"),
+        Some("custom_tool_call") => Some("custom_tool_call_output"),
+        Some("video_metadata_call") if client_video => Some("video_metadata_call_output"),
+        Some("video_read_call") if client_video => Some("video_read_call_output"),
+        _ => None,
+    }
 }

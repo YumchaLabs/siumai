@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use siumai_core::{Error, ErrorKind};
 
 use crate::outbound::json_size;
@@ -16,10 +16,54 @@ pub const MAX_NATIVE_RESPONSES_INPUT_BYTES: usize = 128 * 1024 * 1024;
 pub(super) const MAX_NATIVE_RESPONSES_ITEMS: usize = 16_384;
 
 pub(super) fn is_timing_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "reasoning_deadline" | "current_time_reminder" | "clock_call" | "clock_call_output"
-    )
+    !timing_fields(kind).is_empty()
+}
+
+pub(super) fn timing_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "reasoning_deadline" => &["deadline", "reason"],
+        "current_time_reminder" => &["current_time"],
+        "clock_call" => &["call_id"],
+        "clock_call_output" => &["call_id", "output"],
+        _ => &[],
+    }
+}
+
+pub(super) fn timing_item_fields(item: &OutputItem) -> Option<&Map<String, Value>> {
+    if !is_timing_kind(item.kind()) {
+        return None;
+    }
+    match item {
+        OutputItem::ProviderTool(item) => Some(&item.raw),
+        OutputItem::Unknown(item) => Some(&item.raw),
+        _ => None,
+    }
+}
+
+pub(super) fn validate_timing_item(item: &OutputItem) -> Result<(), Error> {
+    if let Some(fields) = timing_item_fields(item) {
+        for field in timing_fields(item.kind()).iter().copied().chain(["id"]) {
+            let value = fields.get(field).and_then(Value::as_str);
+            if !value.is_some_and(|value| {
+                if matches!(field, "id" | "call_id") {
+                    valid_id(value)
+                } else {
+                    !value.trim().is_empty()
+                }
+            }) {
+                return Err(Error::invalid_input(match field {
+                    "deadline" => "OpenAI reasoning_deadline history requires a non-empty deadline",
+                    "reason" => "OpenAI reasoning_deadline history requires a non-empty reason",
+                    "current_time" => {
+                        "OpenAI current_time_reminder history requires a non-empty current_time"
+                    }
+                    "output" => "OpenAI clock_call_output history requires a non-empty output",
+                    _ => "OpenAI timing history requires valid item and call IDs",
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check that a terminal resource has complete item identities and call state.
@@ -57,6 +101,7 @@ pub fn validate_native_output(response: &ResponseWire) -> Result<(), Error> {
                 "native Responses history reused or supplied an invalid call ID",
             ));
         }
+        validate_timing_item(item)?;
         budget.charge(item)?;
     }
     validate_video_history(&response.output)?;
@@ -109,6 +154,7 @@ pub(super) fn valid_id(id: &str) -> bool {
 }
 
 pub(super) fn validate_replay_item(item: &OutputItem) -> Result<(), Error> {
+    validate_timing_item(item)?;
     if let OutputItem::Video(video) = item {
         video
             .complete()

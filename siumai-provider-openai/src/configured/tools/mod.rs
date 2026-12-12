@@ -13,7 +13,6 @@ use serde_json::{Map, Value};
 use siumai_core::ProviderOptionError;
 
 mod application;
-mod clock;
 mod containers;
 mod file_search;
 mod image_generation;
@@ -30,7 +29,6 @@ pub use application::{
     OpenAiInlineSkillSource, OpenAiLocalShellSkill, OpenAiShellEnvironment, OpenAiShellSkill,
     OpenAiShellTool,
 };
-pub(crate) use clock::CLOCK_TYPE;
 pub use containers::{
     OpenAiCodeInterpreterAutoContainer, OpenAiCodeInterpreterContainer, OpenAiCodeInterpreterTool,
     OpenAiContainerMemoryLimit, OpenAiContainerNetworkPolicy, OpenAiDomainSecret,
@@ -67,6 +65,7 @@ use validation::{rejected, validate_text};
 use web_search::OpenAiWebSearchPreviewToolWire;
 
 pub(crate) const MAX_RAW_TOOL_BYTES: usize = 1024 * 1024;
+pub(crate) const CLOCK_TYPE: &str = "clock";
 
 /// A provider-native OpenAI Responses tool.
 ///

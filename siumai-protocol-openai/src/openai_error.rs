@@ -15,6 +15,14 @@ const MAX_CLASSIFIER_TEXT_BYTES: usize = 8 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 256;
 pub(crate) const SERVER_IS_OVERLOADED: &str = "server_is_overloaded";
 
+pub(crate) fn unavailable_stream_error_code(error: &Error) -> &'static str {
+    if error.provider_code() == Some(SERVER_IS_OVERLOADED) {
+        SERVER_IS_OVERLOADED
+    } else {
+        "server_error"
+    }
+}
+
 /// A JSON decoding cause that retains the error location without retaining payload text.
 #[derive(Debug, thiserror::Error)]
 #[error("JSON {category:?} error at line {line}, column {column}")]

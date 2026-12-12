@@ -239,6 +239,67 @@ fn video_stream_rejects_changed_identity_and_reordered_terminal_snapshot() {
 }
 
 #[test]
+fn sparse_read_call_backfills_nested_crop_and_size_without_hiding_conflicts() {
+    let added = read_call(ResponsesVideoExecution::Client);
+    for conflict in [None, Some("done"), Some("terminal")] {
+        let mut decoder = ResponsesStreamDecoder::new(scope(), model());
+        frame(
+            &mut decoder,
+            json!({"type": "response.output_item.added", "output_index": 0, "item": added}),
+        )
+        .unwrap();
+        let mut done = json!({"type": "video_read_call", "id": "vr_1", "status": "completed",
+            "start_seconds": 1.0, "end_seconds": 3.0, "modalities": ["frames", "audio"], "compression": 0.05,
+            "frames": {"crop": {"width": 200}, "size": {"height": 60}}});
+        if conflict == Some("done") {
+            done["frames"]["size"]["width"] = json!(90);
+        }
+        let decoded = frame(
+            &mut decoder,
+            json!({"type": "response.output_item.done", "output_index": 0, "item": done}),
+        )
+        .unwrap();
+        assert_eq!(decoded.native().wire().field("item"), Some(&done));
+        let Some(ResponsesVideoItem::ReadCall(call)) = decoded.native().video_item() else {
+            panic!("reconciled read call expected");
+        };
+        let frames = call.frames.as_ref().unwrap();
+        assert_eq!(frames.fps, 2.0);
+        assert_eq!(frames.crop.unwrap().y, 2);
+        assert_eq!(
+            frames.size.unwrap().width,
+            if conflict == Some("done") { 90 } else { 120 }
+        );
+
+        let mut terminal = json!({"type": "video_read_call", "id": "vr_1", "frames": {"crop": {"y": 2}, "size": {"height": 60}}});
+        if conflict == Some("terminal") {
+            terminal["frames"]["crop"]["y"] = json!(3);
+        }
+        frame(
+            &mut decoder,
+            json!({"type": "response.completed", "response": response(&[terminal])}),
+        )
+        .unwrap();
+        assert_eq!(
+            decoder.replay_status().provider_item_conflicts(),
+            usize::from(conflict.is_some())
+        );
+        let mut expected = added.clone();
+        match conflict {
+            Some("done") => expected["frames"]["size"]["width"] = json!(90),
+            Some("terminal") => expected["frames"]["crop"]["y"] = json!(3),
+            _ => {}
+        }
+        assert_eq!(
+            decoder.terminal_response().unwrap().output[0]
+                .to_value()
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn native_terminal_recovers_assistant_phase_and_encrypted_reasoning() {
     let mut decoder = ResponsesStreamDecoder::new(scope(), model());
     let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "encrypted-state"});
@@ -371,6 +432,36 @@ fn wave_url(samples: u32) -> String {
 }
 
 #[test]
+fn client_video_extensible_wav_enforces_minimum_duration_and_read_end() {
+    let mut wire = read_call(ResponsesVideoExecution::Client);
+    wire["modalities"] = json!(["audio"]);
+    wire["frames"] = Value::Null;
+    let read = decode_item(wire);
+    let Some(ResponsesVideoItem::ReadCall(read)) = read.video_item() else {
+        panic!("audio read call expected");
+    };
+    for float in [false, true] {
+        let encode = |samples| {
+            let data = STANDARD.encode(extensible_wave(samples, 8_000, float));
+            let audio = ResponsesVideoAudio::new(1.0, format!("data:audio/wav;base64,{data}"));
+            ResponsesClientVideoOutput::read(
+                read,
+                ResponsesVideoResult::Data(ResponsesVideoMedia::default().with_audio(audio)),
+            )
+        };
+        assert!(encode(99).unwrap_err().message().contains("12.5 ms"));
+        assert!(encode(100).is_ok());
+        assert!(encode(16_000).is_ok());
+        assert!(
+            encode(16_001)
+                .unwrap_err()
+                .message()
+                .contains("beyond the requested interval")
+        );
+    }
+}
+
+#[test]
 fn native_input_charges_canonical_media_and_native_items_against_one_body_limit() {
     let output = hosted_output(IMAGE);
     let wire: ResponseWire = serde_json::from_value(response(&output)).unwrap();
@@ -402,8 +493,11 @@ fn native_input_charges_canonical_media_and_native_items_against_one_body_limit(
             &request,
             &options,
             &NoMediaAnnotations,
-            &insertions,
-            maximum,
+            ResponsesNativeInput {
+                insertions: &insertions,
+                previous_output: &[],
+                maximum_bytes: maximum,
+            },
         )
     };
     let body = encode(8192).unwrap();

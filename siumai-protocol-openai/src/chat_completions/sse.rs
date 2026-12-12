@@ -599,7 +599,7 @@ impl ChatCompletionsSseEncoder {
                     ));
                 }
                 let frames = vec![
-                    error_frame("upstream generation failed", error_kind_code(error.kind()))?,
+                    error_frame("upstream generation failed", error_code(error))?,
                     done_frame(),
                 ];
                 self.lifecycle = EncoderLifecycle::Terminal;
@@ -1124,8 +1124,8 @@ fn done_frame() -> Bytes {
     Bytes::from_static(b"data: [DONE]\n\n")
 }
 
-fn error_kind_code(kind: ErrorKind) -> &'static str {
-    match kind {
+fn error_code(error: &Error) -> &'static str {
+    match error.kind() {
         ErrorKind::InvalidInput => "invalid_input",
         ErrorKind::Configuration => "configuration_error",
         ErrorKind::Authentication => "authentication_error",
@@ -1135,7 +1135,7 @@ fn error_kind_code(kind: ErrorKind) -> &'static str {
         ErrorKind::QuotaExceeded => "quota_exceeded",
         ErrorKind::ContextWindowExceeded => "context_window_exceeded",
         ErrorKind::Timeout => "timeout",
-        ErrorKind::Unavailable => "unavailable",
+        ErrorKind::Unavailable => crate::openai_error::unavailable_stream_error_code(error),
         ErrorKind::Cancelled => "cancelled",
         ErrorKind::Transport => "transport_error",
         ErrorKind::Protocol => "protocol_error",

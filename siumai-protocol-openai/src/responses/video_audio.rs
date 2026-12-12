@@ -1,12 +1,30 @@
-use super::media::uncompressed_wav_size;
+use super::media::uncompressed_wav;
 
-pub(super) fn audio_duration(mime: &str, bytes: &[u8]) -> Option<(u64, u32)> {
-    match mime {
-        "audio/wav" | "audio/wave" | "audio/x-wav" => {
-            let (size, rate) = uncompressed_wav_size(bytes)?;
-            Some((size as u64, rate.try_into().ok()?))
-        }
-        _ => m4a_duration(bytes),
+pub(super) struct AudioClip {
+    pub(super) duration: u64,
+    pub(super) timescale: u32,
+    pub(super) known_decoded_bytes: usize,
+}
+
+pub(super) fn is_wav(mime: &str) -> bool {
+    matches!(mime, "audio/wav" | "audio/wave" | "audio/x-wav")
+}
+
+pub(super) fn audio_clip(mime: &str, bytes: &[u8]) -> Option<AudioClip> {
+    if is_wav(mime) {
+        let wav = uncompressed_wav(bytes)?;
+        Some(AudioClip {
+            duration: wav.sample_frames,
+            timescale: wav.sample_rate,
+            known_decoded_bytes: wav.data_bytes,
+        })
+    } else {
+        let (duration, timescale) = m4a_duration(bytes)?;
+        Some(AudioClip {
+            duration,
+            timescale,
+            known_decoded_bytes: 0,
+        })
     }
 }
 

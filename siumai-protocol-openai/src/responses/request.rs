@@ -317,7 +317,7 @@ pub fn encode_request_with_content_resolver(
     options: &RequestEncodingOptions,
     resolver: &dyn ResponsesContentAnnotationResolver,
 ) -> Result<Value, Error> {
-    encode_request_body(scope, model, request, options, resolver, &[], None)
+    encode_request_body(scope, model, request, options, resolver, None)
 }
 
 /// A provider-validated continuation item inserted before a canonical message (or at the end).
@@ -335,6 +335,14 @@ pub enum ResponsesContinuationItem<'a> {
     RenewPersistentReasoning,
 }
 
+/// Input entries and the stored turn's lookup-only output for native HTTP continuation.
+#[doc(hidden)]
+pub struct ResponsesNativeInput<'a> {
+    pub insertions: &'a [ResponsesInputInsertion<'a>],
+    pub previous_output: &'a [OutputItem],
+    pub maximum_bytes: usize,
+}
+
 /// Encode canonical messages and verified native continuation entries in a single input array.
 /// The caller owns provider scope, model, and continuation-policy validation.
 #[doc(hidden)]
@@ -344,18 +352,9 @@ pub fn encode_request_with_native_input(
     request: &LanguageRequest,
     options: &RequestEncodingOptions,
     resolver: &dyn ResponsesContentAnnotationResolver,
-    insertions: &[ResponsesInputInsertion<'_>],
-    maximum_bytes: usize,
+    native: ResponsesNativeInput<'_>,
 ) -> Result<Value, Error> {
-    encode_request_body(
-        scope,
-        model,
-        request,
-        options,
-        resolver,
-        insertions,
-        Some(maximum_bytes.min(MAX_NATIVE_RESPONSES_INPUT_BYTES)),
-    )
+    encode_request_body(scope, model, request, options, resolver, Some(native))
 }
 
 fn encode_request_body(
@@ -364,8 +363,7 @@ fn encode_request_body(
     request: &LanguageRequest,
     options: &RequestEncodingOptions,
     resolver: &dyn ResponsesContentAnnotationResolver,
-    insertions: &[ResponsesInputInsertion<'_>],
-    maximum_bytes: Option<usize>,
+    native: Option<ResponsesNativeInput<'_>>,
 ) -> Result<Value, Error> {
     request.validate().map_err(|source| {
         Error::new(ErrorKind::InvalidInput, "invalid language request").with_source(source)
@@ -484,8 +482,10 @@ fn encode_request_body(
         }
         reasoning.insert("effort".to_string(), Value::from(effort.as_str()));
     }
-    let budget = maximum_bytes
-        .map(|maximum| {
+    let budget = native
+        .as_ref()
+        .map(|native| {
+            let maximum = native.maximum_bytes.min(MAX_NATIVE_RESPONSES_INPUT_BYTES);
             body.insert("input".into(), Value::Array(Vec::new()));
             Ok::<_, Error>(NativeInputBudget::new(
                 maximum - measure_input_item(&body, maximum)?,
@@ -495,9 +495,9 @@ fn encode_request_body(
     let input = encode_input(
         scope,
         request,
-        options.media_dialect,
+        RequestMediaEncoder::new(options.media_dialect),
         resolver,
-        insertions,
+        native.as_ref(),
         budget,
     )?;
     if options.tools_disabled {
@@ -510,28 +510,34 @@ fn encode_request_body(
 fn encode_input(
     scope: &ProviderScope,
     request: &LanguageRequest,
-    dialect: ResponsesMediaDialect,
+    mut media: RequestMediaEncoder,
     resolver: &dyn ResponsesContentAnnotationResolver,
-    insertions: &[ResponsesInputInsertion<'_>],
+    native: Option<&ResponsesNativeInput<'_>>,
     budget: Option<NativeInputBudget>,
 ) -> Result<Vec<Value>, Error> {
-    let call_contexts = collect_native_call_contexts(&request.messages, scope, insertions)?;
+    let insertions = native.map_or(&[][..], |native| native.insertions);
+    let previous_output = native.map_or(&[][..], |native| native.previous_output);
+    let call_contexts =
+        collect_native_call_contexts(&request.messages, scope, insertions, previous_output)?;
     let mut input = InputItems {
         values: Vec::new(),
         budget,
+        identities: NativeItemIdentities::default(),
     };
-    let mut media = RequestMediaEncoder::new(dialect);
     let mut insertions = insertions.iter().peekable();
     for (index, message) in request.messages.iter().map(Some).chain([None]).enumerate() {
         while let Some(insertion) = insertions.next_if(|item| item.before_message == index) {
             match insertion.item {
                 ResponsesContinuationItem::Output(items) => {
                     for item in items {
-                        validate_replay_item(item)?;
-                        input.push_native(item)?;
+                        input.push_native(item, &mut media)?;
                     }
                 }
                 ResponsesContinuationItem::ClientVideo(output) => {
+                    input
+                        .identities
+                        .record_call("video_read_call_output", output.call_id())?;
+                    media.charge_decoded_audio(output.decoded_audio_bytes())?;
                     let budget = input
                         .budget
                         .as_mut()
@@ -566,6 +572,7 @@ fn encode_input(
 struct InputItems {
     values: Vec<Value>,
     budget: Option<NativeInputBudget>,
+    identities: NativeItemIdentities,
 }
 
 impl InputItems {
@@ -577,13 +584,58 @@ impl InputItems {
         Ok(())
     }
 
-    fn push_native(&mut self, item: &OutputItem) -> Result<(), Error> {
+    fn push_native(
+        &mut self,
+        item: &OutputItem,
+        media: &mut RequestMediaEncoder,
+    ) -> Result<(), Error> {
+        self.identities.record(item)?;
+        validate_replay_item(item)?;
         if let Some(budget) = &mut self.budget {
             budget.charge(item)?;
+        }
+        if let Some(video) = item.video_item() {
+            media.charge_decoded_audio(video.replay_audio_bytes()?)?;
         }
         self.values.push(encode_output_item(item)?);
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct NativeItemIdentities {
+    items: HashSet<String>,
+    calls: HashSet<(String, String)>,
+}
+
+impl NativeItemIdentities {
+    fn record(&mut self, item: &OutputItem) -> Result<(), Error> {
+        if let Some(id) = item.id()
+            && !self.items.insert(id.to_owned())
+        {
+            return Err(duplicate_native_identity());
+        }
+        if let Some(id) = item.call_id() {
+            let kind = match item.kind() {
+                "video_metadata_call" => "video_read_call",
+                "video_metadata_call_output" => "video_read_call_output",
+                kind => kind,
+            };
+            self.record_call(kind, id)?;
+        }
+        Ok(())
+    }
+
+    fn record_call(&mut self, kind: &str, id: &str) -> Result<(), Error> {
+        if !self.calls.insert((kind.to_owned(), id.to_owned())) {
+            return Err(duplicate_native_identity());
+        }
+        Ok(())
+    }
+}
+
+fn duplicate_native_identity() -> Error {
+    Error::invalid_input("OpenAI inline history contains duplicate native item or call identities")
 }
 
 fn encode_tools(
@@ -765,8 +817,12 @@ fn collect_native_call_contexts(
     messages: &[Message],
     scope: &ProviderScope,
     insertions: &[ResponsesInputInsertion<'_>],
+    previous_output: &[OutputItem],
 ) -> Result<BTreeMap<String, NativeCallContext>, Error> {
     let mut contexts = BTreeMap::new();
+    for item in previous_output {
+        collect_call_context(&mut contexts, item)?;
+    }
     for message in messages {
         for part in message.content() {
             let ContentPart::ProviderOpaque(opaque) = part.content() else {
@@ -802,9 +858,7 @@ fn collect_call_context(
             .map(|caller| serde_json::to_value(caller).unwrap_or(Value::Null)),
     };
     if contexts.insert(call_id.clone(), context).is_some() {
-        return Err(Error::invalid_input(
-            "OpenAI Responses history reused a tool call ID",
-        ));
+        return Err(duplicate_native_identity());
     }
     Ok(())
 }
@@ -838,7 +892,7 @@ fn encode_message(
     let suppression = NativeProjectionSuppression::from_message(message, &native_items)?;
 
     for item in native_items {
-        input.push_native(&item)?;
+        input.push_native(&item, media)?;
     }
 
     let message_role = message.role();
@@ -1028,15 +1082,13 @@ fn replayable_item(
             "OpenAI Responses history contained a native item that cannot be replayed",
         ));
     }
-    let item = serde_json::from_value::<OutputItem>(opaque.data().clone()).map_err(|source| {
+    serde_json::from_value::<OutputItem>(opaque.data().clone()).map_err(|source| {
         Error::new(
             ErrorKind::Protocol,
             "stored OpenAI Responses history item is malformed",
         )
         .with_source(source)
-    })?;
-    validate_replay_item(&item)?;
-    Ok(item)
+    })
 }
 
 fn validate_target_scope(scope: &ProviderScope) -> Result<(), Error> {
@@ -1378,5 +1430,84 @@ mod debug_tests {
         assert!(!debug.contains("responses-extra-canary"));
         assert!(!debug.contains("responses-tool-canary"));
         assert!(!debug.contains("Authorization"));
+    }
+}
+
+#[cfg(test)]
+mod audio_budget_tests {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use siumai_core::MediaPart;
+
+    use super::super::media::MAX_DECODED_AUDIO_BYTES;
+    use super::super::tests::{extensible_wave, scope};
+    use super::super::video::{
+        ResponsesVideoAudio, ResponsesVideoItem, ResponsesVideoMedia, ResponsesVideoResult,
+    };
+    use super::*;
+
+    #[test]
+    fn direct_audio_shares_its_decoded_budget_with_new_and_replayed_video_outputs() {
+        let call: OutputItem = serde_json::from_value(
+            json!({"type": "video_read_call", "id": "vr_1", "call_id": "read_1",
+            "status": "completed", "execution": "client", "video_id": "test-video",
+            "start_seconds": 0.0, "end_seconds": 1.0, "modalities": ["audio"]}),
+        )
+        .unwrap();
+        let Some(ResponsesVideoItem::ReadCall(read)) = call.video_item() else {
+            panic!("client read call expected");
+        };
+        let audio_url = STANDARD.encode(extensible_wave(100, 8_000, false));
+        let video = ResponsesClientVideoOutput::read(
+            read,
+            ResponsesVideoResult::Data(ResponsesVideoMedia::default().with_audio(
+                ResponsesVideoAudio::new(0.0, format!("data:audio/wav;base64,{audio_url}")),
+            )),
+        )
+        .unwrap();
+        let (mut output, _) = video.encode(4096).unwrap();
+        output["id"] = json!("vro_1");
+        let history = [call, serde_json::from_value(output).unwrap()];
+
+        let direct = ContentPart::Media(MediaPart::bytes(
+            "audio/wav",
+            extensible_wave(1, 8_000, false),
+        ));
+        let request = LanguageRequest::new(vec![Message::new(MessageRole::User, [direct])]);
+        for (before_message, item) in [
+            (1, ResponsesContinuationItem::ClientVideo(&video)),
+            (0, ResponsesContinuationItem::Output(&history)),
+        ] {
+            let insertions = [ResponsesInputInsertion {
+                before_message,
+                item,
+            }];
+            let native = ResponsesNativeInput {
+                insertions: &insertions,
+                previous_output: &[],
+                maximum_bytes: 8192,
+            };
+            let encode = |decoded| {
+                let mut media = RequestMediaEncoder::new(
+                    ResponsesMediaDialect::native().with_audio_input(true),
+                );
+                media.charge_decoded_audio(decoded).unwrap();
+                encode_input(
+                    &scope(),
+                    &request,
+                    media,
+                    &CacheOnlyAnnotations(&NoPromptCacheAnnotations),
+                    Some(&native),
+                    Some(NativeInputBudget::new(8192)),
+                )
+            };
+            let remaining = MAX_DECODED_AUDIO_BYTES - 202;
+            assert!(encode(remaining).is_ok());
+            assert!(
+                encode(remaining + 1)
+                    .unwrap_err()
+                    .message()
+                    .contains("64 MiB")
+            );
+        }
     }
 }

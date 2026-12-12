@@ -115,6 +115,27 @@ fn direct_audio_and_generic_files_use_the_configured_media_dialect() {
 }
 
 #[test]
+fn extensible_pcm_and_float_wav_enforce_the_direct_audio_duration_limit() {
+    for float in [false, true] {
+        let encode = |samples| {
+            let part = ContentPart::Media(MediaPart::bytes(
+                "audio/wav",
+                extensible_wave(samples, 1, float),
+            ));
+            encode_part(
+                &scope(),
+                MessageRole::User,
+                part,
+                true,
+                ResponsesContentNodeOptions::default(),
+            )
+        };
+        assert_eq!(encode(1200).unwrap()["type"], "input_audio");
+        assert!(encode(1201).unwrap_err().message().contains("20 minutes"));
+    }
+}
+
+#[test]
 fn audio_data_url_preserves_pcm_metadata_and_cache_breakpoint() {
     let part = ContentPart::Media(MediaPart::url(
         "audio/pcm",

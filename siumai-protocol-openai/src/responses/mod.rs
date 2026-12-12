@@ -41,7 +41,8 @@ pub use request::{
 };
 #[doc(hidden)]
 pub use request::{
-    ResponsesContinuationItem, ResponsesInputInsertion, encode_request_with_native_input,
+    ResponsesContinuationItem, ResponsesInputInsertion, ResponsesNativeInput,
+    encode_request_with_native_input,
 };
 pub use response::{DecodedResponse, decode_response, decode_response_resource};
 pub use stream::{

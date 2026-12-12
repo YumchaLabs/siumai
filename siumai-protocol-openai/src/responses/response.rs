@@ -15,6 +15,7 @@ use siumai_core::{
 use crate::openai_error::classify_stream_error;
 use crate::usage::merge_observed_count;
 
+use super::replay::{validate_replay_item, validate_video_history};
 use super::wire::{
     AnnotationWire, ItemStatus, MessageItemWire, OutputContentPart, OutputItem, ResponseStatus,
     ResponseUsageWire, ResponseWire,
@@ -144,10 +145,7 @@ pub(crate) fn decode_response_wire_with_replay(
 
     let portable = match &native.status {
         ResponseStatus::Completed | ResponseStatus::Incomplete => {
-            match project_response(&native, scope, requested_model, include_native_replay) {
-                Err(error) if !native_projection_limited(&native, &error) => return Err(error),
-                outcome => outcome,
-            }
+            project_terminal_response(&native, scope, include_native_replay)?
         }
         ResponseStatus::Failed => Err(failed_call_error(
             &native,
@@ -165,7 +163,7 @@ pub(crate) fn decode_response_wire_with_replay(
     Ok(DecodedResponse { native, portable })
 }
 
-pub(super) fn native_projection_limited(response: &ResponseWire, error: &Error) -> bool {
+fn native_projection_limited(response: &ResponseWire, error: &Error) -> bool {
     error.kind() == ErrorKind::ResponseLimit
         && response.output.iter().any(|item| {
             matches!(item, OutputItem::Video(_)) || super::replay::is_timing_kind(item.kind())
@@ -191,10 +189,33 @@ fn validate_resource_identity(native: &ResponseWire) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn project_response(
+pub(super) fn project_terminal_response(
     native: &ResponseWire,
     scope: &ProviderScope,
-    _requested_model: &ModelId,
+    include_native_replay: bool,
+) -> Result<Result<LanguageResponse, Error>, Error> {
+    let video_replay = validate_video_history(&native.output).and_then(|()| {
+        native
+            .output
+            .iter()
+            .filter(|item| matches!(item, OutputItem::Video(_)))
+            .try_for_each(validate_replay_item)
+    });
+    if let Err(source) = video_replay {
+        return Ok(Err(Error::unsupported(
+            "OpenAI video history is not replayable inline; use native Responses and stored continuation when available",
+        )
+        .with_source(source)));
+    }
+    match project_response(native, scope, include_native_replay) {
+        Err(error) if !native_projection_limited(native, &error) => Err(error),
+        outcome => Ok(outcome),
+    }
+}
+
+fn project_response(
+    native: &ResponseWire,
+    scope: &ProviderScope,
     include_native_replay: bool,
 ) -> Result<LanguageResponse, Error> {
     let response_model = ModelId::new(native.model.clone()).map_err(|source| {
@@ -319,12 +340,7 @@ fn project_item(
         },
         OutputItem::CustomToolCall(_) => {}
         OutputItem::Program(_) | OutputItem::ProgramOutput(_) => {}
-        OutputItem::Video(_) => {
-            if super::replay::validate_replay_item(item).is_err() {
-                return Ok(());
-            }
-        }
-        OutputItem::ProviderTool(_) | OutputItem::Unknown(_) => {}
+        OutputItem::Video(_) | OutputItem::ProviderTool(_) | OutputItem::Unknown(_) => {}
     }
 
     if include_native_replay {

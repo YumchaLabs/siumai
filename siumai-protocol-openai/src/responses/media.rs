@@ -9,7 +9,7 @@ use super::content::{
 };
 
 const MAX_AUDIO_URL_BYTES: usize = 50 * 1024 * 1024;
-const MAX_DECODED_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_DECODED_AUDIO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_AUDIO_SECONDS: usize = 20 * 60;
 
 /// Media kinds accepted by one Responses-compatible wire dialect.
@@ -232,7 +232,9 @@ impl RequestMediaEncoder {
                 }
                 Some((bytes.len(), sample_rate as usize * 2))
             }
-            _ if media_type == "audio/wav" => uncompressed_wav_size(bytes),
+            _ if media_type == "audio/wav" => {
+                uncompressed_wav(bytes).map(|wav| (wav.data_bytes, wav.bytes_per_second))
+            }
             _ => None,
         };
         if let Some((decoded_bytes, bytes_per_second)) = known_audio {
@@ -246,14 +248,19 @@ impl RequestMediaEncoder {
                     "OpenAI Responses audio clips must be at most 20 minutes",
                 ));
             }
-            let total = self.known_decoded_audio_bytes + decoded_bytes;
-            if total > MAX_DECODED_AUDIO_BYTES {
-                return Err(Error::invalid_input(
-                    "OpenAI Responses requests allow at most 64 MiB of decoded audio",
-                ));
-            }
-            self.known_decoded_audio_bytes = total;
+            self.charge_decoded_audio(decoded_bytes)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn charge_decoded_audio(&mut self, bytes: usize) -> Result<(), Error> {
+        let total = self.known_decoded_audio_bytes.saturating_add(bytes);
+        if total > MAX_DECODED_AUDIO_BYTES {
+            return Err(Error::invalid_input(
+                "OpenAI Responses requests allow at most 64 MiB of decoded audio",
+            ));
+        }
+        self.known_decoded_audio_bytes = total;
         Ok(())
     }
 }
@@ -329,32 +336,66 @@ fn audio_url_limit() -> Error {
     )
 }
 
-// Use size and byte rate only when both come from an uncompressed RIFF/WAVE file.
-// The provider measures decoded budget for other containers, hosted files, and stored history.
-pub(super) fn uncompressed_wav_size(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(super) struct UncompressedWav {
+    pub(super) data_bytes: usize,
+    pub(super) bytes_per_second: usize,
+    pub(super) sample_frames: u64,
+    pub(super) sample_rate: u32,
+}
+
+pub(super) fn uncompressed_wav(bytes: &[u8]) -> Option<UncompressedWav> {
     if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
         return None;
     }
     let mut chunks = bytes.get(12..)?;
-    let mut rate = None;
+    let mut format = None;
     let mut data_size = None;
     while let Some(header) = chunks.get(..8) {
         let length = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
         let data = chunks.get(8..)?.get(..length)?;
         match &header[..4] {
-            b"fmt " if matches!(data.get(..2)?, [1 | 3, 0]) => {
-                let byte_rate = u32::from_le_bytes(data.get(8..12)?.try_into().ok()?) as usize;
-                rate = (byte_rate != 0).then_some(byte_rate);
-            }
+            b"fmt " => format = Some(uncompressed_wav_format(data)?),
             b"data" => data_size = Some(length),
             _ => {}
         }
-        if let (Some(length), Some(rate)) = (data_size, rate) {
-            return Some((length, rate));
+        if let (Some(data_bytes), Some((sample_rate, block_align, byte_rate))) = (data_size, format)
+        {
+            let block_align = usize::from(block_align);
+            return data_bytes
+                .is_multiple_of(block_align)
+                .then_some(UncompressedWav {
+                    data_bytes,
+                    bytes_per_second: byte_rate as usize,
+                    sample_frames: (data_bytes / block_align) as u64,
+                    sample_rate,
+                });
         }
         chunks = chunks.get(8..)?.get(length.checked_add(length % 2)?..)?;
     }
     None
+}
+
+fn uncompressed_wav_format(format: &[u8]) -> Option<(u32, u16, u32)> {
+    format.get(..16)?;
+    match format.get(..2)? {
+        [1 | 3, 0] => {}
+        [0xfe, 0xff] => {
+            let extension_size = u16::from_le_bytes(format.get(16..18)?.try_into().ok()?);
+            if extension_size < 22
+                || format.len() < 18 + usize::from(extension_size)
+                || !matches!(format.get(24..28)?, [1 | 3, 0, 0, 0])
+                || format.get(28..40)? != b"\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let sample_rate = u32::from_le_bytes(format.get(4..8)?.try_into().ok()?);
+    let byte_rate = u32::from_le_bytes(format.get(8..12)?.try_into().ok()?);
+    let block_align = u16::from_le_bytes(format.get(12..14)?.try_into().ok()?);
+    (byte_rate != 0 && sample_rate.checked_mul(u32::from(block_align)) == Some(byte_rate))
+        .then_some((sample_rate, block_align, byte_rate))
 }
 
 fn encode_media(
@@ -514,7 +555,8 @@ mod tests {
         bytes.resize(44 + data_size as usize, 0);
 
         let mut encoder = RequestMediaEncoder::new(ResponsesMediaDialect::native());
-        assert_eq!(uncompressed_wav_size(&bytes), Some((2402, 2)));
+        let wav = uncompressed_wav(&bytes).unwrap();
+        assert_eq!((wav.data_bytes, wav.bytes_per_second), (2402, 2));
         assert!(
             encoder
                 .observe_audio_bytes(&bytes, "audio/wav", None)

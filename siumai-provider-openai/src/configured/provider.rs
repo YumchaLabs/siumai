@@ -47,7 +47,7 @@ use super::image_edit::{OpenAiImageEditModel, OpenAiImageEditOptions};
 use super::mode::OpenAiApiMode;
 use super::model::{OpenAiChatCompletionsModel, OpenAiResponsesModel};
 use super::options::{OpenAiChatCompletionsOptions, OpenAiResponsesOptions};
-use super::persistent_reasoning::{restore_typed_experimental, take_typed_experimental};
+use super::persistent_reasoning::take_typed_experimental;
 use super::profile::{OpenAiProfile, PROVIDER_ID};
 #[cfg(feature = "openai-realtime")]
 use super::realtime::{
@@ -1409,11 +1409,13 @@ impl OpenAiOptionMerger {
                     .map(|(name, value)| (name.clone(), value.clone())),
             );
         }
-        if let Some(experimental) = experimental {
-            restore_typed_experimental(
-                wire.entry("reasoning".to_string()).or_insert(Value::Null),
-                experimental,
-            );
+        if let Some(experimental) = experimental
+            && let Some(reasoning) = wire
+                .entry("reasoning".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+        {
+            reasoning.entry("experimental").or_insert(experimental);
         }
         let validation_wire = wire.clone().into_iter().collect::<Map<_, _>>();
         validate_raw_wire_shape(self.mode, &validation_wire)?;

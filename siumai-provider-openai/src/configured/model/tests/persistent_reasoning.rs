@@ -65,6 +65,15 @@ async fn persistent_reasoning_checks_the_final_generation_controls_and_tool_list
             "clock",
         ),
         (
+            request()
+                .with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()])
+                .with_tool_choice(siumai_core::ToolChoice::Named {
+                    name: "lookup".into(),
+                }),
+            with_clock.clone(),
+            "clock",
+        ),
+        (
             request().with_reasoning(ReasoningEffort::Low),
             with_clock.clone(),
             "reasoning.effort",
@@ -135,6 +144,32 @@ async fn persistent_reasoning_checks_the_final_generation_controls_and_tool_list
 }
 
 #[tokio::test]
+async fn explicit_raw_reasoning_null_disables_the_independent_typed_option() {
+    let server = MockServer::start().await;
+    let model = local_provider(&server)
+        .build()
+        .unwrap()
+        .responses(GPT_6_3_ASTRA)
+        .unwrap();
+    let options = CallOptions::default()
+        .with_provider_options_for(&model, &PERSISTENT)
+        .unwrap()
+        .with_raw_provider_options_for(&model, json!({"reasoning": null}))
+        .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(body_json(
+            json!({"model": GPT_6_3_ASTRA, "stream": false, "reasoning": null,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(deadline_exceeded(&[])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    model.generate_native(request(), options).await.unwrap();
+}
+
+#[tokio::test]
 async fn persistent_reasoning_replays_timing_items_and_encodes_an_ordered_renewal() {
     let server = MockServer::start().await;
     let provider = local_provider(&server)
@@ -153,12 +188,18 @@ async fn persistent_reasoning_replays_timing_items_and_encodes_an_ordered_renewa
         request().with_tools([ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap()]);
     let timing = timing_items();
     let mut events = Vec::new();
-    for (index, item) in timing[..4].iter().enumerate() {
+    let sparse = [
+        json!({"type": "reasoning_deadline", "id": "rd_1", "deadline": null, "reason": ""}),
+        json!({"type": "current_time_reminder", "id": "ctr_1"}),
+        json!({"type": "clock_call", "id": "cc_1", "call_id": ""}),
+        json!({"type": "clock_call_output", "id": "cco_1", "output": null}),
+    ];
+    for (index, (item, done)) in timing.iter().zip(sparse).enumerate() {
         events.push(
             json!({"type": "response.output_item.added", "output_index": index, "item": item}),
         );
         events.push(
-            json!({"type": "response.output_item.done", "output_index": index, "item": item}),
+            json!({"type": "response.output_item.done", "output_index": index, "item": done}),
         );
     }
     events
@@ -238,8 +279,99 @@ async fn persistent_reasoning_replays_timing_items_and_encodes_an_ordered_renewa
         .expect(1)
         .mount(&server)
         .await;
-    let response = model.generate_native(input, options).await.unwrap();
+    let response = model.generate_native_input(input, options).await.unwrap();
     assert!(
         matches!(response.portable().unwrap().termination(), LanguageTermination::Incomplete(LanguageIncompleteReason::Other(reason)) if reason == "reasoning_deadline_exceeded")
     );
+}
+
+#[tokio::test]
+async fn reasoning_renewal_requires_configuration_prior_turn_and_all_pending_results_first() {
+    let server = MockServer::start().await;
+    let model = local_provider(&server)
+        .with_responses_defaults(clock())
+        .build()
+        .unwrap()
+        .responses(GPT_6_3_ASTRA)
+        .unwrap();
+    let options = CallOptions::default()
+        .with_provider_options_for(&model, &PERSISTENT)
+        .unwrap();
+    let prior = json!({"id": "resp_waiting", "model": GPT_6_3_ASTRA, "status": "completed", "output": timing_items()});
+    let batch = crate::OpenAiResponsesOutputBatch::new(
+        Arc::new(serde_json::from_value(prior).unwrap()),
+        model
+            .runtime
+            .responses_replay_origin(model.model_id().clone(), Some(true)),
+    )
+    .unwrap();
+    let stored = OpenAiResponsesInput::from_previous_response(batch.clone());
+    let inline = OpenAiResponsesInput::new().with_output(batch.clone());
+    let result = Message::tool_result(ToolResult {
+        call_id: "call_lookup".into(),
+        name: "lookup".into(),
+        outcome: ToolOutcome::Success {
+            value: json!("available"),
+        },
+    });
+    let answered = stored.clone().with_message(result.clone());
+    for (input, options, expected) in [
+        (
+            OpenAiResponsesInput::new().with_reasoning_renewal(),
+            options.clone(),
+            "prior turn",
+        ),
+        (
+            OpenAiResponsesInput::new()
+                .with_reasoning_renewal()
+                .with_output(batch),
+            options.clone(),
+            "prior turn",
+        ),
+        (
+            answered.clone().with_reasoning_renewal(),
+            CallOptions::default(),
+            "requires Persistent Reasoning",
+        ),
+        (
+            stored.with_reasoning_renewal().with_message(result.clone()),
+            options.clone(),
+            "pending tool results",
+        ),
+        (
+            inline.with_reasoning_renewal().with_message(result),
+            options.clone(),
+            "pending tool results",
+        ),
+        (
+            answered
+                .clone()
+                .with_reasoning_renewal()
+                .with_reasoning_renewal(),
+            options.clone(),
+            "at most one",
+        ),
+    ] {
+        let error = model
+            .generate_native_input(input, options)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.message().contains(expected), "{error}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(body_json(json!({"model": GPT_6_3_ASTRA, "stream": false, "previous_response_id": "resp_waiting",
+            "tools": [{"type": "clock"}], "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}},
+            "input": [
+                {"type": "function_call_output", "call_id": "call_lookup", "output": "available"},
+                {"type": "configuration_update", "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}}},
+            ]})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(deadline_exceeded(&[])))
+        .expect(1).mount(&server).await;
+    model
+        .generate_native_input(answered.with_reasoning_renewal(), options)
+        .await
+        .unwrap();
 }

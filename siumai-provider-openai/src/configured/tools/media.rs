@@ -78,11 +78,15 @@ pub(crate) fn has_video_input(input: &Value) -> bool {
 }
 
 /// Check the provider's video rules on the final wire request, including raw tools and history.
-pub(crate) fn validate_video_request(body: &Value, native_http: bool) -> Result<(), Error> {
+pub(crate) fn validate_video_request(
+    body: &Value,
+    native_http: bool,
+    previous_execution: Option<OpenAiVideoReadExecution>,
+) -> Result<(), Error> {
     let tools = &body["tools"];
     let mut video_tools = input_array(tools).filter(|tool| tool_type(tool) == Some("video_read"));
     let Some(tool) = video_tools.next() else {
-        if has_video_input(&body["input"]) {
+        if previous_execution.is_some() || has_video_input(&body["input"]) {
             return Err(Error::invalid_input(
                 "OpenAI video references and video history require the video_read tool",
             ));
@@ -133,9 +137,10 @@ pub(crate) fn validate_video_request(body: &Value, native_http: bool) -> Result<
             "OpenAI background video_read requires store: false, inline input history, and omission of previous_response_id",
         ));
     }
-    if video_references(input)
-        .chain(input_array(input).filter(|item| is_video_item(item)))
-        .any(|item| item["execution"].as_str() != Some(execution.as_str()))
+    if previous_execution.is_some_and(|previous| previous != execution)
+        || video_references(input)
+            .chain(input_array(input).filter(|item| is_video_item(item)))
+            .any(|item| item["execution"].as_str() != Some(execution.as_str()))
     {
         return Err(Error::invalid_input(
             "OpenAI video input and history must match the video_read execution mode",
