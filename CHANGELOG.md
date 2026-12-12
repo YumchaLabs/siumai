@@ -4,6 +4,17 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/YumchaLabs/siumai/compare/v0.12.0...v0.12.1) - 2026-12-12
+
+### Added
+
+- *(openai)* add video_read, native continuation, and experimental persistent reasoning
+- *(openai)* add gpt-6.3-astra catalog, responses input_audio, and overload mapping
+
+### Fixed
+
+- *(openai)* resolve Astra video, continuation, persistent reasoning, and SSE audit findings
+
 ### Added
 
 - *(openai)* **GPT-6.3 Astra full Responses support**:

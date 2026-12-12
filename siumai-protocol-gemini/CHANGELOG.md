@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/YumchaLabs/siumai/compare/siumai-protocol-gemini-v0.12.0...siumai-protocol-gemini-v0.12.1) - 2026-12-12
+
+### Fixed
+
+- *(gemini)* harden partial settlement, builtin delta merge, and MCP backfill
+- *(gemini)* preserve built-in step metadata in interactions streaming and replay
+
 ## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-protocol-gemini-v0.11.0...siumai-protocol-gemini-v0.12.0) - 2026-12-10
 
 ### Added

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/YumchaLabs/siumai/compare/siumai-provider-audio-v0.12.0...siumai-provider-audio-v0.12.1) - 2026-12-12
+
+### Added
+
+- *(deepgram)* decode audio intelligence, entities, and speaker metadata
+
 ## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-provider-audio-v0.0.1-alpha.0...siumai-provider-audio-v0.12.0) - 2026-12-10
 
 ### Added
