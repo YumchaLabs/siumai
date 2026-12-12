@@ -3,7 +3,8 @@
 pub use crate::deepgram::{
     DeepgramConfigError, DeepgramCredential, DeepgramCredentialError, DeepgramProvider,
     DeepgramProviderBuilder, DeepgramRedaction, DeepgramSummarizeOption,
-    DeepgramTranscriptionModel, DeepgramTranscriptionOptions, VERSION,
+    DeepgramTranscriptionModel, DeepgramTranscriptionOptions, DeepgramTranscriptionResponse,
+    VERSION,
 };
 
 pub mod models {

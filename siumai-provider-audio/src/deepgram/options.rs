@@ -259,6 +259,7 @@ impl DeepgramTranscriptionOptions {
     }
 
     /// Redact supplied text parameters in Deepgram usage records.
+    /// Returned transcripts, audio intelligence, and usage counts still reflect the request.
     pub const fn with_redact_usage(mut self, enabled: bool) -> Self {
         self.redact_usage = Some(enabled);
         self
