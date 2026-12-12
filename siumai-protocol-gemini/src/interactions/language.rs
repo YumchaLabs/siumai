@@ -4,11 +4,14 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
-    Citation, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
-    LanguageRequest, LanguageResponse, LanguageTermination, MediaData, MediaPart, Message,
-    MessageRole, ModelId, OpaqueProviderItem, ProviderItemRelation, ProviderProvenance,
-    ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, Usage, Warning, WarningKind,
+    Citation, ContentPart, DEFAULT_OPAQUE_COLLECTION_BYTE_LIMIT, DEFAULT_OPAQUE_ITEM_LIMIT, Error,
+    ErrorKind, LanguageCompletionReason, LanguageIncompleteReason, LanguageRequest,
+    LanguageResponse, LanguageTermination, MediaData, MediaPart, Message, MessageRole, ModelId,
+    OpaqueProviderItem, ProviderItemRelation, ProviderProvenance, ProviderScope, ToolCall,
+    ToolChoice, ToolOutcome, ToolResult, Usage, Warning, WarningKind,
 };
+
+use crate::partial_output;
 
 use super::controls::{InteractionHostedTool, InteractionServiceTier, validate_hosted_tools};
 
@@ -27,6 +30,7 @@ const MAX_STEPS: usize = 256;
 const MAX_CONTENT_PARTS_PER_STEP: usize = 256;
 const MAX_RESPONSE_ID_BYTES: usize = 4 * 1024;
 const MAX_METADATA_TEXT_BYTES: usize = 4 * 1024;
+const MAX_MCP_SERVER_NAME_BYTES: usize = 256;
 const MAX_MODALITY_ENTRIES: usize = 32;
 const MAX_MODALITY_BYTES: usize = 64;
 const MAX_CITATION_TEXT_BYTES: usize = 4 * 1024;
@@ -372,7 +376,7 @@ pub fn decode_language_response(
 ) -> Result<DecodedInteraction, Error> {
     let (native, wire) = parse_interaction_resource(body)?;
     let status = wire.status;
-    let portable = project_interaction(wire, scope, requested_model)?;
+    let portable = project_interaction(wire, scope, requested_model, [], None)?;
     Ok(DecodedInteraction {
         native,
         status,
@@ -410,10 +414,12 @@ fn parse_interaction_resource(body: &[u8]) -> Result<(Value, InteractionWire), E
     Ok((native, wire))
 }
 
-pub(crate) fn project_interaction(
+pub(crate) fn project_interaction<'step>(
     wire: InteractionWire,
     scope: &ProviderScope,
     requested_model: &ModelId,
+    streamed_steps: impl IntoIterator<Item = &'step Value>,
+    streamed_usage: Option<Usage>,
 ) -> Result<Result<LanguageResponse, Error>, Error> {
     if wire.steps.len() > MAX_STEPS {
         return Err(Error::new(
@@ -442,7 +448,29 @@ pub(crate) fn project_interaction(
     for step in &wire.steps {
         project_step(step, scope, &response_model, &mut content, &mut warnings)?;
     }
-    let usage = decode_usage(wire.usage)?;
+    let mut streamed_steps = streamed_steps.into_iter().peekable();
+    if streamed_steps.peek().is_some() {
+        let mut streamed_content = Vec::new();
+        let mut streamed_warnings = Vec::new();
+        for step in streamed_steps {
+            project_step(
+                step,
+                scope,
+                &response_model,
+                &mut streamed_content,
+                &mut streamed_warnings,
+            )?;
+        }
+        if wire.steps.is_empty() || streamed_content != content {
+            return Err(Error::protocol_violation(
+                "Gemini streamed steps disagree with the terminal interaction",
+            ));
+        }
+    }
+    let usage = match streamed_usage {
+        Some(usage) => usage,
+        None => decode_usage(wire.usage)?,
+    };
     let mut provider = BTreeMap::new();
     if let Some(value) =
         checked_optional_text(wire.service_tier, MAX_METADATA_TEXT_BYTES, "service tier")?
@@ -477,9 +505,9 @@ pub(crate) fn project_interaction(
                 }
                 InteractionTerminal::Success(_) => unreachable!(),
             };
-            return Ok(Err(error.with_optional_partial(
-                crate::generate_content::partial_output(&content, &usage),
-            )));
+            return Ok(Err(
+                error.with_optional_partial(partial_output(&content, &usage))
+            ));
         }
     };
     let mut response = LanguageResponse::new(termination, content, usage)
@@ -589,6 +617,7 @@ fn encode_messages(
 ) -> Result<(Option<String>, Vec<Value>), Error> {
     let mut system = Vec::new();
     let mut steps = Vec::new();
+    let mut mcp_replay = McpReplay::new(messages);
     let mut conversation_started = false;
     for message in messages {
         match message.role() {
@@ -638,7 +667,7 @@ fn encode_messages(
             }
             MessageRole::Assistant => {
                 conversation_started = true;
-                encode_assistant_message(message, scope, model, &mut steps)?;
+                encode_assistant_message(message, scope, model, &mut steps, &mut mcp_replay)?;
             }
             MessageRole::Tool => {
                 conversation_started = true;
@@ -664,14 +693,14 @@ fn encode_messages(
     Ok((system, steps))
 }
 
-fn encode_assistant_message(
-    message: &Message,
+fn encode_assistant_message<'message>(
+    message: &'message Message,
     scope: &ProviderScope,
     model: &ModelId,
     steps: &mut Vec<Value>,
+    mcp_replay: &mut McpReplay<'message>,
 ) -> Result<(), Error> {
     let mut suppressed = BTreeSet::new();
-    let mut mcp_servers = BTreeMap::new();
     for (opaque_index, part) in message.content().iter().enumerate() {
         let ContentPart::ProviderOpaque(opaque) = part.content() else {
             continue;
@@ -721,15 +750,6 @@ fn encode_assistant_message(
                     suppressed.insert(index);
                 }
             }
-            "mcp_server_tool_call" => {
-                let step = opaque.data();
-                if let Some(id) = step["id"].as_str().filter(|id| !id.is_empty())
-                    && let Some(server_name) =
-                        step["server_name"].as_str().filter(|name| !name.is_empty())
-                {
-                    mcp_servers.entry(id).or_insert(server_name);
-                }
-            }
             _ => {}
         }
     }
@@ -770,17 +790,7 @@ fn encode_assistant_message(
                     pending_model_output.push(opaque.data().clone());
                 } else {
                     flush_model_output(&mut pending_model_output, steps);
-                    let mut step = opaque.data().clone();
-                    if step["type"] == "mcp_server_tool_result"
-                        && step
-                            .get("server_name")
-                            .is_none_or(|name| name.is_null() || name.as_str() == Some(""))
-                        && let Some(call_id) = step["call_id"].as_str()
-                        && let Some(&server_name) = mcp_servers.get(call_id)
-                    {
-                        step["server_name"] = Value::String(server_name.to_owned());
-                    }
-                    steps.push(step);
+                    steps.push(mcp_replay.encode_step(opaque)?);
                 }
             }
             _ => {
@@ -793,6 +803,101 @@ fn encode_assistant_message(
     }
     flush_model_output(&mut pending_model_output, steps);
     Ok(())
+}
+
+struct McpReplay<'message> {
+    calls: BTreeMap<&'message str, &'message Value>,
+    remaining_bytes: usize,
+}
+
+impl<'message> McpReplay<'message> {
+    fn new(messages: &[Message]) -> Self {
+        let replay_bytes: usize = messages
+            .iter()
+            .flat_map(Message::content)
+            .filter_map(|part| match part.content() {
+                ContentPart::ProviderOpaque(item) => Some(item.encoded_json_bytes()),
+                _ => None,
+            })
+            .sum();
+        Self {
+            calls: BTreeMap::new(),
+            remaining_bytes: DEFAULT_OPAQUE_COLLECTION_BYTE_LIMIT.saturating_sub(replay_bytes),
+        }
+    }
+
+    fn encode_step(&mut self, item: &'message OpaqueProviderItem) -> Result<Value, Error> {
+        let step = item.data();
+        match step["type"].as_str() {
+            Some("mcp_server_tool_call") => {
+                mcp_server_name(step)?;
+                if let Some(id) = step["id"].as_str().filter(|id| !id.is_empty())
+                    && self
+                        .calls
+                        .insert(id, step)
+                        .is_some_and(|prior| prior != step)
+                {
+                    return Err(Error::invalid_input(
+                        "Gemini MCP replay contains conflicting calls with the same ID",
+                    ));
+                }
+            }
+            Some("mcp_server_tool_result") => {
+                if mcp_server_name(step)?.is_none()
+                    && let Some(call_id) = step["call_id"].as_str()
+                    && let Some(&call) = self.calls.get(call_id)
+                    && let Some(name) = mcp_server_name(call)?
+                {
+                    return self.backfill_server_name(item, name);
+                }
+            }
+            _ => {}
+        }
+        Ok(step.clone())
+    }
+
+    fn backfill_server_name(
+        &mut self,
+        item: &OpaqueProviderItem,
+        name: &str,
+    ) -> Result<Value, Error> {
+        let encoded_name = serde_json::to_string(name).map_err(|source| {
+            Error::new(
+                ErrorKind::Internal,
+                "Gemini MCP server name could not be encoded",
+            )
+            .with_source(source)
+        })?;
+        let added_bytes = match item.data().get("server_name") {
+            None => encoded_name.len() + r#","server_name":"#.len(),
+            Some(Value::Null) => encoded_name.len().saturating_sub("null".len()),
+            Some(_) => encoded_name.len() - r#""""#.len(),
+        };
+        if added_bytes > self.remaining_bytes
+            || item.encoded_json_bytes() + added_bytes > DEFAULT_OPAQUE_ITEM_LIMIT
+        {
+            return Err(Error::invalid_input(
+                "Gemini MCP server-name backfill exceeded the opaque replay budget",
+            ));
+        }
+        self.remaining_bytes -= added_bytes;
+        let mut step = item.data().clone();
+        step["server_name"] = Value::String(name.to_owned());
+        Ok(step)
+    }
+}
+
+fn mcp_server_name(step: &Value) -> Result<Option<&str>, Error> {
+    match step.get("server_name") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) if name.is_empty() => Ok(None),
+        Some(Value::String(name)) if valid_bounded_text(name, MAX_MCP_SERVER_NAME_BYTES) => {
+            Ok(Some(name))
+        }
+        _ => Err(Error::invalid_input(
+            "Gemini MCP server_name must be a bounded string without control characters",
+        )),
+    }
 }
 
 fn validate_replay_item(
@@ -1525,8 +1630,8 @@ pub(crate) struct ModalityTokensWire {
 mod tests {
     use super::*;
     use siumai_core::{
-        ApiModeId, PlatformId, ProtocolId, ProviderId, ReplayDomain, ReplayDomainId, ToolSpec,
-        UsageValue,
+        ApiModeId, PartialLanguageOutputBudget, PlatformId, ProtocolId, ProviderId, ReplayDomain,
+        ReplayDomainId, ToolSpec, UsageValue,
     };
 
     fn scope() -> ProviderScope {
@@ -1537,6 +1642,168 @@ mod tests {
             .with_replay_domain(ReplayDomain::official(
                 ReplayDomainId::new("google-gemini-api").unwrap(),
             ))
+    }
+
+    #[test]
+    fn failed_response_keeps_evidence_beyond_partial_output_limits() {
+        let scope = scope();
+        let model = ModelId::new("future-model").unwrap();
+        let budget = PartialLanguageOutputBudget::default();
+        let long_text = "é".repeat(budget.max_item_bytes() / 2 + 1);
+        let cases = [
+            vec![json!({"type":"text", "text":"first"}); budget.max_items() + 1],
+            vec![json!({"type":"text", "text":long_text})],
+        ];
+        for content in cases {
+            for tokens in [None, Some(0), Some(7)] {
+                let body = json!({
+                    "status":"failed",
+                    "steps":[{"type":"model_output", "content":content}],
+                    "usage":{"total_tokens":tokens},
+                });
+                let error =
+                    decode_language_response(&serde_json::to_vec(&body).unwrap(), &scope, &model)
+                        .unwrap()
+                        .into_result()
+                        .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Provider);
+                let partial = error.partial().unwrap();
+                partial.validate().unwrap();
+                assert_eq!(partial.usage().total_tokens_opt(), tokens);
+                if content.len() > 1 {
+                    assert_eq!(partial.content().len(), budget.max_items());
+                } else {
+                    let text = partial.output_text().unwrap();
+                    assert!(!text.is_empty() && text.len() < long_text.len());
+                    assert!(long_text.starts_with(&text));
+                }
+            }
+        }
+    }
+
+    fn native_history(steps: impl IntoIterator<Item = Value>) -> Message {
+        let scope = scope();
+        let model = ModelId::new("future-model").unwrap();
+        Message::assistant_parts(
+            steps.into_iter().map(|step| {
+                ContentPart::ProviderOpaque(opaque_step(&step, &scope, &model).unwrap())
+            }),
+        )
+        .unwrap()
+    }
+
+    fn encode_history(request: &LanguageRequest) -> Result<Value, Error> {
+        encode_language_request(
+            request,
+            &ModelId::new("future-model").unwrap(),
+            &scope(),
+            &InteractionLanguageConfig::default(),
+            false,
+        )
+    }
+
+    #[test]
+    fn mcp_replay_only_backfills_from_prior_calls_in_message_order() {
+        let call = json!({"type":"mcp_server_tool_call", "id":"call-1", "server_name":"tickets"});
+        let result = json!({"type":"mcp_server_tool_result", "call_id":"call-1", "result":"ok"});
+        let result_with = |name| {
+            let mut step = result.clone();
+            step["server_name"] = name;
+            step
+        };
+        let request = LanguageRequest::new(vec![
+            native_history([result.clone(), call.clone()]),
+            Message::user("continue"),
+            native_history([
+                result.clone(),
+                result_with(Value::Null),
+                result_with(json!("")),
+                result_with(json!("explicit-server")),
+            ]),
+        ]);
+        let filled = result_with(json!("tickets"));
+        let replay = encode_history(&request).unwrap();
+        assert_eq!(
+            replay["input"],
+            json!([
+                result, call, {"type":"user_input", "content":[{"type":"text", "text":"continue"}]},
+                filled, filled, filled, result_with(json!("explicit-server")),
+            ])
+        );
+    }
+
+    #[test]
+    fn mcp_replay_rejects_conflicting_call_ids_across_messages() {
+        let request = LanguageRequest::new(vec![
+            native_history([
+                json!({"type":"mcp_server_tool_call", "id":"call-1", "server_name":"first"}),
+            ]),
+            native_history([
+                json!({"type":"mcp_server_tool_call", "id":"call-1", "server_name":"second"}),
+            ]),
+            native_history([
+                json!({"type":"mcp_server_tool_result", "call_id":"call-1", "result":"ok"}),
+            ]),
+        ]);
+        let error = encode_history(&request).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.message().contains("conflicting calls"));
+    }
+
+    #[test]
+    fn mcp_replay_rejects_invalid_server_names_before_backfilling() {
+        for invalid in [
+            json!("s".repeat(900 * 1024)),
+            json!("server\nname"),
+            json!(42),
+        ] {
+            let request = LanguageRequest::new(vec![native_history([
+                json!({"type":"mcp_server_tool_call", "id":"call-1", "server_name":invalid}),
+                json!({"type":"mcp_server_tool_result", "call_id":"call-1", "result":"ok"}),
+            ])]);
+            let error = encode_history(&request).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(error.message().contains("server_name"));
+        }
+    }
+
+    #[test]
+    fn mcp_replay_charges_backfill_to_item_and_collection_budgets() {
+        let scope = scope();
+        let model = ModelId::new("future-model").unwrap();
+        let server_name = "s".repeat(MAX_MCP_SERVER_NAME_BYTES);
+        let call = json!({"type":"mcp_server_tool_call", "id":"call-1", "server_name":server_name});
+        let empty = json!({"type":"mcp_server_tool_result", "call_id":"call-1", "result":""});
+        let base_bytes = opaque_step(&empty, &scope, &model)
+            .unwrap()
+            .encoded_json_bytes();
+        let mut filled = empty.clone();
+        filled["server_name"] = json!(server_name);
+        let added_bytes = opaque_step(&filled, &scope, &model)
+            .unwrap()
+            .encoded_json_bytes()
+            - base_bytes;
+        for (result_bytes, copies) in [
+            (DEFAULT_OPAQUE_ITEM_LIMIT, 1),
+            (
+                DEFAULT_OPAQUE_ITEM_LIMIT - added_bytes,
+                DEFAULT_OPAQUE_COLLECTION_BYTE_LIMIT / DEFAULT_OPAQUE_ITEM_LIMIT,
+            ),
+        ] {
+            let mut result = empty.clone();
+            result["result"] = json!("x".repeat(result_bytes - base_bytes));
+            let request = LanguageRequest::new(vec![native_history(
+                std::iter::once(call.clone()).chain(std::iter::repeat_n(result, copies)),
+            )]);
+            request.validate().unwrap();
+            let error = encode_history(&request).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(
+                error
+                    .message()
+                    .contains("backfill exceeded the opaque replay budget")
+            );
+        }
     }
 
     #[test]

@@ -6,10 +6,12 @@ use siumai_core::{
     ResponseDiagnostics, StreamTerminal, UsageUpdate,
 };
 
+use crate::partial_output;
+
 use super::language::{
     MAX_RESPONSE_BODY_BYTES, UsageMetadataWire, compatible_text_part, encoded_json_size,
-    is_code_part, merge_response_text, partial_output, project_response_part,
-    project_response_value, valid_bounded_text,
+    is_code_part, merge_response_text, project_response_part, project_response_value,
+    valid_bounded_text,
 };
 
 pub(super) const MAX_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
