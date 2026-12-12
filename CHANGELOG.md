@@ -8,15 +8,6 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ### Added
 
-- *(openai)* add video_read, native continuation, and experimental persistent reasoning
-- *(openai)* add gpt-6.3-astra catalog, responses input_audio, and overload mapping
-
-### Fixed
-
-- *(openai)* resolve Astra video, continuation, persistent reasoning, and SSE audit findings
-
-### Added
-
 - *(openai)* **GPT-6.3 Astra full Responses support**:
   - Added `GPT_6_3_ASTRA` (`"gpt-6.3-astra"`) and `OpenAiModelClass::Gpt63Astra` across Responses and Chat Completions profiles, marked expired 2026-12-11 `gpt-5` / `o3` / `o3-pro` entries as `Retired`, and published the [GPT-6.3 Astra guide](docs/providers/openai-astra.md).
   - Added native Responses direct audio input (`input_audio` via inline base64 `audio_url` or `ProviderScope`-bound `OpenAiFileReference`, supporting container audio, raw mono PCM16 LE at 8,000–48,000 Hz, `WAVE_FORMAT_EXTENSIBLE`, and `prompt_cache_breakpoint` + TTL) via `OpenAiResponsesContentOptions` while keeping `OpenAiContentOptions` `Copy` and backwards-compatible.
