@@ -160,7 +160,7 @@ async fn openai_sse_emits_error_and_done_when_failing_or_cancelling_after_text_d
     assert_eq!(
         decode_frame(&frames[2]),
         json!({"error": {
-            "message": "upstream generation failed", "type": "stream_error", "code": "unavailable",
+            "message": "upstream generation failed", "type": "stream_error", "code": "server_error",
         }})
     );
     assert_eq!(frames[3], &b"data: [DONE]\n\n"[..]);
