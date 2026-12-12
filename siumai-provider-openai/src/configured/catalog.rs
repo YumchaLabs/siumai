@@ -2,7 +2,7 @@
 //!
 //! Model IDs remain open. These constants support explicit introspection only
 //! and never form an execution allowlist. Current IDs and lifecycle notices
-//! were checked on 2026-12-10 against the official [model catalog](https://developers.openai.com/api/docs/models)
+//! were checked on 2026-12-12 against the official [model catalog](https://developers.openai.com/api/docs/models)
 //! and [deprecation schedule](https://developers.openai.com/api/docs/deprecations).
 
 use jiff::civil::Date;
@@ -20,6 +20,8 @@ use super::transcription::{
     GPT_4O_TRANSCRIBE, GPT_4O_TRANSCRIBE_DIARIZE, GPT_TRANSCRIBE, WHISPER_1,
 };
 
+/// GPT-6.3 Astra model ID for Responses and Chat Completions.
+pub const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
 /// GPT-6.2 Astra model ID.
 pub const GPT_6_2_ASTRA: &str = "gpt-6.2-astra";
 /// GPT-6.2 Sol model ID.
@@ -84,7 +86,7 @@ pub struct OpenAiModelShutdown {
     pub replacements: &'static [&'static str],
 }
 
-/// Look up shutdown advice for selected exact model IDs, verified 2026-12-10.
+/// Look up shutdown advice for selected exact model IDs, verified 2026-12-12.
 /// Unknown IDs have no advice and remain locally constructible.
 pub fn model_shutdown_advisory(model: &str) -> Option<OpenAiModelShutdown> {
     let (year, month, day, replacements): (_, _, _, &'static [&'static str]) = match model {
@@ -143,6 +145,7 @@ pub fn model_shutdown_advisory(model: &str) -> Option<OpenAiModelShutdown> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum OpenAiModelClass {
+    Gpt63Astra,
     Gpt62Astra,
     Gpt62Sol,
     Gpt6Astra,
@@ -175,6 +178,7 @@ impl OpenAiModelClass {
 /// Classify exact current model IDs without blocking future model IDs.
 pub fn classify_model(model: &str) -> OpenAiModelClass {
     match model {
+        GPT_6_3_ASTRA => OpenAiModelClass::Gpt63Astra,
         GPT_6_2_ASTRA => OpenAiModelClass::Gpt62Astra,
         GPT_6_2_SOL => OpenAiModelClass::Gpt62Sol,
         GPT_6_ASTRA => OpenAiModelClass::Gpt6Astra,
@@ -199,6 +203,7 @@ mod tests {
     #[test]
     fn classification_uses_official_exact_ids_without_guessing_future_variants() {
         for (id, documented_id, class) in [
+            (GPT_6_3_ASTRA, "gpt-6.3-astra", OpenAiModelClass::Gpt63Astra),
             (GPT_6_2_ASTRA, "gpt-6.2-astra", OpenAiModelClass::Gpt62Astra),
             (GPT_6_2_SOL, "gpt-6.2-sol", OpenAiModelClass::Gpt62Sol),
             (GPT_6_ASTRA, "gpt-6-astra", OpenAiModelClass::Gpt6Astra),

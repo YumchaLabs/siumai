@@ -4,6 +4,8 @@ use siumai_core::{
 };
 use siumai_protocol_openai::{PromptCacheAnnotationResolver, PromptCacheNodeOptions};
 
+use super::responses_content::OpenAiResponsesContentOptions;
+
 /// OpenAI controls attached to one canonical message-content node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,18 +36,27 @@ impl PromptCacheAnnotationResolver for OpenAiAnnotationResolver {
         &self,
         annotations: &ContentAnnotations,
     ) -> Result<PromptCacheNodeOptions, Error> {
-        annotations
-            .decode::<OpenAiContentOptions>()
-            .map(|value| {
-                value.map_or_else(PromptCacheNodeOptions::default, |_| {
-                    PromptCacheNodeOptions::default().with_explicit_breakpoint(true)
-                })
-            })
-            .map_err(|source| {
-                Error::new(ErrorKind::InvalidInput, "invalid OpenAI content annotation")
-                    .with_source(source)
-            })
+        if annotations
+            .namespaces()
+            .any(|namespace| namespace.as_str() == OpenAiResponsesContentOptions::NAMESPACE)
+        {
+            return Err(Error::unsupported(
+                "OpenAI Responses content annotations require the Responses API",
+            ));
+        }
+        Ok(PromptCacheNodeOptions::default()
+            .with_explicit_breakpoint(explicit_breakpoint(annotations)?))
     }
+}
+
+pub(super) fn explicit_breakpoint(annotations: &ContentAnnotations) -> Result<bool, Error> {
+    annotations
+        .decode::<OpenAiContentOptions>()
+        .map(|options| options.is_some())
+        .map_err(|source| {
+            Error::new(ErrorKind::InvalidInput, "invalid OpenAI content annotation")
+                .with_source(source)
+        })
 }
 
 #[cfg(test)]
