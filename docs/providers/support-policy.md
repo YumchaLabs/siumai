@@ -92,7 +92,7 @@ lists `intentionally deferred` surfaces. Account and model availability remain h
 | `minimax` | Verified Messages, Chat Completions, and bounded Responses with typed thinking and service tiers. Portable image generation including H3 and buffered speech, plus native files, H3 video tasks, music, input-token counting, and voice lifecycle. | WebSocket speech streaming and hidden polling workflows. |
 | `deepseek` | Verified Chat Completions, Responses, and Anthropic-compatible Messages with bounded Flash image input. Explicit experimental beta Chat supports strict tools and assistant prefix. | Non-language products and image input through beta Chat. |
 | `cohere` | Native v2 Chat (`POST /v2/chat`) with streaming, tools, typed thinking, and structured output. Native v2 Embedding and Rerank and model-less audio transcription. | Streaming transcription. |
-| `deepgram` | Native final-result prerecorded transcription and buffered Aura speech. | Flux and live transcription. |
+| `deepgram` | Native final-result prerecorded transcription (with audio intelligence, entities, paragraphs, and speaker-label metadata) and buffered Aura speech. | Flux and live transcription. |
 | `elevenlabs` | Native buffered single-voice speech synthesis and final-result batch transcription. | Streaming speech, realtime transcription sessions, and broad resource clients. |
 | `openrouter` | Chat Completions with typed provider routing, reasoning, transforms, and usage controls. | Other model families and other OpenRouter API modes. |
 | `azure-openai` | Deployment-bound Language, Embedding, Image, Speech, and Transcription. Resource `/openai/v1` supports explicit Responses alongside default Chat Completions. | Responses on legacy deployment routes and Speech on legacy `2024-10-21`. |
@@ -165,7 +165,7 @@ The rows below mirror the verified family claims in the provider-owned profiles.
 | `cohere` / Cohere | `cohere` / `public-api` | Language | `cohere-native` / `v2-chat` | `native` | `stable` | https://docs.cohere.com/v2/reference/chat | 2026-12-07 |
 | `cohere` / Cohere | `cohere` / `public-api` | Embedding | `cohere-native` / `v2` | `native` | `stable` | https://docs.cohere.com/v2/reference/embed | 2026-12-07 |
 | `cohere` / Cohere | `cohere` / `public-api` | Rerank | `cohere-native` / `v2` | `native` | `stable` | https://docs.cohere.com/v2/reference/rerank | 2026-12-07 |
-| `deepgram` / Deepgram | `deepgram` / `public-api` | Transcription | `deepgram-prerecorded` / `prerecorded` | `native` | `stable` | https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded | 2026-12-07 |
+| `deepgram` / Deepgram | `deepgram` / `public-api` | Transcription | `deepgram-prerecorded` / `prerecorded` | `native` | `stable` | https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded | 2026-12-12 |
 | `deepgram` / Deepgram | `deepgram` / `public-api` | Speech | `deepgram-aura-tts` / `tts` | `native` | `stable` | https://developers.deepgram.com/reference/text-to-speech/speak-request | 2026-12-07 |
 | `elevenlabs` / ElevenLabs | `elevenlabs` / `public-api` | Speech | `elevenlabs-native` / `text-to-speech` | `native` | `stable` | https://elevenlabs.io/docs/api-reference/text-to-speech/convert | 2026-12-07 |
 | `elevenlabs` / ElevenLabs | `elevenlabs` / `public-api` | Transcription | `elevenlabs-speech-to-text` / `batch-transcription` | `native` | `stable` | https://elevenlabs.io/docs/api-reference/speech-to-text/convert | 2026-12-07 |
