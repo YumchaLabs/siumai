@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::future::BoxFuture;
+use siumai_core::fallback::failover_interrupted;
 use siumai_core::{
     CallOptions, Error, ErrorKind, FallbackEvent, FallbackPlan, LanguageModel, LanguageRequest,
     Message, PartialLanguageOutput, ProviderOptionPatch, RouteId, ToolChoice,
@@ -21,7 +22,7 @@ use crate::{
 };
 
 use super::model_step::{InFlightStep, invoke};
-use super::{Halt, RepairDefaults, RunEngine, WaitResult, checked_deadline, wait_for};
+use super::{Halt, RepairDefaults, RunEngine, RunMode, WaitResult, checked_deadline, wait_for};
 
 const MAX_FALLBACK_DEPTH: usize = 16;
 
@@ -370,6 +371,16 @@ impl<T> RunEngine<T> {
             step.deadline,
         )
         .await;
+        let probe_stream = matches!(self.mode, RunMode::Stream)
+            && fallback_options
+                .is_some_and(|(plan, _)| plan.fail_over_on_pre_output_stream_errors());
+        let result = match result {
+            Ok(call) if probe_stream => {
+                self.ensure_allowed_route(call.actual_route())?;
+                call.probe_stream(self.stream_timing()).await
+            }
+            result => result,
+        };
         transition.outcome = match &result {
             Ok(call) => {
                 (transition.target, transition.route) = call.execution_identity(candidate.as_ref());
@@ -384,7 +395,9 @@ impl<T> RunEngine<T> {
         {
             self.record_transition(transition).await;
         }
-        if let Err(Halt::Failed(error)) = &result {
+        if let Err(Halt::Failed(error)) = &result
+            && !error.is_pre_output_stream_failure()
+        {
             let usage = error
                 .partial()
                 .map(PartialLanguageOutput::usage)
@@ -493,6 +506,8 @@ impl<T> RunEngine<T> {
                     Error::invalid_input("model fallback plan exceeds the candidate limit").into(),
                 ));
             }
+            let probe_stream = matches!(self.mode, RunMode::Stream)
+                && plan.fail_over_on_pre_output_stream_errors();
             let record_all = record_all_outer || total_candidates > 1;
             for (attempt, candidate) in candidates.iter().enumerate() {
                 let strip_mismatched = strip_mismatched_outer
@@ -501,8 +516,21 @@ impl<T> RunEngine<T> {
                     .fallback_plan()
                     .filter(|nested| !nested.candidates().is_empty())
                 {
-                    self.try_candidates(step, nested_plan, depth + 1, record_all, strip_mismatched)
-                        .await
+                    let nested = self
+                        .try_candidates(step, nested_plan, depth + 1, record_all, strip_mismatched)
+                        .await;
+                    match nested {
+                        Ok(prepared)
+                            if probe_stream
+                                && !nested_plan.fail_over_on_pre_output_stream_errors() =>
+                        {
+                            prepared
+                                .probe_stream(self.stream_timing())
+                                .await
+                                .map_err(CandidateHalt::from)
+                        }
+                        nested => nested,
+                    }
                 } else {
                     self.ensure_allowed_route(candidate.route_id())?;
                     self.attempt_candidate(
@@ -548,18 +576,29 @@ impl<T> RunEngine<T> {
                             });
                         }
                         if self.cancellation.is_cancelled() {
-                            let partial = error.partial().cloned();
-                            Error::cancelled("run was cancelled before fallback")
-                                .with_optional_partial(partial)
-                                .with_source(error)
-                                .into()
+                            failover_interrupted(
+                                Error::cancelled("run was cancelled before fallback"),
+                                error,
+                            )
+                            .into()
                         } else if Instant::now() >= step.deadline {
-                            let kind = if step.deadline == self.deadline {
-                                RunTimeoutKind::Total
+                            if error.is_pre_output_stream_failure() {
+                                failover_interrupted(
+                                    Error::new(
+                                        ErrorKind::Timeout,
+                                        "run deadline elapsed before fallback",
+                                    ),
+                                    error,
+                                )
+                                .into()
                             } else {
-                                RunTimeoutKind::ModelStep
-                            };
-                            Halt::timeout(kind, error.partial().cloned())
+                                let kind = if step.deadline == self.deadline {
+                                    RunTimeoutKind::Total
+                                } else {
+                                    RunTimeoutKind::ModelStep
+                                };
+                                Halt::timeout(kind, error.partial().cloned())
+                            }
                         } else {
                             continue;
                         }

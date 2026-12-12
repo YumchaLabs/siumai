@@ -1,19 +1,25 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
+use async_trait::async_trait;
+use futures::{FutureExt, StreamExt};
 use serde::Serialize;
 use serde_json::json;
-use siumai_core::middleware::{CacheMiddleware, FallbackPolicy, SimulateStreamingMiddleware};
+use siumai_core::middleware::{
+    CacheMiddleware, FallbackPolicy, GuardrailDecision, GuardrailMiddleware,
+    SimulateStreamingMiddleware,
+};
+use siumai_core::stream::established_stream;
 use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
-    CallOptions, Cancellation, ContentPart, Error, ErrorContext, ErrorKind, FallbackConfigError,
-    FallbackEvent, FallbackLanguageModel, FallbackObserver, LanguageCompletionReason,
-    LanguageModel, LanguageRequest, LanguageResponse, LanguageStreamEvent, MAX_FALLBACK_CANDIDATES,
-    Message, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation, PartialLanguageOutput,
-    PartialLanguageOutputPart, PlatformId, ProviderId, ProviderOptionError,
-    ProviderOptionSelection, ResponseDiagnostics, RouteId, StreamTerminal, TypedProviderOptions,
-    Usage, wrap_language_model,
+    CallOptions, Cancellation, ContentPart, Error, ErrorContext, ErrorKind, ExecutionOwner,
+    FallbackConfigError, FallbackEvent, FallbackLanguageModel, FallbackObserver,
+    LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
+    LanguageStreamEvent, MAX_FALLBACK_CANDIDATES, Message, Model, ModelDescriptor, ModelFamily,
+    ModelId, ModelOperation, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart,
+    PlatformId, ProtocolId, ProviderId, ProviderOptionError, ProviderOptionSelection,
+    ProviderProvenance, ReplayDomain, ReplayDomainId, ResponseDiagnostics, RouteId, StreamTerminal,
+    TypedProviderOptions, Usage, UsageUpdate, wrap_language_model,
 };
 
 fn prompt() -> LanguageRequest {
@@ -604,6 +610,505 @@ async fn established_stream_never_fails_over_even_before_the_first_delta() {
         ));
         assert_eq!(secondary.call_count(), 0);
     }
+}
+
+struct ProbeFixture {
+    model: MockLanguageModel,
+    outcome: Option<ErrorKind>,
+    polled: Arc<tokio::sync::Notify>,
+    child: Arc<Mutex<Option<Cancellation>>>,
+}
+
+impl Model for ProbeFixture {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.model.descriptor()
+    }
+}
+
+#[async_trait]
+impl LanguageModel for ProbeFixture {
+    async fn generate(
+        &self,
+        _: LanguageRequest,
+        _: CallOptions,
+    ) -> Result<LanguageResponse, Error> {
+        unreachable!("stream-only fixture")
+    }
+
+    async fn stream(
+        &self,
+        _: LanguageRequest,
+        options: CallOptions,
+    ) -> Result<LanguageStream, Error> {
+        let outcome = self.outcome;
+        let polled = self.polled.clone();
+        Ok(established_stream(
+            options.cancellation().clone(),
+            |child| {
+                *self.child.lock().unwrap() = Some(child);
+                async_stream::stream! {
+                    yield Ok(started("primary"));
+                    polled.notify_one();
+                    if let Some(kind) = outcome {
+                        yield Err(Error::new(kind, "primary failed before output"));
+                    } else {
+                        futures::future::pending::<()>().await;
+                    }
+                }
+            },
+        ))
+    }
+}
+
+fn started(id: &str) -> LanguageStreamEvent {
+    LanguageStreamEvent::Started {
+        id: Some(id.into()),
+        model: None,
+    }
+}
+
+fn probe_policy() -> FallbackPolicy {
+    FallbackPolicy::default().fail_over_on_pre_output_stream_errors(true)
+}
+
+#[tokio::test]
+async fn default_policy_commits_before_polling_started_then_unavailable() {
+    let polled = Arc::new(tokio::sync::Notify::new());
+    let primary = ProbeFixture {
+        model: MockLanguageModel::new(),
+        outcome: Some(ErrorKind::Unavailable),
+        polled: polled.clone(),
+        child: Arc::default(),
+    };
+    let (events, observer) = observations();
+    let backup = MockLanguageModel::new().with_text("unused");
+    let model = FallbackLanguageModel::builder(primary)
+        .fallback(backup.clone())
+        .observer(observer)
+        .build()
+        .unwrap();
+    assert!(!model.policy().pre_output_stream_failover_enabled());
+    assert!(
+        !model
+            .fallback_plan()
+            .unwrap()
+            .fail_over_on_pre_output_stream_errors()
+    );
+    let mut stream = model
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    assert!(polled.notified().now_or_never().is_none());
+    assert!(matches!(
+        stream.next().await,
+        Some(LanguageStreamEvent::Started { .. })
+    ));
+    assert!(matches!(
+        stream.next().await,
+        Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial: None }))
+            if error.kind() == ErrorKind::Unavailable
+    ));
+    assert_eq!(backup.call_count(), 0);
+    assert!(matches!(
+        events.lock().unwrap().as_slice(),
+        [FallbackEvent::Succeeded { attempt: 0, .. }]
+    ));
+}
+
+#[tokio::test]
+async fn opt_in_replays_only_the_winning_stream_and_drops_the_failed_child_first() {
+    for kind in [ErrorKind::Unavailable, ErrorKind::RateLimited] {
+        let child = Arc::new(Mutex::new(None));
+        let primary = MockLanguageModel::new().with_model_id("primary");
+        let winner = MockLanguageModel::new()
+            .with_provider_id("backup")
+            .with_model_id("winner")
+            .with_route_id(RouteId::new("backup-route").unwrap())
+            .with_chunks(["re", "ady"]);
+        let wrapped = wrap_language_model(winner.clone()).layer(
+            GuardrailMiddleware::builder()
+                .after_stream_text(|_, _| GuardrailDecision::Allow)
+                .build(),
+        );
+        let (events, record) = observations();
+        let model = FallbackLanguageModel::builder(ProbeFixture {
+            model: primary.clone(),
+            outcome: Some(kind),
+            polled: Arc::default(),
+            child: child.clone(),
+        })
+        .fallback(wrapped)
+        .policy(probe_policy())
+        .observer(Arc::new(move |event| {
+            assert!(child.lock().unwrap().as_ref().unwrap().is_cancelled());
+            record(event);
+        }))
+        .build()
+        .unwrap();
+        let options = CallOptions::default();
+        let parent = options.cancellation().clone();
+        let stream = model.stream(prompt(), options).await.unwrap();
+        assert_eq!(stream.executed_descriptor(), Some(winner.descriptor()));
+        assert_eq!(stream.executed_route(), winner.route_id());
+        assert!(stream.restricts_partial_text());
+        let output: Vec<_> = stream.collect().await;
+        assert!(matches!(
+            output.as_slice(),
+            [LanguageStreamEvent::Started { model: Some(start_model), .. },
+             LanguageStreamEvent::TextStart { .. },
+             LanguageStreamEvent::TextDelta { delta: first, .. },
+             LanguageStreamEvent::TextDelta { delta: second, .. },
+             LanguageStreamEvent::TextEnd { .. },
+             LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })]
+                if start_model == winner.model_id() && first == "re" && second == "ady"
+                    && response.output_text().as_deref() == Some("ready")
+                    && response.executed_descriptor() == Some(winner.descriptor())
+                    && response.executed_route() == winner.route_id()
+        ));
+        assert!(!parent.is_cancelled());
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                FallbackEvent::AttemptFailed {
+                    attempt: 0,
+                    total_candidates: 2,
+                    provider: primary.provider_id().clone(),
+                    model: primary.model_id().clone(),
+                    next_provider: winner.provider_id().clone(),
+                    next_model: winner.model_id().clone(),
+                    error_kind: kind,
+                },
+                FallbackEvent::Succeeded {
+                    attempt: 1,
+                    total_candidates: 2,
+                    provider: winner.provider_id().clone(),
+                    model: winner.model_id().clone(),
+                    failed_attempts: 1,
+                },
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn output_usage_and_excess_preamble_all_commit_the_stream() {
+    let origin = MockLanguageModel::new()
+        .descriptor()
+        .clone()
+        .with_protocol(ProtocolId::new("mock.test").unwrap())
+        .with_replay_domain(ReplayDomain::custom(ReplayDomainId::new("mock").unwrap()));
+    let deferred = OpaqueProviderItem::new(
+        ProviderProvenance::from_scope(origin.scope(), origin.model().clone()).unwrap(),
+        "provider.deferred",
+        json!({"fixture":true}),
+    )
+    .unwrap();
+    for event in [
+        LanguageStreamEvent::TextDelta {
+            id: "text".into(),
+            delta: "partial".into(),
+        },
+        LanguageStreamEvent::ReasoningStart {
+            id: "reasoning".into(),
+        },
+        LanguageStreamEvent::ToolInputStart {
+            id: "call".into(),
+            name: "tool".into(),
+            owner: ExecutionOwner::Local,
+        },
+        LanguageStreamEvent::ProviderDeferred {
+            id: "deferred".into(),
+            state: deferred,
+        },
+        LanguageStreamEvent::Usage(UsageUpdate::snapshot(Usage::default().with_total_tokens(7))),
+        started("second"),
+    ] {
+        let decisive = std::mem::discriminant(&event);
+        let primary = MockLanguageModel::new().with_stream_events(vec![
+            Ok(started("first")),
+            Ok(event),
+            Err(Error::new(ErrorKind::Unavailable, "interrupted")),
+        ]);
+        let backup = MockLanguageModel::new().with_text("unused");
+        let (events, observer) = observations();
+        let model = FallbackLanguageModel::builder(primary)
+            .fallback(backup.clone())
+            .policy(probe_policy().allow_partial_failover(true))
+            .observer(observer)
+            .build()
+            .unwrap();
+        let output: Vec<_> = model
+            .stream(prompt(), CallOptions::default())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(
+            output.as_slice(),
+            [LanguageStreamEvent::Started { id: Some(id), .. }, event,
+             LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. })]
+                if id == "first" && std::mem::discriminant(event) == decisive
+                    && error.kind() == ErrorKind::Unavailable
+        ));
+        assert_eq!(backup.call_count(), 0);
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [FallbackEvent::Succeeded { attempt: 0, .. }]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn terminal_partials_and_cancellation_are_never_replayed_even_with_a_predicate() {
+    for terminal in [
+        StreamTerminal::Failed {
+            error: Error::new(ErrorKind::Unavailable, "failed"),
+            partial: Some(partial_output()),
+        },
+        StreamTerminal::Failed {
+            error: Error::new(ErrorKind::Unavailable, "failed").with_partial(partial_output()),
+            partial: None,
+        },
+        StreamTerminal::Cancelled {
+            reason: "cancelled".into(),
+            partial: None,
+        },
+    ] {
+        let expected = std::mem::discriminant(&terminal);
+        let primary = MockLanguageModel::new().with_stream_events(vec![
+            Ok(started("first")),
+            Ok(LanguageStreamEvent::Terminal(terminal)),
+        ]);
+        let backup = MockLanguageModel::new().with_text("unused");
+        let model = FallbackLanguageModel::builder(primary)
+            .fallback(backup.clone())
+            .policy(
+                probe_policy()
+                    .allow_partial_failover(true)
+                    .with_error_predicate(Arc::new(|_| true)),
+            )
+            .build()
+            .unwrap();
+        let mut stream = model
+            .stream(prompt(), CallOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.next().await,
+            Some(LanguageStreamEvent::Started { .. }),
+        ));
+        let terminal = stream.next().await.unwrap();
+        let terminal = terminal.terminal().unwrap();
+        assert_eq!(std::mem::discriminant(terminal), expected);
+        if let StreamTerminal::Failed { partial, .. } = terminal {
+            assert_eq!(partial.as_ref(), Some(&partial_output()));
+        }
+        assert_eq!(backup.call_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn pre_output_terminal_errors_reuse_the_policy_without_bypassing_cancellation() {
+    for (kind, policy, replay) in [
+        (ErrorKind::Transport, probe_policy(), false),
+        (
+            ErrorKind::Transport,
+            probe_policy().fail_over_on_uncertain_failures(true),
+            true,
+        ),
+        (
+            ErrorKind::Authentication,
+            probe_policy().fail_over_on_auth_errors(true),
+            true,
+        ),
+        (
+            ErrorKind::Unsupported,
+            probe_policy().fail_over_on_unsupported(true),
+            true,
+        ),
+        (
+            ErrorKind::Unavailable,
+            probe_policy().with_error_predicate(Arc::new(|_| false)),
+            false,
+        ),
+        (
+            ErrorKind::Cancelled,
+            probe_policy().with_error_predicate(Arc::new(|_| panic!("cancelled"))),
+            false,
+        ),
+    ] {
+        let primary = MockLanguageModel::new().with_stream_events(vec![
+            Ok(started("first")),
+            Ok(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                error: Error::new(kind, "primary failed"),
+                partial: None,
+            })),
+        ]);
+        let backup = MockLanguageModel::new().with_text("ready");
+        let (events, observer) = observations();
+        let model = FallbackLanguageModel::builder(primary)
+            .fallback(backup.clone())
+            .policy(policy)
+            .observer(observer)
+            .build()
+            .unwrap();
+        let result = model.stream(prompt(), CallOptions::default()).await;
+        if replay {
+            assert_eq!(
+                result.unwrap().executed_descriptor(),
+                Some(backup.descriptor())
+            );
+            assert!(matches!(
+                events.lock().unwrap().as_slice(),
+                [
+                    FallbackEvent::AttemptFailed { .. },
+                    FallbackEvent::Succeeded { attempt: 1, .. },
+                ]
+            ));
+        } else {
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert!(matches!(events.lock().unwrap().as_slice(), [
+                FallbackEvent::Exhausted { attempts: 1, last_error_kind, .. },
+            ] if *last_error_kind == kind));
+        }
+        assert_eq!(backup.call_count(), usize::from(replay));
+    }
+}
+
+#[tokio::test]
+async fn exhausted_pre_output_probe_returns_the_last_error_without_success() {
+    let first = MockLanguageModel::new().with_stream_events(vec![Err(Error::new(
+        ErrorKind::RateLimited,
+        "first failed",
+    ))]);
+    let last = MockLanguageModel::new()
+        .with_route_id(RouteId::new("last-route").unwrap())
+        .with_stream_error(
+            std::iter::empty::<String>(),
+            Error::new(ErrorKind::Unavailable, "last failed"),
+        );
+    let (events, observer) = observations();
+    let model = FallbackLanguageModel::builder(first)
+        .fallback(last.clone())
+        .policy(probe_policy())
+        .observer(observer)
+        .build()
+        .unwrap();
+    let error = model
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert_eq!(error.message(), "last failed");
+    assert_eq!(error.context().route.as_ref(), last.route_id());
+    assert!(matches!(
+        events.lock().unwrap().as_slice(),
+        [
+            FallbackEvent::AttemptFailed {
+                attempt: 0,
+                error_kind: ErrorKind::RateLimited,
+                ..
+            },
+            FallbackEvent::Exhausted {
+                attempts: 2,
+                total_candidates: 2,
+                last_error_kind: ErrorKind::Unavailable,
+                ..
+            },
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn probe_wait_obeys_cancellation_and_deadline_without_replaying() {
+    for kind in [ErrorKind::Cancelled, ErrorKind::Timeout] {
+        let polled = Arc::new(tokio::sync::Notify::new());
+        let child = Arc::new(Mutex::new(None));
+        let cancellation = Cancellation::new();
+        let backup = MockLanguageModel::new().with_text("unused");
+        let (events, observer) = observations();
+        let model = FallbackLanguageModel::builder(ProbeFixture {
+            model: MockLanguageModel::new(),
+            outcome: None,
+            polled: polled.clone(),
+            child: child.clone(),
+        })
+        .fallback(backup.clone())
+        .policy(probe_policy().fail_over_on_uncertain_failures(true))
+        .observer(observer)
+        .build()
+        .unwrap();
+        let mut options = CallOptions::default().with_cancellation(cancellation.clone());
+        if kind == ErrorKind::Timeout {
+            options = options.with_deadline(Instant::now() + Duration::from_millis(100));
+        }
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(model.stream(prompt(), options), async {
+                polled.notified().await;
+                if kind == ErrorKind::Cancelled {
+                    cancellation.cancel();
+                }
+            })
+        })
+        .await
+        .expect("probe must complete without another stream event");
+        assert_eq!(result.unwrap_err().kind(), kind);
+        assert!(child.lock().unwrap().as_ref().unwrap().is_cancelled());
+        assert_eq!(backup.call_count(), 0);
+        assert!(matches!(events.lock().unwrap().as_slice(), [
+            FallbackEvent::Exhausted { attempts: 1, last_error_kind, .. },
+        ] if *last_error_kind == kind));
+    }
+}
+
+#[tokio::test]
+async fn probe_failover_rechecks_cancellation_after_notifying_and_keeps_the_failed_source() {
+    let primary = MockLanguageModel::new().with_stream_error(
+        std::iter::empty::<String>(),
+        Error::new(ErrorKind::Unavailable, "primary failed"),
+    );
+    let cancellation = Cancellation::new();
+    let token = cancellation.clone();
+    let backup = MockLanguageModel::new().with_text("unused");
+    let (events, record) = observations();
+    let model = FallbackLanguageModel::builder(primary)
+        .fallback(backup.clone())
+        .policy(probe_policy())
+        .observer(Arc::new(move |event| {
+            record(event);
+            if matches!(event, FallbackEvent::AttemptFailed { .. }) {
+                token.cancel();
+            }
+        }))
+        .build()
+        .unwrap();
+    let error = model
+        .stream(
+            prompt(),
+            CallOptions::default().with_cancellation(cancellation),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cancelled);
+    let prior = error
+        .sensitive_source()
+        .unwrap()
+        .expose()
+        .downcast_ref::<Error>()
+        .unwrap();
+    assert_eq!(prior.kind(), ErrorKind::Unavailable);
+    assert_eq!(backup.call_count(), 0);
+    assert!(matches!(
+        events.lock().unwrap().as_slice(),
+        [
+            FallbackEvent::AttemptFailed { attempt: 0, .. },
+            FallbackEvent::Exhausted {
+                attempts: 1,
+                last_error_kind: ErrorKind::Cancelled,
+                ..
+            },
+        ]
+    ));
 }
 
 #[tokio::test]

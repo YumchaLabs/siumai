@@ -662,6 +662,10 @@ pub fn generate_text(model: impl ModelSource) -> GenerateTextCall {
 }
 
 /// Stream assistant text or provide a typed contract with `.output(...)`.
+///
+/// A fallback configured to probe pre-output stream failures selects the first
+/// committed candidate before returning the run stream. Model events from
+/// failed probes are not emitted, but candidate transitions are recorded.
 pub fn stream_text(model: impl ModelSource) -> StreamTextCall {
     RunCall::new(model, RunConfig::default(), Output::text())
 }

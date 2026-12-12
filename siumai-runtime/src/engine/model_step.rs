@@ -13,7 +13,10 @@ use siumai_core::{
 use crate::provider_deferred::ProviderDeferredStep;
 use crate::tool::ToolSet;
 use crate::usage::CallUsageReconciler;
-use crate::{BudgetError, BudgetKind, PreparedWireSchema, RunEvent, RunStopReason, RunTimeoutKind};
+use crate::{
+    BudgetError, BudgetKind, PreparedWireSchema, RunEvent, RunStopReason, RunTimeoutKind,
+    RunTimeouts,
+};
 
 use super::{
     Halt, ModelStep, RepairDefaults, RunEngine, RunMode, WaitResult, checked_deadline,
@@ -33,15 +36,49 @@ impl ModelCall {
         &self,
         candidate: &dyn LanguageModel,
     ) -> (ModelDescriptor, Option<RouteId>) {
-        let (descriptor, route) = match self {
-            Self::Response(response) => (response.executed_descriptor(), response.executed_route()),
-            Self::Stream { stream, .. } => (stream.executed_descriptor(), stream.executed_route()),
+        let descriptor = match self {
+            Self::Response(response) => response.executed_descriptor(),
+            Self::Stream { stream, .. } => stream.executed_descriptor(),
         };
         (
             descriptor.unwrap_or_else(|| candidate.descriptor()).clone(),
-            route.cloned(),
+            self.actual_route().cloned(),
         )
     }
+
+    pub(super) fn actual_route(&self) -> Option<&RouteId> {
+        match self {
+            Self::Response(response) => response.executed_route(),
+            Self::Stream { stream, .. } => stream.executed_route(),
+        }
+    }
+
+    pub(super) async fn probe_stream(self, timing: StreamTiming) -> Result<Self, Halt> {
+        let Self::Stream { stream, deadline } = self else {
+            return Ok(self);
+        };
+        let stream = stream
+            .probe_pre_output(|stream, first| {
+                let cancellation = timing.cancellation.clone();
+                let (deadline, kind) =
+                    chunk_deadline(timing.timeouts, timing.deadline, deadline, first);
+                Box::pin(async move {
+                    match wait_for(stream.next(), &cancellation, deadline, kind).await {
+                        WaitResult::Ready(event) => Ok(event),
+                        WaitResult::TimedOut(kind) => Err(Halt::timeout(kind, None)),
+                        WaitResult::Cancelled => Err(Halt::cancelled()),
+                    }
+                })
+            })
+            .await?;
+        Ok(Self::Stream { stream, deadline })
+    }
+}
+
+pub(super) struct StreamTiming {
+    cancellation: siumai_core::Cancellation,
+    deadline: Instant,
+    timeouts: RunTimeouts,
 }
 
 pub(super) struct InFlightStep {
@@ -53,6 +90,13 @@ pub(super) struct InFlightStep {
     pub(super) suppressed: bool,
     pub(super) is_repair: bool,
     pub(super) repair_defaults: Option<RepairDefaults>,
+}
+
+impl InFlightStep {
+    pub(super) async fn probe_stream(mut self, timing: StreamTiming) -> Result<Self, Halt> {
+        self.call = self.call.probe_stream(timing).await?;
+        Ok(self)
+    }
 }
 
 pub(super) async fn invoke(
@@ -100,6 +144,14 @@ pub(super) async fn invoke(
 }
 
 impl<T> RunEngine<T> {
+    pub(super) fn stream_timing(&self) -> StreamTiming {
+        StreamTiming {
+            cancellation: self.cancellation.clone(),
+            deadline: self.deadline,
+            timeouts: self.config.budget.timeouts(),
+        }
+    }
+
     pub(super) async fn finish_model_step(
         &mut self,
         flight: InFlightStep,
@@ -211,23 +263,7 @@ impl<T> RunEngine<T> {
         let timeouts = self.config.budget.timeouts();
         let restricts_partial_text = stream.restricts_partial_text();
         loop {
-            let (timeout, local_kind) = if first {
-                (timeouts.first_chunk(), RunTimeoutKind::FirstChunk)
-            } else {
-                (timeouts.inter_chunk(), RunTimeoutKind::InterChunk)
-            };
-            let (deadline, kind) = classify_deadline(
-                self.deadline,
-                Some(step_deadline),
-                RunTimeoutKind::ModelStep,
-            );
-            let chunk_deadline = checked_deadline(Instant::now(), timeout);
-            let (deadline, kind) =
-                if let Some(chunk_deadline) = chunk_deadline.filter(|chunk| *chunk < deadline) {
-                    (chunk_deadline, local_kind)
-                } else {
-                    (deadline, kind)
-                };
+            let (deadline, kind) = chunk_deadline(timeouts, self.deadline, step_deadline, first);
             let event = match wait_for(stream.next(), &self.cancellation, deadline, kind).await {
                 WaitResult::Ready(Some(event)) => event,
                 WaitResult::Ready(None) => {
@@ -403,6 +439,27 @@ impl<T> RunEngine<T> {
 
 const MAX_PARTIAL_TEXT_BYTES: usize =
     siumai_core::language::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT / 8;
+
+fn chunk_deadline(
+    timeouts: RunTimeouts,
+    total_deadline: Instant,
+    step_deadline: Instant,
+    first: bool,
+) -> (Instant, RunTimeoutKind) {
+    let (timeout, chunk_kind) = if first {
+        (timeouts.first_chunk(), RunTimeoutKind::FirstChunk)
+    } else {
+        (timeouts.inter_chunk(), RunTimeoutKind::InterChunk)
+    };
+    let (deadline, kind) = classify_deadline(
+        total_deadline,
+        Some(step_deadline),
+        RunTimeoutKind::ModelStep,
+    );
+    checked_deadline(Instant::now(), timeout)
+        .filter(|chunk| *chunk < deadline)
+        .map_or((deadline, kind), |chunk| (chunk, chunk_kind))
+}
 
 /// Collect the text suffix that can be emitted immediately on stream completion
 /// without jumping ahead of terminal-only non-text display parts (reasoning,

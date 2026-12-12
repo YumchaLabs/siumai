@@ -5,11 +5,13 @@ use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use futures::future::BoxFuture;
+use futures::stream;
 use futures::{FutureExt, Stream, StreamExt, pin_mut, select_biased};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::error::{Error, ErrorKind, ResponseDiagnostics};
+use crate::error::{Error, ErrorKind, ResponseDiagnostics, StreamProbeFailure};
 use crate::language::{
     Citation, ContentPart, DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT,
     DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_COUNT_LIMIT,
@@ -142,6 +144,62 @@ impl LanguageStream {
 
     pub(crate) fn restrict_partial_text(mut self) -> Self {
         self.restricts_partial_text = true;
+        self
+    }
+
+    /// Probe only through the first `Started` event, using the caller's event wait policy.
+    /// A failed terminal without partial output is returned as an error; all other events
+    /// commit the stream. The wait callback must poll for one event without filtering, and
+    /// receives whether it is awaiting the first event.
+    #[doc(hidden)]
+    pub async fn probe_pre_output<Failure: From<Error>>(
+        mut self,
+        mut next_event: impl for<'stream> FnMut(
+            &'stream mut Self,
+            bool,
+        ) -> BoxFuture<
+            'stream,
+            Result<Option<LanguageStreamEvent>, Failure>,
+        >,
+    ) -> Result<Self, Failure> {
+        let unexpected_eof = Error::unexpected_eof;
+        let first = next_event(&mut self, true)
+            .await?
+            .ok_or_else(unexpected_eof)?;
+        let (preamble, decisive) = if matches!(first, LanguageStreamEvent::Started { .. }) {
+            let second = next_event(&mut self, false)
+                .await?
+                .ok_or_else(unexpected_eof)?;
+            (Some(first), second)
+        } else {
+            (None, first)
+        };
+        match decisive {
+            LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                mut error,
+                partial: None,
+            }) if error.partial().is_none() => {
+                if error.context().route.is_none()
+                    && let Some(route) = &self.executed_route
+                {
+                    error = error.with_route(route.clone());
+                }
+                Err(error
+                    .with_stream_probe_failure(StreamProbeFailure::Terminal)
+                    .into())
+            }
+            event => Ok(self.prepend_events(preamble, event)),
+        }
+    }
+
+    fn prepend_events(
+        mut self,
+        preamble: Option<LanguageStreamEvent>,
+        decisive: LanguageStreamEvent,
+    ) -> Self {
+        let remaining = std::mem::replace(&mut self.inner, Box::pin(stream::empty()));
+        let prefix = stream::iter(preamble.into_iter().chain(std::iter::once(decisive)));
+        self.inner = Box::pin(prefix.chain(remaining));
         self
     }
 

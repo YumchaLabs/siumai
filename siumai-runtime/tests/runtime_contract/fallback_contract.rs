@@ -1,22 +1,30 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use futures::StreamExt;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use siumai_core::middleware::{DefaultSettingsMiddleware, wrap_language_model};
+use siumai_core::middleware::{
+    DefaultSettingsMiddleware, GuardrailDecision, GuardrailMiddleware, LanguageModelMiddleware,
+    NextStream, wrap_language_model,
+};
+use siumai_core::stream::established_stream;
 use siumai_core::testing::MockLanguageModel;
 use siumai_core::{
-    CallOptions, Cancellation, ContentPart, Error, ErrorKind, FallbackEvent, FallbackLanguageModel,
-    FallbackPolicy, GenerationConfig, Message, Model, ModelDescriptor, ModelFamily, ModelId,
-    OpaqueProviderItem, ProtocolId, ProviderId, ProviderProvenance, ReplayDomain, ReplayDomainId,
-    RouteId, StructuredOutputSchemaRules, TypedProviderOptions,
+    CallOptions, Cancellation, ContentPart, Error, ErrorKind, ExecutionOwner, FallbackEvent,
+    FallbackLanguageModel, FallbackObserver, FallbackPolicy, GenerationConfig, LanguageRequest,
+    LanguageStream, LanguageStreamEvent, Message, Model, ModelDescriptor, ModelFamily, ModelId,
+    OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart, ProtocolId, ProviderId,
+    ProviderProvenance, ReplayDomain, ReplayDomainId, RouteId, StreamTerminal,
+    StructuredOutputSchemaRules, TypedProviderOptions, Usage, UsageValue,
 };
 use siumai_runtime::{
-    Agent, ModelTransitionOutcome, Output, ProjectionLossReason, ProjectionPolicy, RunEvent,
-    RunStatus, generate_text, stream_text,
+    Agent, ModelTransitionOutcome, Output, ProjectionLossReason, ProjectionPolicy, RunBudget,
+    RunEvent, RunOutcome, RunStatus, RunStopReason, RunTimeoutKind, RunTimeouts, generate_text,
+    stream_text,
 };
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -301,6 +309,563 @@ async fn established_stream_failure_never_advances_the_fallback_plan() {
         Some("partial")
     );
     assert_eq!(alternative.call_count(), 0);
+}
+
+fn probe_policy() -> FallbackPolicy {
+    FallbackPolicy::default().fail_over_on_pre_output_stream_errors(true)
+}
+
+fn early_failure(kind: ErrorKind) -> MockLanguageModel {
+    MockLanguageModel::new()
+        .with_model_id("primary")
+        .with_stream_error(
+            std::iter::empty::<String>(),
+            Error::new(kind, "primary failed"),
+        )
+}
+
+fn observations() -> (Arc<Mutex<Vec<FallbackEvent>>>, FallbackObserver) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&events);
+    (
+        events,
+        Arc::new(move |event| recorded.lock().unwrap().push(event.clone())),
+    )
+}
+
+#[tokio::test]
+async fn stream_fallback_is_opt_in_and_does_not_publish_the_failed_start() {
+    for (policy, kind, replay) in [
+        (FallbackPolicy::default(), ErrorKind::Unavailable, false),
+        (probe_policy(), ErrorKind::Unavailable, true),
+        (probe_policy(), ErrorKind::RateLimited, true),
+        (
+            probe_policy().fail_over_on_uncertain_failures(true),
+            ErrorKind::Transport,
+            true,
+        ),
+    ] {
+        let primary = early_failure(kind);
+        let secondary = MockLanguageModel::new()
+            .with_model_id("secondary")
+            .with_route_id(RouteId::new("winning-route").unwrap())
+            .with_chunks(["re", "ady"]);
+        let (events, observer) = observations();
+        let model = FallbackLanguageModel::builder(primary.clone())
+            .fallback(secondary.clone())
+            .policy(policy)
+            .observer(observer)
+            .build()
+            .unwrap();
+        let mut stream = stream_text(model).prompt("Test").await.unwrap();
+        let mut starts = Vec::new();
+        let mut text = String::new();
+        while let Some(Ok(event)) = stream.next_event().await {
+            match event {
+                RunEvent::Model {
+                    event: LanguageStreamEvent::Started { model, .. },
+                    ..
+                } => starts.push(model.unwrap()),
+                RunEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                _ => {}
+            }
+        }
+        let outcome = stream.finish().await;
+        if replay {
+            let result = outcome.unwrap().into_completed().unwrap();
+            assert_eq!(starts, [secondary.model_id().clone()]);
+            assert_eq!(text, "ready");
+            assert_eq!(result.text, "ready");
+            assert_eq!(result.executed_descriptor(), Some(secondary.descriptor()));
+            assert_eq!(result.executed_route(), secondary.route_id());
+            assert_eq!(result.report().usage_summary().recorded_steps(), 1);
+            assert!(matches!(events.lock().unwrap().as_slice(), [
+                FallbackEvent::AttemptFailed { attempt: 0, error_kind, .. },
+                FallbackEvent::Succeeded { attempt: 1, failed_attempts: 1, .. },
+            ] if *error_kind == kind));
+        } else {
+            assert_eq!(starts, [primary.model_id().clone()]);
+            assert_eq!(outcome.unwrap_err().kind(), kind);
+            assert!(matches!(
+                events.lock().unwrap().as_slice(),
+                [FallbackEvent::Succeeded { attempt: 0, .. }]
+            ));
+        }
+        assert_eq!(secondary.call_count(), usize::from(replay));
+    }
+}
+
+#[tokio::test]
+async fn agent_stream_prepares_history_schema_and_options_again_after_an_early_failure() {
+    let primary = early_failure(ErrorKind::Unavailable)
+        .with_descriptor(descriptor("primary"))
+        .with_structured_output_schema_rules(StructuredOutputSchemaRules::const_as_enum());
+    let backup = MockLanguageModel::new()
+        .with_descriptor(descriptor("backup"))
+        .with_route_id(RouteId::new("backup-route").unwrap())
+        .with_structured_output_schema_rules(StructuredOutputSchemaRules::strict_object())
+        .with_json(json!({"elements":[{"marker":"ready","note":null}]}));
+    let opaque = OpaqueProviderItem::new(
+        ProviderProvenance::from_scope(primary.descriptor().scope(), primary.model_id().clone())
+            .unwrap(),
+        "response.reasoning",
+        json!({"opaque": "fixture"}),
+    )
+    .unwrap();
+    let messages = vec![
+        Message::user("Earlier"),
+        Message::assistant_parts([
+            ContentPart::text("Earlier answer"),
+            ContentPart::ProviderOpaque(opaque),
+        ])
+        .unwrap(),
+        Message::user("List rows"),
+    ];
+    let model = FallbackLanguageModel::builder(primary.clone())
+        .fallback(backup.clone())
+        .policy(probe_policy().strip_mismatched_provider_options(true))
+        .build()
+        .unwrap();
+    let completed = Agent::builder(model)
+        .with_provider_option(&PrimaryOptions { sample: true })
+        .projection_policy(ProjectionPolicy::BestEffort)
+        .output(Output::array::<Row>())
+        .build()
+        .unwrap()
+        .stream(messages)
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap()
+        .into_completed()
+        .unwrap();
+    let first = primary.last_request().unwrap();
+    assert!(matches!(
+        first.messages[1].content()[1].content(),
+        ContentPart::ProviderOpaque(_)
+    ));
+    assert!(
+        first
+            .structured_output
+            .unwrap()
+            .schema
+            .to_string()
+            .contains(r#""enum":["ready"]"#)
+    );
+    let second = backup.last_request().unwrap();
+    assert_eq!(second.messages[1], Message::assistant("Earlier answer"));
+    assert_eq!(
+        second.structured_output.unwrap().schema["required"],
+        json!(["elements"])
+    );
+    assert!(primary.recorded_options()[0].has_provider_options());
+    assert!(!backup.recorded_options()[0].has_provider_options());
+    assert_eq!(
+        completed.output,
+        [Row {
+            marker: "ready".into(),
+            note: None
+        }]
+    );
+    let transitions = completed.model_transitions();
+    assert_eq!(transitions.len(), 2);
+    assert_eq!(
+        transitions[0].outcome,
+        ModelTransitionOutcome::Failed(ErrorKind::Unavailable)
+    );
+    assert!(transitions[1].is_applied());
+    assert_eq!(transitions[1].route.as_ref(), backup.route_id());
+    assert_eq!(
+        transitions[1].losses[0].reason,
+        ProjectionLossReason::ForeignProviderOpaque
+    );
+}
+
+#[tokio::test]
+async fn runtime_does_not_replay_stream_output_or_terminal_partial_usage() {
+    let origin = descriptor("primary");
+    let deferred = OpaqueProviderItem::new(
+        ProviderProvenance::from_scope(origin.scope(), origin.model().clone()).unwrap(),
+        "provider.deferred",
+        json!({"fixture":true}),
+    )
+    .unwrap();
+    for event in [
+        LanguageStreamEvent::TextDelta {
+            id: "text".into(),
+            delta: "partial".into(),
+        },
+        LanguageStreamEvent::ReasoningStart {
+            id: "reasoning".into(),
+        },
+        LanguageStreamEvent::ToolInputStart {
+            id: "tool".into(),
+            name: "tool".into(),
+            owner: ExecutionOwner::Local,
+        },
+        LanguageStreamEvent::ProviderDeferred {
+            id: "deferred".into(),
+            state: deferred,
+        },
+        LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+            error: Error::new(ErrorKind::Unavailable, "interrupted"),
+            partial: Some(
+                PartialLanguageOutput::new(Vec::new(), Usage::default().with_total_tokens(7))
+                    .unwrap(),
+            ),
+        }),
+    ] {
+        let is_text = matches!(event, LanguageStreamEvent::TextDelta { .. });
+        let is_terminal = event.terminal().is_some();
+        let expected = std::mem::discriminant(&event);
+        let primary = MockLanguageModel::new()
+            .with_descriptor(origin.clone())
+            .with_stream_events(vec![
+                Ok(LanguageStreamEvent::Started {
+                    id: None,
+                    model: Some(origin.model().clone()),
+                }),
+                Ok(event),
+                Err(Error::new(ErrorKind::Unavailable, "interrupted")),
+            ]);
+        let backup = MockLanguageModel::new().with_text("unused");
+        let (events, observer) = observations();
+        let model = FallbackLanguageModel::builder(primary)
+            .fallback(backup.clone())
+            .policy(probe_policy().allow_partial_failover(true))
+            .observer(observer)
+            .build()
+            .unwrap();
+        let mut stream = stream_text(model).prompt("Test").await.unwrap();
+        let mut saw_start = false;
+        let mut saw_output = false;
+        while let Some(Ok(event)) = stream.next_event().await {
+            match event {
+                RunEvent::Model {
+                    event: LanguageStreamEvent::Started { .. },
+                    ..
+                } => saw_start = true,
+                RunEvent::Model { event, .. } if std::mem::discriminant(&event) == expected => {
+                    saw_output = true
+                }
+                RunEvent::TextDelta { delta, .. } if is_text && delta == "partial" => {
+                    saw_output = true
+                }
+                _ => {}
+            }
+        }
+        let error = stream.finish().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(saw_start);
+        assert_eq!(saw_output, !is_terminal);
+        if is_text {
+            assert_eq!(
+                error.partial().unwrap().output_text().as_deref(),
+                Some("partial")
+            );
+        }
+        if is_terminal {
+            assert_eq!(
+                error.partial().unwrap().usage().total_tokens,
+                UsageValue::Known(7)
+            );
+        }
+        assert_eq!(backup.call_count(), 0);
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [FallbackEvent::Succeeded { attempt: 0, .. }]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn runtime_exhaustion_and_ineligible_transport_return_an_outer_error_without_success() {
+    for (kind, attempts) in [(ErrorKind::Unavailable, 2), (ErrorKind::Transport, 1)] {
+        let first = early_failure(kind);
+        let last = early_failure(ErrorKind::RateLimited)
+            .with_model_id("last")
+            .with_route_id(RouteId::new("last-route").unwrap());
+        let (events, observer) = observations();
+        let model = FallbackLanguageModel::builder(first)
+            .fallback(last.clone())
+            .policy(probe_policy())
+            .observer(observer)
+            .build()
+            .unwrap();
+        let error = stream_text(model).prompt("Test").await.unwrap_err();
+        let expected = if attempts == 2 {
+            ErrorKind::RateLimited
+        } else {
+            kind
+        };
+        assert_eq!(error.kind(), expected);
+        assert_eq!(last.call_count(), attempts - 1);
+        let events = events.lock().unwrap();
+        if attempts == 2 {
+            assert_eq!(error.context().route.as_ref(), last.route_id());
+            assert!(matches!(
+                events.first(),
+                Some(FallbackEvent::AttemptFailed { attempt: 0, .. })
+            ));
+        }
+        assert_eq!(events.len(), attempts);
+        assert!(matches!(events.last(), Some(FallbackEvent::Exhausted {
+            attempts: actual, total_candidates: 2, last_error_kind, ..
+        }) if *actual == attempts && *last_error_kind == expected));
+    }
+}
+
+#[tokio::test]
+async fn pre_output_stream_retry_permission_does_not_cross_an_unopted_parent() {
+    for outer_enabled in [false, true] {
+        for inner_enabled in [false, true] {
+            let primary = early_failure(ErrorKind::Unavailable);
+            let inner = FallbackLanguageModel::builder(primary)
+                .policy(
+                    FallbackPolicy::default().fail_over_on_pre_output_stream_errors(inner_enabled),
+                )
+                .build()
+                .unwrap();
+            let backup = MockLanguageModel::new().with_text("ready");
+            let outer = FallbackLanguageModel::builder(inner)
+                .fallback(backup.clone())
+                .policy(
+                    FallbackPolicy::default().fail_over_on_pre_output_stream_errors(outer_enabled),
+                )
+                .build()
+                .unwrap();
+            let stream = stream_text(outer).prompt("Test").await;
+            if outer_enabled {
+                assert_eq!(
+                    stream
+                        .unwrap()
+                        .finish()
+                        .await
+                        .unwrap()
+                        .into_completed()
+                        .unwrap()
+                        .text,
+                    "ready"
+                );
+            } else {
+                let error = match stream {
+                    Err(error) if inner_enabled => error,
+                    Ok(stream) if !inner_enabled => stream.finish().await.unwrap_err(),
+                    other => panic!("unexpected fallback result: {other:?}"),
+                };
+                assert_eq!(error.kind(), ErrorKind::Unavailable);
+            }
+            assert_eq!(backup.call_count(), usize::from(outer_enabled));
+        }
+    }
+}
+
+#[tokio::test]
+async fn runtime_rechecks_cancellation_and_deadline_after_attempt_failed() {
+    for kind in [ErrorKind::Cancelled, ErrorKind::Timeout] {
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let cancellation = Cancellation::new();
+        let token = cancellation.clone();
+        let primary = early_failure(ErrorKind::Unavailable);
+        let backup = MockLanguageModel::new().with_text("unused");
+        let (events, record) = observations();
+        let model = FallbackLanguageModel::builder(primary)
+            .fallback(backup.clone())
+            .policy(probe_policy())
+            .observer(Arc::new(move |event| {
+                record(event);
+                if matches!(event, FallbackEvent::AttemptFailed { .. }) {
+                    if kind == ErrorKind::Cancelled {
+                        token.cancel();
+                    } else {
+                        while let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                        {
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            std::thread::sleep(remaining);
+                        }
+                    }
+                }
+            }))
+            .build()
+            .unwrap();
+        let mut options = CallOptions::default().with_cancellation(cancellation);
+        if kind == ErrorKind::Timeout {
+            options = options.with_deadline(deadline);
+        }
+        let error = stream_text(model)
+            .prompt("Test")
+            .call_options(options)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), kind);
+        let prior = error
+            .sensitive_source()
+            .unwrap()
+            .expose()
+            .downcast_ref::<Error>()
+            .unwrap();
+        assert_eq!(prior.kind(), ErrorKind::Unavailable);
+        assert_eq!(backup.call_count(), 0);
+        assert!(matches!(events.lock().unwrap().as_slice(), [
+            FallbackEvent::AttemptFailed { attempt: 0, .. },
+            FallbackEvent::Exhausted { attempts: 1, last_error_kind, .. },
+        ] if *last_error_kind == kind));
+    }
+}
+
+struct PendingPreamble {
+    polled: Arc<tokio::sync::Notify>,
+    child: Arc<Mutex<Option<Cancellation>>>,
+    started: bool,
+}
+
+#[async_trait]
+impl LanguageModelMiddleware for PendingPreamble {
+    async fn wrap_stream<'a>(
+        &'a self,
+        _: LanguageRequest,
+        options: CallOptions,
+        _: NextStream<'a>,
+    ) -> Result<LanguageStream, Error> {
+        let polled = self.polled.clone();
+        let started = self.started;
+        Ok(established_stream(
+            options.cancellation().clone(),
+            |child| {
+                *self.child.lock().unwrap() = Some(child);
+                async_stream::stream! {
+                    if started { yield Ok(LanguageStreamEvent::Started { id: None, model: None }); }
+                    polled.notify_one();
+                    futures::future::pending::<()>().await;
+                }
+            },
+        ))
+    }
+}
+
+#[tokio::test]
+async fn runtime_probe_obeys_cancellation_absolute_deadline_and_chunk_timeouts() {
+    for timeout_kind in [
+        None,
+        Some(RunTimeoutKind::Total),
+        Some(RunTimeoutKind::FirstChunk),
+        Some(RunTimeoutKind::InterChunk),
+    ] {
+        let polled = Arc::new(tokio::sync::Notify::new());
+        let child = Arc::new(Mutex::new(None));
+        let cancellation = Cancellation::new();
+        let primary = wrap_language_model(MockLanguageModel::new()).layer(PendingPreamble {
+            polled: polled.clone(),
+            child: child.clone(),
+            started: timeout_kind != Some(RunTimeoutKind::FirstChunk),
+        });
+        let (events, observer) = observations();
+        let backup = MockLanguageModel::new().with_text("unused");
+        let model = FallbackLanguageModel::builder(primary)
+            .fallback(backup.clone())
+            .policy(probe_policy().fail_over_on_uncertain_failures(true))
+            .observer(observer)
+            .build()
+            .unwrap();
+        let short = Duration::from_millis(100);
+        let long = Duration::from_secs(10);
+        let timeouts = RunTimeouts::new(
+            long,
+            long,
+            if timeout_kind == Some(RunTimeoutKind::FirstChunk) {
+                short
+            } else {
+                long
+            },
+            if timeout_kind == Some(RunTimeoutKind::InterChunk) {
+                short
+            } else {
+                long
+            },
+            long,
+        )
+        .unwrap();
+        let mut options = CallOptions::default().with_cancellation(cancellation.clone());
+        if timeout_kind == Some(RunTimeoutKind::Total) {
+            options = options.with_deadline(Instant::now() + short);
+        }
+        let call = stream_text(model)
+            .prompt("Test")
+            .call_options(options)
+            .budget(RunBudget::builder().timeouts(timeouts).build().unwrap());
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(call.into_future(), async {
+                polled.notified().await;
+                if timeout_kind.is_none() {
+                    cancellation.cancel();
+                }
+            })
+        })
+        .await
+        .expect("probe must stop without another stream event");
+        let expected = if let Some(expected) = timeout_kind {
+            let outcome = result.unwrap().finish().await.unwrap();
+            assert!(matches!(outcome, RunOutcome::Stopped(report)
+                if matches!(report.reason, RunStopReason::TimedOut { kind, partial: None } if kind == expected)));
+            ErrorKind::Timeout
+        } else {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
+            ErrorKind::Cancelled
+        };
+        assert!(child.lock().unwrap().as_ref().unwrap().is_cancelled());
+        assert_eq!(backup.call_count(), 0);
+        assert!(matches!(events.lock().unwrap().as_slice(), [
+            FallbackEvent::Exhausted { attempts: 1, last_error_kind, .. },
+        ] if *last_error_kind == expected));
+    }
+}
+
+#[tokio::test]
+async fn committed_fallback_stream_still_honors_guardrail_partial_text_policy() {
+    let primary = early_failure(ErrorKind::Unavailable);
+    let backup = wrap_language_model(
+        MockLanguageModel::new().with_stream_error(
+            ["unapproved"],
+            Error::new(ErrorKind::Unavailable, "interrupted").with_partial(
+                PartialLanguageOutput::new(
+                    vec![PartialLanguageOutputPart::Text {
+                        text: "unapproved".into(),
+                    }],
+                    Usage::default(),
+                )
+                .unwrap(),
+            ),
+        ),
+    )
+    .layer(
+        GuardrailMiddleware::builder()
+            .after_stream_text(|_, _| GuardrailDecision::Reject {
+                reason: "unapproved".into(),
+            })
+            .build(),
+    );
+    let model = FallbackLanguageModel::builder(primary)
+        .fallback(backup)
+        .policy(probe_policy())
+        .build()
+        .unwrap();
+    let error = stream_text(model)
+        .prompt("Test")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert!(
+        error
+            .partial()
+            .and_then(PartialLanguageOutput::output_text)
+            .is_none()
+    );
 }
 
 #[tokio::test]

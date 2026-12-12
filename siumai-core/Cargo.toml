@@ -26,6 +26,7 @@ serde_json.workspace = true
 url.workspace = true
 bytes.workspace = true
 futures.workspace = true
+futures-timer = "3.0.4"
 async-stream.workspace = true
 tokio-util.workspace = true
 jiff.workspace = true

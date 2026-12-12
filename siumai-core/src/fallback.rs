@@ -5,14 +5,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, pending};
+use futures::{FutureExt, StreamExt, pin_mut, select_biased};
+use futures_timer::Delay;
 
-use crate::error::{Error, ErrorKind};
+use crate::error::{Error, ErrorKind, StreamProbeFailure};
 use crate::language::{LanguageRequest, LanguageResponse};
 use crate::model::{LanguageModel, Model, ModelDescriptor, StructuredOutputSchemaRules};
-use crate::options::CallOptions;
+use crate::options::{CallOptions, Cancellation};
 use crate::provider::{ModelId, ProviderId, RouteId};
-use crate::stream::LanguageStream;
+use crate::stream::{LanguageStream, LanguageStreamEvent};
 
 /// The maximum number of candidates in one fallback chain, including the primary.
 pub const MAX_FALLBACK_CANDIDATES: usize = 16;
@@ -43,6 +45,7 @@ pub struct FallbackPolicy {
     fail_over_on_auth_errors: bool,
     fail_over_on_unsupported: bool,
     fail_over_on_uncertain_failures: bool,
+    fail_over_on_pre_output_stream_errors: bool,
     allow_partial_failover: bool,
     strip_mismatched_provider_options: bool,
     predicate: Option<Arc<ErrorPredicate>>,
@@ -70,8 +73,33 @@ impl FallbackPolicy {
         self
     }
 
+    /// Allow failover on an established stream's failure before output. Defaults to `false`.
+    ///
+    /// Enable this only when the request is safe to repeat across candidates. A stream can
+    /// report an early overload or rate limit after its start notification; the absence of
+    /// visible output does not prove that a provider has not started work or billed the call.
+    ///
+    /// The probe can skip one initial `Started` event. The first event after that optional
+    /// preamble commits the stream (including a second `Started` or any usage), except a failed
+    /// terminal with no partial output in either the terminal or the error. Such a failure uses
+    /// the normal failover rules: `RateLimited` and `Unavailable` are eligible by default;
+    /// `Timeout`, `Transport`, and `Provider` require
+    /// [`Self::fail_over_on_uncertain_failures`] or a custom predicate.
+    /// Neither a custom predicate nor [`Self::allow_partial_failover`] can permit replay of
+    /// a cancelled attempt or a stream failure with partial output.
+    pub fn fail_over_on_pre_output_stream_errors(mut self, enabled: bool) -> Self {
+        self.fail_over_on_pre_output_stream_errors = enabled;
+        self
+    }
+
+    /// Whether a stream is probed for failures before it commits output.
+    pub fn pre_output_stream_failover_enabled(&self) -> bool {
+        self.fail_over_on_pre_output_stream_errors
+    }
+
     /// Allow another attempt despite partial output on a failed generation or
-    /// stream setup. This can repeat work. It never allows mid-stream failover.
+    /// stream setup. This can repeat work. It never allows failover on partial output
+    /// reported by an established stream.
     pub fn allow_partial_failover(mut self, enabled: bool) -> Self {
         self.allow_partial_failover = enabled;
         self
@@ -102,8 +130,14 @@ impl FallbackPolicy {
         self
     }
 
-    fn allows_failover(&self, error: &Error, has_partial: bool) -> bool {
-        if error.kind() == ErrorKind::Cancelled || (has_partial && !self.allow_partial_failover) {
+    fn allows_failover(&self, error: &Error) -> bool {
+        let has_partial = error.partial().is_some();
+        if error.kind() == ErrorKind::Cancelled
+            || error.stream_probe_failure() == Some(StreamProbeFailure::Interrupted)
+            || (error.is_pre_output_stream_failure()
+                && (has_partial || !self.pre_output_stream_failover_enabled()))
+            || (has_partial && !self.allow_partial_failover)
+        {
             return false;
         }
         if let Some(predicate) = &self.predicate {
@@ -131,6 +165,10 @@ impl fmt::Debug for FallbackPolicy {
                 "fail_over_on_uncertain_failures",
                 &self.fail_over_on_uncertain_failures,
             )
+            .field(
+                "fail_over_on_pre_output_stream_errors",
+                &self.fail_over_on_pre_output_stream_errors,
+            )
             .field("allow_partial_failover", &self.allow_partial_failover)
             .field(
                 "strip_mismatched_provider_options",
@@ -143,7 +181,8 @@ impl fmt::Debug for FallbackPolicy {
 
 /// A fallback notification containing only candidate IDs, counts, and error kinds.
 ///
-/// Indices are zero-based. The only emitted events for streams describe setup.
+/// Indices are zero-based. For streams, these events describe setup and,
+/// when enabled, probing before the stream is returned to the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FallbackEvent {
@@ -157,7 +196,8 @@ pub enum FallbackEvent {
         next_model: ModelId,
         error_kind: ErrorKind,
     },
-    /// A response or established stream was returned by a candidate.
+    /// A response or committed stream was returned by a candidate. A committed
+    /// stream can still end in failure and does not emit another fallback event.
     Succeeded {
         attempt: usize,
         total_candidates: usize,
@@ -183,10 +223,15 @@ pub type FallbackObserver = Arc<dyn Fn(&FallbackEvent) + Send + Sync>;
 ///
 /// Use only candidates that may receive the same request. Provider-native
 /// request state is not translated and remains subject to candidate validation.
-/// A relative timeout is resolved once for the whole call. Once a candidate
-/// returns a stream, this model returns it unchanged and never tries another
-/// candidate for that call. If cancellation or the deadline prevents a
-/// failover attempt, the error retains the previous failure and any partial output.
+/// A relative timeout is resolved once for the whole call. By default a stream is
+/// committed as soon as a candidate establishes it. With
+/// [`FallbackPolicy::fail_over_on_pre_output_stream_errors`], eligible early failures
+/// are instead handled during establishment, without exposing the failed attempt's
+/// start event. An ineligible or last-candidate failure detected by the probe is
+/// returned as an outer error and reported as [`FallbackEvent::Exhausted`]. Failures
+/// with partial output remain on the established stream. Once the stream is returned
+/// to the caller, no other candidate is attempted. If cancellation or the deadline
+/// prevents failover, the error retains the previous failure and any partial output.
 /// Required provider options are validated against each candidate before it is
 /// called. A tool-free call requires tool suppression support from every candidate.
 ///
@@ -262,8 +307,7 @@ impl FallbackLanguageModel {
 
     /// Decide whether a failed candidate call may advance to the next candidate.
     pub fn allows_failover(&self, error: &Error) -> bool {
-        self.policy
-            .allows_failover(error, error.partial().is_some())
+        self.policy.allows_failover(error)
     }
 
     /// Prepare candidate-scoped call options (including optional mismatched
@@ -354,10 +398,7 @@ impl FallbackLanguageModel {
             let Err(failed) = result else {
                 break (candidate, result);
             };
-            if !self
-                .policy
-                .allows_failover(&failed, failed.partial().is_some())
-            {
+            if !self.allows_failover(&failed) {
                 break (candidate, Err(failed));
             }
             self.observe(|| FallbackEvent::AttemptFailed {
@@ -369,12 +410,8 @@ impl FallbackLanguageModel {
                 next_model: next.model_id().clone(),
                 error_kind: failed.kind(),
             });
-            if let Err(mut interruption) = ensure_active(&options) {
-                let mut prior = failed;
-                if let Some(partial) = prior.take_partial() {
-                    interruption = interruption.with_partial(partial);
-                }
-                break (candidate, Err(interruption.with_source(prior)));
+            if let Err(interruption) = ensure_active(&options) {
+                break (candidate, Err(failover_interrupted(interruption, failed)));
             }
             attempt += 1;
         };
@@ -436,8 +473,12 @@ impl<'a> FallbackPlan<'a> {
     }
 
     pub fn allows_failover(&self, error: &Error) -> bool {
-        self.policy
-            .allows_failover(error, error.partial().is_some())
+        self.policy.allows_failover(error)
+    }
+
+    /// Whether to probe established streams for pre-output failures before committing them.
+    pub fn fail_over_on_pre_output_stream_errors(&self) -> bool {
+        self.policy.pre_output_stream_failover_enabled()
     }
 
     pub fn strip_mismatched_provider_options(&self) -> bool {
@@ -471,6 +512,18 @@ impl<'a> FallbackPlan<'a> {
     }
 }
 
+/// Retain the failure that preceded a cancellation or deadline interruption.
+#[doc(hidden)]
+pub fn failover_interrupted(mut interruption: Error, mut failed: Error) -> Error {
+    if failed.is_pre_output_stream_failure() {
+        interruption = interruption.with_stream_probe_failure(StreamProbeFailure::Interrupted);
+    }
+    if let Some(partial) = failed.take_partial() {
+        interruption = interruption.with_partial(partial);
+    }
+    interruption.with_source(failed)
+}
+
 fn ensure_active(options: &CallOptions) -> Result<(), Error> {
     if options.cancellation().is_cancelled() {
         return Err(Error::cancelled(
@@ -487,6 +540,32 @@ fn ensure_active(options: &CallOptions) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+async fn next_probe_event(
+    stream: &mut LanguageStream,
+    cancellation: Cancellation,
+    deadline: Option<Instant>,
+) -> Result<Option<LanguageStreamEvent>, Error> {
+    let cancelled = cancellation.cancelled().fuse();
+    let elapsed = async {
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                Delay::new(remaining).await;
+            }
+        } else {
+            pending::<()>().await;
+        }
+    }
+    .fuse();
+    pin_mut!(cancelled, elapsed);
+    let event = select_biased! {
+        _ = cancelled => Err(Error::cancelled("language call cancelled during stream probe")),
+        _ = elapsed => Err(Error::new(ErrorKind::Timeout, "language call deadline elapsed during stream probe")),
+        event = stream.next().fuse() => Ok(event),
+    };
+    event.map_err(|error| error.with_stream_probe_failure(StreamProbeFailure::Interrupted))
 }
 
 fn debug_candidates(
@@ -556,7 +635,25 @@ impl LanguageModel for FallbackLanguageModel {
         self.call(
             request,
             options,
-            |model, request, options| model.stream(request, options),
+            |model, request, options| {
+                if !self.policy.pre_output_stream_failover_enabled() {
+                    return model.stream(request, options);
+                }
+                Box::pin(async move {
+                    let cancellation = options.cancellation().clone();
+                    let deadline = options.deadline();
+                    let descriptor = model.descriptor().clone();
+                    let route = model.route_id().cloned();
+                    model
+                        .stream(request, options)
+                        .await?
+                        .ensure_execution_identity(descriptor, route)
+                        .probe_pre_output(|stream, _| {
+                            Box::pin(next_probe_event(stream, cancellation.clone(), deadline))
+                        })
+                        .await
+                })
+            },
             |candidate, stream| {
                 stream.ensure_execution_identity(
                     candidate.descriptor().clone(),
