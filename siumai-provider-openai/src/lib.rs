@@ -37,6 +37,14 @@
 //! [Responses API][responses-api] · [Chat Completions API][chat-api]
 //! [OpenAI web search guide][web-search]
 //!
+//! [`GPT_6_3_ASTRA`] accepts direct audio on Responses. Use inline audio bytes or a base64 data
+//! URL as a media part. Attach [`OpenAiResponsesContentOptions`] for raw PCM format metadata,
+//! scope-bound uploaded file IDs, and per-part cache TTL overrides. [Audio understanding][audio-input]
+//! Use [`OpenAiVideoReference`] with [`OpenAiVideoReadTool`] for hosted or client video reads.
+//! [`OpenAiResponsesInput`] carries ordered native continuation, including video results that
+//! cannot fit the portable history budget. Persistent Reasoning is opt-in under
+//! [`experimental::responses`]. [Video understanding][video-input]
+//!
 //! [`OpenAiImageOptions`] supports GIF frame settings and SVG author selection
 //! for supported models and projects. [`OpenAiSpeechOptions::with_custom_voice`]
 //! selects an existing voice resource. [`OpenAiTranscriptionOptions`] supports
@@ -51,6 +59,8 @@
 //! [responses-api]: https://developers.openai.com/api/reference/resources/responses/methods/create
 //! [chat-api]: https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
 //! [web-search]: https://developers.openai.com/api/docs/guides/tools-web-search#chat-completions
+//! [audio-input]: https://developers.openai.com/api/docs/guides/audio-understanding
+//! [video-input]: https://developers.openai.com/api/docs/guides/tools-video-understanding
 //! [images-api]: https://developers.openai.com/api/reference/resources/images/methods/generate
 //! [image-edits-api]: https://developers.openai.com/api/reference/resources/images/methods/edit
 //! [speech-api]: https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create

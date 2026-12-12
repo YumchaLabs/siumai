@@ -827,6 +827,50 @@ fn chat_sse_rate_limit_and_cancellation_round_trip_as_typed_terminals() {
 }
 
 #[test]
+fn chat_sse_unavailable_errors_round_trip_with_openai_provider_codes() {
+    use siumai_core::{PublicDiagnosticText, ResponseDiagnostics};
+
+    for (provider_code, expected) in [
+        (Some("server_is_overloaded"), "server_is_overloaded"),
+        (Some("server_error"), "server_error"),
+        (None, "server_error"),
+    ] {
+        let mut error = Error::new(ErrorKind::Unavailable, "PRIVATE_UPSTREAM_DETAIL");
+        if let Some(code) = provider_code {
+            error = error.with_diagnostics(
+                ResponseDiagnostics::default()
+                    .with_provider_code(PublicDiagnosticText::new(code).unwrap()),
+            );
+        }
+        let mut encoder = ChatCompletionsSseEncoder::new();
+        let mut decoder = ChatCompletionsStreamDecoder::new(scope(), model(), reasoning_dialect());
+        for frame in encoder
+            .encode(&LanguageStreamEvent::Started {
+                id: None,
+                model: Some(model()),
+            })
+            .unwrap()
+        {
+            decoder.decode(sse_data(&frame)).unwrap();
+        }
+        let frames = encoder
+            .encode(&LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                error,
+                partial: None,
+            }))
+            .unwrap();
+        let data = sse_data(&frames[0]);
+        assert!(!data.contains("PRIVATE_UPSTREAM_DETAIL"));
+        let events = decoder.decode(data).unwrap();
+        assert!(
+            matches!(events.as_slice(), [LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial: None })]
+            if error.kind() == ErrorKind::Unavailable && error.provider_code() == Some(expected))
+        );
+        assert_eq!(sse_data(&frames[1]), "[DONE]");
+    }
+}
+
+#[test]
 fn chat_audio_usage_round_trips_through_json_and_sse() {
     let usage = Usage::default()
         .with_audio_input_tokens(3)

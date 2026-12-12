@@ -22,6 +22,7 @@ use siumai_transport::{ProviderTransport, ReplaySafety, RequestBuildError, Reque
 
 use super::http_error;
 use super::mode::OpenAiApiMode;
+use super::responses_input::ResponsesReplayOrigin;
 use super::responses_native::{OpenAiResponsesResponse, OpenAiResponsesStreamFrame};
 use super::responses_resource::OpenAiBackgroundResponse;
 
@@ -78,13 +79,12 @@ fn request_build_error(mode: OpenAiApiMode, source: RequestBuildError) -> Error 
 }
 
 pub(crate) struct ResponsesDirectDecoder {
-    scope: Arc<ProviderScope>,
-    model: ModelId,
+    origin: ResponsesReplayOrigin,
 }
 
 impl ResponsesDirectDecoder {
-    pub(crate) fn new(scope: Arc<ProviderScope>, model: ModelId) -> Self {
-        Self { scope, model }
+    pub(super) fn new(origin: ResponsesReplayOrigin) -> Self {
+        Self { origin }
     }
 }
 
@@ -92,11 +92,12 @@ impl DirectDecoder for ResponsesDirectDecoder {
     type Output = OpenAiResponsesResponse;
 
     fn decode(self, response: DirectResponse<'_>) -> Result<Self::Output, Error> {
-        let decoded = decode_responses_response(response.body(), &self.scope, &self.model)?;
+        let decoded =
+            decode_responses_response(response.body(), &self.origin.scope, &self.origin.model)?;
         let (native, portable) = decoded.into_parts();
         let portable = portable
             .map_err(|error| contextualize_call_error(error, response.error_context().clone()));
-        Ok(OpenAiResponsesResponse::new(native, portable))
+        Ok(OpenAiResponsesResponse::new(native, portable, self.origin))
     }
 }
 
@@ -195,17 +196,16 @@ impl SseStreamDecoder for ChatSseDecoder {
 
 pub(crate) struct ResponsesSseDecoder {
     inner: ResponsesStreamDecoder,
+    origin: ResponsesReplayOrigin,
     error_context: Option<ErrorContext>,
 }
 
 impl ResponsesSseDecoder {
-    pub(crate) fn new(
-        scope: ProviderScope,
-        model: ModelId,
-        wire_dialect: ResponsesWireDialect,
-    ) -> Self {
+    pub(super) fn new(origin: ResponsesReplayOrigin, wire_dialect: ResponsesWireDialect) -> Self {
         Self {
-            inner: ResponsesStreamDecoder::new(scope, model).with_wire_dialect(wire_dialect),
+            inner: ResponsesStreamDecoder::new((*origin.scope).clone(), origin.model.clone())
+                .with_wire_dialect(wire_dialect),
+            origin,
             error_context: None,
         }
     }
@@ -248,6 +248,7 @@ impl SseStreamDecoder for ResponsesSseDecoder {
             portable_events,
             canonical_terminal_response,
             replay_status,
+            self.origin.clone(),
         )])
     }
 

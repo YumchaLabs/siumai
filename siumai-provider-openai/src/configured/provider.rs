@@ -47,6 +47,7 @@ use super::image_edit::{OpenAiImageEditModel, OpenAiImageEditOptions};
 use super::mode::OpenAiApiMode;
 use super::model::{OpenAiChatCompletionsModel, OpenAiResponsesModel};
 use super::options::{OpenAiChatCompletionsOptions, OpenAiResponsesOptions};
+use super::persistent_reasoning::take_typed_experimental;
 use super::profile::{OpenAiProfile, PROVIDER_ID};
 #[cfg(feature = "openai-realtime")]
 use super::realtime::{
@@ -57,6 +58,7 @@ use super::realtime::{
 #[cfg(feature = "openai-realtime")]
 use super::realtime_resource::OpenAiRealtimeResource;
 use super::resources::{OpenAiBatches, OpenAiConversations, OpenAiFiles, OpenAiVectorStores};
+use super::responses_input::ResponsesReplayOrigin;
 use super::responses_resource::OpenAiResponsesResource;
 #[cfg(feature = "openai-responses-websocket")]
 use super::responses_websocket::{
@@ -1209,6 +1211,19 @@ fn native_support_claim(
 }
 
 impl OpenAiRuntime {
+    pub(super) fn responses_replay_origin(
+        &self,
+        model: ModelId,
+        request_store: Option<bool>,
+    ) -> ResponsesReplayOrigin {
+        ResponsesReplayOrigin {
+            scope: self.scope_arc(OpenAiApiMode::Responses),
+            instance: self.instance_id.clone(),
+            model,
+            request_store,
+        }
+    }
+
     pub(crate) fn scope(&self, mode: OpenAiApiMode) -> &ProviderScope {
         self.profile.provider_scope(mode)
     }
@@ -1369,11 +1384,12 @@ impl OpenAiOptionMerger {
 
     fn finish_merge(
         &self,
-        typed: Map<String, Value>,
+        mut typed: Map<String, Value>,
         raw: Option<&Map<String, Value>>,
         tools_disabled: bool,
     ) -> Result<OpenAiMergedOptions, ProviderOptionError> {
         self.validate_typed(&typed)?;
+        let experimental = take_typed_experimental(&mut typed)?;
         let (mut wire, native_tools, function_tools) = match self.mode {
             OptionMode::Responses => {
                 let options = deserialize_responses_options(&typed)?.into_request_options()?;
@@ -1392,6 +1408,14 @@ impl OpenAiOptionMerger {
                 raw.iter()
                     .map(|(name, value)| (name.clone(), value.clone())),
             );
+        }
+        if let Some(experimental) = experimental
+            && let Some(reasoning) = wire
+                .entry("reasoning".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+        {
+            reasoning.entry("experimental").or_insert(experimental);
         }
         let validation_wire = wire.clone().into_iter().collect::<Map<_, _>>();
         validate_raw_wire_shape(self.mode, &validation_wire)?;
@@ -1642,7 +1666,10 @@ fn validate_reasoning_field(wire: &Map<String, Value>) -> Result<(), ProviderOpt
         ));
     };
     for field in ["effort", "mode", "context", "summary"] {
-        if reasoning.get(field).is_some_and(|value| !value.is_string()) {
+        if reasoning
+            .get(field)
+            .is_some_and(|value| !value.is_string() && !(field == "effort" && value.is_null()))
+        {
             return Err(rejected_wire(
                 format!("reasoning.{field}"),
                 "known reasoning fields must be JSON strings",
@@ -1787,6 +1814,7 @@ fn deserialize_responses_options(
     value: &Map<String, Value>,
 ) -> Result<OpenAiResponsesOptions, ProviderOptionError> {
     let mut request_options = value.clone();
+    take_typed_experimental(&mut request_options)?;
     let tools = request_options.remove("tools");
     let mut options = deserialize_options::<OpenAiResponsesOptions>(&request_options)?;
     let Some(tools) = tools else {

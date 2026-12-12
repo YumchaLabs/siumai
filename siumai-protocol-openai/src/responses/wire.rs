@@ -2,9 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+
+use super::video::{ResponsesVideoItem, VideoItemWire, is_video_kind};
 
 /// A full Responses resource returned by HTTP or a terminal stream event.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +43,13 @@ impl fmt::Debug for ResponseWire {
             .field("has_reasoning", &self.reasoning.is_some())
             .field("extra_fields", &self.extra.len())
             .finish_non_exhaustive()
+    }
+}
+
+impl ResponseWire {
+    /// Iterate over the complete video calls and results in provider output order.
+    pub fn video_items(&self) -> impl Iterator<Item = &ResponsesVideoItem> {
+        self.output.iter().filter_map(OutputItem::video_item)
     }
 }
 
@@ -182,6 +192,7 @@ pub enum OutputItem {
     CustomToolCall(CustomToolCallItemWire),
     Program(ProgramItemWire),
     ProgramOutput(ProgramOutputItemWire),
+    Video(Arc<VideoItemWire>),
     ProviderTool(ProviderToolItemWire),
     Unknown(UnknownOutputItemWire),
 }
@@ -195,6 +206,7 @@ impl fmt::Debug for OutputItem {
             Self::CustomToolCall(_) => "CustomToolCall",
             Self::Program(_) => "Program",
             Self::ProgramOutput(_) => "ProgramOutput",
+            Self::Video(_) => "Video",
             Self::ProviderTool(_) => "ProviderTool",
             Self::Unknown(_) => "Unknown",
         };
@@ -217,6 +229,7 @@ impl OutputItem {
             Self::CustomToolCall(_) => "custom_tool_call",
             Self::Program(_) => "program",
             Self::ProgramOutput(_) => "program_output",
+            Self::Video(item) => item.field("type").unwrap_or("unknown_video_item"),
             Self::ProviderTool(item) => item.kind(),
             Self::Unknown(item) => item.kind(),
         }
@@ -230,6 +243,7 @@ impl OutputItem {
             Self::CustomToolCall(item) => item.id.as_deref(),
             Self::Program(item) => Some(item.id.as_str()),
             Self::ProgramOutput(item) => Some(item.id.as_str()),
+            Self::Video(item) => item.field("id"),
             Self::ProviderTool(item) => item.id(),
             Self::Unknown(item) => item.id(),
         }
@@ -241,6 +255,7 @@ impl OutputItem {
             Self::CustomToolCall(item) => Some(item.call_id.as_str()),
             Self::Program(item) => Some(item.call_id.as_str()),
             Self::ProgramOutput(item) => Some(item.call_id.as_str()),
+            Self::Video(item) => item.field("call_id"),
             Self::ProviderTool(item) => item.call_id(),
             Self::Unknown(item) => item.call_id(),
             Self::Message(_) | Self::Reasoning(_) => None,
@@ -254,9 +269,17 @@ impl OutputItem {
             Self::FunctionCall(item) => item.status.as_ref().map(ItemStatus::as_str),
             Self::CustomToolCall(item) => item.status.as_ref().map(ItemStatus::as_str),
             Self::ProgramOutput(item) => Some(item.status.as_str()),
+            Self::Video(item) => item.field("status"),
             Self::ProviderTool(item) => item.status(),
             Self::Unknown(item) => item.status(),
             Self::Program(_) => None,
+        }
+    }
+
+    pub fn video_item(&self) -> Option<&ResponsesVideoItem> {
+        match self {
+            Self::Video(item) => item.complete(),
+            _ => None,
         }
     }
 
@@ -268,6 +291,7 @@ impl OutputItem {
             Self::CustomToolCall(item) => preserved_or_serialize(item.raw.as_ref(), item),
             Self::Program(item) => preserved_or_serialize(item.raw.as_ref(), item),
             Self::ProgramOutput(item) => preserved_or_serialize(item.raw.as_ref(), item),
+            Self::Video(item) => Ok(item.wire().clone()),
             Self::ProviderTool(item) => Ok(Value::Object(item.raw.clone())),
             Self::Unknown(item) => Ok(Value::Object(item.raw.clone())),
         }
@@ -279,9 +303,28 @@ impl Serialize for OutputItem {
     where
         S: Serializer,
     {
-        self.to_value()
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
+        fn preserve<S: Serializer, T: Serialize>(
+            raw: Option<&Map<String, Value>>,
+            typed: &T,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match raw {
+                Some(raw) => raw.serialize(serializer),
+                None => typed.serialize(serializer),
+            }
+        }
+
+        match self {
+            Self::Message(item) => preserve(item.raw.as_ref(), item, serializer),
+            Self::Reasoning(item) => preserve(item.raw.as_ref(), item, serializer),
+            Self::FunctionCall(item) => preserve(item.raw.as_ref(), item, serializer),
+            Self::CustomToolCall(item) => preserve(item.raw.as_ref(), item, serializer),
+            Self::Program(item) => preserve(item.raw.as_ref(), item, serializer),
+            Self::ProgramOutput(item) => preserve(item.raw.as_ref(), item, serializer),
+            Self::Video(item) => item.wire().serialize(serializer),
+            Self::ProviderTool(item) => item.raw.serialize(serializer),
+            Self::Unknown(item) => item.raw.serialize(serializer),
+        }
     }
 }
 
@@ -313,6 +356,7 @@ impl<'de> Deserialize<'de> for OutputItem {
             "custom_tool_call" => known!(CustomToolCall, CustomToolCallItemWire),
             "program" => known!(Program, ProgramItemWire),
             "program_output" => known!(ProgramOutput, ProgramOutputItemWire),
+            kind if is_video_kind(kind) => Ok(Self::Video(Arc::new(VideoItemWire::decode(value)))),
             kind if is_provider_tool_kind(kind) => {
                 let raw = into_object::<D::Error>(value)?;
                 Ok(Self::ProviderTool(ProviderToolItemWire { raw }))
@@ -340,6 +384,8 @@ fn is_provider_tool_kind(kind: &str) -> bool {
         kind,
         "apply_patch_call"
             | "apply_patch_call_output"
+            | "clock_call"
+            | "clock_call_output"
             | "code_interpreter_call"
             | "computer_call"
             | "computer_call_output"

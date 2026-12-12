@@ -15,7 +15,8 @@ use siumai_protocol_openai::chat_completions::{
     encode_request_with_options_and_resolver as encode_chat_request_with_options,
 };
 use siumai_protocol_openai::responses::{
-    RequestEncodingOptions, encode_request_with_options_and_resolver as encode_request_with_options,
+    RequestEncodingOptions, ResponsesMediaDialect, ResponsesNativeInput,
+    encode_request_with_content_resolver, encode_request_with_native_input,
 };
 
 use super::annotations::OpenAiAnnotationResolver;
@@ -26,14 +27,18 @@ use super::language_execution::{
 };
 use super::mode::OpenAiApiMode;
 use super::options::OpenAiResponseInclude;
-use super::profile::PLATFORM_ID;
+use super::persistent_reasoning::validate_persistent_reasoning;
+use super::profile::{OpenAiLanguageCapabilities, PLATFORM_ID};
 use super::provider::{OpenAiMergedOptions, OpenAiRuntime};
+use super::responses_content::OpenAiResponsesAnnotationResolver;
+use super::responses_input::{OpenAiResponsesInput, ResponsesInputHistory};
 use super::responses_native::{OpenAiResponsesResponse, OpenAiResponsesStream};
 use super::responses_resource::OpenAiBackgroundResponse;
 #[cfg(feature = "openai-responses-websocket")]
 use super::responses_websocket::{
     OpenAiResponsesWebSocketConfig, OpenAiResponsesWebSocketConfigError,
 };
+use super::tools::validate_video_request;
 
 const RESPONSES_TARGET: &str = "responses";
 
@@ -47,11 +52,10 @@ enum OpenAiResponsesBodyMode {
     Http {
         stream: bool,
         background: bool,
+        native: bool,
     },
     #[cfg(feature = "openai-responses-websocket")]
-    WebSocket {
-        generate: bool,
-    },
+    WebSocket { generate: bool },
 }
 
 /// Lightweight model handle for the recommended OpenAI Responses API.
@@ -79,6 +83,7 @@ impl OpenAiResponsesModel {
         OpenAiApiMode::Responses
     }
 
+    #[cfg(test)]
     fn http_body(
         &self,
         request: &LanguageRequest,
@@ -91,24 +96,32 @@ impl OpenAiResponsesModel {
             OpenAiResponsesBodyMode::Http {
                 stream,
                 background: false,
+                native: true,
             },
             merged,
+            &ResponsesInputHistory::default(),
         )
     }
 
-    fn background_body(
+    fn prepare_http_body(
         &self,
-        request: &LanguageRequest,
-        merged: OpenAiMergedOptions,
+        input: OpenAiResponsesInput,
+        options: &CallOptions,
+        mode: OpenAiResponsesBodyMode,
     ) -> Result<Value, Error> {
+        let (request, merged) = prepare_request(
+            &self.runtime,
+            self,
+            OpenAiApiMode::Responses,
+            input.request,
+            options,
+        )?;
         self.encode_body(
             self.runtime.scope(OpenAiApiMode::Responses),
-            request,
-            OpenAiResponsesBodyMode::Http {
-                stream: false,
-                background: true,
-            },
+            &request,
+            mode,
             merged,
+            &input.history,
         )
     }
 
@@ -117,39 +130,71 @@ impl OpenAiResponsesModel {
         scope: &ProviderScope,
         request: &LanguageRequest,
         mode: OpenAiResponsesBodyMode,
-        merged: OpenAiMergedOptions,
+        mut merged: OpenAiMergedOptions,
+        history: &ResponsesInputHistory,
     ) -> Result<Value, Error> {
-        let resolver = OpenAiAnnotationResolver;
+        let insertions = history.prepare(
+            scope,
+            &self.runtime.instance_id,
+            self.model_id(),
+            &request.messages,
+            &mut merged.wire,
+        )?;
+        let audio_input = self
+            .runtime
+            .profile
+            .language_capabilities(OpenAiApiMode::Responses, self.model_id().as_str())
+            .is_some_and(|capabilities| capabilities.input_audio);
         let mut encoding = match mode {
+            OpenAiResponsesBodyMode::Http {
+                background: true, ..
+            } => RequestEncodingOptions::background(),
             OpenAiResponsesBodyMode::Http { stream, .. } => RequestEncodingOptions::new(stream),
             #[cfg(feature = "openai-responses-websocket")]
             OpenAiResponsesBodyMode::WebSocket { .. } => RequestEncodingOptions::websocket(),
         }
         .with_extra(merged.wire)
-        .with_tools_disabled(merged.tools_disabled);
+        .with_tools_disabled(merged.tools_disabled)
+        .with_media_dialect(ResponsesMediaDialect::native().with_audio_input(audio_input));
         for tool in merged.native_tools {
             encoding = encoding.with_native_tool(tool);
         }
         for (name, options) in merged.function_tools {
             encoding = encoding.with_function_tool_options(name, options);
         }
-        let mut body =
-            encode_request_with_options(scope, self.model_id(), request, &encoding, &resolver)?;
-        let object = body.as_object_mut().ok_or_else(|| {
-            Error::new(
-                ErrorKind::Protocol,
-                "OpenAI Responses encoder produced a non-object request",
-            )
-        })?;
-        match mode {
-            OpenAiResponsesBodyMode::Http {
-                background: true, ..
-            } => {
-                object.insert("background".to_string(), Value::Bool(true));
-            }
-            OpenAiResponsesBodyMode::Http { .. } => {}
-            #[cfg(feature = "openai-responses-websocket")]
+        let native_http = matches!(mode, OpenAiResponsesBodyMode::Http { native: true, .. });
+        let body = if native_http {
+            encode_request_with_native_input(
+                scope,
+                self.model_id(),
+                request,
+                &encoding,
+                &OpenAiResponsesAnnotationResolver,
+                ResponsesNativeInput {
+                    insertions: &insertions,
+                    previous_output: history.previous_output().unwrap_or_default(),
+                    maximum_bytes: self.runtime.transport.limits().max_request_bytes,
+                },
+            )?
+        } else {
+            encode_request_with_content_resolver(
+                scope,
+                self.model_id(),
+                request,
+                &encoding,
+                &OpenAiResponsesAnnotationResolver,
+            )?
+        };
+        #[cfg(feature = "openai-responses-websocket")]
+        let body = match mode {
+            OpenAiResponsesBodyMode::Http { .. } => body,
             OpenAiResponsesBodyMode::WebSocket { generate } => {
+                let Value::Object(mut object) = body else {
+                    return Err(Error::new(
+                        ErrorKind::Protocol,
+                        "OpenAI Responses encoder produced a non-object request",
+                    ));
+                };
                 object.insert(
                     "type".to_string(),
                     Value::String("response.create".to_string()),
@@ -157,8 +202,11 @@ impl OpenAiResponsesModel {
                 if !generate {
                     object.insert("generate".to_string(), Value::Bool(false));
                 }
+                Value::Object(object)
             }
-        }
+        };
+        validate_video_request(&body, native_http, history.previous_video_execution()?)?;
+        validate_persistent_reasoning(&body, history.previous_output())?;
         Ok(body)
     }
 
@@ -193,6 +241,7 @@ impl OpenAiResponsesModel {
                 &request,
                 OpenAiResponsesBodyMode::WebSocket { generate },
                 merged,
+                &ResponsesInputHistory::default(),
             )
             .map_err(|error| self.contextualize(operation, error))?;
         Ok(PreparedOpenAiResponsesWebSocketCall { body })
@@ -208,21 +257,30 @@ impl OpenAiResponsesModel {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<OpenAiBackgroundResponse, Error> {
+        self.create_background_input(request.into(), options).await
+    }
+
+    /// Create a background response from ordered native Responses input.
+    pub async fn create_background_input(
+        &self,
+        input: OpenAiResponsesInput,
+        options: CallOptions,
+    ) -> Result<OpenAiBackgroundResponse, Error> {
         let operation = ModelOperation::Generate;
         let options = options
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let (request, merged) = prepare_request(
-            &self.runtime,
-            self,
-            OpenAiApiMode::Responses,
-            request,
-            &options,
-        )
-        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
-            .background_body(&request, merged)
+            .prepare_http_body(
+                input,
+                &options,
+                OpenAiResponsesBodyMode::Http {
+                    stream: false,
+                    background: true,
+                    native: true,
+                },
+            )
             .map_err(|error| self.contextualize(operation, error))?;
         let call = prepare_call(
             &self.runtime.transport,
@@ -242,32 +300,50 @@ impl OpenAiResponsesModel {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<OpenAiResponsesResponse, Error> {
+        self.generate_native_input(request.into(), options).await
+    }
+
+    /// Generate a native Responses result from ordered input, including native continuation.
+    pub async fn generate_native_input(
+        &self,
+        input: OpenAiResponsesInput,
+        options: CallOptions,
+    ) -> Result<OpenAiResponsesResponse, Error> {
+        self.generate_responses(input, options, true).await
+    }
+
+    async fn generate_responses(
+        &self,
+        input: OpenAiResponsesInput,
+        options: CallOptions,
+        native: bool,
+    ) -> Result<OpenAiResponsesResponse, Error> {
         let operation = ModelOperation::Generate;
         let options = options
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let (request, merged) = prepare_request(
-            &self.runtime,
-            self,
-            OpenAiApiMode::Responses,
-            request,
-            &options,
-        )
-        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
-            .http_body(&request, false, merged)
+            .prepare_http_body(
+                input,
+                &options,
+                OpenAiResponsesBodyMode::Http {
+                    stream: false,
+                    background: false,
+                    native,
+                },
+            )
             .map_err(|error| self.contextualize(operation, error))?;
+        let origin = self
+            .runtime
+            .responses_replay_origin(self.model_id().clone(), body["store"].as_bool());
         let call = prepare_call(
             &self.runtime.transport,
             OpenAiApiMode::Responses,
             RESPONSES_TARGET,
             body,
             self.runtime.replay_safety.clone(),
-            ResponsesDirectDecoder::new(
-                self.runtime.scope_arc(OpenAiApiMode::Responses),
-                self.model_id().clone(),
-            ),
+            ResponsesDirectDecoder::new(origin),
             model_error_context(self, operation),
         )?;
         execute_direct(&self.runtime.transport, call, options).await
@@ -282,33 +358,50 @@ impl OpenAiResponsesModel {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<OpenAiResponsesStream, Error> {
+        self.stream_native_input(request.into(), options).await
+    }
+
+    /// Establish a native Responses stream from ordered input, including native continuation.
+    pub async fn stream_native_input(
+        &self,
+        input: OpenAiResponsesInput,
+        options: CallOptions,
+    ) -> Result<OpenAiResponsesStream, Error> {
+        self.stream_responses(input, options, true).await
+    }
+
+    async fn stream_responses(
+        &self,
+        input: OpenAiResponsesInput,
+        options: CallOptions,
+        native: bool,
+    ) -> Result<OpenAiResponsesStream, Error> {
         let operation = ModelOperation::Stream;
         let options = options
             .resolve_deadline()
             .map_err(Error::from)
             .map_err(|error| self.contextualize(operation, error))?;
-        let (request, merged) = prepare_request(
-            &self.runtime,
-            self,
-            OpenAiApiMode::Responses,
-            request,
-            &options,
-        )
-        .map_err(|error| self.contextualize(operation, error))?;
         let body = self
-            .http_body(&request, true, merged)
+            .prepare_http_body(
+                input,
+                &options,
+                OpenAiResponsesBodyMode::Http {
+                    stream: true,
+                    background: false,
+                    native,
+                },
+            )
             .map_err(|error| self.contextualize(operation, error))?;
+        let origin = self
+            .runtime
+            .responses_replay_origin(self.model_id().clone(), body["store"].as_bool());
         let call = prepare_call(
             &self.runtime.transport,
             OpenAiApiMode::Responses,
             RESPONSES_TARGET,
             body,
             self.runtime.replay_safety.clone(),
-            ResponsesSseDecoder::new(
-                self.runtime.scope(OpenAiApiMode::Responses).clone(),
-                self.model_id().clone(),
-                self.runtime.responses_wire_dialect,
-            ),
+            ResponsesSseDecoder::new(origin, self.runtime.responses_wire_dialect),
             model_error_context(self, operation),
         )?;
         let stream = execute_sse(&self.runtime.transport, call, options).await?;
@@ -346,12 +439,7 @@ impl LanguageModel for OpenAiResponsesModel {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageResponse, Error> {
-        let operation = ModelOperation::Generate;
-        let options = options
-            .resolve_deadline()
-            .map_err(Error::from)
-            .map_err(|error| self.contextualize(operation, error))?;
-        self.generate_native(request, options)
+        self.generate_responses(request.into(), options, false)
             .await?
             .into_portable()
     }
@@ -361,12 +449,10 @@ impl LanguageModel for OpenAiResponsesModel {
         request: LanguageRequest,
         options: CallOptions,
     ) -> Result<LanguageStream, Error> {
-        let operation = ModelOperation::Stream;
-        let options = options
-            .resolve_deadline()
-            .map_err(Error::from)
-            .map_err(|error| self.contextualize(operation, error))?;
-        Ok(self.stream_native(request, options).await?.into_portable())
+        Ok(self
+            .stream_responses(request.into(), options, false)
+            .await?
+            .into_portable())
     }
 }
 
@@ -542,7 +628,61 @@ fn prepare_request(
         request.tool_choice = None;
     }
     validate_official_request(model, mode, &request, &merged)?;
+    if let Some(capabilities) = runtime
+        .profile
+        .language_capabilities(mode, model.model_id().as_str())
+    {
+        validate_model_controls(capabilities, mode, &request, &merged)?;
+    }
     Ok((normalize_request(mode, request)?, merged))
+}
+
+fn validate_model_controls(
+    capabilities: OpenAiLanguageCapabilities,
+    mode: OpenAiApiMode,
+    request: &LanguageRequest,
+    options: &OpenAiMergedOptions,
+) -> Result<(), Error> {
+    let reasoning = options.wire.get("reasoning");
+    let portable_effort = request.generation.reasoning.map(|value| value.as_str());
+    let effort = match mode {
+        OpenAiApiMode::Responses => reasoning
+            .and_then(|value| value.get("effort"))
+            .and_then(Value::as_str)
+            .or(portable_effort),
+        OpenAiApiMode::ChatCompletions => options
+            .wire
+            .get("reasoning_effort")
+            .map_or(portable_effort, Value::as_str),
+    };
+    if effort.is_some_and(|effort| {
+        !capabilities
+            .reasoning_efforts
+            .iter()
+            .any(|value| value.as_wire() == effort)
+    }) {
+        return Err(Error::unsupported(
+            "the selected OpenAI model supports low, medium, high, xhigh, and max reasoning effort",
+        ));
+    }
+    if !capabilities.pro
+        && reasoning
+            .and_then(|value| value.get("mode"))
+            .and_then(Value::as_str)
+            == Some("pro")
+    {
+        return Err(Error::unsupported(
+            "the selected OpenAI model does not support Pro reasoning",
+        ));
+    }
+    if !capabilities.ultrafast
+        && options.wire.get("service_tier").and_then(Value::as_str) == Some("ultrafast")
+    {
+        return Err(Error::unsupported(
+            "the selected OpenAI model does not support Ultrafast mode",
+        ));
+    }
+    Ok(())
 }
 
 fn is_official_model(model: &impl Model) -> bool {
@@ -664,6 +804,11 @@ fn option_error(mode: OpenAiApiMode, source: ProviderOptionError) -> Error {
 
 #[cfg(test)]
 mod tests {
+    mod astra;
+    mod native_input;
+    mod persistent_reasoning;
+    mod video;
+
     use std::sync::Mutex;
 
     use futures_util::StreamExt;

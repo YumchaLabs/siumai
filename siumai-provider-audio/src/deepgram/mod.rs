@@ -7,11 +7,12 @@ mod options;
 mod profile;
 mod provider;
 mod speech;
+mod transcription_metadata;
 
 pub mod providers;
 
 pub use credential::{DeepgramCredential, DeepgramCredentialError};
-pub use model::DeepgramTranscriptionModel;
+pub use model::{DeepgramTranscriptionModel, DeepgramTranscriptionResponse};
 pub use options::{
     DeepgramDiarizeModel, DeepgramRedaction, DeepgramSpeechOptions, DeepgramSummarizeOption,
     DeepgramTranscriptionOptions,

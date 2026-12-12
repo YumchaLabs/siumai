@@ -440,6 +440,9 @@ pub enum OpenAiTruncation {
 /// options are validated and encoded, raw fields replace conflicting top-level
 /// provider fields as a whole. Canonical request and transport-authority names
 /// remain protected; nested raw values are not recursively merged.
+/// The independently selected `OpenAiPersistentReasoning` option survives a raw
+/// `reasoning` object that omits `experimental`. Explicit raw `reasoning: null`
+/// or `reasoning.experimental` takes precedence over that option.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAiResponsesOptions {

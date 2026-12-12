@@ -283,7 +283,9 @@ pub trait LanguageModel: Model {
     ) -> Result<LanguageResponse, Error>;
 
     /// Return an established stream. Validation, encoding, and handshake
-    /// failures are returned as this method's outer error.
+    /// failures are returned as this method's outer error. When explicitly
+    /// enabled, a [`crate::FallbackPolicy`] may defer establishment to probe
+    /// for early stream failures and return one as an outer error.
     async fn stream(
         &self,
         request: LanguageRequest,

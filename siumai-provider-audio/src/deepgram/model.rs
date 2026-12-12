@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use http::header::HeaderValue;
 use http::{Method, StatusCode};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use siumai_core::{
     CallOptions, Error, ErrorKind, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
     ProviderOptionError, PublicDiagnosticText, ResponseMetadata, TranscriptSegment,
@@ -19,7 +19,9 @@ use siumai_transport::{
 use crate::deepgram::options::{
     DeepgramDiarizeModel, DeepgramRedaction, DeepgramSummarizeOption, DeepgramTranscriptionOptions,
 };
+use crate::deepgram::profile::PROVIDER_ID;
 use crate::deepgram::provider::ProviderRuntime;
+use crate::deepgram::transcription_metadata;
 use siumai_compat_core::http::{
     ErrorCodeAndType, checked_request_id, decode_json, diagnostic_value, first_header_text,
     sensitive_response,
@@ -31,9 +33,53 @@ use siumai_compat_core::media::{
 const LISTEN_TARGET: &str = "v1/listen";
 const SENSITIVE_BODY_LIMIT: usize = 64 * 1024;
 
+/// Prerecorded transcription result with a `Debug` view that reports only the segment count.
+#[derive(Clone, PartialEq)]
+pub struct DeepgramTranscriptionResponse(TranscriptionResponse);
+
+impl DeepgramTranscriptionResponse {
+    /// Borrow the portable response, which contains private transcript data.
+    pub fn portable(&self) -> &TranscriptionResponse {
+        &self.0
+    }
+
+    /// Take ownership of the portable response, which contains private transcript data.
+    pub fn into_portable(self) -> TranscriptionResponse {
+        self.0
+    }
+
+    /// Borrow the available Deepgram-specific results from `provider["deepgram"]`.
+    ///
+    /// This object can contain private transcript data. See [`DeepgramTranscriptionModel`]
+    /// for its keys and how to match speaker labels to portable segments.
+    pub fn provider_metadata(&self) -> Option<&Map<String, Value>> {
+        self.0.provider.get(PROVIDER_ID)?.as_object()
+    }
+}
+
+impl fmt::Debug for DeepgramTranscriptionResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DeepgramTranscriptionResponse")
+            .field("segment_count", &self.0.segments.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Lightweight final-result transcription handle over a shared Deepgram runtime.
 ///
 /// Aura speech and Flux models are rejected before sending a prerecorded request.
+///
+/// The portable [`TranscriptionResponse`] exposes available Deepgram results in
+/// `provider["deepgram"]`. The object can contain `summary`, `topics`, `intents`, `sentiments`,
+/// `entities`, `paragraphs`, `speaker_labels`, and per-feature `usage`. Entities and paragraphs
+/// come from the first channel's first alternative. A speaker label contains a zero-based
+/// `segment_index` into the portable word segments, a `speaker` ID, and `speaker_confidence`
+/// when reported.
+/// `usage` reports available token counts and model UUIDs for `summary`, `topics`, `intents`,
+/// and `sentiment`.
+///
+/// Use [`Self::transcribe_prerecorded`] for a result with redacted `Debug` output.
 #[derive(Clone)]
 pub struct DeepgramTranscriptionModel {
     pub(crate) runtime: Arc<ProviderRuntime>,
@@ -110,6 +156,30 @@ impl DeepgramTranscriptionModel {
             .with_replay_safety(ReplaySafety::Never)
             .map_err(request_build_error)
     }
+
+    /// Transcribe prerecorded audio and return the Deepgram result with redacted `Debug` output.
+    pub async fn transcribe_prerecorded(
+        &self,
+        request: TranscriptionRequest,
+        call: CallOptions,
+    ) -> Result<DeepgramTranscriptionResponse, Error> {
+        let call = call.resolve_deadline().map_err(Error::from)?;
+        let with_context =
+            |error| contextualize(error, ModelOperation::Transcribe, &self.descriptor);
+        self.limits().validate(&request).map_err(with_context)?;
+        let options = self
+            .runtime
+            .options(self, &call)
+            .map_err(option_error)
+            .map_err(with_context)?;
+        let plan = self.plan(&request, &options).map_err(with_context)?;
+        let response = execute(&self.runtime.transport, plan, call, provider_response_error)
+            .await
+            .map_err(with_context)?;
+        decode_response(self.model_id(), response)
+            .map(DeepgramTranscriptionResponse)
+            .map_err(with_context)
+    }
 }
 
 siumai_compat_core::media::impl_model_descriptor!(DeepgramTranscriptionModel);
@@ -125,20 +195,9 @@ impl TranscriptionModel for DeepgramTranscriptionModel {
         request: TranscriptionRequest,
         call: CallOptions,
     ) -> Result<TranscriptionResponse, Error> {
-        let call = call.resolve_deadline().map_err(Error::from)?;
-        let with_context =
-            |error| contextualize(error, ModelOperation::Transcribe, &self.descriptor);
-        self.limits().validate(&request).map_err(with_context)?;
-        let options = self
-            .runtime
-            .options(self, &call)
-            .map_err(option_error)
-            .map_err(with_context)?;
-        let plan = self.plan(&request, &options).map_err(with_context)?;
-        let response = execute(&self.runtime.transport, plan, call, provider_response_error)
+        self.transcribe_prerecorded(request, call)
             .await
-            .map_err(with_context)?;
-        decode_response(self.model_id(), response).map_err(with_context)
+            .map(DeepgramTranscriptionResponse::into_portable)
     }
 }
 
@@ -239,7 +298,7 @@ fn decode_response(
 ) -> Result<TranscriptionResponse, Error> {
     let (_, headers, body) = response.into_parts();
     let raw: Value = decode_json(&body, "Deepgram returned malformed transcription JSON")?;
-    let wire: DeepgramResponse = serde_json::from_value(raw.clone()).map_err(|source| {
+    let wire = DeepgramResponse::deserialize(&raw).map_err(|source| {
         Error::new(
             ErrorKind::Protocol,
             "Deepgram transcription response does not match the wire contract",
@@ -280,9 +339,7 @@ fn decode_response(
             .provider
             .insert("audio_duration_seconds".to_string(), Value::from(duration));
     }
-    let mut provider = BTreeMap::new();
-    provider.insert("raw_response".to_string(), raw);
-    let result = TranscriptionResponse {
+    let mut result = TranscriptionResponse {
         text: alternative.transcript,
         language: channel.detected_language,
         confidence: alternative.confidence,
@@ -295,9 +352,13 @@ fn decode_response(
         },
         usage,
         warnings: Vec::new(),
-        provider,
+        provider: Default::default(),
     };
     result.validate()?;
+    if let Some(metadata) = transcription_metadata::decode(&raw) {
+        result.provider.insert(PROVIDER_ID.to_string(), metadata);
+    }
+    result.provider.insert("raw_response".to_string(), raw);
     Ok(result)
 }
 
@@ -454,6 +515,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use bytes::Bytes;
+    use serde_json::json;
     use siumai_core::{Cancellation, ErrorDetail, ResourceKind, UsageValue};
     use siumai_transport::{EndpointConfig, TransportLimits};
 
@@ -544,6 +606,127 @@ mod tests {
         assert_eq!(
             direct_response.usage.provider["audio_duration_seconds"],
             serde_json::json!(0.8)
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn prerecorded_audio_intelligence_is_available_on_native_and_portable_results() {
+        let wire = json!({
+            "metadata": {
+                "request_id": "request-intelligence",
+                "duration": 1.1,
+                "summary_info": {"model_uuid": "summary-model", "input_tokens": 42, "output_tokens": 8},
+                "topics_info": {"model_uuid": "topics-model", "input_tokens": 3, "output_tokens": 1},
+                "intents_info": {"model_uuid": "intents-model", "input_tokens": 3, "output_tokens": 0},
+                "sentiment_info": {"model_uuid": "sentiment-model", "input_tokens": 3}
+            },
+            "results": {
+                "summary": {"short": "private-summary", "result": "success"},
+                "topics": {"segments": [{
+                    "text": "private-topic-text", "start_word": 0, "end_word": 2,
+                    "topics": [{"topic": "Orders", "confidence_score": 0.95}]
+                }]},
+                "intents": {"segments": [{
+                    "text": "private-intent-text", "start_word": 0, "end_word": 2,
+                    "intents": [{"intent": "Order items", "confidence_score": 0.92}]
+                }]},
+                "sentiments": {
+                    "segments": [{"text": "private-sentiment-text", "start_word": 0, "end_word": 2,
+                                  "sentiment": "positive", "sentiment_score": 0.6}],
+                    "average": {"sentiment": "positive", "sentiment_score": 0.6}
+                },
+                "channels": [{"detected_language": "en", "alternatives": [{
+                    "transcript": "private-transcript",
+                    "confidence": 0.98,
+                    "words": [
+                        {"word": "buy", "punctuated_word": "Buy", "start": 0.0, "end": 0.3,
+                         "speaker": 0, "speaker_confidence": 0.96},
+                        {"word": "twenty", "start": 0.3, "end": 0.8},
+                        {"word": "three", "punctuated_word": "three.", "start": 0.8, "end": 1.1, "speaker": 1}
+                    ],
+                    "entities": [{
+                        "label": "CARDINAL", "value": "23", "raw_value": "twenty three",
+                        "confidence": 0.98, "start_word": 1, "end_word": 2
+                    }],
+                    "paragraphs": {
+                        "transcript": "private-paragraph-transcript",
+                        "paragraphs": [{"speaker": 0, "num_words": 3, "start": 0.0, "end": 1.1,
+                                        "sentences": [{"text": "private-sentence", "start": 0.0, "end": 1.1}]}]
+                    }
+                }]}]
+            }
+        });
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target(concat!(
+                "/v1/listen?model=nova-3&smart_format=true&paragraphs=true&summarize=v2",
+                "&topics=true&intents=true&sentiment=true&detect_entities=true&redact_usage=true&diarize_model=v2"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&wire))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let model = provider_at(&server.uri()).transcription("nova-3").unwrap();
+        let options = DeepgramTranscriptionOptions::new()
+            .with_smart_format(true)
+            .with_paragraphs(true)
+            .with_summarize(DeepgramSummarizeOption::Version2)
+            .with_topics(true)
+            .with_intents(true)
+            .with_sentiment(true)
+            .with_detect_entities(true)
+            .with_redact_usage(true)
+            .with_diarize_model(DeepgramDiarizeModel::V2);
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &options)
+            .unwrap();
+        let audio = TranscriptionRequest::new(Bytes::from_static(b"audio"), "audio/wav").unwrap();
+        let result = model
+            .transcribe_prerecorded(audio.clone(), call.clone())
+            .await
+            .unwrap();
+
+        let metadata = result.provider_metadata().unwrap();
+        for key in ["summary", "topics", "intents", "sentiments"] {
+            assert_eq!(metadata[key], wire["results"][key]);
+        }
+        let alternative = &wire["results"]["channels"][0]["alternatives"][0];
+        assert_eq!(metadata["entities"], alternative["entities"]);
+        assert_eq!(metadata["paragraphs"], alternative["paragraphs"]);
+        assert_eq!(
+            metadata["speaker_labels"],
+            json!([
+                {"segment_index": 0, "speaker": 0, "speaker_confidence": 0.96},
+                {"segment_index": 2, "speaker": 1}
+            ])
+        );
+        let wire_metadata = &wire["metadata"];
+        assert_eq!(
+            metadata["usage"],
+            json!({
+                "summary": wire_metadata["summary_info"],
+                "topics": wire_metadata["topics_info"],
+                "intents": wire_metadata["intents_info"],
+                "sentiment": wire_metadata["sentiment_info"]
+            })
+        );
+        let portable = result.portable();
+        assert_eq!(portable.segments[0].text, "Buy");
+        assert_eq!(portable.segments[2].text, "three.");
+        assert_eq!(portable.usage.input_tokens, UsageValue::Unknown);
+        assert_eq!(
+            portable.usage.provider["audio_duration_seconds"],
+            json!(1.1)
+        );
+        assert_eq!(portable.provider["raw_response"], wire);
+        let debug = format!("{result:?}");
+        assert!(debug.contains("segment_count: 3"));
+        assert!(!debug.contains("private-"));
+        assert!(!debug.contains("twenty three"));
+        assert_eq!(
+            model.transcribe(audio, call).await.unwrap(),
+            result.into_portable()
         );
         server.verify().await;
     }
@@ -680,6 +863,7 @@ mod tests {
 
         assert_eq!(response.duration_seconds, None);
         assert_eq!(response.usage.audio_input_tokens, UsageValue::Unknown);
+        assert!(!response.provider.contains_key("deepgram"));
         assert!(
             !response
                 .usage
@@ -852,6 +1036,65 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn malformed_transcription_errors_hide_private_wire_values() {
+        let server = MockServer::start().await;
+        let mut wire: Value = serde_json::from_str(&response_fixture(None)).unwrap();
+        wire["results"]["channels"][0]["alternatives"][0]["words"][0]["start"] =
+            json!("private-start-time");
+        Mock::given(method("POST"))
+            .and(request_target("/v1/listen?model=nova-3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(wire))
+            .mount(&server)
+            .await;
+        let model = provider_at(&server.uri()).transcription("nova-3").unwrap();
+        let audio = TranscriptionRequest::new(Bytes::from_static(b"audio"), "audio/wav").unwrap();
+        let error = model
+            .transcribe(audio, CallOptions::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        let source = std::error::Error::source(&error).unwrap();
+        for diagnostic in [format!("{error:?}"), error.to_string(), source.to_string()] {
+            assert!(!diagnostic.contains("private-start-time"));
+        }
+    }
+
+    #[tokio::test]
+    async fn intelligence_payload_respects_the_transport_response_limit() {
+        let server = MockServer::start().await;
+        let mut wire: Value = serde_json::from_str(&response_fixture(None)).unwrap();
+        wire["results"]["summary"] = json!({"short": "a".repeat(1024)});
+        Mock::given(method("POST"))
+            .and(request_target("/v1/listen?model=nova-3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(wire))
+            .mount(&server)
+            .await;
+        let limits = TransportLimits {
+            max_response_bytes: 768,
+            ..TransportLimits::default()
+        };
+        let provider = DeepgramProvider::builder(DeepgramCredential::unauthenticated())
+            .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
+            .with_http_transport_settings(
+                siumai_transport::ProviderHttpTransportSettings::default()
+                    .with_limits(limits)
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let model = provider.transcription("nova-3").unwrap();
+        let audio = TranscriptionRequest::new(Bytes::from_static(b"audio"), "audio/wav").unwrap();
+        let error = model
+            .transcribe(audio, CallOptions::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+        assert!(error.diagnostics().unwrap().body_truncated());
     }
 
     #[test]

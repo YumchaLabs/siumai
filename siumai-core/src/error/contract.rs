@@ -425,6 +425,12 @@ fn floor_char_boundary(value: &str, maximum: usize) -> usize {
     boundary
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamProbeFailure {
+    Terminal,
+    Interrupted,
+}
+
 /// The canonical model and runtime error.
 pub struct Error {
     kind: ErrorKind,
@@ -435,6 +441,7 @@ pub struct Error {
     sensitive_response: Option<Box<SensitiveResponse>>,
     partial: Option<Box<PartialLanguageOutput>>,
     source: Option<Box<SensitiveErrorSource>>,
+    stream_probe_failure: Option<StreamProbeFailure>,
 }
 
 impl Error {
@@ -452,6 +459,7 @@ impl Error {
             sensitive_response: None,
             partial: None,
             source: None,
+            stream_probe_failure: None,
         }
     }
 
@@ -514,6 +522,24 @@ impl Error {
 
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+
+    /// Whether this error came from a failed terminal during fallback's pre-output probe.
+    /// Such failures have not reported any stream output or usage.
+    #[doc(hidden)]
+    pub fn is_pre_output_stream_failure(&self) -> bool {
+        self.stream_probe_failure == Some(StreamProbeFailure::Terminal)
+    }
+
+    pub(crate) fn stream_probe_failure(&self) -> Option<StreamProbeFailure> {
+        self.stream_probe_failure
+    }
+
+    pub(crate) fn with_stream_probe_failure(mut self, failure: StreamProbeFailure) -> Self {
+        if self.stream_probe_failure != Some(StreamProbeFailure::Interrupted) {
+            self.stream_probe_failure = Some(failure);
+        }
+        self
     }
 
     pub fn message(&self) -> &str {

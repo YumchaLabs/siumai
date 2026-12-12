@@ -434,7 +434,7 @@ impl ResponsesSseEncoder {
             StreamTerminal::Failed { error, partial } => {
                 let status = ResponseStatus {
                     error: Some(json!({
-                        "code": failure_code(error.kind()), "message": "Upstream generation failed",
+                        "code": failure_code(error), "message": "Upstream generation failed",
                     })),
                     ..ResponseStatus::plain("failed")
                 };
@@ -833,14 +833,14 @@ fn partial_output(
     Ok(output)
 }
 
-fn failure_code(kind: ErrorKind) -> &'static str {
-    match kind {
+fn failure_code(error: &Error) -> &'static str {
+    match error.kind() {
         ErrorKind::RateLimited => "rate_limit_exceeded",
         ErrorKind::QuotaExceeded => "insufficient_quota",
         ErrorKind::ContextWindowExceeded => "context_length_exceeded",
         ErrorKind::Timeout => "timeout",
         ErrorKind::InvalidInput => "invalid_input",
-        ErrorKind::Unavailable => "server_error",
+        ErrorKind::Unavailable => crate::openai_error::unavailable_stream_error_code(error),
         _ => "upstream_error",
     }
 }

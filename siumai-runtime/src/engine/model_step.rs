@@ -13,7 +13,10 @@ use siumai_core::{
 use crate::provider_deferred::ProviderDeferredStep;
 use crate::tool::ToolSet;
 use crate::usage::CallUsageReconciler;
-use crate::{BudgetError, BudgetKind, PreparedWireSchema, RunEvent, RunStopReason, RunTimeoutKind};
+use crate::{
+    BudgetError, BudgetKind, ModelTransitionRecord, PreparedWireSchema, RunEvent, RunStopReason,
+    RunTimeoutKind, RunTimeouts,
+};
 
 use super::{
     Halt, ModelStep, RepairDefaults, RunEngine, RunMode, WaitResult, checked_deadline,
@@ -33,19 +36,54 @@ impl ModelCall {
         &self,
         candidate: &dyn LanguageModel,
     ) -> (ModelDescriptor, Option<RouteId>) {
-        let (descriptor, route) = match self {
-            Self::Response(response) => (response.executed_descriptor(), response.executed_route()),
-            Self::Stream { stream, .. } => (stream.executed_descriptor(), stream.executed_route()),
+        let descriptor = match self {
+            Self::Response(response) => response.executed_descriptor(),
+            Self::Stream { stream, .. } => stream.executed_descriptor(),
         };
         (
             descriptor.unwrap_or_else(|| candidate.descriptor()).clone(),
-            route.cloned(),
+            self.actual_route().cloned(),
         )
     }
+
+    pub(super) fn actual_route(&self) -> Option<&RouteId> {
+        match self {
+            Self::Response(response) => response.executed_route(),
+            Self::Stream { stream, .. } => stream.executed_route(),
+        }
+    }
+
+    pub(super) async fn probe_stream(self, timing: StreamTiming) -> Result<Self, Halt> {
+        let Self::Stream { stream, deadline } = self else {
+            return Ok(self);
+        };
+        let stream = stream
+            .probe_pre_output(|first| {
+                let cancellation = &timing.cancellation;
+                let (deadline, kind) =
+                    chunk_deadline(timing.timeouts, timing.deadline, deadline, first);
+                async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => Halt::cancelled(),
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => Halt::timeout(kind, None),
+                    }
+                }
+            })
+            .await?;
+        Ok(Self::Stream { stream, deadline })
+    }
+}
+
+pub(super) struct StreamTiming {
+    cancellation: siumai_core::Cancellation,
+    deadline: Instant,
+    timeouts: RunTimeouts,
 }
 
 pub(super) struct InFlightStep {
     pub(super) call: ModelCall,
+    pub(super) pending_transition: Option<ModelTransitionRecord>,
     pub(super) wire: Option<PreparedWireSchema>,
     pub(super) transcript: Vec<Message>,
     pub(super) tools: ToolSet,
@@ -100,6 +138,14 @@ pub(super) async fn invoke(
 }
 
 impl<T> RunEngine<T> {
+    pub(super) fn stream_timing(&self) -> StreamTiming {
+        StreamTiming {
+            cancellation: self.cancellation.clone(),
+            deadline: self.deadline,
+            timeouts: self.config.budget.timeouts(),
+        }
+    }
+
     pub(super) async fn finish_model_step(
         &mut self,
         flight: InFlightStep,
@@ -211,23 +257,7 @@ impl<T> RunEngine<T> {
         let timeouts = self.config.budget.timeouts();
         let restricts_partial_text = stream.restricts_partial_text();
         loop {
-            let (timeout, local_kind) = if first {
-                (timeouts.first_chunk(), RunTimeoutKind::FirstChunk)
-            } else {
-                (timeouts.inter_chunk(), RunTimeoutKind::InterChunk)
-            };
-            let (deadline, kind) = classify_deadline(
-                self.deadline,
-                Some(step_deadline),
-                RunTimeoutKind::ModelStep,
-            );
-            let chunk_deadline = checked_deadline(Instant::now(), timeout);
-            let (deadline, kind) =
-                if let Some(chunk_deadline) = chunk_deadline.filter(|chunk| *chunk < deadline) {
-                    (chunk_deadline, local_kind)
-                } else {
-                    (deadline, kind)
-                };
+            let (deadline, kind) = chunk_deadline(timeouts, self.deadline, step_deadline, first);
             let event = match wait_for(stream.next(), &self.cancellation, deadline, kind).await {
                 WaitResult::Ready(Some(event)) => event,
                 WaitResult::Ready(None) => {
@@ -238,12 +268,12 @@ impl<T> RunEngine<T> {
                 WaitResult::TimedOut(kind) => {
                     return Err(Halt::timeout(
                         kind,
-                        observed.partial(restricts_partial_text, None),
+                        observed.interrupted_partial(&mut stream),
                     ));
                 }
                 WaitResult::Cancelled => {
                     return Err(Error::cancelled("run was cancelled during model streaming")
-                        .with_optional_partial(observed.partial(restricts_partial_text, None))
+                        .with_optional_partial(observed.interrupted_partial(&mut stream))
                         .into());
                 }
             };
@@ -314,17 +344,12 @@ impl<T> RunEngine<T> {
                     return Ok(*response);
                 }
                 LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, partial }) => {
-                    for snapshot in [error.partial(), partial.as_ref()].into_iter().flatten() {
-                        observed.usage.observe_snapshot(snapshot.usage());
-                    }
-                    let approved = partial.or_else(|| error.partial().cloned());
+                    let approved = observed.observe_terminal_partial(partial, error.partial());
                     let partial = observed.partial(restricts_partial_text, approved);
                     return Err(error.with_optional_partial(partial).into());
                 }
                 LanguageStreamEvent::Terminal(StreamTerminal::Cancelled { partial, .. }) => {
-                    if let Some(partial) = &partial {
-                        observed.usage.observe_snapshot(partial.usage());
-                    }
+                    let partial = observed.observe_terminal_partial(partial, None);
                     return Err(Error::cancelled("model stream was cancelled")
                         .with_optional_partial(observed.partial(restricts_partial_text, partial))
                         .into());
@@ -404,6 +429,27 @@ impl<T> RunEngine<T> {
 const MAX_PARTIAL_TEXT_BYTES: usize =
     siumai_core::language::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT / 8;
 
+fn chunk_deadline(
+    timeouts: RunTimeouts,
+    total_deadline: Instant,
+    step_deadline: Instant,
+    first: bool,
+) -> (Instant, RunTimeoutKind) {
+    let (timeout, chunk_kind) = if first {
+        (timeouts.first_chunk(), RunTimeoutKind::FirstChunk)
+    } else {
+        (timeouts.inter_chunk(), RunTimeoutKind::InterChunk)
+    };
+    let (deadline, kind) = classify_deadline(
+        total_deadline,
+        Some(step_deadline),
+        RunTimeoutKind::ModelStep,
+    );
+    checked_deadline(Instant::now(), timeout)
+        .filter(|chunk| *chunk < deadline)
+        .map_or((deadline, kind), |chunk| (chunk, chunk_kind))
+}
+
 /// Collect the text suffix that can be emitted immediately on stream completion
 /// without jumping ahead of terminal-only non-text display parts (reasoning,
 /// refusal, citation, media) that `StepFinished` projects in response order.
@@ -442,6 +488,46 @@ struct ObservedStream {
 }
 
 impl ObservedStream {
+    fn interrupted_partial(
+        &mut self,
+        stream: &mut LanguageStream,
+    ) -> Option<PartialLanguageOutput> {
+        let mut partial = None;
+        while let Some(event) = stream.take_buffered_event() {
+            match event {
+                LanguageStreamEvent::Usage(update) => self.usage.observe(&update),
+                LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                    self.usage.observe_snapshot(response.usage());
+                }
+                LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                    error,
+                    partial: terminal,
+                }) => {
+                    partial = self.observe_terminal_partial(terminal, error.partial());
+                }
+                LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                    partial: terminal,
+                    ..
+                }) => {
+                    partial = self.observe_terminal_partial(terminal, None);
+                }
+                _ => {}
+            }
+        }
+        self.partial(stream.restricts_partial_text(), partial)
+    }
+
+    fn observe_terminal_partial(
+        &mut self,
+        terminal: Option<PartialLanguageOutput>,
+        error: Option<&PartialLanguageOutput>,
+    ) -> Option<PartialLanguageOutput> {
+        for snapshot in error.into_iter().chain(terminal.as_ref()) {
+            self.usage.observe_snapshot(snapshot.usage());
+        }
+        terminal.or_else(|| error.cloned())
+    }
+
     fn partial(
         &self,
         restricts_partial_text: bool,

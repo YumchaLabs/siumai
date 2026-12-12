@@ -20,6 +20,7 @@ rules below before relying on it.
 | Typed Siumai provider hub | [ADR 0020](adr/0020-typed-siumai-provider-hub.md) | Accepted, supersedes ADR 0019 on the `Siumai` entry point |
 | Provider support claims | [Support policy](providers/support-policy.md) | Current claim policy, provider inventory, and exact API modes |
 | Model advisories | [Model advisories](providers/model-advisories.md) | Dated model hints and lifecycle evidence |
+| OpenAI GPT-6.3 Astra | [GPT-6.3 Astra guide](providers/openai-astra.md) | Dated Responses direct audio, `video_read`, native continuation, and experimental Persistent Reasoning |
 | Compatible endpoints | [OpenAI-compatible guide](providers/openai-compatible.md) | 13 presets, custom HTTP(S) origins, and troubleshooting |
 | Gemini API | [Gemini API guide](providers/google.md) | Dated Interactions, Generate Content, and resource evidence |
 | Gemini on Vertex AI | [Vertex Gemini guide](providers/google-vertex-gemini.md) | Standard and Express setup, token rotation, and family support |

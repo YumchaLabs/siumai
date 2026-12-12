@@ -23,7 +23,8 @@ use siumai_protocol_openai::transcription::{
 use super::catalog::{
     GPT_5_1, GPT_5_2, GPT_5_2_PRO, GPT_5_4, GPT_5_4_MINI, GPT_5_4_NANO, GPT_5_4_PRO, GPT_5_5,
     GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL, GPT_6_1_TERRA,
-    GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL, model_shutdown_advisory,
+    GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_3_ASTRA, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL,
+    OpenAiModelClass, classify_model, model_shutdown_advisory,
 };
 use super::embedding::{TEXT_EMBEDDING_3_LARGE, TEXT_EMBEDDING_3_SMALL, TEXT_EMBEDDING_ADA_002};
 use super::image::{
@@ -34,6 +35,7 @@ use super::image::{
 };
 use super::image_edit::API_MODE_ID as IMAGE_EDIT_API_MODE;
 use super::mode::OpenAiApiMode;
+use super::options::OpenAiReasoningEffort;
 use super::provider::OpenAiConfigError;
 use super::speech::{
     GPT_4O_MINI_TTS, GPT_4O_MINI_TTS_2025_03_20, GPT_4O_MINI_TTS_2025_12_15, TTS_1, TTS_1_1106,
@@ -49,6 +51,7 @@ pub(crate) const PLATFORM_ID: &str = "openai-api";
 const CUSTOM_PLATFORM_ID: &str = "custom-openai-api";
 
 const MODEL_SOURCE: &str = "https://developers.openai.com/api/docs/models";
+const ASTRA_SOURCE: &str = "https://developers.openai.com/api/docs/models/gpt-6.3-astra";
 const DEPRECATIONS_SOURCE: &str = "https://developers.openai.com/api/docs/deprecations";
 const RESPONSES_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/responses/methods/create";
@@ -62,13 +65,26 @@ const IMAGE_EDIT_SOURCE: &str =
 const SPEECH_SOURCE: &str = "https://developers.openai.com/api/reference/resources/audio/subresources/speech/methods/create";
 const TRANSCRIPTION_SOURCE: &str = "https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create";
 
-const MODEL_CONTRACT: &str = "openai-model-hints-2026-12-10";
+const MODEL_CONTRACT: &str = "openai-model-hints-2026-12-12";
 const RESPONSES_CONTRACT: &str = "openai-responses-2026-12-07";
 const CHAT_COMPLETIONS_CONTRACT: &str = "openai-chat-completions-2026-12-07";
 const EMBEDDING_CONTRACT: &str = "openai-embeddings-2026-12-07";
 const IMAGE_CONTRACT: &str = "openai-image-generations-2026-12-07";
 const SPEECH_CONTRACT: &str = "openai-audio-speech-2026-12-07";
 const TRANSCRIPTION_CONTRACT: &str = "openai-audio-transcriptions-2026-12-07";
+
+/// Documented model controls for an exact model ID on one OpenAI API mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OpenAiLanguageCapabilities {
+    pub reasoning_efforts: &'static [OpenAiReasoningEffort],
+    pub fast: bool,
+    pub pro: bool,
+    pub ultrafast: bool,
+    pub input_audio: bool,
+    pub video_read: bool,
+    pub persistent_reasoning: bool,
+}
 
 /// Evidence-backed OpenAI profile for the stable portable families and explicit language modes.
 #[derive(Debug, Clone)]
@@ -160,7 +176,8 @@ impl OpenAiProfile {
             &replay_domain,
         )?;
 
-        let model_evidence = evidence(MODEL_SOURCE, MODEL_CONTRACT, 2026, 12, 10)?;
+        let model_evidence = evidence(MODEL_SOURCE, MODEL_CONTRACT, 2026, 12, 12)?;
+        let astra_evidence = evidence(ASTRA_SOURCE, MODEL_CONTRACT, 2026, 12, 12)?;
         // The current catalog lists the named GPT-5.6 tiers. Keep the existing
         // rolling alias under its original verification evidence.
         let legacy_alias_evidence = evidence(
@@ -172,10 +189,10 @@ impl OpenAiProfile {
         )?;
         let retirement_evidence = evidence(
             DEPRECATIONS_SOURCE,
-            "openai-model-shutdowns-2026-12-10",
+            "openai-model-shutdowns-2026-12-12",
             2026,
             12,
-            10,
+            12,
         )?;
         let responses_evidence = evidence(RESPONSES_SOURCE, RESPONSES_CONTRACT, 2026, 12, 7)?;
         let chat_evidence = evidence(
@@ -208,6 +225,13 @@ impl OpenAiProfile {
         ];
         let mut models = Vec::new();
         for scope in [&responses_scope, &chat_completions_scope] {
+            extend_models(
+                &mut models,
+                scope,
+                &astra_evidence,
+                [ModelOperation::Generate, ModelOperation::Stream],
+                [(GPT_6_3_ASTRA, ModelLifecycle::Active)],
+            )?;
             extend_models(
                 &mut models,
                 scope,
@@ -506,6 +530,31 @@ impl OpenAiProfile {
         &self.profile
     }
 
+    /// Capabilities covered by the provider's model-specific evidence for this API mode.
+    /// The configured Responses model supports direct audio, `video_read`, and native HTTP
+    /// continuation. Persistent Reasoning is exposed as an experimental Responses option.
+    pub fn language_capabilities(
+        &self,
+        mode: OpenAiApiMode,
+        model: &str,
+    ) -> Option<OpenAiLanguageCapabilities> {
+        let official = self.provider_scope(mode).platform()?.as_str() == PLATFORM_ID;
+        if !official || classify_model(model) != OpenAiModelClass::Gpt63Astra {
+            return None;
+        }
+        let responses = mode == OpenAiApiMode::Responses;
+        use OpenAiReasoningEffort::{High, Low, Max, Medium, Xhigh};
+        Some(OpenAiLanguageCapabilities {
+            reasoning_efforts: &[Low, Medium, High, Xhigh, Max],
+            fast: true,
+            pro: false,
+            ultrafast: false,
+            input_audio: responses,
+            video_read: responses,
+            persistent_reasoning: responses,
+        })
+    }
+
     pub(crate) fn with_replay_domain(mut self, replay_domain: ReplayDomain) -> Self {
         self.responses_provider_scope = Arc::new(
             self.responses_provider_scope
@@ -708,7 +757,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     row.evidence().verified_at().value(),
-                    Date::new(2026, 12, 10).ok().unwrap()
+                    Date::new(2026, 12, 12).ok().unwrap()
                 );
                 assert!(row.operations().contains(&ModelOperation::Stream));
             }
@@ -717,6 +766,83 @@ mod tests {
                     .get(claim.scope(), &ModelId::new("gpt-6.3-future").unwrap())
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn astra_capabilities_and_retirements_follow_api_mode_and_evidence() {
+        let profile = OpenAiProfile::current().unwrap();
+        let catalog = profile.provider_profile().catalog().unwrap();
+        let mut astra = 0;
+        for row in catalog
+            .iter()
+            .filter(|row| row.model().as_str() == GPT_6_3_ASTRA)
+        {
+            astra += 1;
+            assert_eq!(row.scope().platform().as_str(), PLATFORM_ID);
+            assert_eq!(
+                row.evidence().verified_at().value(),
+                Date::new(2026, 12, 12).unwrap()
+            );
+            assert_eq!(*row.lifecycle(), ModelLifecycle::Active);
+            assert_eq!(
+                *row.operations(),
+                [ModelOperation::Generate, ModelOperation::Stream]
+                    .into_iter()
+                    .collect()
+            );
+        }
+        assert_eq!(astra, 2);
+        assert!(model_shutdown_advisory(GPT_6_3_ASTRA).is_none());
+
+        for mode in [OpenAiApiMode::Responses, OpenAiApiMode::ChatCompletions] {
+            let capabilities = profile.language_capabilities(mode, GPT_6_3_ASTRA).unwrap();
+            assert_eq!(
+                capabilities.reasoning_efforts,
+                &[
+                    OpenAiReasoningEffort::Low,
+                    OpenAiReasoningEffort::Medium,
+                    OpenAiReasoningEffort::High,
+                    OpenAiReasoningEffort::Xhigh,
+                    OpenAiReasoningEffort::Max,
+                ]
+            );
+            assert!(capabilities.fast && !capabilities.pro && !capabilities.ultrafast);
+            let responses = mode == OpenAiApiMode::Responses;
+            assert_eq!(capabilities.input_audio, responses);
+            assert_eq!(capabilities.video_read, responses);
+            assert_eq!(capabilities.persistent_reasoning, responses);
+            assert!(
+                profile
+                    .language_capabilities(mode, "gpt-6.3-astra-future")
+                    .is_none()
+            );
+        }
+
+        for (id, replacement) in [
+            ("gpt-5", GPT_6_2_SOL),
+            ("gpt-5-pro", GPT_6_2_SOL),
+            ("gpt-5-mini", GPT_6_1_TERRA),
+            ("gpt-5-nano", GPT_6_LUNA),
+            ("o3", GPT_6_2_SOL),
+            ("o3-pro", GPT_6_2_SOL),
+        ] {
+            let advisory = model_shutdown_advisory(id).unwrap();
+            assert_eq!(advisory.shutdown_date, Date::new(2026, 12, 11).unwrap());
+            assert_eq!(advisory.replacements, &[replacement]);
+            let rows = catalog
+                .iter()
+                .filter(|row| row.model().as_str() == id)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), if id.ends_with("-pro") { 1 } else { 2 });
+            for row in rows {
+                assert_eq!(
+                    *row.lifecycle(),
+                    ModelLifecycle::Retired {
+                        replacement: Some(ModelId::new(replacement).unwrap())
+                    }
+                );
+            }
         }
     }
 

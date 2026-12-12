@@ -413,7 +413,7 @@ pub enum OpenAiResponsesWarmUpOutcome {
 /// One native warm-up frame. Portable generation output is intentionally suppressed.
 pub struct OpenAiResponsesWarmUpFrame {
     native: ResponsesStreamEvent,
-    outcome: Option<OpenAiResponsesWarmUpOutcome>,
+    outcome: Option<Box<OpenAiResponsesWarmUpOutcome>>,
     replay_status: ResponsesReplayStatus,
 }
 
@@ -423,7 +423,7 @@ impl OpenAiResponsesWarmUpFrame {
     }
 
     pub fn outcome(&self) -> Option<&OpenAiResponsesWarmUpOutcome> {
-        self.outcome.as_ref()
+        self.outcome.as_deref()
     }
 
     /// Return whether the native warm-up result remains safe to replay.
@@ -677,6 +677,7 @@ impl OpenAiResponsesWebSocketSession {
         let command = ActorCommand::Start(StartCommand {
             kind,
             payload,
+            request_store: prepared.body["store"].as_bool(),
             lifecycle: turn_lifecycle.clone(),
             queue_guard: QueuedStartGuard::new(turn_lifecycle.clone()),
             cancellation: cancellation.cancellation().clone(),
@@ -990,6 +991,7 @@ enum ActorCommand {
 struct StartCommand {
     kind: OpenAiResponsesWebSocketTurnKind,
     payload: String,
+    request_store: Option<bool>,
     lifecycle: Arc<TurnLifecycle>,
     queue_guard: QueuedStartGuard,
     cancellation: Cancellation,
@@ -1026,6 +1028,7 @@ impl Drop for QueuedStartGuard {
 
 struct ActorTurnContext {
     kind: OpenAiResponsesWebSocketTurnKind,
+    request_store: Option<bool>,
     decoder: ResponsesStreamDecoder,
     context: ErrorContext,
     lifecycle: Arc<TurnLifecycle>,
@@ -1291,6 +1294,7 @@ impl SessionActor {
         let context = model_error_context(&self.model, ModelOperation::Stream);
         self.active = Some(ActorTurnContext {
             kind: command.kind,
+            request_store: command.request_store,
             decoder: ResponsesStreamDecoder::new(
                 self.scope.as_ref().clone(),
                 self.model.model_id().clone(),
@@ -1482,9 +1486,14 @@ impl SessionActor {
         let terminal = decoded.is_terminal();
         let settled_response_id = canonical.as_ref().map(|response| response.id.clone());
         let event = match active.kind {
-            OpenAiResponsesWebSocketTurnKind::Generate => {
-                generated_event(decoded, canonical, &active.context)
-            }
+            OpenAiResponsesWebSocketTurnKind::Generate => generated_event(
+                decoded,
+                canonical,
+                &active.context,
+                self.model
+                    .runtime
+                    .responses_replay_origin(self.model.model_id().clone(), active.request_store),
+            ),
             OpenAiResponsesWebSocketTurnKind::WarmUp => {
                 warm_up_event(decoded, canonical, &active.context)
             }
@@ -1583,6 +1592,7 @@ fn generated_event(
     decoded: DecodedResponsesStreamFrame,
     canonical_terminal_response: Option<ResponseWire>,
     context: &ErrorContext,
+    origin: super::responses_input::ResponsesReplayOrigin,
 ) -> Result<OpenAiResponsesWebSocketEvent, Error> {
     let (native, mut portable_events, replay_status) = decoded.into_parts();
     for event in &mut portable_events {
@@ -1594,6 +1604,7 @@ fn generated_event(
             portable_events,
             canonical_terminal_response,
             replay_status,
+            origin,
         ),
     ))
 }
@@ -1646,7 +1657,7 @@ fn warm_up_event(
     Ok(OpenAiResponsesWebSocketEvent::WarmUp(
         OpenAiResponsesWarmUpFrame {
             native,
-            outcome,
+            outcome: outcome.map(Box::new),
             replay_status,
         },
     ))
@@ -2994,6 +3005,7 @@ mod tests {
         let command = ActorCommand::Start(StartCommand {
             kind: OpenAiResponsesWebSocketTurnKind::Generate,
             payload: "{}".to_owned(),
+            request_store: None,
             lifecycle: lifecycle.clone(),
             queue_guard: QueuedStartGuard::new(lifecycle.clone()),
             cancellation: Cancellation::new(),

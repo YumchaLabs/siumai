@@ -1,6 +1,11 @@
 //! Google Gemini protocol codecs.
 #![deny(unsafe_code)]
 
+mod output;
+
+#[doc(hidden)]
+pub use output::partial_output;
+
 /// Stable Gemini v1 embedding request and response codecs.
 pub mod embedding;
 

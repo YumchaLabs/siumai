@@ -26,7 +26,8 @@ use super::resources::common::{
     invalid_input, target, target_with_segments, target_with_segments_and_query,
     validate_resource_id_with_message,
 };
-use super::tools::OpenAiResponsesTool;
+use super::responses_input::OpenAiResponsesOutputBatch;
+use super::tools::{OpenAiResponsesTool, has_video_input, tool_type};
 
 /// A newly created background response.
 #[derive(Clone, PartialEq)]
@@ -90,6 +91,39 @@ impl OpenAiResponsesResource {
             )
             .await?;
         decode_response_resource(response.body()).map_err(|error| self.contextualize(error))
+    }
+
+    /// Fetch a terminal response as a scope-bound batch for native continuation.
+    ///
+    /// Requests the same resource as [`Self::retrieve`], but validates replay completeness
+    /// before binding it to this provider and to the model ID returned by OpenAI.
+    pub async fn retrieve_output_batch(
+        &self,
+        response_id: &str,
+        options: OpenAiResponsesRetrieveOptions,
+        call_options: CallOptions,
+    ) -> Result<OpenAiResponsesOutputBatch, Error> {
+        let response = self.retrieve(response_id, options, call_options).await?;
+        if response.id != response_id {
+            return Err(self.contextualize(Error::new(
+                ErrorKind::Protocol,
+                "retrieved OpenAI response disagreed with its requested ID",
+            )));
+        }
+        let model = ModelId::new(response.model.clone()).map_err(|source| {
+            self.contextualize(
+                Error::new(
+                    ErrorKind::Protocol,
+                    "retrieved OpenAI response has an invalid model ID",
+                )
+                .with_source(source),
+            )
+        })?;
+        OpenAiResponsesOutputBatch::new(
+            Arc::new(response),
+            self.runtime.responses_replay_origin(model, None),
+        )
+        .map_err(|error| self.contextualize(error))
     }
 
     /// Delete a stored response. The operation is not replayed after dispatch.
@@ -659,6 +693,16 @@ impl OpenAiResponsesInputTokenCountRequest {
     }
 
     fn validate(&self) -> Result<(), Error> {
+        if self.tools.iter().any(|tool| match tool {
+            OpenAiResponsesTool::VideoRead(_) => true,
+            OpenAiResponsesTool::Raw(tool) => tool_type(tool.as_value()) == Some("video_read"),
+            _ => false,
+        }) || self.input.as_ref().is_some_and(has_video_input)
+        {
+            return Err(Error::unsupported(
+                "OpenAI video_read does not support input token counting",
+            ));
+        }
         if self.conversation.is_some() && self.previous_response_id.is_some() {
             return Err(invalid_input(
                 "Responses input-token count conversation and previous_response_id are mutually exclusive",

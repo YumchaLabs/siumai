@@ -16,7 +16,10 @@ use crate::{PromptCacheAnnotationResolver, PromptCacheNodeOptions};
 
 use super::*;
 
-fn scope() -> ProviderScope {
+mod audio;
+mod video;
+
+pub(super) fn scope() -> ProviderScope {
     ProviderScope::new(ProviderId::new("openai").unwrap())
         .with_platform(PlatformId::new("public-api").unwrap())
         .with_protocol(ProtocolId::new(OPENAI_RESPONSES_PROTOCOL).unwrap())
@@ -28,6 +31,79 @@ fn scope() -> ProviderScope {
 
 fn model() -> ModelId {
     ModelId::new("gpt-5.6").unwrap()
+}
+
+pub(super) fn extensible_wave(samples: u32, sample_rate: u32, float: bool) -> Vec<u8> {
+    let (subformat, bits, align) = if float {
+        (3u32, 32u16, 4u16)
+    } else {
+        (1, 16, 2)
+    };
+    let data_size = samples * u32::from(align);
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((60 + data_size).to_le_bytes());
+    wav.extend(b"WAVEfmt \x28\0\0\0\xfe\xff\x01\0");
+    wav.extend(sample_rate.to_le_bytes());
+    wav.extend((sample_rate * u32::from(align)).to_le_bytes());
+    wav.extend(align.to_le_bytes());
+    wav.extend(bits.to_le_bytes());
+    wav.extend(22u16.to_le_bytes());
+    wav.extend(bits.to_le_bytes());
+    wav.extend(4u32.to_le_bytes());
+    wav.extend(subformat.to_le_bytes());
+    wav.extend(b"\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71data");
+    wav.extend(data_size.to_le_bytes());
+    wav.resize(68 + data_size as usize, 0);
+    wav
+}
+
+#[test]
+fn incomplete_timing_items_are_invalid_in_native_and_message_history() {
+    for (item, field) in [
+        (
+            json!({"type": "reasoning_deadline", "id": "rd_1", "reason": "activated"}),
+            "deadline",
+        ),
+        (
+            json!({"type": "reasoning_deadline", "id": "rd_1", "deadline": "2026-12-13T10:00:00Z", "reason": ""}),
+            "reason",
+        ),
+        (
+            json!({"type": "current_time_reminder", "id": "ctr_1", "current_time": null}),
+            "current_time",
+        ),
+        (json!({"type": "clock_call", "id": "cc_1"}), "call IDs"),
+        (
+            json!({"type": "clock_call_output", "id": "cco_1", "call_id": "call_clock", "output": " "}),
+            "output",
+        ),
+    ] {
+        let response =
+            json!({"id": "resp_timing", "model": model(), "status": "completed", "output": [item]});
+        let decoded = decode_response(response.to_string().as_bytes(), &scope(), &model()).unwrap();
+        assert!(
+            validate_native_output(decoded.native())
+                .unwrap_err()
+                .message()
+                .contains(field)
+        );
+        let projection = decoded
+            .portable()
+            .unwrap()
+            .project_assistant_history()
+            .into_message()
+            .unwrap();
+        let error = encode_request(
+            &scope(),
+            &model(),
+            &LanguageRequest::new(vec![projection]),
+            false,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.message().contains(field));
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1883,6 +1959,103 @@ fn early_error_and_eof_are_terminal_failures_not_success() {
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     assert!(!eof.terminal_seen());
     assert!(eof.finish().is_err());
+}
+
+#[test]
+fn overload_envelopes_produce_one_sanitized_failed_terminal() {
+    const PRIVATE: &str = "private overload detail";
+    let nested = json!({"type": "service_unavailable_error", "message": PRIVATE});
+    let mut failed = progress_response("failed");
+    failed["error"] = json!({
+        "code": "server_is_overloaded", "type": "service_unavailable_error", "message": PRIVATE,
+    });
+    for (event, code, kind) in [
+        (
+            json!({"type": "error", "code": "server_is_overloaded", "message": PRIVATE}),
+            Some("server_is_overloaded"),
+            None,
+        ),
+        (
+            json!({"type": "error", "error": nested}),
+            None,
+            Some("service_unavailable_error"),
+        ),
+        (
+            json!({"type": "response.failed", "response": failed}),
+            Some("server_is_overloaded"),
+            Some("service_unavailable_error"),
+        ),
+    ] {
+        let mut decoder = ResponsesStreamDecoder::new(scope(), model()).with_response_diagnostics(
+            ResponseDiagnostics::default()
+                .with_status(200)
+                .with_retry_after(Duration::from_secs(3)),
+        );
+        let frame = decoder.decode_native(&event.to_string()).unwrap();
+        let terminals = frame
+            .portable_events()
+            .iter()
+            .filter_map(LanguageStreamEvent::terminal)
+            .collect::<Vec<_>>();
+        let [
+            StreamTerminal::Failed {
+                error,
+                partial: None,
+            },
+        ] = terminals.as_slice()
+        else {
+            panic!("expected one failed terminal");
+        };
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        let diagnostics = error.diagnostics().unwrap();
+        assert_eq!(diagnostics.status(), Some(200));
+        assert_eq!(diagnostics.retry_after(), Some(Duration::from_secs(3)));
+        assert_eq!(diagnostics.provider_code(), code);
+        assert_eq!(diagnostics.provider_type(), kind);
+        assert!(!format!("{frame:?} {error:?} {error}").contains(PRIVATE));
+        assert!(decoder.terminal_seen());
+        assert!(decoder.decode(&event.to_string()).is_err());
+        assert!(decoder.finish().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn outbound_sse_preserves_only_the_documented_overload_code() {
+    for (provider_code, expected) in [
+        (None, "server_error"),
+        (Some("private_code"), "server_error"),
+        (Some("server_is_overloaded"), "server_is_overloaded"),
+    ] {
+        let mut encoder = ResponsesSseEncoder::new().with_model(model());
+        let mut error = Error::new(ErrorKind::Unavailable, "private error detail");
+        if let Some(code) = provider_code {
+            error = error.with_diagnostics(
+                ResponseDiagnostics::default()
+                    .with_provider_code(siumai_core::PublicDiagnosticText::new(code).unwrap()),
+            );
+        }
+        let frames = encoder
+            .encode(&LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                error,
+                partial: None,
+            }))
+            .unwrap();
+        let mut decoder = ResponsesStreamDecoder::new(scope(), model());
+        for frame in frames {
+            let frame = std::str::from_utf8(&frame).unwrap();
+            assert!(!frame.contains("private error detail"));
+            let data = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            decoder.decode(data).unwrap();
+        }
+        let response = decoder.terminal_response().unwrap();
+        assert_eq!(
+            response.error.as_ref().unwrap().code.as_deref(),
+            Some(expected)
+        );
+    }
 }
 
 #[test]

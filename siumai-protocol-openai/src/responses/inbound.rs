@@ -1,7 +1,7 @@
 //! Inbound OpenAI Responses request projection.
 //!
 //! Request fields follow the [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
-//! (checked 2026-12-07).
+//! (checked 2026-12-12).
 
 use std::fmt;
 
@@ -81,6 +81,8 @@ struct RequestWire {
 struct ReasoningWire {
     effort: Option<String>,
     summary: Option<String>,
+    deadline: Option<IgnoredAny>,
+    experimental: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -146,7 +148,8 @@ enum ItemKind {
 ///
 /// Images and files may use HTTP(S) URLs or bounded inline base64 data. Provider-hosted file
 /// IDs and hosted tool definitions require native handling. Reasoning items contribute their
-/// public summary text to history.
+/// public summary text to history. Direct audio, video references, and persistent reasoning
+/// require native handling.
 ///
 /// ```
 /// use siumai_protocol_openai::responses::{ResponsesSseEncoder, decode_responses_request};
@@ -162,6 +165,15 @@ enum ItemKind {
 /// ```
 pub fn decode_responses_request(body: &[u8]) -> Result<DecodedResponsesRequest, Error> {
     let wire: RequestWire = decode_body(body)?;
+    if wire
+        .reasoning
+        .as_ref()
+        .is_some_and(|reasoning| reasoning.deadline.is_some() || reasoning.experimental.is_some())
+    {
+        return Err(unsupported(
+            "OpenAI persistent reasoning requires native handling",
+        ));
+    }
     let model = model(wire.model)?;
     if wire
         .previous_response_id
@@ -375,6 +387,12 @@ fn message_part(role: MessageRole, part: &Value) -> Result<MessagePart, Error> {
             Ok(MessagePart::new(ContentPart::Media(media)))
         }
         "input_file" => Ok(MessagePart::new(ContentPart::Media(file(fields)?))),
+        "input_audio" if role != MessageRole::User => Err(invalid(
+            "OpenAI Responses audio input requires a user message",
+        )),
+        "input_audio" | "input_video_reference" => Err(unsupported(
+            "OpenAI Responses audio input and video references require native handling",
+        )),
         _ => Err(unsupported(
             "OpenAI Responses message contained an unsupported content type",
         )),

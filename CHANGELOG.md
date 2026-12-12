@@ -4,6 +4,26 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+### Added
+
+- *(openai)* **GPT-6.3 Astra full Responses support**:
+  - Added `GPT_6_3_ASTRA` (`"gpt-6.3-astra"`) and `OpenAiModelClass::Gpt63Astra` across Responses and Chat Completions profiles, marked expired 2026-12-11 `gpt-5` / `o3` / `o3-pro` entries as `Retired`, and published the [GPT-6.3 Astra guide](docs/providers/openai-astra.md).
+  - Added native Responses direct audio input (`input_audio` via inline base64 `audio_url` or `ProviderScope`-bound `OpenAiFileReference`, supporting container audio, raw mono PCM16 LE at 8,000–48,000 Hz, `WAVE_FORMAT_EXTENSIBLE`, and `prompt_cache_breakpoint` + TTL) via `OpenAiResponsesContentOptions` while keeping `OpenAiContentOptions` `Copy` and backwards-compatible.
+  - Added native Responses video understanding (`OpenAiResponsesTool::VideoRead` in `server` and `client` modes, `OpenAiVideoReference` / `input_video_reference`, typed `video_metadata_call`/`output` and `video_read_call`/`output` decoding, sparse streaming reconciliation, and stateless/stored HTTP replay) and `OpenAiResponsesInput` native continuation (`generate_native_input`, `stream_native_input`, `create_background_input`) supporting > 1 MiB hosted video outputs without weakening `siumai-core`'s 1 MiB opaque limit.
+  - Added experimental Persistent Reasoning (`experimental::responses::OpenAiPersistentReasoning`, `"24h"` deadline, `OpenAiResponsesTool::Clock`, timing item replay, `configuration_update` renewal, and merged request conflict validation) and mapped `server_is_overloaded` / `service_unavailable_error` to `ErrorKind::Unavailable` across HTTP, Responses SSE, and Chat Completions SSE round-trips.
+- *(core/runtime)* **Opt-in pre-output stream error failover**:
+  - Added `FallbackPolicy::fail_over_on_pre_output_stream_errors(bool)` (default `false`) shared cleanly across `FallbackLanguageModel` and `RunEngine`'s `FallbackPlan` path, safely probing only before any visible output, partial content, or usage while preserving cancellation, deadline classification (`Total` / `ModelStep`), non-downgradeable `Interrupted` markers, and actual executing identity/route attribution.
+- *(deepgram)* **Prerecorded audio intelligence response metadata**:
+  - Decoded Deepgram `/v1/listen` `summary`, `topics`, `intents`, `sentiments`, `entities` (including `raw_value`), `paragraphs`, `speaker_labels` (aligned by `segment_index` with `speaker_confidence`), and audio-intelligence usage under `response.provider["deepgram"]`.
+
+### Fixed
+
+- *(gemini)* Hardened Gemini Interactions built-in tool streaming and multi-turn replay: scalar metadata fields update on non-empty deltas without string concatenation, identical consecutive payload deltas append without silent deduplication, top-level identity and subtree depth/array bounds are enforced consistently, terminal reconciliation verifies relative step ordering, `mcp_server_tool_result` backfills missing `server_name` strictly from earlier calls within replay budgets, and trailing SSE read errors or over-budget `PartialLanguageOutput` construction preserve settled usage and cancellation evidence.
+
+### Changed
+
+- *(openai)* Modularized `siumai-provider-openai/src/configured/tools/` and `siumai-protocol-openai/src/responses/stream/` into cohesive submodules with zero public path changes.
+
 ## [0.12.0](https://github.com/YumchaLabs/siumai/compare/v0.11.0...v0.12.0) - 2026-12-10
 
 > Migration guide: [docs/migration/v0.12.md](docs/migration/v0.12.md)

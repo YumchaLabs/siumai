@@ -15,16 +15,17 @@ crate::selectors::vendor_selectors! {
 }
 
 pub use siumai_provider_openai::{
-    OpenAiApiMode, OpenAiConfigError, OpenAiCredential, OpenAiCredentialError, OpenAiProfile,
-    OpenAiProvider, OpenAiProviderBuilder,
+    OpenAiApiMode, OpenAiConfigError, OpenAiCredential, OpenAiCredentialError,
+    OpenAiLanguageCapabilities, OpenAiProfile, OpenAiProvider, OpenAiProviderBuilder,
 };
 
 pub mod models {
     pub use siumai_provider_openai::{
         GPT_5_5, GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL,
-        GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL,
-        GPT_AUDIO_1_5, GPT_LIVE_1_1, GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI,
-        OpenAiModelClass, OpenAiModelShutdown, classify_model, model_shutdown_advisory,
+        GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_3_ASTRA, GPT_6_ASTRA, GPT_6_LUNA,
+        GPT_6_SOL, GPT_AUDIO_1_5, GPT_LIVE_1_1, GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1,
+        GPT_REALTIME_2_1_MINI, OpenAiModelClass, OpenAiModelShutdown, classify_model,
+        model_shutdown_advisory,
     };
 }
 
@@ -112,8 +113,8 @@ pub mod resources {
     pub mod files {
         pub use siumai_provider_openai::{
             OpenAiBinaryContent, OpenAiFile, OpenAiFileDeleted, OpenAiFileExpirationAnchor,
-            OpenAiFileExpiresAfter, OpenAiFileListOptions, OpenAiFilePurpose, OpenAiFileUpload,
-            OpenAiFileUploadPurpose, OpenAiFiles,
+            OpenAiFileExpiresAfter, OpenAiFileListOptions, OpenAiFilePurpose, OpenAiFileReference,
+            OpenAiFileUpload, OpenAiFileUploadPurpose, OpenAiFiles,
         };
     }
 
@@ -132,9 +133,49 @@ pub mod resources {
     pub use siumai_provider_openai::{OpenAiCursorPage, OpenAiListOrder, OpenAiMetadata};
 }
 
+/// OpenAI Responses models, content annotations, and native resources.
+///
+/// Pass `LanguageRequest` to `generate_native`, `stream_native`, or `create_background`.
+/// For ordered continuation with `OpenAiResponsesInput`, use their `_input` variants.
+///
+/// Bind an uploaded recording to the configured provider before adding it to a user message.
+///
+/// ```
+/// use siumai::core::{LanguageRequest, Message, MessagePart, MessageRole, ReplayDomain, ReplayDomainId};
+/// use siumai::openai::models::GPT_6_3_ASTRA;
+/// use siumai::openai::responses::{
+///     OpenAiAudioInputOptions, OpenAiResponsesContentOptions, OpenAiResponsesMediaIntent,
+/// };
+/// use siumai::openai::{OpenAiCredential, OpenAiProvider};
+///
+/// let domain = ReplayDomain::official(ReplayDomainId::new("official")?)
+///     .with_caller_scope(ReplayDomainId::new("example-project")?);
+/// let provider = OpenAiProvider::builder(OpenAiCredential::api_key("example-key"))
+///     .with_replay_domain(domain)
+///     .build()?;
+/// let model = provider.responses(GPT_6_3_ASTRA)?;
+/// let file = provider.files().reference("file-recording")?;
+/// let options = OpenAiResponsesContentOptions::new().with_media(
+///     OpenAiResponsesMediaIntent::Audio(OpenAiAudioInputOptions::from_file(file)),
+/// );
+/// let recording = MessagePart::text("").with_provider_annotation(&options)?;
+/// let request = LanguageRequest::new(vec![Message::new(
+///     MessageRole::User,
+///     [recording, MessagePart::text("Summarize the recording.")],
+/// )]);
+/// # let _ = (model, request);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub mod responses {
     pub use siumai_provider_openai::responses::{
-        ResponsesReplayStatus, ResponsesStreamEvent, ResponsesStreamEventKind, StreamEventWire,
+        OpenAiClientVideoOutput, OpenAiResponsesInput, OpenAiResponsesOutputBatch,
+        OpenAiVideoAudio, OpenAiVideoCacheBreakpoint, OpenAiVideoCrop, OpenAiVideoFrame,
+        OpenAiVideoFrameOptions, OpenAiVideoFrameSize, OpenAiVideoId, OpenAiVideoItem,
+        OpenAiVideoMedia, OpenAiVideoMetadata, OpenAiVideoMetadataCall,
+        OpenAiVideoMetadataCallOutput, OpenAiVideoModality, OpenAiVideoReadCall,
+        OpenAiVideoReadCallOutput, OpenAiVideoReadExecution, OpenAiVideoReadTool,
+        OpenAiVideoReference, OpenAiVideoResult, ResponsesReplayStatus, ResponsesStreamEvent,
+        ResponsesStreamEventKind, StreamEventWire,
     };
     pub use siumai_provider_openai::{
         OpenAiApplyPatchTool, OpenAiApproximateLocation, OpenAiCodeInterpreterAutoContainer,
@@ -155,20 +196,27 @@ pub mod responses {
         OpenAiWebSearchPreviewVersion, OpenAiWebSearchReturnTokenBudget, OpenAiWebSearchTool,
     };
     pub use siumai_provider_openai::{
-        OpenAiBackgroundResponse, OpenAiContextManagement, OpenAiDeletedResponse,
+        OpenAiAudioInputFormat, OpenAiAudioInputOptions, OpenAiBackgroundResponse,
+        OpenAiContextManagement, OpenAiDeletedResponse, OpenAiFileReference,
         OpenAiFunctionToolOptions, OpenAiReasoning, OpenAiReasoningContext, OpenAiReasoningEffort,
         OpenAiReasoningMode, OpenAiReasoningSummary, OpenAiResponseInclude,
-        OpenAiResponsesCompactRequest, OpenAiResponsesCompaction, OpenAiResponsesInputItemsOptions,
-        OpenAiResponsesInputItemsOrder, OpenAiResponsesInputItemsPage,
-        OpenAiResponsesInputTokenCount, OpenAiResponsesInputTokenCountRequest,
-        OpenAiResponsesModel, OpenAiResponsesOptions, OpenAiResponsesResource,
-        OpenAiResponsesResponse, OpenAiResponsesRetrieveOptions, OpenAiResponsesStream,
-        OpenAiResponsesStreamFrame, OpenAiServiceTier, OpenAiTextVerbosity, OpenAiToolCaller,
-        OpenAiTruncation,
+        OpenAiResponsesCompactRequest, OpenAiResponsesCompaction, OpenAiResponsesContentOptions,
+        OpenAiResponsesInputItemsOptions, OpenAiResponsesInputItemsOrder,
+        OpenAiResponsesInputItemsPage, OpenAiResponsesInputTokenCount,
+        OpenAiResponsesInputTokenCountRequest, OpenAiResponsesMediaIntent, OpenAiResponsesModel,
+        OpenAiResponsesOptions, OpenAiResponsesResource, OpenAiResponsesResponse,
+        OpenAiResponsesRetrieveOptions, OpenAiResponsesStream, OpenAiResponsesStreamFrame,
+        OpenAiServiceTier, OpenAiTextVerbosity, OpenAiToolCaller, OpenAiTruncation,
     };
 }
 
 pub mod experimental {
+    /// OpenAI Responses beta APIs.
+    pub mod responses {
+        pub use siumai_provider_openai::experimental::responses::{
+            OpenAiPersistentReasoning, OpenAiPersistentReasoningDeadline,
+        };
+    }
     pub mod skills {
         pub use siumai_provider_openai::experimental::skills::{
             OpenAiDeletedSkill, OpenAiDeletedSkillVersion, OpenAiSkill, OpenAiSkillFile,
