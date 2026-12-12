@@ -4,6 +4,8 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/YumchaLabs/siumai/compare/v0.12.0...v0.12.1) - 2026-12-12
+
 ### Added
 
 - *(openai)* **GPT-6.3 Astra full Responses support**:

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/YumchaLabs/siumai/compare/siumai-provider-openai-v0.12.0...siumai-provider-openai-v0.12.1) - 2026-12-12
+
+### Added
+
+- *(openai)* add video_read, native continuation, and experimental persistent reasoning
+- *(openai)* add gpt-6.3-astra catalog, responses input_audio, and overload mapping
+
+### Fixed
+
+- *(openai)* append OpenAiModelClass::Gpt63Astra to preserve 0.12.x discriminants
+- *(openai)* resolve Astra video, continuation, persistent reasoning, and SSE audit findings
+
+### Other
+
+- *(openai)* modularize responses stream decoder and hosted tools
+
 ## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-provider-openai-v0.11.0...siumai-provider-openai-v0.12.0) - 2026-12-10
 
 ### Added

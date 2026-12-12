@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/YumchaLabs/siumai/compare/siumai-core-v0.12.0...siumai-core-v0.12.1) - 2026-12-12
+
+### Added
+
+- *(core,runtime)* add opt-in pre-output stream error failover
+
+### Fixed
+
+- *(core,runtime)* harden pre-output stream probe and fallback accounting
+
 ## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-core-v0.11.0...siumai-core-v0.12.0) - 2026-12-10
 
 ### Fixed
