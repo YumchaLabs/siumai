@@ -142,10 +142,12 @@ pub fn model_shutdown_advisory(model: &str) -> Option<OpenAiModelShutdown> {
 }
 
 /// Provider-owned exact-ID classification for catalog introspection.
+///
+/// New variants are appended at the end to preserve existing implicit
+/// discriminants within a minor series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum OpenAiModelClass {
-    Gpt63Astra,
     Gpt62Astra,
     Gpt62Sol,
     Gpt6Astra,
@@ -160,6 +162,7 @@ pub enum OpenAiModelClass {
     Gpt56Terra,
     Gpt56Luna,
     Unknown,
+    Gpt63Astra,
 }
 
 impl OpenAiModelClass {
