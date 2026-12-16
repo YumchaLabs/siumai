@@ -57,7 +57,9 @@ use super::realtime::{
 };
 #[cfg(feature = "openai-realtime")]
 use super::realtime_resource::OpenAiRealtimeResource;
-use super::resources::{OpenAiBatches, OpenAiConversations, OpenAiFiles, OpenAiVectorStores};
+use super::resources::{
+    OpenAiBatches, OpenAiConversations, OpenAiFiles, OpenAiModels, OpenAiVectorStores,
+};
 use super::responses_input::ResponsesReplayOrigin;
 use super::responses_resource::OpenAiResponsesResource;
 #[cfg(feature = "openai-responses-websocket")]
@@ -81,6 +83,8 @@ const FILES_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/files/methods/create";
 const BATCHES_SOURCE: &str = "https://developers.openai.com/api/reference/resources/batches/";
 const BATCHES_SUPPORT_VERIFIED_ON: &str = "2026-12-06";
+const MODELS_SOURCE: &str = "https://developers.openai.com/api/reference/resources/models/";
+const MODELS_SUPPORT_VERIFIED_ON: &str = "2026-12-16";
 const VECTOR_STORES_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/vector-stores/methods/create";
 const SKILLS_SOURCE: &str =
@@ -209,6 +213,11 @@ impl OpenAiProvider {
     /// Access the provider-owned Conversations lifecycle.
     pub fn conversations(&self) -> OpenAiConversations {
         OpenAiConversations::new(self.runtime.clone())
+    }
+
+    /// Access the remote Models API. Only listing and retrieval perform I/O.
+    pub fn models(&self) -> OpenAiModels {
+        OpenAiModels::new(self.runtime.clone())
     }
 
     /// Access the provider-owned Files lifecycle.
@@ -939,6 +948,13 @@ impl OpenAiProviderBuilder {
         let mut native_claims = Vec::new();
         if provider_verified_endpoint {
             native_claims.extend([
+                native_support_claim(
+                    "models-list-retrieve",
+                    NativeSurfaceKind::Resource,
+                    ApiStability::Stable,
+                    MODELS_SOURCE,
+                    MODELS_SUPPORT_VERIFIED_ON,
+                )?,
                 native_support_claim(
                     "responses-resource-lifecycle",
                     NativeSurfaceKind::Resource,
@@ -2381,6 +2397,7 @@ mod tests {
 
         assert_eq!(manifest.profiles().len(), 1);
         for surface in [
+            "models-list-retrieve",
             "responses-resource-lifecycle",
             "conversations-basic-items",
             "files-basic-lifecycle",

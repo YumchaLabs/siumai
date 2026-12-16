@@ -34,10 +34,13 @@ use crate::profile::{
     API_VERSION, AnthropicProfileError, DEFAULT_BASE_URL, OFFICIAL_ORIGIN, PROVIDER_ID, profile,
 };
 use crate::resources::{
-    AnthropicFiles, AnthropicMessageBatches, AnthropicSkills, AnthropicTokens, NativeRuntime,
+    AnthropicFiles, AnthropicMessageBatches, AnthropicModels, AnthropicSkills, AnthropicTokens,
+    NativeRuntime,
 };
 
 const SUPPORT_VERIFIED_ON: &str = "2026-08-11";
+const MODELS_SOURCE: &str = "https://platform.claude.com/docs/en/api/models";
+const MODELS_VERIFIED_ON: &str = "2026-12-16";
 const FILES_SOURCE: &str = "https://platform.claude.com/docs/en/build-with-claude/files";
 const MESSAGE_BATCHES_SOURCE: &str =
     "https://platform.claude.com/docs/en/build-with-claude/batch-processing";
@@ -92,6 +95,11 @@ impl AnthropicProvider {
     /// Inspect the exact model and provider-native scopes configured on this provider.
     pub fn support_manifest(&self) -> &ProviderSupportManifest {
         self.support_manifest.as_ref()
+    }
+
+    /// Access the remote Models API. Only listing and retrieval perform I/O.
+    pub fn models(&self) -> AnthropicModels {
+        AnthropicModels::new(self.native.clone())
     }
 
     pub fn files(&self) -> AnthropicFiles {
@@ -515,35 +523,46 @@ fn official_endpoint() -> Result<EndpointConfig, EndpointError> {
 fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, AnthropicConfigError> {
     let provider = siumai_core::ProviderId::new(PROVIDER_ID)?;
     let platform = siumai_core::PlatformId::new("anthropic-api")?;
-    let verified_at = VerificationDate::new(Date::strptime("%Y-%m-%d", SUPPORT_VERIFIED_ON)?);
     [
+        (
+            "models",
+            NativeSurfaceKind::Resource,
+            ApiStability::Stable,
+            MODELS_SOURCE,
+            MODELS_VERIFIED_ON,
+        ),
         (
             "files",
             NativeSurfaceKind::Resource,
             ApiStability::Experimental,
             FILES_SOURCE,
+            SUPPORT_VERIFIED_ON,
         ),
         (
             "message-batches",
             NativeSurfaceKind::Job,
             ApiStability::Stable,
             MESSAGE_BATCHES_SOURCE,
+            SUPPORT_VERIFIED_ON,
         ),
         (
             "token-counting",
             NativeSurfaceKind::Resource,
             ApiStability::Stable,
             TOKEN_COUNTING_SOURCE,
+            SUPPORT_VERIFIED_ON,
         ),
         (
             "skills",
             NativeSurfaceKind::Resource,
             ApiStability::Experimental,
             SKILLS_SOURCE,
+            SUPPORT_VERIFIED_ON,
         ),
     ]
     .into_iter()
-    .map(|(surface, kind, stability, source)| {
+    .map(|(surface, kind, stability, source, verified_on)| {
+        let verified_at = VerificationDate::new(Date::strptime("%Y-%m-%d", verified_on)?);
         Ok(VerifiedNativeSupportClaim::new(
             NativeSupportScope::surface(
                 provider.clone(),

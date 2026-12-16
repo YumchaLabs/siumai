@@ -4,6 +4,7 @@ mod batches;
 pub(super) mod common;
 mod conversations;
 mod files;
+mod models;
 pub(crate) mod skills;
 mod vector_stores;
 
@@ -11,6 +12,7 @@ pub use batches::{OpenAiBatchListOptions, OpenAiBatches};
 pub use common::OpenAiBinaryContent;
 pub use conversations::{OpenAiConversationItemsListOptions, OpenAiConversations};
 pub use files::{OpenAiFileListOptions, OpenAiFileUpload, OpenAiFiles};
+pub use models::{OpenAiModelObject, OpenAiModels};
 pub use vector_stores::{
     OpenAiVectorStoreFileListOptions, OpenAiVectorStoreFileStatusFilter,
     OpenAiVectorStoreListOptions, OpenAiVectorStores,

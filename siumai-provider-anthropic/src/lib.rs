@@ -4,6 +4,10 @@
 //! typed Messages options, durable prompt-cache annotations, model catalog introspection,
 //! and provider-native resource APIs. Canonical Anthropic Messages wire semantics
 //! and reusable execution live in the protocol and compatible-engine crates.
+//!
+//! Use `provider.models().list(AnthropicModelListRequest::new()).await?` or
+//! `provider.models().retrieve(id).await?` through [`AnthropicProvider::models`].
+//! [`siumai_core::list_all_models`] follows forward cursors on the same provider.
 #![deny(unsafe_code)]
 
 mod annotations;
@@ -42,6 +46,9 @@ pub use options::{AnthropicMessagesOptions, AnthropicThinking, AnthropicTokenCou
 pub use profile::AnthropicProfileError;
 pub use provider::{
     AnthropicConfigError, AnthropicLanguageModel, AnthropicProvider, AnthropicProviderBuilder,
+};
+pub use resources::{
+    AnthropicModelInfo, AnthropicModelListPage, AnthropicModelListRequest, AnthropicModels,
 };
 pub use siumai_protocol_anthropic::messages::{
     AdvisorToolOptions, AnthropicHostedToolBlockRef, AnthropicHostedToolResultKind,

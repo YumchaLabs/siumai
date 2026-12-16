@@ -27,6 +27,11 @@
 //! information. Retired and newly introduced IDs remain constructible with
 //! caller-supplied model strings. [Official shutdown schedule][shutdown]
 //!
+//! Use `provider.models().list().await?` or `provider.models().retrieve(id).await?`
+//! through [`OpenAiProvider::models`] to query the configured endpoint explicitly.
+//! [`siumai_core::RemoteModelCatalog`] applies a requested limit locally. Leave
+//! the page size unset in [`siumai_core::list_all_models`] to collect the whole list.
+//!
 //! [`OpenAiResponsesOptions`] supports reasoning summaries, response includes,
 //! a 12-hour minimum prompt-cache lifetime, and the access-controlled Ultrafast
 //! tier. [`OpenAiChatCompletionsOptions::with_web_search`] sets hosted web search

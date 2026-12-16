@@ -31,6 +31,8 @@ use crate::{
     current_models,
 };
 
+mod models;
+
 const API_VERSION: &str = "2023-06-01";
 
 fn request(text: &str, max_tokens: u64) -> LanguageRequest {
@@ -1067,7 +1069,15 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
     );
     let manifest = provider.support_manifest();
     assert_eq!(manifest.profiles().len(), 1);
-    assert_eq!(manifest.native_claims().len(), 4);
+    assert_eq!(manifest.native_claims().len(), 5);
+    assert!(manifest.native_claims().iter().any(|claim| {
+        claim
+            .scope()
+            .binding()
+            .surface_id()
+            .is_some_and(|surface| surface.as_str() == "models")
+            && claim.stability() == ApiStability::Stable
+    }));
     assert!(manifest.native_claims().iter().any(|claim| {
         claim
             .scope()
