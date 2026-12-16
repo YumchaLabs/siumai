@@ -227,6 +227,48 @@ mod openai {
             assert_eq!(err.kind(), ErrorKind::ResponseLimit);
         }
     }
+
+    #[tokio::test]
+    async fn server_has_more_fails_closed_on_collection_and_provider_options_are_rejected() {
+        let server = MockServer::start().await;
+        get_models()
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{ "id": "m1" }],
+                "has_more": true
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let catalog = provider(&server);
+
+        let probe = probe_catalog_connection(&catalog, CallOptions::default())
+            .await
+            .unwrap();
+        assert!(probe.has_more);
+
+        let err = list_all_models(&catalog, CallOptions::default(), ModelListLimits::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResponseLimit);
+
+        #[derive(serde::Serialize)]
+        struct DummyOption {
+            flag: bool,
+        }
+        impl siumai_core::TypedProviderOptions for DummyOption {
+            const NAMESPACE: &'static str = "proxy";
+            const MODEL_FAMILY: siumai_core::ModelFamily = siumai_core::ModelFamily::Language;
+        }
+        let model = catalog.language("m1").unwrap();
+        let opts = CallOptions::default()
+            .with_provider_options_for(&model, &DummyOption { flag: true })
+            .unwrap();
+        let err = catalog
+            .list_models_page(ModelListRequest::new(), opts)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
 }
 
 #[cfg(feature = "anthropic-compatible")]

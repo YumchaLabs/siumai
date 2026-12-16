@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use siumai_core::{
     CallOptions, DEFAULT_MODEL_LIST_MAX_CURSOR_BYTES, Error, ErrorKind, MAX_MODEL_LIST_PAGE_LIMIT,
-    ModelId, ModelListPage, ModelListRequest, RemoteModelCatalog, RemoteModelInfo,
+    ModelId, ModelListPage, ModelListRequest, Provider, RemoteModelCatalog, RemoteModelInfo,
 };
 use siumai_transport::{ReplaySafety, RequestBody, RequestTarget};
 
@@ -303,6 +303,19 @@ impl AnthropicModels {
         target: RequestTarget,
         options: CallOptions,
     ) -> Result<T, Error> {
+        let contextualize = |error: Error| {
+            if error.context().provider.is_some() {
+                return error;
+            }
+            let mut context = error.context().clone();
+            context.provider = Some(self.runtime.scope.provider_id().clone());
+            error.with_context(context)
+        };
+        if options.has_provider_options() {
+            return Err(contextualize(Error::invalid_input(
+                "Anthropic Models does not accept model provider options",
+            )));
+        }
         execute_json(
             &self.runtime,
             Method::GET,
@@ -314,11 +327,12 @@ impl AnthropicModels {
         )
         .await
         .map_err(|error| match error.kind() {
-            ErrorKind::Protocol => {
+            ErrorKind::Protocol => contextualize(
                 Error::protocol_violation("Anthropic returned an invalid Models response")
-                    .with_source(error)
-            }
-            _ => error,
+                    .with_context(error.context().clone())
+                    .with_source(error),
+            ),
+            _ => contextualize(error),
         })
     }
 }
@@ -330,24 +344,57 @@ impl RemoteModelCatalog for AnthropicProvider {
         request: ModelListRequest,
         options: CallOptions,
     ) -> Result<ModelListPage, Error> {
-        request.validate()?;
+        let with_provider = |error: Error| {
+            if error.context().provider.is_some() {
+                return error;
+            }
+            let mut context = error.context().clone();
+            context.provider = Some(self.provider_id().clone());
+            error.with_context(context)
+        };
+        request.validate().map_err(with_provider)?;
         let request = AnthropicModelListRequest {
             limit: request.limit,
             after_id: request.cursor,
             before_id: None,
         };
-        let page = self.models().list_with_options(request, options).await?;
+        let page = self
+            .models()
+            .list_with_options(request, options)
+            .await
+            .map_err(with_provider)?;
         let models = page
             .data
             .into_iter()
             .map(AnthropicModelInfo::into_remote)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, _>>()
+            .map_err(with_provider)?;
         let result = ModelListPage::new(models);
-        if page.has_more
-            && let Some(cursor) = page.last_id.filter(|id| !id.trim().is_empty())
-        {
-            return Ok(result.with_next_cursor(cursor));
+        if !page.has_more {
+            return Ok(result);
         }
-        Ok(result.with_has_more(page.has_more))
+        let cursor = page.last_id.ok_or_else(|| {
+            with_provider(Error::protocol_violation(
+                "Anthropic model listing reported more models without a continuation cursor",
+            ))
+        })?;
+        ModelListRequest::new()
+            .with_cursor(&cursor)
+            .validate()
+            .and_then(|()| {
+                AnthropicModelListRequest::new()
+                    .with_after_id(&cursor)
+                    .target()
+                    .map(|_| ())
+            })
+            .map_err(|source| {
+                with_provider(
+                    Error::protocol_violation(
+                        "Anthropic model listing returned an invalid continuation cursor",
+                    )
+                    .with_source(source),
+                )
+            })?;
+        Ok(result.with_next_cursor(cursor))
     }
 }

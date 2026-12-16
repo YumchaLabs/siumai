@@ -108,16 +108,12 @@ fn official_profile_covers_current_native_models() {
             + crate::models::CURRENT_RERANK_MODELS.len()
     );
     let native_claims = provider.support_manifest().native_claims();
-    assert_eq!(native_claims.len(), 1);
-    assert_eq!(
-        native_claims[0]
-            .scope()
-            .binding()
-            .surface_id()
-            .expect("transcription surface")
-            .as_str(),
-        "audio-transcriptions"
-    );
+    assert_eq!(native_claims.len(), 2);
+    let surfaces: Vec<&str> = native_claims
+        .iter()
+        .filter_map(|claim| claim.scope().binding().surface_id().map(|id| id.as_str()))
+        .collect();
+    assert_eq!(surfaces, vec!["audio-transcriptions", "models"]);
 }
 
 #[test]

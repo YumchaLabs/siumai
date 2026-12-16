@@ -95,13 +95,15 @@ impl fmt::Debug for ModelListRequest {
 
 /// One model entry returned by a provider's remote model catalog.
 ///
-/// `id` is normalized so it can be passed directly back into the same provider's
-/// model constructors (for example, Gemini strips its wire `"models/"` prefix and
-/// preserves the raw wire name in [`Self::provider`]).
+/// For model-addressed providers, `id` is normalized for direct reuse with the same
+/// provider's model constructors (for example, Gemini strips its wire `"models/"` prefix
+/// and preserves the raw wire name in [`Self::provider`]). On deployment-scoped platforms
+/// such as Azure OpenAI, catalog identifiers reflect the platform's model inventory and
+/// do not replace caller-configured deployment names.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RemoteModelInfo {
-    /// Callable model identifier for this provider.
+    /// Provider-reported model identifier (normalized where the wire format adds a resource prefix).
     pub id: ModelId,
     /// Optional human-readable display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +207,22 @@ impl ModelListPage {
     pub const fn with_has_more(mut self, has_more: bool) -> Self {
         self.has_more = has_more;
         self
+    }
+
+    /// Validate that page pagination markers are internally consistent and well-formed.
+    ///
+    /// A present [`Self::next_cursor`] requires [`Self::has_more`] to be `true` and must
+    /// satisfy the cursor syntax and byte-length bounds.
+    pub fn validate(&self) -> Result<(), Error> {
+        if let Some(cursor) = self.next_cursor.as_deref() {
+            if !self.has_more {
+                return Err(Error::protocol_violation(
+                    "model list page carried a continuation cursor with has_more=false",
+                ));
+            }
+            validate_cursor(cursor, ErrorKind::ProtocolViolation)?;
+        }
+        Ok(())
     }
 }
 
@@ -328,11 +346,14 @@ pub trait RemoteModelCatalog: Provider {
     ) -> Result<ModelListPage, Error>;
 }
 
+impl Provider for Arc<dyn RemoteModelCatalog> {
+    fn provider_id(&self) -> &ProviderId {
+        self.as_ref().provider_id()
+    }
+}
+
 #[async_trait]
-impl<T> RemoteModelCatalog for Arc<T>
-where
-    T: RemoteModelCatalog + ?Sized,
-{
+impl RemoteModelCatalog for Arc<dyn RemoteModelCatalog> {
     async fn list_models_page(
         &self,
         request: ModelListRequest,
@@ -352,14 +373,23 @@ pub async fn list_all_models<C>(
 where
     C: RemoteModelCatalog + ?Sized,
 {
-    limits.validate()?;
-    let options = options.resolve_deadline().map_err(Error::from)?;
+    let with_provider = |error: Error| attach_provider_context(catalog.provider_id(), error);
+    limits.validate().map_err(with_provider)?;
+    if options.has_provider_options() {
+        return Err(with_provider(Error::invalid_input(
+            "model catalog operations do not accept model provider options",
+        )));
+    }
+    let options = options
+        .resolve_deadline()
+        .map_err(Error::from)
+        .map_err(with_provider)?;
     let mut models = Vec::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors = BTreeSet::new();
 
     for page_index in 0..limits.max_pages {
-        ensure_active(&options)?;
+        ensure_active(&options).map_err(with_provider)?;
         let mut request = ModelListRequest::new();
         if let Some(page_size) = limits.page_size {
             request = request.with_limit(page_size);
@@ -367,54 +397,62 @@ where
         if let Some(next) = cursor.take() {
             request = request.with_cursor(next);
         }
-        let page = catalog.list_models_page(request, options.clone()).await?;
+        let page = catalog
+            .list_models_page(request, options.clone())
+            .await
+            .map_err(with_provider)?;
+        ensure_active(&options).map_err(with_provider)?;
+        page.validate().map_err(with_provider)?;
         let new_total = models.len().saturating_add(page.models.len());
         if new_total > limits.max_models {
-            return Err(Error::new(
+            return Err(with_provider(Error::new(
                 ErrorKind::ResponseLimit,
                 "remote model catalog exceeded the maximum model count",
-            ));
+            )));
         }
         models.extend(page.models);
 
         match page.next_cursor {
             Some(next) => {
-                validate_cursor(&next, ErrorKind::ProtocolViolation)?;
                 if !seen_cursors.insert(next.clone()) {
-                    return Err(Error::protocol_violation(
+                    return Err(with_provider(Error::protocol_violation(
                         "provider model listing repeated a pagination cursor",
-                    ));
+                    )));
                 }
                 if page_index + 1 >= limits.max_pages {
-                    return Err(Error::new(
+                    return Err(with_provider(Error::new(
                         ErrorKind::ResponseLimit,
                         "remote model catalog exceeded the maximum page count",
-                    ));
+                    )));
                 }
                 cursor = Some(next);
             }
             None if page.has_more => {
-                return Err(Error::new(
+                return Err(with_provider(Error::new(
                     ErrorKind::ResponseLimit,
                     "provider model listing reported more models without a continuation cursor",
-                ));
+                )));
             }
             None => return Ok(models),
         }
     }
 
-    Err(Error::new(
+    Err(with_provider(Error::new(
         ErrorKind::ResponseLimit,
         "remote model catalog exceeded the maximum page count",
-    ))
+    )))
 }
 
-/// Perform a non-billable connectivity and authentication probe by requesting a
-/// single-model catalog page (`limit = 1`).
+/// Perform a non-billable connectivity probe by requesting a single-model catalog
+/// page (`limit = 1`).
 ///
-/// This never issues a billable text or media generation call. Providers or
-/// third-party proxies that do not implement a model listing endpoint return
-/// their typed error (such as [`ErrorKind::NotFound`] or [`ErrorKind::Unsupported`]).
+/// This never issues a billable text or media generation call. Note that single-page
+/// providers (such as OpenAI and OpenAI-compatible gateways) fetch the catalog endpoint
+/// and truncate locally to one item, and unauthenticated or public catalog endpoints
+/// prove endpoint reachability rather than inference credential validity. Providers or
+/// third-party proxies that do not expose a model listing endpoint return their typed
+/// error (such as [`ErrorKind::Unsupported`] or an HTTP status accessible via
+/// [`Error::status`] for HTTP 404).
 pub async fn probe_catalog_connection<C>(
     catalog: &C,
     options: CallOptions,
@@ -422,12 +460,24 @@ pub async fn probe_catalog_connection<C>(
 where
     C: RemoteModelCatalog + ?Sized,
 {
-    let options = options.resolve_deadline().map_err(Error::from)?;
-    ensure_active(&options)?;
+    let with_provider = |error: Error| attach_provider_context(catalog.provider_id(), error);
+    if options.has_provider_options() {
+        return Err(with_provider(Error::invalid_input(
+            "model catalog operations do not accept model provider options",
+        )));
+    }
+    let options = options
+        .resolve_deadline()
+        .map_err(Error::from)
+        .map_err(with_provider)?;
+    ensure_active(&options).map_err(with_provider)?;
     let started = Instant::now();
     let page = catalog
-        .list_models_page(ModelListRequest::new().with_limit(1), options)
-        .await?;
+        .list_models_page(ModelListRequest::new().with_limit(1), options.clone())
+        .await
+        .map_err(with_provider)?;
+    ensure_active(&options).map_err(with_provider)?;
+    page.validate().map_err(with_provider)?;
     Ok(ConnectionProbe {
         provider_id: catalog.provider_id().clone(),
         latency: started.elapsed(),
@@ -435,6 +485,15 @@ where
         observed_model_count: page.models.len(),
         has_more: page.has_more,
     })
+}
+
+fn attach_provider_context(provider_id: &ProviderId, error: Error) -> Error {
+    if error.context().provider.is_some() {
+        return error;
+    }
+    let mut context = error.context().clone();
+    context.provider = Some(provider_id.clone());
+    error.with_context(context)
 }
 
 fn validate_cursor(cursor: &str, kind: ErrorKind) -> Result<(), Error> {
@@ -655,5 +714,128 @@ mod tests {
                 .await
                 .expect_err("cancelled probe must fail before dispatch");
         assert_eq!(err.kind(), ErrorKind::Cancelled);
+        assert_eq!(
+            err.context().provider.as_ref().map(ProviderId::as_str),
+            Some("openai")
+        );
+    }
+
+    #[tokio::test]
+    async fn page_validation_provider_options_cancellation_and_arc_disambiguation() {
+        use crate::model::{Model, ModelDescriptor, ModelFamily};
+        use crate::options::TypedProviderOptions;
+
+        // Downstream generic code with T: Model + Provider on Arc<T> stays unambiguous.
+        #[allow(dead_code)]
+        fn resolve_model_provider<T: Model + Provider>(value: &Arc<T>) -> &ProviderId {
+            value.provider_id()
+        }
+
+        // Contradictory ModelListPage (next_cursor with has_more=false) fails validation.
+        let contradictory =
+            ModelListPage::new(vec![RemoteModelInfo::new(ModelId::new("m1").unwrap())])
+                .with_next_cursor("p2")
+                .with_has_more(false);
+        assert_eq!(
+            contradictory.validate().unwrap_err().kind(),
+            ErrorKind::ProtocolViolation
+        );
+        let from_json: ModelListPage = serde_json::from_value(serde_json::json!({
+            "models": [{ "id": "m1" }],
+            "next_cursor": "p2",
+            "has_more": false
+        }))
+        .unwrap();
+        assert_eq!(
+            from_json.validate().unwrap_err().kind(),
+            ErrorKind::ProtocolViolation
+        );
+
+        let bad_catalog = MockModelCatalog::new()
+            .with_provider_id(ProviderId::new("contradictory").unwrap())
+            .with_page(contradictory);
+        let err = probe_catalog_connection(&bad_catalog, CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ProtocolViolation);
+        assert_eq!(
+            err.context().provider.as_ref().map(ProviderId::as_str),
+            Some("contradictory")
+        );
+
+        // Model-scoped provider options are rejected before dispatch.
+        #[derive(Serialize)]
+        struct DummyOption {
+            flag: bool,
+        }
+        impl TypedProviderOptions for DummyOption {
+            const NAMESPACE: &'static str = "dummy";
+            const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+        }
+        struct DummyModel(ModelDescriptor);
+        impl Model for DummyModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.0
+            }
+        }
+        let dummy = DummyModel(ModelDescriptor::new(
+            ProviderId::new("dummy").unwrap(),
+            ModelId::new("m1").unwrap(),
+            ModelFamily::Language,
+        ));
+        let opts = CallOptions::default()
+            .with_provider_options_for(&dummy, &DummyOption { flag: true })
+            .unwrap();
+        let mock = MockModelCatalog::new().with_provider_id(ProviderId::new("dummy").unwrap());
+        let err = list_all_models(&mock, opts.clone(), ModelListLimits::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            err.context().provider.as_ref().map(ProviderId::as_str),
+            Some("dummy")
+        );
+        assert_eq!(mock.call_count(), 0);
+
+        // Cancellation that fires while the final page is executing still fails closed.
+        struct CancellingCatalog {
+            provider_id: ProviderId,
+            cancel: Cancellation,
+        }
+        impl Provider for CancellingCatalog {
+            fn provider_id(&self) -> &ProviderId {
+                &self.provider_id
+            }
+        }
+        #[async_trait]
+        impl RemoteModelCatalog for CancellingCatalog {
+            async fn list_models_page(
+                &self,
+                _request: ModelListRequest,
+                _options: CallOptions,
+            ) -> Result<ModelListPage, Error> {
+                self.cancel.cancel();
+                Ok(ModelListPage::new(vec![RemoteModelInfo::new(
+                    ModelId::new("m1").unwrap(),
+                )]))
+            }
+        }
+        let cancel = Cancellation::new();
+        let cancelling = CancellingCatalog {
+            provider_id: ProviderId::new("cancelling").unwrap(),
+            cancel: cancel.clone(),
+        };
+        let err = list_all_models(
+            &cancelling,
+            CallOptions::default().with_cancellation(cancel),
+            ModelListLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Cancelled);
+        assert_eq!(
+            err.context().provider.as_ref().map(ProviderId::as_str),
+            Some("cancelling")
+        );
     }
 }

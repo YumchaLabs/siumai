@@ -228,18 +228,23 @@ impl RemoteModelCatalog for OpenAiCompatibleProvider {
                 #[derive(serde::Deserialize)]
                 struct Envelope {
                     data: Models,
+                    #[serde(default)]
+                    has_more: bool,
                 }
                 // Avoid buffering an untagged enum before applying the model count bound.
-                let models = match body.trim_ascii_start().first() {
-                    Some(b'[') => decode::<Models>(body)?,
-                    Some(b'{') => decode::<Envelope>(body)?.data,
+                let (models, server_has_more) = match body.trim_ascii_start().first() {
+                    Some(b'[') => (decode::<Models>(body)?, false),
+                    Some(b'{') => {
+                        let envelope = decode::<Envelope>(body)?;
+                        (envelope.data, envelope.has_more)
+                    }
                     _ => {
                         return Err(Error::protocol_violation(
                             "expected a model array or envelope",
                         ));
                     }
                 };
-                models.into_page(request.limit)
+                models.into_page(request.limit, server_has_more)
             },
         )
         .await

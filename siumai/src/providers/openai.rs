@@ -118,7 +118,7 @@ pub mod resources {
         };
     }
 
-    pub mod models {
+    pub mod remote_models {
         pub use siumai_provider_openai::{OpenAiModelObject, OpenAiModels};
     }
 
@@ -134,7 +134,9 @@ pub mod resources {
         };
     }
 
-    pub use siumai_provider_openai::{OpenAiCursorPage, OpenAiListOrder, OpenAiMetadata};
+    pub use siumai_provider_openai::{
+        OpenAiCursorPage, OpenAiListOrder, OpenAiMetadata, OpenAiModelObject, OpenAiModels,
+    };
 }
 
 /// OpenAI Responses models, content annotations, and native resources.

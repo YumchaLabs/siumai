@@ -155,7 +155,7 @@ fn decode_page(body: &[u8]) -> Result<ModelListPage, Error> {
         ));
     }
     let envelope: Envelope = decode(body)?;
-    let page = envelope.data.into_page(None)?;
+    let page = envelope.data.into_page(None, false)?;
     if !envelope.has_more {
         return Ok(page);
     }

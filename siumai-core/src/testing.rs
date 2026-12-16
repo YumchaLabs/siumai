@@ -1031,6 +1031,11 @@ impl RemoteModelCatalog for MockModelCatalog {
         options: CallOptions,
     ) -> Result<ModelListPage, Error> {
         request.validate()?;
+        if options.has_provider_options() {
+            return Err(Error::invalid_input(
+                "model catalog operations do not accept model provider options",
+            ));
+        }
         let options = options.resolve_deadline().map_err(Error::from)?;
         ensure_active(&options)?;
         let mut script = lock(&self.script);

@@ -322,3 +322,53 @@ async fn list_retries_transient_failures_with_the_configured_budget() {
         .unwrap();
     assert_eq!(probe.observed_model_count, 0);
 }
+
+#[tokio::test]
+async fn double_trailing_slash_v2_endpoint_preserves_existing_path_verbatim() {
+    use siumai_core::{LanguageModel, LanguageRequest, Message};
+
+    let server = MockServer::start().await;
+    let provider = builder(&server, "/gateway/v2//").build().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/gateway/v2//chat"))
+        .and(header("authorization", "Bearer private-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "resp-1",
+            "finish_reason": "COMPLETE",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let model = provider.language("command-a-03-2025").unwrap();
+    let response = model
+        .generate(
+            LanguageRequest::new(vec![Message::user("hi")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("ok"));
+}
+
+#[test]
+fn official_support_manifest_declares_models_native_claim_and_custom_endpoint_omits_it() {
+    let official = CohereProvider::builder("test-key").build().unwrap();
+    assert!(
+        official
+            .support_manifest()
+            .native_claims()
+            .iter()
+            .any(|claim| {
+                matches!(
+                    claim.scope().binding(),
+                    siumai_core::NativeSurfaceBinding::Surface(id) if id.as_str() == "models"
+                )
+            })
+    );
+    let custom = CohereProvider::builder("test-key")
+        .with_endpoint(EndpointConfig::public_or_loopback("http://127.0.0.1:8080/v2").unwrap())
+        .build()
+        .unwrap();
+    assert!(custom.support_manifest().native_claims().is_empty());
+}

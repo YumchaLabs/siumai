@@ -7,8 +7,8 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeser
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use siumai_core::{
-    CallOptions, DEFAULT_MODEL_LIST_MAX_MODELS, Error, ErrorContext, ErrorKind, ModelId,
-    ModelListPage, ProviderId, RemoteModelInfo,
+    CallOptions, DEFAULT_MODEL_LIST_MAX_MODELS, Error, ErrorKind, ModelId, ModelListPage,
+    ProviderId, RemoteModelInfo,
 };
 use siumai_transport::{
     ProviderTransport, ReplaySafety, RequestBody, RequestHeaders, RequestTarget, TransportResponse,
@@ -29,11 +29,18 @@ pub(crate) async fn fetch_page(
     decode: impl FnOnce(&[u8]) -> Result<ModelListPage, Error>,
 ) -> Result<ModelListPage, Error> {
     let context = |error: Error| {
-        error.with_context(ErrorContext {
-            provider: Some(provider.clone()),
-            ..Default::default()
-        })
+        if error.context().provider.is_some() {
+            return error;
+        }
+        let mut ctx = error.context().clone();
+        ctx.provider = Some(provider.clone());
+        error.with_context(ctx)
     };
+    if options.has_provider_options() {
+        return Err(context(Error::invalid_input(
+            "model catalog operations do not accept model provider options",
+        )));
+    }
     let invalid =
         |source| Error::invalid_input("invalid model catalog request").with_source(source);
     let plan = request_plan(
@@ -72,7 +79,11 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, E
 pub(crate) struct Models(Vec<RemoteModelInfo>);
 
 impl Models {
-    pub(crate) fn into_page(mut self, limit: Option<u32>) -> Result<ModelListPage, Error> {
+    pub(crate) fn into_page(
+        mut self,
+        limit: Option<u32>,
+        server_has_more: bool,
+    ) -> Result<ModelListPage, Error> {
         let count = self.0.len();
         if count > DEFAULT_MODEL_LIST_MAX_MODELS {
             return Err(Error::new(
@@ -84,7 +95,7 @@ impl Models {
             self.0.truncate(limit as usize);
         }
         let truncated = self.0.len() < count;
-        Ok(ModelListPage::new(self.0).with_has_more(truncated))
+        Ok(ModelListPage::new(self.0).with_has_more(server_has_more || truncated))
     }
 }
 

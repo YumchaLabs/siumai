@@ -228,7 +228,10 @@ impl Provider for AzureOpenAiProvider {
     }
 }
 
-/// Only resource v1 endpoints expose a resource-wide model catalog.
+/// Only resource v1 endpoints expose a resource-wide model catalog (`GET /openai/v1/models`).
+///
+/// Returned model IDs reflect the Azure resource's catalog inventory and do not provide
+/// a mapping to host-configured deployment names used for inference calls.
 #[async_trait::async_trait]
 impl siumai_core::RemoteModelCatalog for AzureOpenAiProvider {
     async fn list_models_page(

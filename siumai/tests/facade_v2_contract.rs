@@ -3209,7 +3209,7 @@ async fn polymorphic_remote_model_catalog_and_connection_probe_across_providers(
     use siumai::cohere::CohereModels;
     use siumai::core::{PlatformId, ProfileId, ProviderId, ReplayDomain, ReplayDomainId};
     use siumai::google::{GeminiModelListRequest, GeminiModels};
-    use siumai::openai::resources::models::{OpenAiModelObject, OpenAiModels};
+    use siumai::openai::resources::{OpenAiModelObject, OpenAiModels};
     use siumai::providers::anthropic_compatible::{
         AnthropicCompatibleCredential, AnthropicCompatibleProfile, AnthropicCompatibleProvider,
     };
@@ -3535,4 +3535,17 @@ async fn polymorphic_remote_model_catalog_and_connection_probe_across_providers(
         let actual_ids: Vec<&str> = all.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(actual_ids, expected_ids);
     }
+}
+
+#[cfg(feature = "openai")]
+#[test]
+fn openai_and_resources_glob_imports_do_not_collide_on_models_module() {
+    #[allow(unused_imports)]
+    use siumai::openai::resources::*;
+    #[allow(unused_imports)]
+    use siumai::openai::*;
+
+    assert_eq!(models::GPT_6_3_ASTRA, "gpt-6.3-astra");
+    let _ = std::any::TypeId::of::<OpenAiModels>();
+    let _ = std::any::TypeId::of::<remote_models::OpenAiModelObject>();
 }

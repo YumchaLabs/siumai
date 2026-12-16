@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use siumai_core::{
     CallOptions, DEFAULT_MODEL_LIST_MAX_MODELS, Error, ErrorKind, ModelId, ModelListPage,
-    ModelListRequest, RemoteModelCatalog, RemoteModelInfo,
+    ModelListRequest, Provider, RemoteModelCatalog, RemoteModelInfo,
 };
 use siumai_transport::{ReplaySafety, RequestBody, RequestTarget};
 
@@ -86,6 +86,8 @@ struct ModelList {
     _object: ListObject,
     #[serde(deserialize_with = "deserialize_models")]
     data: Vec<OpenAiModelObject>,
+    #[serde(default)]
+    has_more: bool,
     // Flattening requires a JSON object, excluding Serde's positional struct form.
     #[serde(flatten)]
     _extra: de::IgnoredAny,
@@ -150,8 +152,11 @@ impl OpenAiModels {
         &self,
         options: CallOptions,
     ) -> Result<Vec<OpenAiModelObject>, Error> {
-        let list: ModelList = self.get(target("models")?, options).await?;
-        Ok(list.data)
+        Ok(self.list_envelope(options).await?.data)
+    }
+
+    async fn list_envelope(&self, options: CallOptions) -> Result<ModelList, Error> {
+        self.get(target("models")?, options).await
     }
 
     /// Retrieve a model by its raw, unescaped identifier.
@@ -180,6 +185,19 @@ impl OpenAiModels {
         target: RequestTarget,
         options: CallOptions,
     ) -> Result<T, Error> {
+        let contextualize = |error: Error| {
+            if error.context().provider.is_some() {
+                return error;
+            }
+            let mut context = error.context().clone();
+            context.provider = Some(self.runtime.inner.support_manifest.provider_id().clone());
+            error.with_context(context)
+        };
+        if options.has_provider_options() {
+            return Err(contextualize(Error::invalid_input(
+                "OpenAI Models does not accept model provider options",
+            )));
+        }
         self.runtime
             .execute_json(
                 Method::GET,
@@ -190,12 +208,12 @@ impl OpenAiModels {
             )
             .await
             .map_err(|error| match error.kind() {
-                ErrorKind::Protocol => {
+                ErrorKind::Protocol => contextualize(
                     Error::protocol_violation("OpenAI returned an invalid Models response")
                         .with_context(error.context().clone())
-                        .with_source(error)
-                }
-                _ => error,
+                        .with_source(error),
+                ),
+                _ => contextualize(error),
             })
     }
 }
@@ -207,20 +225,34 @@ impl RemoteModelCatalog for OpenAiProvider {
         request: ModelListRequest,
         options: CallOptions,
     ) -> Result<ModelListPage, Error> {
-        request.validate()?;
+        let with_provider = |error: Error| {
+            if error.context().provider.is_some() {
+                return error;
+            }
+            let mut context = error.context().clone();
+            context.provider = Some(self.provider_id().clone());
+            error.with_context(context)
+        };
+        request.validate().map_err(with_provider)?;
         if request.cursor.is_some() {
-            return Err(Error::unsupported(
+            return Err(with_provider(Error::unsupported(
                 "OpenAI model listing does not support cursor pagination",
-            ));
+            )));
         }
-        let mut models = self.models().list_with_options(options).await?;
+        let list = self
+            .models()
+            .list_envelope(options)
+            .await
+            .map_err(with_provider)?;
+        let mut models = list.data;
         let limit = request.limit.map_or(models.len(), |limit| limit as usize);
-        let has_more = models.len() > limit;
+        let has_more = list.has_more || models.len() > limit;
         models.truncate(limit);
         let models = models
             .into_iter()
             .map(OpenAiModelObject::into_remote)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, _>>()
+            .map_err(with_provider)?;
         Ok(ModelListPage::new(models).with_has_more(has_more))
     }
 }

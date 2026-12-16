@@ -63,8 +63,9 @@ let model = provider.language_model("your-served-model")?;
 
 Cloud presets use `from_env()` or `with_api_key(...)`. Use the OpenRouter builder to attach
 an application URL and name before building. Azure OpenAI also needs `AZURE_OPENAI_ENDPOINT`
-or an endpoint supplied to its builder. Its v1 endpoint uses the deployment name as the model
-ID. A legacy Azure deployment URL fixes that name for Chat Completions and embeddings, including
+or an endpoint supplied to its builder. Its v1 endpoint uses the deployment name as the model ID for inference calls; its
+`RemoteModelCatalog` (`GET /openai/v1/models`) returns the resource's model inventory and does not
+map base model IDs to caller-configured deployment names. A legacy Azure deployment URL fixes that name for Chat Completions and embeddings, including
 models resolved through the provider's Registry registration. Pass the decoded deployment name as
 its model ID. Requests preserve the encoded deployment segment from the endpoint. The legacy URL
 defaults to `api-version=2024-10-21` and honors an explicit `api-version` query parameter. Use

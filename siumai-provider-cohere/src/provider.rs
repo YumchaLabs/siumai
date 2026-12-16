@@ -300,7 +300,7 @@ impl CohereProviderBuilder {
             profile.scope().provider_id().clone(),
             [profile.provider_profile().clone()],
             if verified_endpoint {
-                vec![transcription_support_claim()?]
+                vec![transcription_support_claim()?, models_support_claim()?]
             } else {
                 Vec::new()
             },
@@ -372,8 +372,11 @@ pub(crate) struct CohereRoutes {
 impl CohereRoutes {
     fn for_endpoint(endpoint: EndpointConfig) -> Result<(EndpointConfig, Self), EndpointError> {
         let base = endpoint.expose_base_url();
-        let path = base.path().trim_end_matches('/');
-        if let Some(prefix) = path.strip_suffix("/v2") {
+        let path = base.path();
+        if let Some(prefix) = path
+            .strip_suffix("/v2")
+            .or_else(|| path.strip_suffix("/v2/"))
+        {
             let mut root = base.clone();
             root.set_path(&format!("{prefix}/"));
             let endpoint = EndpointConfig::new(root.as_str(), endpoint.policy())?;
@@ -388,7 +391,7 @@ impl CohereRoutes {
                 },
             ))
         } else {
-            let models = if path.ends_with("/v1") {
+            let models = if path.ends_with("/v1") || path.ends_with("/v1/") {
                 "models"
             } else {
                 "v1/models"
@@ -449,6 +452,26 @@ pub enum CohereConfigError {
     SupportEvidence(#[from] siumai_core::ProfileError),
     #[error("invalid Cohere support verification date")]
     SupportVerificationDate,
+}
+
+fn models_support_claim() -> Result<VerifiedNativeSupportClaim, CohereConfigError> {
+    let verified_at = jiff::civil::Date::new(2026, 12, 16)
+        .ok()
+        .ok_or(CohereConfigError::SupportVerificationDate)?;
+    Ok(VerifiedNativeSupportClaim::new(
+        NativeSupportScope::surface(
+            siumai_core::ProviderId::new(super::profile::PROVIDER_ID)?,
+            siumai_core::PlatformId::new(super::profile::PLATFORM_ID)?,
+            NativeSurfaceKind::Resource,
+            NativeSurfaceId::new("models")?,
+        ),
+        VerifiedFidelity::Native,
+        ApiStability::Stable,
+        NativeVerificationEvidence::new(
+            OfficialSource::new("https://docs.cohere.com/v2/reference/list-models")?,
+            VerificationDate::new(verified_at),
+        ),
+    ))
 }
 
 fn transcription_support_claim() -> Result<VerifiedNativeSupportClaim, CohereConfigError> {

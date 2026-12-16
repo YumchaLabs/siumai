@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use siumai_compat_core::media::{accept_headers, execute};
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ModelId, ModelListPage, ModelListRequest, RemoteModelCatalog,
+    CallOptions, Error, ModelId, ModelListPage, ModelListRequest, RemoteModelCatalog,
     RemoteModelInfo,
 };
 use siumai_transport::{ReplaySafety, RequestPlan, RequestTarget};
@@ -97,13 +97,24 @@ impl CohereModels {
             .await
     }
 
+    fn contextualize(&self, error: Error) -> Error {
+        if error.context().provider.is_some() {
+            return error;
+        }
+        let mut context = error.context().clone();
+        context.provider = Some(self.runtime.scope.provider_id().clone());
+        error.with_context(context)
+    }
+
     /// List one page with caller-supplied cancellation and deadline controls.
     pub async fn list_with_options(
         &self,
         request: ModelListRequest,
         options: CallOptions,
     ) -> Result<CohereModelListPage, Error> {
-        request.validate()?;
+        request
+            .validate()
+            .map_err(|error| self.contextualize(error))?;
         self.fetch_page(request, options).await
     }
 
@@ -113,16 +124,21 @@ impl CohereModels {
         options: CallOptions,
     ) -> Result<CohereModelListPage, Error> {
         if options.has_provider_options() {
-            return Err(Error::invalid_input(
+            return Err(self.contextualize(Error::invalid_input(
                 "Cohere Models does not accept model provider options",
-            ));
+            )));
         }
-        let target = self.list_target(&request)?;
-        let headers = accept_headers("application/json").map_err(request_build_error)?;
+        let target = self
+            .list_target(&request)
+            .map_err(|error| self.contextualize(error))?;
+        let headers = accept_headers("application/json")
+            .map_err(request_build_error)
+            .map_err(|error| self.contextualize(error))?;
         let plan = RequestPlan::new(Method::GET, target)
             .with_headers(headers)
             .with_replay_safety(ReplaySafety::SemanticallyIdempotent)
-            .map_err(request_build_error)?;
+            .map_err(request_build_error)
+            .map_err(|error| self.contextualize(error))?;
         let response = execute(
             &self.runtime.transport,
             plan,
@@ -130,24 +146,19 @@ impl CohereModels {
             provider_status_error,
         )
         .await
-        .map_err(|error| {
-            error.with_context(ErrorContext {
-                operation: None,
-                provider: Some(self.runtime.scope.provider_id().clone()),
-                route: None,
-                model: None,
-            })
-        })?;
+        .map_err(|error| self.contextualize(error))?;
         // Serde also accepts positional arrays for structs. Cohere requires an object.
         if !response.body().trim_ascii_start().starts_with(b"{") {
-            return Err(Error::protocol_violation(
+            return Err(self.contextualize(Error::protocol_violation(
                 "Cohere Models expected a JSON object",
-            ));
+            )));
         }
         let mut page: CohereModelListPage =
             serde_json::from_slice(response.body()).map_err(|source| {
-                Error::protocol_violation("Cohere returned malformed Models JSON")
-                    .with_source(source)
+                self.contextualize(
+                    Error::protocol_violation("Cohere returned malformed Models JSON")
+                        .with_source(source),
+                )
             })?;
         request.cursor = page.next_page_token.filter(|token| !token.is_empty());
         if request.cursor.is_some() {
@@ -155,8 +166,10 @@ impl CohereModels {
                 .validate()
                 .and_then(|()| self.list_target(&request))
                 .map_err(|source| {
-                    Error::protocol_violation("Cohere returned an invalid model page token")
-                        .with_source(source)
+                    self.contextualize(
+                        Error::protocol_violation("Cohere returned an invalid model page token")
+                            .with_source(source),
+                    )
                 })?;
         }
         page.next_page_token = request.cursor;
@@ -190,8 +203,11 @@ impl RemoteModelCatalog for CohereProvider {
         request: ModelListRequest,
         options: CallOptions,
     ) -> Result<ModelListPage, Error> {
-        request.validate()?;
-        let page = self.models().fetch_page(request, options).await?;
+        let models_client = self.models();
+        request
+            .validate()
+            .map_err(|error| models_client.contextualize(error))?;
+        let page = models_client.fetch_page(request, options).await?;
         let result =
             ModelListPage::new(page.models.into_iter().map(RemoteModelInfo::from).collect());
         Ok(match page.next_page_token {

@@ -212,3 +212,51 @@ async fn malformed_or_oversized_lists_fail_even_when_probing() {
         assert!(!format!("{error} {error:?}").contains("private-"));
     }
 }
+
+#[tokio::test]
+async fn server_has_more_and_provider_options_fail_closed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [{ "id": "gpt-6.3-astra" }],
+            "has_more": true
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let provider = provider(&server);
+
+    let probe = probe_catalog_connection(&provider, CallOptions::default())
+        .await
+        .unwrap();
+    assert!(probe.has_more);
+
+    let err = list_all_models(
+        &provider,
+        CallOptions::default(),
+        ModelListLimits::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ResponseLimit);
+    assert_eq!(
+        err.context().provider.as_ref().map(|p| p.as_str()),
+        Some("openai")
+    );
+
+    let model = provider.responses("gpt-6.3-astra").unwrap();
+    let opts = CallOptions::default()
+        .with_provider_options_for(
+            &model,
+            &siumai_provider_openai::OpenAiResponsesOptions::default(),
+        )
+        .unwrap();
+    let err = provider.models().list_with_options(opts).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(
+        err.context().provider.as_ref().map(|p| p.as_str()),
+        Some("openai")
+    );
+}

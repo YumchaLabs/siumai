@@ -4,11 +4,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use http::Method;
 use http::header::{ACCEPT, HeaderValue};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use siumai_core::{
-    CallOptions, Error, ErrorContext, ModelId, ModelListPage, ModelListRequest, RemoteModelCatalog,
+    CallOptions, Error, ModelId, ModelListPage, ModelListRequest, RemoteModelCatalog,
     RemoteModelInfo,
 };
 use siumai_transport::{
@@ -129,6 +129,15 @@ impl GeminiModels {
             .await
     }
 
+    fn contextualize(&self, error: Error) -> Error {
+        if error.context().provider.is_some() {
+            return error;
+        }
+        let mut context = error.context().clone();
+        context.provider = Some(self.runtime.generate_content_scope.provider_id().clone());
+        error.with_context(context)
+    }
+
     /// List one page with caller-supplied cancellation and deadline controls.
     pub async fn list_with_options(
         &self,
@@ -141,7 +150,8 @@ impl GeminiModels {
                 .models
                 .into_iter()
                 .map(ModelWire::into_native)
-                .collect::<Result<_, _>>()?,
+                .collect::<Result<_, _>>()
+                .map_err(|error| self.contextualize(error))?,
             next_page_token: page.next_page_token,
         })
     }
@@ -158,13 +168,15 @@ impl GeminiModels {
         model_id: &str,
         options: CallOptions,
     ) -> Result<GeminiModelInfo, Error> {
-        let id = callable_id(model_id)?;
+        let id = callable_id(model_id).map_err(|error| self.contextualize(error))?;
         let target = RequestTarget::new(MODELS_TARGET)
             .and_then(|target| target.with_opaque_path_segment(id.as_str()))
-            .map_err(request_error)?;
+            .map_err(request_error)
+            .map_err(|error| self.contextualize(error))?;
         self.execute::<ModelWire>(target, options)
             .await?
             .into_native()
+            .map_err(|error| self.contextualize(error))
     }
 
     async fn fetch_page(
@@ -172,7 +184,7 @@ impl GeminiModels {
         request: ModelListRequest,
         options: CallOptions,
     ) -> Result<PageWire, Error> {
-        let target = list_target(&request)?;
+        let target = list_target(&request).map_err(|error| self.contextualize(error))?;
         let mut page: PageWire = self.execute(target, options).await?;
         if let Some(token) = page
             .next_page_token
@@ -182,8 +194,10 @@ impl GeminiModels {
             let next = GeminiModelListRequest(request)
                 .with_page_token(token)
                 .map_err(|source| {
-                    Error::protocol_violation("Gemini returned an invalid model page token")
-                        .with_source(source)
+                    self.contextualize(
+                        Error::protocol_violation("Gemini returned an invalid model page token")
+                            .with_source(source),
+                    )
                 })?;
             page.next_page_token = next.0.cursor;
         }
@@ -196,45 +210,39 @@ impl GeminiModels {
         options: CallOptions,
     ) -> Result<T, Error> {
         if options.has_provider_options() {
-            return Err(Error::invalid_input(
+            return Err(self.contextualize(Error::invalid_input(
                 "Gemini Models does not accept model provider options",
-            ));
+            )));
         }
         let headers = RequestHeaders::new()
             .try_insert(ACCEPT, HeaderValue::from_static("application/json"))
-            .map_err(request_error)?;
+            .map_err(request_error)
+            .map_err(|error| self.contextualize(error))?;
         let plan = RequestPlan::new(Method::GET, target)
             .with_headers(headers)
             .with_replay_safety(ReplaySafety::SemanticallyIdempotent)
-            .map_err(request_error)?;
-        let contextualize = |error: Error| {
-            error.with_context(ErrorContext {
-                operation: None,
-                provider: Some(self.runtime.generate_content_scope.provider_id().clone()),
-                route: None,
-                model: None,
-            })
-        };
+            .map_err(request_error)
+            .map_err(|error| self.contextualize(error))?;
         let response = self
             .runtime
             .transport
             .execute(plan, options)
             .await
-            .map_err(contextualize)?;
+            .map_err(|error| self.contextualize(error))?;
         if !response.status().is_success() {
-            return Err(contextualize(response_error(
+            return Err(self.contextualize(response_error(
                 response,
                 "Gemini rejected the Models request",
             )));
         }
         // Serde also accepts positional arrays for structs. Only objects are valid resources.
         if !response.body().trim_ascii_start().starts_with(b"{") {
-            return Err(contextualize(Error::protocol_violation(
+            return Err(self.contextualize(Error::protocol_violation(
                 "Gemini Models expected a JSON object",
             )));
         }
         serde_json::from_slice(response.body()).map_err(|source| {
-            contextualize(
+            self.contextualize(
                 Error::protocol_violation("Gemini returned malformed Models JSON")
                     .with_source(source),
             )
@@ -249,13 +257,17 @@ impl RemoteModelCatalog for GeminiProvider {
         request: ModelListRequest,
         options: CallOptions,
     ) -> Result<ModelListPage, Error> {
-        request.validate()?;
-        let page = self.models().fetch_page(request, options).await?;
+        let models_client = self.models();
+        request
+            .validate()
+            .map_err(|error| models_client.contextualize(error))?;
+        let page = models_client.fetch_page(request, options).await?;
         let models = page
             .models
             .into_iter()
             .map(ModelWire::into_remote)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, _>>()
+            .map_err(|error| models_client.contextualize(error))?;
         let result = ModelListPage::new(models);
         Ok(match page.next_page_token {
             Some(token) => result.with_next_cursor(token),
@@ -290,12 +302,76 @@ fn callable_id(name: &str) -> Result<ModelId, Error> {
     ModelId::new(id).map_err(Error::from)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct PageWire {
-    #[serde(default)]
     models: Vec<ModelWire>,
     next_page_token: Option<String>,
+}
+
+// Accept empty `{}` or objects carrying `models` / `nextPageToken`, while rejecting
+// HTTP 200 error envelopes (`{"error": ...}`) and unrelated foreign-dialect objects
+// (`{"data": [...]}`) so connection probes never report a false positive.
+impl<'de> Deserialize<'de> for PageWire {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PageVisitor;
+
+        impl<'de> Visitor<'de> for PageVisitor {
+            type Value = PageWire;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Gemini models list JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut models: Option<Vec<ModelWire>> = None;
+                let mut next_page_token: Option<Option<String>> = None;
+                let mut saw_error = false;
+                let mut saw_unknown = false;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "models" => {
+                            if models.is_some() {
+                                return Err(de::Error::duplicate_field("models"));
+                            }
+                            models = Some(map.next_value()?);
+                        }
+                        "nextPageToken" => {
+                            if next_page_token.is_some() {
+                                return Err(de::Error::duplicate_field("nextPageToken"));
+                            }
+                            next_page_token = Some(map.next_value()?);
+                        }
+                        "error" => {
+                            saw_error = true;
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                        _ => {
+                            saw_unknown = true;
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                if saw_error {
+                    return Err(de::Error::custom(
+                        "Gemini models list response contained an error envelope",
+                    ));
+                }
+                if models.is_none() && next_page_token.is_none() && saw_unknown {
+                    return Err(de::Error::custom(
+                        "JSON object does not match the Gemini models list schema",
+                    ));
+                }
+
+                Ok(PageWire {
+                    models: models.unwrap_or_default(),
+                    next_page_token: next_page_token.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PageVisitor)
+    }
 }
 
 #[derive(Deserialize)]

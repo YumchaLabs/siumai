@@ -787,6 +787,29 @@ fn native_support_claims() -> Result<Vec<VerifiedNativeSupportClaim>, GeminiConf
         )),
     ));
     claims.push(VerifiedNativeSupportClaim::new(
+        NativeSupportScope::surface(
+            provider.clone(),
+            platform.clone(),
+            NativeSurfaceKind::Resource,
+            NativeSurfaceId::new("models")?,
+        ),
+        VerifiedFidelity::Native,
+        ApiStability::Stable,
+        NativeVerificationEvidence::new(
+            OfficialSource::new("https://ai.google.dev/api/models")?,
+            VerificationDate::new(
+                Date::new(2026, 12, 16)
+                    .ok()
+                    .ok_or(GeminiConfigError::SupportVerificationDate)?,
+            ),
+        )
+        .with_upstream(UpstreamLifecycle::new(
+            Some(UpstreamMaturity::Stable),
+            Some(UpstreamSupportStatus::Active),
+            Some("v1beta".to_string()),
+        )),
+    ));
+    claims.push(VerifiedNativeSupportClaim::new(
         NativeSupportScope::protocol(
             provider,
             platform,

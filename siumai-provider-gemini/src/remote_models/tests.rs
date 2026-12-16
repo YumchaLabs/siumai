@@ -329,3 +329,60 @@ async fn list_retries_transient_failures_with_the_configured_budget() {
         .unwrap();
     assert_eq!(probe.observed_model_count, 0);
 }
+
+#[tokio::test]
+async fn http_200_error_and_foreign_dialect_objects_fail_as_protocol_violation() {
+    for body in [
+        json!({"error": {"message": "private-error"}}),
+        json!({"data": [{"id": "gpt-6.3-astra"}]}),
+        json!({"status": "ok"}),
+        json!({"models": [], "error": {"code": 500}}),
+    ] {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            "/v1beta/models?pageSize=1",
+            ResponseTemplate::new(200).set_body_json(body),
+        )
+        .await;
+        let error = probe_catalog_connection(
+            &builder(&server, "").build().unwrap(),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+        assert_eq!(
+            error.context().provider.as_ref().map(|p| p.as_str()),
+            Some("google")
+        );
+        assert!(!format!("{error} {error:?}").contains("private-error"));
+    }
+}
+
+#[test]
+fn official_support_manifest_declares_models_native_claim_and_custom_endpoint_omits_it() {
+    let official = GeminiProvider::builder(crate::GeminiCredential::api_key("test-key"))
+        .build()
+        .unwrap();
+    assert!(
+        official
+            .support_manifest()
+            .native_claims()
+            .iter()
+            .any(|claim| {
+                matches!(
+                    claim.scope().binding(),
+                    siumai_core::NativeSurfaceBinding::Surface(id) if id.as_str() == "models"
+                )
+            })
+    );
+    let custom = GeminiProvider::builder(crate::GeminiCredential::api_key("test-key"))
+        .with_endpoint(EndpointConfig::public_or_loopback("http://127.0.0.1:8080").unwrap())
+        .with_replay_domain(siumai_core::ReplayDomain::custom(
+            siumai_core::ReplayDomainId::new("custom").unwrap(),
+        ))
+        .build()
+        .unwrap();
+    assert!(custom.support_manifest().native_claims().is_empty());
+}

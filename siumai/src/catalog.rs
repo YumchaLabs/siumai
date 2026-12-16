@@ -51,10 +51,31 @@ impl CatalogCallOptions {
 
     fn resolve(self) -> Result<CallOptions, Error> {
         let options = self.options?;
+        if options.has_provider_options() {
+            return Err(Error::invalid_input(
+                "model catalog operations do not accept model provider options",
+            ));
+        }
         let options = options.resolve_deadline().map_err(Error::from)?;
-        crate::call::check_deadline(&options)?;
+        ensure_active(&options)?;
         Ok(options)
     }
+}
+
+fn ensure_active(options: &CallOptions) -> Result<(), Error> {
+    if options.cancellation().is_cancelled() {
+        return Err(Error::cancelled("remote model catalog call cancelled"));
+    }
+    crate::call::check_deadline(options)
+}
+
+fn attach_provider_context(provider_id: &siumai_core::ProviderId, error: Error) -> Error {
+    if error.context().provider.is_some() {
+        return error;
+    }
+    let mut context = error.context().clone();
+    context.provider = Some(provider_id.clone());
+    error.with_context(context)
 }
 
 macro_rules! impl_catalog_call_options {
@@ -137,11 +158,13 @@ where
     }
 }
 
-/// Start a non-billable connectivity and authentication probe against any [`RemoteModelCatalog`].
+/// Start a non-billable connectivity probe against any [`RemoteModelCatalog`].
 ///
 /// Requests a single-model catalog page (`limit = 1`) through the provider's configured
-/// transport, credentials, TLS/proxy settings, and endpoint policy. Never sends a billable
-/// generation call.
+/// transport, credentials, TLS/proxy settings, and endpoint policy. Single-page providers
+/// (such as OpenAI and OpenAI-compatible gateways) fetch the catalog endpoint and truncate
+/// locally; unauthenticated or public catalog endpoints prove endpoint reachability rather
+/// than inference credential validity. Never sends a billable generation call.
 pub fn probe_connection<'a, C>(catalog: &'a C) -> ProbeConnectionCall<'a, C>
 where
     C: RemoteModelCatalog + ?Sized,
@@ -196,6 +219,12 @@ where
     }
 
     /// Forward an advisory per-page limit (`1..=1000`) to paginated providers.
+    ///
+    /// Leave unset (`None`, the default) when collecting from single-page providers
+    /// (such as OpenAI and OpenAI-compatible gateways): single-page providers apply
+    /// `limit` locally without emitting a continuation cursor, so setting `page_size`
+    /// smaller than the catalog size causes full collection to fail closed with
+    /// [`siumai_core::ErrorKind::ResponseLimit`].
     pub fn page_size(mut self, page_size: u32) -> Self {
         self.limits = self.limits.with_page_size(page_size);
         self
@@ -203,7 +232,10 @@ where
 
     /// Execute the bounded multi-page model listing call.
     pub async fn send(self) -> Result<Vec<RemoteModelInfo>, Error> {
-        let options = self.options.resolve()?;
+        let options = self
+            .options
+            .resolve()
+            .map_err(|error| attach_provider_context(self.catalog.provider_id(), error))?;
         list_all_models(self.catalog, options, self.limits).await
     }
 }
@@ -267,9 +299,18 @@ where
 
     /// Execute this single-page model listing call.
     pub async fn send(self) -> Result<ModelListPage, Error> {
-        self.request.validate()?;
-        let options = self.options.resolve()?;
-        self.catalog.list_models_page(self.request, options).await
+        let with_provider =
+            |error: Error| attach_provider_context(self.catalog.provider_id(), error);
+        self.request.validate().map_err(with_provider)?;
+        let options = self.options.resolve().map_err(with_provider)?;
+        let page = self
+            .catalog
+            .list_models_page(self.request, options.clone())
+            .await
+            .map_err(with_provider)?;
+        ensure_active(&options).map_err(with_provider)?;
+        page.validate().map_err(with_provider)?;
+        Ok(page)
     }
 }
 
@@ -312,7 +353,10 @@ where
 {
     /// Execute this non-billable connectivity probe.
     pub async fn send(self) -> Result<ConnectionProbe, Error> {
-        let options = self.options.resolve()?;
+        let options = self
+            .options
+            .resolve()
+            .map_err(|error| attach_provider_context(self.catalog.provider_id(), error))?;
         probe_catalog_connection(self.catalog, options).await
     }
 }

@@ -100,10 +100,11 @@ async fn probe_requests_one_model_without_a_cursor() {
 }
 
 #[tokio::test]
-async fn missing_continuation_keeps_has_more_and_fails_closed() {
+async fn missing_or_invalid_continuation_fails_closed_as_protocol_violation() {
     for body in [
         json!({"data":[], "has_more":true}),
         json!({"data":[], "last_id":"", "has_more":true}),
+        json!({"data":[], "last_id":"\n", "has_more":true}),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -113,11 +114,15 @@ async fn missing_continuation_keeps_has_more_and_fails_closed() {
             .mount(&server)
             .await;
         let provider = provider(&server);
-        let page = provider
+        let page_err = provider
             .list_models_page(ModelListRequest::new(), CallOptions::default())
             .await
-            .unwrap();
-        assert!(page.has_more && page.next_cursor.is_none());
+            .unwrap_err();
+        assert_eq!(page_err.kind(), ErrorKind::ProtocolViolation);
+        assert_eq!(
+            page_err.context().provider.as_ref().map(|p| p.as_str()),
+            Some("anthropic")
+        );
         let error = list_all_models(
             &provider,
             CallOptions::default(),
@@ -125,7 +130,11 @@ async fn missing_continuation_keeps_has_more_and_fails_closed() {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+        assert_eq!(
+            error.context().provider.as_ref().map(|p| p.as_str()),
+            Some("anthropic")
+        );
         assert!(
             server
                 .received_requests()
