@@ -1,11 +1,12 @@
 //! Provider-native Anthropic resource APIs.
 //!
-//! These operations have lifecycles distinct from language generation and are
-//! intentionally not projected into provider-neutral model traits.
+//! These operations have lifecycles distinct from language generation.
+//! Model listing also backs [`siumai_core::RemoteModelCatalog`].
 
 mod common;
 mod files;
 mod message_batches;
+mod models;
 mod skills;
 mod tokens;
 
@@ -26,6 +27,9 @@ pub use message_batches::{
     AnthropicBatchResult, AnthropicBatchResultBody, AnthropicBatchResultStatus,
     AnthropicBatchResultsDecodeError, AnthropicBatchResultsDecoder, AnthropicBatchResultsStream,
     AnthropicBatchResultsStreamError, AnthropicMessageBatch, AnthropicMessageBatches,
+};
+pub use models::{
+    AnthropicModelInfo, AnthropicModelListPage, AnthropicModelListRequest, AnthropicModels,
 };
 pub use skills::{
     AnthropicSkill, AnthropicSkillDeleteResult, AnthropicSkillFile, AnthropicSkillList,
