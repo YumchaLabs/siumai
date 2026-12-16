@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- List and retrieve Gemini Developer API models through `GeminiProvider::models()` and
+  paginate the remote catalog through `RemoteModelCatalog`.
+
 ## [0.12.1](https://github.com/YumchaLabs/siumai/compare/siumai-provider-gemini-v0.12.0...siumai-provider-gemini-v0.12.1) - 2026-12-12
 
 ### Fixed
