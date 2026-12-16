@@ -1139,3 +1139,20 @@ async fn chat_stream_emits_one_terminal_and_preserves_known_zero_usage() {
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"], json!({"include_usage": true}));
 }
+
+#[tokio::test]
+async fn catalog_uses_the_primary_openai_endpoint_and_bearer_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer test-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"future"}]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let probe = siumai_core::probe_catalog_connection(&provider(&server), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(probe.provider_id.as_str(), "deepseek");
+    assert_eq!(probe.sample_model_id.unwrap().as_str(), "future");
+}

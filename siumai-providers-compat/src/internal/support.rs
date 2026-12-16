@@ -45,11 +45,8 @@ use siumai_core::ModelFamily;
     feature = "xai"
 ))]
 use siumai_core::SupportScope;
-#[cfg(any(feature = "groq", feature = "xai"))]
-use siumai_core::{
-    ApiModeId, GenericSupportClaim, ModelCatalog, ProfileId, ProtocolId, ProviderProfile,
-    ProviderScope, ReplayDomain,
-};
+#[cfg(any(feature = "groq", feature = "volcengine", feature = "xai"))]
+use siumai_core::{ApiModeId, ProtocolId, ProviderScope, ReplayDomain};
 #[cfg(any(
     feature = "alibaba",
     feature = "groq",
@@ -69,6 +66,8 @@ use siumai_core::{ApiStability, ProfileError, VerifiedFidelity};
 use siumai_core::{
     CatalogError, ModelLifecycle, ModelOperation, ModelProfile, VerificationEvidence,
 };
+#[cfg(any(feature = "groq", feature = "xai"))]
+use siumai_core::{GenericSupportClaim, ModelCatalog, ProfileId, ProviderProfile};
 use siumai_core::{InvalidId, PlatformId, ProviderId};
 #[cfg(any(
     feature = "alibaba",
@@ -80,7 +79,7 @@ use siumai_core::{
     NativeSupportScope, NativeSurfaceId, NativeSurfaceKind, NativeVerificationEvidence,
     OfficialSource, VerifiedNativeSupportClaim,
 };
-#[cfg(any(feature = "groq", feature = "xai"))]
+#[cfg(any(feature = "groq", feature = "volcengine", feature = "xai"))]
 use siumai_transport::{EndpointConfig, EndpointPolicy};
 
 #[cfg(any(
@@ -141,7 +140,7 @@ where
     )
 }
 
-#[cfg(any(feature = "groq", feature = "xai"))]
+#[cfg(any(feature = "groq", feature = "volcengine", feature = "xai"))]
 pub(crate) fn media_scope(
     identity: (&str, &str),
     endpoint: &EndpointConfig,

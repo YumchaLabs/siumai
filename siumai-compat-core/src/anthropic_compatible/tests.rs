@@ -618,6 +618,33 @@ async fn bearer_and_custom_auth_are_applied_inside_transport() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn catalog_uses_custom_auth_and_anthropic_error_classification() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("anthropic-version", API_VERSION))
+        .and(header("x-compatible-auth", "custom-canary"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"type": "authentication_error", "message": "private-canary"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = AnthropicCompatibleProvider::builder_with_auth(
+        local_profile(&server),
+        Arc::new(CustomAuth),
+    )
+    .build()
+    .unwrap();
+    let error = siumai_core::probe_catalog_connection(&provider, CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Authentication);
+    assert_eq!(error.status(), Some(401));
+    assert!(!format!("{error:?} {error}").contains("private-canary"));
+}
+
 struct CustomAuth;
 
 #[async_trait]

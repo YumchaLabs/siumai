@@ -124,6 +124,17 @@ impl Provider for MistralProvider {
     }
 }
 
+#[async_trait::async_trait]
+impl siumai_core::RemoteModelCatalog for MistralProvider {
+    async fn list_models_page(
+        &self,
+        request: siumai_core::ModelListRequest,
+        options: siumai_core::CallOptions,
+    ) -> Result<siumai_core::ModelListPage, siumai_core::Error> {
+        self.inner.list_models_page(request, options).await
+    }
+}
+
 impl LanguageModelProvider for MistralProvider {
     type Model = crate::OpenAiCompatibleLanguageModel;
 
