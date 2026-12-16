@@ -8,12 +8,8 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ### Added
 
-- add unified RemoteModelCatalog, connection probing, and native models() resources ([#43](https://github.com/YumchaLabs/siumai/pull/43))
-
-### Added
-
-- *(core/facade/providers)* **Unified remote model catalog and non-billable connection probing**:
-  - Added provider-neutral `RemoteModelCatalog` trait (`: Provider`), `ModelListRequest`, `ModelListPage`, `RemoteModelInfo`, `ModelListLimits`, `ConnectionProbe`, bounded `list_all_models`, non-billable `probe_catalog_connection`, `Provider for Arc<T>`, and `siumai_core::testing::MockModelCatalog` in `siumai-core`.
+- *(core/facade/providers)* **Unified remote model catalog and non-billable connection probing** ([#43](https://github.com/YumchaLabs/siumai/pull/43)):
+  - Added provider-neutral `RemoteModelCatalog` trait (`: Provider`), `ModelListRequest`, `ModelListPage` (with `validate()`), `RemoteModelInfo`, `ModelListLimits`, `ConnectionProbe`, bounded `list_all_models`, non-billable `probe_catalog_connection`, `Arc<dyn RemoteModelCatalog>` forwarding, and `siumai_core::testing::MockModelCatalog` in `siumai-core`.
   - Added fluent `IntoFuture` facade helpers `siumai::list_models(&catalog)`, `siumai::list_models_page(&catalog)`, and `siumai::probe_connection(&catalog)` alongside `Siumai<P>::catalog()` / `Siumai<P>::into_catalog()` (`Arc<dyn RemoteModelCatalog>`) and `Provider` / `RemoteModelCatalog` forwarding on `Siumai<P>`.
   - Implemented `RemoteModelCatalog` and provider-native `models()` resources across OpenAI (`GET /v1/models` + `OpenAiModels::{list, retrieve}`), Anthropic (`GET /v1/models` with `limit`/`after_id`/`before_id` + `AnthropicModels::{list, retrieve}`), Google Gemini (`GET /v1beta/models` with `pageSize`/`pageToken` and `"models/"` prefix normalization + `GeminiModels::{list, get}`), and Cohere (`GET /v1/models` with `page_size`/`page_token` + `CohereModels::list` sharing the configured transport).
   - Implemented `RemoteModelCatalog` across `OpenAiCompatibleProvider` (standard `{"data": [...]}` envelopes and bare JSON arrays with bounded decoding), `AnthropicCompatibleProvider` (versioned `GET /v1/models` with `after_id` pagination), all 11 preset providers (`Ollama`, `OpenRouter`, `Together`, `Fireworks`, `Perplexity`, `Cerebras`, `DeepInfra`, `SiliconFlow`, `Nvidia`, `LmStudio`, `Vllm`), and all 9 dedicated compatible vendors (`AzureOpenAi` on resource `/openai/v1` with fail-closed `Unsupported` on legacy deployment endpoints, `Mistral`, `DeepSeek`, `Groq`, `xAI`, `Alibaba`, `Moonshot`, `Volcengine`, `MiniMax`).

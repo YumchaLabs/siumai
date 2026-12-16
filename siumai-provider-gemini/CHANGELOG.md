@@ -11,12 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- add unified RemoteModelCatalog, connection probing, and native models() resources ([#43](https://github.com/YumchaLabs/siumai/pull/43))
-
-### Added
-
 - List and retrieve Gemini Developer API models through `GeminiProvider::models()` and
-  paginate the remote catalog through `RemoteModelCatalog`.
+  paginate the remote catalog through `RemoteModelCatalog` ([#43](https://github.com/YumchaLabs/siumai/pull/43)).
 
 ## [0.12.1](https://github.com/YumchaLabs/siumai/compare/siumai-provider-gemini-v0.12.0...siumai-provider-gemini-v0.12.1) - 2026-12-12
 
