@@ -9,8 +9,9 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use siumai_core::{
-    EmbeddingModelProvider, ImageEditModelProvider, ImageModelProvider, LanguageModelProvider,
-    ModelId, ModelLookupError, Provider, RerankModelProvider, SpeechModelProvider,
+    CallOptions, EmbeddingModelProvider, Error, ImageEditModelProvider, ImageModelProvider,
+    LanguageModelProvider, ModelId, ModelListPage, ModelListRequest, ModelLookupError, Provider,
+    ProviderId, RemoteModelCatalog, RerankModelProvider, SpeechModelProvider,
     TranscriptionModelProvider, VideoModelProvider,
 };
 
@@ -154,6 +155,44 @@ where
     /// Bind a video model produced by this configured provider.
     pub fn video(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
         self.provider.video_model(ModelId::new(model)?)
+    }
+}
+
+impl<P> Provider for Siumai<P>
+where
+    P: Provider,
+{
+    fn provider_id(&self) -> &ProviderId {
+        self.provider.provider_id()
+    }
+}
+
+#[async_trait::async_trait]
+impl<P> RemoteModelCatalog for Siumai<P>
+where
+    P: RemoteModelCatalog,
+{
+    async fn list_models_page(
+        &self,
+        request: ModelListRequest,
+        options: CallOptions,
+    ) -> Result<ModelListPage, Error> {
+        self.provider.list_models_page(request, options).await
+    }
+}
+
+impl<P> Siumai<P>
+where
+    P: RemoteModelCatalog + 'static,
+{
+    /// Return a shared type-erased remote model catalog handle for this configured provider.
+    pub fn catalog(&self) -> Arc<dyn RemoteModelCatalog> {
+        self.provider.clone()
+    }
+
+    /// Consume this hub and return its shared type-erased remote model catalog handle.
+    pub fn into_catalog(self) -> Arc<dyn RemoteModelCatalog> {
+        self.provider
     }
 }
 
