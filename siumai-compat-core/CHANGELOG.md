@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2](https://github.com/YumchaLabs/siumai/compare/siumai-compat-core-v0.12.1...siumai-compat-core-v0.12.2) - 2026-12-16
+
+### Added
+
+- add unified RemoteModelCatalog, connection probing, and native models() resources ([#43](https://github.com/YumchaLabs/siumai/pull/43))
+
 ## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-compat-core-v0.0.1-alpha.0...siumai-compat-core-v0.12.0) - 2026-12-10
 
 ### Fixed

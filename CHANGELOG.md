@@ -4,6 +4,12 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.2](https://github.com/YumchaLabs/siumai/compare/v0.12.1...v0.12.2) - 2026-12-16
+
+### Added
+
+- add unified RemoteModelCatalog, connection probing, and native models() resources ([#43](https://github.com/YumchaLabs/siumai/pull/43))
+
 ### Added
 
 - *(core/facade/providers)* **Unified remote model catalog and non-billable connection probing**:
