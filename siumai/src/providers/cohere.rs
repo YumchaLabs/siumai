@@ -12,10 +12,10 @@ crate::selectors::vendor_selectors! {
 
 pub use siumai_provider_cohere::{
     CohereConfigError, CohereEmbeddingInput, CohereEmbeddingModel, CohereEmbeddingPart,
-    CohereEmbeddingResponse, CohereEmbeddingVectors, CohereLanguageModel, CohereProfile,
-    CohereProfileError, CohereProvider, CohereProviderBuilder, CohereRerankModel,
-    CohereTranscriptionModel, CohereTranscriptionOptions, CohereTranscriptionRequest,
-    CohereTranscriptions,
+    CohereEmbeddingResponse, CohereEmbeddingVectors, CohereLanguageModel, CohereModelInfo,
+    CohereModelListPage, CohereModels, CohereProfile, CohereProfileError, CohereProvider,
+    CohereProviderBuilder, CohereRerankModel, CohereTranscriptionModel, CohereTranscriptionOptions,
+    CohereTranscriptionRequest, CohereTranscriptions,
 };
 
 pub mod models {

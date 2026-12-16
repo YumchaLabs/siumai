@@ -32,10 +32,28 @@ All eight families expose owned `IntoFuture` builders that support direct `.awai
 `.ollama().build()?`, `.configure(...)`), now upgraded with zero wrapper overhead:
 
 - `Siumai<P>` implements `Deref<Target = P>`, so native resources (`hub.files()`, `hub.batches()`,
-  `hub.registration()`) are directly callable alongside `.provider()`.
+  `hub.models()`, `hub.registration()`) are directly callable alongside `.provider()`.
 - Family methods (`hub.language(...)`, `hub.embedding(...)`, `hub.image(...)`, `hub.image_edit(...)`,
   `hub.speech(...)`, `hub.transcription(...)`, `hub.rerank(...)`, `hub.video(...)`) return the
   concrete `P::Model` directly (the 6 `*Client<P, M>` forwarding wrappers were removed in `0.12.0`).
+
+### Explicit remote model catalog & non-billable connection probing
+
+Provider construction and `Registry` lookup stay strictly local and network-free. When an
+application explicitly wants to test credentials/connectivity or populate a remote model picker
+across heterogeneous providers without dropping down to raw HTTP clients, use `RemoteModelCatalog`:
+
+- **`Siumai<P>::catalog()` / `Siumai<P>::into_catalog()`** erases any catalog-capable hub to
+  `Arc<dyn RemoteModelCatalog>`.
+- **`siumai::probe_connection(&catalog)`** executes a non-billable `limit = 1` catalog page check
+  through the provider's configured transport, auth headers, version headers, proxy/TLS settings,
+  timeouts, and retry controls (`ConnectionProbe` with `provider_id`, `sample_model_id`, `has_more`,
+  and `latency`).
+- **`siumai::list_models(&catalog)`** collects pages with fail-closed page/item/cycle bounds
+  (`ModelListLimits`), while **`siumai::list_models_page(&catalog)`** exposes explicit cursor pages.
+- Native `provider.models()` resources on OpenAI (`OpenAiModels`), Anthropic (`AnthropicModels`),
+  Google Gemini (`GeminiModels`), and Cohere (`CohereModels`) preserve full provider-native fields
+  and single-model retrieval where the upstream API supports it.
 
 `Registry` resolves `impl TryIntoModelReference` (accepting `ModelReference`, `&ModelReference`,
 `&str`, and `String`) across all 8 families synchronously while stamping canonical route identity.

@@ -118,6 +118,10 @@ pub mod resources {
         };
     }
 
+    pub mod models {
+        pub use siumai_provider_openai::{OpenAiModelObject, OpenAiModels};
+    }
+
     pub mod vector_stores {
         pub use siumai_provider_openai::{
             OpenAiChunkingStrategy, OpenAiStaticChunkingSettings, OpenAiVectorStore,

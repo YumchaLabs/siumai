@@ -3189,3 +3189,350 @@ async fn registry_wrapped_fallback_with_foreign_route_is_rejected_by_server_gate
     assert_eq!(prim_handle.call_count(), 0);
     assert_eq!(sec_handle.call_count(), 0);
 }
+
+#[cfg(all(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "google",
+    feature = "cohere",
+    feature = "openai-compatible",
+    feature = "anthropic-compatible",
+    feature = "ollama",
+))]
+#[tokio::test]
+async fn polymorphic_remote_model_catalog_and_connection_probe_across_providers() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use siumai::anthropic::resources::{AnthropicModelListRequest, AnthropicModels};
+    use siumai::cohere::CohereModels;
+    use siumai::core::{PlatformId, ProfileId, ProviderId, ReplayDomain, ReplayDomainId};
+    use siumai::google::{GeminiModelListRequest, GeminiModels};
+    use siumai::openai::resources::models::{OpenAiModelObject, OpenAiModels};
+    use siumai::providers::anthropic_compatible::{
+        AnthropicCompatibleCredential, AnthropicCompatibleProfile, AnthropicCompatibleProvider,
+    };
+    use siumai::transport::EndpointConfig;
+    use siumai::{RemoteModelCatalog, Siumai, list_models, list_models_page, probe_connection};
+    use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let openai_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer sk-openai-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [
+                { "id": "gpt-6.3-astra", "object": "model", "created": 1765411200, "owned_by": "openai" },
+                { "id": "gpt-6.2-sol", "object": "model", "created": 1765000000, "owned_by": "openai" }
+            ]
+        })))
+        .mount(&openai_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models/gpt-6.3-astra"))
+        .and(header("authorization", "Bearer sk-openai-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gpt-6.3-astra",
+            "object": "model",
+            "created": 1765411200,
+            "owned_by": "openai"
+        })))
+        .mount(&openai_server)
+        .await;
+
+    let anthropic_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "sk-ant-test"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .and(query_param("limit", "1"))
+        .and(query_param_is_missing("after_id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "claude-sonnet-4-6",
+                    "display_name": "Claude Sonnet 4.6",
+                    "created_at": "2026-02-17T00:00:00Z",
+                    "type": "model"
+                }
+            ],
+            "first_id": "claude-sonnet-4-6",
+            "last_id": "claude-sonnet-4-6",
+            "has_more": true
+        })))
+        .mount(&anthropic_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "sk-ant-test"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .and(query_param_is_missing("limit"))
+        .and(query_param_is_missing("after_id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "claude-sonnet-4-6",
+                    "display_name": "Claude Sonnet 4.6",
+                    "created_at": "2026-02-17T00:00:00Z",
+                    "type": "model"
+                }
+            ],
+            "first_id": "claude-sonnet-4-6",
+            "last_id": "claude-sonnet-4-6",
+            "has_more": true
+        })))
+        .mount(&anthropic_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "sk-ant-test"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .and(query_param("after_id", "claude-sonnet-4-6"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "claude-opus-4-6",
+                    "display_name": "Claude Opus 4.6",
+                    "created_at": "2026-02-05T00:00:00Z",
+                    "type": "model"
+                }
+            ],
+            "first_id": "claude-opus-4-6",
+            "last_id": "claude-opus-4-6",
+            "has_more": false
+        })))
+        .mount(&anthropic_server)
+        .await;
+
+    let gemini_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .and(header("x-goog-api-key", "gk-test"))
+        .and(query_param("pageSize", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                {
+                    "name": "models/gemini-3.8-flash",
+                    "displayName": "Gemini 3.8 Flash",
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ],
+            "nextPageToken": "g-page-2"
+        })))
+        .mount(&gemini_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .and(header("x-goog-api-key", "gk-test"))
+        .and(query_param_is_missing("pageSize"))
+        .and(query_param_is_missing("pageToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                {
+                    "name": "models/gemini-3.8-flash",
+                    "displayName": "Gemini 3.8 Flash",
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ],
+            "nextPageToken": "g-page-2"
+        })))
+        .mount(&gemini_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .and(header("x-goog-api-key", "gk-test"))
+        .and(query_param("pageToken", "g-page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                {
+                    "name": "models/gemini-4-argon",
+                    "displayName": "Gemini 4 Argon"
+                }
+            ]
+        })))
+        .mount(&gemini_server)
+        .await;
+
+    let cohere_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer ck-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                { "name": "command-a-03-2025", "endpoints": ["chat"], "context_length": 256000 }
+            ]
+        })))
+        .mount(&cohere_server)
+        .await;
+
+    let compat_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": "llama-4-scout", "owned_by": "meta" }
+        ])))
+        .mount(&compat_server)
+        .await;
+
+    let ant_compat_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "relay-ant-key"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": "relay-claude", "display_name": "Relay Claude" }]
+        })))
+        .mount(&ant_compat_server)
+        .await;
+
+    let ollama_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [{ "id": "qwen3:32b", "owned_by": "library" }]
+        })))
+        .mount(&ollama_server)
+        .await;
+
+    let test_domain = || ReplayDomain::custom(ReplayDomainId::new("test-catalog").unwrap());
+
+    let openai_hub = Siumai::builder()
+        .openai("sk-openai-test")
+        .configure(|b| {
+            b.with_endpoint(
+                EndpointConfig::public_or_loopback(format!("{}/v1", openai_server.uri())).unwrap(),
+            )
+            .with_replay_domain(test_domain())
+        })
+        .build()
+        .unwrap();
+    let openai_models: OpenAiModels = openai_hub.provider().models();
+    let retrieved: OpenAiModelObject = openai_models.retrieve("gpt-6.3-astra").await.unwrap();
+    assert_eq!(retrieved.id, "gpt-6.3-astra");
+
+    let anthropic_hub = Siumai::builder()
+        .anthropic("sk-ant-test")
+        .configure(|b| {
+            b.with_endpoint(
+                EndpointConfig::public_or_loopback(format!("{}/v1", anthropic_server.uri()))
+                    .unwrap(),
+            )
+            .with_replay_domain(test_domain())
+        })
+        .build()
+        .unwrap();
+    let anthropic_models: AnthropicModels = anthropic_hub.provider().models();
+    let ant_page = anthropic_models
+        .list(AnthropicModelListRequest::new().with_limit(1))
+        .await
+        .unwrap();
+    assert_eq!(ant_page.data.len(), 1);
+    assert!(ant_page.has_more);
+
+    let gemini_hub = Siumai::builder()
+        .google("gk-test")
+        .configure(|b| {
+            b.with_endpoint(EndpointConfig::public_or_loopback(gemini_server.uri()).unwrap())
+                .with_replay_domain(test_domain())
+        })
+        .build()
+        .unwrap();
+    let gemini_models: GeminiModels = gemini_hub.provider().models();
+    let gem_page = gemini_models
+        .list(GeminiModelListRequest::new().with_page_size(1).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(gem_page.models[0].model_id.as_str(), "gemini-3.8-flash");
+
+    let cohere_hub = Siumai::builder()
+        .cohere("ck-test")
+        .configure(|b| {
+            b.with_endpoint(
+                EndpointConfig::public_or_loopback(format!("{}/v2", cohere_server.uri())).unwrap(),
+            )
+        })
+        .build()
+        .unwrap();
+    let _cohere_models: CohereModels = cohere_hub.provider().models();
+
+    let compat_hub = Siumai::builder()
+        .openai_compatible("gateway", format!("{}/v1", compat_server.uri()))
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let ant_compat_profile = AnthropicCompatibleProfile::local_explicit(
+        ProfileId::new("relay").unwrap(),
+        ProviderId::new("anthropic-relay").unwrap(),
+        PlatformId::new("relay").unwrap(),
+        format!("{}/v1", ant_compat_server.uri()),
+        ReplayDomainId::new("relay").unwrap(),
+        "2023-06-01",
+    )
+    .unwrap();
+    let ant_compat_hub = Siumai::from_provider(
+        AnthropicCompatibleProvider::builder(
+            ant_compat_profile,
+            AnthropicCompatibleCredential::api_key("relay-ant-key"),
+        )
+        .build()
+        .unwrap(),
+    );
+
+    let ollama_hub = Siumai::builder()
+        .ollama()
+        .configure(|b| b.with_base_url(format!("{}/v1", ollama_server.uri())))
+        .build()
+        .unwrap();
+
+    // Polymorphic dispatch across 7 distinct providers through one trait object type:
+    let catalogs: Vec<(Arc<dyn RemoteModelCatalog>, Vec<&str>)> = vec![
+        (
+            openai_hub.into_catalog(),
+            vec!["gpt-6.3-astra", "gpt-6.2-sol"],
+        ),
+        (
+            anthropic_hub.into_catalog(),
+            vec!["claude-sonnet-4-6", "claude-opus-4-6"],
+        ),
+        (
+            gemini_hub.into_catalog(),
+            vec!["gemini-3.8-flash", "gemini-4-argon"],
+        ),
+        (cohere_hub.into_catalog(), vec!["command-a-03-2025"]),
+        (compat_hub.into_catalog(), vec!["llama-4-scout"]),
+        (ant_compat_hub.into_catalog(), vec!["relay-claude"]),
+        (ollama_hub.into_catalog(), vec!["qwen3:32b"]),
+    ];
+
+    for (catalog, expected_ids) in catalogs {
+        let probe = probe_connection(&catalog)
+            .timeout(Duration::from_secs(5))
+            .without_retry()
+            .await
+            .expect("non-billable probe succeeds");
+        assert_eq!(
+            probe.sample_model_id.as_ref().map(|id| id.as_str()),
+            Some(expected_ids[0])
+        );
+
+        let page = list_models_page(&catalog)
+            .limit(1)
+            .timeout(Duration::from_secs(5))
+            .await
+            .expect("single-page list succeeds");
+        assert_eq!(page.models.len(), 1);
+        assert_eq!(page.models[0].id.as_str(), expected_ids[0]);
+
+        let all = list_models(&catalog)
+            .timeout(Duration::from_secs(5))
+            .await
+            .expect("bounded full catalog list succeeds");
+        let actual_ids: Vec<&str> = all.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(actual_ids, expected_ids);
+    }
+}
