@@ -234,6 +234,8 @@ impl GroqProvider {
     }
 }
 
+crate::internal::compat_delegate::delegate_model_catalog!(GroqProvider, |p| &p.language);
+
 impl Provider for GroqProvider {
     fn provider_id(&self) -> &siumai_core::ProviderId {
         self.support_manifest.provider_id()

@@ -102,6 +102,8 @@ impl MoonshotProvider {
     }
 }
 
+crate::internal::compat_delegate::delegate_model_catalog!(MoonshotProvider, |p| &p.language);
+
 impl Provider for MoonshotProvider {
     fn provider_id(&self) -> &siumai_core::ProviderId {
         self.support_manifest.provider_id()

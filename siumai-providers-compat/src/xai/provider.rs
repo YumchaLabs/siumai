@@ -199,6 +199,8 @@ impl XaiProvider {
     }
 }
 
+crate::internal::compat_delegate::delegate_model_catalog!(XaiProvider, |p| &p.language);
+
 impl Provider for XaiProvider {
     fn provider_id(&self) -> &siumai_core::ProviderId {
         self.support_manifest.provider_id()

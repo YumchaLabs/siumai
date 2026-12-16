@@ -13,6 +13,7 @@ mod multimodal_embedding;
 mod options;
 mod profile;
 mod provider;
+mod remote_models;
 mod speech;
 mod veo;
 
@@ -75,6 +76,9 @@ pub use options::{
 };
 pub use profile::{GeminiProfile, GeminiProfileError};
 pub use provider::{GeminiConfigError, GeminiCredential, GeminiProvider, GeminiProviderBuilder};
+pub use remote_models::{
+    GeminiModelInfo, GeminiModelListPage, GeminiModelListRequest, GeminiModels,
+};
 pub use siumai_protocol_gemini::generate_content::DecodedGenerateContent as GeminiDecodedGenerateContent;
 pub use siumai_protocol_gemini::interactions::{
     DecodedInteraction as GeminiDecodedInteraction, ImageBackground as GeminiImageBackground,

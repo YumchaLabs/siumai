@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use siumai_core::{
-    InvalidId, LanguageModelProvider, Model, ModelId, ModelLookupError, ProfileError, Provider,
-    ProviderInstanceId, ProviderOptionError, ProviderOptionSelection, ProviderOptions,
-    ProviderRegistration, ProviderScope,
+    CallOptions, Error, InvalidId, LanguageModelProvider, Model, ModelId, ModelListPage,
+    ModelListRequest, ModelLookupError, ProfileError, Provider, ProviderInstanceId,
+    ProviderOptionError, ProviderOptionSelection, ProviderOptions, ProviderRegistration,
+    ProviderScope, RemoteModelCatalog,
 };
 use siumai_protocol_openai::chat_completions::{
     CHAT_COMPLETIONS_TARGET, is_protected_option_field as is_chat_protected_field,
@@ -15,10 +16,11 @@ use siumai_protocol_openai::responses::is_protected_option_field as is_responses
 use siumai_transport::experimental::provider_author::ProviderTransportSourceError;
 use siumai_transport::{
     AuthApplier, EndpointConfig, EndpointError, ProviderHttpTransportSettings, ProviderTransport,
-    ReplaySafety, RequestBuildError, RequestTarget, TransportConfigError,
+    ReplaySafety, RequestBuildError, RequestHeaders, RequestTarget, TransportConfigError,
 };
 use thiserror::Error;
 
+use crate::catalog::{Models, decode, fetch_page};
 use crate::configured::{TransportSource, language_registration};
 use crate::openai_compatible::instance_profile;
 
@@ -197,6 +199,55 @@ impl OpenAiCompatibleProvider {
 impl Provider for OpenAiCompatibleProvider {
     fn provider_id(&self) -> &siumai_core::ProviderId {
         self.runtime.provider_id()
+    }
+}
+
+/// Fetch `GET models` relative to the configured base. Limits are local and
+/// truncation never invents a cursor. Leave the page size unset for collection.
+#[async_trait::async_trait]
+impl RemoteModelCatalog for OpenAiCompatibleProvider {
+    async fn list_models_page(
+        &self,
+        request: ModelListRequest,
+        options: CallOptions,
+    ) -> Result<ModelListPage, Error> {
+        request.validate()?;
+        if request.cursor.is_some() {
+            return Err(Error::unsupported(
+                "OpenAI-compatible model listing does not support cursor pagination",
+            ));
+        }
+        fetch_page(
+            self.provider_id(),
+            self.transport(),
+            "models",
+            RequestHeaders::new(),
+            options,
+            crate::http::openai::response_error,
+            |body| {
+                #[derive(serde::Deserialize)]
+                struct Envelope {
+                    data: Models,
+                    #[serde(default)]
+                    has_more: bool,
+                }
+                // Avoid buffering an untagged enum before applying the model count bound.
+                let (models, server_has_more) = match body.trim_ascii_start().first() {
+                    Some(b'[') => (decode::<Models>(body)?, false),
+                    Some(b'{') => {
+                        let envelope = decode::<Envelope>(body)?;
+                        (envelope.data, envelope.has_more)
+                    }
+                    _ => {
+                        return Err(Error::protocol_violation(
+                            "expected a model array or envelope",
+                        ));
+                    }
+                };
+                models.into_page(request.limit, server_has_more)
+            },
+        )
+        .await
     }
 }
 

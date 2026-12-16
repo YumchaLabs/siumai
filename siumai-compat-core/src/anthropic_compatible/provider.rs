@@ -2,8 +2,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use siumai_core::{
-    CallOptions, InvalidId, LanguageModelProvider, Model, ModelId, ModelLookupError, Provider,
-    ProviderInstanceId, ProviderOptionError, ProviderRegistration, ProviderScope,
+    CallOptions, Error, InvalidId, LanguageModelProvider, Model, ModelId, ModelListPage,
+    ModelListRequest, ModelLookupError, Provider, ProviderInstanceId, ProviderOptionError,
+    ProviderRegistration, ProviderScope, RemoteModelCatalog,
 };
 use siumai_transport::experimental::provider_author::ProviderTransportSourceError;
 use siumai_transport::{
@@ -16,6 +17,7 @@ use crate::anthropic_compatible::auth::{AnthropicCompatibleCredential, Credentia
 use crate::anthropic_compatible::model::AnthropicCompatibleLanguageModel;
 use crate::anthropic_compatible::options::{MessagesCallOptions, MessagesOptionMerger};
 use crate::anthropic_compatible::profile::AnthropicCompatibleProfile;
+use crate::catalog::{Models, decode, fetch_page};
 use crate::configured::{TransportSource, language_registration};
 
 /// Long-lived, synchronously configured Anthropic Messages-compatible runtime.
@@ -94,6 +96,81 @@ impl Provider for AnthropicCompatibleProvider {
     fn provider_id(&self) -> &siumai_core::ProviderId {
         self.runtime.scope.provider_id()
     }
+}
+
+/// Fetch `GET models` with the configured API version and opaque `after_id` pagination.
+#[async_trait::async_trait]
+impl RemoteModelCatalog for AnthropicCompatibleProvider {
+    async fn list_models_page(
+        &self,
+        request: ModelListRequest,
+        options: CallOptions,
+    ) -> Result<ModelListPage, Error> {
+        request.validate()?;
+        let mut target = String::from("models");
+        if request.limit.is_some() || request.cursor.is_some() {
+            // Use the endpoint's URL encoder for opaque values. The transport
+            // merges the original base query when it joins the relative target.
+            let mut url = self.profile().endpoint().expose_base_url().clone();
+            let mut query = url.query_pairs_mut();
+            query.clear();
+            if let Some(limit) = request.limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(cursor) = &request.cursor {
+                query.append_pair("after_id", cursor);
+            }
+            target.push('?');
+            target.push_str(query.finish().query().unwrap_or_default());
+        }
+        fetch_page(
+            self.provider_id(),
+            &self.runtime.transport,
+            &target,
+            super::projection::version_headers(self.profile().api_version())?,
+            options,
+            |response, message| {
+                super::model::provider_status_error(
+                    crate::http::CapturedResponse::from_response(response),
+                    message,
+                )
+            },
+            decode_page,
+        )
+        .await
+    }
+}
+
+fn decode_page(body: &[u8]) -> Result<ModelListPage, Error> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        data: Models,
+        #[serde(default)]
+        has_more: bool,
+        last_id: Option<String>,
+    }
+    if body.trim_ascii_start().first() != Some(&b'{') {
+        return Err(Error::protocol_violation(
+            "expected an Anthropic model list envelope",
+        ));
+    }
+    let envelope: Envelope = decode(body)?;
+    let page = envelope.data.into_page(None, false)?;
+    if !envelope.has_more {
+        return Ok(page);
+    }
+    let cursor = envelope.last_id.ok_or_else(|| {
+        Error::protocol_violation("Anthropic model catalog omitted the continuation cursor")
+    })?;
+    ModelListRequest::new()
+        .with_cursor(&cursor)
+        .validate()
+        .map_err(|_| {
+            Error::protocol_violation(
+                "Anthropic model catalog returned an invalid continuation cursor",
+            )
+        })?;
+    Ok(page.with_next_cursor(cursor))
 }
 
 impl LanguageModelProvider for AnthropicCompatibleProvider {

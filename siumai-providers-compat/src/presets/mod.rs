@@ -91,6 +91,17 @@ macro_rules! preset_provider {
             }
         }
 
+        #[async_trait::async_trait]
+        impl siumai_core::RemoteModelCatalog for $provider {
+            async fn list_models_page(
+                &self,
+                request: siumai_core::ModelListRequest,
+                options: siumai_core::CallOptions,
+            ) -> Result<siumai_core::ModelListPage, siumai_core::Error> {
+                self.0.list_models_page(request, options).await
+            }
+        }
+
         impl siumai_core::LanguageModelProvider for $provider {
             type Model = crate::OpenAiCompatibleLanguageModel;
 

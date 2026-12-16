@@ -23,7 +23,6 @@ use super::models::transcription::{
 use super::options::transcription_options;
 use super::provider::CohereRuntime;
 
-const TRANSCRIPTION_TARGET: &str = "audio/transcriptions";
 const MAX_AUDIO_BYTES: usize = 25_000_000;
 const MAX_LANGUAGE_BYTES: usize = 64;
 const REQUEST_BUILD_ERROR: &str = "Cohere audio transcription request could not be encoded";
@@ -367,7 +366,13 @@ async fn execute_transcription(
     options: CallOptions,
 ) -> Result<TranscriptionResponse, Error> {
     let options = options.resolve_deadline().map_err(Error::from)?;
-    let plan = transcription_plan(request, request.validate()?, model, word_timestamps)?;
+    let plan = transcription_plan(
+        runtime.routes.transcriptions,
+        request,
+        request.validate()?,
+        model,
+        word_timestamps,
+    )?;
     let response = execute(&runtime.transport, plan, options, provider_status_error).await?;
     let decoded: TranscriptionWireResponse = decode_json(
         response.body(),
@@ -437,6 +442,7 @@ struct TranscriptionWordWire {
 }
 
 fn transcription_plan(
+    target: &str,
     request: &CohereTranscriptionRequest,
     file_name: &str,
     model: Option<&ModelId>,
@@ -481,7 +487,7 @@ fn transcription_plan(
             .map_err(request_build_error)?,
     );
     let headers = accept_headers("application/json").map_err(request_build_error)?;
-    post_multipart(TRANSCRIPTION_TARGET, headers, parts).map_err(request_build_error)
+    post_multipart(target, headers, parts).map_err(request_build_error)
 }
 
 fn audio_file_name(media_type: &str) -> Option<&'static str> {

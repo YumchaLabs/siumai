@@ -66,8 +66,13 @@ impl CohereLanguageModel {
             "application/json"
         })
         .map_err(request_build_error)?;
-        post_json("chat", headers, &body, self.runtime.replay_safety.clone())
-            .map_err(request_build_error)
+        post_json(
+            self.runtime.routes.chat,
+            headers,
+            &body,
+            self.runtime.replay_safety.clone(),
+        )
+        .map_err(request_build_error)
     }
 }
 

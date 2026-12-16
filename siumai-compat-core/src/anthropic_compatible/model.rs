@@ -398,13 +398,15 @@ fn request_build_error(source: siumai_transport::RequestBuildError) -> Error {
     .with_source(source)
 }
 
+const REJECTED: &str = "provider rejected the Anthropic Messages request";
+
 fn response_error(response: TransportResponse) -> Error {
-    provider_status_error(CapturedResponse::from_response(response))
+    provider_status_error(CapturedResponse::from_response(response), REJECTED)
 }
 
 async fn stream_response_error(response: TransportStreamResponse) -> Error {
     match CapturedResponse::from_stream(response).await {
-        Ok(response) => provider_status_error(response),
+        Ok(response) => provider_status_error(response, REJECTED),
         Err(error) => error,
     }
 }
@@ -423,7 +425,7 @@ struct ErrorBody {
     kind: Option<String>,
 }
 
-fn provider_status_error(response: CapturedResponse) -> Error {
+pub(super) fn provider_status_error(response: CapturedResponse, message: &'static str) -> Error {
     let envelope = serde_json::from_slice::<ErrorEnvelope>(response.body()).ok();
     let provider_type = envelope
         .as_ref()
@@ -447,11 +449,7 @@ fn provider_status_error(response: CapturedResponse) -> Error {
     {
         diagnostics = diagnostics.with_request_id(request_id);
     }
-    response.into_error(
-        kind,
-        "provider rejected the Anthropic Messages request",
-        diagnostics,
-    )
+    response.into_error(kind, message, diagnostics)
 }
 
 fn classify_http_error(status: StatusCode, provider_type: Option<&str>) -> ErrorKind {

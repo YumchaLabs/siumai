@@ -13,6 +13,7 @@
 #![deny(unsafe_code)]
 
 mod call;
+pub mod catalog;
 pub mod embedding;
 pub mod image;
 pub mod image_edit;
@@ -52,6 +53,10 @@ pub mod __private {
     pub use siumai_runtime::__private::{IntoToolResult, ToolReturn, schemars, serde, serde_json};
 }
 
+pub use self::catalog::{
+    ListModelsCall, ListModelsPageCall, ProbeConnectionCall, list_models, list_models_page,
+    probe_connection,
+};
 pub use self::embedding::{
     EmbedManyCall, EmbedResult, EmbedTextCall, EmbeddingModelSource, embed_many, embed_text,
 };
@@ -167,26 +172,29 @@ pub use siumai_core::testing;
 pub use siumai_core as core;
 pub use siumai_core::{
     AssistantHistoryOmission, AssistantHistoryOmissionKind, AssistantHistoryProjection,
-    CallOptions, CallOptionsError, Cancellation, Citation, ContentPart, EmbeddingLimits,
-    EmbeddingModel, EmbeddingModelProvider, EmbeddingRequest, EmbeddingResponse, Error, ErrorKind,
-    GenerationConfig, GenerationConfigError, ImageArtifact, ImageEditInput, ImageEditMask,
-    ImageEditModel, ImageEditModelProvider, ImageEditRequest, ImageLimits, ImageModel,
-    ImageModelProvider, ImageRequest, ImageResponse, ImageSize, InvalidId, InvalidToolCall,
-    InvalidToolInput, InvalidToolSpec, LanguageCompletionReason, LanguageIncompleteReason,
-    LanguageInput, LanguageModel, LanguageModelProvider, LanguageRequest, LanguageRequestError,
-    LanguageResponse, LanguageResponseError, LanguageStream, LanguageStreamEvent,
-    LanguageTermination, MaskSemantics, MediaData, MediaPart, Message, MessagePart, MessageRole,
-    MessageValidationError, Model, ModelDescriptor, ModelFamily, ModelId, ModelLookupError,
-    OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputBudget,
-    PartialLanguageOutputError, PartialLanguageOutputPart, PartialStructuredOutput, Provider,
-    ProviderId, ProviderOptionError, ProviderOptions, ProviderProvenanceError, ReasoningEffort,
+    CallOptions, CallOptionsError, Cancellation, Citation, ConnectionProbe, ContentPart,
+    DEFAULT_MODEL_LIST_MAX_CURSOR_BYTES, DEFAULT_MODEL_LIST_MAX_MODELS,
+    DEFAULT_MODEL_LIST_MAX_PAGES, EmbeddingLimits, EmbeddingModel, EmbeddingModelProvider,
+    EmbeddingRequest, EmbeddingResponse, Error, ErrorKind, GenerationConfig, GenerationConfigError,
+    ImageArtifact, ImageEditInput, ImageEditMask, ImageEditModel, ImageEditModelProvider,
+    ImageEditRequest, ImageLimits, ImageModel, ImageModelProvider, ImageRequest, ImageResponse,
+    ImageSize, InvalidId, InvalidToolCall, InvalidToolInput, InvalidToolSpec,
+    LanguageCompletionReason, LanguageIncompleteReason, LanguageInput, LanguageModel,
+    LanguageModelProvider, LanguageRequest, LanguageRequestError, LanguageResponse,
+    LanguageResponseError, LanguageStream, LanguageStreamEvent, LanguageTermination,
+    MAX_MODEL_LIST_PAGE_LIMIT, MaskSemantics, MediaData, MediaPart, Message, MessagePart,
+    MessageRole, MessageValidationError, Model, ModelDescriptor, ModelFamily, ModelId,
+    ModelListLimits, ModelListPage, ModelListRequest, ModelLookupError, OpaqueProviderItem,
+    PartialLanguageOutput, PartialLanguageOutputBudget, PartialLanguageOutputError,
+    PartialLanguageOutputPart, PartialStructuredOutput, Provider, ProviderId, ProviderOptionError,
+    ProviderOptions, ProviderProvenanceError, ReasoningEffort, RemoteModelCatalog, RemoteModelInfo,
     ReplayAudience, ReplayDomain, ReplayDomainId, RerankCandidate, RerankLimits, RerankModel,
     RerankModelProvider, RerankRequest, RerankResponse, RerankResult, ResponseDiagnostics,
     ResponseMetadata, RetryIntent, SpeechLimits, SpeechModel, SpeechModelProvider, SpeechRequest,
     SpeechResponse, StreamTerminal, StructuredOutputSpec, ToolCall, ToolCallParts, ToolChoice,
-    ToolInput, ToolOutcome, ToolResult, ToolSpec, TranscriptSegment, TranscriptionLimits,
-    TranscriptionModel, TranscriptionModelProvider, TranscriptionRequest, TranscriptionResponse,
-    TypedProviderOptions, Usage, UsageUpdate, UsageUpdateKind, UsageValue, VideoArtifact,
-    VideoJobId, VideoJobState, VideoJobStatus, VideoModel, VideoModelProvider, VideoPollOptions,
-    VideoRequest, Warning, WarningKind, cosine_similarity,
+    ToolInput, ToolOutcome, ToolResult, ToolSpec, ToolSpecParts, TranscriptSegment,
+    TranscriptionLimits, TranscriptionModel, TranscriptionModelProvider, TranscriptionRequest,
+    TranscriptionResponse, TypedProviderOptions, Usage, UsageUpdate, UsageUpdateKind, UsageValue,
+    VideoArtifact, VideoJobId, VideoJobState, VideoJobStatus, VideoModel, VideoModelProvider,
+    VideoPollOptions, VideoRequest, Warning, WarningKind, cosine_similarity,
 };

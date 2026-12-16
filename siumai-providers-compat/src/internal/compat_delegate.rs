@@ -1,4 +1,23 @@
-//! Trait forwarding for nominal branded language model handles.
+//! Trait forwarding for branded providers and language model handles.
+
+macro_rules! delegate_model_catalog {
+    ($provider:ty, |$this:ident| $delegate:expr) => {
+        #[async_trait::async_trait]
+        impl siumai_core::RemoteModelCatalog for $provider {
+            async fn list_models_page(
+                &self,
+                request: siumai_core::ModelListRequest,
+                options: siumai_core::CallOptions,
+            ) -> Result<siumai_core::ModelListPage, siumai_core::Error> {
+                let $this = self;
+                let engine: &crate::OpenAiCompatibleProvider = $delegate;
+                engine.list_models_page(request, options).await
+            }
+        }
+    };
+}
+
+pub(crate) use delegate_model_catalog;
 
 // Resolve the relative deadline at the branded call boundary, before invoking the engine.
 macro_rules! delegate_language_model {

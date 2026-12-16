@@ -578,3 +578,26 @@ async fn provider_errors_keep_remote_canaries_out_of_default_diagnostics() {
         Some("alibaba-request-42")
     );
 }
+
+#[tokio::test]
+async fn catalog_requires_the_compatible_language_endpoint() {
+    let server = MockServer::start().await;
+    let err =
+        siumai_core::probe_catalog_connection(&messages_provider(&server), CallOptions::default())
+            .await
+            .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+    assert!(server.received_requests().await.unwrap().is_empty());
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer test-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let probe = siumai_core::probe_catalog_connection(&provider(&server), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(probe.observed_model_count, 0);
+    assert_eq!(probe.provider_id.as_str(), "alibaba");
+}

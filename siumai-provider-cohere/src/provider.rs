@@ -23,6 +23,7 @@ use siumai_compat_core::env;
 use super::chat::CohereLanguageModel;
 use super::model::{CohereEmbeddingModel, CohereRerankModel};
 use super::profile::{CohereProfile, CohereProfileError, TRANSCRIPTION_SOURCE};
+use super::remote_models::CohereModels;
 use super::transcription::{CohereTranscriptionModel, CohereTranscriptions};
 
 const COHERE_ORIGIN: &str = "https://api.cohere.com";
@@ -106,6 +107,21 @@ impl CohereProvider {
         model: ModelId,
     ) -> Result<CohereTranscriptionModel, ModelLookupError> {
         Ok(CohereTranscriptionModel::new(self.runtime.clone(), model))
+    }
+
+    /// Access Cohere's v1 model catalog without performing I/O.
+    ///
+    /// ```no_run
+    /// # async fn example(provider: &siumai_provider_cohere::CohereProvider) -> Result<(), siumai_core::Error> {
+    /// use siumai_core::ModelListRequest;
+    /// let page = provider.models().list(ModelListRequest::new().with_limit(10)).await?;
+    /// for model in page.models {
+    ///     println!("{}", model.name);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn models(&self) -> CohereModels {
+        CohereModels::new(self.runtime.clone())
     }
 
     /// Access Cohere's model-less v2 audio transcription operation.
@@ -246,6 +262,10 @@ impl CohereProviderBuilder {
     }
 
     /// Replace the official endpoint with an explicitly validated endpoint.
+    ///
+    /// A trailing `/v2` becomes `/v1` for model listing. A base ending in `/v1`
+    /// already includes the catalog version. Other bases receive `/v1/models`.
+    /// Existing v2 operations always append their operation to the supplied base.
     pub fn with_endpoint(mut self, endpoint: EndpointConfig) -> Self {
         self.endpoint = Some(endpoint);
         self
@@ -280,7 +300,7 @@ impl CohereProviderBuilder {
             profile.scope().provider_id().clone(),
             [profile.provider_profile().clone()],
             if verified_endpoint {
-                vec![transcription_support_claim()?]
+                vec![transcription_support_claim()?, models_support_claim()?]
             } else {
                 Vec::new()
             },
@@ -294,6 +314,7 @@ impl CohereProviderBuilder {
             conflict_error: "Cohere credential conflicts with the transport contract",
         }
         .into_applier(self.api_key);
+        let (endpoint, routes) = CohereRoutes::for_endpoint(endpoint)?;
         let transport = ProviderTransport::builder(endpoint)
             .with_auth(auth)
             .with_http_transport_settings(self.http_transport_settings)
@@ -303,6 +324,7 @@ impl CohereProviderBuilder {
             language_scope: profile.language_scope(),
             transcription_scope: profile.transcription_scope(),
             instance_id: ProviderInstanceId::new(),
+            routes,
             transport,
             replay_safety: ReplaySafety::Never,
         });
@@ -332,8 +354,60 @@ pub(crate) struct CohereRuntime {
     pub(crate) language_scope: Arc<ProviderScope>,
     pub(crate) transcription_scope: Arc<ProviderScope>,
     pub(crate) instance_id: ProviderInstanceId,
+    pub(crate) routes: CohereRoutes,
     pub(crate) transport: ProviderTransport,
     pub(crate) replay_safety: ReplaySafety,
+}
+
+// Keep the common path prefix on one transport. Only a final /v2 selects the
+// sibling version layout. Unversioned custom bases retain their original paths.
+pub(crate) struct CohereRoutes {
+    pub(crate) chat: &'static str,
+    pub(crate) embed: &'static str,
+    pub(crate) rerank: &'static str,
+    pub(crate) transcriptions: &'static str,
+    pub(crate) models: &'static str,
+}
+
+impl CohereRoutes {
+    fn for_endpoint(endpoint: EndpointConfig) -> Result<(EndpointConfig, Self), EndpointError> {
+        let base = endpoint.expose_base_url();
+        let path = base.path();
+        if let Some(prefix) = path
+            .strip_suffix("/v2")
+            .or_else(|| path.strip_suffix("/v2/"))
+        {
+            let mut root = base.clone();
+            root.set_path(&format!("{prefix}/"));
+            let endpoint = EndpointConfig::new(root.as_str(), endpoint.policy())?;
+            Ok((
+                endpoint,
+                Self {
+                    chat: "v2/chat",
+                    embed: "v2/embed",
+                    rerank: "v2/rerank",
+                    transcriptions: "v2/audio/transcriptions",
+                    models: "v1/models",
+                },
+            ))
+        } else {
+            let models = if path.ends_with("/v1") || path.ends_with("/v1/") {
+                "models"
+            } else {
+                "v1/models"
+            };
+            Ok((
+                endpoint,
+                Self {
+                    chat: "chat",
+                    embed: "embed",
+                    rerank: "rerank",
+                    transcriptions: "audio/transcriptions",
+                    models,
+                },
+            ))
+        }
+    }
 }
 
 impl fmt::Debug for CohereRuntime {
@@ -378,6 +452,26 @@ pub enum CohereConfigError {
     SupportEvidence(#[from] siumai_core::ProfileError),
     #[error("invalid Cohere support verification date")]
     SupportVerificationDate,
+}
+
+fn models_support_claim() -> Result<VerifiedNativeSupportClaim, CohereConfigError> {
+    let verified_at = jiff::civil::Date::new(2026, 12, 16)
+        .ok()
+        .ok_or(CohereConfigError::SupportVerificationDate)?;
+    Ok(VerifiedNativeSupportClaim::new(
+        NativeSupportScope::surface(
+            siumai_core::ProviderId::new(super::profile::PROVIDER_ID)?,
+            siumai_core::PlatformId::new(super::profile::PLATFORM_ID)?,
+            NativeSurfaceKind::Resource,
+            NativeSurfaceId::new("models")?,
+        ),
+        VerifiedFidelity::Native,
+        ApiStability::Stable,
+        NativeVerificationEvidence::new(
+            OfficialSource::new("https://docs.cohere.com/v2/reference/list-models")?,
+            VerificationDate::new(verified_at),
+        ),
+    ))
 }
 
 fn transcription_support_claim() -> Result<VerifiedNativeSupportClaim, CohereConfigError> {

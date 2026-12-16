@@ -7,6 +7,8 @@
 #![deny(unsafe_code)]
 
 pub mod auth;
+#[cfg(any(feature = "openai-compatible", feature = "anthropic-compatible"))]
+mod catalog;
 pub mod configured;
 pub mod env;
 pub mod http;
