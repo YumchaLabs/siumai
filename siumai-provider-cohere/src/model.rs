@@ -29,8 +29,6 @@ use super::wire::{
     EmbeddingWireRequest, EmbeddingWireResponse, RerankWireRequest, RerankWireResponse,
 };
 
-const EMBEDDING_TARGET: &str = "embed";
-const RERANK_TARGET: &str = "rerank";
 const MAX_EMBEDDING_INPUTS: usize = 96;
 const MAX_EMBEDDING_PARTS_PER_INPUT: usize = 128;
 const MAX_EMBEDDING_IMAGE_BYTES: usize = 20_000_000;
@@ -173,7 +171,11 @@ impl CohereEmbeddingModel {
             truncate: settings.truncate,
             output_dimension,
         };
-        let plan = json_plan(EMBEDDING_TARGET, &wire, self.runtime.replay_safety.clone())?;
+        let plan = json_plan(
+            self.runtime.routes.embed,
+            &wire,
+            self.runtime.replay_safety.clone(),
+        )?;
         let response = execute(
             &self.runtime.transport,
             plan,
@@ -326,8 +328,12 @@ impl RerankModel for CohereRerankModel {
             max_tokens_per_doc: provider_options.max_tokens_per_doc,
             priority: provider_options.priority,
         };
-        let plan = json_plan(RERANK_TARGET, &wire, self.runtime.replay_safety.clone())
-            .map_err(with_context)?;
+        let plan = json_plan(
+            self.runtime.routes.rerank,
+            &wire,
+            self.runtime.replay_safety.clone(),
+        )
+        .map_err(with_context)?;
         let response = execute(
             &self.runtime.transport,
             plan,

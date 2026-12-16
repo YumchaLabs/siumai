@@ -37,6 +37,7 @@ use crate::options::{GeminiImageOptions, GeminiInteractionsOptions};
 use crate::profile::{
     FILES_SOURCE, GeminiProfile, GeminiProfileError, PLATFORM_ID, PROVIDER_ID, VEO_SOURCE,
 };
+use crate::remote_models::GeminiModels;
 use crate::speech::{GeminiSpeechModel, GeminiSpeechOptions};
 use crate::veo::{GeminiVeo, GeminiVideoModel, VeoApi};
 use siumai_core::{ModelDescriptor, ModelFamily, VideoModelProvider};
@@ -177,6 +178,22 @@ impl GeminiProvider {
     pub fn speech(&self, model: impl Into<String>) -> Result<GeminiSpeechModel, ModelLookupError> {
         let model = ModelId::new(model.into())?;
         Ok(self.create_speech_model(model))
+    }
+
+    /// Access the Gemini Developer API v1beta model catalog without performing I/O.
+    ///
+    /// ```no_run
+    /// # async fn example(provider: &siumai_provider_gemini::GeminiProvider) -> Result<(), siumai_core::Error> {
+    /// use siumai_provider_gemini::GeminiModelListRequest;
+    /// let page = provider.models().list(GeminiModelListRequest::new().with_page_size(10)?).await?;
+    /// if let Some(first) = page.models.first() {
+    ///     let details = provider.models().get(&first.name).await?;
+    ///     assert_eq!(details.model_id, first.model_id);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn models(&self) -> GeminiModels {
+        GeminiModels::new(self.runtime.clone())
     }
 
     /// Access stable-v1 File metadata lifecycle operations.
