@@ -36,10 +36,11 @@ use crate::{
     Error, ErrorKind, ImageArtifact, ImageLimits, ImageModel, ImageRequest, ImageResponse,
     LanguageCompletionReason, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream,
     LanguageStreamEvent, MediaData, MessageRole, Model, ModelDescriptor, ModelFamily, ModelId,
-    ProviderId, RerankLimits, RerankModel, RerankRequest, RerankResponse, RerankResult, RouteId,
-    SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse, StreamTerminal,
-    StructuredOutputSchemaRules, ToolCall, TranscriptionLimits, TranscriptionModel,
-    TranscriptionRequest, TranscriptionResponse, Usage,
+    ModelListPage, ModelListRequest, Provider, ProviderId, RemoteModelCatalog, RemoteModelInfo,
+    RerankLimits, RerankModel, RerankRequest, RerankResponse, RerankResult, RouteId, SpeechLimits,
+    SpeechModel, SpeechRequest, SpeechResponse, StreamTerminal, StructuredOutputSchemaRules,
+    ToolCall, TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse,
+    Usage,
 };
 
 const MAX_RECORDED_CALLS: usize = 1_024;
@@ -938,5 +939,108 @@ impl MockRerankModel {
             warnings: Vec::new(),
             provider: Default::default(),
         })
+    }
+}
+
+/// Deterministic, network-free remote model catalog for tests.
+///
+/// Cloning shares scripted pages and recorded request history.
+#[derive(Clone)]
+pub struct MockModelCatalog {
+    provider_id: Arc<ProviderId>,
+    script: Arc<Mutex<Script<ModelListRequest, Result<ModelListPage, Error>>>>,
+}
+
+impl Default for MockModelCatalog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockModelCatalog {
+    /// Construct an empty mock remote model catalog under provider `"mock"`.
+    pub fn new() -> Self {
+        Self {
+            provider_id: Arc::new(ProviderId::new("mock").expect("static mock provider ID")),
+            script: Arc::new(Mutex::new(Script::default())),
+        }
+    }
+
+    /// Override the mock provider ID.
+    pub fn with_provider_id(mut self, provider_id: ProviderId) -> Self {
+        self.provider_id = Arc::new(provider_id);
+        self
+    }
+
+    /// Queue one scripted model list page.
+    pub fn with_page(self, page: ModelListPage) -> Self {
+        lock(&self.script).turns.push_back(Ok(page));
+        self
+    }
+
+    /// Queue one single-page list of models from model IDs.
+    pub fn with_models(self, models: impl IntoIterator<Item = RemoteModelInfo>) -> Self {
+        self.with_page(ModelListPage::new(models.into_iter().collect()))
+    }
+
+    /// Queue one scripted error.
+    pub fn with_error(self, error: Error) -> Self {
+        lock(&self.script).turns.push_back(Err(error));
+        self
+    }
+
+    /// Return all recorded model list requests in call order.
+    pub fn recorded_requests(&self) -> Vec<ModelListRequest> {
+        lock(&self.script).recorded_calls().cloned().collect()
+    }
+
+    /// Return the total number of calls made against this catalog.
+    pub fn call_count(&self) -> usize {
+        lock(&self.script).call_count
+    }
+
+    /// Clear recorded requests and reset the call counter.
+    pub fn reset_recordings(&self) {
+        lock(&self.script).reset_recordings();
+    }
+}
+
+impl fmt::Debug for MockModelCatalog {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let script = lock(&self.script);
+        formatter
+            .debug_struct("MockModelCatalog")
+            .field("provider_id", &self.provider_id)
+            .field("queued_turns", &script.turns.len())
+            .field("call_count", &script.call_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Provider for MockModelCatalog {
+    fn provider_id(&self) -> &ProviderId {
+        self.provider_id.as_ref()
+    }
+}
+
+#[async_trait]
+impl RemoteModelCatalog for MockModelCatalog {
+    async fn list_models_page(
+        &self,
+        request: ModelListRequest,
+        options: CallOptions,
+    ) -> Result<ModelListPage, Error> {
+        request.validate()?;
+        let options = options.resolve_deadline().map_err(Error::from)?;
+        ensure_active(&options)?;
+        let mut script = lock(&self.script);
+        script.record(&request, || request.clone());
+        match script.turns.pop_front() {
+            Some(turn) => turn,
+            None => Err(Error::new(
+                ErrorKind::Provider,
+                "mock model catalog has no queued turn remaining",
+            )),
+        }
     }
 }

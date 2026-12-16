@@ -4,6 +4,7 @@
 #![deny(unsafe_code)]
 
 pub mod annotations;
+pub mod catalog;
 pub mod error;
 pub mod experimental;
 pub mod fallback;
@@ -26,6 +27,12 @@ pub use annotations::{
     ProviderAnnotation, ProviderAnnotationBudget, ProviderAnnotationError, ProviderAnnotationKind,
     ProviderAnnotationTarget, ProviderAnnotations, ToolAnnotationTarget, ToolAnnotations,
     TypedProviderAnnotation,
+};
+pub use catalog::{
+    ConnectionProbe, DEFAULT_MODEL_LIST_MAX_CURSOR_BYTES, DEFAULT_MODEL_LIST_MAX_MODELS,
+    DEFAULT_MODEL_LIST_MAX_PAGES, MAX_MODEL_LIST_PAGE_LIMIT, ModelListLimits, ModelListPage,
+    ModelListRequest, RemoteModelCatalog, RemoteModelInfo, list_all_models,
+    probe_catalog_connection,
 };
 pub use error::{
     DiagnosticTextError, Error, ErrorContext, ErrorDetail, ErrorKind, MAX_RETRY_AFTER_HINT,

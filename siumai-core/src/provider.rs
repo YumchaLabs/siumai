@@ -24,6 +24,15 @@ pub trait Provider: Send + Sync {
     fn provider_id(&self) -> &ProviderId;
 }
 
+impl<T> Provider for Arc<T>
+where
+    T: Provider + ?Sized,
+{
+    fn provider_id(&self) -> &ProviderId {
+        self.as_ref().provider_id()
+    }
+}
+
 /// A configured provider that constructs lightweight language model handles.
 pub trait LanguageModelProvider: Provider {
     type Model: LanguageModel;
