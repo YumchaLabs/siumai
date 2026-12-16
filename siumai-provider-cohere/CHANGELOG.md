@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2](https://github.com/YumchaLabs/siumai/compare/siumai-provider-cohere-v0.12.1...siumai-provider-cohere-v0.12.2) - 2026-12-16
+
 ### Added
 
 - List Cohere models through `CohereProvider::models()` and paginate the v1 catalog
-  through `RemoteModelCatalog` using the same transport as v2 operations.
+  through `RemoteModelCatalog` using the same transport as v2 operations ([#43](https://github.com/YumchaLabs/siumai/pull/43)).
 
 ## [0.12.0](https://github.com/YumchaLabs/siumai/compare/siumai-provider-cohere-v0.11.0-beta.12...siumai-provider-cohere-v0.12.0) - 2026-12-10
 
