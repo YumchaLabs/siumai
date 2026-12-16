@@ -269,6 +269,8 @@ impl MinimaxProvider {
     }
 }
 
+crate::internal::compat_delegate::delegate_model_catalog!(MinimaxProvider, |p| &p.openai);
+
 impl Provider for MinimaxProvider {
     fn provider_id(&self) -> &siumai_core::ProviderId {
         self.support_manifest.provider_id()

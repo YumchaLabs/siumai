@@ -8,6 +8,39 @@ both engines, all presets, and all bundled vendor integrations.
 siumai-providers-compat = { version = "0.12.0", features = ["ollama", "openrouter"] }
 ```
 
+## Remote model catalogs
+
+With the matching `siumai-core` dependency, use `RemoteModelCatalog::list_models_page`,
+`probe_catalog_connection`, or `list_all_models` to explicitly request `GET models` relative
+to the configured base URL. Construction and model lookup remain local. A probe tests the
+catalog route only. A gateway may serve inference while rejecting catalog requests.
+
+```rust,no_run
+use siumai_core::{CallOptions, ModelListLimits, list_all_models, probe_catalog_connection};
+use siumai_providers_compat::OllamaProvider;
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let provider = OllamaProvider::local()?;
+let probe = probe_catalog_connection(&provider, CallOptions::default()).await?;
+let models = list_all_models(&provider, CallOptions::default(), ModelListLimits::default()).await?;
+# Ok(())
+# }
+```
+
+Presets and vendor providers use their OpenAI-compatible endpoint. Leave `page_size` unset
+for full collection. These endpoints apply limits locally and report truncation without a
+cursor. Azure requires a resource v1 endpoint, and Alibaba requires a configured OpenAI-compatible
+language endpoint. Other configurations of these two providers return `Unsupported` locally.
+The standalone Anthropic-compatible engine forwards `limit` and `after_id` to the server.
+Both engines limit a decoded page to 4,096 models and 8 MiB, subject to tighter transport limits.
+
+The listing contracts were checked on 2026-12-16 against the
+[OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list),
+[Anthropic](https://platform.claude.com/docs/en/api/models/list),
+[Azure OpenAI v1](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/models),
+and [DeepSeek](https://api-docs.deepseek.com/api/list-models/) references. Bare arrays and omitted
+Anthropic pagination flags are compatibility extensions covered by offline fixtures.
+
 ## Presets
 
 `OllamaProvider::local()` uses the local Ollama endpoint without authentication. Set

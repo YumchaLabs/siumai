@@ -12,6 +12,9 @@ mod alibaba_support_manifest;
 #[cfg(feature = "alibaba")]
 #[path = "compat_contract/alibaba_video_contract.rs"]
 mod alibaba_video_contract;
+#[cfg(any(feature = "ollama", feature = "openrouter", feature = "azure-openai"))]
+#[path = "compat_contract/catalog.rs"]
+mod catalog;
 #[cfg(any(
     feature = "deepseek",
     feature = "moonshotai",

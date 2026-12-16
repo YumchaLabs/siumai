@@ -238,6 +238,8 @@ impl DeepSeekProvider {
     }
 }
 
+crate::internal::compat_delegate::delegate_model_catalog!(DeepSeekProvider, |p| &p.language);
+
 impl Provider for DeepSeekProvider {
     fn provider_id(&self) -> &siumai_core::ProviderId {
         self.language.provider_id()

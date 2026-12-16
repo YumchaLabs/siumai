@@ -308,6 +308,13 @@ impl AlibabaProvider {
     }
 }
 
+crate::internal::compat_delegate::delegate_model_catalog!(AlibabaProvider, |p| p
+    .language
+    .as_ref()
+    .ok_or_else(|| Error::unsupported(
+        "Alibaba model listing requires an OpenAI-compatible language endpoint"
+    ))?);
+
 impl Provider for AlibabaProvider {
     fn provider_id(&self) -> &ProviderId {
         self.support_manifest.provider_id()

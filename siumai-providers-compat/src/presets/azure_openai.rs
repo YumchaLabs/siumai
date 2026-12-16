@@ -228,6 +228,24 @@ impl Provider for AzureOpenAiProvider {
     }
 }
 
+/// Only resource v1 endpoints expose a resource-wide model catalog.
+#[async_trait::async_trait]
+impl siumai_core::RemoteModelCatalog for AzureOpenAiProvider {
+    async fn list_models_page(
+        &self,
+        request: siumai_core::ModelListRequest,
+        options: siumai_core::CallOptions,
+    ) -> Result<siumai_core::ModelListPage, Error> {
+        if self.fixed_deployment.is_some() {
+            request.validate()?;
+            return Err(Error::unsupported(
+                "Azure OpenAI deployment endpoints do not support model listing",
+            ));
+        }
+        self.inner.list_models_page(request, options).await
+    }
+}
+
 impl LanguageModelProvider for AzureOpenAiProvider {
     type Model = OpenAiCompatibleLanguageModel;
 

@@ -748,3 +748,31 @@ async fn native_resource_errors_keep_provider_payloads_off_default_surfaces() {
         1
     );
 }
+
+#[tokio::test]
+async fn model_catalog_uses_the_openai_base_even_when_messages_is_the_default() {
+    let server = MockServer::start().await;
+    let endpoint =
+        |path: &str| EndpointConfig::local_explicit(format!("{}{path}", server.uri())).unwrap();
+    let provider = MinimaxProvider::builder(MinimaxCredential::api_key("offline"))
+        .with_openai_endpoint(endpoint("/v1"))
+        .with_messages_endpoint(endpoint("/anthropic"))
+        .with_resource_endpoint(endpoint("/resources"))
+        .with_language_replay_domain(ReplayDomain::custom(
+            ReplayDomainId::new("catalog").unwrap(),
+        ))
+        .build()
+        .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer offline"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"future"}]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let probe = siumai_core::probe_catalog_connection(&provider, CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(probe.provider_id.as_str(), "minimax");
+    assert_eq!(probe.sample_model_id.unwrap().as_str(), "future");
+}

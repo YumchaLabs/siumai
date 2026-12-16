@@ -144,12 +144,7 @@ impl MessagesRequestProjection for NativeMessagesRequestProjection {
         context: &MessagesRequestProjectionContext<'_>,
         body: Value,
     ) -> Result<ProjectedMessagesRequest, Error> {
-        let mut headers = RequestHeaders::new()
-            .try_insert(
-                ANTHROPIC_VERSION,
-                HeaderValue::from_str(context.api_version()).map_err(invalid_profile_header)?,
-            )
-            .map_err(projection_contract_error)?;
+        let mut headers = version_headers(context.api_version())?;
         if let Some(beta_header) = context.beta_header() {
             headers = headers
                 .try_insert(
@@ -160,6 +155,15 @@ impl MessagesRequestProjection for NativeMessagesRequestProjection {
         }
         ProjectedMessagesRequest::new(context.default_target().clone(), body, headers)
     }
+}
+
+pub(super) fn version_headers(version: &str) -> Result<RequestHeaders, Error> {
+    RequestHeaders::new()
+        .try_insert(
+            ANTHROPIC_VERSION,
+            HeaderValue::from_str(version).map_err(invalid_profile_header)?,
+        )
+        .map_err(projection_contract_error)
 }
 
 fn validate_projection_headers(headers: &RequestHeaders) -> Result<(), Error> {
