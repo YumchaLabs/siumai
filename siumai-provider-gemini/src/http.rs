@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use futures::StreamExt;
 use http::StatusCode;
 use http::header::HeaderName;
-use siumai_core::{Error, ErrorKind, ResponseDiagnostics, SensitiveResponse};
+use siumai_core::{Error, ErrorKind, PublicDiagnosticText, ResponseDiagnostics, SensitiveResponse};
+use siumai_protocol_gemini::error::{classify_rpc_status, decode_rpc_error_body};
 use siumai_transport::framing::SseFrameError;
 use siumai_transport::{ResponseHeaders, TransportResponse, TransportStreamResponse};
 
@@ -45,9 +46,9 @@ pub(crate) async fn stream_response_error(
 
 pub(crate) fn response_diagnostics(
     status: StatusCode,
-    _headers: &ResponseHeaders,
+    headers: &ResponseHeaders,
 ) -> ResponseDiagnostics {
-    ResponseDiagnostics::default().with_status(status.as_u16())
+    headers.diagnostics().with_status(status.as_u16())
 }
 
 pub(crate) fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
@@ -80,16 +81,30 @@ fn build_response_error(
     truncated: bool,
     message: &'static str,
 ) -> Error {
-    let kind = match status {
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorKind::Timeout,
-        StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY => ErrorKind::Unavailable,
-        _ => ErrorKind::Provider,
+    let rpc = decode_rpc_error_body(&body);
+    let kind = match status.as_u16() {
+        400 | 422 => ErrorKind::InvalidInput,
+        401 => ErrorKind::Authentication,
+        403 => ErrorKind::Authorization,
+        429 => ErrorKind::RateLimited,
+        408 | 504 => ErrorKind::Timeout,
+        502 | 503 | 529 => ErrorKind::Unavailable,
+        _ => rpc
+            .as_ref()
+            .and_then(|meta| meta.status())
+            .and_then(classify_rpc_status)
+            .unwrap_or(ErrorKind::Provider),
     };
-    let diagnostics = response_diagnostics(status, &headers).with_body_truncated(truncated);
+    let mut diagnostics = response_diagnostics(status, &headers).with_body_truncated(truncated);
+    if let Some(rpc) = rpc.as_ref() {
+        if let Some(code) = rpc
+            .status()
+            .and_then(|status| PublicDiagnosticText::new(status).ok())
+        {
+            diagnostics = diagnostics.with_provider_code(code);
+        }
+        diagnostics = rpc.merge_retry_after(diagnostics);
+    }
     Error::new(kind, message)
         .with_diagnostics(diagnostics)
         .with_sensitive_response(SensitiveResponse::new(response_headers(&headers), body))
@@ -106,4 +121,82 @@ fn response_headers(headers: &ResponseHeaders) -> BTreeMap<String, String> {
                 .map(|value| (name.to_string(), value.to_string()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use http::Method;
+    use serde_json::json;
+    use siumai_core::CallOptions;
+    use siumai_transport::{EndpointConfig, ProviderTransport, RequestPlan, RequestTarget};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn response_error_preserves_retry_after_request_id_and_retry_info() {
+        let server = MockServer::start().await;
+        let body = json!({
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "15.5s" }
+                ]
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/body-only"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("x-goog-request-id", "goog-trace-42")
+                    .set_body_json(body.clone()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/conflict"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("x-goog-request-id", "goog-trace-42")
+                    .insert_header("retry-after", "5")
+                    .set_body_json(body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let transport =
+            ProviderTransport::builder(EndpointConfig::local_explicit(server.uri()).unwrap())
+                .build()
+                .unwrap();
+
+        let resp = transport
+            .execute(
+                RequestPlan::new(Method::POST, RequestTarget::new("body-only").unwrap()),
+                CallOptions::default().without_retry(),
+            )
+            .await
+            .unwrap();
+        let err = response_error(resp, "rejected");
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.request_id(), Some("goog-trace-42"));
+        assert_eq!(err.provider_code(), Some("RESOURCE_EXHAUSTED"));
+        assert_eq!(err.retry_after(), Some(Duration::from_millis(15_500)));
+
+        let resp = transport
+            .execute(
+                RequestPlan::new(Method::POST, RequestTarget::new("conflict").unwrap()),
+                CallOptions::default().without_retry(),
+            )
+            .await
+            .unwrap();
+        let conflict_err = response_error(resp, "rejected");
+        assert_eq!(conflict_err.retry_after(), None);
+        assert_eq!(conflict_err.request_id(), Some("goog-trace-42"));
+    }
 }

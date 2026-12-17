@@ -1501,22 +1501,34 @@ impl ResponseHeaders {
         self.0.get(name)
     }
 
-    /// Build the bounded diagnostic context that may accompany an in-band stream failure.
-    pub fn diagnostics(&self) -> ResponseDiagnostics {
-        let request_id = self
-            .0
-            .get("x-request-id")
-            .or_else(|| self.0.get("request-id"))
-            .and_then(public_response_identifier);
-        let mut diagnostics = ResponseDiagnostics::default();
-        if let Some(request_id) = request_id {
-            diagnostics = diagnostics.with_request_id(request_id);
-        }
-        if let Some(retry_after) = retry_after(&self.0) {
-            diagnostics = diagnostics.with_retry_after(retry_after);
-        }
-        diagnostics
+    /// Extract the bounded server retry-after hint from response headers (`retry-after-ms` or `Retry-After`).
+    pub fn retry_after(&self) -> Option<Duration> {
+        retry_after_from_headers(&self.0)
     }
+
+    /// Build the bounded diagnostic context that may accompany a response or in-band stream failure.
+    pub fn diagnostics(&self) -> ResponseDiagnostics {
+        headers_diagnostics(&self.0)
+    }
+}
+
+pub(crate) fn headers_diagnostics(headers: &HeaderMap) -> ResponseDiagnostics {
+    let request_id = [
+        "x-request-id",
+        "request-id",
+        "x-goog-request-id",
+        "x-amzn-requestid",
+    ]
+    .into_iter()
+    .find_map(|name| headers.get(name).and_then(public_response_identifier));
+    let mut diagnostics = ResponseDiagnostics::default();
+    if let Some(request_id) = request_id {
+        diagnostics = diagnostics.with_request_id(request_id);
+    }
+    if let Some(retry_after) = retry_after_from_headers(headers) {
+        diagnostics = diagnostics.with_retry_after(retry_after);
+    }
+    diagnostics
 }
 
 fn public_response_identifier(value: &HeaderValue) -> Option<PublicDiagnosticText> {
@@ -1805,6 +1817,7 @@ fn standard_retry_reason(status: StatusCode) -> Option<RetryReason> {
         | StatusCode::BAD_GATEWAY
         | StatusCode::SERVICE_UNAVAILABLE
         | StatusCode::GATEWAY_TIMEOUT => Some(RetryReason::ServerUnavailable),
+        status if status.as_u16() == 529 => Some(RetryReason::ServerUnavailable),
         _ => None,
     }
 }
@@ -1813,24 +1826,72 @@ fn standard_retry_reason(status: StatusCode) -> Option<RetryReason> {
 ///
 /// Past HTTP-dates normalize to [`Duration::ZERO`]. Malformed or empty values return `None`.
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    parse_retry_after_at(value, SystemTime::now())
+}
+
+fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(seconds) = trimmed.parse::<u64>() {
+    if trimmed.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(seconds) = trimmed.parse::<u64>()
+    {
         return Some(Duration::from_secs(seconds));
     }
     let retry_at = httpdate::parse_http_date(trimmed).ok()?;
-    Some(
-        retry_at
-            .duration_since(SystemTime::now())
-            .unwrap_or_default(),
-    )
+    Some(retry_at.duration_since(now).unwrap_or_default())
+}
+
+/// Parse a `retry-after-ms` header value (unsigned integer milliseconds).
+///
+/// Empty, negative, fractional, or non-ASCII-digit values return `None`.
+pub fn parse_retry_after_ms(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().map(Duration::from_millis)
+}
+
+/// Extract the bounded server retry-after hint from HTTP response headers.
+///
+/// Prefers `retry-after-ms` when valid and within [`siumai_core::MAX_RETRY_AFTER_HINT`]
+/// (matching OpenAI, Anthropic, and Azure sub-second hints), falling back to RFC 9110
+/// `Retry-After`. Duplicate headers of the same name are accepted only when all values
+/// parse cleanly and agree; conflicting or malformed duplicates return `None` for that header.
+pub fn retry_after_from_headers(headers: &HeaderMap) -> Option<Duration> {
+    let ms = unique_header_duration(headers, "retry-after-ms", parse_retry_after_ms)
+        .filter(|duration| *duration <= siumai_core::MAX_RETRY_AFTER_HINT);
+    if ms.is_some() {
+        return ms;
+    }
+    let now = SystemTime::now();
+    unique_header_duration(headers, RETRY_AFTER.as_str(), |value| {
+        parse_retry_after_at(value, now)
+    })
+    .filter(|duration| *duration <= siumai_core::MAX_RETRY_AFTER_HINT)
+}
+
+fn unique_header_duration(
+    headers: &HeaderMap,
+    name: &str,
+    parse: impl Fn(&str) -> Option<Duration>,
+) -> Option<Duration> {
+    let mut resolved: Option<Duration> = None;
+    for value in headers.get_all(name) {
+        let parsed = parse(value.to_str().ok()?)?;
+        match resolved {
+            Some(existing) if existing != parsed => return None,
+            Some(_) => {}
+            None => resolved = Some(parsed),
+        }
+    }
+    resolved
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
-    parse_retry_after(value)
+    retry_after_from_headers(headers)
 }
 
 pub(crate) fn effective_deadline(
@@ -1872,7 +1933,7 @@ pub(crate) fn response_limit_error(
     partial_body: Vec<u8>,
     _detail: &'static str,
 ) -> Error {
-    let diagnostics = ResponseDiagnostics::default()
+    let diagnostics = headers_diagnostics(headers)
         .with_status(status.as_u16())
         .with_body_truncated(true);
     let raw_headers = headers
@@ -1958,6 +2019,72 @@ mod retry_after_tests {
             !serde_json::to_string(&diagnostics)
                 .unwrap()
                 .contains("sentinel-secret")
+        );
+    }
+
+    #[test]
+    fn retry_after_ms_precedence_duplicates_vendor_request_ids_and_529() {
+        assert_eq!(
+            parse_retry_after_ms(" 250 "),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(parse_retry_after_ms(""), None);
+        assert_eq!(parse_retry_after_ms("-5"), None);
+        assert_eq!(parse_retry_after_ms("1.5"), None);
+        assert_eq!(parse_retry_after_ms("+5"), None);
+
+        // retry-after-ms takes precedence over integer-rounded Retry-After
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("2"));
+        headers.insert(
+            HeaderName::from_static("retry-after-ms"),
+            HeaderValue::from_static("1500"),
+        );
+        assert_eq!(
+            retry_after_from_headers(&headers),
+            Some(Duration::from_millis(1500))
+        );
+
+        // Conflicting retry-after-ms falls back to valid Retry-After
+        headers.append(
+            HeaderName::from_static("retry-after-ms"),
+            HeaderValue::from_static("2500"),
+        );
+        assert_eq!(
+            retry_after_from_headers(&headers),
+            Some(Duration::from_secs(2))
+        );
+
+        // Identical duplicate Retry-After values succeed; conflicting ones clear
+        let mut dup = HeaderMap::new();
+        dup.append(RETRY_AFTER, HeaderValue::from_static("5"));
+        dup.append(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(retry_after_from_headers(&dup), Some(Duration::from_secs(5)));
+        dup.append(RETRY_AFTER, HeaderValue::from_static("9"));
+        assert_eq!(retry_after_from_headers(&dup), None);
+
+        // Vendor request IDs flow into headers_diagnostics & response_limit_error
+        let mut goog = HeaderMap::new();
+        goog.insert(
+            HeaderName::from_static("x-goog-request-id"),
+            HeaderValue::from_static("goog-req-1"),
+        );
+        goog.insert(RETRY_AFTER, HeaderValue::from_static("4"));
+        let limit_err = response_limit_error(StatusCode::TOO_MANY_REQUESTS, &goog, Vec::new(), "");
+        assert_eq!(limit_err.request_id(), Some("goog-req-1"));
+        assert_eq!(limit_err.retry_after(), Some(Duration::from_secs(4)));
+
+        let mut aws = HeaderMap::new();
+        aws.insert(
+            HeaderName::from_static("x-amzn-requestid"),
+            HeaderValue::from_static("aws-req-1"),
+        );
+        assert_eq!(headers_diagnostics(&aws).request_id(), Some("aws-req-1"));
+
+        // HTTP 529 (overloaded) is retryable as ServerUnavailable
+        assert_eq!(
+            standard_retry_reason(StatusCode::from_u16(529).unwrap()),
+            Some(RetryReason::ServerUnavailable)
         );
     }
 }

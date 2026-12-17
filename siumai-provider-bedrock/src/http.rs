@@ -5,9 +5,7 @@ use http::{
     header::{ACCEPT, HeaderValue},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use siumai_core::{
-    Error, ErrorContext, ErrorKind, Model, ModelOperation, ResponseDiagnostics, ResponseMetadata,
-};
+use siumai_core::{Error, ErrorContext, ErrorKind, Model, ModelOperation, ResponseMetadata};
 use siumai_transport::{
     ReplaySafety, RequestBody, RequestHeaders, RequestPlan, RequestTarget, ResponseHeaders,
     RetryClassifier, RetryReason,
@@ -136,17 +134,32 @@ pub(crate) fn response_error(status: StatusCode, headers: &ResponseHeaders, body
         }
         serde_json::from_slice::<Envelope<'_>>(body).ok()?.code
     });
-    let kind = code.and_then(aws_error_kind).unwrap_or(match status {
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => ErrorKind::Timeout,
-        StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY => ErrorKind::Unavailable,
-        _ => ErrorKind::Provider,
-    });
-    Error::new(kind, "Amazon Bedrock rejected the request")
-        .with_diagnostics(ResponseDiagnostics::default().with_status(status.as_u16()))
+    let kind = code
+        .and_then(aws_error_kind)
+        .unwrap_or(match status.as_u16() {
+            400 | 422 => ErrorKind::InvalidInput,
+            401 => ErrorKind::Authentication,
+            403 => ErrorKind::Authorization,
+            429 => ErrorKind::RateLimited,
+            408 | 504 => ErrorKind::Timeout,
+            502 | 503 | 529 => ErrorKind::Unavailable,
+            _ => ErrorKind::Provider,
+        });
+    let mut diagnostics = headers.diagnostics().with_status(status.as_u16());
+    if let Some(code) = code
+        .map(aws_error_code)
+        .filter(|code| {
+            !code.is_empty()
+                && code.len() <= 128
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+        .and_then(|code| siumai_core::PublicDiagnosticText::new(code).ok())
+    {
+        diagnostics = diagnostics.with_provider_code(code);
+    }
+    Error::new(kind, "Amazon Bedrock rejected the request").with_diagnostics(diagnostics)
 }
 
 fn error_type(headers: &HeaderMap) -> Option<&str> {
@@ -178,4 +191,84 @@ pub(crate) fn aws_error_kind(code: &str) -> Option<ErrorKind> {
         _ => return None,
     };
     Some(kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use http::Method;
+    use siumai_core::CallOptions;
+    use siumai_transport::{EndpointConfig, ProviderTransport, RequestPlan, RequestTarget};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn response_error_preserves_retry_after_request_id_and_provider_code() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/converse"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("x-amzn-requestid", "bedrock-req-7")
+                    .insert_header(
+                        "x-amzn-errortype",
+                        "ThrottlingException:http://internal.amazon.com/coral/",
+                    )
+                    .insert_header("retry-after", "6")
+                    .set_body_string("{}"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let transport =
+            ProviderTransport::builder(EndpointConfig::local_explicit(server.uri()).unwrap())
+                .build()
+                .unwrap();
+        let resp = transport
+            .execute(
+                RequestPlan::new(Method::POST, RequestTarget::new("converse").unwrap()),
+                CallOptions::default().without_retry(),
+            )
+            .await
+            .unwrap();
+        let (status, headers, body) = resp.into_parts();
+        let err = response_error(status, &headers, &body);
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.request_id(), Some("bedrock-req-7"));
+        assert_eq!(err.provider_code(), Some("ThrottlingException"));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(6)));
+        assert!(!format!("{err:?}").contains("bedrock-req-7"));
+
+        let prose_err = response_error(
+            StatusCode::BAD_REQUEST,
+            &headers,
+            br#"{"code":"not-an-identifier secret-canary"}"#,
+        );
+        // Header code is still extracted cleanly; test prose via a fresh headerless response.
+        assert_eq!(prose_err.provider_code(), Some("ThrottlingException"));
+
+        Mock::given(method("POST"))
+            .and(path("/prose-code"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string(r#"{"code":"Bearer secret-canary"}"#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resp = transport
+            .execute(
+                RequestPlan::new(Method::POST, RequestTarget::new("prose-code").unwrap()),
+                CallOptions::default().without_retry(),
+            )
+            .await
+            .unwrap();
+        let (status, headers, body) = resp.into_parts();
+        let prose_err = response_error(status, &headers, &body);
+        assert_eq!(prose_err.provider_code(), None);
+        assert!(!format!("{prose_err:?} {prose_err}").contains("secret-canary"));
+    }
 }

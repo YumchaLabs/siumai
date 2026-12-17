@@ -972,7 +972,8 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(error.kind(), ErrorKind::Provider);
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(error.is_retryable());
         server.verify().await;
     }
 

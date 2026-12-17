@@ -4,6 +4,23 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+### Added
+
+- *(core/transport/mcp)* **Complete `Retry-After` and error-diagnostics propagation**:
+  - Added `Error::request_id()` and `Error::provider_type()` convenience accessors on `siumai_core::Error`, matching `status()`, `retry_after()`, and `provider_code()`.
+  - Added `parse_retry_after_ms`, `retry_after_from_headers`, and `ResponseHeaders::retry_after()` in `siumai-transport`, preferring valid sub-second `retry-after-ms` over RFC 9110 `Retry-After`, resolving identical duplicate headers while clearing conflicting/malformed duplicates, and recognizing `x-goog-request-id` and `x-amzn-requestid` in `ResponseHeaders::diagnostics()`.
+  - Added `siumai_protocol_gemini::error` bounded parsing for Google RPC `error.status` and `google.rpc.RetryInfo.retryDelay`, plus `OpenAiErrorMetadata::{retry_after, merge_retry_after}` for HTTP error bodies.
+  - Added `McpError::diagnostics()` and `McpError::retry_after()` forwarding HTTP status, `retry_after`, and `request_id` diagnostics from Streamable HTTP failures.
+
+### Fixed
+
+- *(providers/transport)* Closed remaining `Retry-After` and status-classification gaps across providers:
+  - Preserved `Retry-After`, `retry-after-ms`, `x-goog-request-id` / `x-amzn-requestid`, and `provider_code` in Gemini (including Vertex Gemini HTTP and in-band SSE `RetryInfo.retryDelay`) and Amazon Bedrock HTTP error diagnostics.
+  - Updated `CapturedResponse::from_stream` so mid-body I/O errors while draining a rejected streaming response (such as `429` + `Retry-After`) mark `body_truncated` and retain the HTTP status and headers instead of collapsing into a bare transport error (while still honoring explicit caller cancellation).
+  - Merged OpenAI-family JSON body `retry_after` / `retry_after_ms` into HTTP error diagnostics (not only in-band SSE errors) and aligned `siumai_compat_core::http::retry_delay` onto `ResponseHeaders::retry_after()`.
+  - Treated HTTP `529` (overloaded) as retryable (`RetryReason::ServerUnavailable`) in `ProviderTransport` and exposed its `server_retry_after` on `ResponseHeadReceived`.
+  - Preserved header diagnostics and transient status classification (`429` / `5xx` / `408` / `504` / `529`) across WebSocket handshake/I/O HTTP failures, `ResourceDownloader`, `response_limit_error`, Cohere, `siumai_compat_core::media`, MiniMax, and Volcengine decode failures so `Error::is_retryable()` and `Error::retry_after()` stay consistent.
+
 ## [0.12.2](https://github.com/YumchaLabs/siumai/compare/v0.12.1...v0.12.2) - 2026-12-16
 
 ### Added

@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, LOCATION};
 use reqwest::Url;
 use sha2::{Digest, Sha256};
-use siumai_core::{Cancellation, Error, ErrorKind, ResponseDiagnostics, SensitiveResponse};
+use siumai_core::{Cancellation, Error, ErrorKind, SensitiveResponse};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -754,7 +754,10 @@ async fn resource_status_error(
     let capture_maximum = ERROR_BODY_CAPTURE_BYTES.min(configured_maximum);
     let mut body_truncated = false;
     while let Some(chunk) = run_controlled(stream.next(), cancellation, deadline).await? {
-        let chunk = chunk.map_err(transport_source_error)?;
+        let Ok(chunk) = chunk else {
+            body_truncated = true;
+            break;
+        };
         if body.len().saturating_add(chunk.len()) > capture_maximum {
             let remaining = capture_maximum.saturating_sub(body.len());
             body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
@@ -763,14 +766,20 @@ async fn resource_status_error(
         }
         body.extend_from_slice(&chunk);
     }
-    let diagnostics = ResponseDiagnostics::default()
+    let diagnostics = crate::transport::headers_diagnostics(&headers)
         .with_status(status.as_u16())
         .with_body_truncated(body_truncated);
-    Ok(
-        Error::new(ErrorKind::Provider, "resource server returned an error")
-            .with_diagnostics(diagnostics)
-            .with_sensitive_response(SensitiveResponse::new(raw_headers(&headers), body.to_vec())),
-    )
+    let kind = match status.as_u16() {
+        401 => ErrorKind::Authentication,
+        403 => ErrorKind::Authorization,
+        408 | 504 => ErrorKind::Timeout,
+        429 => ErrorKind::RateLimited,
+        500 | 502 | 503 | 529 => ErrorKind::Unavailable,
+        _ => ErrorKind::Provider,
+    };
+    Ok(Error::new(kind, "resource server returned an error")
+        .with_diagnostics(diagnostics)
+        .with_sensitive_response(SensitiveResponse::new(raw_headers(&headers), body.to_vec())))
 }
 
 fn endpoint_download_error(error: EndpointError) -> Error {

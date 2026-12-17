@@ -12,9 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::Method;
 use http::header::HeaderMap;
 use reqwest::Url;
-use siumai_core::{
-    CallOptions, Cancellation, Error, ErrorKind, ResponseDiagnostics, SensitiveResponse,
-};
+use siumai_core::{CallOptions, Cancellation, Error, ErrorKind, SensitiveResponse};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
@@ -858,12 +856,13 @@ fn websocket_handshake_error(source: tokio_tungstenite::tungstenite::Error) -> E
                         .map(|value| (name.to_string(), value.to_owned()))
                 })
                 .collect::<BTreeMap<_, _>>();
+            let diagnostics =
+                crate::transport::headers_diagnostics(response.headers()).with_status(status);
             let body = response.into_body().unwrap_or_default();
             let sensitive = SensitiveResponse::new(raw_headers, body);
-            let diagnostics = ResponseDiagnostics::default()
-                .with_status(status)
-                .with_body_truncated(sensitive.was_truncated());
-            Error::new(ErrorKind::Transport, "WebSocket handshake failed")
+            let diagnostics = diagnostics.with_body_truncated(sensitive.was_truncated());
+            let kind = websocket_http_error_kind(status);
+            Error::new(kind, "WebSocket handshake failed")
                 .with_diagnostics(diagnostics)
                 .with_sensitive_response(sensitive)
                 .with_source(SanitizedWebSocketError::HttpStatus { status })
@@ -903,9 +902,14 @@ fn websocket_io_error(source: tokio_tungstenite::tungstenite::Error) -> Error {
         }
         WsError::Http(response) => {
             let status = response.status().as_u16();
-            Error::new(ErrorKind::Transport, "WebSocket session I/O failed")
-                .with_diagnostics(ResponseDiagnostics::default().with_status(status))
-                .with_source(SanitizedWebSocketError::HttpStatus { status })
+            let diagnostics =
+                crate::transport::headers_diagnostics(response.headers()).with_status(status);
+            Error::new(
+                websocket_http_error_kind(status),
+                "WebSocket session I/O failed",
+            )
+            .with_diagnostics(diagnostics)
+            .with_source(SanitizedWebSocketError::HttpStatus { status })
         }
         WsError::Url(_) => Error::new(ErrorKind::Transport, "WebSocket session I/O failed")
             .with_source(SanitizedWebSocketError::InvalidUrl),
@@ -914,6 +918,17 @@ fn websocket_io_error(source: tokio_tungstenite::tungstenite::Error) -> Error {
                 category: sanitize_tungstenite_category(&other),
             },
         ),
+    }
+}
+
+fn websocket_http_error_kind(status: u16) -> ErrorKind {
+    match status {
+        401 => ErrorKind::Authentication,
+        403 => ErrorKind::Authorization,
+        408 | 504 => ErrorKind::Timeout,
+        429 => ErrorKind::RateLimited,
+        500 | 502 | 503 | 529 => ErrorKind::Unavailable,
+        _ => ErrorKind::Transport,
     }
 }
 
@@ -1318,7 +1333,7 @@ mod tests {
             .connect(RequestHeaders::new(), CallOptions::default())
             .await
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Transport);
+        assert_eq!(error.kind(), ErrorKind::Authentication);
         assert_eq!(error.diagnostics().and_then(|d| d.status()), Some(401));
         let rendered = format!("{error:?} {error}");
         assert!(!rendered.contains("header-canary-secret"));

@@ -53,6 +53,7 @@ pub use transport::{
     AttemptLoopOutcome, ProviderTransport, ProviderTransportBuilder, ResponseHeaders,
     RetryClassifier, RetryLimit, RetryReason, TransportByteStream, TransportCallId, TransportEvent,
     TransportObserver, TransportResponse, TransportStreamResponse, parse_retry_after,
+    parse_retry_after_ms, retry_after_from_headers,
 };
 #[cfg(feature = "websocket")]
 pub use websocket::{
