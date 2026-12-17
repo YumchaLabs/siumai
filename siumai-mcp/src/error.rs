@@ -1,8 +1,9 @@
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
-use siumai_core::{Error as CoreError, ErrorKind, SensitiveErrorSource};
+use siumai_core::{Error as CoreError, ErrorKind, ResponseDiagnostics, SensitiveErrorSource};
 use thiserror::Error;
 
 #[derive(Default)]
@@ -10,6 +11,7 @@ pub(crate) struct McpSensitiveDetails {
     pub(crate) endpoint: Option<Arc<str>>,
     pub(crate) response_body: Option<Arc<[u8]>>,
     pub(crate) auth_challenge: Option<Arc<str>>,
+    pub(crate) diagnostics: Option<ResponseDiagnostics>,
 }
 
 pub(crate) struct McpBackendSource {
@@ -124,7 +126,11 @@ pub(crate) fn backend_error(
     source: impl StdError + Send + Sync + 'static,
 ) -> CoreError {
     let details = crate::transport::sensitive_details(&source);
-    CoreError::new(kind, message).with_source(McpBackendSource::new(source, details))
+    let mut error = CoreError::new(kind, message);
+    if let Some(diagnostics) = details.diagnostics.clone() {
+        error = error.with_diagnostics(diagnostics);
+    }
+    error.with_source(McpBackendSource::new(source, details))
 }
 
 pub(crate) fn operation_error(operation: &'static str, source: CoreError) -> McpError {
@@ -208,6 +214,22 @@ impl McpError {
             Self::RepeatedCursor { .. } | Self::Encoding(_) => ErrorKind::Protocol,
             _ => ErrorKind::InvalidInput,
         }
+    }
+
+    /// Return bounded HTTP response diagnostics (status, retry-after, request ID), if recorded.
+    pub fn diagnostics(&self) -> Option<&ResponseDiagnostics> {
+        match self {
+            Self::Connect(error) | Self::Operation { source: error, .. } | Self::Close(error) => {
+                error.diagnostics()
+            }
+            _ => None,
+        }
+    }
+
+    /// Return the bounded server retry-after hint from a failed HTTP response, if present.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.diagnostics()
+            .and_then(ResponseDiagnostics::retry_after)
     }
 
     /// Explicitly access a backend source that is redacted from default diagnostics.
@@ -304,5 +326,25 @@ mod tests {
                 assert!(!diagnostics.contains(canary));
             }
         }
+    }
+
+    #[test]
+    fn backend_error_forwards_http_diagnostics_and_redacts_request_id() {
+        let diagnostics = ResponseDiagnostics::default()
+            .with_status(429)
+            .with_retry_after(Duration::from_secs(9))
+            .with_request_id("mcp-req-secret".into());
+        let http_err = crate::transport::http_status_error_for_test(429, diagnostics);
+        let core = backend_error(ErrorKind::RateLimited, "mcp limited", http_err);
+        let mcp = McpError::Operation {
+            operation: "tools/call",
+            source: core,
+        };
+        assert_eq!(mcp.retry_after(), Some(Duration::from_secs(9)));
+        assert_eq!(
+            mcp.diagnostics().and_then(ResponseDiagnostics::request_id),
+            Some("mcp-req-secret")
+        );
+        assert!(!format!("{mcp:?}").contains("mcp-req-secret"));
     }
 }

@@ -600,6 +600,7 @@ impl GenerateContentStreamDecoder {
         if let Some(status) = status.and_then(|status| PublicDiagnosticText::new(status).ok()) {
             diagnostics = diagnostics.with_provider_code(status);
         }
+        diagnostics = crate::error::decode_rpc_error_value(value).merge_retry_after(diagnostics);
         let message = match kind {
             ErrorKind::InvalidInput => "Gemini rejected the streaming request",
             ErrorKind::Authentication => "Gemini authentication failed during streaming",

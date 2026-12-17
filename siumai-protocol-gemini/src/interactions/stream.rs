@@ -398,19 +398,19 @@ impl InteractionsStreamDecoder {
                 .as_ref()
                 .and_then(|interaction| interaction.id.as_deref()),
         )?;
+        let error_value = event.error.as_ref();
         let error = self.in_band_error(
-            event
-                .error
-                .as_ref()
+            error_value
                 .and_then(|error| error.get("code"))
                 .and_then(Value::as_str),
+            error_value,
         );
         Ok(vec![LanguageStreamEvent::Terminal(
             self.failure_terminal(error),
         )])
     }
 
-    fn in_band_error(&self, code: Option<&str>) -> Error {
+    fn in_band_error(&self, code: Option<&str>, error_value: Option<&Value>) -> Error {
         let kind = match code {
             Some("rate_limit_exceeded" | "resource_exhausted") => ErrorKind::RateLimited,
             Some("quota_exceeded") => ErrorKind::QuotaExceeded,
@@ -427,6 +427,10 @@ impl InteractionsStreamDecoder {
             && let Some(code) = code.and_then(|code| PublicDiagnosticText::new(code).ok())
         {
             diagnostics = diagnostics.with_provider_code(code);
+        }
+        if let Some(value) = error_value {
+            diagnostics =
+                crate::error::decode_rpc_error_value(value).merge_retry_after(diagnostics);
         }
         let message = match kind {
             ErrorKind::RateLimited => "Gemini rate limited the streaming request",

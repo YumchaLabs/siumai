@@ -164,11 +164,13 @@ pub fn transcription_limits(transport: &ProviderTransport) -> siumai_core::Trans
 }
 
 pub fn status_error_kind(status: StatusCode) -> ErrorKind {
-    match status {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => ErrorKind::InvalidInput,
+    match status.as_u16() {
+        401 => ErrorKind::Authentication,
+        403 => ErrorKind::Authorization,
+        429 => ErrorKind::RateLimited,
+        400 | 422 => ErrorKind::InvalidInput,
+        408 | 504 => ErrorKind::Timeout,
+        500 | 502 | 503 | 529 => ErrorKind::Unavailable,
         _ => ErrorKind::Provider,
     }
 }

@@ -264,6 +264,7 @@ fn classify_http_error(status: StatusCode) -> ErrorKind {
         408 | 504 => ErrorKind::Timeout,
         413 => ErrorKind::LimitExceeded,
         429 => ErrorKind::RateLimited,
+        500 | 502 | 503 | 529 => ErrorKind::Unavailable,
         _ => ErrorKind::Provider,
     }
 }

@@ -977,7 +977,8 @@ async fn non_idempotent_posts_are_never_replayed() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Provider);
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert!(error.is_retryable());
 }
 
 #[tokio::test]

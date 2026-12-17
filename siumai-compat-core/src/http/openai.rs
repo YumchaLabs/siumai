@@ -76,6 +76,9 @@ fn decode(
     if let Some(param) = param {
         diagnostics = diagnostics.with_provider_param(param);
     }
+    if let Some(metadata) = metadata.as_ref() {
+        diagnostics = metadata.merge_retry_after(diagnostics);
+    }
     response.into_error(kind, message, diagnostics)
 }
 
@@ -228,5 +231,94 @@ mod tests {
                     .contains("secret-prompt-canary")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn http_error_merges_body_retry_after_and_retry_after_ms_header() {
+        let server = MockServer::start().await;
+        let transport =
+            ProviderTransport::builder(EndpointConfig::local_explicit(server.uri()).unwrap())
+                .build()
+                .unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/body-retry"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+                "error": { "code": "rate_limit_exceeded", "retry_after_ms": 1750 }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resp = transport
+            .execute(
+                RequestPlan::new(Method::POST, RequestTarget::new("body-retry").unwrap()),
+                CallOptions::default().without_retry(),
+            )
+            .await
+            .unwrap();
+        let err = response_error(resp, "rate limited");
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.retry_after(), Some(Duration::from_millis(1750)));
+
+        Mock::given(method("POST"))
+            .and(path("/header-ms"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "2")
+                    .insert_header("retry-after-ms", "1250")
+                    .set_body_json(json!({"error": {"code": "rate_limit_exceeded"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resp = transport
+            .execute(
+                RequestPlan::new(Method::POST, RequestTarget::new("header-ms").unwrap()),
+                CallOptions::default().without_retry(),
+            )
+            .await
+            .unwrap();
+        let err = response_error(resp, "rate limited");
+        assert_eq!(err.retry_after(), Some(Duration::from_millis(1250)));
+    }
+
+    #[tokio::test]
+    async fn stream_429_preserves_status_and_retry_after_when_error_body_truncates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nx-request-id: req-drop\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"error\":",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        });
+
+        let transport = ProviderTransport::builder(
+            EndpointConfig::local_explicit(format!("http://{addr}")).unwrap(),
+        )
+        .build()
+        .unwrap();
+        let resp = transport
+            .execute_stream(
+                RequestPlan::new(Method::POST, RequestTarget::new("stream").unwrap()),
+                CallOptions::default().without_retry(),
+            )
+            .await
+            .unwrap();
+        let err = stream_response_error(resp, "stream rejected").await;
+        let _ = server.await;
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.status(), Some(429));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(5)));
+        assert_eq!(err.request_id(), Some("req-drop"));
+        assert!(err.diagnostics().unwrap().body_truncated());
     }
 }

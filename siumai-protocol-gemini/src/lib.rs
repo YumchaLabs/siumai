@@ -6,6 +6,9 @@ mod output;
 #[doc(hidden)]
 pub use output::partial_output;
 
+/// Bounded Google RPC error-envelope decoding (`error.status` and `google.rpc.RetryInfo`).
+pub mod error;
+
 /// Stable Gemini v1 embedding request and response codecs.
 pub mod embedding;
 

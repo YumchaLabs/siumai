@@ -20,10 +20,11 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpClientWorker, StreamableHttpError,
     StreamableHttpPostResponse,
 };
+use siumai_core::{PublicDiagnosticText, ResponseDiagnostics};
 use siumai_transport::framing::{SseDecoder, SseEvent};
 use siumai_transport::{
     EndpointError, HttpTransportRoute, ProxyEndpoint, Resolver, SystemResolver,
-    TransportConfigError, TransportLimits, sensitive_bearer_header_value,
+    TransportConfigError, TransportLimits, retry_after_from_headers, sensitive_bearer_header_value,
 };
 use sse_stream::Sse;
 use tokio_util::sync::CancellationToken;
@@ -50,6 +51,7 @@ pub(crate) enum McpHttpClientError {
         status: u16,
         endpoint: Arc<str>,
         body: Arc<[u8]>,
+        diagnostics: Box<ResponseDiagnostics>,
     },
     InvalidJsonRpc {
         endpoint: Arc<str>,
@@ -75,11 +77,18 @@ impl fmt::Debug for McpHttpClientError {
                 .debug_struct("McpHttpClientError::MessageTooLarge")
                 .field("maximum", maximum)
                 .finish(),
-            Self::HttpStatus { status, body, .. } => formatter
+            Self::HttpStatus {
+                status,
+                body,
+                diagnostics,
+                ..
+            } => formatter
                 .debug_struct("McpHttpClientError::HttpStatus")
                 .field("status", status)
                 .field("endpoint", &"[REDACTED]")
                 .field("body_bytes", &body.len())
+                .field("retry_after", &diagnostics.retry_after())
+                .field("request_id_present", &diagnostics.request_id().is_some())
                 .finish(),
             Self::InvalidJsonRpc { body, .. } => formatter
                 .debug_struct("McpHttpClientError::InvalidJsonRpc")
@@ -128,6 +137,19 @@ pub(crate) fn sensitive_details(error: &(dyn std::error::Error + 'static)) -> Mc
     details
 }
 
+#[cfg(test)]
+pub(crate) fn http_status_error_for_test(
+    status: u16,
+    diagnostics: ResponseDiagnostics,
+) -> McpHttpClientError {
+    McpHttpClientError::HttpStatus {
+        status,
+        endpoint: Arc::from("http://127.0.0.1:0/mcp"),
+        body: Arc::from(b"{}" as &[u8]),
+        diagnostics: Box::new(diagnostics),
+    }
+}
+
 fn collect_sensitive_details(
     error: &(dyn std::error::Error + 'static),
     details: &mut McpSensitiveDetails,
@@ -147,8 +169,19 @@ fn collect_sensitive_details(
             | McpHttpClientError::Route(_)
             | McpHttpClientError::Peer(_) => {}
             McpHttpClientError::MessageTooLarge { .. } => {}
-            McpHttpClientError::HttpStatus { endpoint, body, .. }
-            | McpHttpClientError::InvalidJsonRpc { endpoint, body, .. } => {
+            McpHttpClientError::HttpStatus {
+                endpoint,
+                body,
+                diagnostics,
+                ..
+            } => {
+                details.endpoint.get_or_insert_with(|| endpoint.clone());
+                details.response_body.get_or_insert_with(|| body.clone());
+                details
+                    .diagnostics
+                    .get_or_insert_with(|| diagnostics.as_ref().clone());
+            }
+            McpHttpClientError::InvalidJsonRpc { endpoint, body, .. } => {
                 details.endpoint.get_or_insert_with(|| endpoint.clone());
                 details.response_body.get_or_insert_with(|| body.clone());
             }
@@ -373,13 +406,42 @@ impl BoundedHttpClient {
         response: reqwest::Response,
     ) -> Result<McpHttpClientError, McpHttpClientError> {
         let status = response.status().as_u16();
+        let diagnostics = http_status_diagnostics(status, response.headers());
         let body = self.bounded_body(response).await?;
         Ok(McpHttpClientError::HttpStatus {
             status,
             endpoint: uri,
             body: body.into(),
+            diagnostics: Box::new(diagnostics),
         })
     }
+}
+
+fn http_status_diagnostics(status: u16, headers: &HeaderMap) -> ResponseDiagnostics {
+    let mut diagnostics = ResponseDiagnostics::default().with_status(status);
+    if let Some(retry_after) = retry_after_from_headers(headers) {
+        diagnostics = diagnostics.with_retry_after(retry_after);
+    }
+    let request_id = [
+        "x-request-id",
+        "request-id",
+        "x-goog-request-id",
+        "x-amzn-requestid",
+    ]
+    .into_iter()
+    .find_map(|name| headers.get(name)?.to_str().ok())
+    .filter(|value| {
+        !value.is_empty()
+            && value.len() <= 256
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+            })
+    })
+    .and_then(|value| PublicDiagnosticText::new(value.to_owned()).ok());
+    if let Some(request_id) = request_id {
+        diagnostics = diagnostics.with_request_id(request_id);
+    }
+    diagnostics
 }
 
 impl StreamableHttpClient for BoundedHttpClient {
@@ -539,6 +601,7 @@ impl BoundedHttpClient {
             return Ok(StreamableHttpPostResponse::Accepted);
         }
         if !status.is_success() {
+            let diagnostics = http_status_diagnostics(status.as_u16(), response.headers());
             let body = self
                 .bounded_body(response)
                 .await
@@ -557,6 +620,7 @@ impl BoundedHttpClient {
                     status: status.as_u16(),
                     endpoint: uri,
                     body: body.into(),
+                    diagnostics: Box::new(diagnostics),
                 },
             ));
         }

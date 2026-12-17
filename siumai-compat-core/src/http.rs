@@ -11,9 +11,7 @@ use siumai_core::{
     PublicDiagnosticText, ResponseDiagnostics, SensitiveResponse, StreamTerminal,
 };
 use siumai_transport::{ReplaySafety, RequestBody, RequestHeaders, RequestPlan, RequestTarget};
-use siumai_transport::{
-    ResponseHeaders, TransportResponse, TransportStreamResponse, parse_retry_after,
-};
+use siumai_transport::{ResponseHeaders, TransportResponse, TransportStreamResponse};
 
 pub fn decode_json<T: DeserializeOwned>(body: &[u8], message: &'static str) -> Result<T, Error> {
     serde_json::from_slice(body)
@@ -87,15 +85,15 @@ pub fn diagnostic_value(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Decode the server's `Retry-After` hint in either of its HTTP formats.
+/// Decode the server's bounded retry-after hint (`retry-after-ms` or RFC 9110 `Retry-After`).
 pub fn retry_delay(headers: &ResponseHeaders) -> Option<Duration> {
-    parse_retry_after(header_text(headers, "retry-after")?)
+    headers.retry_after()
 }
 
 /// Build diagnostics for an endpoint that supplies its own request ID rules.
 pub fn status_diagnostics(status: StatusCode, headers: &ResponseHeaders) -> ResponseDiagnostics {
     let diagnostics = ResponseDiagnostics::default().with_status(status.as_u16());
-    match retry_delay(headers) {
+    match headers.retry_after() {
         Some(delay) => diagnostics.with_retry_after(delay),
         None => diagnostics,
     }
@@ -130,28 +128,45 @@ pub struct CapturedResponse {
     status: StatusCode,
     headers: ResponseHeaders,
     body: Vec<u8>,
+    truncated: bool,
 }
 
 impl CapturedResponse {
     /// Capture one extra byte so sensitive diagnostics can report truncation.
     pub fn from_response(response: TransportResponse) -> Self {
         let (status, headers, body) = response.into_parts();
+        let truncated = body.len() > ERROR_CAPTURE_BYTES;
         Self {
             status,
             headers,
             body: body[..body.len().min(ERROR_CAPTURE_BYTES + 1)].to_vec(),
+            truncated,
         }
     }
 
     /// Collect a bounded error body from a streaming HTTP response.
+    ///
+    /// Explicit caller cancellation still returns `Err(Cancelled)`. Any other
+    /// error while draining the rejected response body marks `body_truncated`
+    /// and preserves the already-received HTTP status and headers (such as
+    /// `429` and `Retry-After`).
     pub async fn from_stream(response: TransportStreamResponse) -> Result<Self, Error> {
         let (status, headers, mut stream) = response.into_parts();
         let mut body = Vec::new();
+        let mut truncated = false;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) if error.kind() == ErrorKind::Cancelled => return Err(error),
+                Err(_) => {
+                    truncated = true;
+                    break;
+                }
+            };
             let remaining = ERROR_CAPTURE_BYTES + 1 - body.len();
             body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
             if chunk.len() >= remaining {
+                truncated = true;
                 break;
             }
         }
@@ -159,6 +174,7 @@ impl CapturedResponse {
             status,
             headers,
             body,
+            truncated,
         })
     }
 
@@ -188,7 +204,8 @@ impl CapturedResponse {
     ) -> Error {
         Error::new(kind, message)
             .with_diagnostics(
-                diagnostics.with_body_truncated(self.body.len() > ERROR_CAPTURE_BYTES),
+                diagnostics
+                    .with_body_truncated(self.truncated || self.body.len() > ERROR_CAPTURE_BYTES),
             )
             .with_sensitive_response(SensitiveResponse::with_limit(
                 raw_response_headers(&self.headers),

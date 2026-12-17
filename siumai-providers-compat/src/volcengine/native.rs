@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use http::Method;
 use serde::de::DeserializeOwned;
-use siumai_core::{CallOptions, Error, ErrorKind, ProviderInstanceId, ResponseDiagnostics};
+use siumai_core::{CallOptions, Error, ErrorKind, ProviderInstanceId};
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestBody, RequestTarget};
 
 use siumai_compat_core::http::openai::resource_error as openai_resource_error;
@@ -66,7 +66,8 @@ pub(crate) async fn execute_json<T: DeserializeOwned>(
         let sensitive = capture_response(&headers, &body);
         error
             .with_diagnostics(
-                ResponseDiagnostics::default()
+                headers
+                    .diagnostics()
                     .with_status(status.as_u16())
                     .with_body_truncated(sensitive.was_truncated()),
             )

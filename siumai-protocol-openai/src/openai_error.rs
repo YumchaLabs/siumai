@@ -48,6 +48,8 @@ pub struct OpenAiErrorMetadata {
     code: Option<String>,
     error_type: Option<String>,
     param: Option<String>,
+    retry_after: Option<Duration>,
+    retry_after_conflict: bool,
 }
 
 impl OpenAiErrorMetadata {
@@ -62,6 +64,21 @@ impl OpenAiErrorMetadata {
     pub fn param(&self) -> Option<&str> {
         self.param.as_deref()
     }
+
+    /// Return the unambiguous bounded retry-after hint from the JSON error body, if present.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+
+    /// Merge the body's retry-after hint into `diagnostics`, clearing it when independent hints disagree.
+    pub fn merge_retry_after(&self, diagnostics: ResponseDiagnostics) -> ResponseDiagnostics {
+        let parsed = if self.retry_after_conflict {
+            Err(())
+        } else {
+            Ok(self.retry_after)
+        };
+        apply_retry_after(diagnostics, parsed)
+    }
 }
 
 /// Decode only bounded, matchable identifiers; raw provider text remains sensitive.
@@ -71,10 +88,16 @@ pub fn decode_error_metadata(body: &[u8]) -> Option<OpenAiErrorMetadata> {
     if inspection.exhausted {
         return Some(OpenAiErrorMetadata::default());
     }
+    let (retry_after, retry_after_conflict) = match unique_copy_result(&inspection.retry_after) {
+        Ok(value) => (value, false),
+        Err(()) => (None, true),
+    };
     Some(OpenAiErrorMetadata {
         code: unique_string(&inspection.codes),
         error_type: unique_string(&inspection.types),
         param: unique_string(&inspection.params),
+        retry_after,
+        retry_after_conflict,
     })
 }
 
@@ -212,7 +235,14 @@ fn merge_diagnostics(
     if let Some(param) = unique_string(&inspection.params).and_then(public_identifier) {
         diagnostics = diagnostics.with_provider_param(param);
     }
-    match unique_copy_result(&inspection.retry_after) {
+    apply_retry_after(diagnostics, unique_copy_result(&inspection.retry_after))
+}
+
+fn apply_retry_after(
+    mut diagnostics: ResponseDiagnostics,
+    parsed: Result<Option<Duration>, ()>,
+) -> ResponseDiagnostics {
+    match parsed {
         Ok(Some(retry_after)) => match diagnostics.retry_after() {
             Some(existing) if existing != retry_after => {
                 diagnostics = diagnostics.without_retry_after();

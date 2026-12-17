@@ -3,7 +3,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use siumai_core::{
     CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
@@ -648,10 +647,12 @@ pub(crate) fn provider_status_error(response: TransportResponse) -> Error {
 
 pub(super) fn captured_status_error(response: CapturedResponse) -> Error {
     let headers = response.headers();
-    let kind = match response.status() {
-        StatusCode::UNAUTHORIZED => ErrorKind::Authentication,
-        StatusCode::FORBIDDEN => ErrorKind::Authorization,
-        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimited,
+    let kind = match response.status().as_u16() {
+        401 => ErrorKind::Authentication,
+        403 => ErrorKind::Authorization,
+        408 | 504 => ErrorKind::Timeout,
+        429 => ErrorKind::RateLimited,
+        500 | 502 | 503 | 529 => ErrorKind::Unavailable,
         _ => ErrorKind::Provider,
     };
     let mut diagnostics = response.diagnostics();

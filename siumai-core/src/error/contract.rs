@@ -577,6 +577,20 @@ impl Error {
             .and_then(|diag| diag.provider_code())
     }
 
+    /// Convenience accessor for the sanitized provider error type, if present.
+    pub fn provider_type(&self) -> Option<&str> {
+        self.diagnostics
+            .as_deref()
+            .and_then(|diag| diag.provider_type())
+    }
+
+    /// Convenience accessor for the sanitized provider request identifier, if present.
+    pub fn request_id(&self) -> Option<&str> {
+        self.diagnostics
+            .as_deref()
+            .and_then(|diag| diag.request_id())
+    }
+
     /// Return `true` when this error kind is commonly transient and may be retried
     /// when submission safety permits.
     pub fn is_retryable(&self) -> bool {
@@ -874,10 +888,14 @@ mod tests {
         let diagnostics = ResponseDiagnostics::default()
             .with_status(429)
             .with_provider_code("rate_limit".into())
+            .with_provider_type("rate_limit_error".into())
+            .with_request_id("req-123".into())
             .with_retry_after(Duration::from_secs(5));
         let mut err = Error::new(ErrorKind::RateLimited, "interrupted")
             .with_partial(partial.clone())
             .with_diagnostics(diagnostics);
+        assert_eq!(err.provider_type(), Some("rate_limit_error"));
+        assert_eq!(err.request_id(), Some("req-123"));
         assert_eq!(err.partial(), Some(&partial));
         assert_eq!(err.status(), Some(429));
         assert_eq!(err.provider_code(), Some("rate_limit"));
