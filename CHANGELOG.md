@@ -4,9 +4,11 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.3](https://github.com/YumchaLabs/siumai/compare/v0.12.2...v0.12.3) - 2026-12-17
+
 ### Added
 
-- *(core/transport/mcp)* **Complete `Retry-After` and error-diagnostics propagation**:
+- *(core/transport/mcp)* **Complete `Retry-After` and error-diagnostics propagation** ([#45](https://github.com/YumchaLabs/siumai/pull/45)):
   - Added `Error::request_id()` and `Error::provider_type()` convenience accessors on `siumai_core::Error`, matching `status()`, `retry_after()`, and `provider_code()`.
   - Added `parse_retry_after_ms`, `retry_after_from_headers`, and `ResponseHeaders::retry_after()` in `siumai-transport`, preferring valid sub-second `retry-after-ms` over RFC 9110 `Retry-After`, resolving identical duplicate headers while clearing conflicting/malformed duplicates, and recognizing `x-goog-request-id` and `x-amzn-requestid` in `ResponseHeaders::diagnostics()`.
   - Added `siumai_protocol_gemini::error` bounded parsing for Google RPC `error.status` and `google.rpc.RetryInfo.retryDelay`, plus `OpenAiErrorMetadata::{retry_after, merge_retry_after}` for HTTP error bodies.
@@ -14,7 +16,7 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ### Fixed
 
-- *(providers/transport)* Closed remaining `Retry-After` and status-classification gaps across providers:
+- *(providers/transport)* **Closed remaining `Retry-After` and status-classification gaps across providers** ([#45](https://github.com/YumchaLabs/siumai/pull/45)):
   - Preserved `Retry-After`, `retry-after-ms`, `x-goog-request-id` / `x-amzn-requestid`, and `provider_code` in Gemini (including Vertex Gemini HTTP and in-band SSE `RetryInfo.retryDelay`) and Amazon Bedrock HTTP error diagnostics.
   - Updated `CapturedResponse::from_stream` so mid-body I/O errors while draining a rejected streaming response (such as `429` + `Retry-After`) mark `body_truncated` and retain the HTTP status and headers instead of collapsing into a bare transport error (while still honoring explicit caller cancellation).
   - Merged OpenAI-family JSON body `retry_after` / `retry_after_ms` into HTTP error diagnostics (not only in-band SSE errors) and aligned `siumai_compat_core::http::retry_delay` onto `ResponseHeaders::retry_after()`.
