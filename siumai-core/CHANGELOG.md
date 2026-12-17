@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3](https://github.com/YumchaLabs/siumai/compare/siumai-core-v0.12.2...siumai-core-v0.12.3) - 2026-12-17
+
+### Fixed
+
+- *(errors)* propagate Retry-After, retry-after-ms, and diagnostics across providers ([#45](https://github.com/YumchaLabs/siumai/pull/45))
+
 ## [0.12.2](https://github.com/YumchaLabs/siumai/compare/siumai-core-v0.12.1...siumai-core-v0.12.2) - 2026-12-16
 
 ### Added
