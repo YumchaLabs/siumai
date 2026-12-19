@@ -4,6 +4,12 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.4](https://github.com/YumchaLabs/siumai/compare/v0.12.3...v0.12.4) - 2026-12-19
+
+### Fixed
+
+- *(runtime,server,core)* align streaming refusal, UI resume, repair history, and batch contracts ([#47](https://github.com/YumchaLabs/siumai/pull/47))
+
 ### Added
 
 - *(runtime/server/core)* **Resumable UI projection, borrowed approval validation, and cache/preview/budget controls**:
