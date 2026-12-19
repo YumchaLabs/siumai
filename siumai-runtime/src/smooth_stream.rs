@@ -95,6 +95,10 @@ pub(crate) struct TextBuffer {
 }
 
 impl TextBuffer {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.start == self.text.len()
+    }
+
     pub(crate) fn append(&mut self, delta: String) {
         if self.start == self.text.len() {
             self.text = delta;

@@ -23,7 +23,9 @@ pub use messages::{
     UiApprovalDecision, UiMessage, UiMessageError, UiMessagePart, UiMessageRole, UiToolApproval,
     UiToolState, convert_ui_messages_to_model_messages, extract_ui_approval_decisions,
 };
-pub use run::project_run_stream_to_ui_chunks;
+mod resume;
+pub use resume::{UiStreamResumeState, UiStreamStateHandle};
+pub use run::{project_run_stream_to_ui_chunks, project_run_stream_to_ui_chunks_with_state};
 
 pub const UI_MESSAGE_STREAM_HEADER: &str = "x-vercel-ai-ui-message-stream";
 pub const UI_MESSAGE_STREAM_VERSION: &str = "v1";

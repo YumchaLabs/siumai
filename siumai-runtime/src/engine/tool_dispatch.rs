@@ -52,9 +52,7 @@ pub(super) async fn dispatch_tools(
     requests: Vec<IndexedAuthorizedCall>,
     results: &mut Vec<IndexedResult>,
 ) -> Option<Halt> {
-    let stop = context.execute_requests(requests, results).await;
-    results.sort_unstable_by_key(|result| result.ordinal);
-    stop
+    context.execute_requests(requests, results).await
 }
 
 impl ToolDispatchContext<'_> {
@@ -86,7 +84,6 @@ impl ToolDispatchContext<'_> {
                 let attempt = self.attempt_context().run(request).await;
                 let progress = self.process_attempt(attempt).await;
                 results.extend(progress.results);
-                results.sort_unstable_by_key(|result| result.ordinal);
                 if let Some(stop) = progress.stop {
                     return Some(stop);
                 }
@@ -150,7 +147,6 @@ impl ToolDispatchContext<'_> {
                 .first()
                 .map_or(usize::MAX, |result| result.ordinal);
             results.extend(progress.results);
-            results.sort_unstable_by_key(|result| result.ordinal);
             if let Some(stop) = progress.stop {
                 match stop {
                     Halt::Stop(ref reason)

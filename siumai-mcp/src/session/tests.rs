@@ -17,8 +17,8 @@ use siumai_runtime::tool::{
     ToolSet,
 };
 use siumai_runtime::{
-    IndeterminateEffect, RunEvent, RunOutcome, RunStopReason, ToolOutcomeAction, ToolOutcomePolicy,
-    generate_text, stream_text,
+    Agent, ApprovalContinuation, IndeterminateEffect, RunEvent, RunOutcome, RunStopReason,
+    ToolOutcomeAction, ToolOutcomePolicy, generate_text, stream_text,
 };
 use tokio::io::{
     AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
@@ -93,6 +93,19 @@ impl MockPeer {
         let request = self.request("tools/list").await;
         self.reply(&request, json!({"tools": [lookup_tool()]}))
             .await;
+    }
+
+    async fn invalidate_catalog(&mut self, session: &McpSession) {
+        assert!(!session.catalog_is_stale());
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+            .await;
+        timeout(TEST_TIMEOUT, async {
+            while !session.catalog_is_stale() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session observed tools/list_changed");
     }
 
     async fn expect_call(&mut self) -> Value {
@@ -299,15 +312,7 @@ async fn list_changed_invalidates_bindings_without_waiting_for_admitted_call() {
         },
         async {
             let call = peer.expect_call().await;
-            peer.send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
-                .await;
-            timeout(TEST_TIMEOUT, async {
-                while !session.catalog_is_stale() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            peer.invalidate_catalog(&session).await;
             peer.reply(
                 &call,
                 json!({"content": [{"type": "text", "text": LOOKUP_RESULT}]}),
@@ -349,6 +354,91 @@ async fn discovery_cannot_publish_a_catalog_invalidated_before_its_reply() {
     assert!(session.catalog_is_stale());
     assert_eq!(bindings(&session, &mut peer).await.len(), 1);
     assert!(!session.catalog_is_stale());
+}
+
+async fn pending_lookup(
+    session: &McpSession,
+    peer: &mut MockPeer,
+    cancellation: Cancellation,
+) -> ApprovalContinuation {
+    let agent = Agent::builder(LookupModel::new())
+        .tool_set(bindings(session, peer).await)
+        .tool_outcome_policy(stop_on_failure())
+        .cancellation(cancellation)
+        .build()
+        .unwrap();
+    let RunOutcome::Suspended(suspension) = agent.generate("Look up Rust").await.unwrap() else {
+        panic!("expected external approval for lookup");
+    };
+    let [request] = suspension.pending_requests() else {
+        panic!("expected one pending approval");
+    };
+    assert_eq!(request.call_id(), "call-1");
+    assert_eq!(request.call().name(), "lookup");
+    assert_eq!(request.call().arguments(), &json!({"key": "rust"}));
+    assert_eq!(request.effect(), ToolEffect::SideEffecting);
+
+    // A call sent before approval would arrive ahead of the ping response.
+    peer.send(json!({"jsonrpc": "2.0", "id": "pending", "method": "ping"}))
+        .await;
+    assert_eq!(peer.receive().await.unwrap()["id"], "pending");
+    suspension.into_continuation()
+}
+
+async fn assert_stale_approval_rejected(
+    continuation: ApprovalContinuation,
+    session: &McpSession,
+    peer: &mut MockPeer,
+) {
+    let outcome = timeout(
+        TEST_TIMEOUT,
+        continuation.resume([("call-1", ApprovalDecision::Approve)]),
+    )
+    .await
+    .expect("stale binding must fail locally")
+    .unwrap();
+    assert_eq!(
+        stopped_tool_outcome(outcome),
+        ToolOutcome::ExecutionFailed {
+            message: McpError::CatalogFingerprintMismatch.to_string(),
+            retryable: false,
+            details: None,
+        }
+    );
+    session.close().await.unwrap();
+    assert!(
+        peer.receive().await.is_none(),
+        "stale approval sent a request"
+    );
+}
+
+#[tokio::test]
+async fn list_changed_during_pending_approval_prevents_dispatch() {
+    let (session, mut peer) = MockPeer::connect(McpSessionConfig::default()).await;
+    let continuation = pending_lookup(&session, &mut peer, Cancellation::new()).await;
+    peer.invalidate_catalog(&session).await;
+    assert_stale_approval_rejected(continuation, &session, &mut peer).await;
+}
+
+#[tokio::test]
+async fn rediscovering_a_changed_schema_does_not_reauthorize_pending_arguments() {
+    let (session, mut peer) = MockPeer::connect(McpSessionConfig::default()).await;
+    let continuation = pending_lookup(&session, &mut peer, Cancellation::new()).await;
+    peer.invalidate_catalog(&session).await;
+
+    let (catalog, ()) = tokio::join!(session.discover_tools(), async {
+        let list = peer.request("tools/list").await;
+        let mut replacement = lookup_tool();
+        replacement["inputSchema"]["properties"]["key"]["type"] = json!("integer");
+        peer.reply(&list, json!({"tools": [replacement]})).await;
+    });
+    let updated = catalog.unwrap().into_tool_set();
+    assert!(!session.catalog_is_stale());
+    assert_ne!(
+        updated.get("lookup").unwrap().identity(),
+        continuation.pending_requests()[0].binding()
+    );
+    assert_stale_approval_rejected(continuation, &session, &mut peer).await;
 }
 
 struct CountingApproval {
@@ -451,6 +541,47 @@ async fn json_rpc_and_tool_errors_are_sanitized_known_remote_outcomes() {
     }
     session.close().await.unwrap();
     assert!(peer.receive().await.is_none());
+}
+
+#[tokio::test]
+async fn approved_call_timeout_after_submission_is_indeterminate_without_replay() {
+    let config = McpSessionConfig::default()
+        .with_call_timeout(STALL_TIMEOUT)
+        .unwrap();
+    assert_approved_call_interrupted(config, |_| {}).await;
+}
+
+#[tokio::test]
+async fn approved_call_cancellation_after_submission_is_indeterminate_without_replay() {
+    assert_approved_call_interrupted(McpSessionConfig::default(), |token| token.cancel()).await;
+}
+
+async fn assert_approved_call_interrupted(
+    config: McpSessionConfig,
+    after_submission: impl FnOnce(Cancellation),
+) {
+    let (session, mut peer) = MockPeer::connect(config).await;
+    let cancellation = Cancellation::new();
+    let continuation = pending_lookup(&session, &mut peer, cancellation.clone()).await;
+    let pending = continuation.pending_requests()[0].clone();
+    let (result, ()) = tokio::join!(
+        continuation.resume([(pending.call_id(), ApprovalDecision::Approve)]),
+        async {
+            peer.expect_call().await;
+            after_submission(cancellation);
+            assert!(peer.receive().await.is_none(), "approved call was replayed");
+        },
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Tool);
+    let effect = IndeterminateEffect::from_error(&error).expect("unconfirmed remote effect");
+    assert_eq!(effect.call_id, pending.call_id());
+    assert_eq!(effect.binding_fingerprint, pending.binding().fingerprint);
+    assert!(matches!(
+        session.discover_tools().await,
+        Err(McpError::Closed)
+    ));
+    session.close().await.unwrap();
 }
 
 #[tokio::test]

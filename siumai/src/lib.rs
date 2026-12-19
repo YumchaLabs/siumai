@@ -142,12 +142,12 @@ pub use self::runtime::{
     Agent, AgentBuilder, ApprovalContinuation, ApprovalSuspension, BatchOptions, BudgetError,
     Conversation, ConversationError, DecideCall, DecideChoice, DecideResult, DeferredTool,
     DeferredToolSet, FinishEvent, GenerateTextCall, IntoTool, LazyModel, ModelSource, Output,
-    OutputMode, PrepareStepContext, PrepareStepResult, RepairPolicy, RunBudget, RunBudgetBuilder,
-    RunEvent, RunOutcome, RunResult, RunStopReason, RunStopReport, RunStream, RunTimeouts,
-    SmoothChunking, SmoothStreamOptions, StepOptions, StepRecord, StepSummary, StepUsageSummary,
-    StopWhen, StreamTextCall, Tool, ToolContext, ToolError, ToolOutput, ToolSearchOptions,
-    UsageCoverage, batch_map, batch_map_bounded, decide, decide_bool, generate_object,
-    generate_text, smooth_text_stream, stream_object, stream_text,
+    OutputMode, PrepareStepContext, PrepareStepResult, RepairPolicy, ResumedStepProgress,
+    RunBudget, RunBudgetBuilder, RunEvent, RunOutcome, RunResult, RunStopReason, RunStopReport,
+    RunStream, RunTimeouts, SmoothChunking, SmoothStreamOptions, StepOptions, StepRecord,
+    StepResetReason, StepSummary, StepUsageSummary, StopWhen, StreamTextCall, Tool, ToolContext,
+    ToolError, ToolOutput, ToolSearchOptions, UsageCoverage, batch_map, batch_map_bounded, decide,
+    decide_bool, generate_object, generate_text, smooth_text_stream, stream_object, stream_text,
 };
 #[cfg(feature = "macros")]
 pub use siumai_macros::tool;

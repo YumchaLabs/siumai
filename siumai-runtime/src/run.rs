@@ -1,5 +1,8 @@
 //! Observability, reports, and streaming consumers for the run engine.
 
+mod progress;
+pub use progress::ResumedStepProgress;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::pin::Pin;
@@ -140,6 +143,7 @@ impl StepRecord {
 #[derive(Clone, Default)]
 pub struct RunReport {
     pub(crate) messages: Vec<Message>,
+    pub(crate) history_source: Option<ModelDescriptor>,
     pub(crate) steps: Vec<StepRecord>,
     pub(crate) model_transitions: Vec<ModelTransitionRecord>,
     pub(crate) usage_summary: StepUsageSummary,
@@ -163,6 +167,8 @@ impl fmt::Debug for RunReport {
 }
 
 impl RunReport {
+    /// Committed transcript. Message overrides supplied by `prepare_step` during repair
+    /// affect that request only and never replace conversation history.
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
@@ -358,6 +364,14 @@ pub enum RunStatus {
     Failed,
 }
 
+/// Why provisional content from the current step was withdrawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StepResetReason {
+    /// A terminal refusal replaced the streamed draft.
+    AuthoritativeRefusal,
+}
+
 /// A canonical event from one run. Structured text is emitted only after validation.
 #[non_exhaustive]
 pub enum RunEvent {
@@ -370,6 +384,11 @@ pub enum RunEvent {
         descriptor: ModelDescriptor,
         route: Option<RouteId>,
         is_repair: bool,
+    },
+    /// Discard all displayed parts since this step started.
+    StepReset {
+        step: u32,
+        reason: StepResetReason,
     },
     ModelTransition {
         transition: Box<ModelTransitionRecord>,
@@ -445,6 +464,7 @@ impl fmt::Debug for RunEvent {
         let name = match self {
             Self::Started { .. } => "Started",
             Self::StepStarted { .. } => "StepStarted",
+            Self::StepReset { .. } => "StepReset",
             Self::ModelTransition { .. } => "ModelTransition",
             Self::Model { .. } => "Model",
             Self::TextDelta { .. } => "TextDelta",
@@ -478,7 +498,8 @@ pub struct RunStream<T = String> {
     cancellation: Cancellation,
     mode: OutputMode,
     terminal_seen: bool,
-    step_emitted_text_bytes: usize,
+    progress: ResumedStepProgress,
+    resumed_step_progress: Option<ResumedStepProgress>,
     smooth_buffer: TextBuffer,
 }
 
@@ -498,7 +519,7 @@ impl<T> RunStream<T> {
         cancellation: Cancellation,
         mode: OutputMode,
         startup_events: VecDeque<RunEvent>,
-        step_emitted_text_bytes: usize,
+        resumed_step_progress: Option<ResumedStepProgress>,
     ) -> Self {
         Self {
             driver: Some(driver),
@@ -508,7 +529,8 @@ impl<T> RunStream<T> {
             cancellation,
             mode,
             terminal_seen: false,
-            step_emitted_text_bytes,
+            progress: ResumedStepProgress::resumed(resumed_step_progress.as_ref()),
+            resumed_step_progress,
             smooth_buffer: TextBuffer::default(),
         }
     }
@@ -518,14 +540,26 @@ impl<T> RunStream<T> {
         self.mode == OutputMode::Text
     }
 
+    /// Progress inherited from the prior stream at an approval boundary.
+    pub fn resumed_step_progress(&self) -> Option<&ResumedStepProgress> {
+        self.resumed_step_progress.as_ref()
+    }
+
     fn track_event(&mut self, event: &RunEvent) {
         match event {
-            RunEvent::StepStarted { .. } => {
-                self.step_emitted_text_bytes = 0;
+            RunEvent::StepStarted { index, .. } => {
+                self.progress = ResumedStepProgress::new(*index);
             }
+            RunEvent::StepReset { step, .. } => {
+                self.progress = ResumedStepProgress::new(*step);
+                self.smooth_buffer = TextBuffer::default();
+            }
+            RunEvent::Model { event, .. } => self.progress.model(event),
+            RunEvent::ToolPrepared { call, .. } => self.progress.call(call.id()),
+            RunEvent::ApprovalRequested { request } => self.progress.call(request.call_id()),
+            RunEvent::ToolCompleted { result, .. } => self.progress.result(&result.call_id),
             RunEvent::TextDelta { delta, .. } => {
-                self.step_emitted_text_bytes =
-                    self.step_emitted_text_bytes.saturating_add(delta.len());
+                self.progress.text_bytes = self.progress.text_bytes.saturating_add(delta.len());
             }
             _ => {}
         }
@@ -562,11 +596,11 @@ impl<T> RunStream<T> {
                 Ok(RunEvent::TextDelta { delta, .. }) => return Some(Ok(delta)),
                 Ok(RunEvent::StepFinished { record }) if self.mode == OutputMode::Text => {
                     if let Some(final_text) = record.response().output_text()
-                        && self.step_emitted_text_bytes < final_text.len()
-                        && final_text.is_char_boundary(self.step_emitted_text_bytes)
+                        && self.progress.text_bytes < final_text.len()
+                        && final_text.is_char_boundary(self.progress.text_bytes)
                     {
-                        let remainder = final_text[self.step_emitted_text_bytes..].to_owned();
-                        self.step_emitted_text_bytes = final_text.len();
+                        let remainder = final_text[self.progress.text_bytes..].to_owned();
+                        self.progress.text_bytes = final_text.len();
                         return Some(Ok(remainder));
                     }
                 }
@@ -595,7 +629,11 @@ impl<T> RunStream<T> {
                 } else if eof {
                     break;
                 } else {
-                    match self.next_text_delta().await {
+                    let next = self.next_text_delta().await;
+                    if self.smooth_buffer.is_empty() {
+                        scanned = 0;
+                    }
+                    match next {
                         Some(Ok(delta)) => self.smooth_buffer.append(delta),
                         Some(Err(error)) => {
                             self.smooth_buffer = TextBuffer::default();
@@ -678,11 +716,8 @@ impl<T> Stream for RunStream<T> {
             return Poll::Ready(Some(Ok(event)));
         }
         if let Some(driver) = &mut self.driver
-            && let Poll::Ready(mut outcome) = driver.as_mut().poll(cx)
+            && let Poll::Ready(outcome) = driver.as_mut().poll(cx)
         {
-            if let Ok(RunOutcome::Suspended(suspension)) = &mut outcome {
-                suspension.set_step_emitted_text_bytes(self.step_emitted_text_bytes);
-            }
             self.driver = None;
             self.outcome = Some(outcome.map(Box::new).map_err(Arc::new));
         }
@@ -692,6 +727,13 @@ impl<T> Stream for RunStream<T> {
         }
         if self.outcome.is_none() {
             return Poll::Pending;
+        }
+        // The driver may settle before the last approval events leave the queue.
+        let this = &mut *self;
+        if let Some(Ok(outcome)) = &mut this.outcome
+            && let RunOutcome::Suspended(suspension) = outcome.as_mut()
+        {
+            suspension.set_progress(std::mem::take(&mut this.progress));
         }
         self.terminal_seen = true;
         Poll::Ready(self.outcome.as_ref().map(|outcome| match outcome {

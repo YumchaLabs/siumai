@@ -21,6 +21,15 @@ fn request() -> LanguageRequest {
     LanguageRequest::new(vec![Message::user("test prompt")])
 }
 
+fn structured_request(schema: serde_json::Value) -> LanguageRequest {
+    request().with_structured_output(StructuredOutputSpec {
+        name: "fixture".to_owned(),
+        description: None,
+        strict: true,
+        schema,
+    })
+}
+
 fn text_response(text: &str) -> LanguageResponse {
     LanguageResponse::completed(
         vec![ContentPart::text(text)],
@@ -44,8 +53,15 @@ fn completed(response: LanguageResponse) -> Result<LanguageStreamEvent, Error> {
 }
 
 async fn terminal_event(model: &impl LanguageModel) -> LanguageStreamEvent {
+    terminal_event_for(model, request()).await
+}
+
+async fn terminal_event_for(
+    model: &impl LanguageModel,
+    request: LanguageRequest,
+) -> LanguageStreamEvent {
     model
-        .stream(request(), CallOptions::default())
+        .stream(request, CallOptions::default())
         .await
         .unwrap()
         .fold(None, |_, event| async { Some(event) })
@@ -369,6 +385,85 @@ async fn response_guardrail_runs_in_both_modes_and_only_retains_usage() {
     ));
 }
 
+async fn assert_stream_text(model: &impl LanguageModel, request: LanguageRequest, expected: &str) {
+    let event = terminal_event_for(model, request).await;
+    let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = event else {
+        panic!("unexpected terminal: {event:?}");
+    };
+    assert_eq!(response.output_text().as_deref(), Some(expected));
+}
+
+#[tokio::test]
+async fn structured_output_retries_bypass_the_cache_by_default() {
+    let mock = MockLanguageModel::new()
+        .with_text("{")
+        .with_text("{}")
+        .with_text("{")
+        .with_text("{}");
+    let store = Arc::new(RecordingCache::default());
+    let model = wrap_language_model(mock.clone()).layer(CacheMiddleware::new(store.clone()));
+    let request = structured_request(json!({"type":"object"}));
+
+    for expected in ["{", "{}"] {
+        let response = model
+            .generate(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.output_text().as_deref(), Some(expected));
+    }
+    for expected in ["{", "{}"] {
+        assert_stream_text(&model, request.clone(), expected).await;
+    }
+    assert_eq!(mock.call_count(), 4);
+    assert!(store.lookups.lock().unwrap().is_empty());
+    assert!(store.inserts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn structured_output_cache_opt_in_replays_raw_text_across_call_modes() {
+    let mock = MockLanguageModel::new().with_text("{").with_text("[");
+    let model = wrap_language_model(mock.clone())
+        .layer(CacheMiddleware::in_memory(2).cache_structured_output(true));
+    let object = structured_request(json!({"type":"object"}));
+    let array = structured_request(json!({"type":"array"}));
+
+    let generated = model
+        .generate(object.clone(), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(generated.output_text().as_deref(), Some("{"));
+    assert_stream_text(&model, object, "{").await;
+
+    assert_stream_text(&model, array.clone(), "[").await;
+    let replayed = model.generate(array, CallOptions::default()).await.unwrap();
+    assert_eq!(replayed.output_text().as_deref(), Some("["));
+    assert_eq!(mock.call_count(), 2);
+}
+
+#[tokio::test]
+async fn structured_output_cache_opt_in_still_bypasses_deep_and_oversized_schemas() {
+    let mock = MockLanguageModel::echo();
+    let store = Arc::new(RecordingCache::default());
+    let model = wrap_language_model(mock.clone())
+        .layer(CacheMiddleware::new(store.clone()).cache_structured_output(true));
+    let deep = (0..80).fold(json!({}), |value, _| json!({"nested": value}));
+    let oversized = json!({"description": "x".repeat(64 * 1024)});
+    for schema in [deep, oversized] {
+        let request = structured_request(schema);
+        model
+            .generate(request.clone(), CallOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            terminal_event_for(&model, request).await,
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { .. })
+        ));
+    }
+    assert_eq!(mock.call_count(), 4);
+    assert!(store.lookups.lock().unwrap().is_empty());
+    assert!(store.inserts.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn cache_keys_preserve_schema_property_order_and_distinguish_tool_suppression_and_api_modes()
 {
@@ -377,18 +472,10 @@ async fn cache_keys_preserve_schema_property_order_and_distinguish_tool_suppress
         .with_text("reordered")
         .with_text("suppressed")
         .with_text("second mode");
-    let cache = CacheMiddleware::in_memory(5);
+    let cache = CacheMiddleware::in_memory(5).cache_structured_output(true);
     let model = wrap_language_model(mock.clone()).layer(cache.clone());
-    let schema = |schema| {
-        request().with_structured_output(StructuredOutputSpec {
-            name: "fixture".to_owned(),
-            description: None,
-            strict: true,
-            schema,
-        })
-    };
-    let first = schema(json!({"type":"object", "properties": {"a":{},"b":{}}}));
-    let reordered = schema(json!({"type":"object", "properties": {"b":{},"a":{}}}));
+    let first = structured_request(json!({"type":"object", "properties": {"a":{},"b":{}}}));
+    let reordered = structured_request(json!({"type":"object", "properties": {"b":{},"a":{}}}));
     let options = CallOptions::default();
 
     let events: Vec<_> = model
@@ -940,13 +1027,6 @@ async fn cache_bypasses_invalid_oversized_and_provider_specific_requests() {
     let large_media =
         Message::user_parts([ContentPart::image_bytes("image/png", vec![0; 8 * 1024 + 1])])
             .unwrap();
-    let deep = (0..80).fold(json!({}), |value, _| json!({"nested": value}));
-    let deep_schema = StructuredOutputSpec {
-        name: "deep".to_owned(),
-        description: None,
-        schema: deep,
-        strict: true,
-    };
     let requests = [
         (request().with_temperature(0.75), default.clone()),
         (request().with_temperature(f64::NAN), default.clone()),
@@ -955,10 +1035,6 @@ async fn cache_bypasses_invalid_oversized_and_provider_specific_requests() {
             default.clone(),
         ),
         (LanguageRequest::new(vec![large_media]), default.clone()),
-        (
-            request().with_structured_output(deep_schema),
-            default.clone(),
-        ),
         (request(), provider_options),
     ];
     for (request, options) in &requests {

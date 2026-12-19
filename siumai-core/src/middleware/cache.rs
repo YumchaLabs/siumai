@@ -211,6 +211,10 @@ impl Entries {
 /// provider scope, model, route, and configured instance. Use a dedicated
 /// namespace for each middleware configuration that shares a cache.
 ///
+/// Requests with `structured_output` bypass the cache by default so retries
+/// after schema validation failures reach the model. Use
+/// [`Self::cache_structured_output`] to opt into replaying raw responses.
+///
 /// Calls bypass the cache for explicit positive temperature by default. An
 /// unspecified temperature is eligible. Provider options or annotations,
 /// opaque input, URL media, inline media larger than 8 KiB, invalid requests,
@@ -224,6 +228,7 @@ impl Entries {
 pub struct CacheMiddleware {
     cache: Arc<dyn ResponseCache>,
     cache_non_deterministic: bool,
+    cache_structured_output: bool,
     namespace: Arc<str>,
     key_salt: Arc<[u8]>,
 }
@@ -233,6 +238,7 @@ impl CacheMiddleware {
         Self {
             cache,
             cache_non_deterministic: false,
+            cache_structured_output: false,
             namespace: "default".into(),
             key_salt: Arc::from([]),
         }
@@ -261,6 +267,17 @@ impl CacheMiddleware {
         self
     }
 
+    /// Allow raw response caching for requests with `structured_output`.
+    ///
+    /// Both generation and streaming bypass the cache by default so retries
+    /// after schema validation failures reach the model. Enabling this stores
+    /// eligible responses before validation and can replay malformed JSON.
+    /// Schema depth and cache key size limits still apply.
+    pub fn cache_structured_output(mut self, enabled: bool) -> Self {
+        self.cache_structured_output = enabled;
+        self
+    }
+
     fn key(
         &self,
         model: &dyn LanguageModel,
@@ -269,6 +286,7 @@ impl CacheMiddleware {
     ) -> Option<String> {
         let mut json_nodes_left = MAX_CACHE_KEY_BYTES;
         if options.has_provider_options()
+            || (!self.cache_structured_output && request.structured_output.is_some())
             || (!self.cache_non_deterministic
                 && request
                     .generation
@@ -330,6 +348,7 @@ impl fmt::Debug for CacheMiddleware {
         formatter
             .debug_struct("CacheMiddleware")
             .field("cache_non_deterministic", &self.cache_non_deterministic)
+            .field("cache_structured_output", &self.cache_structured_output)
             .finish_non_exhaustive()
     }
 }

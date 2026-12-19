@@ -2,7 +2,12 @@
 
 ## Status
 
-Accepted
+Superseded
+
+This ADR records the v0.11 durable runtime and snapshot architecture. Since v0.12,
+`siumai-runtime` uses an in-process `RunEngine` and a single-use `ApprovalContinuation`.
+The deadline continues to elapse while approval is pending. The continuation and its
+deadline do not survive a process restart. See [Public API](../architecture/public-api.md).
 
 ## Date
 

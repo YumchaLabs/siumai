@@ -22,6 +22,8 @@ mod history_contract;
 mod model_switching_contract;
 #[path = "runtime_contract/output_contract.rs"]
 mod output_contract;
+#[path = "runtime_contract/review_regression_contract.rs"]
+mod review_regression_contract;
 #[path = "runtime_contract/run_contract.rs"]
 mod run_contract;
 #[path = "runtime_contract/runtime.rs"]

@@ -72,12 +72,16 @@ struct PreparedStep {
     inherited_options: Option<CallOptions>,
     suppressed: bool,
     is_repair: bool,
+    replaced_messages: bool,
     deadline: Instant,
 }
 
 impl<T> RunEngine<T> {
     pub(super) async fn begin_step(&mut self) -> Result<InFlightStep, Halt> {
         self.check_active()?;
+        self.report
+            .budget
+            .check_before_model_step(&self.config.budget)?;
         let index = self.report.budget.model_steps();
         let mut budget = self.report.budget.clone();
         budget.charge_model_step(&self.config.budget)?;
@@ -190,6 +194,7 @@ impl<T> RunEngine<T> {
             .instructions
             .unwrap_or_else(|| self.step_instructions().to_vec());
         validate_instructions(&instructions)?;
+        let replaced_messages = overrides.messages.is_some();
         let messages = overrides
             .messages
             .unwrap_or_else(|| self.report.messages.clone());
@@ -250,6 +255,7 @@ impl<T> RunEngine<T> {
             inherited_options,
             suppressed,
             is_repair,
+            replaced_messages,
             deadline,
         })
     }
@@ -303,10 +309,17 @@ impl<T> RunEngine<T> {
         record_all: bool,
     ) -> Result<InFlightStep, CandidateHalt> {
         self.check_active()?;
+        // A failed candidate can settle partial usage before a fallback attempt.
+        if self.report.budget.model_steps() > step.index {
+            self.report
+                .budget
+                .check_before_model_step(&self.config.budget)
+                .map_err(Halt::from)?;
+        }
         let mut transition = ModelTransitionRecord {
             step: step.index,
             attempt,
-            source: self.history_source.clone(),
+            source: self.report.history_source.clone(),
             target: candidate.descriptor().clone(),
             route: candidate.route_id().cloned(),
             policy: self.config.projection_policy,
@@ -316,7 +329,7 @@ impl<T> RunEngine<T> {
         };
         let projected = project_history_from(
             step.request.clone(),
-            self.history_source.as_ref(),
+            self.report.history_source.as_ref(),
             candidate.descriptor(),
             self.config.projection_policy,
         );
@@ -401,6 +414,7 @@ impl<T> RunEngine<T> {
             index: step.index,
             suppressed: step.suppressed,
             is_repair: step.is_repair,
+            replaced_messages: step.replaced_messages,
             repair_defaults,
         })
     }

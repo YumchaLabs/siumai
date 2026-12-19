@@ -1226,3 +1226,375 @@ async fn terminal_only_interleaved_text_and_reasoning_preserve_response_order() 
         assert_eq!(text, expected_text);
     }
 }
+
+#[tokio::test]
+async fn resumed_approval_does_not_repeat_previous_step_text_and_allows_same_text_in_next_step() {
+    use siumai_runtime::tool::ApprovalDecision;
+    use siumai_server::{UiStreamOptions, project_run_stream_to_ui_chunks};
+
+    let make_agent = |step1_text: &str| {
+        let step0 = LanguageResponse::completed(
+            vec![
+                ContentPart::text("Checking. "),
+                ContentPart::ToolCall(ToolCall::local("a", "lookup", json!({})).unwrap()),
+            ],
+            LanguageCompletionReason::ToolCalls,
+            Usage::default(),
+        )
+        .unwrap();
+        let model = MockLanguageModel::new()
+            .with_response(step0)
+            .with_text(step1_text);
+        let tool = Tool::dynamic_with_validator(
+            "lookup",
+            "Lookup",
+            json!({"type": "object"}),
+            |_| Ok(()),
+            |_, _| async { Ok(ToolOutput::text("ok")) },
+        )
+        .needs_approval();
+        Agent::builder(model).tool(tool).build().unwrap()
+    };
+
+    // 1. Review scenario: step 0 "Checking. " + approval -> step 1 "Done." -> single copy.
+    let agent = make_agent("Done.");
+    let opts = || UiStreamOptions {
+        message_id: Some("assistant-1".into()),
+        ..UiStreamOptions::default()
+    };
+    let mut run = agent.stream("Status?").await.unwrap();
+    let before: Vec<Value> = project_run_stream_to_ui_chunks(&mut run, opts())
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect()
+        .await;
+    let RunOutcome::Suspended(suspended) = run.finish().await.unwrap() else {
+        panic!("expected suspended");
+    };
+    let mut resumed = suspended
+        .resume_stream([("a", ApprovalDecision::Approve)])
+        .unwrap();
+    let after: Vec<Value> = project_run_stream_to_ui_chunks(&mut resumed, opts())
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect()
+        .await;
+    let completed = resumed.finish().await.unwrap().into_completed().unwrap();
+    let visible: String = before
+        .iter()
+        .chain(&after)
+        .filter(|c| c["type"] == "text-delta")
+        .map(|c| c["delta"].as_str().unwrap())
+        .collect();
+    let canonical: String = completed
+        .report()
+        .steps()
+        .iter()
+        .filter_map(|s| s.response().output_text())
+        .collect();
+    assert_eq!(canonical, "Checking. Done.");
+    assert_eq!(visible, canonical);
+
+    // 2. Two distinct steps saying the exact same phrase MUST keep both copies (no global dedup).
+    let same_agent = make_agent("Checking. ");
+    let mut run = same_agent.stream("Repeat?").await.unwrap();
+    let before: Vec<Value> = project_run_stream_to_ui_chunks(&mut run, opts())
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect()
+        .await;
+    let RunOutcome::Suspended(suspended) = run.finish().await.unwrap() else {
+        panic!("expected suspended");
+    };
+    let mut resumed = suspended
+        .resume_stream([("a", ApprovalDecision::Approve)])
+        .unwrap();
+    let after: Vec<Value> = project_run_stream_to_ui_chunks(&mut resumed, opts())
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect()
+        .await;
+    let visible: String = before
+        .iter()
+        .chain(&after)
+        .filter(|c| c["type"] == "text-delta")
+        .map(|c| c["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(visible, "Checking. Checking. ");
+}
+
+#[tokio::test]
+async fn resumed_approval_preserves_utf8_suffix_citations_and_serializable_resume_state() {
+    use siumai_core::Citation;
+    use siumai_runtime::tool::ApprovalDecision;
+    use siumai_server::{
+        UiStreamOptions, UiStreamResumeState, project_run_stream_to_ui_chunks_with_state,
+    };
+
+    let prefix = "正在查询……";
+    let full = "正在查询……完成。";
+    let citation = Citation {
+        source_id: "src-1".into(),
+        title: Some("Doc".into()),
+        url: Some("https://example.com/doc".into()),
+        start: None,
+        end: None,
+        provider: Default::default(),
+    };
+    let step0_terminal = LanguageResponse::completed(
+        vec![
+            ContentPart::text(full),
+            ContentPart::Citation(citation.clone()),
+            ContentPart::ToolCall(ToolCall::local("c1", "lookup", json!({})).unwrap()),
+        ],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = scripted_model([vec![
+        Ok(LanguageStreamEvent::TextStart { id: "t0".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t0".into(),
+            delta: prefix.into(),
+        }),
+        Ok(LanguageStreamEvent::TextEnd { id: "t0".into() }),
+        Ok(LanguageStreamEvent::Citation(citation)),
+        Ok(completed(step0_terminal)),
+    ]]);
+    let tool = Tool::dynamic_with_validator(
+        "lookup",
+        "Lookup",
+        json!({"type": "object"}),
+        |_| Ok(()),
+        |_, _| async { Ok(ToolOutput::text("never")) },
+    )
+    .needs_approval();
+    let agent = Agent::builder(model).tool(tool).build().unwrap();
+
+    let mut run = agent.stream("查一下").await.unwrap();
+    let (ui1, handle1) = project_run_stream_to_ui_chunks_with_state(
+        &mut run,
+        UiStreamOptions {
+            message_id: Some("msg-utf8".into()),
+            ..UiStreamOptions::default()
+        },
+        None,
+    );
+    let before: Vec<Value> = ui1
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect()
+        .await;
+    let saved_json = serde_json::to_string(&handle1.snapshot()).unwrap();
+    let restored: UiStreamResumeState = serde_json::from_str(&saved_json).unwrap();
+    assert_eq!(restored.message_id(), Some("msg-utf8"));
+    // RunEngine flushes the terminal suffix ("完成。") before approval suspension.
+    assert_eq!(restored.emitted_text_bytes(), full.len());
+    assert_eq!(restored.published_tool_calls(), ["c1"]);
+
+    let RunOutcome::Suspended(suspended) = run.finish().await.unwrap() else {
+        panic!("expected suspended");
+    };
+    let mut resumed = suspended
+        .resume_stream([("c1", ApprovalDecision::deny("no").unwrap())])
+        .unwrap();
+    let (ui2, _handle2) = project_run_stream_to_ui_chunks_with_state(
+        &mut resumed,
+        UiStreamOptions::default(),
+        Some(restored),
+    );
+    let after: Vec<Value> = ui2
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect()
+        .await;
+    assert_eq!(after[0], json!({"type": "start", "messageId": "msg-utf8"}));
+    assert!(
+        after
+            .iter()
+            .any(|c| c["type"] == "tool-output-denied" && c["toolCallId"] == "c1")
+    );
+    assert!(!after.iter().any(|c| c["type"] == "text-delta"));
+    let all_text: String = before
+        .iter()
+        .chain(&after)
+        .filter(|c| c["type"] == "text-delta")
+        .map(|c| c["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(all_text, full);
+    let citations: Vec<_> = before
+        .iter()
+        .chain(&after)
+        .filter(|c| c["type"] == "source-url")
+        .collect();
+    assert_eq!(citations.len(), 1);
+
+    // Explicit partial UTF-8 prefix resume state emits only the remaining Chinese suffix ("完成。"),
+    // and a corrupted mid-codepoint offset fails safely with an error chunk instead of panicking.
+    for (resume_bytes, expect_suffix) in [(prefix.len(), Some("完成。")), (1usize, None)] {
+        let terminal = LanguageResponse::completed(
+            vec![
+                ContentPart::text(full),
+                ContentPart::ToolCall(ToolCall::local("c2", "lookup", json!({})).unwrap()),
+            ],
+            LanguageCompletionReason::ToolCalls,
+            Usage::default(),
+        )
+        .unwrap();
+        let tool = Tool::dynamic_with_validator(
+            "lookup",
+            "Lookup",
+            json!({"type": "object"}),
+            |_| Ok(()),
+            |_, _| async { Ok(ToolOutput::text("never")) },
+        )
+        .needs_approval();
+        let agent = Agent::builder(MockLanguageModel::new().with_response(terminal))
+            .tool(tool)
+            .build()
+            .unwrap();
+        let RunOutcome::Suspended(suspended) = agent.generate("查一下").await.unwrap() else {
+            panic!("expected suspended");
+        };
+        let mut resumed = suspended
+            .resume_stream([("c2", ApprovalDecision::deny("no").unwrap())])
+            .unwrap();
+        let partial_state: UiStreamResumeState = serde_json::from_value(json!({
+            "message_id": "msg-utf8-partial",
+            "step_index": 0,
+            "step_open": false,
+            "emitted_text_bytes": resume_bytes,
+            "published_tool_calls": ["c2"],
+            "published_tool_results": [],
+            "emitted_parts": [],
+            "truncated": false,
+        }))
+        .unwrap();
+        let (ui, _) = project_run_stream_to_ui_chunks_with_state(
+            &mut resumed,
+            UiStreamOptions::default(),
+            Some(partial_state),
+        );
+        let chunks: Vec<Value> = ui.map(|c| serde_json::to_value(c).unwrap()).collect().await;
+        match expect_suffix {
+            Some(suffix) => {
+                let emitted: String = chunks
+                    .iter()
+                    .filter(|c| c["type"] == "text-delta")
+                    .map(|c| c["delta"].as_str().unwrap())
+                    .collect();
+                assert_eq!(emitted, suffix);
+                assert!(!chunks.iter().any(|c| c["type"] == "error"));
+            }
+            None => {
+                assert!(chunks.iter().any(|c| c["type"] == "error"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn streaming_refusal_after_draft_emits_reset_step_and_single_refusal_text() {
+    use siumai_core::LanguageTermination;
+    use siumai_server::{UiStreamOptions, project_run_stream_to_ui_chunks};
+
+    let refusal = LanguageResponse::completed(
+        vec![ContentPart::Refusal {
+            reason: Some("declined".into()),
+        }],
+        LanguageCompletionReason::Refusal,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = scripted_model([vec![
+        Ok(LanguageStreamEvent::TextStart { id: "t0".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t0".into(),
+            delta: "draft".into(),
+        }),
+        Ok(LanguageStreamEvent::TextEnd { id: "t0".into() }),
+        Ok(LanguageStreamEvent::Refusal {
+            reason: Some("declined".into()),
+        }),
+        Ok(completed(refusal)),
+    ]]);
+    let mut stream = stream_text(model).prompt("test").await.unwrap();
+    let chunks: Vec<Value> = project_run_stream_to_ui_chunks(
+        &mut stream,
+        UiStreamOptions {
+            message_id: Some("assistant-refusal".into()),
+            ..UiStreamOptions::default()
+        },
+    )
+    .map(|c| serde_json::to_value(c).unwrap())
+    .collect()
+    .await;
+    let outcome = stream.finish().await.unwrap().into_completed().unwrap();
+    assert_eq!(
+        outcome.finish_reason,
+        LanguageTermination::Completed(LanguageCompletionReason::Refusal)
+    );
+    assert!(outcome.text.is_empty());
+    assert!(!chunks.iter().any(|c| c["type"] == "error"));
+    let reset_idx = chunks
+        .iter()
+        .position(|c| c["type"] == "reset-step")
+        .expect("expected reset-step chunk");
+    let after_reset_text: String = chunks[reset_idx + 1..]
+        .iter()
+        .filter(|c| c["type"] == "text-delta")
+        .map(|c| c["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(after_reset_text, "declined");
+    assert_eq!(
+        chunks.last().unwrap(),
+        &json!({"type": "finish", "finishReason": "content-filter"})
+    );
+}
+
+#[cfg(feature = "anthropic-sse")]
+#[tokio::test]
+async fn anthropic_decoder_draft_then_refusal_projects_cleanly_through_ui_stream() {
+    use siumai_core::{
+        LanguageStreamDecoder, LanguageTermination, ModelId, ProviderId, ProviderScope,
+    };
+    use siumai_protocol_anthropic::messages::MessagesStreamDecoder;
+    use siumai_server::{UiStreamOptions, project_run_stream_to_ui_chunks};
+
+    let scope = ProviderScope::new(ProviderId::new("anthropic").unwrap());
+    let mut codec = MessagesStreamDecoder::new(scope, ModelId::new("fixture").unwrap());
+    let mut decoded = Vec::new();
+    for frame in [
+        json!({"type":"message_start","message":{"id":"msg_a","type":"message","role":"assistant","model":"fixture","usage":{"input_tokens":3}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"draft"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","explanation":"declined"}},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ] {
+        decoded.extend(codec.decode(&frame.to_string()).unwrap());
+    }
+    let model = MockLanguageModel::new().with_stream_events(decoded.into_iter().map(Ok).collect());
+    let mut stream = stream_text(model).prompt("test").await.unwrap();
+    let chunks: Vec<Value> = project_run_stream_to_ui_chunks(
+        &mut stream,
+        UiStreamOptions {
+            message_id: Some("assistant-anthropic".into()),
+            ..UiStreamOptions::default()
+        },
+    )
+    .map(|c| serde_json::to_value(c).unwrap())
+    .collect()
+    .await;
+    let result = stream.finish().await.unwrap().into_completed().unwrap();
+    assert_eq!(
+        result.finish_reason,
+        LanguageTermination::Completed(LanguageCompletionReason::Refusal)
+    );
+    assert!(result.text.is_empty());
+    assert!(!chunks.iter().any(|c| c["type"] == "error"));
+    let reset_idx = chunks
+        .iter()
+        .position(|c| c["type"] == "reset-step")
+        .expect("expected reset-step chunk");
+    let visible_after_reset: String = chunks[reset_idx + 1..]
+        .iter()
+        .filter(|c| c["type"] == "text-delta")
+        .map(|c| c["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(visible_after_reset, "declined");
+}

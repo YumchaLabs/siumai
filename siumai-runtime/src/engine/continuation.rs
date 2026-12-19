@@ -7,7 +7,9 @@ use std::time::Instant;
 use siumai_core::{Error, LanguageResponse, StructuredOutputSpec, ToolOutcome, ToolResult};
 
 use crate::tool::{ApprovalDecision, ApprovalRequest};
-use crate::{OutputMode, RunBudget, RunEvent, RunOutcome, RunReport, RunStream};
+use crate::{
+    OutputMode, ResumedStepProgress, RunBudget, RunEvent, RunOutcome, RunReport, RunStream,
+};
 
 use super::completed_step::ToolPlan;
 use super::tool_dispatch::IndexedAuthorizedCall;
@@ -44,7 +46,7 @@ impl<T> ApprovalSuspension<T> {
                     engine,
                     step,
                     requests,
-                    step_emitted_text_bytes: 0,
+                    progress: None,
                 }),
             },
         }
@@ -63,8 +65,8 @@ impl<T> ApprovalSuspension<T> {
         self.continuation
     }
 
-    pub(crate) fn set_step_emitted_text_bytes(&mut self, bytes: usize) {
-        self.continuation.state.step_emitted_text_bytes = bytes;
+    pub(crate) fn set_progress(&mut self, progress: ResumedStepProgress) {
+        self.continuation.state.progress = Some(progress);
     }
 }
 
@@ -97,7 +99,7 @@ struct SuspendedState<T> {
     engine: RunEngine<T>,
     step: Box<PendingStep>,
     requests: Vec<ApprovalRequest>,
-    step_emitted_text_bytes: usize,
+    progress: Option<ResumedStepProgress>,
 }
 
 impl<T> fmt::Debug for ApprovalContinuation<T> {
@@ -136,10 +138,18 @@ impl<T> ApprovalContinuation<T> {
         self.state.engine.output.spec()
     }
 
-    fn prepare_resume(
-        self,
+    /// Check for exactly one final decision per pending call without consuming this continuation.
+    pub fn validate_decisions(
+        &self,
         decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
-    ) -> Result<(RunEngine<T>, Stage, usize), Error> {
+    ) -> Result<(), Error> {
+        self.validate_decision_map(decisions).map(|_| ())
+    }
+
+    fn validate_decision_map(
+        &self,
+        decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
+    ) -> Result<BTreeMap<String, ApprovalDecision>, Error> {
         let mut by_id = BTreeMap::new();
         for (id, decision) in decisions {
             let id = id.as_ref();
@@ -165,21 +175,35 @@ impl<T> ApprovalContinuation<T> {
                 "one or more pending calls are missing an approval decision",
             ));
         }
+        Ok(by_id)
+    }
+
+    fn prepare_resume(
+        self,
+        decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
+    ) -> Result<PreparedResume<T>, (Self, Error)> {
+        let decisions = match self.validate_decision_map(decisions) {
+            Ok(decisions) => decisions,
+            Err(error) => return Err((self, error)),
+        };
         let SuspendedState {
             engine,
             step,
-            step_emitted_text_bytes,
+            progress,
             ..
         } = *self.state;
-        Ok((
+        Ok(PreparedResume {
             engine,
-            Stage::Resume {
-                step,
-                decisions: by_id,
-            },
-            step_emitted_text_bytes,
-        ))
+            stage: Stage::Resume { step, decisions },
+            progress,
+        })
     }
+}
+
+struct PreparedResume<T> {
+    engine: RunEngine<T>,
+    stage: Stage,
+    progress: Option<ResumedStepProgress>,
 }
 
 impl<T: Send + 'static> ApprovalContinuation<T> {
@@ -187,17 +211,44 @@ impl<T: Send + 'static> ApprovalContinuation<T> {
         self,
         decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
     ) -> Result<RunOutcome<T>, Error> {
-        let (mut engine, stage, _) = self.prepare_resume(decisions)?;
+        self.try_resume(decisions)
+            .await
+            .map_err(|(_, error)| error)?
+    }
+
+    /// Return the intact continuation on invalid input. Once accepted, execution
+    /// consumes it permanently, including when the inner result is an error.
+    pub async fn try_resume(
+        self,
+        decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
+    ) -> Result<Result<RunOutcome<T>, Error>, (Self, Error)> {
+        let PreparedResume {
+            mut engine, stage, ..
+        } = self.prepare_resume(decisions)?;
         engine.mode = RunMode::Generate;
-        engine.drive(Ok(stage)).await
+        Ok(engine.drive(Ok(stage)).await)
     }
 
     pub fn resume_stream(
         self,
         decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
     ) -> Result<RunStream<T>, Error> {
-        let (engine, stage, step_emitted_text_bytes) = self.prepare_resume(decisions)?;
-        Ok(engine.into_stream(Ok(stage), VecDeque::new(), step_emitted_text_bytes))
+        self.try_resume_stream(decisions)
+            .map_err(|(_, error)| error)
+    }
+
+    /// Return the intact continuation on invalid decisions. The returned stream
+    /// owns execution and reports all subsequent failures.
+    pub fn try_resume_stream(
+        self,
+        decisions: impl IntoIterator<Item = (impl AsRef<str>, ApprovalDecision)>,
+    ) -> Result<RunStream<T>, (Self, Error)> {
+        let PreparedResume {
+            engine,
+            stage,
+            progress,
+        } = self.prepare_resume(decisions)?;
+        Ok(engine.into_stream(Ok(stage), VecDeque::new(), progress))
     }
 }
 

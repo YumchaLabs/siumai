@@ -17,6 +17,7 @@ use siumai_runtime::{RunEvent, RunStatus, RunStopReason, RunStream, StepRecord};
 use crate::GatewayLimits;
 use crate::json::json_size;
 
+use super::resume::{ResumedUiPart, UiStreamResumeState, UiStreamStateHandle};
 use super::{
     TOOL_EXECUTION_FAILED_TEXT, UiMessageChunk, UiStreamOptions, citation_chunk, refusal_chunks,
     stream_error_chunk, text_chunks, tool_input_chunk, tool_input_start_chunk, tool_result_chunk,
@@ -41,24 +42,84 @@ const MAX_PART_ID_BYTES: usize = 512;
 ///
 /// See the [AI SDK tool approval guide](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage).
 pub fn project_run_stream_to_ui_chunks<'a, T: Send + 'a>(
-    mut stream: impl BorrowMut<RunStream<T>> + Send + 'a,
+    stream: impl BorrowMut<RunStream<T>> + Send + 'a,
     options: UiStreamOptions,
 ) -> Pin<Box<dyn Stream<Item = UiMessageChunk> + Send + 'a>> {
-    Box::pin(async_stream::stream! {
-        yield UiMessageChunk::Start {
-            message_id: options.message_id,
-            message_metadata: options.message_metadata,
-        };
+    project_run_stream_to_ui_chunks_with_state(stream, options, None).0
+}
+
+/// Project a run stream into UI Message Stream Protocol v1 chunks while recording resumable state.
+///
+/// When `resume` is `Some`, it seeds the active step's already-emitted text prefix, non-text
+/// parts, and published tool IDs so resuming the same `messageId` emits only missing suffixes,
+/// tool outcomes, and later steps. When `resume` is `None`, an approval continuation still
+/// inherits the prior step's bounded progress from [`RunStream::resumed_step_progress`].
+///
+/// The returned [`UiStreamStateHandle`] updates as chunks are handed to the output stream (not
+/// upon browser-side rendering confirmation).
+pub fn project_run_stream_to_ui_chunks_with_state<'a, T: Send + 'a>(
+    mut stream: impl BorrowMut<RunStream<T>> + Send + 'a,
+    options: UiStreamOptions,
+    resume: Option<UiStreamResumeState>,
+) -> (
+    Pin<Box<dyn Stream<Item = UiMessageChunk> + Send + 'a>>,
+    UiStreamStateHandle,
+) {
+    let message_id = options
+        .message_id
+        .or_else(|| resume.as_ref().and_then(|state| state.message_id.clone()));
+    let message_metadata = options.message_metadata;
+    let limits = options.limits;
+    let initial_resume = resume.or_else(|| {
+        stream.borrow_mut().resumed_step_progress().map(|progress| {
+            UiStreamResumeState::from_runtime_progress(message_id.clone(), progress)
+        })
+    });
+    let initial_snapshot = initial_resume
+        .clone()
+        .unwrap_or_else(|| UiStreamResumeState {
+            message_id: message_id.clone(),
+            ..UiStreamResumeState::default()
+        });
+    let handle = UiStreamStateHandle::new(initial_snapshot);
+    let state_handle = handle.clone();
+
+    let output = Box::pin(async_stream::stream! {
         let text_mode = stream.borrow_mut().is_text_output();
         let mut step_open = false;
-        let mut step = UiStep::new(0, options.limits, text_mode);
+        let mut step = match initial_resume {
+            Some(state) => match UiStep::from_resume(state, limits, text_mode) {
+                Ok(resumed) => resumed,
+                Err(InvalidStep) => {
+                    yield UiMessageChunk::Start {
+                        message_id,
+                        message_metadata,
+                    };
+                    yield stream_error_chunk();
+                    return;
+                }
+            },
+            None => UiStep::new(0, limits, text_mode),
+        };
         let mut finish_reason = None;
+        state_handle.update(step.snapshot_state(message_id.clone(), step_open));
+        yield UiMessageChunk::Start {
+            message_id: message_id.clone(),
+            message_metadata,
+        };
         while let Some(event) = stream.borrow_mut().next_event().await {
             let chunks = match event {
                 Ok(RunEvent::StepStarted { index, .. }) => {
                     step_open = true;
-                    step = UiStep::new(index, options.limits, text_mode);
+                    step = UiStep::new(index, limits, text_mode);
+                    state_handle.update(step.snapshot_state(message_id.clone(), step_open));
                     yield UiMessageChunk::StartStep;
+                    continue;
+                }
+                Ok(RunEvent::StepReset { step: index, .. }) => {
+                    step = UiStep::new(index, limits, text_mode);
+                    state_handle.update(step.snapshot_state(message_id.clone(), step_open));
+                    yield UiMessageChunk::ResetStep;
                     continue;
                 }
                 Ok(RunEvent::Terminal { status, reason }) => {
@@ -74,8 +135,11 @@ pub fn project_run_stream_to_ui_chunks<'a, T: Send + 'a>(
                     };
                     if step_open {
                         for chunk in step.close_text() {
+                            state_handle.update(step.snapshot_state(message_id.clone(), step_open));
                             yield chunk;
                         }
+                        step_open = false;
+                        state_handle.update(step.snapshot_state(message_id.clone(), step_open));
                         yield UiMessageChunk::FinishStep;
                     }
                     yield UiMessageChunk::Finish {
@@ -124,12 +188,14 @@ pub fn project_run_stream_to_ui_chunks<'a, T: Send + 'a>(
                 yield stream_error_chunk();
                 return;
             };
+            state_handle.update(step.snapshot_state(message_id.clone(), step_open));
             for chunk in chunks {
                 yield chunk;
             }
         }
         yield stream_error_chunk();
-    })
+    });
+    (output, handle)
 }
 
 fn transient_data(data_type: &str, attempt: u32, field: &str, value: Value) -> UiMessageChunk {
@@ -152,6 +218,9 @@ struct UiStep {
     text_without_model_part: bool,
     text_mode: bool,
     validated: bool,
+    resumed_text_bytes: usize,
+    emitted_text_bytes: usize,
+    resumed_truncated: bool,
     tools: BTreeMap<String, StepTool>,
     tool_input_bytes: usize,
     tool_result_bytes: usize,
@@ -194,6 +263,70 @@ impl UiStep {
             limits,
             text_mode,
             ..Self::default()
+        }
+    }
+
+    fn from_resume(
+        state: UiStreamResumeState,
+        limits: GatewayLimits,
+        text_mode: bool,
+    ) -> Result<Self, InvalidStep> {
+        let mut step = Self::new(state.step_index, limits, text_mode);
+        step.resumed_text_bytes = state.emitted_text_bytes;
+        step.emitted_text_bytes = state.emitted_text_bytes;
+        step.resumed_truncated = state.truncated;
+        for id in state.published_tool_calls {
+            let tool = tool_entry(&mut step.tools, &id)?;
+            tool.published = true;
+            tool.local = true;
+        }
+        for id in state.published_tool_results {
+            let tool = tool_entry(&mut step.tools, &id)?;
+            tool.published = true;
+            tool.result_published = true;
+            tool.local = true;
+        }
+        for (index, part) in state.emitted_parts.into_iter().enumerate() {
+            let observed = part.into_observed(index);
+            let bytes = match &observed {
+                ObservedPart::Text { text, .. } => text.len(),
+                ObservedPart::Refusal(reason) => reason.as_ref().map_or(0, String::len),
+                ObservedPart::Citation {
+                    source_id,
+                    url,
+                    title,
+                } => source_id.len() + url.len() + title.as_ref().map_or(0, String::len),
+            };
+            step.observe(observed, bytes)?;
+        }
+        Ok(step)
+    }
+
+    fn snapshot_state(&self, message_id: Option<String>, step_open: bool) -> UiStreamResumeState {
+        let mut published_tool_calls = Vec::new();
+        let mut published_tool_results = Vec::new();
+        for (id, tool) in &self.tools {
+            if tool.published {
+                published_tool_calls.push(id.clone());
+            }
+            if tool.result_published {
+                published_tool_results.push(id.clone());
+            }
+        }
+        let emitted_parts = self
+            .observed
+            .iter()
+            .filter_map(ResumedUiPart::from_observed)
+            .collect();
+        UiStreamResumeState {
+            message_id,
+            step_index: self.index,
+            step_open,
+            emitted_text_bytes: self.emitted_text_bytes,
+            published_tool_calls,
+            published_tool_results,
+            emitted_parts,
+            truncated: self.resumed_truncated,
         }
     }
 
@@ -545,6 +678,11 @@ impl UiStep {
             }
         }
         let mut observed_cursor = observed_text.as_str();
+        let mut resumed_text_remaining = if self.text_mode && !self.validated {
+            self.resumed_text_bytes
+        } else {
+            0
+        };
         for (index, part) in content.iter().enumerate() {
             if let ContentPart::ToolCall(call) = part {
                 self.publish_call(call.clone(), &mut chunks)?;
@@ -557,9 +695,22 @@ impl UiStep {
                 if !self.text_mode || self.validated {
                     continue;
                 }
-                let missing = if observed_cursor.is_empty() {
+                let text = if resumed_text_remaining >= text.len() {
+                    resumed_text_remaining -= text.len();
+                    continue;
+                } else if resumed_text_remaining > 0 {
+                    if !text.is_char_boundary(resumed_text_remaining) {
+                        return Err(InvalidStep);
+                    }
+                    let slice = &text[resumed_text_remaining..];
+                    resumed_text_remaining = 0;
+                    slice
+                } else {
                     text.as_str()
-                } else if let Some(rest) = observed_cursor.strip_prefix(text.as_str()) {
+                };
+                let missing = if observed_cursor.is_empty() {
+                    text
+                } else if let Some(rest) = observed_cursor.strip_prefix(text) {
                     observed_cursor = rest;
                     continue;
                 } else if let Some(suffix) = text.strip_prefix(observed_cursor) {
@@ -578,6 +729,7 @@ impl UiStep {
                     self.limits.json_response_bytes(),
                 )?;
                 charge_bytes(&mut display_parts, 1, MAX_STEP_DISPLAY_PARTS)?;
+                self.emitted_text_bytes = self.emitted_text_bytes.saturating_add(missing.len());
                 chunks.extend(text_chunks(
                     format!("step-{}-part-{index}", record.index()),
                     missing.to_owned(),
@@ -650,9 +802,13 @@ impl UiStep {
             charge_bytes(&mut display_parts, 1, MAX_STEP_DISPLAY_PARTS)?;
             chunks.extend(added);
         }
-        if self.text_mode && !self.validated && !observed_cursor.is_empty() {
+        if self.text_mode
+            && !self.validated
+            && (!observed_cursor.is_empty() || resumed_text_remaining != 0)
+        {
             return Err(InvalidStep);
         }
+        self.resumed_text_bytes = 0;
         Ok(chunks)
     }
 
@@ -745,6 +901,9 @@ impl UiStep {
         if let ObservedPart::Text { text, .. } = &mut self.observed[index] {
             text.push_str(&delta);
         }
+        if !reasoning {
+            self.emitted_text_bytes = self.emitted_text_bytes.saturating_add(delta.len());
+        }
         Ok(if reasoning {
             UiMessageChunk::ReasoningDelta {
                 id,
@@ -787,7 +946,7 @@ impl UiStep {
     }
 }
 
-enum ObservedPart {
+pub(super) enum ObservedPart {
     Text {
         id: String,
         reasoning: bool,

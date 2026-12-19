@@ -1,4 +1,4 @@
-//! The six stable, object-safe model family contracts.
+//! Stable, object-safe model family contracts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -498,21 +498,29 @@ impl EmbeddingResponse {
         self.embeddings.into_iter().next()
     }
 
+    /// Require one nonempty, finite vector per input. All vectors must match the
+    /// requested dimensions, or the first vector's width when dimensions are omitted.
     pub fn validate(&self, request: &EmbeddingRequest) -> Result<(), Error> {
         if self.embeddings.len() != request.inputs.len() {
             return Err(Error::protocol_violation(
                 "embedding response count does not match request input count",
             ));
         }
-        let requested_dimensions = request.dimensions.map(NonZeroU32::get);
+        let batch_width = self.embeddings.first().map(Vec::len);
         for embedding in &self.embeddings {
             if embedding.is_empty()
                 || embedding.iter().any(|value| !value.is_finite())
-                || requested_dimensions
-                    .is_some_and(|dimensions| embedding.len() != dimensions as usize)
+                || request
+                    .dimensions
+                    .is_some_and(|dimensions| embedding.len() != dimensions.get() as usize)
             {
                 return Err(Error::protocol_violation(
                     "embedding response contains an invalid vector",
+                ));
+            }
+            if request.dimensions.is_none() && batch_width != Some(embedding.len()) {
+                return Err(Error::protocol_violation(
+                    "embedding response vectors have inconsistent dimensions",
                 ));
             }
         }
@@ -2067,6 +2075,32 @@ mod tests {
             .unwrap();
         assert_eq!(request.inputs(), ["first", "second"]);
         assert_eq!(request.dimensions().map(NonZeroU32::get), Some(2));
+    }
+
+    #[test]
+    fn embedding_responses_require_a_uniform_or_requested_width() {
+        let request = EmbeddingRequest::new(["first", "second"]).unwrap();
+        let mut response = EmbeddingResponse {
+            embeddings: vec![vec![1.0], vec![2.0]],
+            metadata: ResponseMetadata::default(),
+            usage: Usage::default(),
+            warnings: Vec::new(),
+            provider: BTreeMap::new(),
+        };
+        response.validate(&request).unwrap();
+        let explicit = request.clone().with_dimensions(2).unwrap();
+        assert_eq!(
+            response.validate(&explicit).unwrap_err().kind(),
+            ErrorKind::ProtocolViolation
+        );
+
+        response.embeddings[1].push(3.0);
+        let error = response.validate(&request).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+        assert_eq!(
+            error.message(),
+            "embedding response vectors have inconsistent dimensions"
+        );
     }
 
     #[test]

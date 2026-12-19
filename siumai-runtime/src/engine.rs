@@ -51,7 +51,6 @@ pub(crate) struct RunEngine<T> {
     mode: RunMode,
     tools: ToolSet,
     visibility: Option<ToolVisibility>,
-    history_source: Option<ModelDescriptor>,
     options: CallOptions,
     deadline: Instant,
     cancellation: Cancellation,
@@ -91,6 +90,7 @@ impl<T> RunEngine<T> {
             .with_cancellation(cancellation.clone())
             .with_deadline(deadline);
         let report = RunReport {
+            history_source,
             messages: std::mem::take(&mut request.messages),
             ..RunReport::default()
         };
@@ -103,7 +103,6 @@ impl<T> RunEngine<T> {
             mode,
             tools,
             visibility,
-            history_source,
             options,
             deadline,
             cancellation: cancellation.clone(),
@@ -202,7 +201,7 @@ impl<T> RunEngine<T> {
                 results.into_iter().map(ContentPart::ToolResult),
             ));
         }
-        self.history_source = response.executed_descriptor().cloned();
+        self.report.history_source = response.executed_descriptor().cloned();
     }
 
     fn predicate_matches(&self, step: &ModelStep) -> bool {
@@ -256,6 +255,8 @@ struct ModelStep {
     usage: Usage,
     wire: Option<crate::PreparedWireSchema>,
     is_repair: bool,
+    replaced_messages: bool,
+    projected_transcript: Option<Vec<Message>>,
     provider_pending: usize,
     repair_defaults: Option<RepairDefaults>,
 }
@@ -317,14 +318,14 @@ impl<T: Send + 'static> RunEngine<T> {
             return Err(error);
         }
         let buffered = std::mem::take(&mut startup.lock().expect("startup event lock").queue);
-        Ok(self.into_stream(initial, buffered, 0))
+        Ok(self.into_stream(initial, buffered, None))
     }
 
     fn into_stream(
         mut self,
         initial: Result<Stage, Halt>,
         buffered: VecDeque<RunEvent>,
-        step_emitted_text_bytes: usize,
+        progress: Option<crate::ResumedStepProgress>,
     ) -> RunStream<T> {
         let (sender, receiver) = mpsc::channel(EVENT_CAPACITY);
         self.mode = RunMode::Stream;
@@ -337,7 +338,7 @@ impl<T: Send + 'static> RunEngine<T> {
             cancellation,
             mode,
             buffered,
-            step_emitted_text_bytes,
+            progress,
         )
     }
 
@@ -465,6 +466,8 @@ impl<T: Send + 'static> RunEngine<T> {
         for _ in tools.pending {
             self.report.budget.release_pending_approval();
         }
+        // Planning, approval and dispatch can all settle calls out of order.
+        tools.results.sort_unstable_by_key(|item| item.ordinal);
         let results: Vec<_> = tools.results.into_iter().map(|item| item.result).collect();
         if local_call_count(&model.response) == results.len() {
             self.commit_assistant(&model.response, None, results.clone());
@@ -509,7 +512,21 @@ impl<T: Send + 'static> RunEngine<T> {
                             delta: text.clone(),
                         })
                         .await;
-                    self.commit_assistant(&step.response, Some(&text), Vec::new());
+                    if step.is_repair
+                        && step.replaced_messages
+                        && self.report.history_source.is_some()
+                        && self.report.history_source.as_ref()
+                            != step.response.executed_descriptor()
+                    {
+                        // The repair target saw a different transcript. Only its validated
+                        // text can be appended to the original provider's native history.
+                        self.report.messages.push(Message::assistant(text.clone()));
+                    } else {
+                        if let Some(transcript) = step.projected_transcript.take() {
+                            self.report.messages = transcript;
+                        }
+                        self.commit_assistant(&step.response, Some(&text), Vec::new());
+                    }
                     (output, text)
                 }
                 Err(error) => {
