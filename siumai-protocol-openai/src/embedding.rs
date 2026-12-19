@@ -192,6 +192,47 @@ mod tests {
     }
 
     #[test]
+    fn decoder_restores_index_order_with_inferred_dimensions() {
+        let request = EmbeddingRequest::new(["first", "second"]).unwrap();
+        let model = ModelId::new("future-embedding-model").unwrap();
+        let decoded = decode_embedding_response(
+            br#"{"data":[{"embedding":[2.0],"index":1},{"embedding":[1.0],"index":0}]}"#,
+            &request,
+            &model,
+        )
+        .unwrap();
+        assert_eq!(decoded.embeddings, vec![vec![1.0], vec![2.0]]);
+    }
+
+    #[test]
+    fn decoder_rejects_mixed_widths_and_explicit_dimension_mismatches() {
+        let request = EmbeddingRequest::new(["first", "second"]).unwrap();
+        let model = ModelId::new("future-embedding-model").unwrap();
+        let mixed =
+            br#"{"data":[{"embedding":[1.0],"index":0},{"embedding":[2.0,3.0],"index":1}]}"#;
+        let error = decode_embedding_response(mixed, &request, &model).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+
+        let explicit = request.with_dimensions(2).unwrap();
+        let narrow = br#"{"data":[{"embedding":[1.0],"index":0},{"embedding":[2.0],"index":1}]}"#;
+        let error = decode_embedding_response(narrow, &explicit, &model).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+    }
+
+    #[test]
+    fn decoder_rejects_missing_indices() {
+        let request = EmbeddingRequest::new(["first", "second"]).unwrap();
+        let model = ModelId::new("future-embedding-model").unwrap();
+        let error = decode_embedding_response(
+            br#"{"data":[{"embedding":[2.0],"index":1}]}"#,
+            &request,
+            &model,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+    }
+
+    #[test]
     fn decoder_rejects_duplicate_indices() {
         let request = EmbeddingRequest::new(["first", "second"]).unwrap();
         let model = ModelId::new("future-embedding-model").unwrap();

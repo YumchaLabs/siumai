@@ -130,9 +130,9 @@ pub use partial_json::{
 };
 pub use provider_deferred::ProviderDeferredObservation;
 pub use run::{
-    IndeterminateEffect, ModelTransitionOutcome, ModelTransitionRecord, RunEvent, RunOutcome,
-    RunReport, RunResult, RunStatus, RunStopReason, RunStopReport, RunStream, RunTimeoutKind,
-    StepRecord,
+    IndeterminateEffect, ModelTransitionOutcome, ModelTransitionRecord, ResumedStepProgress,
+    RunEvent, RunOutcome, RunReport, RunResult, RunStatus, RunStopReason, RunStopReport, RunStream,
+    RunTimeoutKind, StepRecord, StepResetReason,
 };
 pub use schema_dialect::{PreparedWireSchema, SchemaDialectError, schema_for};
 pub use sdk::{

@@ -4,6 +4,25 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+### Added
+
+- *(runtime/server/core)* **Resumable UI projection, borrowed approval validation, and cache/preview/budget controls**:
+  - Added `StepResetReason` and `RunEvent::StepReset` in `siumai-runtime` (and `siumai` facade) so authoritative streaming refusals cleanly retract provisional step drafts without tripping protocol-divergence errors.
+  - Added `ResumedStepProgress` on `RunStream` plus serializable `UiStreamResumeState`, `UiStreamStateHandle`, and `project_run_stream_to_ui_chunks_with_state` in `siumai-server` so approval continuations for the same UI `messageId` avoid duplicating previously displayed text, citations, or tool inputs.
+  - Added `ApprovalContinuation::{validate_decisions, try_resume, try_resume_stream}` so invalid approval inputs can be corrected without losing the single-use continuation.
+  - Added `CacheMiddleware::cache_structured_output(bool)` (defaulting to `false`) so schema-validation retries bypass raw wire caching by default.
+  - Added `Output::{with_provisional_preview_min_bytes, with_provisional_preview_min_interval}` throttling for large streaming structured-output previews, `BudgetLedger::check_before_model_step`, and clearer token-limit aliases (`max_output_tokens`, `max_known_total_tokens`).
+
+### Fixed
+
+- *(runtime/server/core)* **Aligned run records, committed history, and UI display across refusal, approval, repair, and batching paths**:
+  - Handled Anthropic-style streaming refusals that retract streamed drafts cleanly in `RunEngine` and emitted `UiMessageChunk::ResetStep` in `siumai-server` so only the refused step rolls back while preserving prior completed steps.
+  - Fixed duplicate visible assistant text when resuming tool approvals on the same `messageId` (verified against both `ai@7.1.4` and `ai@7.1.15` `readUIMessageStream`).
+  - Kept `prepare_step` `with_messages` overrides during `ctx.is_repair` request-scoped so repair prompts never overwrite committed `Conversation` history or misattribute cross-provider native history sources.
+  - Unified tool-result sorting at `settle_tools` so `StepRecord::tool_results()` and committed tool messages preserve model call order even when planning or approval stops early.
+  - Required uniform vector widths within single `EmbeddingResponse` batches when `dimensions` is omitted, and stopped launching an extra model step once known token/cost budgets have already been reached.
+  - Updated `siumai-core/src/model.rs` doc header and marked `docs/adr/0017` as `Superseded` to reflect the v0.12 in-process `ApprovalContinuation` model.
+
 ## [0.12.3](https://github.com/YumchaLabs/siumai/compare/v0.12.2...v0.12.3) - 2026-12-17
 
 ### Added

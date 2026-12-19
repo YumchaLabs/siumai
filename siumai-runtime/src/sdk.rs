@@ -129,7 +129,9 @@ impl StopWhen {
 ///
 /// `messages` is the current transcript. `instructions` contains the separate Agent-level
 /// instruction prefix. Overrides apply to the current step. A successful non-repair step
-/// commits replacements of `messages` to the transcript.
+/// commits replacements of `messages` to the transcript. When `is_repair` is true,
+/// [`PrepareStepResult::with_messages`] affects only the repair request and never
+/// replaces committed conversation history.
 pub struct PrepareStepContext {
     pub step_index: u32,
     pub messages: Vec<Message>,
@@ -522,9 +524,15 @@ macro_rules! run_config_methods {
             self.config.generation.temperature = Some(temperature);
             self
         }
+        /// Request a per-call output token limit from the model.
+        /// Use [`crate::RunBudgetBuilder::max_known_total_tokens`] for a run-wide limit.
         pub fn max_tokens(mut self, max_tokens: u64) -> Self {
             self.config.generation.max_output_tokens = Some(max_tokens);
             self
+        }
+        /// Alias for [`Self::max_tokens`] specifying the output token limit per model call.
+        pub fn max_output_tokens(self, max_tokens: u64) -> Self {
+            self.max_tokens(max_tokens)
         }
         pub fn top_p(mut self, top_p: f64) -> Self {
             self.config.generation.top_p = Some(top_p);

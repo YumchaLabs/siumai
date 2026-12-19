@@ -5,9 +5,10 @@ use std::time::Instant;
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
 use siumai_core::{
-    CallOptions, ContentPart, Error, LanguageModel, LanguageRequest, LanguageResponse,
-    LanguageStream, LanguageStreamEvent, Message, ModelDescriptor, PartialLanguageOutput,
-    PartialLanguageOutputPart, RouteId, StreamTerminal, Usage, UsageUpdate,
+    CallOptions, ContentPart, Error, LanguageCompletionReason, LanguageModel, LanguageRequest,
+    LanguageResponse, LanguageStream, LanguageStreamEvent, LanguageTermination, Message,
+    ModelDescriptor, PartialLanguageOutput, PartialLanguageOutputPart, RouteId, StreamTerminal,
+    Usage, UsageUpdate,
 };
 
 use crate::provider_deferred::ProviderDeferredStep;
@@ -90,6 +91,7 @@ pub(super) struct InFlightStep {
     pub(super) index: u32,
     pub(super) suppressed: bool,
     pub(super) is_repair: bool,
+    pub(super) replaced_messages: bool,
     pub(super) repair_defaults: Option<RepairDefaults>,
 }
 
@@ -156,6 +158,9 @@ impl<T> RunEngine<T> {
             text: String::new(),
             emitted_text_hash: Sha256::new(),
             emitted_text_bytes: 0,
+            emitted_retractable_non_text: false,
+            last_preview_bytes: 0,
+            last_preview_at: None,
             deferred: self
                 .report
                 .provider_deferred
@@ -203,10 +208,15 @@ impl<T> RunEngine<T> {
         self.ensure_allowed_route(response.executed_route())
             .map_err(Halt::from)?;
         self.set_execution_identity(&response);
-        self.local_call_ids
-            .extend(local_history_ids(&flight.transcript));
-        self.report.messages = flight.transcript;
-        self.history_source = response.executed_descriptor().cloned();
+        let projected_transcript = if flight.is_repair {
+            (!flight.replaced_messages).then_some(flight.transcript)
+        } else {
+            self.local_call_ids
+                .extend(local_history_ids(&flight.transcript));
+            self.report.messages = flight.transcript;
+            self.report.history_source = response.executed_descriptor().cloned();
+            None
+        };
         for part in response.content() {
             if let ContentPart::ToolResult(result) = part {
                 observed.deferred.resolve_provider_result(&result.call_id);
@@ -226,6 +236,8 @@ impl<T> RunEngine<T> {
             usage,
             wire: flight.wire,
             is_repair: flight.is_repair,
+            replaced_messages: flight.replaced_messages,
+            projected_transcript,
             provider_pending,
             repair_defaults: flight.repair_defaults,
         };
@@ -283,7 +295,31 @@ impl<T> RunEngine<T> {
                     self.ensure_allowed_route(response.executed_route())
                         .map_err(Halt::from)?;
                     if scope.wire.is_none() {
-                        let final_text = response.output_text().unwrap_or_default();
+                        let final_text = response.output_text();
+                        if *response.termination()
+                            == LanguageTermination::Completed(LanguageCompletionReason::Refusal)
+                            && final_text.is_none()
+                            && !response
+                                .content()
+                                .iter()
+                                .any(|part| matches!(part, ContentPart::Text { .. }))
+                            && !super::has_local_calls(&response)
+                        {
+                            if observed.emitted_text_bytes > 0
+                                || observed.emitted_retractable_non_text
+                            {
+                                self.events
+                                    .emit(RunEvent::StepReset {
+                                        step: scope.step,
+                                        reason: crate::StepResetReason::AuthoritativeRefusal,
+                                    })
+                                    .await;
+                                observed.emitted_text_bytes = 0;
+                                observed.text.clear();
+                            }
+                            return Ok(*response);
+                        }
+                        let final_text = final_text.unwrap_or_default();
                         if observed.emitted_text_bytes == 0 {
                             let suffix = immediate_text_suffix(response.content(), 0);
                             if !suffix.is_empty() {
@@ -369,7 +405,17 @@ impl<T> RunEngine<T> {
                             observed.deferred.observe(id, state)
                         }
                         LanguageStreamEvent::ToolResult(result) => {
+                            observed.emitted_retractable_non_text = true;
                             observed.deferred.resolve_provider_result(&result.call_id)
+                        }
+                        LanguageStreamEvent::ReasoningStart { .. }
+                        | LanguageStreamEvent::ReasoningDelta { .. }
+                        | LanguageStreamEvent::ReasoningEnd { .. }
+                        | LanguageStreamEvent::Citation(_)
+                        | LanguageStreamEvent::ToolInputStart { .. }
+                        | LanguageStreamEvent::ToolInputDelta { .. }
+                        | LanguageStreamEvent::ToolCall(_) => {
+                            observed.emitted_retractable_non_text = true
                         }
                         _ => {}
                     }
@@ -396,9 +442,17 @@ impl<T> RunEngine<T> {
                 scope.maximum,
             )?;
             observed.text.push_str(&delta);
-            if self.output.provisional_preview()
-                && let Some(value) =
-                    crate::repair_partial_json_with_limit(&observed.text, scope.maximum)
+            if !self.output.preview_due(
+                observed.text.len() - observed.last_preview_bytes,
+                observed.last_preview_at,
+            ) {
+                return Ok(());
+            }
+            // Even an unsuccessful prefix repair consumes a scan.
+            observed.last_preview_bytes = observed.text.len();
+            observed.last_preview_at = Some(Instant::now());
+            if let Some(value) =
+                crate::repair_partial_json_with_limit(&observed.text, scope.maximum)
                 && let Some(value) = wire.unwrap_partial(value)
             {
                 self.events
@@ -484,6 +538,9 @@ struct ObservedStream {
     text: String,
     emitted_text_hash: Sha256,
     emitted_text_bytes: usize,
+    emitted_retractable_non_text: bool,
+    last_preview_bytes: usize,
+    last_preview_at: Option<Instant>,
     deferred: ProviderDeferredStep,
 }
 

@@ -307,7 +307,7 @@ impl Conversation {
     fn commit_report(&mut self, report: &RunReport) -> Result<(), ConversationError> {
         validate_messages(report.messages())?;
         self.messages = report.messages().to_vec();
-        self.source = report.executed_descriptor().cloned();
+        self.source = report.history_source.clone();
         Ok(())
     }
 }

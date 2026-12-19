@@ -346,7 +346,13 @@ impl RunBudgetBuilder {
         self
     }
 
-    /// Limit the sum of total tokens reported by the model attempts.
+    /// Limit known total tokens across all model attempts, including input and output.
+    /// Reaching this limit prevents another call and permits the current call to finish.
+    pub fn max_known_total_tokens(self, maximum: u64) -> Self {
+        self.max_tokens(maximum)
+    }
+
+    /// Set the run-wide limit on reported total tokens. See [`Self::max_known_total_tokens`].
     pub fn max_tokens(self, value: u64) -> Self {
         self.max_known_tokens(Some(value))
     }
@@ -416,6 +422,33 @@ pub struct BudgetLedger {
 }
 
 impl BudgetLedger {
+    /// Reject a new model call once known usage has reached a configured limit.
+    pub fn check_before_model_step(&self, budget: &RunBudget) -> Result<(), BudgetError> {
+        for (kind, actual, limit) in [
+            (
+                BudgetKind::KnownTokens,
+                self.known_tokens,
+                budget.max_known_tokens,
+            ),
+            (
+                BudgetKind::KnownCostMicrounits,
+                self.known_cost_microunits,
+                budget.max_known_cost_microunits,
+            ),
+        ] {
+            if let Some(maximum) = limit
+                && actual >= maximum
+            {
+                return Err(BudgetError::Exceeded {
+                    kind,
+                    actual,
+                    maximum,
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn model_steps(&self) -> u32 {
         self.model_steps
     }
@@ -554,6 +587,9 @@ impl BudgetLedger {
         Ok(())
     }
 
+    /// Charge host-calculated cost to this ledger. The run engine has no provider
+    /// pricing tables and never calls this method automatically. Hosts can maintain
+    /// a ledger with their own rates or enforce cost quotas externally before calls.
     pub fn charge_known_cost(
         &mut self,
         microunits: u64,

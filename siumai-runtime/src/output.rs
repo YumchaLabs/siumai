@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -378,6 +379,8 @@ pub struct Output<T = String> {
     decoder: Decoder<T>,
     repair: RepairPolicy,
     provisional_preview: bool,
+    preview_min_bytes: usize,
+    preview_min_interval: Option<Duration>,
 }
 
 impl<T> Clone for Output<T> {
@@ -388,6 +391,8 @@ impl<T> Clone for Output<T> {
             decoder: self.decoder.clone(),
             repair: self.repair,
             provisional_preview: self.provisional_preview,
+            preview_min_bytes: self.preview_min_bytes,
+            preview_min_interval: self.preview_min_interval,
         }
     }
 }
@@ -415,6 +420,8 @@ impl Output<String> {
             }),
             repair: RepairPolicy::Disabled,
             provisional_preview: false,
+            preview_min_bytes: 0,
+            preview_min_interval: None,
         }
     }
 
@@ -525,6 +532,8 @@ impl Output<String> {
             decoder: Arc::new(decode_json::<T>),
             repair: RepairPolicy::Disabled,
             provisional_preview: false,
+            preview_min_bytes: 0,
+            preview_min_interval: None,
         }
     }
 }
@@ -568,6 +577,8 @@ impl<T: DeserializeOwned + 'static> Output<T> {
             decoder: Arc::new(decode_json::<T>),
             repair: RepairPolicy::Disabled,
             provisional_preview: false,
+            preview_min_bytes: 0,
+            preview_min_interval: None,
         }
     }
 }
@@ -627,8 +638,26 @@ impl<T> Output<T> {
         self
     }
 
-    pub(crate) fn provisional_preview(&self) -> bool {
+    /// Enable previews and require this many new UTF-8 bytes before each scan,
+    /// including the first. The default is zero. Both configured thresholds must pass.
+    pub fn with_provisional_preview_min_bytes(mut self, min_bytes: usize) -> Self {
+        self.preview_min_bytes = min_bytes;
+        self.with_provisional_preview(true)
+    }
+
+    /// Enable previews and space scans by at least this interval after the first scan.
+    /// By default there is no delay. Neither threshold delays the final validated value.
+    pub fn with_provisional_preview_min_interval(mut self, min_interval: Duration) -> Self {
+        self.preview_min_interval = Some(min_interval);
+        self.with_provisional_preview(true)
+    }
+
+    pub(crate) fn preview_due(&self, new_bytes: usize, last_scan: Option<Instant>) -> bool {
         self.provisional_preview
+            && new_bytes >= self.preview_min_bytes
+            && last_scan
+                .zip(self.preview_min_interval)
+                .is_none_or(|(last, interval)| last.elapsed() >= interval)
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
@@ -682,6 +711,8 @@ impl<T> Output<T> {
             structured: self.structured,
             repair: self.repair,
             provisional_preview: self.provisional_preview,
+            preview_min_bytes: self.preview_min_bytes,
+            preview_min_interval: self.preview_min_interval,
             decoder: Arc::new(move |value| decoder(value).and_then(&map)),
         }
     }

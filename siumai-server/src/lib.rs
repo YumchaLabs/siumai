@@ -103,9 +103,10 @@ pub use openai_sse::{into_openai_chat_json_response, into_openai_chat_sse_respon
 pub use ui_stream::{
     UI_MESSAGE_STREAM_DONE, UI_MESSAGE_STREAM_HEADER, UI_MESSAGE_STREAM_VERSION,
     UiApprovalDecision, UiMessage, UiMessageChunk, UiMessageError, UiMessagePart, UiMessageRole,
-    UiSteeringPart, UiStreamOptions, UiToolApproval, UiToolInputEncoding, UiToolState,
-    convert_ui_messages_to_model_messages, encode_ui_message_chunk_sse,
-    extract_ui_approval_decisions, project_run_stream_to_ui_chunks,
+    UiSteeringPart, UiStreamOptions, UiStreamResumeState, UiStreamStateHandle, UiToolApproval,
+    UiToolInputEncoding, UiToolState, convert_ui_messages_to_model_messages,
+    encode_ui_message_chunk_sse, extract_ui_approval_decisions, project_run_stream_to_ui_chunks,
+    project_run_stream_to_ui_chunks_with_state,
 };
 #[cfg(all(feature = "ui-stream", feature = "axum"))]
 pub use ui_stream::{into_ui_message_sse_response, into_ui_message_sse_response_with_options};
