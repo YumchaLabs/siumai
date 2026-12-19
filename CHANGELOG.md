@@ -4,9 +4,11 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.4](https://github.com/YumchaLabs/siumai/compare/v0.12.3...v0.12.4) - 2026-12-19
+
 ### Added
 
-- *(runtime/server/core)* **Resumable UI projection, borrowed approval validation, and cache/preview/budget controls**:
+- *(runtime/server/core)* **Resumable UI projection, borrowed approval validation, and cache/preview/budget controls** ([#47](https://github.com/YumchaLabs/siumai/pull/47)):
   - Added `StepResetReason` and `RunEvent::StepReset` in `siumai-runtime` (and `siumai` facade) so authoritative streaming refusals cleanly retract provisional step drafts without tripping protocol-divergence errors.
   - Added `ResumedStepProgress` on `RunStream` plus serializable `UiStreamResumeState`, `UiStreamStateHandle`, and `project_run_stream_to_ui_chunks_with_state` in `siumai-server` so approval continuations for the same UI `messageId` avoid duplicating previously displayed text, citations, or tool inputs.
   - Added `ApprovalContinuation::{validate_decisions, try_resume, try_resume_stream}` so invalid approval inputs can be corrected without losing the single-use continuation.
@@ -15,7 +17,7 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ### Fixed
 
-- *(runtime/server/core)* **Aligned run records, committed history, and UI display across refusal, approval, repair, and batching paths**:
+- *(runtime/server/core)* **Aligned run records, committed history, and UI display across refusal, approval, repair, and batching paths** ([#47](https://github.com/YumchaLabs/siumai/pull/47)):
   - Handled Anthropic-style streaming refusals that retract streamed drafts cleanly in `RunEngine` and emitted `UiMessageChunk::ResetStep` in `siumai-server` so only the refused step rolls back while preserving prior completed steps.
   - Fixed duplicate visible assistant text when resuming tool approvals on the same `messageId` (verified against both `ai@7.1.4` and `ai@7.1.15` `readUIMessageStream`).
   - Kept `prepare_step` `with_messages` overrides during `ctx.is_repair` request-scoped so repair prompts never overwrite committed `Conversation` history or misattribute cross-provider native history sources.

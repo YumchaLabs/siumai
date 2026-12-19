@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.4](https://github.com/YumchaLabs/siumai/compare/siumai-runtime-v0.12.3...siumai-runtime-v0.12.4) - 2026-12-19
+
+### Fixed
+
+- *(runtime,server,core)* align streaming refusal, UI resume, repair history, and batch contracts ([#47](https://github.com/YumchaLabs/siumai/pull/47))
+
 ## [0.12.1](https://github.com/YumchaLabs/siumai/compare/siumai-runtime-v0.12.0...siumai-runtime-v0.12.1) - 2026-12-12
 
 ### Added
