@@ -25,8 +25,8 @@ use super::image::{
 };
 use super::provider::OpenAiRuntime;
 use super::tools::{
-    OpenAiImageBackground, OpenAiImageInputFidelity, OpenAiImageOutputFormat,
-    validate_image_background,
+    OpenAiImageBackground, OpenAiImageComplexity, OpenAiImageInputFidelity,
+    OpenAiImageOutputFormat, OpenAiImageSvgOptions, validate_image_background,
 };
 
 pub(crate) const API_MODE_ID: &str = "image-edits";
@@ -63,6 +63,10 @@ pub struct OpenAiImageEditOptions {
     pub output_compression: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<OpenAiImageComplexity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub svg: Option<OpenAiImageSvgOptions>,
 }
 
 impl fmt::Debug for OpenAiImageEditOptions {
@@ -106,6 +110,21 @@ impl OpenAiImageEditOptions {
         Ok(self)
     }
 
+    pub const fn with_complexity(mut self, complexity: OpenAiImageComplexity) -> Self {
+        self.complexity = Some(complexity);
+        self
+    }
+
+    pub fn with_svg_author(
+        mut self,
+        svg: OpenAiImageSvgOptions,
+    ) -> Result<Self, ProviderOptionError> {
+        self.output_format = Some(OpenAiImageOutputFormat::Svg);
+        self.svg = Some(svg);
+        self.validate()?;
+        Ok(self)
+    }
+
     fn validate_output(&self, format: OpenAiImageOutputFormat) -> Result<(), ProviderOptionError> {
         if self.output_compression.is_some()
             && !matches!(
@@ -118,7 +137,11 @@ impl OpenAiImageEditOptions {
                 "compression requires jpeg or webp output",
             ));
         }
-        validate_image_background(format, self.background)
+        validate_image_background(format, self.background)?;
+        if let Some(svg) = &self.svg {
+            svg.validate(format)?;
+        }
+        Ok(())
     }
 }
 
@@ -133,6 +156,12 @@ impl TypedProviderOptions for OpenAiImageEditOptions {
         }
         if let Some(format) = self.output_format {
             self.validate_output(format)?;
+        }
+        if self.svg.as_ref().is_some_and(|svg| svg.model.is_none()) {
+            return Err(rejected(
+                "svg.model",
+                "the Images API requires an explicit model in svg settings",
+            ));
         }
         if self.user.as_deref().is_some_and(|value| {
             value.trim().is_empty()
@@ -196,14 +225,24 @@ impl OpenAiImageEditModel {
             options.background = layer.background.or(options.background);
             options.quality = layer.quality.or(options.quality);
             options.output_format = layer.output_format.or(options.output_format);
+            if let Some(format) = layer.output_format
+                && format != OpenAiImageOutputFormat::Svg
+            {
+                options.svg = None;
+            }
             options.output_compression = layer.output_compression.or(options.output_compression);
             options.user = layer.user.or(options.user);
+            options.complexity = layer.complexity.or(options.complexity);
+            options.svg = layer.svg.or(options.svg);
         }
         if let Some(format) = request.format().map(parse_output_format).transpose()? {
             if options.output_format.is_some_and(|native| native != format) {
                 return Err(Error::invalid_input(
                     "portable image edit format conflicts with OpenAI output_format",
                 ));
+            }
+            if format != OpenAiImageOutputFormat::Svg {
+                options.svg = None;
             }
             options.output_format = Some(format);
         }
@@ -212,6 +251,11 @@ impl OpenAiImageEditModel {
             options
                 .validate_output(OpenAiImageOutputFormat::Png)
                 .map_err(option_error)?;
+        }
+        if options.output_format == Some(OpenAiImageOutputFormat::Svg) && request.count() != 1 {
+            return Err(Error::invalid_input(
+                "OpenAI SVG image edits require exactly one output image",
+            ));
         }
         self.validate_known_model_options(&options)?;
         Ok(options)
@@ -224,6 +268,11 @@ impl OpenAiImageEditModel {
         };
         if let Some(format) = options.output_format {
             validate_known_output_format(self.model_id().as_str(), format)?;
+        }
+        if model_kind != KnownImageModel::GptImage26 && options.complexity.is_some() {
+            return Err(Error::invalid_input(
+                "the selected OpenAI image model does not support complexity controls",
+            ));
         }
         if options.input_fidelity.is_some()
             && matches!(
@@ -318,6 +367,18 @@ impl OpenAiImageEditModel {
             match value {
                 Value::String(value) => parts.push(multipart_text(name, value)?),
                 Value::Number(value) => parts.push(multipart_text(name, &value.to_string())?),
+                Value::Object(map) if name == "svg" => {
+                    if let Some(model) = map.get("model").and_then(Value::as_str) {
+                        parts.push(multipart_text("svg[model]", model)?);
+                    }
+                    if let Some(effort) = map
+                        .get("reasoning")
+                        .and_then(|value| value.get("effort"))
+                        .and_then(Value::as_str)
+                    {
+                        parts.push(multipart_text("svg[reasoning][effort]", effort)?);
+                    }
+                }
                 _ => {
                     return Err(Error::new(
                         ErrorKind::Internal,
@@ -843,5 +904,134 @@ mod tests {
             ));
         let error = validate_json_request_budget("gpt-image-1.5", &request, 1024).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn svg_and_complexity_edit_options_encode_multipart_and_json_and_validate() {
+        use crate::{OpenAiCredential, OpenAiProvider, OpenAiReasoningEffort};
+        use siumai_core::{CallOptions, ImageEditModel, ReplayDomain, ReplayDomainId};
+        use siumai_transport::EndpointConfig;
+        use wiremock::matchers::{body_json, body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let svg_response = json!({
+            "data": [{"b64_json": "PHN2Zz48L3N2Zz4="}],
+            "output_format": "svg",
+            "svg_usage": {
+                "model": "gpt-5.4-2026-03-05",
+                "input_tokens": 100,
+                "output_tokens": 200,
+                "reasoning_tokens": 10,
+                "total_tokens": 310
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/images/edits"))
+            .and(body_string_contains("name=\"output_format\"\r\n\r\nsvg"))
+            .and(body_string_contains("name=\"complexity\"\r\n\r\nhigh"))
+            .and(body_string_contains("name=\"svg[model]\"\r\n\r\ngpt-5.4"))
+            .and(body_string_contains(
+                "name=\"svg[reasoning][effort]\"\r\n\r\nlow",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(&svg_response),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let local_provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-key"))
+            .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("openai-image-edit-svg-test").unwrap(),
+            ))
+            .build()
+            .unwrap();
+        let local_model = local_provider.image_edit("gpt-image-2.6-flare").unwrap();
+        let edit_options = OpenAiImageEditOptions::default()
+            .with_complexity(OpenAiImageComplexity::High)
+            .with_svg_author(
+                OpenAiImageSvgOptions::new("gpt-5.4").with_effort(OpenAiReasoningEffort::Low),
+            )
+            .unwrap();
+        let call = CallOptions::default()
+            .with_provider_options_for(&local_model, &edit_options)
+            .unwrap();
+
+        // Multipart bytes edit encodes svg[model] and svg[reasoning][effort] and decodes svg_usage.
+        let bytes_req = ImageEditRequest::new(
+            "Convert to flat vector art",
+            vec![ImageEditInput::from_bytes("image/png", vec![1, 2, 3]).unwrap()],
+        )
+        .unwrap();
+        let response = local_model
+            .edit_image(bytes_req.clone(), call.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.images[0].media_type, "image/svg+xml");
+        assert_eq!(
+            response
+                .provider
+                .get("svg_usage")
+                .and_then(|v| v.get("total_tokens")),
+            Some(&json!(310))
+        );
+
+        // JSON URL edit encodes nested svg object.
+        Mock::given(method("POST"))
+            .and(path("/images/edits"))
+            .and(body_json(json!({
+                "model": "gpt-image-2.6-flare",
+                "prompt": "Convert to vector",
+                "images": [{"image_url": "https://example.com/a.png"}],
+                "output_format": "svg",
+                "complexity": "high",
+                "svg": {"model": "gpt-5.4", "reasoning": {"effort": "low"}}
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(&svg_response),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let url_req = ImageEditRequest::new(
+            "Convert to vector",
+            vec![ImageEditInput::from_url("image/png", "https://example.com/a.png").unwrap()],
+        )
+        .unwrap();
+        let response = local_model.edit_image(url_req.clone(), call).await.unwrap();
+        assert_eq!(response.images[0].media_type, "image/svg+xml");
+        server.verify().await;
+
+        // Official model validation: SVG edits require count == 1 and non-2.6 rejects complexity.
+        let official = OpenAiProvider::builder(OpenAiCredential::api_key("test-key"))
+            .build()
+            .unwrap();
+        let model = official.image_edit("gpt-image-2.6-flare").unwrap();
+        let official_call = CallOptions::default()
+            .with_provider_options_for(&model, &edit_options)
+            .unwrap();
+        let multi = bytes_req.with_count(2).unwrap();
+        assert_eq!(
+            model.options(&multi, &official_call).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        let older = official.image_edit("gpt-image-2.5-flare").unwrap();
+        let complexity_only =
+            OpenAiImageEditOptions::default().with_complexity(OpenAiImageComplexity::Medium);
+        let older_call = CallOptions::default()
+            .with_provider_options_for(&older, &complexity_only)
+            .unwrap();
+        assert_eq!(
+            older.options(&url_req, &older_call).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
     }
 }

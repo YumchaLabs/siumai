@@ -311,6 +311,25 @@ pub fn decode_image_response(
             })?,
         );
     }
+    if let Some(svg_usage) = response.svg_usage {
+        if let Some(model) = svg_usage.model.as_deref()
+            && (model.len() > 128 || model.chars().any(char::is_control))
+        {
+            return Err(Error::protocol_violation(
+                "OpenAI image response metadata is invalid",
+            ));
+        }
+        provider.insert(
+            "svg_usage".to_string(),
+            serde_json::to_value(svg_usage).map_err(|source| {
+                Error::new(
+                    ErrorKind::Internal,
+                    "OpenAI image SVG usage metadata could not be serialized",
+                )
+                .with_source(source)
+            })?,
+        );
+    }
     let decoded = ImageResponse {
         images,
         metadata: ResponseMetadata {
@@ -370,7 +389,23 @@ struct ImageResponseWire {
     #[serde(default)]
     quality: Option<String>,
     #[serde(default)]
+    svg_usage: Option<ImageSvgUsageWire>,
+    #[serde(default)]
     usage: Option<ImageUsageWire>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ImageSvgUsageWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -499,5 +534,38 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+    }
+
+    #[test]
+    fn decoder_preserves_svg_usage_metadata_and_bounds_model_name() {
+        let request = ImageRequest::new("Draw a minimalist logo").unwrap();
+        let model = ModelId::new("gpt-image-2.6-flare").unwrap();
+        let decoded = decode_image_response(
+            br#"{"data":[{"b64_json":"PHN2Zz48L3N2Zz4="}],"output_format":"svg","svg_usage":{"model":"gpt-5.4-2026-03-05","input_tokens":2285,"output_tokens":5615,"reasoning_tokens":71,"total_tokens":7900}}"#,
+            &request,
+            &model,
+            Some(ImageOutputFormat::Svg),
+        )
+        .unwrap();
+        assert_eq!(decoded.images[0].media_type, "image/svg+xml");
+        assert_eq!(
+            decoded.provider.get("svg_usage"),
+            Some(&serde_json::json!({
+                "model": "gpt-5.4-2026-03-05",
+                "input_tokens": 2285,
+                "output_tokens": 5615,
+                "reasoning_tokens": 71,
+                "total_tokens": 7900,
+            }))
+        );
+
+        let bad = decode_image_response(
+            br#"{"data":[{"b64_json":"YQ=="}],"output_format":"svg","svg_usage":{"model":"bad\nmodel"}}"#,
+            &request,
+            &model,
+            Some(ImageOutputFormat::Svg),
+        )
+        .unwrap_err();
+        assert_eq!(bad.kind(), ErrorKind::ProtocolViolation);
     }
 }

@@ -222,6 +222,14 @@ impl MessagesStreamDecoder {
                 .ok_or(MessagesCodecError::ProtocolViolation {
                     reason: "content stop referenced an unknown block",
                 })?;
+        self.finalize_block(index, block)
+    }
+
+    fn finalize_block(
+        &mut self,
+        index: u64,
+        block: ActiveBlock,
+    ) -> Result<Vec<LanguageStreamEvent>, MessagesCodecError> {
         let ending = block.ending_event();
         let Some(wire_block) = block.into_value()? else {
             self.truncated_tool_input = true;
@@ -325,10 +333,23 @@ impl MessagesStreamDecoder {
 
     fn message_stop(&mut self) -> Result<Vec<LanguageStreamEvent>, MessagesCodecError> {
         self.ensure_started()?;
+        let mut events = Vec::new();
         if !self.active_blocks.is_empty() {
-            return Err(MessagesCodecError::ProtocolViolation {
-                reason: "message_stop arrived before all content blocks stopped",
-            });
+            if self.stop_reason.as_deref() == Some("max_tokens")
+                && self
+                    .active_blocks
+                    .values()
+                    .all(|block| matches!(block, ActiveBlock::ToolUse { .. }))
+            {
+                let pending = std::mem::take(&mut self.active_blocks);
+                for (index, block) in pending {
+                    events.extend(self.finalize_block(index, block)?);
+                }
+            } else {
+                return Err(MessagesCodecError::ProtocolViolation {
+                    reason: "message_stop arrived before all content blocks stopped",
+                });
+            }
         }
         if self.truncated_tool_input && self.stop_reason.as_deref() != Some("max_tokens") {
             return Err(invalid_tool_json());
@@ -354,7 +375,6 @@ impl MessagesStreamDecoder {
         } else {
             None
         };
-        let mut events = Vec::new();
         if self.stop_reason.as_deref() == Some("refusal") && !self.refusal_event_emitted {
             self.refusal_event_emitted = true;
             events.push(LanguageStreamEvent::Refusal {
@@ -715,7 +735,10 @@ impl ActiveBlock {
         let kind = required_object_string(object, "type")?;
         match (self, kind) {
             (Self::Text { index, text, .. }, "text_delta") => {
-                let delta = required_object_string(object, "text")?;
+                let delta = required_object_str(object, "text")?;
+                if delta.is_empty() {
+                    return Ok(Vec::new());
+                }
                 text.push_str(delta);
                 Ok(vec![LanguageStreamEvent::TextDelta {
                     id: block_id("text", *index),
@@ -744,7 +767,10 @@ impl ActiveBlock {
                 },
                 "thinking_delta",
             ) => {
-                let delta = required_object_string(object, "thinking")?;
+                let delta = required_object_str(object, "thinking")?;
+                if delta.is_empty() {
+                    return Ok(Vec::new());
+                }
                 thinking.push_str(delta);
                 Ok(vec![LanguageStreamEvent::ReasoningDelta {
                     id: block_id("thinking", *index),
@@ -752,7 +778,7 @@ impl ActiveBlock {
                 }])
             }
             (Self::Thinking { signature, .. }, "signature_delta") => {
-                signature.push_str(required_object_string(object, "signature")?);
+                signature.push_str(required_object_str(object, "signature")?);
                 Ok(Vec::new())
             }
             (
@@ -822,7 +848,10 @@ impl ActiveBlock {
                 },
                 "input_json_delta",
             ) => {
-                let delta = required_object_string(object, "partial_json")?;
+                let delta = required_object_str(object, "partial_json")?;
+                if delta.is_empty() {
+                    return Ok(Vec::new());
+                }
                 append_tool_input(partial_input, delta)?;
                 Ok(vec![LanguageStreamEvent::ToolInputDelta {
                     id: id.clone(),
@@ -830,7 +859,10 @@ impl ActiveBlock {
                 }])
             }
             (Self::ProviderToolUse { partial_input, .. }, "input_json_delta") => {
-                let delta = required_object_string(object, "partial_json")?;
+                let delta = required_object_str(object, "partial_json")?;
+                if delta.is_empty() {
+                    return Ok(Vec::new());
+                }
                 append_tool_input(partial_input, delta)?;
                 Ok(Vec::new())
             }
@@ -1065,13 +1097,24 @@ fn required_u64(event: &StreamEventWire, field: &'static str) -> Result<u64, Mes
         })
 }
 
-fn required_object_string<'a>(
+fn required_object_str<'a>(
     object: &'a Map<String, Value>,
     field: &'static str,
 ) -> Result<&'a str, MessagesCodecError> {
     object
         .get(field)
         .and_then(Value::as_str)
+        .ok_or(MessagesCodecError::ProtocolViolation {
+            reason: "stream object omitted a required string field",
+        })
+}
+
+fn required_object_string<'a>(
+    object: &'a Map<String, Value>,
+    field: &'static str,
+) -> Result<&'a str, MessagesCodecError> {
+    required_object_str(object, field)
+        .ok()
         .filter(|value| !value.is_empty())
         .ok_or(MessagesCodecError::ProtocolViolation {
             reason: "stream object omitted a required string field",

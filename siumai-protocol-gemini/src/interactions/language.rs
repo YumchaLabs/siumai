@@ -13,7 +13,10 @@ use siumai_core::{
 
 use crate::partial_output;
 
-use super::controls::{InteractionHostedTool, InteractionServiceTier, validate_hosted_tools};
+use super::controls::{
+    InteractionHostedTool, InteractionServiceTier, InteractionVideoProcessing,
+    validate_hosted_tools,
+};
 
 /// Stable Gemini Interactions create target relative to the official API origin.
 pub const STABLE_V1_LANGUAGE_TARGET: &str = "v1/interactions";
@@ -648,11 +651,19 @@ fn encode_messages(
                 conversation_started = true;
                 let mut content = Vec::new();
                 for part in message.content() {
+                    let processing = decode_video_processing(part.annotations())?;
                     match part.content() {
                         ContentPart::Text { text } => {
+                            if processing.is_some() {
+                                return Err(Error::invalid_input(
+                                    "Gemini Interactions video processing annotation requires a video media part",
+                                ));
+                            }
                             content.push(json!({"type": "text", "text": text}));
                         }
-                        ContentPart::Media(media) => content.push(encode_media(media)?),
+                        ContentPart::Media(media) => {
+                            content.push(encode_media_with_processing(media, processing)?)
+                        }
                         _ => {
                             return Err(Error::new(
                                 ErrorKind::InvalidInput,
@@ -919,11 +930,33 @@ fn validate_replay_item(
     Ok(())
 }
 
+fn decode_video_processing(
+    annotations: &siumai_core::ContentAnnotations,
+) -> Result<Option<InteractionVideoProcessing>, Error> {
+    annotations
+        .decode::<InteractionVideoProcessing>()
+        .map_err(|source| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "Gemini Interactions video processing annotation is invalid",
+            )
+            .with_source(source)
+        })
+}
+
 fn encode_media(media: &MediaPart) -> Result<Value, Error> {
+    encode_media_with_processing(media, None)
+}
+
+fn encode_media_with_processing(
+    media: &MediaPart,
+    processing: Option<InteractionVideoProcessing>,
+) -> Result<Value, Error> {
     let top_level = media.media_type.split('/').next().unwrap_or_default();
     let kind = match (top_level, media.media_type.as_str()) {
         ("image", _) => "image",
         ("audio", _) => "audio",
+        ("video", _) => "video",
         (_, "application/pdf" | "text/csv") => "document",
         _ => {
             return Err(Error::new(
@@ -932,6 +965,11 @@ fn encode_media(media: &MediaPart) -> Result<Value, Error> {
             ));
         }
     };
+    if processing.is_some() && kind != "video" {
+        return Err(Error::invalid_input(
+            "Gemini Interactions video processing annotation requires a video media part",
+        ));
+    }
     let mut value = Map::new();
     value.insert("type".to_string(), Value::String(kind.to_string()));
     value.insert(
@@ -966,6 +1004,9 @@ fn encode_media(media: &MediaPart) -> Result<Value, Error> {
                 "Gemini Interactions does not support this portable media carrier",
             ));
         }
+    }
+    if let Some(processing) = processing {
+        value.insert("processing".to_string(), json!(processing.processing));
     }
     Ok(Value::Object(value))
 }

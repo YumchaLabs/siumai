@@ -94,15 +94,18 @@ for a single text embedding, `generate_image(vertex_gemini::image(model)).prompt
 compatible Imagen `predict` deployment, and `start_video(vertex_gemini::video(model))` for
 Veo video generation. `VertexGeminiGenerateContentOptions` supplies typed
 `top_k`, thinking, hosted tools, safety settings, media resolution, and cached-content references
-for Generate Content. Standard mode registers Language, Embedding, Image, and Video through
-`provider.registration()`. Express registers language.
+for Generate Content; `VertexGeminiGenerateContentControls` adds request-level `cache_control`,
+and `GeminiGenerateContentMediaProcessing` annotates video parts with `mediaProcessing`. Standard
+mode registers Language, Embedding, Image, and Video through `provider.registration()`. Express
+registers language.
 
 ## Model advisories
 
-The Standard Generate Content catalog was refreshed on 2026-12-07. It includes `gemini-4-neon`,
-`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon`, and `gemini-3.8-flash` as active IDs.
-On Vertex AI, `gemini-3.7-flash` and `gemini-3.6-flash` are deprecated in favor of
-`gemini-4-hydrogen`. Express Mode has an empty advisory catalog. Both modes accept open model IDs.
+The Standard Generate Content catalog was refreshed on 2026-12-21. It includes `gemini-helium`,
+`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`, and `gemini-3.8-flash` as active IDs.
+On Vertex AI, `gemini-4-argon` is deprecated in favor of `gemini-4-carbon`, and `gemini-3.7-flash`
+and `gemini-3.6-flash` are deprecated in favor of `gemini-4-hydrogen`. Express Mode has an empty
+advisory catalog. Both modes accept open model IDs.
 [Vertex model versions](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/model-versions) ·
 [Model advisories](model-advisories.md)
 

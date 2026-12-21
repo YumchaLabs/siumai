@@ -16,7 +16,7 @@ pub const MODEL_LIFECYCLE_VERIFIED_ON: &str = "2026-12-07";
 /// Official retirement notice for the original Chat and Reasoner identifiers.
 pub const LEGACY_MODEL_RETIREMENT_SOURCE: &str = "https://api-docs.deepseek.com/news/news260424/";
 
-/// Current DeepSeek Flash model identifier.
+/// Current DeepSeek Flash model identifier (maps to `DeepSeek-V4.1-Flash-1214`, checked 2026-12-21).
 pub const DEEPSEEK_FLASH: &str = "deepseek-flash";
 /// Legacy V4 Flash identifier retained for provider-side compatibility routing.
 pub const DEEPSEEK_V4_FLASH: &str = "deepseek-v4-flash";

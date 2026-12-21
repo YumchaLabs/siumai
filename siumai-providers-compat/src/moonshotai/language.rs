@@ -36,11 +36,11 @@ pub const DEFAULT_BASE_URL: &str = "https://api.moonshot.ai/v1";
 pub const KIMI_K3_1_PRO: &str = "kimi-k3.1-pro";
 pub const KIMI_K3_1_PRO_HIGHSPEED: &str = "kimi-k3.1-pro-highspeed";
 pub const KIMI_K3: &str = "kimi-k3";
-/// Scheduled for retirement in late December 2026.
+/// Scheduled for retirement in late December 2026 / January 7, 2027 (verified 2026-12-21).
 pub const KIMI_K2_7_CODE: &str = "kimi-k2.7-code";
-/// Scheduled for retirement in late December 2026.
+/// Scheduled for retirement in late December 2026 / January 7, 2027 (verified 2026-12-21).
 pub const KIMI_K2_7_CODE_HIGHSPEED: &str = "kimi-k2.7-code-highspeed";
-/// Scheduled for retirement in late December 2026.
+/// Scheduled for retirement in late December 2026 / January 7, 2027 (verified 2026-12-21).
 pub const KIMI_K2_6: &str = "kimi-k2.6";
 /// Retired Kimi K2.5 identifier.
 pub const KIMI_K2_5: &str = "kimi-k2.5";

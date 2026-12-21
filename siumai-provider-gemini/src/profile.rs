@@ -17,8 +17,8 @@ use crate::models::{
     GEMINI_3_1_FLASH_LITE_IMAGE, GEMINI_3_1_FLASH_LITE_PREVIEW, GEMINI_3_1_PRO_PREVIEW,
     GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
     GEMINI_3_FLASH_PREVIEW, GEMINI_3_PRO_IMAGE, GEMINI_3_PRO_IMAGE_PREVIEW, GEMINI_3_PRO_PREVIEW,
-    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_EMBEDDING_2_PREVIEW, GEMINI_NANO_BANANA_3,
-    current_image_models, current_interactions_models,
+    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_EMBEDDING_2_PREVIEW, GEMINI_HELIUM,
+    GEMINI_NANO_BANANA_3, current_image_models, current_interactions_models,
 };
 use crate::multimodal_embedding::GEMINI_MULTIMODAL_EMBEDDING_API_MODE_ID;
 use crate::speech::{
@@ -124,7 +124,7 @@ impl GeminiProfile {
                 .map_err(|_| GeminiProfileError::InvalidVerificationDate)?,
         );
         let refreshed_at = VerificationDate::new(
-            Date::new(2026, 12, 10)
+            Date::new(2026, 12, 21)
                 .ok()
                 .ok_or(GeminiProfileError::InvalidVerificationDate)?,
         );
@@ -235,11 +235,12 @@ impl GeminiProfile {
         let deprecation_evidence = VerificationEvidence::new(
             OfficialSource::new("https://ai.google.dev/gemini-api/docs/deprecations")?,
             refreshed_at,
-            ProtocolContractId::new("gemini-model-deprecations-2026-12-10")?,
+            ProtocolContractId::new("gemini-model-deprecations-2026-12-21")?,
         );
         for (model, replacement) in current_interactions_models()
             .into_iter()
             .chain([
+                GEMINI_HELIUM,
                 GEMINI_3_8_FLASH,
                 GEMINI_3_6_FLASH,
                 GEMINI_3_5_FLASH_LITE,
@@ -382,9 +383,16 @@ impl GeminiProfile {
                 evidence.clone(),
             )?);
         }
-        for model in [GEMINI_3_6_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_5_FLASH] {
+        for model in [
+            GEMINI_HELIUM,
+            GEMINI_3_6_FLASH,
+            GEMINI_3_5_FLASH_LITE,
+            GEMINI_3_5_FLASH,
+        ] {
             let (lifecycle, evidence) = if model == GEMINI_3_5_FLASH {
                 (deprecated(GEMINI_3_6_FLASH)?, &deprecation_evidence)
+            } else if model == GEMINI_HELIUM {
+                (ModelLifecycle::Active, &catalog_evidence)
             } else {
                 (ModelLifecycle::Active, &generate_content_evidence)
             };
@@ -657,8 +665,9 @@ mod tests {
         ))
         .unwrap();
         let catalog = profile.provider_profile().catalog().unwrap();
-        let verified = Date::new(2026, 12, 10).ok().unwrap();
+        let verified = Date::new(2026, 12, 21).ok().unwrap();
         for model in current_interactions_models().into_iter().chain([
+            GEMINI_HELIUM,
             GEMINI_3_8_FLASH,
             crate::GEMINI_NANO_BANANA_2_1,
             GEMINI_NANO_BANANA_3,

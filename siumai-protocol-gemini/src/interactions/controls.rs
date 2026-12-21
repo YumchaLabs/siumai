@@ -2,7 +2,56 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use siumai_core::Error;
+use siumai_core::{ContentAnnotationTarget, Error, TypedProviderAnnotation};
+
+/// Video processing strategy for Gemini Interactions video content parts (`processing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InteractionVideoProcessingMode {
+    /// Let the server pick static or agentic processing automatically.
+    Auto,
+    /// Dynamically navigate the video timeline on demand.
+    Agentic,
+    /// Sample video frames at a fixed rate.
+    Static,
+}
+
+/// Content-part annotation selecting video `processing` for Gemini Interactions.
+///
+/// Attach this annotation to a video [`siumai_core::MessagePart`] with
+/// `MessagePart::with_provider_annotation`. Verified on 2026-12-21.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct InteractionVideoProcessing {
+    pub processing: InteractionVideoProcessingMode,
+}
+
+impl InteractionVideoProcessing {
+    pub const fn new(processing: InteractionVideoProcessingMode) -> Self {
+        Self { processing }
+    }
+
+    pub const fn auto() -> Self {
+        Self::new(InteractionVideoProcessingMode::Auto)
+    }
+
+    pub const fn agentic() -> Self {
+        Self::new(InteractionVideoProcessingMode::Agentic)
+    }
+
+    pub const fn fixed_rate() -> Self {
+        Self::new(InteractionVideoProcessingMode::Static)
+    }
+}
+
+impl TypedProviderAnnotation for InteractionVideoProcessing {
+    type Target = ContentAnnotationTarget;
+
+    const NAMESPACE: &'static str = "google";
+    const API_MODE: Option<&'static str> = Some("interactions");
+}
 
 /// Service tier for the stable v1 Interactions create request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

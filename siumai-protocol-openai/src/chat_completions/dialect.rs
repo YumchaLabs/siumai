@@ -59,6 +59,18 @@ pub enum ChatCompletionsStreamEndPolicy {
     DoneOrCleanEofAfterFinishReason,
 }
 
+/// Explicit wire format accepted for `input_audio` user content parts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChatCompletionsAudioInput {
+    /// Reject audio media parts in Chat Completions user messages.
+    #[default]
+    Disabled,
+    /// Encode inline bytes as `data:;base64,...` and URLs directly with a normalized `format` field,
+    /// as documented by Alibaba Cloud Model Studio's OpenAI-compatible Chat Completions API.
+    DataUrlOrRemote,
+}
+
 /// Validated non-standard JSON field used by one bounded dialect rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireFieldName(String);
@@ -91,6 +103,7 @@ impl WireFieldName {
 pub struct ChatCompletionsDialect {
     developer_role: bool,
     video_input: bool,
+    audio_input: ChatCompletionsAudioInput,
     reasoning_input_field: Option<WireFieldName>,
     reasoning_output_field: Option<WireFieldName>,
     reasoning_details_field: Option<WireFieldName>,
@@ -108,6 +121,7 @@ impl Default for ChatCompletionsDialect {
         Self {
             developer_role: false,
             video_input: false,
+            audio_input: ChatCompletionsAudioInput::Disabled,
             reasoning_input_field: None,
             reasoning_output_field: None,
             reasoning_details_field: None,
@@ -135,6 +149,12 @@ impl ChatCompletionsDialect {
     /// Allow OpenAI-shaped `video_url` input blocks for a verified dialect.
     pub fn with_video_input(mut self, supported: bool) -> Self {
         self.video_input = supported;
+        self
+    }
+
+    /// Enable `input_audio` user blocks for a verified Chat Completions dialect.
+    pub fn with_audio_input(mut self, mode: ChatCompletionsAudioInput) -> Self {
+        self.audio_input = mode;
         self
     }
 
@@ -216,6 +236,10 @@ impl ChatCompletionsDialect {
 
     pub fn supports_video_input(&self) -> bool {
         self.video_input
+    }
+
+    pub fn audio_input(&self) -> ChatCompletionsAudioInput {
+        self.audio_input
     }
 
     pub fn reasoning_input_field(&self) -> Option<&str> {

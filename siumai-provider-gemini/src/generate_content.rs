@@ -38,11 +38,15 @@ pub use siumai_protocol_gemini::generate_content::GenerateContentThinkingLevel a
 /// Service tier accepted by the Generate Content API.
 pub use siumai_protocol_gemini::generate_content::GenerateContentServiceTier as GeminiGenerateContentServiceTier;
 pub use siumai_protocol_gemini::generate_content::{
+    GenerateContentCacheControl as GeminiGenerateContentCacheControl,
+    GenerateContentCacheControlMode as GeminiGenerateContentCacheControlMode,
     GenerateContentGoogleSearchConfig as GeminiGenerateContentGoogleSearchConfig,
     GenerateContentHarmBlockMethod as GeminiGenerateContentHarmBlockMethod,
     GenerateContentHarmBlockThreshold as GeminiGenerateContentHarmBlockThreshold,
     GenerateContentHarmCategory as GeminiGenerateContentHarmCategory,
     GenerateContentHostedTool as GeminiGenerateContentHostedTool,
+    GenerateContentMediaProcessing as GeminiGenerateContentMediaProcessing,
+    GenerateContentMediaProcessingMode as GeminiGenerateContentMediaProcessingMode,
     GenerateContentMediaResolution as GeminiGenerateContentMediaResolution,
     GenerateContentPhishBlockThreshold as GeminiGenerateContentPhishBlockThreshold,
     GenerateContentSafetySetting as GeminiGenerateContentSafetySetting,
@@ -257,6 +261,38 @@ impl TypedProviderOptions for GeminiGenerateContentOptions {
     }
 }
 
+/// Additional request-level controls for Gemini Generate Content calls.
+///
+/// Bind these controls through [`siumai_core::CallOptions::with_provider_options_for`].
+/// Keeping this struct separate and `#[non_exhaustive]` preserves 0.12.x compatibility
+/// for [`GeminiGenerateContentOptions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct GeminiGenerateContentControls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<GeminiGenerateContentCacheControl>,
+}
+
+impl GeminiGenerateContentControls {
+    pub const fn new() -> Self {
+        Self {
+            cache_control: None,
+        }
+    }
+
+    pub const fn with_cache_control(mut self, control: GeminiGenerateContentCacheControl) -> Self {
+        self.cache_control = Some(control);
+        self
+    }
+}
+
+impl TypedProviderOptions for GeminiGenerateContentControls {
+    const NAMESPACE: &'static str = "google";
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+    const API_MODE: Option<&'static str> = Some(GENERATE_CONTENT_API_MODE_ID);
+}
+
 /// Lightweight handle for the stable-v1 Generate Content language mode.
 #[derive(Clone)]
 pub struct GeminiGenerateContentModel {
@@ -311,7 +347,7 @@ impl GeminiGenerateContentModel {
         }
     }
 
-    fn options(&self, call: &CallOptions) -> Result<GeminiGenerateContentOptions, Error> {
+    fn options(&self, call: &CallOptions) -> Result<GenerateContentCallOptions, Error> {
         let selection = call.provider_options_for(self).map_err(option_error)?;
         let (defaults, vertex) = match &self.runtime {
             GenerateContentRuntime::Developer(runtime) => {
@@ -326,7 +362,7 @@ impl GeminiGenerateContentModel {
     fn plan(
         &self,
         mut request: LanguageRequest,
-        options: GeminiGenerateContentOptions,
+        options: GenerateContentCallOptions,
         stream: bool,
         tools_disabled: bool,
     ) -> Result<RequestPlan, Error> {
@@ -340,8 +376,10 @@ impl GeminiGenerateContentModel {
         let (body, target) = match &self.runtime {
             GenerateContentRuntime::Developer(_) => {
                 let body = encode_language_request(&request, model, scope, &config)?;
-                let target =
-                    generate_content_target(model, stream, body.get("cachedContent").is_some())?;
+                let uses_v1beta = body.get("cachedContent").is_some()
+                    || body.get("cacheControl").is_some()
+                    || has_media_processing(&body);
+                let target = generate_content_target(model, stream, uses_v1beta)?;
                 (body, target)
             }
             #[cfg(feature = "vertex")]
@@ -526,7 +564,47 @@ fn generate_content_target(
     RequestTarget::new(template.replace("{model}", encoded.as_ref())).map_err(request_build_error)
 }
 
-fn protocol_config(options: GeminiGenerateContentOptions) -> GenerateContentLanguageConfig {
+fn has_media_processing(body: &Value) -> bool {
+    body.get("contents")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|content| content.get("parts").and_then(Value::as_array))
+        .flatten()
+        .any(|part| part.get("mediaProcessing").is_some())
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GenerateContentCallOptions {
+    pub(crate) options: GeminiGenerateContentOptions,
+    pub(crate) cache_control: Option<GeminiGenerateContentCacheControl>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GenerateContentOptionsWire {
+    #[serde(default)]
+    service_tier: Option<GeminiGenerateContentServiceTier>,
+    #[serde(default)]
+    store: Option<bool>,
+    #[serde(default)]
+    top_k: Option<u32>,
+    #[serde(default)]
+    thinking: Option<GeminiGenerateContentThinking>,
+    #[serde(default)]
+    hosted_tools: Option<Vec<GeminiGenerateContentHostedTool>>,
+    #[serde(default)]
+    safety_settings: Vec<GeminiGenerateContentSafetySetting>,
+    #[serde(default)]
+    media_resolution: Option<GeminiGenerateContentMediaResolution>,
+    #[serde(default)]
+    cached_content: Option<String>,
+    #[serde(default)]
+    cache_control: Option<GeminiGenerateContentCacheControl>,
+}
+
+fn protocol_config(call: GenerateContentCallOptions) -> GenerateContentLanguageConfig {
+    let options = call.options;
     let mut config = GenerateContentLanguageConfig::new()
         .with_hosted_tools(options.hosted_tools.unwrap_or_default())
         .with_safety_settings(options.safety_settings);
@@ -548,6 +626,9 @@ fn protocol_config(options: GeminiGenerateContentOptions) -> GenerateContentLang
     if let Some(name) = options.cached_content {
         config = config.with_cached_content(name);
     }
+    if let Some(cache_control) = call.cache_control {
+        config = config.with_cache_control(cache_control);
+    }
     config
 }
 
@@ -556,33 +637,39 @@ fn merge_options(
     selection: &ProviderOptionSelection<'_>,
     tools_disabled: bool,
     vertex: bool,
-) -> Result<GeminiGenerateContentOptions, ProviderOptionError> {
-    let mut merged = defaults.clone();
+) -> Result<GenerateContentCallOptions, ProviderOptionError> {
+    let mut merged = GenerateContentCallOptions {
+        options: defaults.clone(),
+        cache_control: None,
+    };
     for options in selection.typed() {
         let value = decode_options(options)?;
-        if value.service_tier.is_some() {
-            merged.service_tier = value.service_tier;
+        if value.options.service_tier.is_some() {
+            merged.options.service_tier = value.options.service_tier;
         }
-        if value.store.is_some() {
-            merged.store = value.store;
+        if value.options.store.is_some() {
+            merged.options.store = value.options.store;
         }
-        if value.top_k.is_some() {
-            merged.top_k = value.top_k;
+        if value.options.top_k.is_some() {
+            merged.options.top_k = value.options.top_k;
         }
-        if value.thinking.is_some() {
-            merged.thinking = value.thinking;
+        if value.options.thinking.is_some() {
+            merged.options.thinking = value.options.thinking;
         }
-        if value.hosted_tools.is_some() {
-            merged.hosted_tools = value.hosted_tools;
+        if value.options.hosted_tools.is_some() {
+            merged.options.hosted_tools = value.options.hosted_tools;
         }
-        if !value.safety_settings.is_empty() {
-            merged.safety_settings = value.safety_settings;
+        if !value.options.safety_settings.is_empty() {
+            merged.options.safety_settings = value.options.safety_settings;
         }
-        if value.media_resolution.is_some() {
-            merged.media_resolution = value.media_resolution;
+        if value.options.media_resolution.is_some() {
+            merged.options.media_resolution = value.options.media_resolution;
         }
-        if value.cached_content.is_some() {
-            merged.cached_content = value.cached_content;
+        if value.options.cached_content.is_some() {
+            merged.options.cached_content = value.options.cached_content;
+        }
+        if value.cache_control.is_some() {
+            merged.cache_control = value.cache_control;
         }
     }
     if crate::options::has_raw_language_options(selection, tools_disabled) {
@@ -591,7 +678,7 @@ fn merge_options(
             reason: "Gemini Generate Content only accepts typed provider options".to_string(),
         });
     }
-    merged.validate_for_platform(vertex)?;
+    merged.options.validate_for_platform(vertex)?;
     Ok(merged)
 }
 
@@ -696,15 +783,29 @@ pub(crate) fn validate_platform_hosted_tools(
 
 fn decode_options(
     options: &ProviderOptions,
-) -> Result<GeminiGenerateContentOptions, ProviderOptionError> {
+) -> Result<GenerateContentCallOptions, ProviderOptionError> {
     let body = Value::Object(options.value().clone());
     #[cfg(feature = "vertex")]
     if options.namespace().as_str() == crate::vertex::VERTEX_GEMINI_PROVIDER_ID {
         return crate::vertex::decode_language_options(body);
     }
-    serde_json::from_value(body).map_err(|_| ProviderOptionError::Rejected {
-        path: "google".to_string(),
-        reason: "options do not match the Gemini Generate Content language schema".to_string(),
+    let wire: GenerateContentOptionsWire =
+        serde_json::from_value(body).map_err(|_| ProviderOptionError::Rejected {
+            path: "google".to_string(),
+            reason: "options do not match the Gemini Generate Content language schema".to_string(),
+        })?;
+    Ok(GenerateContentCallOptions {
+        options: GeminiGenerateContentOptions {
+            service_tier: wire.service_tier,
+            store: wire.store,
+            top_k: wire.top_k,
+            thinking: wire.thinking,
+            hosted_tools: wire.hosted_tools,
+            safety_settings: wire.safety_settings,
+            media_resolution: wire.media_resolution,
+            cached_content: wire.cached_content,
+        },
+        cache_control: wire.cache_control,
     })
 }
 
@@ -1213,6 +1314,86 @@ mod tests {
             &response.content()[0],
             ContentPart::Text { text } if text == "hello"
         ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn cache_control_and_video_media_processing_route_to_v1beta() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target(
+                "/v1beta/models/gemini-helium:generateContent",
+            ))
+            .and(body_json(json!({
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {
+                            "fileData": {
+                                "mimeType": "video/mp4",
+                                "fileUri": "https://example.com/clip.mp4"
+                            },
+                            "mediaProcessing": "AUTO"
+                        },
+                        {"text": "Describe the clip"}
+                    ]
+                }],
+                "cacheControl": {"mode": "OFF"}
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        json!({
+                            "candidates": [{
+                                "content": {"role": "model", "parts": [{"text": "done"}]},
+                                "finishReason": "STOP"
+                            }]
+                        })
+                        .to_string(),
+                    ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let model = provider(server.uri())
+            .generate_content(crate::GEMINI_HELIUM)
+            .unwrap();
+        let controls = GeminiGenerateContentControls::new()
+            .with_cache_control(GeminiGenerateContentCacheControl::off());
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &controls)
+            .unwrap();
+        let video = siumai_core::MessagePart::from(ContentPart::Media(siumai_core::MediaPart {
+            media_type: "video/mp4".to_string(),
+            data: siumai_core::MediaData::Url("https://example.com/clip.mp4".to_string()),
+            name: None,
+        }))
+        .with_provider_annotation(&GeminiGenerateContentMediaProcessing::auto())
+        .unwrap();
+        let request = LanguageRequest::new(vec![Message::new(
+            siumai_core::MessageRole::User,
+            [video, siumai_core::MessagePart::text("Describe the clip")],
+        )]);
+        let response = model.generate(request, call).await.unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("done"));
+
+        // Non-video parts must reject mediaProcessing before transport.
+        let invalid_text = siumai_core::MessagePart::text("not video")
+            .with_provider_annotation(&GeminiGenerateContentMediaProcessing::agentic())
+            .unwrap();
+        let error = model
+            .generate(
+                LanguageRequest::new(vec![Message::new(
+                    siumai_core::MessageRole::User,
+                    [invalid_text],
+                )]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
         server.verify().await;
     }
 }

@@ -36,9 +36,9 @@ pub use provider::{
 pub use video::{
     ArkMediaSource, ArkMediaUrlWire, ArkVideoAudioRole, ArkVideoContent, ArkVideoCreateRequest,
     ArkVideoCreateResult, ArkVideoDeleteResult, ArkVideoImageRole, ArkVideoModel,
-    ArkVideoResolution, ArkVideoServiceTier, ArkVideoTask, ArkVideoTaskContent, ArkVideoTaskId,
-    ArkVideoTaskList, ArkVideoTaskListQuery, ArkVideoTaskStatus, ArkVideoTasks, ArkVideoUsage,
-    ArkVideoVideoRole,
+    ArkVideoOmniReferenceTaskType, ArkVideoOutputFormat, ArkVideoResolution, ArkVideoServiceTier,
+    ArkVideoTask, ArkVideoTaskContent, ArkVideoTaskId, ArkVideoTaskList, ArkVideoTaskListQuery,
+    ArkVideoTaskStatus, ArkVideoTasks, ArkVideoUsage, ArkVideoVideoRole,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

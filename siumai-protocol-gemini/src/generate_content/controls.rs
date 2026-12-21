@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use siumai_core::Error;
+use siumai_core::{ContentAnnotationTarget, Error, TypedProviderAnnotation};
 
 /// Provider-hosted tools in the Generate Content `tools` array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +183,84 @@ pub enum GenerateContentMediaResolution {
     Medium,
     #[serde(rename = "MEDIA_RESOLUTION_HIGH")]
     High,
+}
+
+/// Request-level context caching mode for Generate Content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum GenerateContentCacheControlMode {
+    #[serde(rename = "OFF")]
+    Off,
+}
+
+/// Request-level context caching control for Generate Content (`cacheControl`).
+///
+/// Verified on 2026-12-21 against the Gemini API and Vertex AI Generate Content
+/// request contracts. Setting [`Self::off`] opts the request out of implicit
+/// context cache writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct GenerateContentCacheControl {
+    pub mode: GenerateContentCacheControlMode,
+}
+
+impl GenerateContentCacheControl {
+    /// Disable implicit context cache writes for this request (`{"mode": "OFF"}`).
+    pub const fn off() -> Self {
+        Self {
+            mode: GenerateContentCacheControlMode::Off,
+        }
+    }
+}
+
+/// Video processing strategy for Generate Content file parts (`mediaProcessing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum GenerateContentMediaProcessingMode {
+    /// Let the server choose between static and agentic processing based on the video.
+    Auto,
+    /// Dynamically navigate the video timeline on demand.
+    Agentic,
+    /// Sample video frames at a fixed rate.
+    Static,
+}
+
+/// Content-part annotation selecting video `mediaProcessing` for Generate Content.
+///
+/// Attach this annotation to a video [`siumai_core::MessagePart`] with
+/// `MessagePart::with_provider_annotation`. Verified on 2026-12-21.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct GenerateContentMediaProcessing {
+    pub media_processing: GenerateContentMediaProcessingMode,
+}
+
+impl GenerateContentMediaProcessing {
+    pub const fn new(media_processing: GenerateContentMediaProcessingMode) -> Self {
+        Self { media_processing }
+    }
+
+    pub const fn auto() -> Self {
+        Self::new(GenerateContentMediaProcessingMode::Auto)
+    }
+
+    pub const fn agentic() -> Self {
+        Self::new(GenerateContentMediaProcessingMode::Agentic)
+    }
+
+    pub const fn fixed_rate() -> Self {
+        Self::new(GenerateContentMediaProcessingMode::Static)
+    }
+}
+
+impl TypedProviderAnnotation for GenerateContentMediaProcessing {
+    type Target = ContentAnnotationTarget;
+
+    const NAMESPACE: &'static str = "google";
+    const API_MODE: Option<&'static str> = Some("generate-content");
 }
 
 /// Check that each hosted tool is configured at most once per request.

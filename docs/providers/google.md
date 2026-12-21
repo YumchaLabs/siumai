@@ -6,7 +6,7 @@
 - Secondary language mode: stable-v1 Generate Content, upstream `Legacy`
 - Portable families: Language, Embedding, Image, and buffered Speech
 - Provider-native surfaces: v1beta multimodal embedding, Files metadata, CachedContents, and Veo long-running jobs
-- Interactions language, image, buffered speech, and model advisory refresh: 2026-12-07
+- Interactions language, image, buffered speech, and model advisory refresh: 2026-12-21
 - Exact protocol and resource dates: [Evidence](#evidence)
 - Facade feature: `google`
 - Provider crate: `siumai-provider-gemini`
@@ -48,10 +48,13 @@ Known model constants are dated hints, not an allowlist. Unknown future model ID
 constructible with protocol-baseline behavior; Siumai does not infer capabilities or defaults from
 model-name patterns.
 
-The stable-v1 Interactions catalog includes Gemini 4 Neon, Hydrogen, and Carbon for language and
-`gemini-nano-banana-2.1` for image generation. For Gemini API Interactions, `gemini-4-argon` is
-deprecated in favor of `gemini-4-carbon`, and `gemini-3.7-flash` is deprecated in favor of
-`gemini-3.8-flash`. The Gemini 3.8 TTS hints apply to the buffered v1beta speech path.
+The stable-v1 Interactions catalog includes `gemini-helium`, Gemini 4 Neon, Hydrogen, and Carbon
+for language and `gemini-nano-banana-3` alongside `gemini-nano-banana-2.1` for image generation.
+For Gemini API Interactions, `gemini-4-argon` is deprecated in favor of `gemini-4-carbon` (with
+automatic routing since 2026-12-15), and `gemini-3.7-flash` is deprecated in favor of
+`gemini-3.8-flash`. `gemini-helium` supports all five thinking levels (`minimal`, `low`, `medium`,
+`high`, `xhigh`) and automatic video processing. The Gemini 3.8 TTS hints apply to the buffered
+v1beta speech path.
 [Model advisories](model-advisories.md)
 
 ## Language API modes
@@ -76,9 +79,11 @@ clean EOF have been processed. `[DONE]` is not treated as a valid Google settlem
 `GeminiInteractionsOptions` controls storage, thinking level, and thinking summaries.
 `siumai_provider_gemini::GeminiInteractionsControls` adds `with_service_tier` and
 `with_hosted_tools`. Supported declarations include Google Search with web or image grounding,
-Google Maps, Code Execution, URL Context, and File Search. Attach the typed options with
-`CallOptions::with_provider_options_for`. Calls with tools disabled omit hosted tool declarations.
-Known model IDs on the official endpoint have exact thinking-level checks.
+Google Maps, Code Execution, URL Context, and File Search. Video user parts accept the
+`GeminiInteractionsVideoProcessing` content-part annotation (`auto`, `agentic`, or `static`).
+Attach the typed options with `CallOptions::with_provider_options_for`. Calls with tools disabled
+omit hosted tool declarations. Known model IDs on the official endpoint have exact thinking-level
+checks (`gemini-helium` accepts all five levels).
 [Interactions v1 API](https://aistudio.google.com/api-reference/interactions-api?api-version=v1)
 
 `GeminiLanguageModel::generate_native` and `GeminiGenerateContentModel::generate_native` retain
@@ -94,6 +99,8 @@ the following Generate Content controls.
 | `safety_settings` | `with_safety_setting` adds a `GeminiGenerateContentSafetySetting` with a harm category and block threshold. |
 | `media_resolution` | `with_media_resolution` sets the request-wide `generationConfig.mediaResolution` for media tokenization. |
 | `cached_content` | `with_cached_content` attaches a `cachedContents/{id}` name and routes that call to the v1beta Generate Content endpoint. |
+| `cache_control` | Attach `GeminiGenerateContentControls::new().with_cache_control(GeminiGenerateContentCacheControl::off())` to opt out of implicit cache writes (routes to v1beta on the Developer API). |
+| `media_processing` | Annotate a video `MessagePart` with `GeminiGenerateContentMediaProcessing` (`AUTO`, `AGENTIC`, or `STATIC`; routes to v1beta on the Developer API). |
 
 Hosted tool availability and combinations depend on the model. Calls with tools disabled omit
 hosted tools and cached-content references because a cache can contain tool declarations.

@@ -48,11 +48,23 @@ pub const SEEDREAM_4_5_251128: &str = "seedream-4-5-251128";
 /// Seedream 4.0 image snapshot.
 pub const SEEDREAM_4_0_250828: &str = "seedream-4-0-250828";
 
-/// Current Seedance 2.0 video snapshot.
+/// Current Seedance 2.6 video snapshot (4K, mov output, omni-reference editing and extension).
+pub const DREAMINA_SEEDANCE_2_6_261215: &str = "dreamina-seedance-2-6-261215";
+
+/// Seedance 2.5 video snapshot (4K, mov output, draft mode, omni-reference editing and extension).
+pub const DREAMINA_SEEDANCE_2_5_260628: &str = "dreamina-seedance-2-5-260628";
+
+/// Low-latency Seedance 2.5 Flash video snapshot (480p/720p, omni-reference editing and extension).
+pub const DREAMINA_SEEDANCE_2_5_FLASH_261115: &str = "dreamina-seedance-2-5-flash-261115";
+
+/// Seedance 2.0 video snapshot.
 pub const DREAMINA_SEEDANCE_2_0_260128: &str = "dreamina-seedance-2-0-260128";
 
-/// Current low-latency Seedance 2.0 snapshot.
+/// Low-latency Seedance 2.0 video snapshot.
 pub const DREAMINA_SEEDANCE_2_0_FAST_260128: &str = "dreamina-seedance-2-0-fast-260128";
+
+/// Cost-optimized Seedance 2.0 Mini video snapshot.
+pub const DREAMINA_SEEDANCE_2_0_MINI_260615: &str = "dreamina-seedance-2-0-mini-260615";
 
 /// Seedance 1.5 Pro video snapshot.
 pub const SEEDANCE_1_5_PRO_251215: &str = "seedance-1-5-pro-251215";

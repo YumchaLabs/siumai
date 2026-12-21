@@ -7,7 +7,8 @@ mod speech;
 mod stream;
 
 pub use controls::{
-    InteractionHostedTool, InteractionSearchType, InteractionServiceTier, validate_hosted_tools,
+    InteractionHostedTool, InteractionSearchType, InteractionServiceTier,
+    InteractionVideoProcessing, InteractionVideoProcessingMode, validate_hosted_tools,
 };
 pub use image::{
     ImageAspectRatio, ImageBackground, ImageDelivery, ImageMimeType, ImageResponseFormat,
