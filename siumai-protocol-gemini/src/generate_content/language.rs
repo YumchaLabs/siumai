@@ -15,7 +15,8 @@ use siumai_core::{
 use crate::partial_output;
 
 use super::controls::{
-    GenerateContentHostedTool, GenerateContentMediaResolution, GenerateContentSafetySetting,
+    GenerateContentCacheControl, GenerateContentHostedTool, GenerateContentMediaProcessing,
+    GenerateContentMediaResolution, GenerateContentSafetySetting,
     valid_developer_cached_content_name, valid_vertex_cached_content_name, validate_hosted_tools,
     validate_safety_settings,
 };
@@ -166,6 +167,7 @@ pub struct GenerateContentLanguageConfig {
     safety_settings: Vec<GenerateContentSafetySetting>,
     media_resolution: Option<GenerateContentMediaResolution>,
     cached_content: Option<String>,
+    cache_control: Option<GenerateContentCacheControl>,
     tools_disabled: bool,
 }
 
@@ -181,6 +183,7 @@ impl std::fmt::Debug for GenerateContentLanguageConfig {
             .field("safety_settings", &self.safety_settings)
             .field("media_resolution", &self.media_resolution)
             .field("cached_content_present", &self.cached_content.is_some())
+            .field("cache_control", &self.cache_control)
             .field("tools_disabled", &self.tools_disabled)
             .finish()
     }
@@ -197,6 +200,7 @@ impl GenerateContentLanguageConfig {
             safety_settings: Vec::new(),
             media_resolution: None,
             cached_content: None,
+            cache_control: None,
             tools_disabled: false,
         }
     }
@@ -244,11 +248,20 @@ impl GenerateContentLanguageConfig {
         self
     }
 
+    pub const fn with_cache_control(mut self, control: GenerateContentCacheControl) -> Self {
+        self.cache_control = Some(control);
+        self
+    }
+
     /// Omit tool declarations, tool choice, and the cache reference. A cache may
     /// contain additional tools, so it cannot participate in a tool-free call.
     pub const fn with_tools_disabled(mut self, disabled: bool) -> Self {
         self.tools_disabled = disabled;
         self
+    }
+
+    pub const fn cache_control(&self) -> Option<GenerateContentCacheControl> {
+        self.cache_control
     }
 
     pub fn hosted_tools(&self) -> &[GenerateContentHostedTool] {
@@ -366,6 +379,9 @@ pub fn encode_language_request(
             ));
         }
         body.insert("cachedContent".to_string(), Value::from(name.as_str()));
+    }
+    if let Some(cache_control) = config.cache_control {
+        body.insert("cacheControl".to_string(), json!(cache_control));
     }
     validate_safety_settings(&config.safety_settings)?;
     if !config.safety_settings.is_empty() {
@@ -694,13 +710,25 @@ fn encode_messages(
                 let parts = message
                     .content()
                     .iter()
-                    .map(|part| match part.content() {
-                        ContentPart::Text { text } => Ok(json!({"text": text})),
-                        ContentPart::Media(media) => encode_media(media, inline_media),
-                        _ => Err(Error::new(
-                            ErrorKind::InvalidInput,
-                            "Gemini user content contains an unsupported part",
-                        )),
+                    .map(|part| {
+                        let processing = decode_media_processing(part.annotations())?;
+                        match part.content() {
+                            ContentPart::Text { text } => {
+                                if processing.is_some() {
+                                    return Err(Error::invalid_input(
+                                        "Gemini mediaProcessing annotation requires a video media part",
+                                    ));
+                                }
+                                Ok(json!({"text": text}))
+                            }
+                            ContentPart::Media(media) => {
+                                encode_media_with_processing(media, processing, inline_media)
+                            }
+                            _ => Err(Error::new(
+                                ErrorKind::InvalidInput,
+                                "Gemini user content contains an unsupported part",
+                            )),
+                        }
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 push_content(&mut contents, "user", parts)?;
@@ -935,6 +963,28 @@ pub(super) fn encode_media(
     media: &MediaPart,
     inline_media: &mut InlineMedia,
 ) -> Result<Value, Error> {
+    encode_media_with_processing(media, None, inline_media)
+}
+
+fn decode_media_processing(
+    annotations: &siumai_core::ContentAnnotations,
+) -> Result<Option<GenerateContentMediaProcessing>, Error> {
+    annotations
+        .decode::<GenerateContentMediaProcessing>()
+        .map_err(|source| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "Gemini Generate Content mediaProcessing annotation is invalid",
+            )
+            .with_source(source)
+        })
+}
+
+fn encode_media_with_processing(
+    media: &MediaPart,
+    processing: Option<GenerateContentMediaProcessing>,
+    inline_media: &mut InlineMedia,
+) -> Result<Value, Error> {
     if media.name.is_some() {
         return Err(Error::new(
             ErrorKind::Unsupported,
@@ -947,7 +997,12 @@ pub(super) fn encode_media(
             "Gemini media input has an invalid MIME type",
         ));
     }
-    match &media.data {
+    if processing.is_some() && !media.media_type.starts_with("video/") {
+        return Err(Error::invalid_input(
+            "Gemini mediaProcessing annotation requires a video media part",
+        ));
+    }
+    let mut part = match &media.data {
         MediaData::Bytes(bytes) => {
             if bytes.is_empty() || bytes.len() > MAX_MEDIA_BYTES {
                 return Err(Error::new(
@@ -962,12 +1017,12 @@ pub(super) fn encode_media(
                     String::new()
                 }
             };
-            Ok(json!({
+            json!({
                 "inlineData": {
                     "mimeType": media.media_type,
                     "data": data,
                 }
-            }))
+            })
         }
         MediaData::Url(uri) => {
             if !valid_bounded_text(uri, MAX_METADATA_TEXT_BYTES * 4) {
@@ -976,18 +1031,29 @@ pub(super) fn encode_media(
                     "Gemini file media URI is invalid",
                 ));
             }
-            Ok(json!({
+            json!({
                 "fileData": {
                     "mimeType": media.media_type,
                     "fileUri": uri,
                 }
-            }))
+            })
         }
-        _ => Err(Error::new(
-            ErrorKind::Unsupported,
-            "Gemini Generate Content does not support this media carrier",
-        )),
+        _ => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Gemini Generate Content does not support this media carrier",
+            ));
+        }
+    };
+    if let Some(processing) = processing
+        && let Some(object) = part.as_object_mut()
+    {
+        object.insert(
+            "mediaProcessing".to_string(),
+            json!(processing.media_processing),
+        );
     }
+    Ok(part)
 }
 
 fn encode_tool_turn(

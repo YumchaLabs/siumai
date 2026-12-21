@@ -274,6 +274,37 @@ pub enum ArkVideoResolution {
     P720,
     #[serde(rename = "1080p")]
     P1080,
+    #[serde(rename = "4k")]
+    K4,
+}
+
+/// Task intent for Seedance 2.5+ omni-reference video requests (`omni_reference_task_type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ArkVideoOmniReferenceTaskType {
+    Auto,
+    Reference,
+    Edit,
+    Extend,
+}
+
+/// Output container format for Seedance 2.5+ video tasks (`output_format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ArkVideoOutputFormat {
+    Mp4,
+    Mov,
+}
+
+impl ArkVideoOutputFormat {
+    pub const fn media_type(self) -> &'static str {
+        match self {
+            Self::Mp4 => "video/mp4",
+            Self::Mov => "video/quicktime",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,7 +327,7 @@ pub struct ArkVideoCreateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     ratio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    duration: Option<u32>,
+    duration: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,6 +342,10 @@ pub struct ArkVideoCreateRequest {
     service_tier: Option<ArkVideoServiceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     draft: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omni_reference_task_type: Option<ArkVideoOmniReferenceTaskType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_format: Option<ArkVideoOutputFormat>,
 }
 
 impl ArkVideoCreateRequest {
@@ -334,6 +369,8 @@ impl ArkVideoCreateRequest {
             camera_fixed: None,
             service_tier: None,
             draft: None,
+            omni_reference_task_type: None,
+            output_format: None,
         };
         request.validate()?;
         Ok(request)
@@ -366,8 +403,14 @@ impl ArkVideoCreateRequest {
         if !(1..=60).contains(&seconds) {
             return Err(invalid("ARK video duration is invalid"));
         }
-        self.duration = Some(seconds);
+        self.duration = Some(seconds as i32);
         Ok(self)
+    }
+
+    /// Request provider-determined duration (`duration: -1`), used by Seedance 2.5+ edit tasks.
+    pub const fn with_auto_duration(mut self) -> Self {
+        self.duration = Some(-1);
+        self
     }
 
     pub const fn with_seed(mut self, seed: i64) -> Self {
@@ -402,6 +445,19 @@ impl ArkVideoCreateRequest {
 
     pub const fn with_draft(mut self, value: bool) -> Self {
         self.draft = Some(value);
+        self
+    }
+
+    pub const fn with_omni_reference_task_type(
+        mut self,
+        task_type: ArkVideoOmniReferenceTaskType,
+    ) -> Self {
+        self.omni_reference_task_type = Some(task_type);
+        self
+    }
+
+    pub const fn with_output_format(mut self, format: ArkVideoOutputFormat) -> Self {
+        self.output_format = Some(format);
         self
     }
 
@@ -447,6 +503,8 @@ impl fmt::Debug for ArkVideoCreateRequest {
             .field("camera_fixed", &self.camera_fixed)
             .field("service_tier", &self.service_tier)
             .field("draft", &self.draft)
+            .field("omni_reference_task_type", &self.omni_reference_task_type)
+            .field("output_format", &self.output_format)
             .finish()
     }
 }
@@ -914,16 +972,23 @@ impl VideoModel for ArkVideoModel {
                 status.usage = status.usage.with_output_tokens(tokens);
             }
             match task.status {
-                ArkVideoTaskStatus::Succeeded => status.videos.push(portable::artifact(
-                    task.content
-                        .as_ref()
-                        .and_then(|content| content.video_url.as_ref())
-                        .map(ArkMediaSource::as_str),
-                    task.extra
-                        .get("duration")
-                        .and_then(Value::as_u64)
-                        .and_then(|seconds| u32::try_from(seconds).ok()),
-                )?),
+                ArkVideoTaskStatus::Succeeded => {
+                    let media_type = match task.extra.get("output_format").and_then(Value::as_str) {
+                        Some("mov") => ArkVideoOutputFormat::Mov.media_type(),
+                        _ => ArkVideoOutputFormat::Mp4.media_type(),
+                    };
+                    status.videos.push(portable::artifact_with_media_type(
+                        task.content
+                            .as_ref()
+                            .and_then(|content| content.video_url.as_ref())
+                            .map(ArkMediaSource::as_str),
+                        task.extra
+                            .get("duration")
+                            .and_then(Value::as_u64)
+                            .and_then(|seconds| u32::try_from(seconds).ok()),
+                        media_type,
+                    )?);
+                }
                 ArkVideoTaskStatus::Failed => {
                     status.failure_message = Some("ARK video generation failed".to_owned())
                 }
@@ -1102,5 +1167,30 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn seedance_2_6_options_serialize_4k_mov_and_omni_reference_task_type() {
+        let request = ArkVideoCreateRequest::text(
+            crate::volcengine::models::DREAMINA_SEEDANCE_2_6_261215,
+            "Extend the scene",
+        )
+        .unwrap()
+        .with_resolution(ArkVideoResolution::K4)
+        .with_ratio("adaptive")
+        .unwrap()
+        .with_auto_duration()
+        .with_omni_reference_task_type(ArkVideoOmniReferenceTaskType::Edit)
+        .with_output_format(ArkVideoOutputFormat::Mov);
+
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["model"], "dreamina-seedance-2-6-261215");
+        assert_eq!(wire["resolution"], "4k");
+        assert_eq!(wire["ratio"], "adaptive");
+        assert_eq!(wire["duration"], -1);
+        assert_eq!(wire["omni_reference_task_type"], "edit");
+        assert_eq!(wire["output_format"], "mov");
+        assert_eq!(ArkVideoOutputFormat::Mov.media_type(), "video/quicktime");
+        assert_eq!(ArkVideoOutputFormat::Mp4.media_type(), "video/mp4");
     }
 }

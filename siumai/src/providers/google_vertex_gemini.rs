@@ -11,16 +11,19 @@ crate::selectors::vendor_selectors! {
 }
 
 pub use siumai_provider_gemini::vertex::{
+    GeminiGenerateContentCacheControl, GeminiGenerateContentCacheControlMode,
     GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockMethod,
     GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,
-    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
+    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaProcessing,
+    GeminiGenerateContentMediaProcessingMode, GeminiGenerateContentMediaResolution,
     GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
     GeminiGenerateContentSearchTypes, GeminiGenerateContentThinking,
     GeminiGenerateContentThinkingLevel, VERTEX_GEMINI_PROVIDER_ID, VertexGeminiAccessToken,
     VertexGeminiConfigError, VertexGeminiCredential, VertexGeminiCredentialError,
-    VertexGeminiEmbeddingModel, VertexGeminiEndpointError, VertexGeminiGenerateContentOptions,
-    VertexGeminiImageModel, VertexGeminiLanguageModel, VertexGeminiProfileError,
-    VertexGeminiProvider, VertexGeminiProviderBuilder, VertexGeminiTokenSource, VertexVeoOptions,
+    VertexGeminiEmbeddingModel, VertexGeminiEndpointError, VertexGeminiGenerateContentControls,
+    VertexGeminiGenerateContentOptions, VertexGeminiImageModel, VertexGeminiLanguageModel,
+    VertexGeminiProfileError, VertexGeminiProvider, VertexGeminiProviderBuilder,
+    VertexGeminiTokenSource, VertexVeoOptions,
 };
 
 /// Model identifiers from the Vertex Gemini language catalog.
@@ -28,16 +31,20 @@ pub mod models {
     pub use siumai_provider_gemini::{
         GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH,
         GEMINI_3_8_FLASH, GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON,
+        GEMINI_HELIUM,
     };
 }
 
 pub mod options {
     pub use siumai_provider_gemini::vertex::{
+        GeminiGenerateContentCacheControl, GeminiGenerateContentCacheControlMode,
         GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockMethod,
         GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,
-        GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
+        GeminiGenerateContentHostedTool, GeminiGenerateContentMediaProcessing,
+        GeminiGenerateContentMediaProcessingMode, GeminiGenerateContentMediaResolution,
         GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
         GeminiGenerateContentSearchTypes, GeminiGenerateContentThinking,
-        GeminiGenerateContentThinkingLevel, VertexGeminiGenerateContentOptions, VertexVeoOptions,
+        GeminiGenerateContentThinkingLevel, VertexGeminiGenerateContentControls,
+        VertexGeminiGenerateContentOptions, VertexVeoOptions,
     };
 }

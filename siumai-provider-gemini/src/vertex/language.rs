@@ -11,13 +11,13 @@ use siumai_protocol_gemini::generate_content::{
 };
 use siumai_transport::{RequestBuildError, RequestTarget};
 
-use crate::generate_content::validate_controls;
+use crate::generate_content::{GenerateContentCallOptions, validate_controls};
 use crate::{
-    GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentGoogleSearchConfig,
-    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
-    GeminiGenerateContentOptions, GeminiGenerateContentPhishBlockThreshold,
-    GeminiGenerateContentSafetySetting, GeminiGenerateContentSearchTypes,
-    GeminiGenerateContentThinking,
+    GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentCacheControl,
+    GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHostedTool,
+    GeminiGenerateContentMediaResolution, GeminiGenerateContentOptions,
+    GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
+    GeminiGenerateContentSearchTypes, GeminiGenerateContentThinking,
 };
 
 use super::{endpoint::model_target, profile::VERTEX_GEMINI_PROVIDER_ID};
@@ -173,16 +173,76 @@ impl TypedProviderOptions for VertexGeminiGenerateContentOptions {
     }
 }
 
+/// Additional request-level controls for Vertex AI Gemini Generate Content calls.
+///
+/// Bind these controls through [`siumai_core::CallOptions::with_provider_options_for`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct VertexGeminiGenerateContentControls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<GeminiGenerateContentCacheControl>,
+}
+
+impl VertexGeminiGenerateContentControls {
+    pub const fn new() -> Self {
+        Self {
+            cache_control: None,
+        }
+    }
+
+    pub const fn with_cache_control(mut self, control: GeminiGenerateContentCacheControl) -> Self {
+        self.cache_control = Some(control);
+        self
+    }
+}
+
+impl TypedProviderOptions for VertexGeminiGenerateContentControls {
+    const NAMESPACE: &'static str = VERTEX_GEMINI_PROVIDER_ID;
+    const MODEL_FAMILY: ModelFamily = ModelFamily::Language;
+    const API_MODE: Option<&'static str> = Some(GEMINI_GENERATE_CONTENT_API_MODE_ID);
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VertexGenerateContentOptionsWire {
+    #[serde(default)]
+    top_k: Option<u32>,
+    #[serde(default)]
+    thinking: Option<GeminiGenerateContentThinking>,
+    #[serde(default)]
+    hosted_tools: Option<Vec<GeminiGenerateContentHostedTool>>,
+    #[serde(default)]
+    safety_settings: Vec<GeminiGenerateContentSafetySetting>,
+    #[serde(default)]
+    media_resolution: Option<GeminiGenerateContentMediaResolution>,
+    #[serde(default)]
+    cached_content: Option<String>,
+    #[serde(default)]
+    cache_control: Option<GeminiGenerateContentCacheControl>,
+}
+
 pub(crate) fn decode_language_options(
     body: Value,
-) -> Result<GeminiGenerateContentOptions, ProviderOptionError> {
-    let options: VertexGeminiGenerateContentOptions =
+) -> Result<GenerateContentCallOptions, ProviderOptionError> {
+    let wire: VertexGenerateContentOptionsWire =
         serde_json::from_value(body).map_err(|_| ProviderOptionError::Rejected {
             path: VERTEX_GEMINI_PROVIDER_ID.to_owned(),
             reason: "options do not match the Vertex Generate Content language schema".to_owned(),
         })?;
+    let options = VertexGeminiGenerateContentOptions {
+        top_k: wire.top_k,
+        thinking: wire.thinking,
+        hosted_tools: wire.hosted_tools,
+        safety_settings: wire.safety_settings,
+        media_resolution: wire.media_resolution,
+        cached_content: wire.cached_content,
+    };
     options.validate()?;
-    Ok(options.into_shared())
+    Ok(GenerateContentCallOptions {
+        options: options.into_shared(),
+        cache_control: wire.cache_control,
+    })
 }
 
 pub(crate) fn language_target(

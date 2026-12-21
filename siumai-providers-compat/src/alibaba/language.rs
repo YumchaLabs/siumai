@@ -36,7 +36,8 @@ use siumai_protocol_anthropic::messages::{
 };
 use siumai_protocol_openai::PromptCacheAnnotationResolver;
 use siumai_protocol_openai::chat_completions::{
-    ChatCompletionsDialect, DialectError, MaxOutputTokensField, WireFieldName,
+    ChatCompletionsAudioInput, ChatCompletionsDialect, DialectError, MaxOutputTokensField,
+    WireFieldName,
 };
 use siumai_protocol_openai::responses::{
     RequestEncodingOptions, ResponsesWireDialect, encode_request_with_options_and_resolver,
@@ -156,6 +157,8 @@ pub(crate) fn profile(
     let cache_read = WireFieldName::new("cache_read_input_tokens")?;
     let cache_write = WireFieldName::new("cache_creation_input_tokens")?;
     let dialect = ChatCompletionsDialect::generic()
+        .with_video_input(true)
+        .with_audio_input(ChatCompletionsAudioInput::DataUrlOrRemote)
         .with_reasoning_input_field(reasoning.clone())
         .with_reasoning_output_field(reasoning)
         .with_cache_read_tokens_field(cache_read)

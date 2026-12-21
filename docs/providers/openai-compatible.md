@@ -58,7 +58,7 @@ legacy Speech, specify a version that serves the operation, such as `2025-04-01-
 
 | Family | Facade selector | Wire operation and typed options |
 |---|---|---|
-| Language | `mistral` | `/v1/chat/completions`. `MistralOptions` exposes `safe_prompt`, parallel tool calls, structured output strictness, reasoning effort, and `prompt_mode`. [Chat API](https://docs.mistral.ai/api/endpoint/chat) |
+| Language | `mistral` | `/v1/chat/completions`. `MistralOptions` exposes `safe_prompt`, parallel tool calls, structured output strictness, reasoning effort, and `prompt_mode`. Model hints (`siumai::providers::mistral::models`) include `mistral-5-flash`, `mistral-5-nano`, and `mistral-large-4` (checked 2026-12-21). [Chat API](https://docs.mistral.ai/api/endpoint/chat) · [Models](https://docs.mistral.ai/models/) |
 | Embedding | `mistral::embedding` | `/v1/embeddings`. Set dimensions through `EmbeddingRequest::with_dimensions` and precision through `MistralEmbeddingOptions::output_dtype`. Binary and unsigned binary vectors require explicit dimensions and decode to one component per dimension. [Embeddings API](https://docs.mistral.ai/api/endpoint/embeddings) |
 | Transcription | `mistral::transcription` | `/v1/audio/transcriptions`. The final-result adapter uses multipart audio and accepts `MistralTranscriptionOptions::segment_timestamps`. [Transcription API](https://docs.mistral.ai/api/endpoint/audio/transcriptions) |
 

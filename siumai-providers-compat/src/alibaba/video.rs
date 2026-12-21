@@ -33,6 +33,15 @@ pub const VIDEO_REFERENCE_SOURCE: &str =
     "https://www.alibabacloud.com/help/en/model-studio/reference-to-video-api-reference";
 pub const VIDEO_CANCEL_SOURCE: &str =
     "https://www.alibabacloud.com/help/en/model-studio/cancel-api-task";
+pub const VIDEO_HAPPYWAN_SOURCE: &str =
+    "https://www.alibabacloud.com/help/en/model-studio/happywan-video-generation-api-reference";
+
+/// All-in-one HappyWan video generation, editing, and extension model (wan3 protocol).
+pub const HAPPYWAN: &str = "happywan";
+/// Faster HappyWan Prime video generation model (wan3 protocol).
+pub const HAPPYWAN_PRIME: &str = "happywan-prime";
+/// US-hosted HappyWan Prime video generation model (wan3 protocol).
+pub const HAPPYWAN_PRIME_US: &str = "happywan-prime-us";
 
 pub const WAN_2_7_T2V: &str = "wan2.7-t2v";
 pub const WAN_2_7_T2V_SNAPSHOT: &str = "wan2.7-t2v-2026-06-12";
@@ -54,6 +63,7 @@ pub enum AlibabaVideoMediaType {
     ReferenceVideo,
     FirstClip,
     DrivingAudio,
+    ReferenceAudio,
     ReferenceVoice,
     Other(String),
 }
@@ -67,6 +77,7 @@ impl AlibabaVideoMediaType {
             Self::ReferenceVideo => "reference_video",
             Self::FirstClip => "first_clip",
             Self::DrivingAudio => "driving_audio",
+            Self::ReferenceAudio => "reference_audio",
             Self::ReferenceVoice => "reference_voice",
             Self::Other(value) => value,
         }
@@ -95,6 +106,7 @@ impl<'de> Deserialize<'de> for AlibabaVideoMediaType {
             "reference_video" => Self::ReferenceVideo,
             "first_clip" => Self::FirstClip,
             "driving_audio" => Self::DrivingAudio,
+            "reference_audio" => Self::ReferenceAudio,
             "reference_voice" => Self::ReferenceVoice,
             _ => Self::Other(value),
         })
@@ -139,6 +151,10 @@ impl AlibabaVideoMedia {
         Self::new(AlibabaVideoMediaType::DrivingAudio, url)
     }
 
+    pub fn reference_audio(url: impl Into<String>) -> Self {
+        Self::new(AlibabaVideoMediaType::ReferenceAudio, url)
+    }
+
     pub fn with_duration(mut self, duration: f32) -> Self {
         self.duration = Some(duration);
         self
@@ -176,6 +192,35 @@ pub enum AlibabaVideoShotType {
     Multi,
 }
 
+/// Task intent for HappyWan / wan3 multi-reference video tasks (`reference_task_type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum AlibabaVideoReferenceTaskType {
+    Auto,
+    Reference,
+    Edit,
+    Extend,
+}
+
+/// Container format for HappyWan / wan3 video outputs (`output_format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum AlibabaVideoOutputFormat {
+    Mp4,
+    Mov,
+}
+
+impl AlibabaVideoOutputFormat {
+    pub const fn media_type(self) -> &'static str {
+        match self {
+            Self::Mp4 => "video/mp4",
+            Self::Mov => "video/quicktime",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlibabaVideoParameters {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,7 +230,7 @@ pub struct AlibabaVideoParameters {
     #[serde(skip_serializing_if = "Option::is_none")]
     ratio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    duration: Option<u16>,
+    duration: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_extend: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,6 +241,12 @@ pub struct AlibabaVideoParameters {
     audio: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shot_type: Option<AlibabaVideoShotType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference_task_type: Option<AlibabaVideoReferenceTaskType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_last_frame: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_format: Option<AlibabaVideoOutputFormat>,
 }
 
 impl AlibabaVideoParameters {
@@ -210,6 +261,9 @@ impl AlibabaVideoParameters {
             seed: None,
             audio: None,
             shot_type: None,
+            reference_task_type: None,
+            return_last_frame: None,
+            output_format: None,
         }
     }
 
@@ -232,7 +286,13 @@ impl AlibabaVideoParameters {
     }
 
     pub const fn with_duration(mut self, duration: u16) -> Self {
-        self.duration = Some(duration);
+        self.duration = Some(duration as i32);
+        self
+    }
+
+    /// Request provider-determined duration (`duration: -1`), required for HappyWan `edit` tasks.
+    pub const fn with_auto_duration(mut self) -> Self {
+        self.duration = Some(-1);
         self
     }
 
@@ -258,6 +318,24 @@ impl AlibabaVideoParameters {
 
     pub const fn with_shot_type(mut self, shot_type: AlibabaVideoShotType) -> Self {
         self.shot_type = Some(shot_type);
+        self
+    }
+
+    pub const fn with_reference_task_type(
+        mut self,
+        task_type: AlibabaVideoReferenceTaskType,
+    ) -> Self {
+        self.reference_task_type = Some(task_type);
+        self
+    }
+
+    pub const fn with_return_last_frame(mut self, enabled: bool) -> Self {
+        self.return_last_frame = Some(enabled);
+        self
+    }
+
+    pub const fn with_output_format(mut self, format: AlibabaVideoOutputFormat) -> Self {
+        self.output_format = Some(format);
         self
     }
 }
@@ -361,6 +439,7 @@ impl AlibabaVideoRequest {
                 AlibabaVideoMediaType::FirstFrame
                 | AlibabaVideoMediaType::LastFrame
                 | AlibabaVideoMediaType::ReferenceImage => is_inline_image(&media.url),
+                AlibabaVideoMediaType::ReferenceAudio => is_inline_audio(&media.url),
                 AlibabaVideoMediaType::Other(_) => portable::is_base64_data_uri(&media.url),
                 _ => false,
             };
@@ -410,6 +489,10 @@ fn is_inline_image(value: &str) -> bool {
     value.starts_with("data:image/") && portable::is_base64_data_uri(value)
 }
 
+fn is_inline_audio(value: &str) -> bool {
+    value.starts_with("data:audio/") && portable::is_base64_data_uri(value)
+}
+
 impl fmt::Debug for AlibabaVideoRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -453,7 +536,10 @@ impl AlibabaVideoParameters {
         if self.resolution.is_some() != self.ratio.is_some() {
             return Err(AlibabaVideoRequestError::IncompleteResolution);
         }
-        if self.duration == Some(0) {
+        if self
+            .duration
+            .is_some_and(|duration| duration == 0 || duration < -1)
+        {
             return Err(AlibabaVideoRequestError::ZeroDuration);
         }
         if self.seed.is_some_and(|seed| seed > i32::MAX as u32) {
@@ -647,6 +733,8 @@ pub struct AlibabaVideoJob {
     request_id: Option<PublicDiagnosticText>,
     #[serde(skip)]
     video_url: Option<String>,
+    #[serde(skip)]
+    last_frame_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_code: Option<PublicDiagnosticText>,
     #[serde(default)]
@@ -675,6 +763,12 @@ impl AlibabaVideoJob {
         self.video_url.as_deref()
     }
 
+    /// Explicit access to the returned last-frame URL when `return_last_frame` was requested.
+    /// Avoid logging signed URLs.
+    pub fn last_frame_url(&self) -> Option<&str> {
+        self.last_frame_url.as_deref()
+    }
+
     pub fn provider_code(&self) -> Option<&str> {
         self.provider_code
             .as_ref()
@@ -695,6 +789,10 @@ impl fmt::Debug for AlibabaVideoJob {
             .field("status", &self.status)
             .field("request_id", &self.request_id)
             .field("video_url", &self.video_url.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "last_frame_url",
+                &self.last_frame_url.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("provider_code", &self.provider_code)
             .field("usage", &self.usage)
             .finish()
@@ -949,6 +1047,9 @@ impl AlibabaVideoModel {
             status,
             request_id: safe_optional_text(decoded.request_id.or(header_request_id)),
             video_url: output.video_url.filter(|value| !value.trim().is_empty()),
+            last_frame_url: output
+                .last_frame_url
+                .filter(|value| !value.trim().is_empty()),
             provider_code: safe_optional_text(output.code),
             usage: decoded.usage.unwrap_or_default(),
         })
@@ -1051,12 +1152,16 @@ impl AlibabaVideoModel {
             }
         }
         match job.status() {
-            AlibabaVideoJobStatus::Completed => status.videos.push(portable::artifact(
-                job.video_url(),
-                usage
-                    .output_video_duration
-                    .and_then(|seconds| portable::whole_seconds(f64::from(seconds))),
-            )?),
+            AlibabaVideoJobStatus::Completed => {
+                let media_type = infer_video_media_type(job.video_url());
+                status.videos.push(portable::artifact_with_media_type(
+                    job.video_url(),
+                    usage
+                        .output_video_duration
+                        .and_then(|seconds| portable::whole_seconds(f64::from(seconds))),
+                    media_type,
+                )?);
+            }
             AlibabaVideoJobStatus::Failed => {
                 status.failure_message = Some("Alibaba video generation failed".to_owned())
             }
@@ -1131,7 +1236,26 @@ struct AlibabaVideoTaskOutput {
     #[serde(default)]
     video_url: Option<String>,
     #[serde(default)]
+    last_frame_url: Option<String>,
+    #[serde(default)]
     code: Option<String>,
+}
+
+fn infer_video_media_type(url: Option<&str>) -> &'static str {
+    let is_mov = url
+        .and_then(|raw| url::Url::parse(raw).ok())
+        .is_some_and(|parsed| {
+            parsed
+                .path()
+                .rsplit('/')
+                .next()
+                .is_some_and(|segment| segment.to_ascii_lowercase().ends_with(".mov"))
+        });
+    if is_mov {
+        AlibabaVideoOutputFormat::Mov.media_type()
+    } else {
+        AlibabaVideoOutputFormat::Mp4.media_type()
+    }
 }
 
 fn create_plan(body: &impl Serialize) -> Result<RequestPlan, Error> {
@@ -1321,5 +1445,49 @@ mod tests {
         assert!(AlibabaVideoJobId::new("x".repeat(513)).is_err());
         assert!(AlibabaVideoJobStatus::Completed.is_terminal());
         assert!(AlibabaVideoJobStatus::Completed.is_successful());
+    }
+
+    #[test]
+    fn happywan_options_reference_audio_and_mov_media_type_validate_cleanly() {
+        use super::{
+            AlibabaVideoOutputFormat, AlibabaVideoReferenceTaskType, HAPPYWAN, HAPPYWAN_PRIME,
+            HAPPYWAN_PRIME_US, infer_video_media_type,
+        };
+
+        assert_eq!(HAPPYWAN, "happywan");
+        assert_eq!(HAPPYWAN_PRIME, "happywan-prime");
+        assert_eq!(HAPPYWAN_PRIME_US, "happywan-prime-us");
+
+        let request = AlibabaVideoRequest::text("Edit clip with soundtrack")
+            .with_media(AlibabaVideoMedia::reference_audio(
+                "data:audio/mpeg;base64,YQ==",
+            ))
+            .with_media(AlibabaVideoMedia::reference_video(
+                "https://example.com/source.mp4",
+            ))
+            .with_parameters(
+                AlibabaVideoParameters::new()
+                    .with_resolution("1080P", "adaptive")
+                    .with_auto_duration()
+                    .with_reference_task_type(AlibabaVideoReferenceTaskType::Edit)
+                    .with_return_last_frame(true)
+                    .with_output_format(AlibabaVideoOutputFormat::Mov),
+            );
+        request.validate().unwrap();
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["media"][0]["type"], "reference_audio");
+        assert_eq!(wire["parameters"]["duration"], -1);
+        assert_eq!(wire["parameters"]["reference_task_type"], "edit");
+        assert_eq!(wire["parameters"]["return_last_frame"], true);
+        assert_eq!(wire["parameters"]["output_format"], "mov");
+
+        assert_eq!(
+            infer_video_media_type(Some("https://example.com/out/render.mov?token=sig")),
+            "video/quicktime"
+        );
+        assert_eq!(
+            infer_video_media_type(Some("https://example.com/out/render.mp4")),
+            "video/mp4"
+        );
     }
 }

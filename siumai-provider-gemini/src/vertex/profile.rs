@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use crate::models::{
     GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
-    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON,
+    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON, GEMINI_HELIUM,
 };
 use crate::profile::{GENERATE_CONTENT_API_MODE_ID, GENERATE_CONTENT_PROTOCOL_ID};
 
@@ -132,7 +132,7 @@ impl VertexGeminiProfile {
             )?
         } else {
             let verified_at = VerificationDate::new(
-                Date::new(2026, 12, 10)
+                Date::new(2026, 12, 21)
                     .ok()
                     .ok_or(VertexGeminiProfileError::VerificationDate)?,
             );
@@ -199,7 +199,7 @@ fn language_catalog(
     contract: &str,
 ) -> Result<Vec<ModelProfile>, VertexGeminiProfileError> {
     let date = VerificationDate::new(
-        Date::new(2026, 12, 10)
+        Date::new(2026, 12, 21)
             .ok()
             .ok_or(VertexGeminiProfileError::VerificationDate)?,
     );
@@ -209,10 +209,11 @@ fn language_catalog(
         ProtocolContractId::new(contract)?,
     );
     let entries = [
+        (GEMINI_HELIUM, None),
         (GEMINI_4_NEON, None),
         (GEMINI_4_HYDROGEN, None),
         (GEMINI_4_CARBON, None),
-        (GEMINI_4_ARGON, None),
+        (GEMINI_4_ARGON, Some(GEMINI_4_CARBON)),
         (GEMINI_3_8_FLASH, None),
         (GEMINI_3_7_FLASH, Some(GEMINI_4_HYDROGEN)),
         (GEMINI_3_6_FLASH, Some(GEMINI_4_HYDROGEN)),

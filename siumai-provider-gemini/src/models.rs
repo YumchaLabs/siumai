@@ -1,13 +1,16 @@
-//! Advisory Gemini model IDs. The [Gemini API catalog] was checked on 2026-12-10.
+//! Advisory Gemini model IDs. The [Gemini API catalog] was checked on 2026-12-21.
 //!
 //! [Gemini API catalog]: https://ai.google.dev/gemini-api/docs/models
 
 pub const GEMINI_3_8_FLASH: &str = "gemini-3.8-flash";
-/// Gemini API requests will route to Carbon starting 2026-12-15.
+/// Deprecated. Effective 2026-12-15, Gemini API requests from existing projects route to Carbon.
 pub const GEMINI_4_ARGON: &str = "gemini-4-argon";
 pub const GEMINI_4_CARBON: &str = "gemini-4-carbon";
 pub const GEMINI_4_HYDROGEN: &str = "gemini-4-hydrogen";
 pub const GEMINI_4_NEON: &str = "gemini-4-neon";
+/// Active high-efficiency Gemini model supporting all five thinking levels
+/// (`minimal`, `low`, `medium`, `high`, `xhigh`) and automatic video processing.
+pub const GEMINI_HELIUM: &str = "gemini-helium";
 pub const GEMINI_NANO_BANANA_3: &str = "gemini-nano-banana-3";
 pub const GEMINI_NANO_BANANA_2_1: &str = "gemini-nano-banana-2.1";
 
@@ -52,9 +55,10 @@ pub const fn current_image_models() -> [&'static str; 4] {
     ]
 }
 
-/// Current Gemini 4 Interactions hints verified from Google documentation on 2026-12-10.
+/// Current Gemini 4 Interactions hints verified from Google documentation on 2026-12-21.
 ///
-/// The list is advisory. Future model IDs remain valid input.
+/// The list is advisory and retains its fixed 0.12.x array length; see [`GEMINI_HELIUM`]
+/// for the December 2026 high-efficiency addition. Future model IDs remain valid input.
 pub const fn current_interactions_models() -> [&'static str; 3] {
     [GEMINI_4_NEON, GEMINI_4_HYDROGEN, GEMINI_4_CARBON]
 }

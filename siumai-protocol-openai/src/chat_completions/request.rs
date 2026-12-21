@@ -333,10 +333,13 @@ fn encode_message(
                 if message_role == MessageRole::User
                     && (value.media_type.starts_with("image/")
                         || (dialect.supports_video_input()
-                            && value.media_type.starts_with("video/"))) =>
+                            && value.media_type.starts_with("video/"))
+                        || (dialect.audio_input()
+                            != crate::chat_completions::ChatCompletionsAudioInput::Disabled
+                            && value.media_type.starts_with("audio/"))) =>
             {
                 has_media = true;
-                content_blocks.push((encode_media(value)?, prompt_cache_breakpoint));
+                content_blocks.push((encode_media(value, dialect)?, prompt_cache_breakpoint));
             }
             ContentPart::Reasoning { text: value }
                 if message_role == MessageRole::Assistant
@@ -416,7 +419,13 @@ fn encode_message(
     Ok(Value::Object(object))
 }
 
-fn encode_media(media: &siumai_core::MediaPart) -> Result<Value, Error> {
+fn encode_media(
+    media: &siumai_core::MediaPart,
+    dialect: &ChatCompletionsDialect,
+) -> Result<Value, Error> {
+    if media.media_type.starts_with("audio/") {
+        return encode_audio_media(media, dialect.audio_input());
+    }
     let url = match &media.data {
         MediaData::Url(url) => url.clone(),
         MediaData::Bytes(bytes) => format!(
@@ -440,6 +449,64 @@ fn encode_media(media: &siumai_core::MediaPart) -> Result<Value, Error> {
     object.insert("type".to_string(), Value::String(kind.to_string()));
     object.insert(kind.to_string(), json!({ "url": url }));
     Ok(Value::Object(object))
+}
+
+fn encode_audio_media(
+    media: &siumai_core::MediaPart,
+    mode: crate::chat_completions::ChatCompletionsAudioInput,
+) -> Result<Value, Error> {
+    if mode != crate::chat_completions::ChatCompletionsAudioInput::DataUrlOrRemote {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "selected Chat Completions dialect does not support audio media",
+        ));
+    }
+    let base_mime = media
+        .media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let format = match base_mime.as_str() {
+        "audio/mp3" | "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/vnd.wave" | "audio/wave" | "audio/x-wav" => "wav",
+        other => other
+            .strip_prefix("audio/")
+            .filter(|subtype| {
+                !subtype.is_empty()
+                    && subtype.len() <= 64
+                    && subtype.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                    })
+            })
+            .ok_or_else(|| Error::invalid_input("audio media type is invalid"))?,
+    };
+    let data = match &media.data {
+        MediaData::Url(url) => url.clone(),
+        MediaData::Bytes(bytes) => {
+            if bytes.is_empty() {
+                return Err(Error::invalid_input("audio media bytes must not be empty"));
+            }
+            format!(
+                "data:;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        }
+        _ => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "selected Chat Completions dialect does not support this audio source",
+            ));
+        }
+    };
+    Ok(json!({
+        "type": "input_audio",
+        "input_audio": {
+            "data": data,
+            "format": format,
+        }
+    }))
 }
 
 fn encode_tool_results(
@@ -791,5 +858,66 @@ mod tests {
         assert!(debug.contains("extra_field_count: 1"));
         assert!(!debug.contains("chat-extra-canary"));
         assert!(!debug.contains("authorization_token"));
+    }
+
+    #[test]
+    fn audio_input_dialect_encodes_data_url_and_remote_audio_and_rejects_when_disabled() {
+        let request = LanguageRequest::new(vec![Message::new(
+            MessageRole::User,
+            [
+                MessagePart::from(ContentPart::Media(MediaPart {
+                    media_type: "audio/mpeg".to_string(),
+                    data: MediaData::Bytes(vec![1, 2, 3].into()),
+                    name: None,
+                })),
+                MessagePart::from(ContentPart::Media(MediaPart {
+                    media_type: "audio/x-wav".to_string(),
+                    data: MediaData::Url("https://example.com/clip.wav".to_string()),
+                    name: None,
+                })),
+            ],
+        )]);
+
+        let err = encode_request(
+            &scope(),
+            &ModelId::new("qwen3.8-max").unwrap(),
+            &request,
+            false,
+            &ChatCompletionsDialect::generic(),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+
+        let dialect = ChatCompletionsDialect::generic()
+            .with_audio_input(crate::chat_completions::ChatCompletionsAudioInput::DataUrlOrRemote);
+        let body = encode_request(
+            &scope(),
+            &ModelId::new("qwen3.8-max").unwrap(),
+            &request,
+            false,
+            &dialect,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": "data:;base64,AQID",
+                        "format": "mp3"
+                    }
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": "https://example.com/clip.wav",
+                        "format": "wav"
+                    }
+                }
+            ])
+        );
     }
 }

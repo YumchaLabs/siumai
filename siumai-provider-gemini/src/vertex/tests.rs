@@ -113,7 +113,13 @@ fn vertex_model_lifecycle_uses_the_cloud_catalog() {
     let provider = standard(PROJECT, REGION).build().unwrap();
     let catalog = provider.profile().catalog().unwrap();
     for (model, expected) in [
-        (crate::GEMINI_4_ARGON, ModelLifecycle::Active),
+        (crate::GEMINI_HELIUM, ModelLifecycle::Active),
+        (
+            crate::GEMINI_4_ARGON,
+            ModelLifecycle::Deprecated {
+                replacement: Some(ModelId::new(crate::GEMINI_4_CARBON).unwrap()),
+            },
+        ),
         (crate::GEMINI_4_HYDROGEN, ModelLifecycle::Active),
         (
             crate::GEMINI_3_6_FLASH,
@@ -135,7 +141,7 @@ fn vertex_model_lifecycle_uses_the_cloud_catalog() {
         assert_eq!(row.lifecycle(), &expected);
         assert_eq!(
             row.evidence().verified_at().value().to_string(),
-            "2026-12-10"
+            "2026-12-21"
         );
     }
     assert!(provider.language(FUTURE_MODEL).is_ok());
@@ -2159,4 +2165,73 @@ async fn vertex_imagen_validates_output_count_format_and_prediction_data() {
         assert!(!format!("{error:?} {error}").contains("invalid-canary-data"));
         drop(mock);
     }
+}
+
+#[tokio::test]
+async fn vertex_generate_content_sends_cache_control_and_media_processing() {
+    let server = MockServer::start().await;
+    let target = format!(
+        "{PUBLISHER}/models/{}:generateContent",
+        crate::GEMINI_HELIUM
+    );
+    Mock::given(method("POST"))
+        .and(request_target(target))
+        .and(body_json(json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {
+                        "fileData": {
+                            "mimeType": "video/mp4",
+                            "fileUri": "gs://bucket/clip.mp4"
+                        },
+                        "mediaProcessing": "AGENTIC"
+                    },
+                    {"text": "Inspect"}
+                ]
+            }],
+            "cacheControl": {"mode": "OFF"}
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_bytes(
+                    json!({
+                        "candidates": [{
+                            "content": {"role": "model", "parts": [{"text": "ok"}]},
+                            "finishReason": "STOP"
+                        }]
+                    })
+                    .to_string(),
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let model = provider.language(crate::GEMINI_HELIUM).unwrap();
+    let controls = VertexGeminiGenerateContentControls::new()
+        .with_cache_control(GeminiGenerateContentCacheControl::off());
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &controls)
+        .unwrap();
+    let video = siumai_core::MessagePart::from(ContentPart::Media(siumai_core::MediaPart {
+        media_type: "video/mp4".to_string(),
+        data: MediaData::Url("gs://bucket/clip.mp4".to_string()),
+        name: None,
+    }))
+    .with_provider_annotation(&GeminiGenerateContentMediaProcessing::agentic())
+    .unwrap();
+    let request = LanguageRequest::new(vec![Message::new(
+        siumai_core::MessageRole::User,
+        [video, siumai_core::MessagePart::text("Inspect")],
+    )]);
+    let response = model.generate(request, call).await.unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("ok"));
+    server.verify().await;
 }

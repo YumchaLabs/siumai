@@ -2395,6 +2395,101 @@ fn truncated_tool_json_is_resolved_by_the_message_stop_reason() {
 }
 
 #[test]
+fn unclosed_client_tool_use_at_max_tokens_finalizes_or_discards_without_protocol_error() {
+    // Recorded Anthropic behavior: max_tokens can end a stream inside a tool_use block
+    // without emitting content_block_stop.
+    for (partial_json, expect_call) in [("", true), (r#"{"city":"Os"#, false)] {
+        let mut decoder = MessagesStreamDecoder::new(scope(), model());
+        for frame in [
+            json!({"type":"message_start", "message":{"id":"msg_unclosed", "type":"message", "role":"assistant", "model":model().as_str(), "usage":{"input_tokens":10}}}),
+            json!({"type":"content_block_start", "index":0, "content_block":{"type":"tool_use", "id":"toolu_1", "name":"final_result", "input":{}}}),
+            json!({"type":"content_block_delta", "index":0, "delta":{"type":"input_json_delta", "partial_json":partial_json}}),
+            json!({"type":"message_delta", "delta":{"stop_reason":"max_tokens"}, "usage":{"output_tokens":40}}),
+        ] {
+            decoder.decode(&frame.to_string()).unwrap();
+        }
+        let events = decoder.decode(r#"{"type":"message_stop"}"#).unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            events.last()
+        else {
+            panic!("expected completed terminal response");
+        };
+        assert_eq!(
+            response.termination(),
+            &LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens)
+        );
+        if expect_call {
+            assert!(events.iter().any(|event| matches!(
+                event,
+                LanguageStreamEvent::ToolCall(call)
+                    if call.id() == "toolu_1"
+                        && call.name() == "final_result"
+                        && call.arguments() == &json!({})
+            )));
+            assert!(matches!(
+                response.content(),
+                [ContentPart::ToolCall(call)] if call.id() == "toolu_1" && call.arguments() == &json!({})
+            ));
+        } else {
+            assert!(response.content().is_empty());
+        }
+    }
+
+    // Non-max_tokens stop_reason must still reject unclosed blocks.
+    let mut decoder = MessagesStreamDecoder::new(scope(), model());
+    for frame in [
+        json!({"type":"message_start", "message":{"id":"msg_err", "type":"message", "role":"assistant", "model":model().as_str(), "usage":{"input_tokens":5}}}),
+        json!({"type":"content_block_start", "index":0, "content_block":{"type":"tool_use", "id":"toolu_2", "name":"lookup", "input":{}}}),
+        json!({"type":"message_delta", "delta":{"stop_reason":"tool_use"}, "usage":{"output_tokens":5}}),
+    ] {
+        decoder.decode(&frame.to_string()).unwrap();
+    }
+    assert_eq!(
+        decoder
+            .decode(r#"{"type":"message_stop"}"#)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Protocol
+    );
+
+    // Real Anthropic SSE streams emit empty partial_json / thinking / text deltas;
+    // they must be accepted without emitting spurious empty delta events.
+    let mut decoder = MessagesStreamDecoder::new(scope(), model());
+    for frame in [
+        json!({"type":"message_start", "message":{"id":"msg_empty_deltas", "type":"message", "role":"assistant", "model":model().as_str(), "usage":{"input_tokens":5}}}),
+        json!({"type":"content_block_start", "index":0, "content_block":{"type":"thinking", "thinking":"", "signature":""}}),
+        json!({"type":"content_block_delta", "index":0, "delta":{"type":"thinking_delta", "thinking":""}}),
+        json!({"type":"content_block_delta", "index":0, "delta":{"type":"thinking_delta", "thinking":"Plan"}}),
+        json!({"type":"content_block_delta", "index":0, "delta":{"type":"signature_delta", "signature":"sig_123"}}),
+        json!({"type":"content_block_stop", "index":0}),
+        json!({"type":"content_block_start", "index":1, "content_block":{"type":"tool_use", "id":"toolu_3", "name":"lookup", "input":{}}}),
+        json!({"type":"content_block_delta", "index":1, "delta":{"type":"input_json_delta", "partial_json":""}}),
+        json!({"type":"content_block_delta", "index":1, "delta":{"type":"input_json_delta", "partial_json":"{\"city\":\"Tokyo\"}"}}),
+        json!({"type":"content_block_stop", "index":1}),
+        json!({"type":"message_delta", "delta":{"stop_reason":"tool_use"}, "usage":{"output_tokens":9}}),
+    ] {
+        let events = decoder.decode(&frame.to_string()).unwrap();
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            LanguageStreamEvent::TextDelta { delta, .. }
+                | LanguageStreamEvent::ReasoningDelta { delta, .. }
+                | LanguageStreamEvent::ToolInputDelta { delta, .. }
+                if delta.is_empty()
+        )));
+    }
+    let events = decoder.decode(r#"{"type":"message_stop"}"#).unwrap();
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("expected completed response after empty deltas");
+    };
+    assert!(response.content().iter().any(|part| matches!(
+        part,
+        ContentPart::ToolCall(call)
+            if call.id() == "toolu_3" && call.arguments() == &json!({"city": "Tokyo"})
+    )));
+}
+
+#[test]
 fn json_type_errors_redact_private_values_from_the_entire_source_chain() {
     use std::error::Error;
 

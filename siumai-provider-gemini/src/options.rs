@@ -8,6 +8,8 @@ pub use siumai_protocol_gemini::interactions::{
     InteractionHostedTool as GeminiInteractionsHostedTool,
     InteractionSearchType as GeminiInteractionsSearchType,
     InteractionServiceTier as GeminiInteractionsServiceTier,
+    InteractionVideoProcessing as GeminiInteractionsVideoProcessing,
+    InteractionVideoProcessingMode as GeminiInteractionsVideoProcessingMode,
 };
 
 pub(crate) fn has_raw_language_options(

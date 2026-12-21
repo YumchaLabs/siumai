@@ -29,7 +29,7 @@ use crate::http::{
 };
 use crate::models::{
     GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
-    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON,
+    GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON, GEMINI_HELIUM,
 };
 use crate::options::{
     GeminiInteractionStorage, GeminiInteractionsHostedTool, GeminiInteractionsOptions,
@@ -99,6 +99,7 @@ impl GeminiLanguageModel {
                 GEMINI_3_6_FLASH | GEMINI_3_5_FLASH | GEMINI_3_5_FLASH_LITE => {
                     level != Some("xhigh")
                 }
+                GEMINI_HELIUM => true,
                 _ => true,
             };
             if !supported {
@@ -1772,5 +1773,86 @@ mod tests {
             LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })
                 if response.output_text().as_deref() == Some("hello")
         )));
+    }
+
+    #[tokio::test]
+    async fn gemini_helium_accepts_all_thinking_levels_and_video_processing() {
+        let official = GeminiProvider::builder(GeminiCredential::api_key("test-key"))
+            .build()
+            .unwrap();
+        let helium = official.language(GEMINI_HELIUM).unwrap();
+        for level in [
+            GeminiThinkingLevel::Minimal,
+            GeminiThinkingLevel::Low,
+            GeminiThinkingLevel::Medium,
+            GeminiThinkingLevel::High,
+            GeminiThinkingLevel::XHigh,
+        ] {
+            let options = GeminiInteractionsOptions::new().with_thinking_level(level);
+            let call = CallOptions::default()
+                .with_provider_options_for(&helium, &options)
+                .unwrap();
+            let merged = helium.options(&call).unwrap();
+            let request = LanguageRequest::new(vec![Message::user("hello")]);
+            assert!(helium.plan(request, &merged, false, false).is_ok());
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(request_target("/v1/interactions"))
+            .and(body_json(serde_json::json!({
+                "model": GEMINI_HELIUM,
+                "input": [{
+                    "type": "user_input",
+                    "content": [
+                        {
+                            "type": "video",
+                            "mime_type": "video/mp4",
+                            "uri": "https://example.com/clip.mp4",
+                            "processing": "auto"
+                        },
+                        {"type": "text", "text": "Summarize"}
+                    ]
+                }],
+                "store": false
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_bytes(
+                        serde_json::json!({
+                            "id": "inter-helium-1",
+                            "model": GEMINI_HELIUM,
+                            "status": "completed",
+                            "steps": [{
+                                "type": "model_output",
+                                "content": [{"type": "text", "text": "ok"}]
+                            }]
+                        })
+                        .to_string(),
+                    ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let model = provider(server.uri()).language(GEMINI_HELIUM).unwrap();
+        let video = siumai_core::MessagePart::from(ContentPart::Media(siumai_core::MediaPart {
+            media_type: "video/mp4".to_string(),
+            data: siumai_core::MediaData::Url("https://example.com/clip.mp4".to_string()),
+            name: None,
+        }))
+        .with_provider_annotation(&crate::GeminiInteractionsVideoProcessing::auto())
+        .unwrap();
+        let request = LanguageRequest::new(vec![Message::new(
+            siumai_core::MessageRole::User,
+            [video, siumai_core::MessagePart::text("Summarize")],
+        )]);
+        let response = model
+            .generate(request, CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
+        server.verify().await;
     }
 }

@@ -80,9 +80,11 @@ mod provider;
 
 pub use crate::GeminiGenerateContentModel as VertexGeminiLanguageModel;
 pub use crate::{
+    GeminiGenerateContentCacheControl, GeminiGenerateContentCacheControlMode,
     GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockMethod,
     GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,
-    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaResolution,
+    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaProcessing,
+    GeminiGenerateContentMediaProcessingMode, GeminiGenerateContentMediaResolution,
     GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
     GeminiGenerateContentSearchTypes, GeminiGenerateContentThinking,
     GeminiGenerateContentThinkingLevel,
@@ -94,7 +96,7 @@ pub use auth::{
 pub use embedding::VertexGeminiEmbeddingModel;
 pub use endpoint::VertexGeminiEndpointError;
 pub use image::VertexGeminiImageModel;
-pub use language::VertexGeminiGenerateContentOptions;
+pub use language::{VertexGeminiGenerateContentControls, VertexGeminiGenerateContentOptions};
 pub use profile::{VERTEX_GEMINI_PROVIDER_ID, VertexGeminiProfileError};
 pub use provider::{VertexGeminiConfigError, VertexGeminiProvider, VertexGeminiProviderBuilder};
 

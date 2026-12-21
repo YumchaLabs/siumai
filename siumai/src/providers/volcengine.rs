@@ -12,14 +12,14 @@ pub use siumai_providers_compat::volcengine::{
     ARK_IMAGE_API_MODE, ArkGeneratedImage, ArkImageInput, ArkImageModel, ArkImageRequest,
     ArkImageResponse, ArkImageResponseFormat, ArkImages, ArkMediaSource, ArkMediaUrlWire,
     ArkVideoAudioRole, ArkVideoContent, ArkVideoCreateRequest, ArkVideoCreateResult,
-    ArkVideoDeleteResult, ArkVideoImageRole, ArkVideoResolution, ArkVideoServiceTier, ArkVideoTask,
-    ArkVideoTaskContent, ArkVideoTaskId, ArkVideoTaskList, ArkVideoTaskListQuery,
-    ArkVideoTaskStatus, ArkVideoTasks, ArkVideoUsage, ArkVideoVideoRole, BearerCredential,
-    CHAT_SOURCE, CredentialRequest, CredentialSourceError, DEFAULT_BASE_URL,
-    DynamicCredentialSource, MODEL_LIFECYCLE_SOURCE, MODEL_SOURCE, PLATFORM_ID, PROVIDER_ID,
-    REASONING_SOURCE, RESPONSES_SOURCE, VERIFIED_ON, VolcengineConfigError, VolcengineCredential,
-    VolcengineLanguageApi, VolcengineLanguageModel, VolcengineProfileError, VolcengineProvider,
-    VolcengineProviderBuilder,
+    ArkVideoDeleteResult, ArkVideoImageRole, ArkVideoOmniReferenceTaskType, ArkVideoOutputFormat,
+    ArkVideoResolution, ArkVideoServiceTier, ArkVideoTask, ArkVideoTaskContent, ArkVideoTaskId,
+    ArkVideoTaskList, ArkVideoTaskListQuery, ArkVideoTaskStatus, ArkVideoTasks, ArkVideoUsage,
+    ArkVideoVideoRole, BearerCredential, CHAT_SOURCE, CredentialRequest, CredentialSourceError,
+    DEFAULT_BASE_URL, DynamicCredentialSource, MODEL_LIFECYCLE_SOURCE, MODEL_SOURCE, PLATFORM_ID,
+    PROVIDER_ID, REASONING_SOURCE, RESPONSES_SOURCE, VERIFIED_ON, VolcengineConfigError,
+    VolcengineCredential, VolcengineLanguageApi, VolcengineLanguageModel, VolcengineProfileError,
+    VolcengineProvider, VolcengineProviderBuilder,
 };
 
 pub mod models {

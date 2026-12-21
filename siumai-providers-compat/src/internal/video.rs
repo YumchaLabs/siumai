@@ -49,15 +49,24 @@ pub(crate) fn status(
     })
 }
 
+#[cfg(any(feature = "minimax", feature = "xai"))]
 pub(crate) fn artifact(
     url: Option<&str>,
     duration_seconds: Option<u32>,
+) -> Result<VideoArtifact, Error> {
+    artifact_with_media_type(url, duration_seconds, "video/mp4")
+}
+
+pub(crate) fn artifact_with_media_type(
+    url: Option<&str>,
+    duration_seconds: Option<u32>,
+    media_type: &str,
 ) -> Result<VideoArtifact, Error> {
     let url = url.filter(|url| is_http_url(url)).ok_or_else(|| {
         Error::protocol_violation("completed video job did not return a valid video URL")
     })?;
     Ok(VideoArtifact {
-        media_type: "video/mp4".to_owned(),
+        media_type: media_type.to_owned(),
         data: MediaData::Url(url.to_owned()),
         duration_seconds,
     })

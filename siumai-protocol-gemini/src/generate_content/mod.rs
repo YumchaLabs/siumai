@@ -45,8 +45,10 @@ mod sse;
 mod stream;
 
 pub use controls::{
+    GenerateContentCacheControl, GenerateContentCacheControlMode,
     GenerateContentGoogleSearchConfig, GenerateContentHarmBlockMethod,
     GenerateContentHarmBlockThreshold, GenerateContentHarmCategory, GenerateContentHostedTool,
+    GenerateContentMediaProcessing, GenerateContentMediaProcessingMode,
     GenerateContentMediaResolution, GenerateContentPhishBlockThreshold,
     GenerateContentSafetySetting, GenerateContentSearchTypes, valid_developer_cached_content_name,
     valid_vertex_cached_content_name, validate_hosted_tools, validate_safety_settings,

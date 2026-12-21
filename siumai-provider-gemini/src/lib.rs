@@ -45,10 +45,13 @@ pub use files::{
     GeminiFilePage, GeminiFileProcessingError, GeminiFileSource, GeminiFileState, GeminiFiles,
 };
 pub use generate_content::{
-    GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentGoogleSearchConfig,
-    GeminiGenerateContentHarmBlockMethod, GeminiGenerateContentHarmBlockThreshold,
-    GeminiGenerateContentHarmCategory, GeminiGenerateContentHostedTool,
-    GeminiGenerateContentMediaResolution, GeminiGenerateContentModel, GeminiGenerateContentOptions,
+    GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentCacheControl,
+    GeminiGenerateContentCacheControlMode, GeminiGenerateContentControls,
+    GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockMethod,
+    GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,
+    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaProcessing,
+    GeminiGenerateContentMediaProcessingMode, GeminiGenerateContentMediaResolution,
+    GeminiGenerateContentModel, GeminiGenerateContentOptions,
     GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
     GeminiGenerateContentSearchTypes, GeminiGenerateContentServiceTier,
     GeminiGenerateContentThinking, GeminiGenerateContentThinkingLevel,
@@ -62,7 +65,7 @@ pub use models::{
     GEMINI_3_5_FLASH, GEMINI_3_5_FLASH_LITE, GEMINI_3_6_FLASH, GEMINI_3_7_FLASH, GEMINI_3_8_FLASH,
     GEMINI_3_FLASH_PREVIEW, GEMINI_3_PRO_IMAGE, GEMINI_3_PRO_IMAGE_PREVIEW, GEMINI_3_PRO_PREVIEW,
     GEMINI_4_ARGON, GEMINI_4_CARBON, GEMINI_4_HYDROGEN, GEMINI_4_NEON, GEMINI_EMBEDDING_2_PREVIEW,
-    GEMINI_NANO_BANANA_2_1, GEMINI_NANO_BANANA_3, current_image_models,
+    GEMINI_HELIUM, GEMINI_NANO_BANANA_2_1, GEMINI_NANO_BANANA_3, current_image_models,
     current_interactions_models,
 };
 pub use multimodal_embedding::{
@@ -71,8 +74,8 @@ pub use multimodal_embedding::{
 pub use options::{
     GeminiImageAspectRatio, GeminiImageOptions, GeminiImageSize, GeminiInteractionStorage,
     GeminiInteractionsControls, GeminiInteractionsHostedTool, GeminiInteractionsOptions,
-    GeminiInteractionsSearchType, GeminiInteractionsServiceTier, GeminiThinkingLevel,
-    GeminiThinkingSummaries,
+    GeminiInteractionsSearchType, GeminiInteractionsServiceTier, GeminiInteractionsVideoProcessing,
+    GeminiInteractionsVideoProcessingMode, GeminiThinkingLevel, GeminiThinkingSummaries,
 };
 pub use profile::{GeminiProfile, GeminiProfileError};
 pub use provider::{GeminiConfigError, GeminiCredential, GeminiProvider, GeminiProviderBuilder};
