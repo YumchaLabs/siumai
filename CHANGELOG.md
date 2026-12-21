@@ -4,6 +4,12 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.5](https://github.com/YumchaLabs/siumai/compare/v0.12.4...v0.12.5) - 2026-12-21
+
+### Added
+
+- *(providers)* refresh model advisories, media controls, and stream metadata ([#49](https://github.com/YumchaLabs/siumai/pull/49))
+
 ### Added
 
 - *(google/vertex)* **Gemini Helium model advisory, request-level `cacheControl`, and video processing controls**:
