@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.5](https://github.com/YumchaLabs/siumai/compare/siumai-protocol-openai-v0.12.4...siumai-protocol-openai-v0.12.5) - 2026-12-21
+
+### Added
+
+- *(providers)* refresh model advisories, media controls, and stream metadata ([#49](https://github.com/YumchaLabs/siumai/pull/49))
+
 ## [0.12.4](https://github.com/YumchaLabs/siumai/compare/siumai-protocol-openai-v0.12.3...siumai-protocol-openai-v0.12.4) - 2026-12-19
 
 ### Fixed

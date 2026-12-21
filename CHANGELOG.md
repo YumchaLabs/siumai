@@ -4,30 +4,32 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.5](https://github.com/YumchaLabs/siumai/compare/v0.12.4...v0.12.5) - 2026-12-21
+
 ### Added
 
-- *(google/vertex)* **Gemini Helium model advisory, request-level `cacheControl`, and video processing controls**:
+- *(google/vertex)* **Gemini Helium model advisory, request-level `cacheControl`, and video processing controls** ([#49](https://github.com/YumchaLabs/siumai/pull/49)):
   - Added `GEMINI_HELIUM` (`gemini-helium`) to `siumai-provider-gemini`, `GeminiProfile` (Interactions & Generate Content), `VertexGeminiProfile`, and facade `siumai::providers::{google, google_vertex_gemini}::models` with all five thinking levels (`minimal`..=`xhigh`).
   - Added `GenerateContentCacheControl` / `GenerateContentCacheControlMode` and `#[non_exhaustive]` `GeminiGenerateContentControls` / `VertexGeminiGenerateContentControls` to opt requests out of implicit cache writes (`cacheControl: { mode: "OFF" }`), routing Developer API calls to `v1beta` when present.
   - Added video `mediaProcessing` (`AUTO` / `AGENTIC` / `STATIC`) content-part annotations for Generate Content (`GeminiGenerateContentMediaProcessing`) and video content blocks plus `processing` (`auto` / `agentic` / `static`) annotations for Interactions (`GeminiInteractionsVideoProcessing`).
-- *(openai)* **GPT Image 2.6 `svg_usage` metadata and image-edit SVG/complexity controls**:
+- *(openai)* **GPT Image 2.6 `svg_usage` metadata and image-edit SVG/complexity controls** ([#49](https://github.com/YumchaLabs/siumai/pull/49)):
   - Preserved `svg_usage` (`model`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `total_tokens`) in `ImageResponse.provider["svg_usage"]` across generation and edit responses.
   - Added `complexity` and `svg` author controls (`with_complexity`, `with_svg_author`) to `OpenAiImageEditOptions`, encoding `svg[model]` / `svg[reasoning][effort]` in multipart form uploads, JSON `svg` on URL-backed edits, and validating `n == 1` for SVG outputs.
-- *(mistral)* **Mistral 5 Flash and Nano model hints**:
+- *(mistral)* **Mistral 5 Flash and Nano model hints** ([#49](https://github.com/YumchaLabs/siumai/pull/49)):
   - Added `MISTRAL_5_FLASH` (`mistral-5-flash`), `MISTRAL_5_NANO` (`mistral-5-nano`), current rolling aliases (`mistral-large-latest`, `mistral-medium-latest`, `mistral-small-latest`, `codestral-latest`), and embedding hints (`mistral-embed`, `codestral-embed`).
-- *(volcengine)* **Seedance 2.6 / 2.5 video advisories, 4K resolution, omni-reference task types, and `mov` output**:
+- *(volcengine)* **Seedance 2.6 / 2.5 video advisories, 4K resolution, omni-reference task types, and `mov` output** ([#49](https://github.com/YumchaLabs/siumai/pull/49)):
   - Added `DREAMINA_SEEDANCE_2_6_261215`, `DREAMINA_SEEDANCE_2_5_260628`, `DREAMINA_SEEDANCE_2_5_FLASH_261115`, and `DREAMINA_SEEDANCE_2_0_MINI_260615`.
   - Added `ArkVideoResolution::K4` (`"4k"`), `ArkVideoOmniReferenceTaskType` (`auto` / `reference` / `edit` / `extend`), `ArkVideoOutputFormat` (`mp4` / `mov`), `ArkVideoCreateRequest::{with_auto_duration, with_omni_reference_task_type, with_output_format}`, and `video/quicktime` media-type reporting on `mov` tasks.
-- *(alibaba)* **HappyWan video models, audio references, edit/extend options, and Chat `input_audio`**:
+- *(alibaba)* **HappyWan video models, audio references, edit/extend options, and Chat `input_audio`** ([#49](https://github.com/YumchaLabs/siumai/pull/49)):
   - Added `HAPPYWAN`, `HAPPYWAN_PRIME`, `HAPPYWAN_PRIME_US`, `AlibabaVideoMediaType::ReferenceAudio` (accepting inline `data:audio/` URIs), `AlibabaVideoReferenceTaskType`, `AlibabaVideoOutputFormat`, `AlibabaVideoParameters::{with_auto_duration, with_reference_task_type, with_return_last_frame, with_output_format}`, `AlibabaVideoJob::last_frame_url()`, and `video/quicktime` detection for `.mov` results.
   - Added `ChatCompletionsAudioInput::DataUrlOrRemote` in `siumai-protocol-openai` and enabled `input_audio` (and `video_url`) user content parts on Alibaba Qwen Chat Completions.
 
 ### Fixed
 
-- *(anthropic)* **Preserve or cleanly settle client `tool_use` blocks interrupted by `max_tokens` and accept empty SSE deltas**:
+- *(anthropic)* **Preserve or cleanly settle client `tool_use` blocks interrupted by `max_tokens` and accept empty SSE deltas** ([#49](https://github.com/YumchaLabs/siumai/pull/49)):
   - Allowed `MessagesStreamDecoder` to finalize open `tool_use` blocks when `message_stop` arrives with `stop_reason: "max_tokens"` and Anthropic omits `content_block_stop`, emitting complete calls or discarding truncated partial JSON while preserving `LanguageTermination::Incomplete(MaxOutputTokens)`.
   - Accepted empty `partial_json`, `thinking`, `text`, and `signature` string deltas emitted by Anthropic's SSE stream without raising protocol violations or emitting empty delta events.
-- *(google/docs)* **Updated post-2026-12-15 Gemini 4 Argon lifecycle & provider advisory docs**:
+- *(google/docs)* **Updated post-2026-12-15 Gemini 4 Argon lifecycle & provider advisory docs** ([#49](https://github.com/YumchaLabs/siumai/pull/49)):
   - Marked `gemini-4-argon` deprecated in favor of `gemini-4-carbon` in `VertexGeminiProfile` (matching Gemini API's 2026-12-15 routing) and aligned `docs/providers/{model-advisories,google,google-vertex-gemini,openai-compatible,support-policy}.md` with current verified catalogs (including `gemini-nano-banana-3`, DeepSeek `DeepSeek-V4.1-Flash-1214`, and Moonshot Kimi K2.6/K2.7 retirement window).
 
 ## [0.12.4](https://github.com/YumchaLabs/siumai/compare/v0.12.3...v0.12.4) - 2026-12-19
