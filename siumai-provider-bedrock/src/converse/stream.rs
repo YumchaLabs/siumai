@@ -9,7 +9,7 @@ use siumai_core::{
     Cancellation, Citation, ContentPart, DEFAULT_OPAQUE_ITEM_LIMIT, DEFAULT_TOOL_INPUT_BYTE_LIMIT,
     DecoderLifecycle, Error, ErrorKind, ExecutionOwner, LanguageStream, LanguageStreamDecoder,
     LanguageStreamEvent, LanguageTermination, ModelOperation, StreamTerminal, ToolCall, Usage,
-    UsageUpdate, stream::established_stream,
+    UsageUpdate, Warning, stream::established_stream,
 };
 use siumai_transport::TransportByteStream;
 
@@ -33,12 +33,13 @@ pub(super) fn establish(
     cancellation: Cancellation,
     request_id: Option<String>,
     body: TransportByteStream,
+    warnings: Vec<Warning>,
 ) -> LanguageStream {
     let limits = model.transport.limits();
     let state = StreamState {
         frame_decoder: FrameDecoder::new(limits.max_frame_bytes),
         events_remaining: limits.max_events_per_stream,
-        decoder: ConverseDecoder::new(model, request_id),
+        decoder: ConverseDecoder::new(model, request_id, warnings),
         ready: VecDeque::new(),
         chunk: Bytes::new(),
         body,
@@ -114,6 +115,7 @@ impl StreamState {
 struct ConverseDecoder {
     model: BedrockLanguageModel,
     request_id: Option<String>,
+    warnings: Vec<Warning>,
     lifecycle: DecoderLifecycle,
     started: bool,
     active: BTreeMap<u32, Block>,
@@ -126,10 +128,15 @@ struct ConverseDecoder {
 }
 
 impl ConverseDecoder {
-    fn new(model: BedrockLanguageModel, request_id: Option<String>) -> Self {
+    fn new(
+        model: BedrockLanguageModel,
+        request_id: Option<String>,
+        warnings: Vec<Warning>,
+    ) -> Self {
         Self {
             model,
             request_id,
+            warnings,
             lifecycle: DecoderLifecycle::default(),
             started: false,
             active: BTreeMap::new(),
@@ -254,6 +261,17 @@ impl ConverseDecoder {
                             .insert(index, vec![ContentPart::ToolCall(call)]);
                     }
                 }
+                if stop.stop_reason == "schema_enforcement_failed" {
+                    for parts in self.completed.values_mut() {
+                        parts.retain(|part| match part {
+                            ContentPart::Reasoning { .. } => true,
+                            ContentPart::ProviderOpaque(item) => {
+                                item.kind() == super::response::REASONING_ITEM
+                            }
+                            _ => false,
+                        });
+                    }
+                }
                 self.stop = Some((termination, stop.additional_model_response_fields));
                 Ok(events)
             }
@@ -343,6 +361,9 @@ impl ConverseDecoder {
                     let delta = delta
                         .as_str()
                         .ok_or_else(|| Error::protocol_violation("invalid Bedrock text delta"))?;
+                    if delta.is_empty() {
+                        return Ok(events);
+                    }
                     let id = format!("text-{index}");
                     if text.is_none() {
                         events.push(LanguageStreamEvent::TextStart { id: id.clone() });
@@ -358,12 +379,15 @@ impl ConverseDecoder {
                 let id = format!("reasoning-{index}");
                 if matches!(block, Block::Pending) {
                     *block = Block::Reasoning(ReasoningBlock::default());
-                    events.push(LanguageStreamEvent::ReasoningStart { id: id.clone() });
                 }
                 let Block::Reasoning(state) = block else {
                     return Err(mixed_block());
                 };
+                let first = state.text.is_empty();
                 if let Some(delta) = state.append(delta)? {
+                    if first {
+                        events.push(LanguageStreamEvent::ReasoningStart { id: id.clone() });
+                    }
                     events.push(LanguageStreamEvent::ReasoningDelta { id, delta });
                 }
             }
@@ -422,10 +446,12 @@ impl ConverseDecoder {
                     .collect()
             }
             Block::Reasoning(reasoning) => {
+                if !reasoning.text.is_empty() {
+                    events.push(LanguageStreamEvent::ReasoningEnd {
+                        id: format!("reasoning-{index}"),
+                    });
+                }
                 let parts = reasoning.finish().into_parts(&self.model.descriptor)?;
-                events.push(LanguageStreamEvent::ReasoningEnd {
-                    id: format!("reasoning-{index}"),
-                });
                 events.extend(parts.iter().filter_map(|part| match part {
                     ContentPart::ProviderOpaque(item) => {
                         Some(LanguageStreamEvent::ProviderOpaque(item.clone()))
@@ -493,7 +519,8 @@ impl LanguageStreamDecoder for ConverseDecoder {
             content,
             std::mem::take(&mut self.usage),
             fields,
-        )?;
+        )?
+        .with_warnings(std::mem::take(&mut self.warnings));
         let events = vec![LanguageStreamEvent::Terminal(StreamTerminal::Completed {
             response: Box::new(response),
         })];
@@ -622,7 +649,7 @@ impl ReasoningBlock {
                 }
                 if kind == "text" {
                     self.text.push_str(delta);
-                    Ok(Some(delta.to_owned()))
+                    Ok((!delta.is_empty()).then(|| delta.to_owned()))
                 } else {
                     self.signature.push_str(delta);
                     Ok(None)

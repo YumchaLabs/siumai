@@ -39,11 +39,13 @@ pub fn decode_response(
         ));
     }
     let choice = wire.choices.into_iter().next().expect("length was checked");
+    reject_legacy_function_call(&choice.message.extra)?;
     let model = parse_model(wire.model.as_deref(), requested_model)?;
     let termination = choice
         .finish_reason
         .as_deref()
         .map(decode_finish_reason)
+        .transpose()?
         .ok_or_else(|| protocol_error("Chat Completions response omitted its finish reason"))?;
     let audio_output_observed = has_audio_output(&choice.message.extra);
     let content = decode_message(scope, &model, choice.message, dialect, &termination)?;
@@ -72,6 +74,17 @@ pub(crate) fn build_response(
     usage: Usage,
     provider: BTreeMap<String, Value>,
 ) -> Result<LanguageResponse, Error> {
+    if matches!(
+        termination,
+        LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+    ) && !content
+        .iter()
+        .any(|part| matches!(part, ContentPart::ToolCall(_)))
+    {
+        return Err(protocol_error(
+            "Chat Completions tool termination omitted its function call",
+        ));
+    }
     let mut response = LanguageResponse::new(termination, content, usage)
         .map_err(|source| {
             Error::new(
@@ -88,6 +101,35 @@ pub(crate) fn build_response(
     Ok(response)
 }
 
+pub(super) fn reject_legacy_function_call(extra: &BTreeMap<String, Value>) -> Result<(), Error> {
+    if extra
+        .get("function_call")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(legacy_function_call_error());
+    }
+    Ok(())
+}
+
+pub(super) fn reasoning_text<'a>(
+    extra: &'a BTreeMap<String, Value>,
+    dialect: &ChatCompletionsDialect,
+) -> Result<Option<&'a str>, Error> {
+    for field in dialect.reasoning_output_fields() {
+        match extra.get(field.as_str()) {
+            Some(Value::String(text)) if !text.is_empty() => return Ok(Some(text)),
+            None | Some(Value::Null | Value::String(_)) => continue,
+            _ if dialect.strict_reasoning_output() => {
+                return Err(protocol_error(
+                    "Chat Completions reasoning field was not a string",
+                ));
+            }
+            _ => continue,
+        }
+    }
+    Ok(None)
+}
+
 fn decode_message(
     scope: &ProviderScope,
     model: &ModelId,
@@ -96,6 +138,11 @@ fn decode_message(
     termination: &LanguageTermination,
 ) -> Result<Vec<ContentPart>, Error> {
     let mut content = Vec::new();
+    if let Some(text) = reasoning_text(&message.extra, dialect)? {
+        content.push(ContentPart::Reasoning {
+            text: text.to_owned(),
+        });
+    }
     if let Some(value) = message.content {
         decode_content(scope, model, value, &mut content)?;
     }
@@ -104,17 +151,6 @@ fn decode_message(
         decode_citations(annotations, &mut citations)?;
         validate_citation_bounds(&citations, || text_length(&content))?;
         content.extend(citations.into_iter().map(ContentPart::Citation));
-    }
-    if let Some(field) = dialect.reasoning_output_field()
-        && let Some(value) = message.extra.get(field)
-        && !value.is_null()
-    {
-        let text = value
-            .as_str()
-            .ok_or_else(|| protocol_error("Chat Completions reasoning field was not a string"))?;
-        content.push(ContentPart::Reasoning {
-            text: text.to_string(),
-        });
     }
     if let Some(field) = dialect.reasoning_details_field()
         && let Some(value) = message.extra.get(field)
@@ -356,21 +392,27 @@ pub(super) fn output_token_limit_reached(termination: &LanguageTermination) -> b
     )
 }
 
-pub(crate) fn decode_finish_reason(value: &str) -> LanguageTermination {
-    match value {
+fn legacy_function_call_error() -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        "legacy Chat Completions function_call is not supported; use tool_calls",
+    )
+}
+
+pub(crate) fn decode_finish_reason(value: &str) -> Result<LanguageTermination, Error> {
+    Ok(match value {
+        "function_call" => return Err(legacy_function_call_error()),
         "stop" => LanguageTermination::Completed(LanguageCompletionReason::Stop),
         "length" | "max_tokens" => {
             LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens)
         }
-        "tool_calls" | "function_call" => {
-            LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
-        }
+        "tool_calls" => LanguageTermination::Completed(LanguageCompletionReason::ToolCalls),
         "content_filter" => {
             LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter)
         }
         "refusal" => LanguageTermination::Completed(LanguageCompletionReason::Refusal),
         other => LanguageTermination::Completed(LanguageCompletionReason::Other(other.to_string())),
-    }
+    })
 }
 
 pub(crate) fn with_refusal_termination(
@@ -724,12 +766,16 @@ mod tests {
                 LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter),
             ),
         ] {
+            let mut message = serde_json::json!({"role":"assistant", "content":"result"});
+            if finish_reason == "tool_calls" {
+                message["tool_calls"] = serde_json::json!([{"id":"call","type":"function","function":{"name":"lookup","arguments":"{}"}}]);
+            }
             let body = serde_json::to_vec(&serde_json::json!({
                 "id": "chat-termination",
                 "model": "future:model",
                 "choices": [{
                     "index": 0,
-                    "message": {"role": "assistant", "content": "result"},
+                    "message": message,
                     "finish_reason": finish_reason
                 }]
             }))

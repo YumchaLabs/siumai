@@ -25,7 +25,7 @@ pub(crate) struct ChoiceWire {
 pub(crate) struct AssistantMessageWire {
     pub content: Option<Value>,
     pub refusal: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub tool_calls: Vec<ToolCallWire>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -80,7 +80,7 @@ pub(crate) struct CompletionTokenDetailsWire {
 pub(crate) struct ChatStreamChunkWire {
     pub id: Option<String>,
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub choices: Vec<StreamChoiceWire>,
     pub usage: Option<UsageWire>,
     #[serde(flatten)]
@@ -90,7 +90,7 @@ pub(crate) struct ChatStreamChunkWire {
 #[derive(Debug, Deserialize)]
 pub(crate) struct StreamChoiceWire {
     pub index: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub delta: DeltaWire,
     pub finish_reason: Option<String>,
     pub usage: Option<UsageWire>,
@@ -100,7 +100,7 @@ pub(crate) struct StreamChoiceWire {
 pub(crate) struct DeltaWire {
     pub content: Option<String>,
     pub refusal: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub tool_calls: Vec<ToolCallDeltaWire>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

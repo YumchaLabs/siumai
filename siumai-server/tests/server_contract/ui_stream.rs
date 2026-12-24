@@ -1598,3 +1598,123 @@ async fn anthropic_decoder_draft_then_refusal_projects_cleanly_through_ui_stream
         .collect();
     assert_eq!(visible_after_reset, "declined");
 }
+
+#[cfg(feature = "anthropic-sse")]
+#[tokio::test]
+async fn schema_failure_resets_ui_text_and_tool_previews() {
+    use siumai_core::{
+        LanguageStreamDecoder, LanguageTermination, ModelId, ProviderId, ProviderScope,
+    };
+    use siumai_protocol_anthropic::messages::MessagesStreamDecoder;
+    for (text, tool) in [(true, false), (false, true), (true, true)] {
+        let mut frames = vec![
+            json!({"type":"message_start","message":{"id":"msg_a","type":"message","role":"assistant","model":"fixture","usage":{"input_tokens":3}}}),
+        ];
+        if text {
+            frames.extend([
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"draft"}}),
+                json!({"type":"content_block_stop","index":0}),
+            ]);
+        }
+        if tool {
+            let index = usize::from(text);
+            frames.extend([
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":"t1","name":"lookup","input":{}}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":"{"}}),
+                json!({"type":"content_block_stop","index":index}),
+            ]);
+        }
+        frames.extend([json!({"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"},"usage":{"output_tokens":2}}), json!({"type":"message_stop"})]);
+        let mut codec = MessagesStreamDecoder::new(
+            ProviderScope::new(ProviderId::new("anthropic").unwrap()),
+            ModelId::new("fixture").unwrap(),
+        );
+        let mut events = Vec::new();
+        for frame in &frames {
+            events.extend(codec.decode(&frame.to_string()).unwrap());
+        }
+        // Converse emits metadata usage after messageStop and never publishes a failed call.
+        let mut bedrock = vec![LanguageStreamEvent::Started {
+            id: None,
+            model: Some(ModelId::new("fixture").unwrap()),
+        }];
+        if text {
+            bedrock.extend([
+                LanguageStreamEvent::TextStart {
+                    id: "text-0".into(),
+                },
+                LanguageStreamEvent::TextDelta {
+                    id: "text-0".into(),
+                    delta: "draft".into(),
+                },
+                LanguageStreamEvent::TextEnd {
+                    id: "text-0".into(),
+                },
+            ]);
+        }
+        if tool {
+            bedrock.extend([
+                LanguageStreamEvent::ToolInputStart {
+                    id: "tool-1".into(),
+                    name: "lookup".into(),
+                    owner: ExecutionOwner::Local,
+                },
+                LanguageStreamEvent::ToolInputDelta {
+                    id: "tool-1".into(),
+                    delta: "{}".into(),
+                },
+            ]);
+        }
+        let usage = Usage::default().with_input_tokens(3).with_output_tokens(2);
+        bedrock.push(LanguageStreamEvent::Usage(
+            siumai_core::UsageUpdate::snapshot(usage.clone()),
+        ));
+        bedrock.push(completed(
+            LanguageResponse::incomplete(
+                vec![],
+                LanguageIncompleteReason::Other("schema_enforcement_failed".into()),
+                usage,
+            )
+            .unwrap(),
+        ));
+        for (provider, events) in [("anthropic", events), ("bedrock", bedrock)] {
+            let model = MockLanguageModel::new()
+                .with_provider_id(provider)
+                .with_stream_events(events.into_iter().map(Ok).collect());
+            let mut stream = stream_text(model).prompt("test").await.unwrap();
+            let chunks: Vec<_> =
+                project_run_stream_to_ui_chunks(&mut stream, UiStreamOptions::default())
+                    .collect()
+                    .await;
+            let reset = chunks
+                .iter()
+                .position(|chunk| matches!(chunk, UiMessageChunk::ResetStep))
+                .unwrap();
+            assert_eq!(
+                chunks[..reset]
+                    .iter()
+                    .any(|chunk| matches!(chunk, UiMessageChunk::TextDelta { .. })),
+                text
+            );
+            assert_eq!(
+                chunks[..reset]
+                    .iter()
+                    .any(|chunk| matches!(chunk, UiMessageChunk::ToolInputDelta { .. })),
+                tool
+            );
+            assert!(matches!(
+                &chunks[reset + 1..],
+                [UiMessageChunk::FinishStep, UiMessageChunk::Finish { .. }]
+            ));
+            let result = stream.finish().await.unwrap().into_completed().unwrap();
+            assert_eq!(
+                result.finish_reason,
+                LanguageTermination::Incomplete(LanguageIncompleteReason::Other(
+                    "schema_enforcement_failed".into()
+                ))
+            );
+            assert!(result.text.is_empty());
+        }
+    }
+}

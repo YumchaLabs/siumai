@@ -365,7 +365,7 @@ impl AzureOpenAiProviderBuilder {
                 ProviderId::new("azure-openai").map_err(OpenAiCompatibleConfigError::from)?,
                 endpoint,
                 instance_replay_domain()?,
-                ChatCompletionsDialect::generic(),
+                ChatCompletionsDialect::openai_compatible(),
             )?
         }
         .with_tool_suppression(true)

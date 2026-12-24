@@ -46,7 +46,10 @@ pub(super) fn plan_image(media: &MediaPart) -> Result<(Value, InlineMedia<'_>), 
     ))
 }
 
-pub(super) fn plan_document(media: &MediaPart) -> Result<(Value, InlineMedia<'_>), Error> {
+pub(super) fn plan_document(
+    media: &MediaPart,
+    citations: bool,
+) -> Result<(Value, Option<InlineMedia<'_>>), Error> {
     let format = match media.media_type.as_str() {
         "application/pdf" => "pdf",
         "text/csv" => "csv",
@@ -65,12 +68,25 @@ pub(super) fn plan_document(media: &MediaPart) -> Result<(Value, InlineMedia<'_>
     };
     let bytes = inline_bytes(media, MAX_DOCUMENT_BYTES)?;
     let name = document_name(media.name.as_deref().unwrap_or_default());
+    let mut block = json!({"document": {"format": format, "name": name}});
+    if citations {
+        block["document"]["citations"] = json!({"enabled": true});
+        if format == "txt" {
+            let text = std::str::from_utf8(bytes).map_err(|source| {
+                Error::invalid_input("Bedrock cited plain text must be UTF-8").with_source(source)
+            })?;
+            // Include escaped text in the normal JSON size check.
+            block["document"]["source"] = json!({"text": text});
+            return Ok((block, None));
+        }
+    }
+    block["document"]["source"] = json!({"bytes": ""});
     Ok((
-        json!({"document": {"format": format, "name": name, "source": {"bytes": ""}}}),
-        InlineMedia {
+        block,
+        Some(InlineMedia {
             bytes,
             key: "document",
-        },
+        }),
     ))
 }
 

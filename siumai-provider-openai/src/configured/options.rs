@@ -449,6 +449,8 @@ pub struct OpenAiResponsesOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Additional response fields in caller order. Image web search automatically
+    /// requests web_search_call.results once, including after an include override.
     pub include: Vec<OpenAiResponseInclude>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -582,6 +584,39 @@ impl OpenAiResponsesOptions {
             native_tools,
             function_tools,
         })
+    }
+}
+
+/// Apply automatic includes after raw overrides, using only tools that survived suppression.
+pub(super) fn include_web_search_results(wire: &mut BTreeMap<String, Value>, tools: &[Value]) {
+    if !tools.iter().any(|tool| {
+        matches!(
+            tool["type"].as_str(),
+            Some(
+                "web_search"
+                    | "web_search_2025_08_26"
+                    | "web_search_preview"
+                    | "web_search_preview_2025_03_11"
+            )
+        ) && tool["search_content_types"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|kind| kind == "image"))
+    }) {
+        return;
+    }
+    let include = wire.entry("include".into()).or_default();
+    if include.is_null() {
+        *include = Value::Array(Vec::new());
+    }
+    let Some(includes) = include.as_array_mut() else {
+        // Preserve malformed values for the existing wire validator.
+        return;
+    };
+    let results = OpenAiResponseInclude::WebSearchResults.as_str();
+    let mut seen = BTreeSet::new();
+    includes.retain(|value| value.as_str().is_none_or(|s| seen.insert(s.to_owned())));
+    if !seen.contains(results) {
+        includes.push(Value::from(results));
     }
 }
 

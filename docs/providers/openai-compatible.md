@@ -112,6 +112,15 @@ expects bearer authentication. The same model supports `language::stream(&model,
 `your-served-model` with a model the endpoint serves. Construction and model binding are
 synchronous and network-free.
 
+Generic OpenAI-compatible endpoints and all 13 presets use `ChatCompletionsDialect::openai_compatible()`
+by default. Responses and SSE deltas use the first nonempty string in `reasoning_content` or
+`reasoning`, in that order. Assistant history replays reasoning as `reasoning_content`.
+
+To customize this behavior, use `with_chat_dialect` on the generic `OpenAiCompatibleProvider`
+builder or on `OpenAiCompatibleProfile`. Individual preset builders do not expose this method.
+Use `ChatCompletionsDialect::openai_compatible().without_reasoning_input_field()` to read
+reasoning but omit it on replay, or `ChatCompletionsDialect::generic()` for strict handling.
+
 ## Choose an explicit profile
 
 Use `OpenAiCompatibleProfile::custom` for a trusted developer-configured HTTP(S) address, including

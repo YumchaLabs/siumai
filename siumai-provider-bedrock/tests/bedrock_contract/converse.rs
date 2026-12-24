@@ -757,18 +757,35 @@ async fn reasoning_replays_only_for_the_original_scope_and_model() {
         Mock::given(path(format!("/model/{}/converse", model.model_id().as_str())))
             .and(body_json(json!({"messages":[{"role":"assistant","content":expected},{"role":"user","content":[{"text":"next"}]}]})))
             .respond_with(text_response()).expect(1).mount(&server).await;
-        assert_eq!(
-            model
-                .generate(
-                    LanguageRequest::new(vec![history.clone(), Message::user("next")]),
-                    CallOptions::default()
-                )
-                .await
-                .unwrap()
-                .output_text()
-                .as_deref(),
-            Some("fixture answer")
-        );
+        let request = || LanguageRequest::new(vec![history.clone(), Message::user("next")]);
+        let response = model
+            .generate(request(), CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.output_text().as_deref(), Some("fixture answer"));
+        assert_eq!(response.warnings().len(), usize::from(expected.len() == 1));
+        assert!(!format!("{:?}", response.warnings()).contains("fixture-signature"));
+        Mock::given(path(format!(
+            "/model/{}/converse-stream",
+            model.model_id().as_str()
+        )))
+        .and(body_json(json!({"messages":[{"role":"assistant","content":expected},{"role":"user","content":[{"text":"next"}]}]})))
+        .respond_with(stream_response(text_stream("ok", "end_turn")))
+        .expect(1)
+        .mount(&server)
+        .await;
+        let events = model
+            .stream(request(), CallOptions::default())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response: streamed })) =
+            events.last()
+        else {
+            panic!("missing terminal")
+        };
+        assert_eq!(response.warnings(), streamed.warnings());
     }
 }
 
@@ -1198,10 +1215,11 @@ async fn buffered_and_streaming_tool_identity_fails_closed() {
 }
 
 #[tokio::test]
-async fn incomplete_stops_keep_text_without_emitting_callable_tools() {
+async fn incomplete_stops_discard_failed_schema_output_and_never_release_tools() {
     let server = MockServer::start().await;
     let provider = custom_provider(&server);
     for (reason, input) in [
+        ("schema_enforcement_failed", "{}"),
         ("malformed_tool_use", "{"),
         ("malformed_model_output", "{}"),
         ("model_context_window_exceeded", "{"),
@@ -1258,7 +1276,7 @@ async fn incomplete_stops_keep_text_without_emitting_callable_tools() {
             response: streaming,
         })) = events.last()
         else {
-            panic!("expected a terminal response carrying partial text");
+            panic!("expected an incomplete terminal response");
         };
         let expected = LanguageTermination::Incomplete(if reason == "max_tokens" {
             LanguageIncompleteReason::MaxOutputTokens
@@ -1267,7 +1285,11 @@ async fn incomplete_stops_keep_text_without_emitting_callable_tools() {
         });
         for response in [&buffered, streaming.as_ref()] {
             assert_eq!(response.termination(), &expected);
-            assert_eq!(response.content(), &[ContentPart::text(text)]);
+            if reason == "schema_enforcement_failed" {
+                assert!(response.content().is_empty());
+            } else {
+                assert_eq!(response.content(), &[ContentPart::text(text)]);
+            }
         }
     }
 }
@@ -1552,4 +1574,194 @@ fn exception(kind: &str, header: &str, code: &str) -> Vec<u8> {
         &[(":message-type", kind), (header, code)],
         json!({"message":"fixture-private-exception"}),
     )
+}
+
+#[tokio::test]
+async fn cited_documents_use_utf8_only_for_plain_text() {
+    use siumai_provider_bedrock::BedrockDocumentCitations;
+    assert_eq!(models::CLAUDE_OPUS_5_6, "anthropic.claude-opus-5-6");
+    assert_eq!(models::CLAUDE_SONNET_5_6, "anthropic.claude-sonnet-5-6");
+    let server = MockServer::start().await;
+    let model = custom_provider(&server)
+        .language(models::CLAUDE_SONNET_5_6)
+        .unwrap();
+    let cited = |part: MessagePart| {
+        part.with_provider_annotation(&BedrockDocumentCitations::enabled())
+            .unwrap()
+    };
+    let request = |parts: Vec<MessagePart>| {
+        LanguageRequest::new(vec![
+            Message::user("read"),
+            Message::user_parts(parts).unwrap(),
+        ])
+    };
+    for invalid in [
+        MessagePart::file_bytes("text/plain", vec![0xff]),
+        MessagePart::text("invalid"),
+    ] {
+        let error = model
+            .generate(request(vec![cited(invalid)]), CallOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    Mock::given(path("/model/anthropic.claude-sonnet-5-6/converse"))
+        .and(body_json(json!({"messages":[{"role":"user","content":[{"text":"read"},
+            {"document":{"format":"txt","name":"document","citations":{"enabled":true},"source":{"text":"café"}}},
+            {"document":{"format":"txt","name":"document","source":{"bytes":"/w=="}}},
+            {"document":{"format":"pdf","name":"document","citations":{"enabled":true},"source":{"bytes":"Aw=="}}}]}]})))
+        .respond_with(text_response()).expect(1).mount(&server).await;
+    model
+        .generate(
+            request(vec![
+                cited(MessagePart::file_bytes("text/plain", "café".as_bytes())),
+                MessagePart::file_bytes("text/plain", vec![0xff]),
+                cited(MessagePart::pdf_bytes(vec![3])),
+            ]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reasoning_events_require_visible_text_and_keep_replay_state() {
+    let server = MockServer::start().await;
+    let model = custom_provider(&server)
+        .language("fixture.thinking")
+        .unwrap();
+    let mut frames = vec![event("messageStart", json!({"role":"assistant"}))];
+    for (index, deltas) in [
+        vec![json!({"text":""})],
+        vec![json!({"signature":"proof"})],
+        vec![json!({"redactedContent":"YQ=="})],
+        vec![
+            json!({"text":""}),
+            json!({"text":"visible"}),
+            json!({"text":""}),
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for delta in deltas {
+            frames.push(event(
+                "contentBlockDelta",
+                json!({"contentBlockIndex":index,"delta":{"reasoningContent":delta}}),
+            ));
+        }
+        frames.push(event(
+            "contentBlockStop",
+            json!({"contentBlockIndex":index}),
+        ));
+    }
+    frames.push(event(
+        "messageStop",
+        json!({"stopReason":"schema_enforcement_failed"}),
+    ));
+    frames.push(event("metadata", json!({})));
+    Mock::given(path("/model/fixture.thinking/converse-stream"))
+        .respond_with(stream_response(frames.concat()))
+        .mount(&server)
+        .await;
+    let events = model
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let visible = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                LanguageStreamEvent::ReasoningStart { .. }
+                    | LanguageStreamEvent::ReasoningDelta { .. }
+                    | LanguageStreamEvent::ReasoningEnd { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(visible.as_slice(),[LanguageStreamEvent::ReasoningStart{..},LanguageStreamEvent::ReasoningDelta{delta,..},LanguageStreamEvent::ReasoningEnd{..}] if delta=="visible")
+    );
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("missing terminal")
+    };
+    assert!(
+        matches!(response.content(),[ContentPart::ProviderOpaque(signed),ContentPart::ProviderOpaque(redacted),ContentPart::Reasoning{text}] if signed.data()["reasoningText"]["signature"]=="proof" && redacted.data()["redactedContent"]=="YQ==" && text=="visible")
+    );
+}
+
+#[tokio::test]
+async fn empty_blocks_do_not_break_buffered_or_streamed_second_turns() {
+    let server = MockServer::start().await;
+    let model = custom_provider(&server).language("fixture.text").unwrap();
+    Mock::given(path("/model/fixture.text/converse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output":{"message":{"role":"assistant","content":[{"text":""},{"text":" \nanswer"}]}},
+            "stopReason":"end_turn"
+        })))
+        .mount(&server)
+        .await;
+    let mut frames = vec![event("messageStart", json!({"role":"assistant"}))];
+    for (index, text) in ["", " \nanswer"].into_iter().enumerate() {
+        frames.push(event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex":index,"delta":{"text":text}}),
+        ));
+        frames.push(event(
+            "contentBlockStop",
+            json!({"contentBlockIndex":index}),
+        ));
+    }
+    frames.push(event("messageStop", json!({"stopReason":"end_turn"})));
+    frames.push(event("metadata", json!({})));
+    Mock::given(path("/model/fixture.text/converse-stream"))
+        .respond_with(stream_response(frames.concat()))
+        .mount(&server)
+        .await;
+    let buffered = model
+        .generate(prompt(), CallOptions::default())
+        .await
+        .unwrap();
+    let events = model
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let visible = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                LanguageStreamEvent::TextStart { .. }
+                    | LanguageStreamEvent::TextDelta { .. }
+                    | LanguageStreamEvent::TextEnd { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(visible.as_slice(),[LanguageStreamEvent::TextStart{..}, LanguageStreamEvent::TextDelta{delta,..},LanguageStreamEvent::TextEnd{..}] if delta==" \nanswer")
+    );
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("missing completion")
+    };
+    for result in [&buffered, response.as_ref()] {
+        assert_eq!(result.content(), &[ContentPart::text(" \nanswer")]);
+        let history = result.project_assistant_history().into_message().unwrap();
+        model
+            .generate(
+                LanguageRequest::new(vec![
+                    Message::user("first"),
+                    history,
+                    Message::user("second"),
+                ]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
 }

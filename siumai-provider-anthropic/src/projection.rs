@@ -10,8 +10,8 @@ use siumai_protocol_anthropic::messages::{
 };
 
 use crate::request_policy::{
-    FINE_GRAINED_TOOL_STREAMING_BETA, ON_DEMAND_COMPACTION_BETA, THINKING_UPDATES_BETA,
-    validate_claude_reasoning,
+    FINE_GRAINED_TOOL_STREAMING_BETA, ON_DEMAND_COMPACTION_BETA, THINKING_TITLES_BETA,
+    THINKING_UPDATES_BETA, validate_claude_reasoning,
 };
 const ANTHROPIC_BETA_HEADER: http::header::HeaderName =
     http::header::HeaderName::from_static("anthropic-beta");
@@ -120,21 +120,19 @@ pub(crate) fn has_forced_tool(body: &Value) -> bool {
 
 /// Add the thinking display beta if the final body introduces it after option merging.
 pub(crate) fn projected_reasoning_beta(body: &Value, current: Option<&str>) -> Option<String> {
-    let uses_updates = |body: &Value| body["thinking"]["display"] == "updates";
-    if !uses_updates(body)
-        && !body["fallbacks"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(uses_updates))
-    {
-        return None;
-    }
     let mut betas: std::collections::BTreeSet<_> = current
         .into_iter()
         .flat_map(|value| value.split(','))
         .collect();
-    betas
-        .insert(THINKING_UPDATES_BETA)
-        .then(|| betas.into_iter().collect::<Vec<_>>().join(","))
+    let initial = betas.len();
+    for item in std::iter::once(body).chain(body["fallbacks"].as_array().into_iter().flatten()) {
+        match item["thinking"]["display"].as_str() {
+            Some("updates") => betas.insert(THINKING_UPDATES_BETA),
+            Some("titles") => betas.insert(THINKING_TITLES_BETA),
+            _ => continue,
+        };
+    }
+    (betas.len() != initial).then(|| betas.into_iter().collect::<Vec<_>>().join(","))
 }
 
 fn reasoning_beta_value(value: &str) -> Result<HeaderValue, Error> {

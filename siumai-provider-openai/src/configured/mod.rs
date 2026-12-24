@@ -34,6 +34,7 @@ mod responses_websocket;
 mod speech;
 mod tools;
 mod transcription;
+mod web_search_results;
 
 #[cfg(any(feature = "openai-realtime", feature = "openai-responses-websocket"))]
 fn effective_deadline(
@@ -61,8 +62,8 @@ pub use catalog::{
     GPT_5_1, GPT_5_2, GPT_5_2_PRO, GPT_5_4, GPT_5_4_MINI, GPT_5_4_NANO, GPT_5_4_PRO, GPT_5_5,
     GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL, GPT_6_1_TERRA,
     GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_3_ASTRA, GPT_6_ASTRA, GPT_6_LUNA, GPT_6_SOL, GPT_AUDIO_1_5,
-    GPT_LIVE_1_1, GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI, OpenAiModelClass,
-    OpenAiModelShutdown, classify_model, model_shutdown_advisory,
+    GPT_LIVE_1_1, GPT_LIVE_1_2, GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI,
+    OpenAiModelClass, OpenAiModelShutdown, classify_model, model_shutdown_advisory,
 };
 pub use credential::{OpenAiCredential, OpenAiCredentialError};
 pub use embedding::{
@@ -163,6 +164,8 @@ pub use transcription::{
     OpenAiTranscriptionSpeakerReference, OpenAiTranscriptionTimestampGranularity, WHISPER_1,
 };
 
+pub use web_search_results::{OpenAiWebSearchResponseExt, OpenAiWebSearchResult};
+
 /// Provider-faithful Responses models, options, resources, and native wire values.
 pub mod responses {
     pub use crate::configured::{
@@ -205,6 +208,7 @@ pub mod responses {
         OpenAiVideoReadCallOutput, OpenAiVideoReadExecution, OpenAiVideoReadTool,
         OpenAiVideoReference, OpenAiVideoResult,
     };
+    pub use crate::configured::{OpenAiWebSearchResponseExt, OpenAiWebSearchResult};
     pub use siumai_protocol_openai::responses::{
         AnnotationWire, CustomToolCallItemWire, FunctionCallItemWire, IncompleteDetailsWire,
         InputTokenDetailsWire, ItemStatus, MessageItemWire, OutputContentPart, OutputItem,

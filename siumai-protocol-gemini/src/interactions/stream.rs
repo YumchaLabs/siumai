@@ -624,7 +624,7 @@ impl OpenStep {
                         "Gemini model output exceeded the stream text limit",
                     ));
                 }
-                if !started {
+                if !started && !initial.is_empty() {
                     started = true;
                     events.push(LanguageStreamEvent::TextStart { id: id.clone() });
                 }
@@ -663,8 +663,10 @@ impl OpenStep {
                 "Gemini thought signature exceeded the stream limit",
             ));
         }
-        let mut events = vec![LanguageStreamEvent::ReasoningStart { id: id.clone() }];
-        if !text.is_empty() {
+        let reasoning_started = !text.is_empty();
+        let mut events = Vec::new();
+        if reasoning_started {
+            events.push(LanguageStreamEvent::ReasoningStart { id: id.clone() });
             events.push(LanguageStreamEvent::ReasoningDelta {
                 id: id.clone(),
                 delta: text.clone(),
@@ -676,7 +678,7 @@ impl OpenStep {
                 id,
                 text,
                 signature,
-                reasoning_started: true,
+                reasoning_started,
                 summary_delta_seen: false,
             },
             events,
@@ -734,6 +736,11 @@ impl OpenStep {
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::protocol_violation("Gemini text delta omitted its text"))?
                     .to_string();
+                if text_delta.is_empty()
+                    && delta.as_object().is_some_and(|fields| fields.len() == 2)
+                {
+                    return Ok(Vec::new());
+                }
                 *text_bytes = text_bytes.checked_add(text_delta.len()).ok_or_else(|| {
                     Error::new(
                         ErrorKind::ResponseLimit,
@@ -748,6 +755,9 @@ impl OpenStep {
                 }
                 record_delta_bytes(accumulated_bytes, &delta)?;
                 merge_model_output_delta(content, delta)?;
+                if text_delta.is_empty() {
+                    return Ok(Vec::new());
+                }
                 let mut events = Vec::new();
                 if !*text_started {
                     *text_started = true;
@@ -792,8 +802,11 @@ impl OpenStep {
                 let delta = content.get("text").and_then(Value::as_str).ok_or_else(|| {
                     Error::protocol_violation("Gemini thought summary delta omitted text")
                 })?;
+                if delta.is_empty() {
+                    return Ok(Vec::new());
+                }
                 push_bounded(text, delta, MAX_STREAM_TEXT_BYTES, "thought summary")?;
-                *summary_delta_seen |= !delta.is_empty();
+                *summary_delta_seen = true;
                 let mut events = Vec::new();
                 if !*reasoning_started {
                     *reasoning_started = true;
@@ -964,6 +977,7 @@ impl OpenStep {
                     (part.get("type").and_then(Value::as_str) == Some("text"))
                         .then(|| part.get("text").and_then(Value::as_str))
                         .flatten()
+                        .filter(|text| !text.is_empty())
                         .map(|text| ContentPart::Text {
                             text: text.to_string(),
                         })
@@ -1430,8 +1444,6 @@ mod tests {
                 id: None,
                 model: Some(model),
             },
-            LanguageStreamEvent::ReasoningStart { id: thought_start },
-            LanguageStreamEvent::ReasoningEnd { id: thought_end },
             LanguageStreamEvent::ProviderOpaque(thought),
             LanguageStreamEvent::TextStart { id: start },
             LanguageStreamEvent::TextDelta {
@@ -1449,7 +1461,6 @@ mod tests {
             panic!("unexpected event sequence: {events:?}")
         };
         assert_eq!(model.as_str(), "gemini-3.5-flash-lite");
-        assert_eq!(thought_start, thought_end);
         assert_eq!(thought.data()["signature"], "...");
         assert_eq!((first.as_str(), second.as_str()), ("1 ", "2 3"));
         assert!(start == first_id && start == second_id && start == end);
@@ -2164,6 +2175,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_text_delta_and_signature_only_thought_keep_terminal_replay() {
+        let output = json!({"type":"model_output","content":[]});
+        let thought = json!({"type":"thought","signature":"proof","summary":[]});
+        let mut decoder = decoder();
+        let frames = [
+            json!({"event_type":"interaction.created","interaction":{"id":"empty"}}),
+            json!({"event_type":"step.start","index":0,"step":output}),
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":""}}),
+            json!({"event_type":"step.stop","index":0}),
+            json!({"event_type":"step.start","index":1,"step":thought}),
+            json!({"event_type":"step.stop","index":1}),
+            json!({"event_type":"interaction.completed","interaction":{"id":"empty","status":"completed","steps":[output,thought]}}),
+        ];
+        let events: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| decoder.decode(&frame.to_string()).unwrap())
+            .collect();
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            LanguageStreamEvent::ReasoningStart { .. } | LanguageStreamEvent::TextStart { .. }
+        )));
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            events.last()
+        else {
+            panic!("missing completion")
+        };
+        assert!(
+            matches!(response.content(),[ContentPart::ProviderOpaque(item)] if item.data()==&thought)
+        );
+    }
+
+    #[test]
     fn thought_without_summary_deltas_preserves_native_summary_items() {
         let thought = json!({
             "type":"thought", "signature":"signature", "summary":[
@@ -2176,6 +2219,7 @@ mod tests {
         let frames = [
             json!({"event_type":"interaction.created","interaction":{"id":"thought-summary"}}),
             json!({"event_type":"step.start","index":0,"step":thought}),
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":""}}}),
             json!({"event_type":"step.stop","index":0}),
             json!({"event_type":"interaction.completed","interaction":{"id":"thought-summary","status":"completed","steps":[thought]}}),
         ];
@@ -2184,6 +2228,7 @@ mod tests {
             .flat_map(|frame| decoder.decode(&frame.to_string()).unwrap())
             .collect();
         assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::ReasoningDelta { delta, .. } if delta == "first\nsecond")));
+        assert!(!events.iter().any(|event| matches!(event, LanguageStreamEvent::ReasoningDelta{delta,..} if delta.is_empty())));
         assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::ProviderOpaque(item) if item.data() == &thought)));
         assert!(matches!(
             events.last().and_then(LanguageStreamEvent::terminal),

@@ -732,3 +732,75 @@ async fn structured_output_retries_are_not_pinned_by_default_cache_middleware() 
     assert_eq!(second.output, json!({"valid": true}));
     assert_eq!(underlying.call_count(), 2);
 }
+
+#[tokio::test]
+async fn schema_failure_retracts_only_published_drafts() {
+    use siumai_core::{ExecutionOwner, LanguageIncompleteReason};
+    for provider in ["anthropic", "bedrock"] {
+        for (text, tool) in [(true, false), (false, true), (true, true), (false, false)] {
+            let mut events = vec![Ok(LanguageStreamEvent::Started {
+                id: (provider == "anthropic").then(|| "msg_test".to_owned()),
+                model: Some(ModelId::new("fixture").unwrap()),
+            })];
+            if text {
+                events.extend([
+                    Ok(LanguageStreamEvent::TextStart {
+                        id: "text-0".into(),
+                    }),
+                    Ok(LanguageStreamEvent::TextDelta {
+                        id: "text-0".into(),
+                        delta: "draft".into(),
+                    }),
+                    Ok(LanguageStreamEvent::TextEnd {
+                        id: "text-0".into(),
+                    }),
+                ]);
+            }
+            if tool {
+                events.extend([
+                    Ok(LanguageStreamEvent::ToolInputStart {
+                        id: "call-1".into(),
+                        name: "lookup".into(),
+                        owner: ExecutionOwner::Local,
+                    }),
+                    Ok(LanguageStreamEvent::ToolInputDelta {
+                        id: "call-1".into(),
+                        delta: if provider == "anthropic" { "{" } else { "{}" }.into(),
+                    }),
+                ]);
+            }
+            let reason = LanguageIncompleteReason::Other("schema_enforcement_failed".into());
+            let usage = Usage::default().with_input_tokens(3).with_output_tokens(2);
+            let response =
+                LanguageResponse::incomplete(vec![], reason.clone(), usage.clone()).unwrap();
+            events.push(Ok(LanguageStreamEvent::Usage(UsageUpdate::snapshot(usage))));
+            events.push(Ok(LanguageStreamEvent::Terminal(
+                StreamTerminal::Completed {
+                    response: Box::new(response),
+                },
+            )));
+            let model = MockLanguageModel::new()
+                .with_provider_id(provider)
+                .with_stream_events(events);
+            let mut stream = stream_text(model).prompt("test").await.unwrap();
+            let mut resets = Vec::new();
+            while let Some(event) = stream.next_event().await {
+                if let RunEvent::StepReset { step, reason } = event.unwrap() {
+                    resets.push((step, reason));
+                }
+            }
+            assert_eq!(resets.len(), usize::from(text || tool));
+            if text || tool {
+                assert_eq!(resets[0], (0, StepResetReason::SchemaEnforcementFailed));
+            }
+            let result = stream.finish().await.unwrap().into_completed().unwrap();
+            assert_eq!(
+                result.finish_reason,
+                LanguageTermination::Incomplete(reason)
+            );
+            assert!(result.text.is_empty());
+            assert_eq!(result.total_usage().input_tokens.value(), Some(3));
+            assert_eq!(result.total_usage().output_tokens.value(), Some(2));
+        }
+    }
+}

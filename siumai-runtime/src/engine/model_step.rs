@@ -5,10 +5,10 @@ use std::time::Instant;
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
 use siumai_core::{
-    CallOptions, ContentPart, Error, LanguageCompletionReason, LanguageModel, LanguageRequest,
-    LanguageResponse, LanguageStream, LanguageStreamEvent, LanguageTermination, Message,
-    ModelDescriptor, PartialLanguageOutput, PartialLanguageOutputPart, RouteId, StreamTerminal,
-    Usage, UsageUpdate,
+    CallOptions, ContentPart, Error, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, LanguageStreamEvent,
+    LanguageTermination, Message, ModelDescriptor, PartialLanguageOutput,
+    PartialLanguageOutputPart, RouteId, StreamTerminal, Usage, UsageUpdate,
 };
 
 use crate::provider_deferred::ProviderDeferredStep;
@@ -296,8 +296,18 @@ impl<T> RunEngine<T> {
                         .map_err(Halt::from)?;
                     if scope.wire.is_none() {
                         let final_text = response.output_text();
-                        if *response.termination()
-                            == LanguageTermination::Completed(LanguageCompletionReason::Refusal)
+                        let reset_reason = match response.termination() {
+                            LanguageTermination::Completed(LanguageCompletionReason::Refusal) => {
+                                Some(crate::StepResetReason::AuthoritativeRefusal)
+                            }
+                            LanguageTermination::Incomplete(LanguageIncompleteReason::Other(
+                                reason,
+                            )) if reason == "schema_enforcement_failed" => {
+                                Some(crate::StepResetReason::SchemaEnforcementFailed)
+                            }
+                            _ => None,
+                        };
+                        if let Some(reason) = reset_reason
                             && final_text.is_none()
                             && !response
                                 .content()
@@ -311,7 +321,7 @@ impl<T> RunEngine<T> {
                                 self.events
                                     .emit(RunEvent::StepReset {
                                         step: scope.step,
-                                        reason: crate::StepResetReason::AuthoritativeRefusal,
+                                        reason,
                                     })
                                     .await;
                                 observed.emitted_text_bytes = 0;

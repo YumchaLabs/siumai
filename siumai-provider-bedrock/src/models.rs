@@ -6,6 +6,10 @@
 //!
 //! [model documentation]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html
 
+/// [Claude Opus 5.6](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html) model ID, verified on 2026-12-24.
+pub const CLAUDE_OPUS_5_6: &str = "anthropic.claude-opus-5-6";
+/// [Claude Sonnet 5.6](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html) model ID, verified on 2026-12-24.
+pub const CLAUDE_SONNET_5_6: &str = "anthropic.claude-sonnet-5-6";
 pub const CLAUDE_SONNET_5_5: &str = "anthropic.claude-sonnet-5-5";
 pub const CLAUDE_OPUS_5_5: &str = "anthropic.claude-opus-5-5";
 pub const CLAUDE_HAIKU_5_5: &str = "anthropic.claude-haiku-5-5";

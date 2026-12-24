@@ -55,3 +55,11 @@ pub mod experimental {
 /// Experimental Realtime and Realtime Translation wire codecs.
 #[cfg(feature = "openai-realtime")]
 pub mod realtime;
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Option::unwrap_or_default)
+}

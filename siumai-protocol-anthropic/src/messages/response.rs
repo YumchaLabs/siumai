@@ -61,6 +61,11 @@ pub(crate) fn decode_response_wire(
     } else {
         let mut content = Vec::new();
         for block in &wire.content {
+            if wire.stop_reason.as_deref() == Some("schema_enforcement_failed")
+                && !is_thinking_block(block)
+            {
+                continue;
+            }
             content.extend(decode_content_block(block, scope, &model)?);
         }
         content
@@ -121,6 +126,13 @@ pub(crate) fn build_stream_response(
                 .with_model(parts.model)
                 .with_provider_metadata(single_namespace_metadata(provider))
         })
+}
+
+pub(super) fn is_thinking_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking" | "redacted_thinking")
+    )
 }
 
 pub(crate) fn decode_content_block(
@@ -207,7 +219,7 @@ fn decode_text_block(object: &Map<String, Value>) -> Result<Vec<ContentPart>, Me
     let mut parts = vec![ContentPart::Text {
         text: text.to_string(),
     }];
-    if let Some(citations) = object.get("citations") {
+    if let Some(citations) = object.get("citations").filter(|value| !value.is_null()) {
         let citations = citations
             .as_array()
             .ok_or(MessagesCodecError::ProtocolViolation {
@@ -384,11 +396,12 @@ pub(crate) fn map_stop_reason(
         "tool_use" => LanguageTermination::Completed(LanguageCompletionReason::ToolCalls),
         "max_tokens" => LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens),
         "refusal" => LanguageTermination::Completed(LanguageCompletionReason::Refusal),
-        "pause_turn" | "model_context_window_exceeded" | "compaction" => {
-            LanguageTermination::Incomplete(LanguageIncompleteReason::Other(
-                stop_reason.to_string(),
-            ))
-        }
+        "pause_turn"
+        | "model_context_window_exceeded"
+        | "compaction"
+        | "schema_enforcement_failed" => LanguageTermination::Incomplete(
+            LanguageIncompleteReason::Other(stop_reason.to_string()),
+        ),
         other => {
             LanguageTermination::Incomplete(LanguageIncompleteReason::Other(other.to_string()))
         }

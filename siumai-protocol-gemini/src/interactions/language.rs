@@ -1054,7 +1054,9 @@ pub(crate) fn project_step(
         "model_output" => project_model_output(step, scope, model, content, warnings),
         "thought" => {
             let text = thought_text(step)?;
-            content.push(ContentPart::Reasoning { text });
+            if !text.is_empty() {
+                content.push(ContentPart::Reasoning { text });
+            }
             content.push(ContentPart::ProviderOpaque(opaque_step(
                 step, scope, model,
             )?));
@@ -1114,9 +1116,9 @@ fn project_model_output(
                 let text = block.get("text").and_then(Value::as_str).ok_or_else(|| {
                     Error::protocol_violation("Gemini text output omitted its text")
                 })?;
-                content.push(ContentPart::Text {
-                    text: text.to_string(),
-                });
+                if !text.is_empty() {
+                    content.push(ContentPart::text(text));
+                }
                 if let Some(annotations) = block.get("annotations") {
                     let annotations = annotations.as_array().ok_or_else(|| {
                         Error::protocol_violation("Gemini text annotations were not an array")

@@ -805,6 +805,7 @@ fn option_error(mode: OpenAiApiMode, source: ProviderOptionError) -> Error {
 #[cfg(test)]
 mod tests {
     mod astra;
+    mod hosted_results;
     mod native_input;
     mod persistent_reasoning;
     mod video;

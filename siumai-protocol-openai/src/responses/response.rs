@@ -144,9 +144,12 @@ pub(crate) fn decode_response_wire_with_replay(
     }
 
     let portable = match &native.status {
-        ResponseStatus::Completed | ResponseStatus::Incomplete => {
-            project_terminal_response(&native, scope, include_native_replay)?
-        }
+        ResponseStatus::Completed | ResponseStatus::Incomplete => project_terminal_response(
+            &native,
+            scope,
+            include_native_replay,
+            native.usage.as_ref().map(decode_usage).unwrap_or_default(),
+        )?,
         ResponseStatus::Failed => Err(failed_call_error(
             &native,
             scope,
@@ -193,6 +196,7 @@ pub(super) fn project_terminal_response(
     native: &ResponseWire,
     scope: &ProviderScope,
     include_native_replay: bool,
+    usage: Usage,
 ) -> Result<Result<LanguageResponse, Error>, Error> {
     let video_replay = validate_video_history(&native.output).and_then(|()| {
         native
@@ -207,7 +211,7 @@ pub(super) fn project_terminal_response(
         )
         .with_source(source)));
     }
-    match project_response(native, scope, include_native_replay) {
+    match project_response(native, scope, include_native_replay, usage) {
         Err(error) if !native_projection_limited(native, &error) => Err(error),
         outcome => Ok(outcome),
     }
@@ -217,6 +221,7 @@ fn project_response(
     native: &ResponseWire,
     scope: &ProviderScope,
     include_native_replay: bool,
+    usage: Usage,
 ) -> Result<LanguageResponse, Error> {
     let response_model = ModelId::new(native.model.clone()).map_err(|source| {
         Error::new(
@@ -252,36 +257,33 @@ fn project_response(
         response_metadata(native),
     );
 
-    LanguageResponse::new(
-        termination,
-        content,
-        native.usage.as_ref().map(decode_usage).unwrap_or_default(),
-    )
-    .map(|response| {
-        response
-            .with_id(native.id.clone())
-            .with_model(response_model)
-            .with_warnings(warnings)
-            .with_provider_metadata(provider)
-    })
-    .map_err(|source| {
-        if matches!(source, LanguageResponseError::OpaqueProviderItems(_))
-            && native.output.iter().any(|item| {
-                matches!(item, OutputItem::Video(_)) || super::replay::is_timing_kind(item.kind())
-            })
-        {
-            return Error::new(
-                ErrorKind::ResponseLimit,
-                "OpenAI output exceeded the portable replay budget; use native Responses",
+    LanguageResponse::new(termination, content, usage)
+        .map(|response| {
+            response
+                .with_id(native.id.clone())
+                .with_model(response_model)
+                .with_warnings(warnings)
+                .with_provider_metadata(provider)
+        })
+        .map_err(|source| {
+            if matches!(source, LanguageResponseError::OpaqueProviderItems(_))
+                && native.output.iter().any(|item| {
+                    matches!(item, OutputItem::Video(_))
+                        || super::replay::is_timing_kind(item.kind())
+                })
+            {
+                return Error::new(
+                    ErrorKind::ResponseLimit,
+                    "OpenAI output exceeded the portable replay budget; use native Responses",
+                )
+                .with_source(source);
+            }
+            Error::new(
+                ErrorKind::Protocol,
+                "OpenAI Responses resource produced an invalid canonical response",
             )
-            .with_source(source);
-        }
-        Error::new(
-            ErrorKind::Protocol,
-            "OpenAI Responses resource produced an invalid canonical response",
-        )
-        .with_source(source)
-    })
+            .with_source(source)
+        })
 }
 
 fn project_item(
@@ -533,23 +535,12 @@ pub(crate) fn decode_usage(wire: &ResponseUsageWire) -> Usage {
             usage = usage.with_provider_value("orchestration_output_tokens", value);
         }
     }
-    let orchestration_breakdown = wire
-        .input_tokens_details
-        .as_ref()
-        .and_then(|details| details.orchestration_input_tokens)
-        .zip(
-            wire.output_tokens_details
-                .as_ref()
-                .and_then(|details| details.orchestration_output_tokens),
-        );
-    let orchestration_total = match orchestration_breakdown {
-        Some((input, output)) => input.checked_add(output),
-        None => wire
-            .extra
-            .get("orchestration_tokens")
-            .and_then(Value::as_u64),
-    };
-    usage = usage.with_orchestration_tokens(orchestration_total);
+    usage.orchestration_tokens = wire
+        .extra
+        .get("orchestration_tokens")
+        .and_then(Value::as_u64)
+        .into();
+    reconcile_orchestration_tokens(&mut usage);
     crate::usage::record_token_breakdown(&mut usage);
     usage
 }
@@ -568,6 +559,32 @@ pub(super) fn merge_usage(current: &mut Usage, incoming: &Usage, kind: UsageUpda
         &mut current.orchestration_tokens,
         incoming.orchestration_tokens,
     );
+    for field in [
+        "orchestration_input_tokens",
+        "orchestration_input_cached_tokens",
+        "orchestration_output_tokens",
+    ] {
+        if let Some(count) = incoming.provider.get(field).and_then(Value::as_u64) {
+            current.provider.insert(field.into(), Value::from(count));
+        }
+    }
+    reconcile_orchestration_tokens(current);
+}
+
+// A complete breakdown supersedes a standalone total, including on overflow.
+fn reconcile_orchestration_tokens(current: &mut Usage) {
+    if let (Some(input), Some(output)) = (
+        current
+            .provider
+            .get("orchestration_input_tokens")
+            .and_then(Value::as_u64),
+        current
+            .provider
+            .get("orchestration_output_tokens")
+            .and_then(Value::as_u64),
+    ) {
+        current.orchestration_tokens = input.checked_add(output).into();
+    }
 }
 
 fn response_metadata(native: &ResponseWire) -> Value {

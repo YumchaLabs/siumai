@@ -28,6 +28,7 @@ const MID_CONVERSATION_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-
 const FILES_BETA: &str = "files-api-2025-04-14";
 pub(crate) const ON_DEMAND_COMPACTION_BETA: &str = "compact-2026-09-04";
 pub(crate) const COMPUTER_USE_20250124_BETA: &str = "computer-use-2025-01-24";
+pub(crate) const THINKING_TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
 pub(crate) const THINKING_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
 pub(crate) const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 
@@ -57,8 +58,8 @@ impl MessagesRequestPolicy for AnthropicRequestPolicy {
                     if needs_fast_mode_beta(fallback.model_name(), fallback.speed()) {
                         requirements = requirements.with_beta_feature(FAST_MODE_BETA)?;
                     }
-                    if has_thinking_updates(fallback.thinking()) {
-                        requirements = requirements.with_beta_feature(THINKING_UPDATES_BETA)?;
+                    if let Some(beta) = thinking_beta(fallback.thinking()) {
+                        requirements = requirements.with_beta_feature(beta)?;
                     }
                 }
             }
@@ -137,8 +138,12 @@ fn needs_fast_mode_beta(model: &str, speed: Option<InferenceSpeed>) -> bool {
     speed == Some(InferenceSpeed::Fast) && matches!(model, CLAUDE_OPUS_5 | CLAUDE_OPUS_4_6)
 }
 
-fn has_thinking_updates(thinking: Option<ThinkingConfig>) -> bool {
-    thinking.and_then(ThinkingConfig::display) == Some(ThinkingDisplay::Updates)
+fn thinking_beta(thinking: Option<ThinkingConfig>) -> Option<&'static str> {
+    match thinking?.display()? {
+        ThinkingDisplay::Updates => Some(THINKING_UPDATES_BETA),
+        ThinkingDisplay::Titles => Some(THINKING_TITLES_BETA),
+        _ => None,
+    }
 }
 
 pub(crate) fn context_requirements(
@@ -163,8 +168,8 @@ pub(crate) fn context_requirements(
             };
         }
     }
-    if has_thinking_updates(options.thinking()) {
-        requirements = requirements.with_beta_feature(THINKING_UPDATES_BETA)?;
+    if let Some(beta) = thinking_beta(options.thinking()) {
+        requirements = requirements.with_beta_feature(beta)?;
     }
     if options
         .extra()

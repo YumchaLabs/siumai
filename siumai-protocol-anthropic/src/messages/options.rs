@@ -47,6 +47,8 @@ pub enum ThinkingDisplay {
     Omitted,
     /// Return progress updates while omitting other thinking text (beta).
     Updates,
+    /// Return short [thinking titles](https://platform.claude.com/docs/en/build-with-claude/thinking/titles) (beta, 2026-12-24).
+    Titles,
 }
 
 impl ThinkingDisplay {
@@ -55,6 +57,7 @@ impl ThinkingDisplay {
             Self::Summarized => "summarized",
             Self::Omitted => "omitted",
             Self::Updates => "updates",
+            Self::Titles => "titles",
         }
     }
 }

@@ -2378,3 +2378,47 @@ async fn explicit_fallback_reasoning_is_checked_against_the_fallback_model() {
     );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn titles_display_sets_the_beta_once_and_merges_fallback_displays() {
+    assert_eq!(crate::CLAUDE_OPUS_5_6, "claude-opus-5-6");
+    assert_eq!(crate::CLAUDE_SONNET_5_6, "claude-sonnet-5-6");
+    let server = MockServer::start().await;
+    let beta = "thinking-display-titles-2026-12-01";
+    Mock::given(method("POST"))
+        .and(header("anthropic-beta", beta))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            crate::CLAUDE_OPUS_5_6,
+            "msg_titles",
+            "ok",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = local_provider(&server, AnthropicCredential::unauthenticated());
+    let model = provider.language(crate::CLAUDE_OPUS_5_6).unwrap();
+    let options = AnthropicMessagesOptions::new()
+        .with_thinking(AnthropicThinking::adaptive().with_display(ThinkingDisplay::Titles));
+    model
+        .generate(
+            request("think", 4096),
+            CallOptions::default()
+                .with_provider_options_for(&model, &options)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: serde_json::Value = server.received_requests().await.unwrap()[0]
+        .body_json()
+        .unwrap();
+    assert_eq!(body["thinking"]["display"], "titles");
+    let projected = crate::projection::projected_reasoning_beta(
+        &json!({"thinking":{"display":"updates"},"fallbacks":[{"thinking":{"display":"titles"}}]}),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        projected,
+        format!("{beta},thinking-display-updates-2026-08-18")
+    );
+}

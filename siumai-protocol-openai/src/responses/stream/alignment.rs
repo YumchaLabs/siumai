@@ -86,6 +86,9 @@ impl ResponsesStreamDecoder {
             .ok_or_else(|| protocol_error("OpenAI Responses terminal output must be an array"))?;
         self.turn_budget.ensure_output_items(output.len())?;
 
+        for item in output.iter_mut() {
+            normalize_nullable_collections(item);
+        }
         let alignment = self.align_terminal_output(output, failed_or_cancelled)?;
         for (position, terminal) in output.iter_mut().enumerate() {
             let Some(output_index) = alignment.streamed_index(position) else {
@@ -314,6 +317,34 @@ impl ResponsesStreamDecoder {
             previous = Some((*output_index, *terminal_index));
         }
         Ok(())
+    }
+}
+
+// Reconcile raw terminal fields with the same null semantics as the typed wire decoder.
+fn normalize_nullable_collections(item: &mut Value) {
+    fn normalize(value: &mut Value, key: &str) {
+        if let Some(field) = value.get_mut(key)
+            && field.is_null()
+        {
+            *field = Value::Array(Vec::new());
+        }
+    }
+    match item.get("type").and_then(Value::as_str) {
+        Some("message") => {
+            normalize(item, "content");
+            if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                        normalize(part, "annotations");
+                    }
+                }
+            }
+        }
+        Some("reasoning") => {
+            normalize(item, "summary");
+            normalize(item, "content");
+        }
+        _ => {}
     }
 }
 
