@@ -4,6 +4,12 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.12.6](https://github.com/YumchaLabs/siumai/compare/v0.12.5...v0.12.6) - 2026-12-24
+
+### Added
+
+- *(providers)* enable openai-compatible reasoning decoding, harden wire codecs, and add Claude 5.6 updates ([#51](https://github.com/YumchaLabs/siumai/pull/51))
+
 ### Added
 
 - *(openai-compatible)* **Default `reasoning_content` / `reasoning` decoding, multi-turn history replay, and public Chat dialect customization**:
