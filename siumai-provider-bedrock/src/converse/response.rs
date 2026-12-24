@@ -51,6 +51,9 @@ pub(super) fn decode(
     let mut tool_ids = BTreeSet::new();
     for (index, block) in wire.output.message.content.into_iter().enumerate() {
         let (kind, value) = one_member(&block)?;
+        if wire.stop_reason == "schema_enforcement_failed" && kind != "reasoningContent" {
+            continue;
+        }
         match kind {
             "text" => {
                 let text = value
@@ -102,9 +105,10 @@ pub(super) fn decode_termination(stop_reason: &str) -> Result<LanguageTerminatio
         "end_turn" | "stop_sequence" => Completed(Complete::Stop),
         "tool_use" => Completed(Complete::ToolCalls),
         "max_tokens" => Truncated(Incomplete::MaxOutputTokens),
-        "model_context_window_exceeded" | "malformed_tool_use" | "malformed_model_output" => {
-            Truncated(Incomplete::Other(stop_reason.to_owned()))
-        }
+        "model_context_window_exceeded"
+        | "malformed_tool_use"
+        | "malformed_model_output"
+        | "schema_enforcement_failed" => Truncated(Incomplete::Other(stop_reason.to_owned())),
         "content_filtered" | "guardrail_intervened" => Truncated(Incomplete::ContentFilter),
         "" => {
             return Err(Error::protocol_violation(
@@ -427,7 +431,9 @@ impl Reasoning {
         descriptor: &ModelDescriptor,
     ) -> Result<Vec<ContentPart>, Error> {
         let mut parts = Vec::new();
-        if let Self::ReasoningText { text, .. } = &self {
+        if let Self::ReasoningText { text, .. } = &self
+            && !text.is_empty()
+        {
             parts.push(ContentPart::Reasoning { text: text.clone() });
         }
         if self.is_replayable() {

@@ -12,8 +12,8 @@ use crate::projection::{
 };
 use crate::request_policy::{
     COMPACTION_BETA, COMPUTER_USE_20250124_BETA, COMPUTER_USE_BETA, CONTEXT_MANAGEMENT_BETA,
-    ON_DEMAND_COMPACTION_BETA, TASK_BUDGET_BETA, THINKING_UPDATES_BETA, claude_reasoning_model,
-    validate_claude_reasoning,
+    ON_DEMAND_COMPACTION_BETA, TASK_BUDGET_BETA, THINKING_TITLES_BETA, THINKING_UPDATES_BETA,
+    claude_reasoning_model, validate_claude_reasoning,
 };
 
 /// Vertex AI envelope projection for one canonical Anthropic Messages body.
@@ -99,6 +99,7 @@ fn is_supported_beta(beta: &str) -> bool {
             | CONTEXT_MANAGEMENT_BETA
             | ON_DEMAND_COMPACTION_BETA
             | TASK_BUDGET_BETA
+            | THINKING_TITLES_BETA
             | THINKING_UPDATES_BETA
     )
 }

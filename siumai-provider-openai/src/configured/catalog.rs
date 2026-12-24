@@ -72,6 +72,8 @@ pub const GPT_REALTIME_2_1: &str = "gpt-realtime-2.1";
 pub const GPT_REALTIME_2_1_MINI: &str = "gpt-realtime-2.1-mini";
 /// Live session model ID.
 pub const GPT_LIVE_1_1: &str = "gpt-live-1.1";
+/// [GPT Live 1.2](https://developers.openai.com/api/docs/models/gpt-live-1.2), verified on 2026-12-24.
+pub const GPT_LIVE_1_2: &str = "gpt-live-1.2";
 /// Realtime transcription session model ID.
 pub const GPT_LIVE_TRANSCRIBE: &str = "gpt-live-transcribe";
 

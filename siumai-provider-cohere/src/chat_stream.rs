@@ -221,6 +221,9 @@ impl ChatStreamDecoder {
         if let Some(entry) = wire.get("logprobs").filter(|value| !value.is_null()) {
             self.logprobs.push_wire(entry)?;
         }
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
         block.text.push_str(delta);
         Ok(vec![
             block
@@ -239,6 +242,9 @@ impl ChatStreamDecoder {
 
     fn delta_plan(&mut self, wire: &Value) -> Result<Vec<Event>, Error> {
         let delta = required_string(wire, "/delta/message/tool_plan")?;
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
         let total_bytes = self
             .tool_plan
             .as_ref()
@@ -396,7 +402,9 @@ impl ChatStreamDecoder {
             if !block.ended {
                 events.push(block.value.kind.end(format!("content-{index}")));
             }
-            content.push(block.value.kind.part(block.value.text));
+            if !block.value.text.is_empty() {
+                content.push(block.value.kind.part(block.value.text));
+            }
         }
         content.extend(
             std::mem::take(&mut self.calls)
@@ -557,7 +565,17 @@ mod tests {
             decoder.decode(&frames[0]).unwrap()
         };
         decode(json!({"type":"message-start"}));
-        for index in 0..32 {
+        for kind in ["thinking", "text"] {
+            decode(
+                json!({"type":"content-start","delta":{"message":{"content":{"type":kind,(kind):""}}}}),
+            );
+            assert!(
+                decode(json!({"type":"content-delta","delta":{"message":{"content":{(kind):""}}}}))
+                    .is_empty()
+            );
+            decode(json!({"type":"content-end"}));
+        }
+        for index in 2..34 {
             decode(json!({"type":"content-start","delta":{"message":{"content":{"type":"text"}}}}));
             let events = decode(
                 json!({"type":"content-delta","delta":{"message":{"content":{"text":"a"}}}}),
@@ -570,7 +588,7 @@ mod tests {
         let events = decode(json!({"type":"message-end","delta":{"finish_reason":"COMPLETE"}}));
         assert!(
             matches!(events.as_slice(), [Event::Terminal(StreamTerminal::Completed { response })]
-            if response.output_text().as_deref() == Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+            if response.content().len() == 32 && response.output_text().as_deref() == Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
         );
     }
 }

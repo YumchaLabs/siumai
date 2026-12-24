@@ -58,6 +58,9 @@ pub(crate) fn decode_response_wire(
         LanguageTermination::Completed(LanguageCompletionReason::Refusal)
     ) {
         refusal_content(refusal_reason)
+    } else if wire.stop_reason.as_deref() == Some("schema_enforcement_failed") {
+        // Even syntactically valid tool inputs and text failed the requested schema.
+        Vec::new()
     } else {
         let mut content = Vec::new();
         for block in &wire.content {
@@ -103,6 +106,8 @@ pub(crate) fn build_stream_response(
         LanguageTermination::Completed(LanguageCompletionReason::Refusal)
     ) {
         refusal_content(refusal_reason)
+    } else if parts.stop_reason == Some("schema_enforcement_failed") {
+        Vec::new()
     } else {
         parts.content
     };
@@ -207,7 +212,7 @@ fn decode_text_block(object: &Map<String, Value>) -> Result<Vec<ContentPart>, Me
     let mut parts = vec![ContentPart::Text {
         text: text.to_string(),
     }];
-    if let Some(citations) = object.get("citations") {
+    if let Some(citations) = object.get("citations").filter(|value| !value.is_null()) {
         let citations = citations
             .as_array()
             .ok_or(MessagesCodecError::ProtocolViolation {
@@ -384,11 +389,12 @@ pub(crate) fn map_stop_reason(
         "tool_use" => LanguageTermination::Completed(LanguageCompletionReason::ToolCalls),
         "max_tokens" => LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens),
         "refusal" => LanguageTermination::Completed(LanguageCompletionReason::Refusal),
-        "pause_turn" | "model_context_window_exceeded" | "compaction" => {
-            LanguageTermination::Incomplete(LanguageIncompleteReason::Other(
-                stop_reason.to_string(),
-            ))
-        }
+        "pause_turn"
+        | "model_context_window_exceeded"
+        | "compaction"
+        | "schema_enforcement_failed" => LanguageTermination::Incomplete(
+            LanguageIncompleteReason::Other(stop_reason.to_string()),
+        ),
         other => {
             LanguageTermination::Incomplete(LanguageIncompleteReason::Other(other.to_string()))
         }

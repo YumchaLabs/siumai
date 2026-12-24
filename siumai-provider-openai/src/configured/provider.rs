@@ -1433,6 +1433,7 @@ impl OpenAiOptionMerger {
         {
             reasoning.entry("experimental").or_insert(experimental);
         }
+        super::options::include_web_search_results(&mut wire, &native_tools);
         let validation_wire = wire.clone().into_iter().collect::<Map<_, _>>();
         validate_raw_wire_shape(self.mode, &validation_wire)?;
         Ok(OpenAiMergedOptions {

@@ -3,6 +3,10 @@
 //! These constants are conveniences, not an allowlist. Anthropic model IDs remain
 //! open input and unknown future IDs are passed through with protocol-baseline behavior.
 
+/// [Claude Opus 5.6](https://platform.claude.com/docs/en/models/overview) model ID, verified on 2026-12-24.
+pub const CLAUDE_OPUS_5_6: &str = "claude-opus-5-6";
+/// [Claude Sonnet 5.6](https://platform.claude.com/docs/en/models/overview) model ID, verified on 2026-12-24.
+pub const CLAUDE_SONNET_5_6: &str = "claude-sonnet-5-6";
 /// Claude Fable 5.2 model ID, verified on 2026-12-10.
 pub const CLAUDE_FABLE_5_2: &str = "claude-fable-5-2";
 /// Claude Opus 5.5 model ID, verified on 2026-12-10.
