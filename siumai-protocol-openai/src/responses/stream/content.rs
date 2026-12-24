@@ -8,7 +8,9 @@ use super::super::wire::{
     MessageItemWire, OutputContentPart, OutputItem, ReasoningItemWire, StreamEventWire,
 };
 use super::ResponsesStreamDecoder;
-use super::event::{ResponsesStreamEvent, optional_u64, required_str, required_u64};
+use super::event::{
+    ResponsesStreamEvent, optional_u64, required_delta, required_str, required_u64,
+};
 use super::items::StreamItemKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -96,11 +98,14 @@ impl ResponsesStreamDecoder {
                 "OpenAI text delta arrived after the content lane completed",
             ));
         }
-        let delta = required_str(event, "delta")?.to_string();
+        let delta = required_delta(event)?;
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
         self.text_values
             .entry(lane.clone())
             .or_default()
-            .push_str(&delta);
+            .push_str(delta);
         let mut events = Vec::new();
         let event_id = lane.event_id();
         if self.text_started.insert(lane) {
@@ -110,7 +115,7 @@ impl ResponsesStreamDecoder {
         }
         events.push(LanguageStreamEvent::TextDelta {
             id: event_id,
-            delta,
+            delta: delta.to_owned(),
         });
         Ok(events)
     }
@@ -175,16 +180,19 @@ impl ResponsesStreamDecoder {
                 "OpenAI reasoning delta arrived after the content lane completed",
             ));
         }
-        let delta = required_str(event, "delta")?.to_string();
+        let delta = required_delta(event)?;
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
         self.reasoning_values
             .entry(lane.clone())
             .or_default()
-            .push_str(&delta);
+            .push_str(delta);
         let mut events = Vec::new();
         self.start_reasoning(&lane, &mut events);
         events.push(LanguageStreamEvent::ReasoningDelta {
             id: lane.event_id(),
-            delta,
+            delta: delta.to_owned(),
         });
         Ok(events)
     }
@@ -327,10 +335,11 @@ impl ResponsesStreamDecoder {
                 "OpenAI refusal delta arrived after the content lane completed",
             ));
         }
-        self.refusals
-            .entry(lane)
-            .or_default()
-            .push_str(required_str(event, "delta")?);
+        let delta = required_delta(event)?;
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.refusals.entry(lane).or_default().push_str(delta);
         Ok(Vec::new())
     }
 

@@ -39,6 +39,7 @@ pub fn decode_response(
         ));
     }
     let choice = wire.choices.into_iter().next().expect("length was checked");
+    reject_legacy_function_call(&choice.message.extra)?;
     let model = parse_model(wire.model.as_deref(), requested_model)?;
     let termination = choice
         .finish_reason
@@ -88,6 +89,38 @@ pub(crate) fn build_response(
     Ok(response)
 }
 
+pub(super) fn reject_legacy_function_call(extra: &BTreeMap<String, Value>) -> Result<(), Error> {
+    if extra
+        .get("function_call")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "legacy Chat Completions function_call is not supported; use tool_calls",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn reasoning_text<'a>(
+    extra: &'a BTreeMap<String, Value>,
+    dialect: &ChatCompletionsDialect,
+) -> Result<Option<&'a str>, Error> {
+    for field in dialect.reasoning_output_fields() {
+        match extra.get(field.as_str()) {
+            Some(Value::String(text)) if !text.is_empty() => return Ok(Some(text)),
+            None | Some(Value::Null | Value::String(_)) => continue,
+            _ if dialect.strict_reasoning_output() => {
+                return Err(protocol_error(
+                    "Chat Completions reasoning field was not a string",
+                ));
+            }
+            _ => continue,
+        }
+    }
+    Ok(None)
+}
+
 fn decode_message(
     scope: &ProviderScope,
     model: &ModelId,
@@ -96,6 +129,11 @@ fn decode_message(
     termination: &LanguageTermination,
 ) -> Result<Vec<ContentPart>, Error> {
     let mut content = Vec::new();
+    if let Some(text) = reasoning_text(&message.extra, dialect)? {
+        content.push(ContentPart::Reasoning {
+            text: text.to_owned(),
+        });
+    }
     if let Some(value) = message.content {
         decode_content(scope, model, value, &mut content)?;
     }
@@ -104,17 +142,6 @@ fn decode_message(
         decode_citations(annotations, &mut citations)?;
         validate_citation_bounds(&citations, || text_length(&content))?;
         content.extend(citations.into_iter().map(ContentPart::Citation));
-    }
-    if let Some(field) = dialect.reasoning_output_field()
-        && let Some(value) = message.extra.get(field)
-        && !value.is_null()
-    {
-        let text = value
-            .as_str()
-            .ok_or_else(|| protocol_error("Chat Completions reasoning field was not a string"))?;
-        content.push(ContentPart::Reasoning {
-            text: text.to_string(),
-        });
     }
     if let Some(field) = dialect.reasoning_details_field()
         && let Some(value) = message.extra.get(field)

@@ -424,7 +424,7 @@ pub struct MessageItemWire {
     #[serde(default)]
     pub status: Option<ItemStatus>,
     pub role: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub content: Vec<OutputContentPart>,
     #[serde(default)]
     pub phase: Option<String>,
@@ -506,7 +506,7 @@ pub struct OutputTextWire {
     #[serde(rename = "type")]
     pub kind: String,
     pub text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub annotations: Vec<AnnotationWire>,
     #[serde(default)]
     pub logprobs: Option<Value>,
@@ -582,9 +582,9 @@ pub struct ReasoningItemWire {
     pub kind: String,
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub summary: Vec<ReasoningTextWire>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub content: Vec<ReasoningTextWire>,
     #[serde(default)]
     pub encrypted_content: Option<String>,

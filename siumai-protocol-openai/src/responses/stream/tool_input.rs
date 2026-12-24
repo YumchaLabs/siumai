@@ -6,7 +6,7 @@ use siumai_core::{
 use super::super::response::protocol_error;
 use super::super::wire::{CustomToolCallItemWire, FunctionCallItemWire, StreamEventWire};
 use super::ResponsesStreamDecoder;
-use super::event::required_str;
+use super::event::{required_delta, required_str};
 use super::items::StreamItemKind;
 
 #[derive(Debug, Default)]
@@ -33,7 +33,6 @@ impl ResponsesStreamDecoder {
                 StreamItemKind::FunctionCall
             },
         )?;
-        let delta = required_str(event, "delta")?.to_string();
         let assembly = self
             .tool_inputs
             .get_mut(item_id)
@@ -48,13 +47,17 @@ impl ResponsesStreamDecoder {
                 "OpenAI tool-input delta arrived after completion",
             ));
         }
-        append_tool_input(&mut assembly.input, &delta)?;
+        let delta = required_delta(event)?;
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
+        append_tool_input(&mut assembly.input, delta)?;
         if custom {
             return Ok(Vec::new());
         }
         Ok(vec![LanguageStreamEvent::ToolInputDelta {
             id: assembly.call_id.clone(),
-            delta,
+            delta: delta.to_owned(),
         }])
     }
 

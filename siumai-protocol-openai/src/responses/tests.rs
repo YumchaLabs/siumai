@@ -1703,6 +1703,105 @@ fn completed_function_input_is_bounded_without_deltas() {
 }
 
 #[test]
+fn empty_deltas_are_noops_only_for_active_items() {
+    let message = json!({"type":"message", "id":"i", "role":"assistant", "content":null});
+    let reasoning = json!({"type":"reasoning", "id":"i", "summary":null, "content":null});
+    for (kind, item) in [
+        ("response.output_text.delta", message.clone()),
+        ("response.refusal.delta", message),
+        ("response.reasoning_text.delta", reasoning.clone()),
+        ("response.reasoning_summary_text.delta", reasoning),
+        (
+            "response.function_call_arguments.delta",
+            json!({"type":"function_call","id":"i","name":"lookup","call_id":"c","arguments":""}),
+        ),
+        (
+            "response.custom_tool_call_input.delta",
+            json!({"type":"custom_tool_call","id":"i","name":"lookup","call_id":"c","input":""}),
+        ),
+    ] {
+        let mut decoder = ResponsesStreamDecoder::new(scope(), model());
+        decoder.decode(&json!({"type":"response.created","sequence_number":0,"response":progress_response("in_progress")}).to_string()).unwrap();
+        decoder.decode(&json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":item}).to_string()).unwrap();
+        let mut delta =
+            json!({"type":kind,"sequence_number":2,"output_index":0,"item_id":"i","delta":""});
+        assert!(
+            decoder.decode(&delta.to_string()).unwrap().is_empty(),
+            "{kind}"
+        );
+        delta["sequence_number"] = json!(3);
+        delta["item_id"] = json!("unknown");
+        assert_eq!(
+            decoder.decode(&delta.to_string()).unwrap_err().kind(),
+            ErrorKind::Protocol
+        );
+    }
+}
+
+#[test]
+fn text_deltas_still_require_a_string_and_an_open_lane() {
+    for invalid in [None, Some(Value::Null), Some(json!(42))] {
+        let mut decoder = partial_message_decoder("hello");
+        let mut event = json!({"type":"response.output_text.delta","item_id":"msg_partial","sequence_number":3,"output_index":0});
+        if let Some(value) = invalid {
+            event["delta"] = value;
+        }
+        assert_eq!(
+            decoder.decode(&event.to_string()).unwrap_err().kind(),
+            ErrorKind::Protocol
+        );
+    }
+    let mut decoder = partial_message_decoder("hello");
+    decoder.decode(&json!({"type":"response.output_text.done","item_id":"msg_partial","sequence_number":3,"output_index":0,"text":"hello"}).to_string()).unwrap();
+    let closed = json!({"type":"response.output_text.delta","item_id":"msg_partial","sequence_number":4,"output_index":0,"delta":""});
+    assert_eq!(
+        decoder.decode(&closed.to_string()).unwrap_err().kind(),
+        ErrorKind::Protocol
+    );
+}
+
+#[test]
+fn completed_usage_retains_progress_counts_and_unknown_dimensions() {
+    for usage in [Value::Null, json!({"output_tokens":5})] {
+        let mut decoder = ResponsesStreamDecoder::new(scope(), model());
+        let mut response = progress_response("in_progress");
+        response["usage"] = json!({"input_tokens":10,"input_tokens_details":{"cached_tokens":3},"output_tokens_details":{"reasoning_tokens":2}});
+        decoder
+            .decode(
+                &json!({"type":"response.in_progress","sequence_number":0,"response":response})
+                    .to_string(),
+            )
+            .unwrap();
+        response["status"] = json!("completed");
+        response["usage"] = usage.clone();
+        response["output"] = json!([{"type":"message","role":"assistant","id":"msg","status":"completed","content":[{"type":"output_text","text":"answer","annotations":null}]}]);
+        let events = decoder
+            .decode(
+                &json!({"type":"response.completed","sequence_number":1,"response":response})
+                    .to_string(),
+            )
+            .unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            events.last()
+        else {
+            panic!("expected completion")
+        };
+        let counts = response.usage();
+        assert_eq!(counts.input_tokens, UsageValue::Known(10));
+        assert_eq!(counts.cache_read_tokens, UsageValue::Known(3));
+        assert_eq!(counts.reasoning_tokens, UsageValue::Known(2));
+        assert_eq!(counts.total_tokens, UsageValue::Unknown);
+        if usage.is_null() {
+            assert_eq!(counts.output_tokens, UsageValue::Unknown);
+        } else {
+            assert_eq!(counts.output_tokens, UsageValue::Known(5));
+            assert_eq!(counts.text_output_tokens(), UsageValue::Known(3));
+            assert!(events.iter().any(|event| matches!(event, LanguageStreamEvent::Usage(update) if update.usage() == counts)));
+        }
+    }
+}
+
+#[test]
 fn usage_only_terminal_still_emits_started_usage_and_one_terminal() {
     let mut decoder = ResponsesStreamDecoder::new(scope(), model());
     assert!(decoder.replay_status().is_pending());
