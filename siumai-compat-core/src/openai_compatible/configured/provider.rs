@@ -10,9 +10,12 @@ use siumai_core::{
     ProviderScope, RemoteModelCatalog,
 };
 use siumai_protocol_openai::chat_completions::{
-    CHAT_COMPLETIONS_TARGET, is_protected_option_field as is_chat_protected_field,
+    CHAT_COMPLETIONS_TARGET, ChatCompletionsDialect,
+    is_protected_option_field as is_chat_protected_field,
 };
-use siumai_protocol_openai::responses::is_protected_option_field as is_responses_protected_field;
+use siumai_protocol_openai::responses::{
+    ResponsesWireDialect, is_protected_option_field as is_responses_protected_field,
+};
 use siumai_transport::experimental::provider_author::ProviderTransportSourceError;
 use siumai_transport::{
     AuthApplier, EndpointConfig, EndpointError, ProviderHttpTransportSettings, ProviderTransport,
@@ -318,6 +321,18 @@ impl OpenAiCompatibleProviderBuilder {
         self.transport_source = TransportSource::Credential(credential);
         self.http_transport_settings
             .get_or_insert_with(ProviderHttpTransportSettings::default);
+        self
+    }
+
+    /// Override the dialect for an enabled Chat Completions mode.
+    pub fn with_chat_dialect(mut self, dialect: ChatCompletionsDialect) -> Self {
+        self.profile = self.profile.with_chat_dialect(dialect);
+        self
+    }
+
+    /// Override the wire dialect for an enabled Responses mode.
+    pub fn with_responses_wire_dialect(mut self, wire_dialect: ResponsesWireDialect) -> Self {
+        self.profile = self.profile.with_responses_wire_dialect(wire_dialect);
         self
     }
 

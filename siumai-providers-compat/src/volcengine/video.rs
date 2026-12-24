@@ -629,6 +629,23 @@ pub struct ArkVideoTask {
     pub extra: BTreeMap<String, Value>,
 }
 
+impl ArkVideoTask {
+    /// Resolution reported by Ark for this task.
+    pub fn resolution(&self) -> Option<&str> {
+        self.extra.get("resolution")?.as_str()
+    }
+
+    /// Aspect ratio reported by Ark for this task.
+    pub fn ratio(&self) -> Option<&str> {
+        self.extra.get("ratio")?.as_str()
+    }
+
+    /// Duration in whole seconds, when represented by an unsigned 32-bit integer.
+    pub fn duration(&self) -> Option<u32> {
+        self.extra.get("duration")?.as_u64()?.try_into().ok()
+    }
+}
+
 impl fmt::Debug for ArkVideoTask {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -1067,6 +1084,27 @@ fn invalid(message: &'static str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_metadata_preserves_wire_types_and_checks_duration_range() {
+        use serde_json::json;
+        let mut task: ArkVideoTask = serde_json::from_value(json!({
+            "id": "task-1", "status": "succeeded", "resolution": "720p", "ratio": "16:9", "duration": 5
+        })).unwrap();
+        assert_eq!(task.resolution(), Some("720p"));
+        assert_eq!(task.ratio(), Some("16:9"));
+        assert_eq!(task.duration(), Some(5));
+        for invalid in [
+            json!(-1),
+            json!(5.0),
+            json!(4294967296_u64),
+            json!("5"),
+            Value::Null,
+        ] {
+            task.extra.insert("duration".into(), invalid);
+            assert_eq!(task.duration(), None);
+        }
+    }
 
     #[test]
     fn create_request_debug_redacts_text_and_media_sources() {

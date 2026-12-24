@@ -11,6 +11,11 @@ use rand::{TryRng, rngs::SysRng};
 use siumai_core::{ProviderId, ReplayDomain, ReplayDomainId};
 use siumai_transport::EndpointConfig;
 
+pub use siumai_protocol_openai::chat_completions::{
+    ChatCompletionsAudioInput, ChatCompletionsDialect, ChatCompletionsStreamEndPolicy,
+    DialectError, MaxOutputTokensField, WireFieldName,
+};
+
 pub use configured::{
     BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
     OpenAiCompatibleApiMode, OpenAiCompatibleConfigError, OpenAiCompatibleCredential,

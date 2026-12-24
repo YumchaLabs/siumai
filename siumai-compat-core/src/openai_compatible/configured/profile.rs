@@ -250,7 +250,7 @@ impl OpenAiCompatibleProfile {
             OpenAiCompatibleApiMode::ChatCompletions => Self::from_parts(
                 profile,
                 endpoint,
-                Some((support_scope, ChatCompletionsDialect::generic())),
+                Some((support_scope, ChatCompletionsDialect::openai_compatible())),
                 None,
             ),
             OpenAiCompatibleApiMode::Responses => {
@@ -411,6 +411,16 @@ impl OpenAiCompatibleProfile {
     ) -> Self {
         if let Some(responses) = &mut self.responses {
             responses.codec_policy = codec_policy;
+        }
+        self
+    }
+
+    /// Replace the Chat Completions dialect when this profile supports that mode.
+    /// Custom endpoints default to [`ChatCompletionsDialect::openai_compatible`].
+    /// Use [`ChatCompletionsDialect::generic`] to disable reasoning aliases and replay.
+    pub fn with_chat_dialect(mut self, dialect: ChatCompletionsDialect) -> Self {
+        if let Some(chat) = &mut self.chat {
+            chat.dialect = dialect;
         }
         self
     }

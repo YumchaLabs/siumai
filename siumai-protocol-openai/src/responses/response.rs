@@ -144,9 +144,12 @@ pub(crate) fn decode_response_wire_with_replay(
     }
 
     let portable = match &native.status {
-        ResponseStatus::Completed | ResponseStatus::Incomplete => {
-            project_terminal_response(&native, scope, include_native_replay)?
-        }
+        ResponseStatus::Completed | ResponseStatus::Incomplete => project_terminal_response(
+            &native,
+            scope,
+            include_native_replay,
+            native.usage.as_ref().map(decode_usage).unwrap_or_default(),
+        )?,
         ResponseStatus::Failed => Err(failed_call_error(
             &native,
             scope,
@@ -193,6 +196,7 @@ pub(super) fn project_terminal_response(
     native: &ResponseWire,
     scope: &ProviderScope,
     include_native_replay: bool,
+    usage: Usage,
 ) -> Result<Result<LanguageResponse, Error>, Error> {
     let video_replay = validate_video_history(&native.output).and_then(|()| {
         native
@@ -207,7 +211,7 @@ pub(super) fn project_terminal_response(
         )
         .with_source(source)));
     }
-    match project_response(native, scope, include_native_replay) {
+    match project_response(native, scope, include_native_replay, usage) {
         Err(error) if !native_projection_limited(native, &error) => Err(error),
         outcome => Ok(outcome),
     }
@@ -217,6 +221,7 @@ fn project_response(
     native: &ResponseWire,
     scope: &ProviderScope,
     include_native_replay: bool,
+    usage: Usage,
 ) -> Result<LanguageResponse, Error> {
     let response_model = ModelId::new(native.model.clone()).map_err(|source| {
         Error::new(
@@ -252,36 +257,33 @@ fn project_response(
         response_metadata(native),
     );
 
-    LanguageResponse::new(
-        termination,
-        content,
-        native.usage.as_ref().map(decode_usage).unwrap_or_default(),
-    )
-    .map(|response| {
-        response
-            .with_id(native.id.clone())
-            .with_model(response_model)
-            .with_warnings(warnings)
-            .with_provider_metadata(provider)
-    })
-    .map_err(|source| {
-        if matches!(source, LanguageResponseError::OpaqueProviderItems(_))
-            && native.output.iter().any(|item| {
-                matches!(item, OutputItem::Video(_)) || super::replay::is_timing_kind(item.kind())
-            })
-        {
-            return Error::new(
-                ErrorKind::ResponseLimit,
-                "OpenAI output exceeded the portable replay budget; use native Responses",
+    LanguageResponse::new(termination, content, usage)
+        .map(|response| {
+            response
+                .with_id(native.id.clone())
+                .with_model(response_model)
+                .with_warnings(warnings)
+                .with_provider_metadata(provider)
+        })
+        .map_err(|source| {
+            if matches!(source, LanguageResponseError::OpaqueProviderItems(_))
+                && native.output.iter().any(|item| {
+                    matches!(item, OutputItem::Video(_))
+                        || super::replay::is_timing_kind(item.kind())
+                })
+            {
+                return Error::new(
+                    ErrorKind::ResponseLimit,
+                    "OpenAI output exceeded the portable replay budget; use native Responses",
+                )
+                .with_source(source);
+            }
+            Error::new(
+                ErrorKind::Protocol,
+                "OpenAI Responses resource produced an invalid canonical response",
             )
-            .with_source(source);
-        }
-        Error::new(
-            ErrorKind::Protocol,
-            "OpenAI Responses resource produced an invalid canonical response",
-        )
-        .with_source(source)
-    })
+            .with_source(source)
+        })
 }
 
 fn project_item(

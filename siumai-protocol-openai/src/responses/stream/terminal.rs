@@ -76,9 +76,10 @@ impl ResponsesStreamDecoder {
         events.extend(completion_events);
         self.replay_status.settle_with_terminal_resource();
         if let Some(usage) = &projected.usage {
-            let usage = decode_usage(usage);
-            self.observe_usage(&usage);
-            events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(usage)));
+            self.observe_usage(&decode_usage(usage));
+            events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                self.observed_usage.clone(),
+            )));
         }
         let terminal = match &projected.status {
             ResponseStatus::Completed | ResponseStatus::Incomplete => {
@@ -86,6 +87,7 @@ impl ResponsesStreamDecoder {
                     &projected,
                     &self.scope,
                     self.replay_status.is_available(),
+                    self.observed_usage.clone(),
                 )? {
                     Ok(response) => {
                         events.extend(response.content().iter().filter_map(|part| match part {

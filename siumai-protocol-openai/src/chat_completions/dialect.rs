@@ -94,6 +94,12 @@ impl WireFieldName {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReasoningOutput {
+    Strict(WireFieldName),
+    Fallback(Vec<WireFieldName>),
+}
+
 /// Closed compatibility knobs for one verified or generic profile.
 ///
 /// This value cannot change endpoints, authentication, protected request
@@ -105,7 +111,7 @@ pub struct ChatCompletionsDialect {
     video_input: bool,
     audio_input: ChatCompletionsAudioInput,
     reasoning_input_field: Option<WireFieldName>,
-    reasoning_output_field: Option<WireFieldName>,
+    reasoning_output_field: Option<ReasoningOutput>,
     reasoning_details_field: Option<WireFieldName>,
     cache_read_tokens_field: Option<WireFieldName>,
     cache_write_tokens_field: Option<WireFieldName>,
@@ -141,6 +147,15 @@ impl ChatCompletionsDialect {
         Self::default()
     }
 
+    /// Read common reasoning aliases and replay assistant reasoning as `reasoning_content`.
+    /// All other settings follow [`Self::generic`].
+    pub fn openai_compatible() -> Self {
+        let primary = WireFieldName("reasoning_content".into());
+        Self::generic()
+            .with_reasoning_input_field(primary.clone())
+            .with_reasoning_output_fields([primary, WireFieldName("reasoning".into())])
+    }
+
     pub fn with_developer_role(mut self, supported: bool) -> Self {
         self.developer_role = supported;
         self
@@ -163,8 +178,37 @@ impl ChatCompletionsDialect {
         self
     }
 
+    /// Disable assistant reasoning replay.
+    pub fn without_reasoning_input_field(mut self) -> Self {
+        self.reasoning_input_field = None;
+        self
+    }
+
+    /// Read one strict field. A non-null value must be a string.
     pub fn with_reasoning_output_field(mut self, field: WireFieldName) -> Self {
-        self.reasoning_output_field = Some(field);
+        self.reasoning_output_field = Some(ReasoningOutput::Strict(field));
+        self
+    }
+
+    /// Read the first non-empty string in declaration order, skipping other JSON types.
+    pub fn with_reasoning_output_fields(
+        mut self,
+        fields: impl IntoIterator<Item = WireFieldName>,
+    ) -> Self {
+        let mut ordered = Vec::new();
+        for field in fields {
+            if !ordered.contains(&field) {
+                ordered.push(field);
+            }
+        }
+        self.reasoning_output_field =
+            (!ordered.is_empty()).then_some(ReasoningOutput::Fallback(ordered));
+        self
+    }
+
+    /// Disable reasoning text extraction from responses and stream deltas.
+    pub fn without_reasoning_output_fields(mut self) -> Self {
+        self.reasoning_output_field = None;
         self
     }
 
@@ -249,9 +293,25 @@ impl ChatCompletionsDialect {
     }
 
     pub fn reasoning_output_field(&self) -> Option<&str> {
-        self.reasoning_output_field
-            .as_ref()
+        self.reasoning_output_fields()
+            .first()
             .map(WireFieldName::as_str)
+    }
+
+    /// Configured reasoning text fields in lookup order.
+    pub fn reasoning_output_fields(&self) -> &[WireFieldName] {
+        match &self.reasoning_output_field {
+            None => &[],
+            Some(ReasoningOutput::Strict(field)) => std::slice::from_ref(field),
+            Some(ReasoningOutput::Fallback(fields)) => fields,
+        }
+    }
+
+    pub(super) fn strict_reasoning_output(&self) -> bool {
+        matches!(
+            self.reasoning_output_field,
+            Some(ReasoningOutput::Strict(_))
+        )
     }
 
     /// Return the configured structured reasoning-details wire field.
@@ -295,13 +355,17 @@ impl ChatCompletionsDialect {
     }
 
     pub(crate) fn validate_reasoning_configuration(&self) -> Result<(), DialectError> {
-        let Some(field) = self.reasoning_details_field() else {
-            return Ok(());
-        };
-        if self.reasoning_input_field() == Some(field)
-            || self.reasoning_output_field() == Some(field)
+        for field in self
+            .reasoning_input_field
+            .iter()
+            .chain(self.reasoning_output_fields())
         {
-            return Err(DialectError::ConflictingReasoningField);
+            if RESERVED_ASSISTANT_FIELDS.contains(&field.as_str()) {
+                return Err(DialectError::ReservedAssistantFieldName);
+            }
+            if self.reasoning_details_field.as_ref() == Some(field) {
+                return Err(DialectError::ConflictingReasoningDetailsField);
+            }
         }
         Ok(())
     }
@@ -316,4 +380,71 @@ pub enum DialectError {
     ReservedAssistantFieldName,
     #[error("structured reasoning details must use a field distinct from reasoning text")]
     ConflictingReasoningField,
+}
+
+impl DialectError {
+    /// Alias preserving the original conflict variant for existing pattern matches.
+    #[allow(non_upper_case_globals)]
+    pub const ConflictingReasoningDetailsField: Self = Self::ConflictingReasoningField;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compatible_defaults_are_ordered_and_can_be_reset() {
+        let dialect = ChatCompletionsDialect::openai_compatible();
+        let primary = WireFieldName::new("reasoning_content").unwrap();
+        let alias = WireFieldName::new("reasoning").unwrap();
+        assert_eq!(dialect.reasoning_output_field(), Some(primary.as_str()));
+        assert_eq!(dialect.reasoning_input_field(), Some(primary.as_str()));
+        assert_eq!(
+            dialect.reasoning_output_fields(),
+            &[primary.clone(), alias.clone()]
+        );
+        assert_eq!(
+            dialect
+                .clone()
+                .with_reasoning_output_fields([primary.clone(), alias, primary]),
+            dialect
+        );
+        assert_eq!(
+            dialect
+                .without_reasoning_input_field()
+                .without_reasoning_output_fields(),
+            ChatCompletionsDialect::generic()
+        );
+    }
+
+    #[test]
+    fn reasoning_fields_cannot_overwrite_assistant_or_replay_fields() {
+        for name in RESERVED_ASSISTANT_FIELDS {
+            let field = WireFieldName::new(*name).unwrap();
+            let dialect = ChatCompletionsDialect::generic();
+            for invalid in [
+                dialect.clone().with_reasoning_input_field(field.clone()),
+                dialect.clone().with_reasoning_output_field(field.clone()),
+                dialect.with_reasoning_output_fields([WireFieldName::new("first").unwrap(), field]),
+            ] {
+                assert_eq!(
+                    invalid.validate_reasoning_configuration(),
+                    Err(DialectError::ReservedAssistantFieldName)
+                );
+            }
+        }
+        let details = WireFieldName::new("details").unwrap();
+        let dialect = ChatCompletionsDialect::generic()
+            .with_replayable_reasoning_details_field(details.clone())
+            .unwrap();
+        for invalid in [
+            dialect.clone().with_reasoning_input_field(details.clone()),
+            dialect.with_reasoning_output_fields([WireFieldName::new("first").unwrap(), details]),
+        ] {
+            assert_eq!(
+                invalid.validate_reasoning_configuration(),
+                Err(DialectError::ConflictingReasoningDetailsField)
+            );
+        }
+    }
 }

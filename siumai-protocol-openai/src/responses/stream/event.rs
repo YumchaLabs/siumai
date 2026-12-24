@@ -373,6 +373,13 @@ impl DecodedResponsesStreamFrame {
     }
 }
 
+pub(super) fn required_delta(event: &StreamEventWire) -> Result<&str, Error> {
+    event
+        .field("delta")
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_error("OpenAI Responses stream event omitted a string delta"))
+}
+
 pub(super) fn required_str<'a>(event: &'a StreamEventWire, field: &str) -> Result<&'a str, Error> {
     event
         .field(field)

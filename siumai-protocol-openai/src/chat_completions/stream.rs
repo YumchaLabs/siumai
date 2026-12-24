@@ -15,8 +15,8 @@ use super::reasoning::ReasoningDetailsSnapshot;
 use super::response::{
     build_response, decode_citations, decode_finish_reason, decode_usage, has_audio_output,
     merge_response_metadata, merge_usage, parse_model, parse_tool_arguments,
-    preserve_audio_usage_scope, protocol_error, selected_response_metadata,
-    validate_citation_bounds, with_refusal_termination,
+    preserve_audio_usage_scope, protocol_error, reasoning_text, reject_legacy_function_call,
+    selected_response_metadata, validate_citation_bounds, with_refusal_termination,
 };
 use super::wire::{ChatStreamChunkWire, ToolCallDeltaWire};
 use super::{ChatCompletionsDialect, ChatCompletionsStreamEndPolicy};
@@ -209,7 +209,22 @@ impl ChatCompletionsStreamDecoder {
             return Ok(events);
         };
 
-        if let Some(delta) = choice.delta.content {
+        reject_legacy_function_call(&choice.delta.extra)?;
+        if let Some(delta) = reasoning_text(&choice.delta.extra, &self.dialect)? {
+            if !self.reasoning_started {
+                self.reasoning_started = true;
+                self.order.push(ContentOrder::Reasoning);
+                events.push(LanguageStreamEvent::ReasoningStart {
+                    id: "reasoning-0".to_string(),
+                });
+            }
+            self.reasoning.push_str(delta);
+            events.push(LanguageStreamEvent::ReasoningDelta {
+                id: "reasoning-0".to_string(),
+                delta: delta.to_string(),
+            });
+        }
+        if let Some(delta) = choice.delta.content.filter(|text| !text.is_empty()) {
             if !self.text_started {
                 self.text_started = true;
                 self.order.push(ContentOrder::Text);
@@ -225,26 +240,6 @@ impl ChatCompletionsStreamDecoder {
         }
         if let Some(annotations) = choice.delta.extra.get("annotations") {
             decode_citations(annotations, &mut self.citations)?;
-        }
-        if let Some(field) = self.dialect.reasoning_output_field()
-            && let Some(value) = choice.delta.extra.get(field)
-            && !value.is_null()
-        {
-            let delta = value.as_str().ok_or_else(|| {
-                protocol_error("Chat Completions reasoning delta was not a string")
-            })?;
-            if !self.reasoning_started {
-                self.reasoning_started = true;
-                self.order.push(ContentOrder::Reasoning);
-                events.push(LanguageStreamEvent::ReasoningStart {
-                    id: "reasoning-0".to_string(),
-                });
-            }
-            self.reasoning.push_str(delta);
-            events.push(LanguageStreamEvent::ReasoningDelta {
-                id: "reasoning-0".to_string(),
-                delta: delta.to_string(),
-            });
         }
         if let Some(field) = self.dialect.reasoning_details_field()
             && let Some(value) = choice.delta.extra.get(field)
@@ -675,9 +670,9 @@ mod tests {
                 r#"{"choices":[{"index":0,"delta":{"content":"","tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":0,"completion_tokens":4,"total_tokens":4}}"#,
             )
             .unwrap();
-        assert!(second.iter().any(|event| matches!(
+        assert!(!second.iter().any(|event| matches!(
             event,
-            LanguageStreamEvent::TextDelta { delta, .. } if delta.is_empty()
+            LanguageStreamEvent::TextStart { .. } | LanguageStreamEvent::TextDelta { .. }
         )));
         assert!(second.iter().any(|event| matches!(
             event,
@@ -698,7 +693,10 @@ mod tests {
         else {
             panic!("expected completed terminal")
         };
-        assert_eq!(response.content().len(), 3);
+        assert!(matches!(
+            response.content(),
+            [ContentPart::Reasoning { .. }, ContentPart::ToolCall(_)]
+        ));
         assert_eq!(response.usage().input_tokens, UsageValue::Known(0));
         assert!(decoder.decode("[DONE]").is_err());
         assert!(decoder.finish().unwrap().is_empty());

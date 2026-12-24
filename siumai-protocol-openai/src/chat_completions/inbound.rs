@@ -97,6 +97,7 @@ struct MessageWire {
     tool_calls: Option<Vec<super::wire::ToolCallWire>>,
     refusal: Option<String>,
     reasoning_content: Option<String>,
+    reasoning: Option<String>,
     function_call: Option<Value>,
     audio: Option<Value>,
 }
@@ -219,7 +220,10 @@ fn decode_message(wire: MessageWire, history: &mut ToolHistory) -> Result<Messag
         ));
     }
     if role != MessageRole::Assistant
-        && (wire.tool_calls.is_some() || wire.refusal.is_some() || wire.reasoning_content.is_some())
+        && (wire.tool_calls.is_some()
+            || wire.refusal.is_some()
+            || wire.reasoning_content.is_some()
+            || wire.reasoning.is_some())
     {
         return Err(invalid(
             "Chat Completions assistant fields appeared on another message role",
@@ -244,20 +248,26 @@ fn decode_message(wire: MessageWire, history: &mut ToolHistory) -> Result<Messag
             "Chat Completions tool result ID appeared on another message role",
         ));
     }
-    let mut parts = match wire.content {
-        Some(TextOrArray::Text(text)) => vec![MessagePart::text(text)],
-        Some(TextOrArray::Array(parts)) => parts
-            .iter()
-            .map(|part| decode_part(role, part))
-            .collect::<Result<_, _>>()?,
-        None if role == MessageRole::Assistant => Vec::new(),
+    let mut parts = Vec::new();
+    if let Some(text) = wire
+        .reasoning_content
+        .filter(|text| !text.is_empty())
+        .or_else(|| wire.reasoning.filter(|text| !text.is_empty()))
+    {
+        parts.push(MessagePart::new(ContentPart::Reasoning { text }));
+    }
+    match wire.content {
+        Some(TextOrArray::Text(text)) => parts.push(MessagePart::text(text)),
+        Some(TextOrArray::Array(content)) => {
+            for part in &content {
+                parts.push(decode_part(role, part)?);
+            }
+        }
+        None if role == MessageRole::Assistant => {}
         None => return Err(invalid("Chat Completions message omitted its content")),
-    };
+    }
     if let Some(reason) = wire.refusal {
         parts.push(refusal_part(role, reason)?);
-    }
-    if let Some(text) = wire.reasoning_content {
-        parts.push(MessagePart::new(ContentPart::Reasoning { text }));
     }
     for call in wire.tool_calls.unwrap_or_default() {
         if call.kind != "function" {

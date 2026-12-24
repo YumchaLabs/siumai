@@ -390,6 +390,7 @@ impl ResponsesStreamDecoder {
 
     fn observe_usage(&mut self, usage: &Usage) {
         merge_usage(&mut self.observed_usage, usage, UsageUpdateKind::Snapshot);
+        self.observed_usage.provider.extend(usage.provider.clone());
         record_token_breakdown(&mut self.observed_usage);
     }
 
