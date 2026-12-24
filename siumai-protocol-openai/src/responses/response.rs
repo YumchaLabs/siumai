@@ -535,23 +535,12 @@ pub(crate) fn decode_usage(wire: &ResponseUsageWire) -> Usage {
             usage = usage.with_provider_value("orchestration_output_tokens", value);
         }
     }
-    let orchestration_breakdown = wire
-        .input_tokens_details
-        .as_ref()
-        .and_then(|details| details.orchestration_input_tokens)
-        .zip(
-            wire.output_tokens_details
-                .as_ref()
-                .and_then(|details| details.orchestration_output_tokens),
-        );
-    let orchestration_total = match orchestration_breakdown {
-        Some((input, output)) => input.checked_add(output),
-        None => wire
-            .extra
-            .get("orchestration_tokens")
-            .and_then(Value::as_u64),
-    };
-    usage = usage.with_orchestration_tokens(orchestration_total);
+    usage.orchestration_tokens = wire
+        .extra
+        .get("orchestration_tokens")
+        .and_then(Value::as_u64)
+        .into();
+    reconcile_orchestration_tokens(&mut usage);
     crate::usage::record_token_breakdown(&mut usage);
     usage
 }
@@ -570,6 +559,32 @@ pub(super) fn merge_usage(current: &mut Usage, incoming: &Usage, kind: UsageUpda
         &mut current.orchestration_tokens,
         incoming.orchestration_tokens,
     );
+    for field in [
+        "orchestration_input_tokens",
+        "orchestration_input_cached_tokens",
+        "orchestration_output_tokens",
+    ] {
+        if let Some(count) = incoming.provider.get(field).and_then(Value::as_u64) {
+            current.provider.insert(field.into(), Value::from(count));
+        }
+    }
+    reconcile_orchestration_tokens(current);
+}
+
+// A complete breakdown supersedes a standalone total, including on overflow.
+fn reconcile_orchestration_tokens(current: &mut Usage) {
+    if let (Some(input), Some(output)) = (
+        current
+            .provider
+            .get("orchestration_input_tokens")
+            .and_then(Value::as_u64),
+        current
+            .provider
+            .get("orchestration_output_tokens")
+            .and_then(Value::as_u64),
+    ) {
+        current.orchestration_tokens = input.checked_add(output).into();
+    }
 }
 
 fn response_metadata(native: &ResponseWire) -> Value {

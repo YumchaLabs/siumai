@@ -293,13 +293,11 @@ impl MessagesStreamDecoder {
                     reason: "stream changed its stop reason",
                 });
             }
-            if matches!(
-                stop_reason.as_str(),
-                "refusal" | "schema_enforcement_failed"
-            ) {
+            if stop_reason == "refusal" {
                 self.completed_blocks.clear();
             }
             self.stop_reason = Some(stop_reason);
+            self.discard_invalid_draft();
         }
         if let Some(stop_sequence) = delta.stop_sequence {
             self.stop_sequence = Some(stop_sequence);
@@ -329,11 +327,27 @@ impl MessagesStreamDecoder {
         Ok(events)
     }
 
+    fn discard_invalid_draft(&mut self) {
+        if self.stop_reason.as_deref() == Some("schema_enforcement_failed") {
+            // Only validated thinking blocks carry replay state independent of the draft.
+            self.completed_blocks.retain(|_, parts| {
+                parts.iter().any(|part| match part {
+                    ContentPart::ProviderOpaque(item) => {
+                        super::response::is_thinking_block(item.data())
+                    }
+                    _ => false,
+                })
+            });
+        }
+    }
+
     fn message_stop(&mut self) -> Result<Vec<LanguageStreamEvent>, MessagesCodecError> {
         self.ensure_started()?;
         let mut events = Vec::new();
+        self.discard_invalid_draft();
         if self.stop_reason.as_deref() == Some("schema_enforcement_failed") {
-            self.active_blocks.clear();
+            self.active_blocks
+                .retain(|_, block| !matches!(block, ActiveBlock::ToolUse { .. }));
             self.truncated_tool_input = false;
         }
         if !self.active_blocks.is_empty() {

@@ -589,7 +589,10 @@ impl MessagesSseEncoder {
         batch: &mut FrameBatch,
     ) -> Result<(), Error> {
         let blocks = &projection.blocks;
-        let discard_pending = matches!(projection.stop_reason, "refusal" | "max_tokens");
+        let discard_pending = matches!(
+            projection.stop_reason,
+            "refusal" | "max_tokens" | "schema_enforcement_failed"
+        );
         let allow_omitted_text = matches!(projection.stop_reason, "end_turn" | "stop_sequence");
         let mut retained = Vec::with_capacity(self.blocks.len());
         let mut bytes = self.content_bytes;
@@ -841,6 +844,11 @@ impl<'a> ResponseContent<'a> {
                 "model_context_window_exceeded"
             }
             LanguageTermination::Incomplete(LanguageIncompleteReason::Other(reason))
+                if reason == "schema_enforcement_failed" =>
+            {
+                "schema_enforcement_failed"
+            }
+            LanguageTermination::Incomplete(LanguageIncompleteReason::Other(reason))
                 if reason == "pause_turn" =>
             {
                 "pause_turn"
@@ -858,7 +866,9 @@ impl<'a> ResponseContent<'a> {
         for part in parts {
             let block = match part {
                 ContentPart::Reasoning { .. } => return Err(unsigned_reasoning()),
-                ContentPart::Text { .. } | ContentPart::ToolCall(_) if stop_reason == "refusal" => {
+                ContentPart::Text { .. } | ContentPart::ToolCall(_)
+                    if matches!(stop_reason, "refusal" | "schema_enforcement_failed") =>
+                {
                     continue;
                 }
                 ContentPart::Text { text } => OutputBlock::Text(text),

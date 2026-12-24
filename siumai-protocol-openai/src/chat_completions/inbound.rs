@@ -96,8 +96,8 @@ struct MessageWire {
     )]
     tool_calls: Option<Vec<super::wire::ToolCallWire>>,
     refusal: Option<String>,
-    reasoning_content: Option<String>,
-    reasoning: Option<String>,
+    reasoning_content: Option<Value>,
+    reasoning: Option<Value>,
     function_call: Option<Value>,
     audio: Option<Value>,
 }
@@ -249,10 +249,13 @@ fn decode_message(wire: MessageWire, history: &mut ToolHistory) -> Result<Messag
         ));
     }
     let mut parts = Vec::new();
-    if let Some(text) = wire
-        .reasoning_content
-        .filter(|text| !text.is_empty())
-        .or_else(|| wire.reasoning.filter(|text| !text.is_empty()))
+    if let Some(text) = [wire.reasoning_content, wire.reasoning]
+        .into_iter()
+        .flatten()
+        .find_map(|value| match value {
+            Value::String(text) if !text.is_empty() => Some(text),
+            _ => None,
+        })
     {
         parts.push(MessagePart::new(ContentPart::Reasoning { text }));
     }

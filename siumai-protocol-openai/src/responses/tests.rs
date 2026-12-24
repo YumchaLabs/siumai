@@ -3854,3 +3854,180 @@ fn function_tool_options_match_declarations_and_are_skipped_with_tools_disabled(
     let body = encode_request_with_options(&scope, &model, &request, &suppressed).unwrap();
     assert!(body.get("tools").is_none());
 }
+
+fn decoder_with_open_item(item: &Value) -> ResponsesStreamDecoder {
+    let mut decoder = ResponsesStreamDecoder::new(scope(), model());
+    for frame in [
+        json!({"type":"response.created","sequence_number":0,"response":progress_response("in_progress")}),
+        json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":item}),
+    ] {
+        decoder.decode(&frame.to_string()).unwrap();
+    }
+    decoder
+}
+
+#[test]
+fn nullable_terminal_collections_match_empty_completed_items() {
+    for (item, terminal) in [
+        (
+            json!({"id":"i","type":"message","role":"assistant","content":[]}),
+            json!({"content":null}),
+        ),
+        (
+            json!({"id":"i","type":"reasoning","summary":[],"content":[]}),
+            json!({"summary":null,"content":null}),
+        ),
+        (
+            json!({"id":"i","type":"message","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}),
+            json!({"content":[{"type":"output_text","text":"ok","annotations":null}]}),
+        ),
+    ] {
+        let mut decoder = decoder_with_open_item(&item);
+        decoder.decode(&json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":item}).to_string()).unwrap();
+        let mut completed = progress_response("completed");
+        completed["output"] = json!([item]);
+        completed["output"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(terminal.as_object().unwrap().clone());
+        let events = decoder
+            .decode(
+                &json!({"type":"response.completed","sequence_number":3,"response":completed})
+                    .to_string(),
+            )
+            .unwrap();
+        assert!(matches!(
+            events.last(),
+            Some(LanguageStreamEvent::Terminal(
+                StreamTerminal::Completed { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn null_content_cannot_drop_completed_text_but_partial_terminals_keep_it() {
+    for status in ["completed", "failed", "cancelled"] {
+        let mut item = json!({"id":"i","type":"message","role":"assistant","content":[]});
+        let mut decoder = decoder_with_open_item(&item);
+        item["content"] = json!([{"type":"output_text","text":"draft","annotations":[]}]);
+        decoder.decode(&json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":item}).to_string()).unwrap();
+        let mut terminal = progress_response(status);
+        item["content"] = Value::Null;
+        terminal["output"] = json!([item]);
+        if status == "failed" {
+            terminal["error"] = json!({"code":"server_error","message":"error"});
+        }
+        let result = decoder.decode(
+            &json!({"type":format!("response.{status}"),"sequence_number":3,"response":terminal})
+                .to_string(),
+        );
+        if status == "completed" {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Protocol);
+            continue;
+        }
+        let events = result.unwrap();
+        let Some(LanguageStreamEvent::Terminal(
+            StreamTerminal::Failed {
+                partial: Some(partial),
+                ..
+            }
+            | StreamTerminal::Cancelled {
+                partial: Some(partial),
+                ..
+            },
+        )) = events.last()
+        else {
+            panic!("missing partial")
+        };
+        assert!(!partial.content().is_empty());
+    }
+}
+
+#[test]
+fn empty_done_closes_text_and_reasoning_without_visible_events() {
+    for (kind, field, part) in [
+        ("output_text", "content", "output_text"),
+        ("reasoning_text", "content", "reasoning_text"),
+        ("reasoning_summary_text", "summary", "summary_text"),
+    ] {
+        let item = if kind == "output_text" {
+            json!({"id":"i","type":"message","role":"assistant","content":[]})
+        } else {
+            json!({"id":"i","type":"reasoning","summary":[],"content":[]})
+        };
+        for omit in [false, true] {
+            let mut decoder = decoder_with_open_item(&item);
+            let mut done = json!({"type":format!("response.{kind}.done"),"sequence_number":2,"item_id":"i","output_index":0});
+            if !omit {
+                done["text"] = json!("");
+            }
+            assert!(decoder.decode(&done.to_string()).unwrap().is_empty());
+            let late = json!({"type":format!("response.{kind}.delta"),"sequence_number":3,"item_id":"i","output_index":0,"delta":"late"});
+            assert_eq!(
+                decoder.decode(&late.to_string()).unwrap_err().kind(),
+                ErrorKind::Protocol
+            );
+        }
+        for backfill in [true, false] {
+            let mut decoder = decoder_with_open_item(&item);
+            let mut full = item.clone();
+            full[field] = json!([{"type":part,"text":""}]);
+            let mut events = Vec::new();
+            if !backfill {
+                events.extend(decoder.decode(&json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":full}).to_string()).unwrap());
+            }
+            let mut response = progress_response("completed");
+            response["output"] = json!([full]);
+            events.extend(decoder.decode(&json!({"type":"response.completed","sequence_number":3,"response":response}).to_string()).unwrap());
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                LanguageStreamEvent::TextStart { .. }
+                    | LanguageStreamEvent::TextDelta { .. }
+                    | LanguageStreamEvent::TextEnd { .. }
+                    | LanguageStreamEvent::ReasoningStart { .. }
+                    | LanguageStreamEvent::ReasoningDelta { .. }
+                    | LanguageStreamEvent::ReasoningEnd { .. }
+            )));
+        }
+    }
+}
+
+#[test]
+fn split_orchestration_snapshots_match_buffered_usage() {
+    for (input, output, total, expected) in [
+        (3, Some(2), None, Some(5)),
+        (u64::MAX, Some(1), Some(42), None),
+        (3, None, Some(9), Some(9)),
+        (3, None, None, None),
+    ] {
+        let mut decoder = ResponsesStreamDecoder::new(scope(), model());
+        let mut progress = progress_response("in_progress");
+        progress["usage"] = json!({"input_tokens_details":{"orchestration_input_tokens":input}});
+        decoder
+            .decode(
+                &json!({"type":"response.in_progress","sequence_number":0,"response":progress})
+                    .to_string(),
+            )
+            .unwrap();
+        let mut completed = progress_response("completed");
+        completed["usage"] = json!({"output_tokens_details":{"orchestration_output_tokens":output},"orchestration_tokens":total});
+        let events = decoder
+            .decode(
+                &json!({"type":"response.completed","sequence_number":1,"response":completed})
+                    .to_string(),
+            )
+            .unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            events.last()
+        else {
+            panic!("missing completion")
+        };
+        completed["usage"]["input_tokens_details"] =
+            progress["usage"]["input_tokens_details"].clone();
+        let decoded =
+            decode_response(completed.to_string().as_bytes(), &scope(), &model()).unwrap();
+        assert_eq!(response.usage(), decoded.portable().unwrap().usage());
+        assert_eq!(response.usage().orchestration_tokens.value(), expected);
+    }
+}

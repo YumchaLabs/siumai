@@ -370,6 +370,8 @@ pub enum RunStatus {
 pub enum StepResetReason {
     /// A terminal refusal replaced the streamed draft.
     AuthoritativeRefusal,
+    /// The provider discarded a draft that failed schema enforcement.
+    SchemaEnforcementFailed,
 }
 
 /// A canonical event from one run. Structured text is emitted only after validation.

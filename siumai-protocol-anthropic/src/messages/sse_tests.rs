@@ -1314,9 +1314,15 @@ fn terminal_requires_every_published_tool_call_in_order() {
 }
 
 #[test]
-fn refusal_and_max_tokens_discard_unsettled_tool_inputs() {
+fn invalidated_or_truncated_terminals_discard_unsettled_tool_inputs() {
     let published = call();
     for (termination, wire_reason) in [
+        (
+            LanguageTermination::Incomplete(LanguageIncompleteReason::Other(
+                "schema_enforcement_failed".into(),
+            )),
+            "schema_enforcement_failed",
+        ),
         (
             LanguageTermination::Completed(LanguageCompletionReason::Refusal),
             "refusal",
@@ -1368,6 +1374,17 @@ fn refusal_and_max_tokens_discard_unsettled_tool_inputs() {
             panic!("expected completion");
         };
         assert_round_trip(&decoded, &response);
+        let json = encode_messages_response(&decoded, &model()).unwrap();
+        assert_eq!(json["stop_reason"], wire_reason);
+        let buffered = decode_response(json.to_string().as_bytes(), &scope(), &model()).unwrap();
+        assert_round_trip(&buffered, &response);
+        let mut encoder = MessagesSseEncoder::new();
+        encoder.encode(&start()).unwrap();
+        let frames = encoder.encode(&complete(buffered)).unwrap();
+        assert_eq!(
+            frame_data(&frames[frames.len() - 2])["delta"]["stop_reason"],
+            wire_reason
+        );
     }
 }
 

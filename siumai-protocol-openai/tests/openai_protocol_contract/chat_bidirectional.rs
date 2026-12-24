@@ -1340,6 +1340,15 @@ fn reasoning_and_tools_round_trip_through_projected_assistant_history() {
     assert_eq!(wire["messages"][2]["reasoning_content"], "plan");
     assert_eq!(wire["messages"][2]["tool_calls"][0]["id"], "call_1");
     assert_eq!(wire["messages"][3]["tool_call_id"], "call_1");
+    let omit = dialect.clone().without_reasoning_input_field();
+    let omitted =
+        encode_request(&scope(), &model(), &request, false, &omit, &BTreeMap::new()).unwrap();
+    assert!(omitted["messages"][2].get("reasoning_content").is_none());
+    assert_eq!(
+        omitted["messages"][2]["tool_calls"],
+        wire["messages"][2]["tool_calls"]
+    );
+    assert_eq!(omitted["messages"][3], wire["messages"][3]);
     body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = Value::Null;
     assert_eq!(decode(&body).unwrap_err().kind(), ErrorKind::Protocol);
     body["choices"] = Value::Null;
@@ -1348,17 +1357,81 @@ fn reasoning_and_tools_round_trip_through_projected_assistant_history() {
 
 #[test]
 fn inbound_reasoning_alias_precedes_assistant_text() {
-    for primary in [Value::Null, json!(""), json!("primary")] {
-        let body = json!({"model":"test","messages":[{"role":"assistant","content":"answer","reasoning_content":primary,"reasoning":"alias"}]});
+    for (primary, fallback, expected) in [
+        (Value::Null, json!("alias"), "alias"),
+        (json!(""), json!("alias"), "alias"),
+        (json!({}), json!("alias"), "alias"),
+        (json!("primary"), json!([]), "primary"),
+        (json!("primary"), json!("alias"), "primary"),
+        (json!(" "), json!("alias"), " "),
+        (json!(false), json!("\n"), "\n"),
+    ] {
+        let body = json!({"model":"test","messages":[{"role":"assistant","content":"answer","reasoning_content":primary,"reasoning":fallback}]});
         let decoded = decode_chat_completions_request(&serde_json::to_vec(&body).unwrap()).unwrap();
         let parts = decoded.request.messages[0].content();
-        let expected = if primary == "primary" {
-            "primary"
-        } else {
-            "alias"
-        };
         assert!(matches!(parts[0].content(),ContentPart::Reasoning {text} if text == expected));
         assert_eq!(parts[1].content(), &ContentPart::text("answer"));
         assert_eq!(parts.len(), 2);
+    }
+}
+
+#[test]
+fn disabled_reasoning_replay_keeps_second_turn_plain_history_encodable() {
+    use siumai_core::{LanguageRequest, Message};
+    let dialect = ChatCompletionsDialect::openai_compatible().without_reasoning_input_field();
+    for content in [json!("answer"), Value::Null] {
+        let response =
+            decode_chat_message(&json!({"content": content,"reasoning":"draft"}), &dialect)
+                .unwrap();
+        let history = response.project_assistant_history().into_message().unwrap();
+        let request = LanguageRequest::new(vec![
+            Message::user("first"),
+            history,
+            Message::user("second"),
+        ]);
+        let wire = encode_request(
+            &scope(),
+            &model(),
+            &request,
+            false,
+            &dialect,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            wire["messages"][1],
+            json!({"role":"assistant","content":content.as_str().unwrap_or_default()})
+        );
+        assert_eq!(wire["messages"][2]["content"], "second");
+    }
+}
+
+#[test]
+fn legacy_finish_and_missing_tool_calls_fail_in_json_and_sse() {
+    for (reason, kind) in [
+        ("function_call", ErrorKind::Unsupported),
+        ("tool_calls", ErrorKind::Protocol),
+    ] {
+        for message in [
+            json!({}),
+            json!({"tool_calls":null}),
+            json!({"tool_calls":[]}),
+        ] {
+            let body = json!({"choices":[{"index":0,"message":message,"finish_reason":reason}]});
+            let dialect = ChatCompletionsDialect::openai_compatible();
+            assert_eq!(
+                decode_response(&scope(), &model(), body.to_string().as_bytes(), &dialect)
+                    .unwrap_err()
+                    .kind(),
+                kind
+            );
+            let mut stream = ChatCompletionsStreamDecoder::new(scope(), model(), dialect);
+            let frame = json!({"choices":[{"index":0,"delta":message,"finish_reason":reason}]});
+            let error = stream
+                .decode(&frame.to_string())
+                .and_then(|_| stream.decode("[DONE]"))
+                .unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
     }
 }

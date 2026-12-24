@@ -341,6 +341,11 @@ fn encode_message(
                 has_media = true;
                 content_blocks.push((encode_media(value, dialect)?, prompt_cache_breakpoint));
             }
+            ContentPart::Reasoning { .. }
+                if message_role == MessageRole::Assistant && dialect.omits_reasoning_input() =>
+            {
+                reject_prompt_cache_breakpoint(prompt_cache_breakpoint)?;
+            }
             ContentPart::Reasoning { text: value }
                 if message_role == MessageRole::Assistant
                     && dialect.reasoning_input_field().is_some() =>

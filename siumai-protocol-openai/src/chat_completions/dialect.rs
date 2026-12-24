@@ -3,7 +3,8 @@
 use thiserror::Error;
 
 const MAX_FIELD_BYTES: usize = 128;
-const RESERVED_ASSISTANT_FIELDS: &[&str] = &["role", "content", "refusal", "tool_calls"];
+const RESERVED_ASSISTANT_FIELDS: &[&str] =
+    &["role", "content", "refusal", "tool_calls", "function_call"];
 
 /// Wire field used for the canonical maximum-output-token control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +96,13 @@ impl WireFieldName {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum ReasoningInputPolicy {
+    Reject,
+    Replay(WireFieldName),
+    Omit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ReasoningOutput {
     Strict(WireFieldName),
     Fallback(Vec<WireFieldName>),
@@ -110,7 +118,7 @@ pub struct ChatCompletionsDialect {
     developer_role: bool,
     video_input: bool,
     audio_input: ChatCompletionsAudioInput,
-    reasoning_input_field: Option<WireFieldName>,
+    reasoning_input: ReasoningInputPolicy,
     reasoning_output_field: Option<ReasoningOutput>,
     reasoning_details_field: Option<WireFieldName>,
     cache_read_tokens_field: Option<WireFieldName>,
@@ -128,7 +136,7 @@ impl Default for ChatCompletionsDialect {
             developer_role: false,
             video_input: false,
             audio_input: ChatCompletionsAudioInput::Disabled,
-            reasoning_input_field: None,
+            reasoning_input: ReasoningInputPolicy::Reject,
             reasoning_output_field: None,
             reasoning_details_field: None,
             cache_read_tokens_field: None,
@@ -174,13 +182,13 @@ impl ChatCompletionsDialect {
     }
 
     pub fn with_reasoning_input_field(mut self, field: WireFieldName) -> Self {
-        self.reasoning_input_field = Some(field);
+        self.reasoning_input = ReasoningInputPolicy::Replay(field);
         self
     }
 
-    /// Disable assistant reasoning replay.
+    /// Omit assistant reasoning from history while retaining text and tool calls.
     pub fn without_reasoning_input_field(mut self) -> Self {
-        self.reasoning_input_field = None;
+        self.reasoning_input = ReasoningInputPolicy::Omit;
         self
     }
 
@@ -287,9 +295,14 @@ impl ChatCompletionsDialect {
     }
 
     pub fn reasoning_input_field(&self) -> Option<&str> {
-        self.reasoning_input_field
-            .as_ref()
-            .map(WireFieldName::as_str)
+        match &self.reasoning_input {
+            ReasoningInputPolicy::Replay(field) => Some(field.as_str()),
+            ReasoningInputPolicy::Reject | ReasoningInputPolicy::Omit => None,
+        }
+    }
+
+    pub(super) fn omits_reasoning_input(&self) -> bool {
+        matches!(self.reasoning_input, ReasoningInputPolicy::Omit)
     }
 
     pub fn reasoning_output_field(&self) -> Option<&str> {
@@ -355,15 +368,15 @@ impl ChatCompletionsDialect {
     }
 
     pub(crate) fn validate_reasoning_configuration(&self) -> Result<(), DialectError> {
-        for field in self
-            .reasoning_input_field
-            .iter()
-            .chain(self.reasoning_output_fields())
-        {
-            if RESERVED_ASSISTANT_FIELDS.contains(&field.as_str()) {
+        for field in self.reasoning_input_field().into_iter().chain(
+            self.reasoning_output_fields()
+                .iter()
+                .map(WireFieldName::as_str),
+        ) {
+            if RESERVED_ASSISTANT_FIELDS.contains(&field) {
                 return Err(DialectError::ReservedAssistantFieldName);
             }
-            if self.reasoning_details_field.as_ref() == Some(field) {
+            if self.reasoning_details_field() == Some(field) {
                 return Err(DialectError::ConflictingReasoningDetailsField);
             }
         }
@@ -409,12 +422,12 @@ mod tests {
                 .with_reasoning_output_fields([primary.clone(), alias, primary]),
             dialect
         );
-        assert_eq!(
-            dialect
-                .without_reasoning_input_field()
-                .without_reasoning_output_fields(),
-            ChatCompletionsDialect::generic()
-        );
+        let omitted = dialect
+            .without_reasoning_input_field()
+            .without_reasoning_output_fields();
+        assert_eq!(omitted.reasoning_input_field(), None);
+        assert!(omitted.reasoning_output_fields().is_empty());
+        assert_ne!(omitted, ChatCompletionsDialect::generic());
     }
 
     #[test]

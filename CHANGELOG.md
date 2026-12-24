@@ -15,7 +15,7 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
   - Added `ThinkingDisplay::Titles` to Anthropic Messages options with automatic `thinking-display-titles-2026-12-01` beta header propagation.
   - Added `BedrockDocumentCitations::enabled()` annotation for Bedrock Converse document citations (`source.text` encoding for UTF-8 `text/plain` documents) and sanitized `ResponseWarning` reporting when non-replayable assistant `ProviderOpaque` items are omitted.
 - *(openai/elevenlabs/volcengine)* **Web Search image results, `GPT_LIVE_1_2`, ElevenLabs batch metadata, and ARK video getters**:
-  - Automatically included `"web_search_call.results"` when OpenAI Responses `web_search` requests `OpenAiWebSearchContentType::Image`, added typed `OpenAiWebSearchResponseExt` / `OpenAiWebSearchResult` inspection helpers (preserving opaque replay), added `GPT_LIVE_1_2`, and added `code_interpreter_call` `store: false` replay regression tests.
+  - Automatically included `"web_search_call.results"` when OpenAI Responses `web_search` or `web_search_preview` requests `OpenAiWebSearchContentType::Image`, added typed `OpenAiWebSearchResponseExt` / `OpenAiWebSearchResult` inspection helpers (preserving opaque replay), added `GPT_LIVE_1_2`, and added `code_interpreter_call` `store: false` replay regression tests.
   - Preserved ElevenLabs batch transcription `character-cost` header (`character_cost`), `transcription_id`, and word-level `logprob` in `response.provider["elevenlabs"]` while keeping unknown token usage semantics intact.
   - Added `ArkVideoTask::{resolution, ratio, duration}` typed getters for rendered Volcengine ARK video output parameters.
 
@@ -25,9 +25,9 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
   - Accepted explicit JSON `null` for Chat Completions `tool_calls`, SSE `delta`, and usage-only `choices`, and for Responses `annotations`, `reasoning.summary`, `reasoning.content`, and `message.content` while keeping completed tool `arguments` strict.
   - Filtered empty `""` text and reasoning deltas before emitting `TextStart` / `ReasoningStart` (preserving whitespace deltas like `" "` and `"\n"`), ordered reasoning before text consistently across JSON/SSE/inbound paths, rejected legacy `function_call` explicitly with `ErrorKind::Unsupported`, and accepted `reasoning` fallback in inbound Chat Completions messages.
   - Accepted empty `""` Responses SSE deltas without protocol errors and preserved previously observed `in_progress` token usage when `response.completed` carries null or partial usage.
-  - Enforced reserved assistant field conflict validation (`role`, `content`, `refusal`, `tool_calls`) on Chat Completions reasoning fields.
+  - Enforced reserved assistant field conflict validation (`role`, `content`, `refusal`, `tool_calls`, `function_call`) on Chat Completions reasoning fields.
 - *(anthropic/bedrock/gemini/cohere)* **Schema enforcement failure safety and cross-protocol null/empty-delta guards**:
-  - Mapped `schema_enforcement_failed` stop reasons on Anthropic Messages and Bedrock Converse to `LanguageTermination::Incomplete` and prevented unvalidated text or tool calls from being emitted or executed.
+  - Mapped `schema_enforcement_failed` stop reasons on Anthropic Messages and Bedrock Converse to `LanguageTermination::Incomplete` and preserved usage. The runtime emits `RunEvent::StepReset` with `StepResetReason::SchemaEnforcementFailed` to retract provisional text and tool-input previews. Failed drafts never become executable tool calls.
   - Accepted explicit `"citations": null` on Anthropic Messages text blocks without raising `ProtocolViolation`.
   - Rejected non-boolean Gemini `thought` flags, suppressed phantom empty reasoning/text deltas across Gemini (Generate Content & Interactions), Bedrock Converse, and Cohere streams while preserving signed/redacted opaque replay state.
 

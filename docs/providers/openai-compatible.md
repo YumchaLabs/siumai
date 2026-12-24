@@ -113,12 +113,13 @@ expects bearer authentication. The same model supports `language::stream(&model,
 synchronous and network-free.
 
 Generic OpenAI-compatible endpoints and all 13 presets use `ChatCompletionsDialect::openai_compatible()`
-by default: responses and SSE deltas decode `reasoning_content` (with `reasoning` fallback, ignoring
-empty deltas and non-string fallback values), and multi-turn assistant history replays `reasoning_content`
-when reasoning parts are present. Override this behavior on any gateway via
-`OpenAiCompatibleProviderBuilder::with_chat_dialect` or `OpenAiCompatibleProfile::with_chat_dialect`
-(for example, `ChatCompletionsDialect::generic()` for strict OpenAI-only wire behavior or custom
-`WireFieldName` mappings).
+by default. Responses and SSE deltas use the first nonempty string in `reasoning_content` or
+`reasoning`, in that order. Assistant history replays reasoning as `reasoning_content`.
+
+To customize this behavior, use `with_chat_dialect` on the generic `OpenAiCompatibleProvider`
+builder or on `OpenAiCompatibleProfile`. Individual preset builders do not expose this method.
+Use `ChatCompletionsDialect::openai_compatible().without_reasoning_input_field()` to read
+reasoning but omit it on replay, or `ChatCompletionsDialect::generic()` for strict handling.
 
 ## Choose an explicit profile
 

@@ -361,6 +361,9 @@ impl ConverseDecoder {
                     let delta = delta
                         .as_str()
                         .ok_or_else(|| Error::protocol_violation("invalid Bedrock text delta"))?;
+                    if delta.is_empty() {
+                        return Ok(events);
+                    }
                     let id = format!("text-{index}");
                     if text.is_none() {
                         events.push(LanguageStreamEvent::TextStart { id: id.clone() });

@@ -266,7 +266,7 @@ impl ChatCompletionsStreamDecoder {
             self.apply_tool_delta(call, &mut events)?;
         }
         if let Some(reason) = choice.finish_reason {
-            let termination = decode_finish_reason(&reason);
+            let termination = decode_finish_reason(&reason)?;
             if self
                 .termination
                 .as_ref()

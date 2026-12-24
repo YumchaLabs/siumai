@@ -526,11 +526,19 @@ fn audio_file_name(media_type: &str) -> Result<&'static str, Error> {
 
 fn character_cost(raw: &str) -> Option<Value> {
     let raw = raw.trim();
-    if let Ok(cost) = raw.parse::<u64>() {
-        return Some(Value::from(cost));
+    if raw.starts_with('-') {
+        return None;
+    }
+    let unsigned = raw.strip_prefix('+').unwrap_or(raw);
+    if unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        return unsigned.parse::<u64>().ok().map(Value::from);
     }
     let cost = raw.parse::<f64>().ok()?;
-    (cost.is_finite() && cost >= 0.0).then(|| Value::from(cost))
+    let mantissa = unsigned.split(['e', 'E']).next()?;
+    if !cost.is_finite() || (cost == 0.0 && mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'))) {
+        return None;
+    }
+    Some(Value::from(cost))
 }
 
 fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
@@ -589,7 +597,22 @@ mod tests {
     fn cost_accepts_only_finite_nonnegative_numbers() {
         assert_eq!(character_cost("0"), Some(Value::from(0)));
         assert_eq!(character_cost("42"), Some(Value::from(42)));
-        for invalid in ["", "garbage", "-1", "NaN", "inf", "1e999"] {
+        assert_eq!(character_cost("0.0"), Some(Value::from(0.0)));
+        assert_eq!(character_cost("12.5"), Some(Value::from(12.5)));
+        assert_eq!(character_cost(" +42 "), Some(Value::from(42)));
+        for invalid in [
+            "",
+            "garbage",
+            "-1",
+            "NaN",
+            "inf",
+            "1e999",
+            "18446744073709551617",
+            "+18446744073709551617",
+            "-1e-999",
+            "1e-999",
+            "-0",
+        ] {
             assert!(character_cost(invalid).is_none());
         }
     }

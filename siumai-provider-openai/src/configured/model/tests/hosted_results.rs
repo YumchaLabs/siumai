@@ -180,3 +180,40 @@ async fn store_false_replays_interleaved_code_outputs_and_search_results_once() 
         assert_eq!(input[4]["call_id"], "call_1");
     }
 }
+
+#[test]
+fn image_preview_search_replaces_raw_null_include_only_when_enabled() {
+    use crate::OpenAiWebSearchPreviewTool;
+    let model = provider().responses(GPT_5_6_SOL).unwrap();
+    for mut preview in [
+        OpenAiWebSearchPreviewTool::default(),
+        OpenAiWebSearchPreviewTool::versioned_2025_03_11(),
+    ] {
+        preview
+            .search_content_types
+            .push(OpenAiWebSearchContentType::Image);
+        let typed = OpenAiResponsesOptions {
+            tools: vec![OpenAiResponsesTool::WebSearchPreview(preview)],
+            ..Default::default()
+        };
+        for disabled in [false, true] {
+            let options = CallOptions::default()
+                .with_provider_options_for(&model, &typed)
+                .unwrap()
+                .with_raw_provider_options_for(&model, json!({"include":null}))
+                .unwrap()
+                .with_tools_disabled(disabled);
+            let merged = model
+                .runtime
+                .merge_options_for(&model, OpenAiApiMode::Responses, &options)
+                .unwrap();
+            let body = model.http_body(&request(), false, merged).unwrap();
+            if disabled {
+                assert!(body["include"].is_null());
+                assert!(body.get("tools").is_none());
+            } else {
+                assert_eq!(body["include"], json!(["web_search_call.results"]));
+            }
+        }
+    }
+}

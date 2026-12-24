@@ -58,12 +58,14 @@ pub(crate) fn decode_response_wire(
         LanguageTermination::Completed(LanguageCompletionReason::Refusal)
     ) {
         refusal_content(refusal_reason)
-    } else if wire.stop_reason.as_deref() == Some("schema_enforcement_failed") {
-        // Even syntactically valid tool inputs and text failed the requested schema.
-        Vec::new()
     } else {
         let mut content = Vec::new();
         for block in &wire.content {
+            if wire.stop_reason.as_deref() == Some("schema_enforcement_failed")
+                && !is_thinking_block(block)
+            {
+                continue;
+            }
             content.extend(decode_content_block(block, scope, &model)?);
         }
         content
@@ -106,8 +108,6 @@ pub(crate) fn build_stream_response(
         LanguageTermination::Completed(LanguageCompletionReason::Refusal)
     ) {
         refusal_content(refusal_reason)
-    } else if parts.stop_reason == Some("schema_enforcement_failed") {
-        Vec::new()
     } else {
         parts.content
     };
@@ -126,6 +126,13 @@ pub(crate) fn build_stream_response(
                 .with_model(parts.model)
                 .with_provider_metadata(single_namespace_metadata(provider))
         })
+}
+
+pub(super) fn is_thinking_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking" | "redacted_thinking")
+    )
 }
 
 pub(crate) fn decode_content_block(

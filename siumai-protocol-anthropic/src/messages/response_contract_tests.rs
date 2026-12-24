@@ -2898,3 +2898,85 @@ fn schema_failure_never_releases_text_or_callable_tools_in_terminal_output() {
         }
     }
 }
+
+fn schema_failure_with_open_block(
+    block: Value,
+) -> Result<Vec<LanguageStreamEvent>, siumai_core::Error> {
+    let mut decoder = MessagesStreamDecoder::new(scope(), model());
+    let mut events = Vec::new();
+    for frame in [
+        json!({"type":"message_start","message":{"type":"message","role":"assistant","model":model().as_str(),"id":"msg_open","usage":{"input_tokens":4}}}),
+        json!({"type":"content_block_start","index":0,"content_block":block}),
+        json!({"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed"}}),
+        json!({"type":"message_stop"}),
+    ] {
+        events.extend(decoder.decode(&frame.to_string())?);
+    }
+    Ok(events)
+}
+
+#[test]
+fn schema_failure_rejects_unclosed_text() {
+    assert_eq!(
+        schema_failure_with_open_block(json!({"type":"text","text":"draft"}))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Protocol
+    );
+}
+
+#[test]
+fn schema_failure_rejects_unclosed_unsigned_thinking() {
+    assert_eq!(
+        schema_failure_with_open_block(json!({"type":"thinking","thinking":"draft"}))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Protocol
+    );
+}
+
+#[test]
+fn schema_failure_discards_unclosed_tool_input() {
+    let events = schema_failure_with_open_block(
+        json!({"type":"tool_use","id":"u1","name":"lookup","input":{}}),
+    )
+    .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, LanguageStreamEvent::ToolCall(_)))
+    );
+    assert!(
+        matches!(events.last(),Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed{response})) if response.content().is_empty())
+    );
+}
+
+#[test]
+fn schema_failure_keeps_signed_thinking_in_both_decoders() {
+    let thinking = json!({"type":"thinking","thinking":"plan","signature":"proof"});
+    let reason = "schema_enforcement_failed";
+    let buffered = decode_response(
+        &response_with_content(json!([thinking]), reason),
+        &scope(),
+        &model(),
+    )
+    .unwrap();
+    let mut decoder = MessagesStreamDecoder::new(scope(), model());
+    for frame in [
+        json!({"type":"message_start","message":{"type":"message","role":"assistant","model":model().as_str(),"id":"msg_signed","usage":{"input_tokens":4}}}),
+        json!({"type":"content_block_start","index":0,"content_block":thinking}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":reason}}),
+    ] {
+        decoder.decode(&frame.to_string()).unwrap();
+    }
+    let events = decoder.decode(r#"{"type":"message_stop"}"#).unwrap();
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("missing completion")
+    };
+    assert!(
+        matches!(buffered.content(),[ContentPart::Reasoning{text},ContentPart::ProviderOpaque(item)] if text=="plan" && item.data()["signature"]=="proof")
+    );
+    assert_eq!(buffered.content(), response.content());
+}

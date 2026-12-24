@@ -84,6 +84,17 @@ impl CitationId {
     }
 }
 
+fn completion_text(event: &StreamEventWire) -> Result<Option<&str>, Error> {
+    event
+        .field("text")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| protocol_error("OpenAI completion text must be a string"))
+        })
+        .transpose()
+}
+
 impl ResponsesStreamDecoder {
     pub(super) fn text_delta(
         &mut self,
@@ -134,7 +145,7 @@ impl ResponsesStreamDecoder {
             ));
         }
         let mut events = Vec::new();
-        let completed = event.field("text").and_then(Value::as_str);
+        let completed = completion_text(event)?;
         if let (Some(streamed), Some(completed)) = (self.text_values.get(&lane), completed)
             && streamed != completed
         {
@@ -143,9 +154,12 @@ impl ResponsesStreamDecoder {
             ));
         }
         let event_id = lane.event_id();
-        if self.text_started.insert(lane.clone()) {
-            let text = completed
-                .ok_or_else(|| protocol_error("OpenAI text completion omitted its final text"))?;
+        if !self.text_started.contains(&lane) {
+            let Some(text) = completed.filter(|text| !text.is_empty()) else {
+                self.text_ended.insert(lane);
+                return Ok(events);
+            };
+            self.text_started.insert(lane.clone());
             self.text_values.insert(lane.clone(), text.to_string());
             events.push(LanguageStreamEvent::TextStart {
                 id: event_id.clone(),
@@ -218,7 +232,7 @@ impl ResponsesStreamDecoder {
             ));
         }
         let mut events = Vec::new();
-        let completed = event.field("text").and_then(Value::as_str);
+        let completed = completion_text(event)?;
         if let (Some(streamed), Some(completed)) = (self.reasoning_values.get(&lane), completed)
             && streamed != completed
         {
@@ -227,7 +241,7 @@ impl ResponsesStreamDecoder {
             ));
         }
         if !self.reasoning_started.contains(&lane)
-            && let Some(text) = completed
+            && let Some(text) = completed.filter(|text| !text.is_empty())
         {
             self.reasoning_values.insert(lane.clone(), text.to_string());
             self.start_reasoning(&lane, &mut events);
@@ -249,7 +263,7 @@ impl ResponsesStreamDecoder {
     }
 
     fn end_reasoning(&mut self, lane: &ContentLaneId, events: &mut Vec<LanguageStreamEvent>) {
-        if self.reasoning_started.contains(lane) && self.reasoning_ended.insert(lane.clone()) {
+        if self.reasoning_ended.insert(lane.clone()) && self.reasoning_started.contains(lane) {
             events.push(LanguageStreamEvent::ReasoningEnd {
                 id: lane.event_id(),
             });
@@ -291,7 +305,7 @@ impl ResponsesStreamDecoder {
             self.end_reasoning(&lane, events);
             return Ok(());
         }
-        if self.reasoning_ended.contains(&lane) && streamed != Some(text) {
+        if self.reasoning_ended.contains(&lane) && streamed.unwrap_or_default() != text {
             return Err(protocol_error(
                 "OpenAI reasoning output item disagreed with a completed content lane",
             ));
@@ -302,6 +316,10 @@ impl ResponsesStreamDecoder {
             return Err(protocol_error(
                 "OpenAI reasoning output item disagreed with its streamed deltas",
             ));
+        }
+        if text.is_empty() {
+            self.end_reasoning(&lane, events);
+            return Ok(());
         }
         if !self.reasoning_started.contains(&lane) {
             self.start_reasoning(&lane, events);
@@ -445,12 +463,6 @@ impl ResponsesStreamDecoder {
             &expected,
         )?;
         ensure_observed_lanes_are_covered(
-            self.text_ended
-                .range(lower.clone()..=upper.clone())
-                .filter(has_terminal_part),
-            &expected,
-        )?;
-        ensure_observed_lanes_are_covered(
             self.text_values
                 .range(lower.clone()..=upper.clone())
                 .map(|(lane, _)| lane)
@@ -529,10 +541,6 @@ impl ResponsesStreamDecoder {
             &expected,
         )?;
         ensure_observed_lanes_are_covered(
-            self.reasoning_ended.range(lower.clone()..=upper.clone()),
-            &expected,
-        )?;
-        ensure_observed_lanes_are_covered(
             self.reasoning_values
                 .range(lower..=upper)
                 .map(|(lane, _)| lane),
@@ -569,7 +577,8 @@ impl ResponsesStreamDecoder {
                         }
                         continue;
                     }
-                    if self.text_ended.contains(&lane) && streamed != Some(text.text.as_str()) {
+                    if self.text_ended.contains(&lane) && streamed.unwrap_or_default() != text.text
+                    {
                         return Err(protocol_error(
                             "OpenAI message item disagreed with a completed text lane",
                         ));
@@ -585,7 +594,7 @@ impl ResponsesStreamDecoder {
                         None => None,
                     };
                     let event_id = lane.event_id();
-                    if self.text_started.insert(lane.clone()) {
+                    if !text.text.is_empty() && self.text_started.insert(lane.clone()) {
                         events.push(LanguageStreamEvent::TextStart {
                             id: event_id.clone(),
                         });
@@ -601,8 +610,10 @@ impl ResponsesStreamDecoder {
                             delta: suffix.to_string(),
                         });
                     }
-                    self.text_values.insert(lane.clone(), text.text.clone());
-                    if self.text_ended.insert(lane) {
+                    if !text.text.is_empty() {
+                        self.text_values.insert(lane.clone(), text.text.clone());
+                    }
+                    if self.text_ended.insert(lane) && !text.text.is_empty() {
                         events.push(LanguageStreamEvent::TextEnd { id: event_id });
                     }
                     for (annotation_index, annotation) in text.annotations.iter().enumerate() {

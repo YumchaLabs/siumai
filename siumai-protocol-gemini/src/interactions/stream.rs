@@ -736,6 +736,11 @@ impl OpenStep {
                     .and_then(Value::as_str)
                     .ok_or_else(|| Error::protocol_violation("Gemini text delta omitted its text"))?
                     .to_string();
+                if text_delta.is_empty()
+                    && delta.as_object().is_some_and(|fields| fields.len() == 2)
+                {
+                    return Ok(Vec::new());
+                }
                 *text_bytes = text_bytes.checked_add(text_delta.len()).ok_or_else(|| {
                     Error::new(
                         ErrorKind::ResponseLimit,
@@ -972,6 +977,7 @@ impl OpenStep {
                     (part.get("type").and_then(Value::as_str) == Some("text"))
                         .then(|| part.get("text").and_then(Value::as_str))
                         .flatten()
+                        .filter(|text| !text.is_empty())
                         .map(|text| ContentPart::Text {
                             text: text.to_string(),
                         })
@@ -2166,6 +2172,38 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ProtocolViolation);
+    }
+
+    #[test]
+    fn empty_text_delta_and_signature_only_thought_keep_terminal_replay() {
+        let output = json!({"type":"model_output","content":[]});
+        let thought = json!({"type":"thought","signature":"proof","summary":[]});
+        let mut decoder = decoder();
+        let frames = [
+            json!({"event_type":"interaction.created","interaction":{"id":"empty"}}),
+            json!({"event_type":"step.start","index":0,"step":output}),
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":""}}),
+            json!({"event_type":"step.stop","index":0}),
+            json!({"event_type":"step.start","index":1,"step":thought}),
+            json!({"event_type":"step.stop","index":1}),
+            json!({"event_type":"interaction.completed","interaction":{"id":"empty","status":"completed","steps":[output,thought]}}),
+        ];
+        let events: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| decoder.decode(&frame.to_string()).unwrap())
+            .collect();
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            LanguageStreamEvent::ReasoningStart { .. } | LanguageStreamEvent::TextStart { .. }
+        )));
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            events.last()
+        else {
+            panic!("missing completion")
+        };
+        assert!(
+            matches!(response.content(),[ContentPart::ProviderOpaque(item)] if item.data()==&thought)
+        );
     }
 
     #[test]

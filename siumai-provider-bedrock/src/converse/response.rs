@@ -59,7 +59,9 @@ pub(super) fn decode(
                 let text = value
                     .as_str()
                     .ok_or_else(|| Error::protocol_violation("invalid Bedrock text block"))?;
-                content.push(ContentPart::text(text));
+                if !text.is_empty() {
+                    content.push(ContentPart::text(text));
+                }
             }
             "toolUse" => {
                 if matches!(termination, LanguageTermination::Incomplete(_)) {
@@ -252,6 +254,7 @@ fn cited_content(value: &Value, index: usize) -> Result<Vec<ContentPart>, Error>
         .content
         .into_iter()
         .flatten()
+        .filter(|value| !value.text.is_empty())
         .map(|value| ContentPart::text(value.text))
         .collect();
     for (offset, citation) in wire.citations.into_iter().flatten().enumerate() {

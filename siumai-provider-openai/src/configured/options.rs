@@ -592,18 +592,23 @@ pub(super) fn include_web_search_results(wire: &mut BTreeMap<String, Value>, too
     if !tools.iter().any(|tool| {
         matches!(
             tool["type"].as_str(),
-            Some("web_search" | "web_search_2025_08_26")
+            Some(
+                "web_search"
+                    | "web_search_2025_08_26"
+                    | "web_search_preview"
+                    | "web_search_preview_2025_03_11"
+            )
         ) && tool["search_content_types"]
             .as_array()
             .is_some_and(|types| types.iter().any(|kind| kind == "image"))
     }) {
         return;
     }
-    let Some(includes) = wire
-        .entry("include".into())
-        .or_insert_with(|| Value::Array(Vec::new()))
-        .as_array_mut()
-    else {
+    let include = wire.entry("include".into()).or_default();
+    if include.is_null() {
+        *include = Value::Array(Vec::new());
+    }
+    let Some(includes) = include.as_array_mut() else {
         // Preserve malformed values for the existing wire validator.
         return;
     };
