@@ -1,18 +1,18 @@
-use crate::core::{
+use super::{Siumai, accepts_language_model, error_diagnostics};
+use siumai::Model;
+use siumai::core::{
     ApiModeId, ApiStability, ModelCatalog, ModelFamily, OfficialSource, PlatformId, ProfileId,
     ProtocolContractId, ProtocolId, ProviderId, ProviderInstanceId, ProviderProfile,
     ReplayDomainId, SupportScope, VerificationDate, VerificationEvidence, VerifiedFidelity,
     VerifiedSupportClaim,
 };
-use crate::providers::openai_compatible::{
-    ChatCompletionsDialect, OpenAiCompatibleApiMode, OpenAiCompatibleCredential,
-    OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile, OpenAiCompatibleProvider,
-    OpenAiCompatibleProviderBuilder, ResponsesWireDialect, WireFieldName,
+use siumai::providers::openai_compatible::{
+    OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleLanguageModel,
+    OpenAiCompatibleProfile, OpenAiCompatibleProvider, OpenAiCompatibleProviderBuilder,
 };
-use crate::transport::{EndpointConfig, OfficialOrigin};
-use crate::{CallOptions, ContentPart, LanguageModel, LanguageRequest, Message, Model, Siumai};
+use siumai::transport::{EndpointConfig, OfficialOrigin};
 use siumai_protocol_openai::chat_completions::{
-    API_MODE_ID as CHAT_API_MODE_ID, PROTOCOL_ID as CHAT_PROTOCOL_ID,
+    API_MODE_ID as CHAT_API_MODE_ID, ChatCompletionsDialect, PROTOCOL_ID as CHAT_PROTOCOL_ID,
 };
 
 const CREDENTIAL_CANARY: &str = "compatible-facade-secret-canary";
@@ -62,10 +62,6 @@ fn verified_profile() -> Result<OpenAiCompatibleProfile, Box<dyn std::error::Err
     )?)
 }
 
-fn profile_builder(profile: OpenAiCompatibleProfile, key: &str) -> OpenAiCompatibleProviderBuilder {
-    OpenAiCompatibleProvider::builder(profile, OpenAiCompatibleCredential::api_key(key))
-}
-
 fn accepts_compatible_provider(provider: &OpenAiCompatibleProvider) {
     let _ = provider;
 }
@@ -79,27 +75,27 @@ fn custom_and_verified_profiles_pass_through_the_typed_stages()
 -> Result<(), Box<dyn std::error::Error>> {
     let configured_instance = ProviderInstanceId::new();
     let custom = Siumai::builder()
-        .custom_provider(
-            profile_builder(custom_profile()?, "test-api-key"),
-            OpenAiCompatibleProviderBuilder::build,
-        )
-        .configure(|builder| {
-            builder
-                .with_provider_instance(configured_instance.clone())
-                .with_responses_wire_dialect(ResponsesWireDialect::compatible())
+        .openai_compatible()
+        .profile(custom_profile()?)
+        .api_key("test-api-key")
+        .configure_provider(|builder: OpenAiCompatibleProviderBuilder| {
+            builder.with_provider_instance(configured_instance.clone())
         })
         .build()?;
-    let verified =
-        Siumai::from_provider(profile_builder(verified_profile()?, "test-api-key").build()?);
+    let verified = Siumai::builder()
+        .openai_compatible()
+        .profile(verified_profile()?)
+        .credential(OpenAiCompatibleCredential::api_key("test-api-key"))
+        .build()?;
 
     let custom_model = custom.language("future-compatible-model")?;
     let verified_model = verified.language("future-compatible-model")?;
-    let _: &dyn LanguageModel = &custom_model;
-    let _: &dyn LanguageModel = &verified_model;
+    accepts_language_model(&custom_model);
+    accepts_language_model(&verified_model);
     accepts_compatible_provider(custom.provider());
     accepts_compatible_provider(verified.provider());
-    accepts_compatible_model(&custom_model);
-    accepts_compatible_model(&verified_model);
+    accepts_compatible_model(custom_model.model());
+    accepts_compatible_model(verified_model.model());
     assert_eq!(
         custom.provider().profile().provider_profile().id().as_str(),
         "custom-compatible"
@@ -132,9 +128,9 @@ fn custom_and_verified_profiles_pass_through_the_typed_stages()
 #[tokio::test]
 async fn custom_http_supports_unauthenticated_generation_and_streaming()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::{LanguageStreamEvent, StreamTerminal};
     use futures::StreamExt;
     use serde_json::json;
+    use siumai::{LanguageStreamEvent, StreamTerminal};
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -170,26 +166,25 @@ async fn custom_http_supports_unauthenticated_generation_and_streaming()
         .mount(&server)
         .await;
 
+    let profile = OpenAiCompatibleProfile::custom(
+        ProviderId::new("self-hosted")?,
+        format!("{}/v1", server.uri()),
+        ReplayDomainId::new("self-hosted")?,
+        OpenAiCompatibleApiMode::ChatCompletions,
+    )?;
     let ai = Siumai::builder()
-        .openai_compatible("self-hosted", format!("{}/v1", server.uri()))?
+        .openai_compatible()
+        .profile(profile)
+        .unauthenticated()
         .build()?;
-    let request = LanguageRequest::new(vec![Message::user("Hello")]);
     let client = ai.language("caller-owned-model")?;
-    assert_eq!(client.descriptor().platform(), Some("local"));
+    assert_eq!(client.descriptor().platform(), Some("custom-endpoint"));
     assert_eq!(
-        client
-            .generate(request.clone(), CallOptions::default())
-            .await?
-            .output_text()
-            .as_deref(),
+        client.generate("Hello").await?.output_text().as_deref(),
         Some("local answer")
     );
 
-    let events = client
-        .stream(request, CallOptions::default())
-        .await?
-        .collect::<Vec<_>>()
-        .await;
+    let events = client.stream("Hello").await?.collect::<Vec<_>>().await;
     assert_eq!(
         events
             .iter()
@@ -217,60 +212,22 @@ async fn custom_http_supports_unauthenticated_generation_and_streaming()
 fn compatible_stage_hub_client_and_error_diagnostics_redact_credentials()
 -> Result<(), Box<dyn std::error::Error>> {
     let stage = Siumai::builder()
-        .openai_compatible("custom-compatible", "https://custom-compatible.example/v1")?
-        .configure(|builder| builder.with_api_key(CREDENTIAL_CANARY));
+        .openai_compatible()
+        .profile(custom_profile()?)
+        .api_key(CREDENTIAL_CANARY);
     assert!(!format!("{stage:?}").contains(CREDENTIAL_CANARY));
     let hub = stage.build()?;
     let client = hub.language("future-compatible-model")?;
     assert!(!format!("{hub:?}").contains(CREDENTIAL_CANARY));
     assert!(!format!("{client:?}").contains(CREDENTIAL_CANARY));
 
-    let error = profile_builder(custom_profile()?, &format!("{CREDENTIAL_CANARY}\n"))
+    let error = Siumai::builder()
+        .openai_compatible()
+        .profile(custom_profile()?)
+        .api_key(format!("{CREDENTIAL_CANARY}\n"))
         .build()
         .expect_err("the provider-owned credential validator must reject control characters");
-    assert!(!format!("{error:?} {error}").contains(CREDENTIAL_CANARY));
-    Ok(())
-}
+    assert!(!error_diagnostics(&error).contains(CREDENTIAL_CANARY));
 
-#[tokio::test]
-async fn compatible_builder_decodes_reasoning_by_default_and_accepts_a_facade_dialect()
--> Result<(), Box<dyn std::error::Error>> {
-    use serde_json::json;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    let server = MockServer::start().await;
-    for (field, override_dialect) in [
-        ("reasoning_content", false),
-        ("reasoning", false),
-        ("thought", true),
-    ] {
-        Mock::given(method("POST"))
-            .and(path(format!("/{field}/chat/completions")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "choices":[{"index":0,"message":{"role":"assistant",(field):"plan","content":"answer"},"finish_reason":"stop"}]
-            })))
-            .expect(1).mount(&server).await;
-        let builder = Siumai::builder()
-            .openai_compatible("custom-compatible", format!("{}/{field}", server.uri()))?;
-        let builder = if override_dialect {
-            let dialect = ChatCompletionsDialect::generic()
-                .with_reasoning_output_field(WireFieldName::new(field)?);
-            builder.configure(|b| b.with_chat_dialect(dialect))
-        } else {
-            builder
-        };
-        let model = builder.build()?.language("future-model")?;
-        let response = model
-            .generate(
-                LanguageRequest::new(vec![Message::user("Hello")]),
-                CallOptions::default(),
-            )
-            .await?;
-        assert!(
-            matches!(response.content(), [ContentPart::Reasoning { text }, ContentPart::Text { .. }] if text == "plan")
-        );
-    }
-    server.verify().await;
     Ok(())
 }

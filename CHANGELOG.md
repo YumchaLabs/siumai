@@ -4,6 +4,33 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+### Added
+
+- *(openai-compatible)* **Default `reasoning_content` / `reasoning` decoding, multi-turn history replay, and public Chat dialect customization**:
+  - Added `ChatCompletionsDialect::openai_compatible()` decoding `reasoning_content` with `reasoning` fallback (ignoring empty strings and non-string fallback values) and replaying assistant `reasoning_content` across multi-turn / tool-loop calls, while keeping `ChatCompletionsDialect::generic()` strict for official OpenAI Chat Completions.
+  - Enabled `ChatCompletionsDialect::openai_compatible()` by default on generic `openai_compatible` endpoints (`OpenAiCompatibleProfile::custom_endpoint`, `OpenAiCompatibleProvider::custom`, `Siumai::builder().openai_compatible`), Azure OpenAI custom chat, and all 13 OpenAI-compatible presets (including OpenRouter, Ollama, vLLM, LM Studio, SiliconFlow, Together, Fireworks, DeepInfra, NVIDIA, Cerebras, Mistral, Perplexity).
+  - Exposed public `OpenAiCompatibleProfile::with_chat_dialect`, `OpenAiCompatibleProviderBuilder::{with_chat_dialect, with_responses_wire_dialect}`, ordered `ChatCompletionsDialect::{with_reasoning_output_fields, without_reasoning_output_fields, without_reasoning_input_field, reasoning_output_fields}`, and facade re-exports under `siumai::providers::openai_compatible`.
+- *(anthropic/bedrock)* **Claude 5.6 model hints, thinking titles, and Bedrock document citations**:
+  - Added `CLAUDE_OPUS_5_6` and `CLAUDE_SONNET_5_6` model constants across `siumai-provider-anthropic`, `siumai-provider-bedrock`, and `siumai` facade modules.
+  - Added `ThinkingDisplay::Titles` to Anthropic Messages options with automatic `thinking-display-titles-2026-12-01` beta header propagation.
+  - Added `BedrockDocumentCitations::enabled()` annotation for Bedrock Converse document citations (`source.text` encoding for UTF-8 `text/plain` documents) and sanitized `ResponseWarning` reporting when non-replayable assistant `ProviderOpaque` items are omitted.
+- *(openai/elevenlabs/volcengine)* **Web Search image results, `GPT_LIVE_1_2`, ElevenLabs batch metadata, and ARK video getters**:
+  - Automatically included `"web_search_call.results"` when OpenAI Responses `web_search` requests `OpenAiWebSearchContentType::Image`, added typed `OpenAiWebSearchResponseExt` / `OpenAiWebSearchResult` inspection helpers (preserving opaque replay), added `GPT_LIVE_1_2`, and added `code_interpreter_call` `store: false` replay regression tests.
+  - Preserved ElevenLabs batch transcription `character-cost` header (`character_cost`), `transcription_id`, and word-level `logprob` in `response.provider["elevenlabs"]` while keeping unknown token usage semantics intact.
+  - Added `ArkVideoTask::{resolution, ratio, duration}` typed getters for rendered Volcengine ARK video output parameters.
+
+### Fixed
+
+- *(openai-protocol)* **Chat Completions & Responses wire resilience across gateways and server round-trips**:
+  - Accepted explicit JSON `null` for Chat Completions `tool_calls`, SSE `delta`, and usage-only `choices`, and for Responses `annotations`, `reasoning.summary`, `reasoning.content`, and `message.content` while keeping completed tool `arguments` strict.
+  - Filtered empty `""` text and reasoning deltas before emitting `TextStart` / `ReasoningStart` (preserving whitespace deltas like `" "` and `"\n"`), ordered reasoning before text consistently across JSON/SSE/inbound paths, rejected legacy `function_call` explicitly with `ErrorKind::Unsupported`, and accepted `reasoning` fallback in inbound Chat Completions messages.
+  - Accepted empty `""` Responses SSE deltas without protocol errors and preserved previously observed `in_progress` token usage when `response.completed` carries null or partial usage.
+  - Enforced reserved assistant field conflict validation (`role`, `content`, `refusal`, `tool_calls`) on Chat Completions reasoning fields.
+- *(anthropic/bedrock/gemini/cohere)* **Schema enforcement failure safety and cross-protocol null/empty-delta guards**:
+  - Mapped `schema_enforcement_failed` stop reasons on Anthropic Messages and Bedrock Converse to `LanguageTermination::Incomplete` and prevented unvalidated text or tool calls from being emitted or executed.
+  - Accepted explicit `"citations": null` on Anthropic Messages text blocks without raising `ProtocolViolation`.
+  - Rejected non-boolean Gemini `thought` flags, suppressed phantom empty reasoning/text deltas across Gemini (Generate Content & Interactions), Bedrock Converse, and Cohere streams while preserving signed/redacted opaque replay state.
+
 ## [0.12.5](https://github.com/YumchaLabs/siumai/compare/v0.12.4...v0.12.5) - 2026-12-21
 
 ### Added

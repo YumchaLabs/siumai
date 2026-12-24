@@ -3549,3 +3549,227 @@ fn openai_and_resources_glob_imports_do_not_collide_on_models_module() {
     let _ = std::any::TypeId::of::<OpenAiModels>();
     let _ = std::any::TypeId::of::<remote_models::OpenAiModelObject>();
 }
+
+#[cfg(feature = "openai-compatible")]
+#[tokio::test]
+async fn facade_openai_compatible_decodes_reasoning_and_replays_history_by_default()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    use siumai::providers::openai_compatible::{ChatCompletionsDialect, WireFieldName};
+    use siumai::{CallOptions, ContentPart, LanguageModel, LanguageRequest, Message, Siumai};
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    for (field, override_dialect) in [
+        ("reasoning_content", false),
+        ("reasoning", false),
+        ("thought", true),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/{field}/chat/completions")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        (field): "plan",
+                        "content": "answer",
+                        "tool_calls": null
+                    },
+                    "finish_reason": "stop"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let builder = Siumai::builder()
+            .openai_compatible("custom-compatible", format!("{}/{field}", server.uri()))?;
+        let builder = if override_dialect {
+            let dialect = ChatCompletionsDialect::generic()
+                .with_reasoning_output_field(WireFieldName::new(field)?);
+            builder.configure(|b| b.with_chat_dialect(dialect))
+        } else {
+            builder
+        };
+        let model = builder.build()?.language("future-model")?;
+        let response = model
+            .generate(
+                LanguageRequest::new(vec![Message::user("Hello")]),
+                CallOptions::default(),
+            )
+            .await?;
+        assert!(matches!(
+            response.content(),
+            [ContentPart::Reasoning { text }, ContentPart::Text { text: answer }]
+                if text == "plan" && answer == "answer"
+        ));
+
+        if !override_dialect && field == "reasoning_content" {
+            // Turn 2: replaying assistant history projected from Turn 1 must succeed and send reasoning_content.
+            Mock::given(method("POST"))
+                .and(path("/replay/chat/completions"))
+                .and(body_partial_json(json!({
+                    "messages": [
+                        {"role": "user", "content": "Hello"},
+                        {"role": "assistant", "content": "answer", "reasoning_content": "plan"},
+                        {"role": "user", "content": "Follow up"}
+                    ]
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "done"},
+                        "finish_reason": "stop"
+                    }]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let replay_model = Siumai::builder()
+                .openai_compatible("custom-compatible", format!("{}/replay", server.uri()))?
+                .build()?
+                .language("future-model")?;
+            let assistant = response
+                .project_assistant_history()
+                .into_message()
+                .expect("projected assistant history");
+            let turn2 = replay_model
+                .generate(
+                    LanguageRequest::new(vec![
+                        Message::user("Hello"),
+                        assistant,
+                        Message::user("Follow up"),
+                    ]),
+                    CallOptions::default(),
+                )
+                .await?;
+            assert_eq!(turn2.output_text().as_deref(), Some("done"));
+        }
+    }
+    server.verify().await;
+    Ok(())
+}
+
+#[cfg(all(feature = "openai-compatible", feature = "server-openai"))]
+#[tokio::test]
+async fn facade_server_and_openai_compatible_round_trip_reasoning()
+-> Result<(), Box<dyn std::error::Error>> {
+    use futures::StreamExt;
+    use siumai::core::{
+        LanguageCompletionReason, LanguageResponse, LanguageStreamEvent, LanguageTermination,
+        ModelId, StreamTerminal, Usage,
+    };
+    use siumai::server::{
+        encode_language_response_as_openai_chat_json, encode_language_stream_as_openai_sse,
+    };
+    use siumai::{CallOptions, ContentPart, LanguageModel, LanguageRequest, Message, Siumai};
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let canonical = LanguageResponse::new(
+        LanguageTermination::Completed(LanguageCompletionReason::Stop),
+        vec![
+            ContentPart::Reasoning {
+                text: "server thought".to_string(),
+            },
+            ContentPart::text("server answer"),
+        ],
+        Usage::default(),
+    )?
+    .with_id("chatcmpl-roundtrip")
+    .with_model(ModelId::new("served-model")?);
+
+    let json_value = encode_language_response_as_openai_chat_json(&canonical, "served-model")?;
+
+    let stream_events = vec![
+        LanguageStreamEvent::Started {
+            id: Some("chatcmpl-roundtrip".to_string()),
+            model: Some(ModelId::new("served-model")?),
+        },
+        LanguageStreamEvent::ReasoningStart {
+            id: "r-0".to_string(),
+        },
+        LanguageStreamEvent::ReasoningDelta {
+            id: "r-0".to_string(),
+            delta: "server thought".to_string(),
+        },
+        LanguageStreamEvent::ReasoningEnd {
+            id: "r-0".to_string(),
+        },
+        LanguageStreamEvent::TextStart {
+            id: "t-0".to_string(),
+        },
+        LanguageStreamEvent::TextDelta {
+            id: "t-0".to_string(),
+            delta: "server answer".to_string(),
+        },
+        LanguageStreamEvent::TextEnd {
+            id: "t-0".to_string(),
+        },
+        LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+            response: Box::new(canonical.clone()),
+        }),
+    ];
+    let mut sse_body = Vec::new();
+    let source =
+        siumai::core::stream::established_stream(siumai::core::Cancellation::new(), move |_| {
+            futures::stream::iter(stream_events.into_iter().map(Ok))
+        });
+    let mut sse_stream = encode_language_stream_as_openai_sse(source, "served-model");
+    while let Some(chunk) = sse_stream.next().await {
+        sse_body.extend_from_slice(&chunk?);
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream": false})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_value))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream": true})))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let model = Siumai::builder()
+        .openai_compatible("siumai-gateway", format!("{}/v1", server.uri()))?
+        .build()?
+        .language("served-model")?;
+    let request = LanguageRequest::new(vec![Message::user("Hi")]);
+
+    let decoded = model
+        .generate(request.clone(), CallOptions::default())
+        .await?;
+    assert!(matches!(
+        decoded.content(),
+        [ContentPart::Reasoning { text }, ContentPart::Text { text: answer }]
+            if text == "server thought" && answer == "server answer"
+    ));
+
+    let events = model
+        .stream(request, CallOptions::default())
+        .await?
+        .collect::<Vec<_>>()
+        .await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LanguageStreamEvent::ReasoningDelta { delta, .. } if delta == "server thought"
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+            if matches!(
+                response.content(),
+                [ContentPart::Reasoning { text }, ContentPart::Text { text: answer }]
+                    if text == "server thought" && answer == "server answer"
+            )
+    ));
+    server.verify().await;
+    Ok(())
+}

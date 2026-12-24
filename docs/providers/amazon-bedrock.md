@@ -43,9 +43,13 @@ and response mapping, EventStream framing, and Rerank page boundaries.
 `output_config.effort`. `anthropic_beta` sets `additionalModelRequestFields.anthropic_beta` for
 explicit Claude beta opt-ins. `nova_top_k` sends values from 0 through 128 for supported Nova v1
 understanding models. `with_service_tier` and `with_performance_latency` set the corresponding
-Converse request fields. The provider validates known sampling and thinking conflicts before
-submission. The Claude-on-Bedrock hints checked on 2026-12-07 include `anthropic.claude-fable-5-2`
-and `anthropic.claude-mythos-5-2`. [Bedrock model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html) ·
+Converse request fields. `BedrockDocumentCitations::enabled()` opts a document part into Bedrock
+citations (encoding `text/plain` documents via `source.text`). Non-replayable assistant
+`ProviderOpaque` parts produce a sanitized warning instead of failing silently, and
+`schema_enforcement_failed` stop reasons are mapped to `Incomplete` without releasing unvalidated
+tool calls. The Claude-on-Bedrock hints checked on 2026-12-24 include `anthropic.claude-opus-5-6`,
+`anthropic.claude-sonnet-5-6`, `anthropic.claude-fable-5-2`, and `anthropic.claude-mythos-5-2`.
+[Bedrock model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html) ·
 [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html)
 
 ## Rerank text candidates

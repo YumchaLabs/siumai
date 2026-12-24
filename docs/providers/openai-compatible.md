@@ -112,6 +112,14 @@ expects bearer authentication. The same model supports `language::stream(&model,
 `your-served-model` with a model the endpoint serves. Construction and model binding are
 synchronous and network-free.
 
+Generic OpenAI-compatible endpoints and all 13 presets use `ChatCompletionsDialect::openai_compatible()`
+by default: responses and SSE deltas decode `reasoning_content` (with `reasoning` fallback, ignoring
+empty deltas and non-string fallback values), and multi-turn assistant history replays `reasoning_content`
+when reasoning parts are present. Override this behavior on any gateway via
+`OpenAiCompatibleProviderBuilder::with_chat_dialect` or `OpenAiCompatibleProfile::with_chat_dialect`
+(for example, `ChatCompletionsDialect::generic()` for strict OpenAI-only wire behavior or custom
+`WireFieldName` mappings).
+
 ## Choose an explicit profile
 
 Use `OpenAiCompatibleProfile::custom` for a trusted developer-configured HTTP(S) address, including
