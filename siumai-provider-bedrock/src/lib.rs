@@ -32,7 +32,7 @@ mod provider;
 mod rerank;
 mod sigv4;
 
-pub use annotations::{BedrockCachePoint, BedrockCacheTtl};
+pub use annotations::{BedrockCachePoint, BedrockCacheTtl, BedrockDocumentCitations};
 pub use auth::{
     BedrockCredential, BedrockCredentialError, BedrockCredentialSource, BedrockSigV4Credentials,
 };

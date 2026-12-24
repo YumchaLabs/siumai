@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use siumai_core::{
     CallOptions, Error, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, Model,
-    ModelDescriptor, ModelOperation,
+    ModelDescriptor, ModelOperation, Warning,
 };
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestPlan};
 
@@ -39,9 +39,9 @@ impl BedrockLanguageModel {
         request: LanguageRequest,
         options: &CallOptions,
         streaming: bool,
-    ) -> Result<RequestPlan, Error> {
+    ) -> Result<(RequestPlan, Vec<Warning>), Error> {
         let options_value = typed_options(options, self)?;
-        let body = request::encode(
+        let (body, warnings) = request::encode(
             &self.descriptor,
             request,
             options_value,
@@ -54,7 +54,10 @@ impl BedrockLanguageModel {
         } else {
             ("converse", "application/json")
         };
-        http::plan(self, action, accept, &body, ReplaySafety::Never)
+        Ok((
+            http::plan(self, action, accept, &body, ReplaySafety::Never)?,
+            warnings,
+        ))
     }
 }
 
@@ -77,13 +80,14 @@ impl LanguageModel for BedrockLanguageModel {
     ) -> Result<LanguageResponse, Error> {
         let result = async {
             let options = options.resolve_deadline().map_err(Error::from)?;
-            let plan = self.plan(request, &options, false)?;
+            let (plan, warnings) = self.plan(request, &options, false)?;
             let response = self.transport.execute(plan, options).await?;
             let (status, headers, body) = response.into_parts();
             if !status.is_success() {
                 return Err(http::response_error(status, &headers, &body));
             }
             response::decode(&self.descriptor, http::request_id(&headers), &body)
+                .map(|response| response.with_warnings(warnings))
         }
         .await;
         result.map_err(|error| http::with_context(error, self, ModelOperation::Generate))
@@ -96,7 +100,7 @@ impl LanguageModel for BedrockLanguageModel {
     ) -> Result<LanguageStream, Error> {
         let result = async {
             let options = options.resolve_deadline().map_err(Error::from)?;
-            let plan = self.plan(request, &options, true)?;
+            let (plan, warnings) = self.plan(request, &options, true)?;
             let cancellation = options.cancellation().clone();
             let response = self.transport.execute_stream(plan, options).await?;
             let (status, headers, body) = response.into_parts();
@@ -124,6 +128,7 @@ impl LanguageModel for BedrockLanguageModel {
                 cancellation,
                 http::request_id(&headers),
                 body,
+                warnings,
             ))
         }
         .await;

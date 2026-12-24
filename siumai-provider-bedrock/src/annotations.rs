@@ -14,6 +14,25 @@ use crate::models::{
     CLAUDE_SONNET_5_5,
 };
 
+/// Enable [document citations](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_DocumentBlock.html)
+/// on a user document part. Plain text must be UTF-8 and is sent as source.text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct BedrockDocumentCitations {}
+
+impl BedrockDocumentCitations {
+    pub const fn enabled() -> Self {
+        Self {}
+    }
+}
+
+impl TypedProviderAnnotation for BedrockDocumentCitations {
+    type Target = siumai_core::ContentAnnotationTarget;
+    const NAMESPACE: &'static str = "bedrock-document-citations";
+    const API_MODE: Option<&'static str> = Some(BEDROCK_CONVERSE_API_MODE_ID);
+}
+
 /// Lifetime requested for a prompt cache checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BedrockCacheTtl {

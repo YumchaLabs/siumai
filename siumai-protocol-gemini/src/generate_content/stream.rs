@@ -348,7 +348,10 @@ impl GenerateContentStreamDecoder {
         self.part_bytes += bytes;
         let code_part = is_code_part(&part);
         let text = part.get("text").and_then(Value::as_str).map(str::to_string);
-        let reasoning = part.get("thought").and_then(Value::as_bool) == Some(true);
+        let reasoning = super::language::response_thought(&part)?;
+        if text.as_deref() == Some("") && compatible_text_part(&part) {
+            return Ok(());
+        }
 
         if let Some(text) = text
             && !code_part
@@ -360,7 +363,11 @@ impl GenerateContentStreamDecoder {
             } else {
                 TextKind::Text
             };
-            self.open_text(kind, part_index, events);
+            if text.is_empty() {
+                self.close_open_text(events);
+            } else {
+                self.open_text(kind, part_index, events);
+            }
             if companion {
                 let mut projected = Vec::new();
                 project_response_part(
@@ -780,6 +787,55 @@ mod tests {
                 ReplayDomainId::new("google-gemini-api").unwrap(),
             ));
         GenerateContentStreamDecoder::new(scope, ModelId::new("gemini-3.6-flash").unwrap())
+    }
+
+    #[test]
+    fn malformed_thought_cannot_merge_into_a_preceding_text_part() {
+        for flag in [json!("true"), json!(null), json!(1)] {
+            let frame = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"ok"},{"text":"","thought":flag}]},"finishReason":"STOP"}]});
+            let mut decoder = decoder();
+            let error =
+                project_response_value(&frame, &decoder.scope, &decoder.requested_model, None)
+                    .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert_eq!(
+                decoder.decode(&frame.to_string()).unwrap_err().kind(),
+                ErrorKind::Protocol
+            );
+        }
+    }
+
+    #[test]
+    fn empty_parts_only_retain_native_metadata() {
+        let signed = json!({"text":"","thought":true,"thoughtSignature":"c2ln"});
+        let frame = json!({"candidates":[{"content":{"role":"model","parts":[{"text":""},{"text":"","thought":true},signed]},"finishReason":"STOP"}]});
+        let mut decoder = decoder();
+        let buffered =
+            project_response_value(&frame, &decoder.scope, &decoder.requested_model, None)
+                .unwrap()
+                .unwrap();
+        let events = decoder.decode(&frame.to_string()).unwrap();
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            LanguageStreamEvent::ReasoningStart { .. }
+                | LanguageStreamEvent::ReasoningDelta { .. }
+                | LanguageStreamEvent::TextStart { .. }
+                | LanguageStreamEvent::TextDelta { .. }
+        )));
+        assert!(events.iter().any(
+            |e| matches!(e,LanguageStreamEvent::ProviderOpaque(item) if item.data()==&signed)
+        ));
+        let terminal = decoder.finish().unwrap();
+        let [LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })] =
+            terminal.as_slice()
+        else {
+            panic!("missing terminal")
+        };
+        for result in [&buffered, response.as_ref()] {
+            assert!(
+                matches!(result.content(), [ContentPart::ProviderOpaque(item)] if item.data()==&signed)
+            );
+        }
     }
 
     #[test]

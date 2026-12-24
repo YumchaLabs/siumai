@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, Error, GenerationConfig, LanguageRequest, MessageRole, ModelDescriptor,
-    ToolChoice, ToolSpec,
+    ToolChoice, ToolSpec, Warning,
 };
 
 use crate::annotations::{cache_point, validate_cache_points};
@@ -27,7 +27,7 @@ pub(super) fn encode(
     tools_disabled: bool,
     streaming: bool,
     max_request_bytes: usize,
-) -> Result<Value, Error> {
+) -> Result<(Value, Vec<Warning>), Error> {
     let model_id = descriptor.model().as_str();
     let managed_prompt = is_managed_prompt(model_id);
     if managed_prompt {
@@ -60,7 +60,11 @@ pub(super) fn encode(
         Error::invalid_input("invalid Bedrock language request").with_source(source)
     })?;
 
-    let PlannedMessages { system, turns } = plan_messages(descriptor, &request)?;
+    let PlannedMessages {
+        system,
+        turns,
+        warnings,
+    } = plan_messages(descriptor, &request)?;
     if turns.is_empty() && !managed_prompt {
         return Err(Error::invalid_input(
             "Bedrock Converse requires a conversational turn",
@@ -199,7 +203,7 @@ pub(super) fn encode(
     for (turn, index, media) in attachments {
         media.encode(&mut body["messages"][turn]["content"][index]);
     }
-    Ok(body)
+    Ok((body, warnings))
 }
 
 struct PlannedBlock<'a> {
@@ -212,6 +216,7 @@ type PlannedTurn<'a> = (&'static str, Vec<PlannedBlock<'a>>);
 struct PlannedMessages<'a> {
     system: Vec<Value>,
     turns: Vec<PlannedTurn<'a>>,
+    warnings: Vec<Warning>,
 }
 
 fn is_instruction(role: MessageRole) -> bool {
@@ -223,6 +228,7 @@ fn plan_messages<'a>(
     request: &'a LanguageRequest,
 ) -> Result<PlannedMessages<'a>, Error> {
     let mut system = Vec::new();
+    let mut warnings = Vec::new();
     let mut turns: Vec<PlannedTurn<'a>> = Vec::new();
     for message in &request.messages {
         let role = message.role();
@@ -234,6 +240,20 @@ fn plan_messages<'a>(
         let mut blocks = Vec::new();
         for part in message.content() {
             let checkpoint = cache_point(part.annotations())?;
+            let citations = part
+                .annotations()
+                .decode::<crate::BedrockDocumentCitations>()
+                .map_err(|source| {
+                    Error::invalid_input("invalid Bedrock document citations").with_source(source)
+                })?
+                .is_some();
+            if citations
+                && !matches!(part.content(), ContentPart::Media(media) if role == MessageRole::User && image_format(&media.media_type).is_none())
+            {
+                return Err(Error::invalid_input(
+                    "Bedrock citations require a user document",
+                ));
+            }
             let mut attachment = None;
             let wire = match part.content() {
                 ContentPart::Text { text } => {
@@ -246,11 +266,12 @@ fn plan_messages<'a>(
                 }
                 ContentPart::Media(media) if role == MessageRole::User => {
                     let (wire, source) = if image_format(&media.media_type).is_some() {
-                        plan_image(media)?
+                        let (wire, image) = plan_image(media)?;
+                        (wire, Some(image))
                     } else {
-                        plan_document(media)?
+                        plan_document(media, citations)?
                     };
-                    attachment = Some(source);
+                    attachment = source;
                     Some(wire)
                 }
                 ContentPart::ToolCall(call) => {
@@ -290,7 +311,17 @@ fn plan_messages<'a>(
                     ));
                 }
                 // The visible copy is observational; only signed or redacted state can be replayed.
-                ContentPart::Reasoning { .. } | ContentPart::ProviderOpaque(_) => None,
+                ContentPart::Reasoning { .. } => None,
+                ContentPart::ProviderOpaque(_) => {
+                    // A single static warning covers all omissions, including untrusted kinds.
+                    if warnings.is_empty() {
+                        warnings.push(Warning::provider(
+                            "bedrock_opaque_omitted",
+                            "Bedrock omitted assistant content that could not be replayed.",
+                        ));
+                    }
+                    None
+                }
                 _ => {
                     return Err(Error::unsupported(
                         "content is unsupported in this Bedrock message role",
@@ -338,7 +369,11 @@ fn plan_messages<'a>(
             turns.push((wire_role, blocks));
         }
     }
-    Ok(PlannedMessages { system, turns })
+    Ok(PlannedMessages {
+        system,
+        turns,
+        warnings,
+    })
 }
 
 fn validate_turns(turns: &[PlannedTurn<'_>]) -> Result<(), Error> {
@@ -519,7 +554,7 @@ mod tests {
             let history = response.project_assistant_history().into_message().unwrap();
             let request =
                 LanguageRequest::new(vec![Message::user("first"), history, Message::user("next")]);
-            let body = encode(
+            let (body, warnings) = encode(
                 target.descriptor(),
                 request,
                 BedrockConverseOptions::default(),
@@ -528,6 +563,8 @@ mod tests {
                 4096,
             )
             .unwrap();
+            assert_eq!(warnings.len(), usize::from(!replays));
+            assert!(!format!("{warnings:?}").contains("fixture-signature"));
             let expected = if replays {
                 json!([signed, redacted, {"text":"answer"}])
             } else {

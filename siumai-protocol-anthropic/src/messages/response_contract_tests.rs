@@ -1099,6 +1099,15 @@ fn streamed_known_tool_caller_is_validated_before_local_events() {
     let events = valid
         .decode(&json!({"type": "content_block_stop", "index": 0}).to_string())
         .expect("known caller completes as a local call");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, LanguageStreamEvent::ToolCall(_)))
+    );
+    valid
+        .decode(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#)
+        .unwrap();
+    let events = valid.decode(r#"{"type":"message_stop"}"#).unwrap();
     assert!(events.iter().any(|event| matches!(
         event,
         LanguageStreamEvent::ToolCall(call)
@@ -2806,4 +2815,86 @@ fn decode_usage_includes_cache_buckets_handles_partial_iterations_and_preserves_
     );
     assert_eq!(overflow.usage().input_tokens, UsageValue::Unknown);
     assert_eq!(overflow.usage().total_tokens, UsageValue::Unknown);
+}
+
+#[test]
+fn text_citations_accept_null_and_reject_wrong_types() {
+    for citations in [json!(null), json!([]), json!(false), json!({})] {
+        let block = json!({"type":"text","text":"answer","citations":citations});
+        let message = json!({"type":"message","role":"assistant","model":model().as_str(),"id":"msg_text","usage":{}});
+        let mut body = message.clone();
+        body["content"] = json!([block]);
+        body["stop_reason"] = json!("end_turn");
+        let response = decode_response(body.to_string().as_bytes(), &scope(), &model());
+        let mut decoder = MessagesStreamDecoder::new(scope(), model());
+        let frames = [
+            json!({"type":"message_start","message":message}),
+            json!({"type":"content_block_start","index":0,"content_block":block}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location","document_index":0}}}),
+            json!({"type":"content_block_stop","index":0}),
+        ];
+        let streamed = frames
+            .iter()
+            .map(|frame| decoder.decode(&frame.to_string()))
+            .collect::<Result<Vec<_>, _>>();
+        if citations.is_null() || citations.is_array() {
+            assert_eq!(response.unwrap().content(), &[ContentPart::text("answer")]);
+            assert!(
+                streamed
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .any(|e| matches!(e, LanguageStreamEvent::Citation(_)))
+            );
+        } else {
+            assert!(response.is_err());
+            assert_eq!(streamed.unwrap_err().kind(), ErrorKind::Protocol);
+        }
+    }
+}
+
+#[test]
+fn schema_failure_never_releases_text_or_callable_tools_in_terminal_output() {
+    let reason = "schema_enforcement_failed";
+    let message = json!({"type":"message","role":"assistant","model":model().as_str(),"id":"msg_schema","usage":{"input_tokens":4}});
+    let text = json!({"type":"text","text":"{","citations":null});
+    let tool = json!({"type":"tool_use","id":"u1","name":"lookup","input":{}});
+    let mut body = message.clone();
+    body["content"] = json!([text, tool]);
+    body["stop_reason"] = json!(reason);
+    let buffered = decode_response(body.to_string().as_bytes(), &scope(), &model()).unwrap();
+    for input in ["{}", "{"] {
+        let mut decoder = MessagesStreamDecoder::new(scope(), model());
+        let mut events = Vec::new();
+        for frame in [
+            json!({"type":"message_start","message":message}),
+            json!({"type":"content_block_start","index":0,"content_block":text}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":tool}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":input}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":reason,"stop_details":{"type":reason}}}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(decoder.decode(&frame.to_string()).unwrap());
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, LanguageStreamEvent::ToolCall(_)))
+        );
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            events.last()
+        else {
+            panic!("missing terminal")
+        };
+        for result in [&buffered, response.as_ref()] {
+            assert_eq!(
+                result.termination(),
+                &LanguageTermination::Incomplete(LanguageIncompleteReason::Other(reason.into()))
+            );
+            assert!(result.content().is_empty());
+            assert_eq!(result.usage().input_tokens, UsageValue::Known(4));
+        }
+    }
 }

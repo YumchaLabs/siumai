@@ -216,10 +216,15 @@ impl TypedProviderOptions for ElevenLabsTranscriptionOptions {
 /// Lightweight final-result transcription model sharing one provider runtime.
 ///
 /// Known realtime and non-transcription models are rejected before submission.
-/// When ElevenLabs returns a word `type` or `speaker_id`, `TranscriptionResponse::provider`
+/// The elevenlabs metadata namespace preserves the optional transcription ID,
+/// [character cost](https://elevenlabs.io/docs/api-reference/introduction) and
+/// [word log probabilities](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
+/// (2026-12-24). Character cost is independent of token usage.
+/// When ElevenLabs returns a word logprob, `type` or `speaker_id`, `TranscriptionResponse::provider`
 /// contains a `words` array in provider order, including entries without timestamps
 /// (such as some audio events). Each entry contains `text`, `start`, `end`, `type`,
 /// and `speaker_id`, with missing optional values represented as JSON null.
+/// A word also includes its logprob when present.
 /// Portable segments still contain only entries with both timestamps.
 #[derive(Clone)]
 pub struct ElevenLabsTranscriptionModel {
@@ -394,6 +399,7 @@ struct TranscriptionWire {
     language_probability: Option<f64>,
     #[serde(default)]
     words: Vec<WordWire>,
+    transcription_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -407,6 +413,7 @@ struct WordWire {
     kind: Option<String>,
     #[serde(default)]
     speaker_id: Option<String>,
+    logprob: Option<f64>,
 }
 
 fn decode_response(
@@ -438,25 +445,41 @@ fn decode_response(
     let mut provider = BTreeMap::new();
     provider.insert("transport_attempts".to_string(), Value::from(attempts));
     provider.insert("word_count".to_string(), Value::from(wire.words.len()));
+    let mut native = serde_json::Map::new();
+    if let Some(id) = wire.transcription_id {
+        native.insert("transcription_id".into(), Value::String(id));
+    }
+    if let Some(cost) = first_header_text(&headers, &["character-cost"]).and_then(character_cost) {
+        native.insert("character_cost".into(), cost);
+    }
     if wire
         .words
         .iter()
-        .any(|word| word.kind.is_some() || word.speaker_id.is_some())
+        .any(|word| word.kind.is_some() || word.speaker_id.is_some() || word.logprob.is_some())
     {
         let words = wire
             .words
             .iter()
             .map(|word| {
-                serde_json::json!({
+                let mut item = serde_json::json!({
                     "text": word.text,
                     "start": word.start,
                     "end": word.end,
                     "type": word.kind,
                     "speaker_id": word.speaker_id,
-                })
+                });
+                if let Some(logprob) = word.logprob {
+                    item["logprob"] = Value::from(logprob);
+                }
+                item
             })
             .collect();
-        provider.insert("words".to_string(), Value::Array(words));
+        let words = Value::Array(words);
+        native.insert("words".into(), words.clone());
+        provider.insert("words".to_string(), words);
+    }
+    if !native.is_empty() {
+        provider.insert("elevenlabs".into(), Value::Object(native));
     }
     if let Some(probability) = wire.language_probability {
         provider.insert("language_probability".to_string(), Value::from(probability));
@@ -499,6 +522,15 @@ fn audio_file_name(media_type: &str) -> Result<&'static str, Error> {
         }
     };
     Ok(file_name)
+}
+
+fn character_cost(raw: &str) -> Option<Value> {
+    let raw = raw.trim();
+    if let Ok(cost) = raw.parse::<u64>() {
+        return Some(Value::from(cost));
+    }
+    let cost = raw.parse::<f64>().ok()?;
+    (cost.is_finite() && cost >= 0.0).then(|| Value::from(cost))
 }
 
 fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
@@ -553,6 +585,41 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn cost_accepts_only_finite_nonnegative_numbers() {
+        assert_eq!(character_cost("0"), Some(Value::from(0)));
+        assert_eq!(character_cost("42"), Some(Value::from(42)));
+        for invalid in ["", "garbage", "-1", "NaN", "inf", "1e999"] {
+            assert!(character_cost(invalid).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_metadata_preserves_word_logprobs_without_confidence_or_tokens() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/speech-to-text"))
+            .respond_with(ResponseTemplate::new(200).insert_header("character-cost", "2.5")
+            .set_body_json(serde_json::json!({"text":"hello", "transcription_id":"tr_1",
+                "words":[{"text":"hello","start":0.0,"end":0.5,"logprob":-1.25},{"text":" ","logprob":null}]})))
+            .mount(&server).await;
+        let response = provider(&server)
+            .transcription(models::SCRIBE_V3)
+            .unwrap()
+            .transcribe(
+                TranscriptionRequest::new(vec![1_u8], "audio/mpeg").unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        let native = &response.provider["elevenlabs"];
+        assert_eq!(native["character_cost"], 2.5);
+        assert_eq!(native["transcription_id"], "tr_1");
+        assert_eq!(native["words"][0]["logprob"], -1.25);
+        assert!(native["words"][1].get("logprob").is_none());
+        assert!(response.confidence.is_none() && response.segments[0].confidence.is_none());
+        assert_eq!(response.usage, Usage::default());
+    }
+
     #[tokio::test]
     async fn final_transcription_preserves_segments_and_unknown_usage() {
         let server = MockServer::start().await;
@@ -602,6 +669,16 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(
+            response.provider["elevenlabs"]
+                .get("character_cost")
+                .is_none()
+        );
+        assert!(
+            response.provider["elevenlabs"]
+                .get("transcription_id")
+                .is_none()
+        );
         assert_eq!(response.text, "hello world");
         assert_eq!(response.language.as_deref(), Some("en"));
         assert!(response.confidence.is_none());

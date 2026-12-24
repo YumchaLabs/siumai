@@ -27,7 +27,9 @@ use super::wire::{StreamEventWire, StreamMessageDeltaWire, StreamMessageStartWir
 /// The explicit `message_stop` event is the only successful protocol terminal;
 /// clean EOF before it is an unexpected-EOF failure.
 /// A thinking block requires a signature by `content_block_stop`.
-/// A tool block with truncated JSON is discarded only if the terminal reason is `max_tokens`.
+/// Text and tool input deltas are provisional. Tool calls are emitted at message stop
+/// after validation. A schema enforcement failure discards all provisional content,
+/// including truncated tool input. Token exhaustion can also truncate a tool block.
 pub struct MessagesStreamDecoder {
     scope: ProviderScope,
     requested_model: ModelId,
@@ -247,9 +249,6 @@ impl MessagesStreamDecoder {
         let mut events = Vec::new();
         for part in &parts {
             match part {
-                ContentPart::ToolCall(call) => {
-                    events.push(LanguageStreamEvent::ToolCall(call.clone()))
-                }
                 ContentPart::Citation(citation) => {
                     events.push(LanguageStreamEvent::Citation(citation.clone()))
                 }
@@ -294,14 +293,13 @@ impl MessagesStreamDecoder {
                     reason: "stream changed its stop reason",
                 });
             }
-            let is_refusal = stop_reason == "refusal";
-            self.stop_reason = Some(stop_reason);
-            if is_refusal {
-                // A refusal invalidates all content accumulated before the
-                // terminal delta. The final canonical response is rebuilt as
-                // a refusal rather than a successful answer.
+            if matches!(
+                stop_reason.as_str(),
+                "refusal" | "schema_enforcement_failed"
+            ) {
                 self.completed_blocks.clear();
             }
+            self.stop_reason = Some(stop_reason);
         }
         if let Some(stop_sequence) = delta.stop_sequence {
             self.stop_sequence = Some(stop_sequence);
@@ -334,6 +332,10 @@ impl MessagesStreamDecoder {
     fn message_stop(&mut self) -> Result<Vec<LanguageStreamEvent>, MessagesCodecError> {
         self.ensure_started()?;
         let mut events = Vec::new();
+        if self.stop_reason.as_deref() == Some("schema_enforcement_failed") {
+            self.active_blocks.clear();
+            self.truncated_tool_input = false;
+        }
         if !self.active_blocks.is_empty() {
             if self.stop_reason.as_deref() == Some("max_tokens")
                 && self
@@ -391,6 +393,12 @@ impl MessagesStreamDecoder {
             usage_wire: &self.usage,
             provider: std::mem::take(&mut self.provider_metadata),
         })?;
+        // Only the terminal response can confirm that strict tool inputs are usable.
+        for part in response.content() {
+            if let ContentPart::ToolCall(call) = part {
+                events.push(LanguageStreamEvent::ToolCall(call.clone()));
+            }
+        }
         let usage = response.usage().clone();
         events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(usage)));
         events.push(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
@@ -751,6 +759,9 @@ impl ActiveBlock {
                         reason: "citations_delta omitted its citation",
                     },
                 )?;
+                if block.get("citations").is_some_and(Value::is_null) {
+                    block.remove("citations");
+                }
                 let citations = block
                     .entry("citations".to_string())
                     .or_insert_with(|| Value::Array(Vec::new()))

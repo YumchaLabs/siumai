@@ -31,8 +31,8 @@ pub use siumai_provider_bedrock::{
     BEDROCK_CONVERSE_API_MODE_ID, BEDROCK_INVOKE_API_MODE_ID, BEDROCK_PROVIDER_ID,
     BEDROCK_RERANK_API_MODE_ID, BedrockCachePoint, BedrockCacheTtl, BedrockConfigError,
     BedrockConverseOptions, BedrockCredential, BedrockCredentialError, BedrockCredentialSource,
-    BedrockEmbeddingDialect, BedrockEmbeddingInputType, BedrockEmbeddingModel,
-    BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
+    BedrockDocumentCitations, BedrockEmbeddingDialect, BedrockEmbeddingInputType,
+    BedrockEmbeddingModel, BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
     BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
     BedrockImageEditModel, BedrockImageEditOptions, BedrockImageModel, BedrockImageOptions,
     BedrockImageQuality, BedrockImageStyle, BedrockLanguageModel, BedrockOutpaintingMode,
@@ -56,6 +56,21 @@ pub mod options {
     };
 }
 
+/// Request citations on a UTF-8 document attached to a user message.
+///
+/// ```
+/// use siumai::bedrock::{annotations::BedrockDocumentCitations, models};
+/// use siumai::core::{Message, MessagePart};
+///
+/// let document = MessagePart::file_bytes("text/plain", "The office opens at nine.".as_bytes())
+///     .with_provider_annotation(&BedrockDocumentCitations::enabled())?;
+/// let message = Message::user_parts([MessagePart::text("When does the office open?"), document])?;
+/// assert_eq!(models::CLAUDE_OPUS_5_6, "anthropic.claude-opus-5-6");
+/// assert_eq!(models::CLAUDE_SONNET_5_6, "anthropic.claude-sonnet-5-6");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub mod annotations {
-    pub use siumai_provider_bedrock::{BedrockCachePoint, BedrockCacheTtl};
+    pub use siumai_provider_bedrock::{
+        BedrockCachePoint, BedrockCacheTtl, BedrockDocumentCitations,
+    };
 }

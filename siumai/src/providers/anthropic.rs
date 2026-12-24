@@ -14,11 +14,21 @@ pub mod models {
         CLAUDE_HAIKU_4_5_20251001, CLAUDE_HAIKU_5_5, CLAUDE_MYTHOS_5, CLAUDE_MYTHOS_5_1,
         CLAUDE_MYTHOS_5_2, CLAUDE_MYTHOS_PREVIEW, CLAUDE_OPUS_4_1_20250805, CLAUDE_OPUS_4_5,
         CLAUDE_OPUS_4_5_20251101, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5,
-        CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_5, CLAUDE_SONNET_4_5_20250929, CLAUDE_SONNET_4_6,
-        CLAUDE_SONNET_5, CLAUDE_SONNET_5_5, current_models,
+        CLAUDE_OPUS_5_5, CLAUDE_OPUS_5_6, CLAUDE_SONNET_4_5, CLAUDE_SONNET_4_5_20250929,
+        CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5, CLAUDE_SONNET_5_6, current_models,
     };
 }
 
+/// Enable short thinking titles on a Messages call. The provider adds the beta header.
+///
+/// ```
+/// use siumai::anthropic::{messages::ThinkingDisplay, models, options::{AnthropicMessagesOptions, AnthropicThinking}};
+///
+/// let thinking = AnthropicThinking::adaptive().with_display(ThinkingDisplay::Titles);
+/// let options = AnthropicMessagesOptions::new().with_thinking(thinking);
+/// assert_eq!(models::CLAUDE_OPUS_5_6, "claude-opus-5-6");
+/// assert_eq!(models::CLAUDE_SONNET_5_6, "claude-sonnet-5-6");
+/// ```
 pub mod options {
     pub use siumai_provider_anthropic::{
         AnthropicMessagesOptions, AnthropicThinking, AnthropicTokenCountOptions,

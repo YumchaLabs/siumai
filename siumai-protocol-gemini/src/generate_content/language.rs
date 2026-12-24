@@ -1470,6 +1470,11 @@ pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, 
             MAX_PROVIDER_METADATA_BYTES,
             "Gemini response part exceeded the protocol value limit",
         )?;
+        // Validate before coalescing so a malformed flag cannot disappear into its neighbor.
+        response_thought(&part)?;
+        if compatible_text_part(&part) && part["text"] == "" {
+            continue;
+        }
         if let Some(previous) = normalized.last_mut()
             && merge_response_text(previous, &part)
         {
@@ -1478,6 +1483,17 @@ pub(crate) fn normalize_response_parts(parts: Vec<Value>) -> Result<Vec<Value>, 
         normalized.push(part);
     }
     Ok(normalized)
+}
+
+pub(super) fn response_thought(part: &Value) -> Result<bool, Error> {
+    match part.get("thought") {
+        Some(Value::Bool(value)) => Ok(*value),
+        None => Ok(false),
+        _ => Err(Error::new(
+            ErrorKind::Protocol,
+            "Gemini thought must be a boolean",
+        )),
+    }
 }
 
 pub(super) fn merge_response_text(previous: &mut Value, next: &Value) -> bool {
@@ -1521,7 +1537,13 @@ pub(crate) fn project_response_part(
         return Ok(());
     }
     if let Some(text) = part.get("text").and_then(Value::as_str) {
-        if part.get("thought").and_then(Value::as_bool) == Some(true) {
+        if text.is_empty() {
+            if !compatible_text_part(part) {
+                content.push(ContentPart::ProviderOpaque(opaque_part(
+                    part, scope, model, None, None,
+                )?));
+            }
+        } else if response_thought(part)? {
             content.push(ContentPart::Reasoning {
                 text: text.to_string(),
             });

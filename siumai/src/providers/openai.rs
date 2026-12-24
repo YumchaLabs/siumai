@@ -23,9 +23,9 @@ pub mod models {
     pub use siumai_provider_openai::{
         GPT_5_5, GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL,
         GPT_6_1_TERRA, GPT_6_2_ASTRA, GPT_6_2_SOL, GPT_6_3_ASTRA, GPT_6_ASTRA, GPT_6_LUNA,
-        GPT_6_SOL, GPT_AUDIO_1_5, GPT_LIVE_1_1, GPT_LIVE_TRANSCRIBE, GPT_REALTIME_2_1,
-        GPT_REALTIME_2_1_MINI, OpenAiModelClass, OpenAiModelShutdown, classify_model,
-        model_shutdown_advisory,
+        GPT_6_SOL, GPT_AUDIO_1_5, GPT_LIVE_1_1, GPT_LIVE_1_2, GPT_LIVE_TRANSCRIBE,
+        GPT_REALTIME_2_1, GPT_REALTIME_2_1_MINI, OpenAiModelClass, OpenAiModelShutdown,
+        classify_model, model_shutdown_advisory,
     };
 }
 
@@ -144,6 +144,20 @@ pub mod resources {
 /// Pass `LanguageRequest` to `generate_native`, `stream_native`, or `create_background`.
 /// For ordered continuation with `OpenAiResponsesInput`, use their `_input` variants.
 ///
+/// Inspect image results while keeping the original items available for replay.
+///
+/// ```
+/// use siumai::core::LanguageResponse;
+/// use siumai::openai::responses::{OpenAiWebSearchResponseExt, OpenAiWebSearchResult};
+///
+/// fn first_image(response: &LanguageResponse) -> Option<&str> {
+///     response.openai_web_search_results().find_map(|result| match result {
+///         OpenAiWebSearchResult::Image { image_url, .. } => Some(image_url),
+///         _ => None,
+///     })
+/// }
+/// ```
+///
 /// Bind an uploaded recording to the configured provider before adding it to a user message.
 ///
 /// ```
@@ -180,8 +194,8 @@ pub mod responses {
         OpenAiVideoMedia, OpenAiVideoMetadata, OpenAiVideoMetadataCall,
         OpenAiVideoMetadataCallOutput, OpenAiVideoModality, OpenAiVideoReadCall,
         OpenAiVideoReadCallOutput, OpenAiVideoReadExecution, OpenAiVideoReadTool,
-        OpenAiVideoReference, OpenAiVideoResult, ResponsesReplayStatus, ResponsesStreamEvent,
-        ResponsesStreamEventKind, StreamEventWire,
+        OpenAiVideoReference, OpenAiVideoResult, OpenAiWebSearchResponseExt, OpenAiWebSearchResult,
+        ResponsesReplayStatus, ResponsesStreamEvent, ResponsesStreamEventKind, StreamEventWire,
     };
     pub use siumai_provider_openai::{
         OpenAiApplyPatchTool, OpenAiApproximateLocation, OpenAiCodeInterpreterAutoContainer,
