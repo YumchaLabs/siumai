@@ -13,7 +13,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Keep Cargo environment variables strictly identical with `.github/workflows/update-caches.yml`
 # so restored build artifacts reuse 100% of Cargo fingerprints without recompilation.
@@ -27,7 +27,7 @@ env:
 jobs:
   preflight:
     name: Preflight (fmt, metadata, scripts, packaging)
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -59,12 +59,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Run everyday CI on Linux and Windows; macOS verification runs in `release-plz.yml` at release time.
         include:
-          - os: ubuntu-26.04
+          - os: ubuntu-latest
             build_jobs: ""
-          - os: macos-26
-            build_jobs: ""
-          - os: windows-2025
+          - os: windows-latest
             build_jobs: "2"
     steps:
       - name: Checkout
@@ -98,7 +97,7 @@ jobs:
 
   clippy:
     name: Clippy
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout
@@ -139,7 +138,7 @@ jobs:
 
   features-and-examples:
     name: Features & Examples
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout
@@ -181,7 +180,7 @@ jobs:
 
   docs:
     name: Documentation & Doctests
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout
@@ -208,7 +207,7 @@ jobs:
 
   msrv:
     name: MSRV
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout
@@ -247,7 +246,7 @@ jobs:
 
   security:
     name: Dependency Security
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -256,7 +255,7 @@ jobs:
           persist-credentials: false
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-audit
 

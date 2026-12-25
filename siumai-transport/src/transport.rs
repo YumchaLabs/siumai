@@ -2521,10 +2521,14 @@ mod trusted_connect_tls_tests {
     fn tls_acceptor(certificate: &str, private_key: &str) -> TlsAcceptor {
         let certificate = CertificateDer::from(decode(certificate));
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode(private_key)));
-        let config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], private_key)
-            .unwrap();
+        let config = ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], private_key)
+        .unwrap();
         TlsAcceptor::from(Arc::new(config))
     }
 

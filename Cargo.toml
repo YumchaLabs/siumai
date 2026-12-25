@@ -45,7 +45,7 @@ httpdate = "1"
 url = "2.5"
 
 # Async runtime
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "net", "process"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "net", "process"] }
 futures = "0.3"
 
 # Streaming
@@ -64,7 +64,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 thiserror = "2.0"
 
 # UUID generation
-uuid = { version = "1.0", features = ["v4", "serde"] }
+uuid = { version = "1.30", features = ["v4", "serde"] }
 
 # Random number generation (for retry jitter)
 rand = "0.10"
@@ -102,19 +102,19 @@ base64 = "0.23"
 
 # JSON Schema generation & validation
 schemars = "1.2"
-jsonschema = { version = "0.65", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 
 # Observability
 tracing = "0.1"
 
 # MCP & Server adapters
-rmcp = { version = "3.13", default-features = false }
+rmcp = { version = "3.17", default-features = false }
 axum = "0.8"
 http-body-util = "0.1"
 
 # Dev dependencies
 wiremock = "0.6"
-tokio-rustls = { version = "0.26.6", default-features = false }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [profile.dist]
 inherits = "release"

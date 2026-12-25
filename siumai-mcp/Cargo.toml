@@ -31,6 +31,7 @@ sha2.workspace = true
 siumai-core.workspace = true
 siumai-runtime.workspace = true
 siumai-transport.workspace = true
+# Must stay on 0.2.x to match `rmcp 3.17`'s public `StreamableHttpClient` trait signature.
 sse-stream = "0.2.6"
 thiserror.workspace = true
 tokio.workspace = true

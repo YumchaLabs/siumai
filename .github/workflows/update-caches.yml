@@ -28,7 +28,7 @@ env:
 jobs:
   resolve-msrv:
     name: Resolve MSRV
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       msrv: ${{ steps.msrv.outputs.version }}
@@ -61,23 +61,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Warm only Linux and Windows CI caches; macOS verification runs hermetically at release time.
         include:
-          - os: ubuntu-26.04
+          - os: ubuntu-latest
             toolchain: stable
             profile_key: workspace
             warm_tests: true
             build_jobs: ""
-          - os: ubuntu-26.04
+          - os: ubuntu-latest
             toolchain: ${{ needs.resolve-msrv.outputs.msrv }}
             profile_key: workspace
             warm_tests: false
             build_jobs: ""
-          - os: macos-26
-            toolchain: stable
-            profile_key: workspace
-            warm_tests: true
-            build_jobs: ""
-          - os: windows-2025
+          - os: windows-latest
             toolchain: stable
             profile_key: workspace
             warm_tests: true

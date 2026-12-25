@@ -1126,10 +1126,14 @@ mod tests {
     fn tls_acceptor(certificate: &str, private_key: &str) -> TlsAcceptor {
         let certificate = CertificateDer::from(decode(certificate));
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode(private_key)));
-        let config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], private_key)
-            .unwrap();
+        let config = ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], private_key)
+        .unwrap();
         TlsAcceptor::from(Arc::new(config))
     }
 
@@ -1701,7 +1705,7 @@ mod tests {
                         "jsonrpc": "2.0",
                         "id": value["id"].clone(),
                         "result": {
-                            "protocolVersion": value["params"]["protocolVersion"].clone(),
+                            "protocolVersion": rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE.as_str(),
                             "capabilities": {},
                             "serverInfo": { "name": "replay-probe", "version": "1" }
                         }
