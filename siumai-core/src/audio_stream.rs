@@ -19,7 +19,7 @@ use crate::options::{CallOptions, Cancellation};
 use crate::usage::Usage;
 
 /// Final completion metadata for a [`SpeechStream`].
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct SpeechStreamCompletion {
     pub duration_seconds: Option<f64>,
@@ -30,6 +30,15 @@ pub struct SpeechStreamCompletion {
     pub warnings: Vec<Warning>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
+}
+
+impl SpeechStreamCompletion {
+    pub fn new(usage: Usage) -> Self {
+        Self {
+            usage,
+            ..Self::default()
+        }
+    }
 }
 
 /// Terminal outcome for an established [`SpeechStream`].
@@ -439,7 +448,7 @@ impl StreamingTranscriptionRequest {
 }
 
 /// Final completion metadata for a [`TranscriptionStream`].
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct TranscriptionStreamCompletion {
     pub text: String,
@@ -454,6 +463,16 @@ pub struct TranscriptionStreamCompletion {
     pub warnings: Vec<Warning>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
+}
+
+impl TranscriptionStreamCompletion {
+    pub fn new(text: impl Into<String>, usage: Usage) -> Self {
+        Self {
+            text: text.into(),
+            usage,
+            ..Self::default()
+        }
+    }
 }
 
 /// Terminal outcome for an established [`TranscriptionStream`].
