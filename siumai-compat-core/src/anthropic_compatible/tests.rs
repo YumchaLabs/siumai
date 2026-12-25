@@ -1450,13 +1450,13 @@ async fn post_is_not_replayed_and_http_diagnostics_are_sanitized() {
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .respond_with(
-            ResponseTemplate::new(429)
+            ResponseTemplate::new(500)
                 .insert_header("request-id", "request-safe")
                 .insert_header("set-cookie", "secret-cookie-canary")
                 .set_body_json(json!({
                     "type": "error",
                     "error": {
-                        "type": "rate_limit_error",
+                        "type": "api_error",
                         "message": "private-body-canary"
                     }
                 })),
@@ -1476,11 +1476,11 @@ async fn post_is_not_replayed_and_http_diagnostics_are_sanitized() {
         .generate(request("hello", 32), CallOptions::default())
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::RateLimited);
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
     let diagnostics = error.diagnostics().unwrap();
-    assert_eq!(diagnostics.status(), Some(429));
+    assert_eq!(diagnostics.status(), Some(500));
     assert_eq!(diagnostics.request_id(), Some("request-safe"));
-    assert_eq!(diagnostics.provider_type(), Some("rate_limit_error"));
+    assert_eq!(diagnostics.provider_type(), Some("api_error"));
     let public = format!("{error:?} {error}");
     assert!(!public.contains("private-body-canary"));
     assert!(!public.contains("secret-cookie-canary"));
@@ -1594,4 +1594,141 @@ fn generic_profile_rejects_official_replay_audience() {
         )),
         Err(crate::anthropic_compatible::AnthropicCompatibleConfigError::ReplayAudienceMismatch)
     ));
+}
+
+#[test]
+fn explicit_mcp_client_beta_supersedes_default_and_rejects_duplicates() {
+    use crate::anthropic_compatible::MessagesRequestRequirements;
+
+    let profile = AnthropicCompatibleProfile::public_custom(
+        ProfileId::new("custom-mcp").unwrap(),
+        ProviderId::new(PROVIDER_ID).unwrap(),
+        PlatformId::new(PLATFORM_ID).unwrap(),
+        "https://relay.example/v1",
+        ReplayDomainId::new("caller-relay").unwrap(),
+        API_VERSION,
+    )
+    .unwrap()
+    .with_beta_feature("mcp-client-2026-11-21")
+    .unwrap();
+    let requirements = MessagesRequestRequirements::new()
+        .with_beta_feature("mcp-client-2025-11-20")
+        .unwrap()
+        .with_beta_feature("prompt-caching-2024-07-31")
+        .unwrap();
+
+    assert_eq!(
+        profile.beta_header(&requirements).unwrap().as_deref(),
+        Some("mcp-client-2026-11-21,prompt-caching-2024-07-31")
+    );
+
+    let conflicting_profile = profile
+        .clone()
+        .with_beta_feature("mcp-client-2025-04-04")
+        .unwrap();
+    let error = conflicting_profile
+        .beta_header(&MessagesRequestRequirements::new())
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+
+    let conflicting_requirement = MessagesRequestRequirements::new()
+        .with_beta_feature("mcp-client-2026-12-01")
+        .unwrap();
+    let error = profile.beta_header(&conflicting_requirement).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn generic_profile_defaults_to_lenient_decode_mode_and_can_opt_into_strict() {
+    use crate::anthropic_compatible::MessagesDecodeMode;
+
+    let server = MockServer::start().await;
+    let unsigned_body = json!({
+        "id": "msg_lenient",
+        "type": "message",
+        "role": "assistant",
+        "model": "gateway-model",
+        "content": [
+            {"type": "thinking", "thinking": "unsigned thoughts"},
+            {"type": "text", "text": "answer"}
+        ],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 5, "output_tokens": 3}
+    });
+    let lenient_sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_lenient_sse\",",
+        "\"type\":\"message\",\"role\":\"assistant\",\"model\":\"gateway-model\",",
+        "\"usage\":{\"input_tokens\":4}}}\n\n",
+        "data: {\"type\":\"vendor_keepalive\",\"payload\":true}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"streamed\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(unsigned_body))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("accept", "text/event-stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(lenient_sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let profile = local_profile(&server);
+    assert_eq!(profile.decode_mode(), MessagesDecodeMode::Lenient);
+    let lenient_provider = AnthropicCompatibleProvider::builder(
+        profile.clone(),
+        AnthropicCompatibleCredential::unauthenticated(),
+    )
+    .build()
+    .unwrap();
+    let model = lenient_provider.language("gateway-model").unwrap();
+    let response = model
+        .generate(request("hello", 32), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("answer"));
+
+    let events = model
+        .stream(request("hello", 32), CallOptions::default())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let completed = events
+        .iter()
+        .find_map(|event| match event.terminal() {
+            Some(StreamTerminal::Completed { response }) => Some(response),
+            _ => None,
+        })
+        .expect("lenient stream should complete despite unknown event and unsigned thinking");
+    assert_eq!(completed.output_text().as_deref(), Some("hi"));
+
+    let strict_provider = AnthropicCompatibleProvider::builder(
+        profile.with_decode_mode(MessagesDecodeMode::Strict),
+        AnthropicCompatibleCredential::unauthenticated(),
+    )
+    .build()
+    .unwrap();
+    let error = strict_provider
+        .language("gateway-model")
+        .unwrap()
+        .generate(request("hello", 32), CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
 }

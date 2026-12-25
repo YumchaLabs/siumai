@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use crate::internal::compat_delegate::chat_and_responses_profile;
 use crate::internal::language_codec::{
-    chat_call, encode_native_tools, invalid, option_header, parse_options, responses_call,
+    apply_raw_chat_body_overlay, apply_raw_responses_body_overlay, chat_call, encode_native_tools,
+    invalid, option_header, parse_options, responses_call,
 };
 use crate::internal::support::{chat_and_responses_scopes, language_model_profile};
 use crate::openai_compatible::extension::v1::{
@@ -210,6 +211,14 @@ impl ChatCodecPolicy for ArkChatCodecPolicy {
         )?;
         Ok(chat_call(request, dialect, extra))
     }
+
+    fn apply_raw_body_overlay(
+        &self,
+        body: &mut Value,
+        raw: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<(), siumai_core::ProviderOptionError> {
+        apply_raw_chat_body_overlay(body, raw, &[])
+    }
 }
 
 #[derive(Debug, Default)]
@@ -310,6 +319,14 @@ impl ResponsesCodecPolicy for ArkResponsesCodecPolicy {
             ));
         }
         Ok(prepared)
+    }
+
+    fn apply_raw_body_overlay(
+        &self,
+        body: &mut Value,
+        raw: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<(), siumai_core::ProviderOptionError> {
+        apply_raw_responses_body_overlay(body, raw, &[])
     }
 }
 

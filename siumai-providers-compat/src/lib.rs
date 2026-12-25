@@ -17,10 +17,11 @@ pub use internal::video::wait_for_video;
 
 #[cfg(feature = "openai-compatible")]
 pub use openai_compatible::{
-    BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
-    OpenAiCompatibleApiMode, OpenAiCompatibleConfigError, OpenAiCompatibleCredential,
+    BearerCredential, ContentThinkingMode, CredentialRequest, CredentialSourceError,
+    DynamicCredentialSource, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
+    OpenAiCompatibleCredential, OpenAiCompatibleEmbeddingModel, OpenAiCompatibleImageModel,
     OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile, OpenAiCompatibleProvider,
-    OpenAiCompatibleProviderBuilder, ResponsesWireDialect, extension,
+    OpenAiCompatibleProviderBuilder, ReasoningTokenAccounting, ResponsesWireDialect, extension,
 };
 #[cfg(feature = "openai-compatible")]
 pub use siumai_compat_core::openai_compatible;
@@ -34,7 +35,7 @@ pub use anthropic_compatible::{
     ContainerSkill, ContainerSkillType, ContextManagement, ContextManagementEdit,
     ContextManagementTrigger, CredentialError, InferenceGeo, InferenceSpeed, McpAuthorizationToken,
     McpServer, MessagesAssignedServiceTier, MessagesCallOptions, MessagesContainer,
-    MessagesEncodingRuleError, MessagesEncodingRules, MessagesRequestPolicy,
+    MessagesDecodeMode, MessagesEncodingRuleError, MessagesEncodingRules, MessagesRequestPolicy,
     MessagesRequestProjection, MessagesRequestProjectionContext, MessagesRequestRequirements,
     MessagesServiceTierPreference, MessagesTokenCountOptions, MidConversationSystemEncoding,
     NativeMessagesRequestProjection, NoMessagesRequestPolicy, ProjectedMessagesRequest,

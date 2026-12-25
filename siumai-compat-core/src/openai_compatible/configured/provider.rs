@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use siumai_core::{
-    CallOptions, Error, InvalidId, LanguageModelProvider, Model, ModelId, ModelListPage,
-    ModelListRequest, ModelLookupError, ProfileError, Provider, ProviderInstanceId,
-    ProviderOptionError, ProviderOptionSelection, ProviderOptions, ProviderRegistration,
-    ProviderScope, RemoteModelCatalog,
+    CallOptions, EmbeddingModel, EmbeddingModelProvider, Error, ImageModel, ImageModelProvider,
+    InvalidId, LanguageModelProvider, Model, ModelId, ModelListPage, ModelListRequest,
+    ModelLookupError, ProfileError, Provider, ProviderInstanceId, ProviderOptionError,
+    ProviderOptionSelection, ProviderOptions, ProviderRegistration, ProviderScope,
+    RemoteModelCatalog, ReplayDomain,
 };
 use siumai_protocol_openai::chat_completions::{
     CHAT_COMPLETIONS_TARGET, ChatCompletionsDialect,
@@ -28,6 +29,9 @@ use crate::configured::{TransportSource, language_registration};
 use crate::openai_compatible::instance_profile;
 
 use super::credentials::{CredentialSourceError, OpenAiCompatibleCredential};
+use super::media::{
+    OpenAiCompatibleEmbeddingModel, OpenAiCompatibleImageModel, embedding_scope, image_scope,
+};
 use super::mode::OpenAiCompatibleApiMode;
 use super::model::OpenAiCompatibleLanguageModel;
 use super::profile::OpenAiCompatibleProfile;
@@ -50,6 +54,26 @@ impl OpenAiCompatibleProvider {
         base_url: impl Into<String>,
     ) -> Result<OpenAiCompatibleProviderBuilder, OpenAiCompatibleConfigError> {
         let endpoint = EndpointConfig::public_or_loopback(base_url.into())?;
+        let profile = instance_profile(
+            &name.into(),
+            endpoint,
+            OpenAiCompatibleApiMode::ChatCompletions,
+        )?;
+        Ok(Self::builder(
+            profile,
+            OpenAiCompatibleCredential::unauthenticated(),
+        ))
+    }
+
+    /// Configure a generic Chat Completions endpoint with an explicit [`EndpointConfig`].
+    ///
+    /// Use this when connecting to LAN, Docker, Tailscale, or internal HTTPS gateways where
+    /// [`Self::custom`]'s `public_or_loopback` policy is too narrow. Authentication defaults to
+    /// disabled.
+    pub fn custom_endpoint(
+        name: impl Into<String>,
+        endpoint: EndpointConfig,
+    ) -> Result<OpenAiCompatibleProviderBuilder, OpenAiCompatibleConfigError> {
         let profile = instance_profile(
             &name.into(),
             endpoint,
@@ -131,10 +155,67 @@ impl OpenAiCompatibleProvider {
         self.create_language_model(self.recommended_mode(), model)
     }
 
+    /// Create a lightweight OpenAI-compatible text-embedding handle.
+    pub fn embedding(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<OpenAiCompatibleEmbeddingModel, ModelLookupError> {
+        self.embedding_model(parse_model_id(model)?)
+    }
+
+    /// Construct a text-embedding handle using a validated [`ModelId`].
+    pub fn embedding_model(
+        &self,
+        model: ModelId,
+    ) -> Result<OpenAiCompatibleEmbeddingModel, ModelLookupError> {
+        Ok(OpenAiCompatibleEmbeddingModel::new(
+            self.runtime.clone(),
+            model,
+        ))
+    }
+
+    /// Create a lightweight OpenAI-compatible image-generation handle.
+    pub fn image(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<OpenAiCompatibleImageModel, ModelLookupError> {
+        self.image_model(parse_model_id(model)?)
+    }
+
+    /// Construct an image-generation handle using a validated [`ModelId`].
+    pub fn image_model(
+        &self,
+        model: ModelId,
+    ) -> Result<OpenAiCompatibleImageModel, ModelLookupError> {
+        Ok(OpenAiCompatibleImageModel::new(self.runtime.clone(), model))
+    }
+
     pub fn registration(&self) -> ProviderRegistration {
         self.registration_with_scope(
             self.recommended_mode(),
             self.runtime.profile.recommended_scope().clone(),
+        )
+    }
+
+    /// Build a dynamic Registry registration for the OpenAI-compatible embedding family.
+    pub fn embedding_registration(&self) -> ProviderRegistration {
+        let provider = self.clone();
+        ProviderRegistration::from_embedding(
+            embedding_scope(self.runtime.profile.recommended_scope()),
+            Arc::new(move |model| {
+                Ok(Arc::new(provider.embedding_model(model)?) as Arc<dyn EmbeddingModel>)
+            }),
+        )
+    }
+
+    /// Build a dynamic Registry registration for the OpenAI-compatible image-generation family.
+    pub fn image_registration(&self) -> ProviderRegistration {
+        let provider = self.clone();
+        ProviderRegistration::from_image(
+            image_scope(self.runtime.profile.recommended_scope()),
+            Arc::new(
+                move |model| Ok(Arc::new(provider.image_model(model)?) as Arc<dyn ImageModel>),
+            ),
         )
     }
 
@@ -262,6 +343,22 @@ impl LanguageModelProvider for OpenAiCompatibleProvider {
     }
 }
 
+impl EmbeddingModelProvider for OpenAiCompatibleProvider {
+    type Model = OpenAiCompatibleEmbeddingModel;
+
+    fn embedding_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        OpenAiCompatibleProvider::embedding_model(self, model)
+    }
+}
+
+impl ImageModelProvider for OpenAiCompatibleProvider {
+    type Model = OpenAiCompatibleImageModel;
+
+    fn image_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        OpenAiCompatibleProvider::image_model(self, model)
+    }
+}
+
 impl fmt::Debug for OpenAiCompatibleProvider {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -275,6 +372,8 @@ impl fmt::Debug for OpenAiCompatibleProvider {
 
 pub struct OpenAiCompatibleProviderBuilder {
     profile: OpenAiCompatibleProfile,
+    pending_endpoint: Option<EndpointConfig>,
+    pending_replay_domain: Option<ReplayDomain>,
     transport_source: TransportSource<OpenAiCompatibleCredential>,
     auth_conflicts_with_transport: bool,
     instance_id: Option<ProviderInstanceId>,
@@ -292,6 +391,8 @@ impl OpenAiCompatibleProviderBuilder {
         let http_transport_settings = transport_source.default_settings();
         Self {
             profile,
+            pending_endpoint: None,
+            pending_replay_domain: None,
             transport_source,
             auth_conflicts_with_transport: false,
             instance_id: None,
@@ -300,6 +401,24 @@ impl OpenAiCompatibleProviderBuilder {
             chat_defaults: BTreeMap::new(),
             responses_defaults: BTreeMap::new(),
         }
+    }
+
+    /// Replace the configured endpoint (for example LAN, Docker, Tailscale, or internal HTTPS).
+    pub fn with_endpoint(mut self, endpoint: EndpointConfig) -> Self {
+        self.pending_endpoint = Some(endpoint);
+        self
+    }
+
+    /// Bind provider-native history to an explicit non-secret replay domain.
+    pub fn with_replay_domain(mut self, replay_domain: ReplayDomain) -> Self {
+        self.pending_replay_domain = Some(replay_domain);
+        self
+    }
+
+    /// Control whether `CallOptions::with_tools_disabled(true)` is guaranteed to suppress tools.
+    pub fn with_tool_suppression(mut self, supported: bool) -> Self {
+        self.profile = self.profile.with_tool_suppression(supported);
+        self
     }
 
     /// Select static bearer authentication.
@@ -378,9 +497,15 @@ impl OpenAiCompatibleProviderBuilder {
     }
 
     /// Validate static settings and construct one shared provider runtime.
-    pub fn build(self) -> Result<OpenAiCompatibleProvider, OpenAiCompatibleConfigError> {
+    pub fn build(mut self) -> Result<OpenAiCompatibleProvider, OpenAiCompatibleConfigError> {
         if self.auth_conflicts_with_transport {
             return Err(OpenAiCompatibleConfigError::PrebuiltTransportAuthConflict);
+        }
+        if let Some(endpoint) = self.pending_endpoint.take() {
+            self.profile = self.profile.with_endpoint(endpoint)?;
+        }
+        if let Some(replay_domain) = self.pending_replay_domain.take() {
+            self.profile = self.profile.with_replay_domain(replay_domain)?;
         }
         let chat_target = RequestTarget::new(self.chat_target)?;
         self.profile
@@ -838,7 +963,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generic_profiles_do_not_guarantee_tool_suppression() {
+    async fn generic_profiles_support_tool_suppression_by_default_and_can_opt_out() {
         let server = MockServer::start().await;
         let local_url = format!("{}/v1", server.uri());
         let mode = OpenAiCompatibleApiMode::ChatCompletions;
@@ -869,16 +994,24 @@ mod tests {
             .unwrap()
         })) {
             let model = provider.language("future-model").unwrap();
-            assert!(!model.supports_tool_suppression());
-            let error = model
-                .generate(
-                    LanguageRequest::new(vec![Message::user("hello")]),
-                    CallOptions::default().with_tools_disabled(true),
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Unsupported);
+            assert!(model.supports_tool_suppression());
         }
+
+        let opted_out = OpenAiCompatibleProvider::custom("relay", &local_url)
+            .unwrap()
+            .with_tool_suppression(false)
+            .build()
+            .unwrap();
+        let model = opted_out.language("future-model").unwrap();
+        assert!(!model.supports_tool_suppression());
+        let error = model
+            .generate(
+                LanguageRequest::new(vec![Message::user("hello")]),
+                CallOptions::default().with_tools_disabled(true),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
 
     #[tokio::test]
@@ -1579,8 +1712,8 @@ mod tests {
 
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(
-            error.to_string(),
-            "InvalidInput: provider options are invalid for Chat Completions"
+            error.message(),
+            "provider options are invalid for Chat Completions"
         );
         assert!(
             error
@@ -1978,5 +2111,161 @@ mod tests {
             error.diagnostics().and_then(|value| value.request_id()),
             Some("safe-request-id")
         );
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_supports_lan_embedding_image_and_generation_controls() {
+        use siumai_core::{
+            EmbeddingModel, EmbeddingRequest, GenerationConfig, ImageModel, ImageRequest, ToolSpec,
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .and(body_json(json!({
+                "model": "text-embedding-3-small",
+                "input": ["alpha", "beta"],
+                "encoding_format": "float",
+                "dimensions": 2
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-request-id", "req-embed")
+                    .set_body_json(json!({
+                        "object": "list",
+                        "model": "text-embedding-3-small",
+                        "data": [
+                            {"object": "embedding", "index": 1, "embedding": [0.3, 0.4]},
+                            {"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}
+                        ],
+                        "usage": {"prompt_tokens": 4, "total_tokens": 4}
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let png_b64 = "iVBORw0KGgo=";
+        Mock::given(method("POST"))
+            .and(path("/v1/images/generations"))
+            .and(body_json(json!({
+                "model": "gpt-image-1",
+                "prompt": "a lighthouse",
+                "n": 1
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-request-id", "req-image")
+                    .set_body_json(json!({
+                        "created": 1700000000,
+                        "data": [{"b64_json": png_b64, "revised_prompt": "bright lighthouse"}]
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_json(json!({
+                "model": "qwen-local",
+                "messages": [{"role": "user", "content": "hi"}],
+                "top_k": 40,
+                "presence_penalty": 0.5,
+                "frequency_penalty": 0.25,
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {"type": "object"},
+                        "strict": true
+                    }
+                }],
+                "stream": false
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "chat-gen-controls",
+                "model": "qwen-local",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let lan_provider = OpenAiCompatibleProvider::custom_endpoint(
+            "lan-relay",
+            EndpointConfig::custom("http://192.168.1.25:8000/v1").unwrap(),
+        )
+        .unwrap()
+        .with_replay_domain(ReplayDomain::custom(
+            ReplayDomainId::new("lan-history").unwrap(),
+        ))
+        .build()
+        .unwrap();
+        assert_eq!(
+            lan_provider.profile().recommended_scope().replay_domain(),
+            Some(&ReplayDomain::custom(
+                ReplayDomainId::new("lan-history").unwrap(),
+            ))
+        );
+
+        let provider = OpenAiCompatibleProvider::custom_endpoint(
+            "local-gateway",
+            EndpointConfig::custom(format!("{}/v1", server.uri())).unwrap(),
+        )
+        .unwrap()
+        .with_chat_dialect(ChatCompletionsDialect::openai_compatible().with_top_k(true))
+        .build()
+        .unwrap();
+
+        let embedding = provider
+            .embedding("text-embedding-3-small")
+            .unwrap()
+            .embed(
+                EmbeddingRequest::new(["alpha", "beta"])
+                    .unwrap()
+                    .with_dimensions(2)
+                    .unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(embedding.embeddings, vec![vec![0.1, 0.2], vec![0.3, 0.4]]);
+        assert_eq!(embedding.metadata.request_id.as_deref(), Some("req-embed"));
+
+        let image = provider
+            .image("gpt-image-1")
+            .unwrap()
+            .generate_image(
+                ImageRequest::new("a lighthouse")
+                    .unwrap()
+                    .with_count(1)
+                    .unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(image.images.len(), 1);
+        assert_eq!(image.metadata.request_id.as_deref(), Some("req-image"));
+
+        let mut req = LanguageRequest::new(vec![Message::user("hi")]).with_tools([ToolSpec::new(
+            "lookup",
+            None,
+            json!({"type": "object"}),
+        )
+        .unwrap()
+        .with_strict(true)]);
+        req.generation = GenerationConfig::default()
+            .with_top_k(40)
+            .with_presence_penalty(0.5)
+            .with_frequency_penalty(0.25);
+        let chat = provider
+            .language("qwen-local")
+            .unwrap()
+            .generate(req, CallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(chat.output_text().as_deref(), Some("ok"));
+        server.verify().await;
     }
 }

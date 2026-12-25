@@ -31,7 +31,7 @@ pub use siumai_protocol_anthropic::messages::{
     ClearToolInputs, ClearToolUsesEdit, CompactionEdit, ContainerSkill, ContainerSkillType,
     ContextManagement, ContextManagementEdit, ContextManagementTrigger, InferenceGeo,
     InferenceSpeed, McpAuthorizationToken, McpServer, MessagesAssignedServiceTier,
-    MessagesContainer, MessagesEncodingRuleError, MessagesEncodingRules,
+    MessagesContainer, MessagesDecodeMode, MessagesEncodingRuleError, MessagesEncodingRules,
     MessagesServiceTierPreference, MessagesTokenCountOptions, MidConversationSystemEncoding,
     TemperatureEncodingRule, TokenTaskBudget,
 };

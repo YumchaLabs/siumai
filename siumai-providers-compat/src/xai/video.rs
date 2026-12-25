@@ -332,10 +332,33 @@ impl VideoModel for XaiVideoModel {
     ) -> Result<VideoJobStatus, Error> {
         async {
             portable::validate_call(&options)?;
+            if request.seed().is_some() {
+                return Err(Error::unsupported(
+                    "xAI video generation does not support portable seed",
+                ));
+            }
+            if request.fps().is_some() {
+                return Err(Error::unsupported(
+                    "xAI video generation does not support portable fps",
+                ));
+            }
             let mut native =
                 XaiVideoCreateRequest::new(self.model_id().as_str(), request.prompt())?;
             if let Some(ratio) = request.aspect_ratio() {
                 native = native.with_aspect_ratio(XaiVideoAspectRatio::parse(ratio)?);
+            }
+            if let Some(resolution) = request.resolution() {
+                let resolution = match resolution.to_ascii_lowercase().as_str() {
+                    "480p" => XaiVideoResolution::P480,
+                    "720p" => XaiVideoResolution::P720,
+                    "1080p" => XaiVideoResolution::P1080,
+                    _ => {
+                        return Err(Error::unsupported(
+                            "xAI video resolution must be 480p, 720p, or 1080p",
+                        ));
+                    }
+                };
+                native = native.with_resolution(resolution);
             }
             if let Some(seconds) = request.duration_seconds() {
                 let seconds = u8::try_from(seconds).map_err(|_| {

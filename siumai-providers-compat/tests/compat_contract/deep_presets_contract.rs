@@ -283,19 +283,18 @@ mod openrouter {
     async fn validates_the_final_fallback_list_and_routing_budget() {
         let server = MockServer::start().await;
         let model = model(&server);
-        let fallbacks = OpenRouterOptions {
-            models: vec!["one".into(), "two".into(), "three".into()],
+        let too_many_fallbacks = OpenRouterOptions {
+            models: (1..=16).map(|index| format!("fallback-{index}")).collect(),
             ..Default::default()
         };
+        let mut raw_too_many = vec!["future-model".to_owned()];
+        raw_too_many.extend((1..=16).map(|index| format!("fallback-{index}")));
         let invalid = [
             CallOptions::default()
-                .with_provider_options_for(&model, &fallbacks)
+                .with_provider_options_for(&model, &too_many_fallbacks)
                 .unwrap(),
             CallOptions::default()
-                .with_raw_provider_options_for(
-                    &model,
-                    json!({"models":["future-model","one","two","three"]}),
-                )
+                .with_raw_provider_options_for(&model, json!({"models": raw_too_many}))
                 .unwrap(),
             CallOptions::default()
                 .with_raw_provider_options_for(&model, json!({"models":["future-model",5]}))
@@ -1062,7 +1061,7 @@ mod mistral {
             .unwrap();
         let input = TranscriptionRequest::new(b"fixture".to_vec(), "audio/wav").unwrap();
         let error = model
-            .transcribe(input, CallOptions::default())
+            .transcribe(input, CallOptions::default().without_retry())
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RateLimited);
@@ -1229,7 +1228,7 @@ mod perplexity {
             .with_base_url(server.uri())
             .build()
             .unwrap()
-            .language_model("future-model")
+            .sonar("future-model")
             .unwrap()
     }
 
@@ -1369,6 +1368,10 @@ mod perplexity {
                 .count(),
             1
         );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LanguageStreamEvent::Citation(citation) if citation.url.as_deref() == Some(SOURCE)
+        )));
         let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
             events.last()
         else {

@@ -8,7 +8,8 @@ use crate::anthropic_compatible::{
 };
 use crate::internal::compat_delegate::chat_and_responses_profile;
 use crate::internal::language_codec::{
-    chat_call, has_extended_messages_options, invalid, media_parts, responses_call,
+    apply_raw_chat_body_overlay, apply_raw_responses_body_overlay, chat_call,
+    has_extended_messages_options, invalid, media_parts, responses_call,
 };
 use crate::internal::support::{chat_and_responses_scopes, language_model_profile};
 use crate::openai_compatible::extension::v1::{
@@ -398,6 +399,14 @@ impl ChatCodecPolicy for MinimaxChatPolicy {
             })?;
         Ok(chat_call(request, dialect, extra))
     }
+
+    fn apply_raw_body_overlay(
+        &self,
+        body: &mut Value,
+        raw: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<(), siumai_core::ProviderOptionError> {
+        apply_raw_chat_body_overlay(body, raw, &[])
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -458,6 +467,14 @@ impl ResponsesCodecPolicy for MinimaxResponsesPolicy {
             .with_extra(prepared.extra.clone())
             .with_media_dialect(media);
         encode_responses_request(scope, model, &prepared.request, &options)
+    }
+
+    fn apply_raw_body_overlay(
+        &self,
+        body: &mut Value,
+        raw: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<(), siumai_core::ProviderOptionError> {
+        apply_raw_responses_body_overlay(body, raw, &[])
     }
 }
 

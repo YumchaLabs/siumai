@@ -941,9 +941,33 @@ impl VideoModel for ArkVideoModel {
                     Some(ArkVideoImageRole::FirstFrame),
                 ));
             }
+            if request.fps().is_some() {
+                return Err(Error::unsupported(
+                    "ARK video generation does not support portable fps",
+                ));
+            }
             let mut native = ArkVideoCreateRequest::new(self.model_id().as_str(), content)?;
             if let Some(ratio) = request.aspect_ratio() {
                 native = native.with_ratio(ratio)?;
+            }
+            if let Some(resolution) = request.resolution() {
+                let resolution = match resolution.to_ascii_lowercase().as_str() {
+                    "480p" => ArkVideoResolution::P480,
+                    "720p" => ArkVideoResolution::P720,
+                    "1080p" => ArkVideoResolution::P1080,
+                    "4k" => ArkVideoResolution::K4,
+                    _ => {
+                        return Err(Error::unsupported(
+                            "ARK video resolution must be 480p, 720p, 1080p, or 4k",
+                        ));
+                    }
+                };
+                native = native.with_resolution(resolution);
+            }
+            if let Some(seed) = request.seed() {
+                let seed = i64::try_from(seed)
+                    .map_err(|_| Error::invalid_input("ARK video seed exceeds the native range"))?;
+                native = native.with_seed(seed);
             }
             if let Some(seconds) = request.duration_seconds() {
                 native = native.with_duration(seconds)?;

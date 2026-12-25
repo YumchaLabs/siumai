@@ -8,8 +8,8 @@ use siumai_core::{
     ReplayDomainId, SupportScope,
 };
 use siumai_protocol_anthropic::messages::{
-    API_MODE_ID, MESSAGES_TARGET, MessagesAnnotationResolver, MessagesEncodingRules,
-    NoMessagesAnnotations, PROTOCOL_ID,
+    API_MODE_ID, MESSAGES_TARGET, MessagesAnnotationResolver, MessagesDecodeMode,
+    MessagesEncodingRules, NoMessagesAnnotations, PROTOCOL_ID,
 };
 use siumai_transport::{EndpointConfig, EndpointPolicy, RequestTarget};
 
@@ -22,6 +22,8 @@ use crate::anthropic_compatible::provider::AnthropicCompatibleConfigError;
 const MAX_API_VERSION_BYTES: usize = 128;
 const MAX_BETA_FEATURES: usize = 64;
 const MAX_BETA_HEADER_BYTES: usize = 8 * 1024;
+const MCP_CLIENT_BETA_PREFIX: &str = "mcp-client-";
+const DEFAULT_MCP_CLIENT_BETA: &str = "mcp-client-2025-11-20";
 
 /// Additional execution requirements discovered while preparing one Messages request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -90,6 +92,7 @@ pub struct AnthropicCompatibleProfile {
     beta_features: Arc<[String]>,
     annotation_resolver: Arc<dyn MessagesAnnotationResolver>,
     encoding_rules: MessagesEncodingRules,
+    decode_mode: MessagesDecodeMode,
     request_policy: Arc<dyn MessagesRequestPolicy>,
     request_projection: Arc<dyn MessagesRequestProjection>,
 }
@@ -140,6 +143,7 @@ impl AnthropicCompatibleProfile {
             GenericSupportClaim::new(support_scope.clone(), ApiStability::Experimental),
         );
         Self::from_parts(profile, endpoint, support_scope, api_version)?
+            .with_decode_mode(MessagesDecodeMode::Lenient)
             .with_replay_domain(replay_domain)
     }
 
@@ -214,6 +218,7 @@ impl AnthropicCompatibleProfile {
             beta_features: Vec::<String>::new().into(),
             annotation_resolver: Arc::new(NoMessagesAnnotations),
             encoding_rules: MessagesEncodingRules::compatible_baseline(),
+            decode_mode: MessagesDecodeMode::Strict,
             request_policy: Arc::new(NoMessagesRequestPolicy),
             request_projection: Arc::new(NativeMessagesRequestProjection),
         })
@@ -281,6 +286,16 @@ impl AnthropicCompatibleProfile {
         self
     }
 
+    /// Select strict or lenient Messages response and SSE decoding.
+    ///
+    /// Verified profiles default to [`MessagesDecodeMode::Strict`]. Generic custom profiles
+    /// default to [`MessagesDecodeMode::Lenient`] so third-party Anthropic-compatible gateways
+    /// that return unsigned thinking blocks or unknown SSE event types remain decodable.
+    pub const fn with_decode_mode(mut self, mode: MessagesDecodeMode) -> Self {
+        self.decode_mode = mode;
+        self
+    }
+
     /// Inject provider-owned model defaults and request compatibility rules.
     pub fn with_request_policy(mut self, policy: Arc<dyn MessagesRequestPolicy>) -> Self {
         self.request_policy = policy;
@@ -332,12 +347,34 @@ impl AnthropicCompatibleProfile {
         &self.encoding_rules
     }
 
+    pub const fn decode_mode(&self) -> MessagesDecodeMode {
+        self.decode_mode
+    }
+
     pub(crate) fn beta_header(
         &self,
         requirements: &MessagesRequestRequirements,
     ) -> Result<Option<String>, Error> {
+        let explicit_mcp_betas = collect_mcp_client_betas(
+            self.beta_features.iter().map(String::as_str),
+            "multiple explicit mcp-client-* beta features are mutually exclusive",
+        )?;
+        let _ = collect_mcp_client_betas(
+            requirements.beta_features.iter().map(String::as_str),
+            "multiple mcp-client-* beta features are mutually exclusive",
+        )?;
+
         let mut features = self.beta_features.iter().cloned().collect::<BTreeSet<_>>();
-        features.extend(requirements.beta_features.iter().cloned());
+        for feature in &requirements.beta_features {
+            if feature == DEFAULT_MCP_CLIENT_BETA && !explicit_mcp_betas.is_empty() {
+                continue;
+            }
+            features.insert(feature.clone());
+        }
+        let _ = collect_mcp_client_betas(
+            features.iter().map(String::as_str),
+            "conflicting mcp-client-* beta features cannot be combined",
+        )?;
         validate_beta_features(&features).map_err(config_error)?;
         if features.is_empty() {
             Ok(None)
@@ -369,6 +406,7 @@ impl fmt::Debug for AnthropicCompatibleProfile {
             .field("messages_target", &self.messages_target)
             .field("beta_features", &self.beta_features)
             .field("encoding_rules", &self.encoding_rules)
+            .field("decode_mode", &self.decode_mode)
             .field("endpoint", &"configured")
             .field("annotation_resolver", &"configured")
             .field("request_policy", &"configured")
@@ -439,6 +477,22 @@ fn validate_beta_features(
         });
     }
     Ok(())
+}
+
+fn collect_mcp_client_betas<'a>(
+    features: impl IntoIterator<Item = &'a str>,
+    message: &'static str,
+) -> Result<BTreeSet<&'a str>, Error> {
+    let mut mcp_betas = BTreeSet::new();
+    for feature in features {
+        if feature.starts_with(MCP_CLIENT_BETA_PREFIX) {
+            mcp_betas.insert(feature);
+        }
+    }
+    if mcp_betas.len() > 1 {
+        return Err(Error::invalid_input(message));
+    }
+    Ok(mcp_betas)
 }
 
 fn config_error(error: AnthropicCompatibleConfigError) -> Error {

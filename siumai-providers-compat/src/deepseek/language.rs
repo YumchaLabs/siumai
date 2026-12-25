@@ -9,9 +9,9 @@ use crate::anthropic_compatible::{
 };
 use crate::internal::compat_delegate::chat_and_responses_profile;
 use crate::internal::language_codec::{
-    AssistantPrefill, ProjectedStreamDecoder, StreamProjection, chat_call,
-    has_unverified_messages_options, invalid, media_parts, parse_options,
-    project_serialized_effort, rejected, responses_call,
+    AssistantPrefill, ProjectedStreamDecoder, StreamProjection, apply_raw_chat_body_overlay,
+    apply_raw_responses_body_overlay, chat_call, has_unverified_messages_options, invalid,
+    media_parts, parse_options, project_serialized_effort, rejected, responses_call,
 };
 use crate::internal::support::{chat_and_responses_scopes, language_model_profile};
 use crate::openai_compatible::extension::v1::{
@@ -578,6 +578,14 @@ impl ChatCodecPolicy for DeepSeekChatCodecPolicy {
             DeepSeekUsageDetails::default(),
         ))
     }
+
+    fn apply_raw_body_overlay(
+        &self,
+        body: &mut Value,
+        raw: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<(), siumai_core::ProviderOptionError> {
+        apply_raw_chat_body_overlay(body, raw, &[])
+    }
 }
 
 #[derive(Debug, Default)]
@@ -626,6 +634,34 @@ impl ResponsesCodecPolicy for DeepSeekResponsesCodecPolicy {
             .collect();
 
         Ok(responses_call(request, extra, native_tools))
+    }
+
+    fn apply_raw_body_overlay(
+        &self,
+        body: &mut Value,
+        raw: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<(), siumai_core::ProviderOptionError> {
+        apply_raw_responses_body_overlay(
+            body,
+            raw,
+            &[
+                "previous_response_id",
+                "conversation",
+                "store",
+                "background",
+                "metadata",
+                "include",
+                "prompt",
+                "truncation",
+                "service_tier",
+                "safety_identifier",
+                "prompt_cache_key",
+                "prompt_cache_retention",
+                "context_management",
+                "stream_options",
+                "max_tool_calls",
+            ],
+        )
     }
 }
 

@@ -996,13 +996,33 @@ impl VideoModel for MinimaxVideoModel {
     ) -> Result<VideoJobStatus, Error> {
         async {
             portable::validate_call(&options)?;
+            if request.seed().is_some() {
+                return Err(Error::unsupported(
+                    "MiniMax H3 video generation does not support portable seed",
+                ));
+            }
+            if request.fps().is_some() {
+                return Err(Error::unsupported(
+                    "MiniMax H3 video generation does not support portable fps",
+                ));
+            }
+            let resolution = match request.resolution() {
+                None => MinimaxVideoResolution::P768,
+                Some(value) if value.eq_ignore_ascii_case("768p") => MinimaxVideoResolution::P768,
+                Some(value) if value.eq_ignore_ascii_case("2k") => MinimaxVideoResolution::K2,
+                Some(_) => {
+                    return Err(Error::unsupported(
+                        "MiniMax H3 video resolution must be 768P or 2K",
+                    ));
+                }
+            };
             let seconds = u8::try_from(request.duration_seconds().unwrap_or(5)).map_err(|_| {
                 invalid_input("MiniMax H3 video duration must be between 4 and 15 seconds")
             })?;
             let mut native = MinimaxVideoRequest::new(
                 self.model_id().as_str(),
                 request.prompt(),
-                MinimaxVideoResolution::P768,
+                resolution,
                 seconds,
             )?;
             if let Some(image) = request.reference_image() {

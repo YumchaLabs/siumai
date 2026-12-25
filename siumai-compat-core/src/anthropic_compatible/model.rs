@@ -12,8 +12,8 @@ use siumai_core::{
     ModelFamily, ModelId, ModelOperation, ProviderOptionError, PublicDiagnosticText,
 };
 use siumai_protocol_anthropic::messages::{
-    MessagesStreamDecoder, decode_response, encode_request_for_scope_with_resolver_and_rules,
-    resolve_effective_reasoning,
+    MessagesStreamDecoder, decode_response_with_mode,
+    encode_request_for_scope_with_resolver_and_rules, resolve_effective_reasoning,
 };
 use siumai_transport::{
     RequestBody, RequestPlan, TransportLimits, TransportResponse, TransportStreamResponse,
@@ -212,9 +212,14 @@ impl LanguageModel for AnthropicCompatibleLanguageModel {
         if !response.status().is_success() {
             return Err(self.contextualize(operation, response_error(response)));
         }
-        let response = decode_response(response.body(), &self.runtime.scope, self.model_id())
-            .map_err(Error::from)
-            .map_err(|error| self.contextualize(operation, error))?;
+        let response = decode_response_with_mode(
+            response.body(),
+            &self.runtime.scope,
+            self.model_id(),
+            self.runtime.profile.decode_mode(),
+        )
+        .map_err(Error::from)
+        .map_err(|error| self.contextualize(operation, error))?;
         Ok(response)
     }
 
@@ -248,6 +253,7 @@ impl LanguageModel for AnthropicCompatibleLanguageModel {
             self.runtime.scope.as_ref().clone(),
             self.model_id().clone(),
         )
+        .with_decode_mode(self.runtime.profile.decode_mode())
         .with_response_diagnostics(diagnostics);
         Ok(decode_sse_stream(
             cancellation,

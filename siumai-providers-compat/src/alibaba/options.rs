@@ -225,6 +225,8 @@ pub struct AlibabaChatOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<AlibabaReasoningEffort>,
@@ -246,6 +248,7 @@ impl AlibabaChatOptions {
     pub const fn new() -> Self {
         Self {
             enable_thinking: None,
+            preserve_thinking: None,
             thinking_budget: None,
             reasoning_effort: None,
             prompt_cache_options: None,
@@ -258,6 +261,12 @@ impl AlibabaChatOptions {
 
     pub const fn with_enable_thinking(mut self, enabled: bool) -> Self {
         self.enable_thinking = Some(enabled);
+        self
+    }
+
+    /// Control whether multi-turn reasoning history (`reasoning_content`) is preserved across turns.
+    pub const fn with_preserve_thinking(mut self, enabled: bool) -> Self {
+        self.preserve_thinking = Some(enabled);
         self
     }
 
