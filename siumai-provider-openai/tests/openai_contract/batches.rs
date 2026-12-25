@@ -356,7 +356,7 @@ async fn invalid_batch_ids_cursors_and_page_sizes_fail_before_transport() {
 #[tokio::test]
 async fn replay_policy_controls_http_attempt_counts_by_operation() {
     let server = MockServer::start().await;
-    let unavailable = ResponseTemplate::new(503)
+    let unavailable = ResponseTemplate::new(500)
         .insert_header("x-private-data", PRIVATE_RESPONSE)
         .set_body_json(json!({"error": {"type": "server_error", "message": PRIVATE_RESPONSE}}));
     Mock::given(method("GET"))
@@ -400,7 +400,7 @@ async fn replay_policy_controls_http_attempt_counts_by_operation() {
             .unwrap_err(),
     ] {
         assert_eq!(error.kind(), ErrorKind::Unavailable);
-        assert_eq!(error.diagnostics().unwrap().status(), Some(503));
+        assert_eq!(error.diagnostics().unwrap().status(), Some(500));
         let (headers, body) = error.sensitive_response().unwrap().expose();
         assert_eq!(headers["x-private-data"], PRIVATE_RESPONSE);
         let body: Value = serde_json::from_slice(body).unwrap();

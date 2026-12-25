@@ -310,7 +310,7 @@ fn validate_items(count: usize, empty_allowed: bool) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use siumai_core::{ErrorKind, ReplayDomain, ReplayDomainId};
+    use siumai_core::{CallOptions, ErrorKind, ReplayDomain, ReplayDomainId};
     use siumai_transport::EndpointConfig;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -442,7 +442,11 @@ mod tests {
 
         let error = provider(&server)
             .conversations()
-            .delete_item("conv_secret", "item_secret")
+            .delete_item_with_options(
+                "conv_secret",
+                "item_secret",
+                CallOptions::default().without_retry(),
+            )
             .await
             .unwrap_err();
 

@@ -131,7 +131,7 @@ impl OpenAiSpeechModel {
         }
     }
 
-    fn options(&self, call: &CallOptions) -> Result<OpenAiSpeechOptions, Error> {
+    fn options(&self, call: &CallOptions) -> Result<(OpenAiSpeechOptions, bool), Error> {
         let selection = call.provider_options_for(self).map_err(option_error)?;
         merge_options(&self.defaults, &selection).map_err(option_error)
     }
@@ -140,6 +140,7 @@ impl OpenAiSpeechModel {
         &self,
         request: &SpeechRequest,
         options: &OpenAiSpeechOptions,
+        per_call_instructions: bool,
     ) -> Result<(RequestPlan, SpeechFormat), Error> {
         if request.language().is_some() {
             return Err(Error::new(
@@ -147,7 +148,19 @@ impl OpenAiSpeechModel {
                 "OpenAI speech synthesis does not expose a language override",
             ));
         }
-        if options.instructions.is_some()
+        let instructions = match (request.instructions(), options.instructions.as_deref()) {
+            (Some(_), Some(_)) if per_call_instructions => {
+                return Err(Error::invalid_input(
+                    "portable speech instructions conflict with OpenAI speech options",
+                ));
+            }
+            (Some(portable), _) => {
+                validate_instructions(portable)?;
+                Some(portable)
+            }
+            (None, configured) => configured,
+        };
+        if instructions.is_some()
             && is_official_legacy_tts(self.descriptor.scope(), self.model_id())
         {
             return Err(Error::new(
@@ -187,7 +200,7 @@ impl OpenAiSpeechModel {
             voice,
             format,
             request.speed(),
-            options.instructions.as_deref(),
+            instructions,
         )?;
         let headers = RequestHeaders::new()
             .try_insert(ACCEPT, HeaderValue::from_static("audio/*"))
@@ -249,11 +262,11 @@ impl SpeechModel for OpenAiSpeechModel {
         self.limits()
             .validate(&request)
             .map_err(|error| self.contextualize(error))?;
-        let options = self
+        let (options, per_call_instructions) = self
             .options(&call)
             .map_err(|error| self.contextualize(error))?;
         let (plan, format) = self
-            .plan(&request, &options)
+            .plan(&request, &options, per_call_instructions)
             .map_err(|error| self.contextualize(error))?;
         let response = self
             .runtime
@@ -279,13 +292,15 @@ impl SpeechModel for OpenAiSpeechModel {
 fn merge_options(
     defaults: &OpenAiSpeechOptions,
     selection: &ProviderOptionSelection<'_>,
-) -> Result<OpenAiSpeechOptions, ProviderOptionError> {
+) -> Result<(OpenAiSpeechOptions, bool), ProviderOptionError> {
     let mut merged = defaults.clone();
+    let mut per_call_instructions = false;
     for options in selection.typed() {
         let options = decode_options(options)?;
         options.validate()?;
         if options.instructions.is_some() {
             merged.instructions = options.instructions;
+            per_call_instructions = true;
         }
         if options.custom_voice_id.is_some() {
             merged.custom_voice_id = options.custom_voice_id;
@@ -298,7 +313,16 @@ fn merge_options(
         });
     }
     merged.validate()?;
-    Ok(merged)
+    Ok((merged, per_call_instructions))
+}
+
+fn validate_instructions(instructions: &str) -> Result<(), Error> {
+    if instructions.trim().is_empty() || instructions.chars().count() > MAX_INSTRUCTIONS_CHARS {
+        return Err(Error::invalid_input(
+            "OpenAI speech instructions must be non-empty and at most 4096 characters",
+        ));
+    }
+    Ok(())
 }
 
 fn decode_options(options: &ProviderOptions) -> Result<OpenAiSpeechOptions, ProviderOptionError> {
@@ -439,12 +463,12 @@ mod tests {
         let call = CallOptions::default()
             .with_provider_options_for(&model, &typed)
             .unwrap();
-        let options = model.options(&call).unwrap();
+        let (options, per_call_instructions) = model.options(&call).unwrap();
         let input = SpeechRequest::new("Hello")
             .unwrap()
             .with_format("wav")
             .unwrap();
-        let (plan, _) = model.plan(&input, &options).unwrap();
+        let (plan, _) = model.plan(&input, &options, per_call_instructions).unwrap();
         let RequestBody::Bytes { data, .. } = plan.body() else {
             panic!("expected JSON speech request");
         };
@@ -456,7 +480,9 @@ mod tests {
             })
         );
         let conflicting = input.with_voice("alloy").unwrap();
-        let error = model.plan(&conflicting, &options).unwrap_err();
+        let error = model
+            .plan(&conflicting, &options, per_call_instructions)
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(error.message().contains("conflicts"));
         for id in ["", "voice_fixture\n", "voice_\tfixture"] {
@@ -480,5 +506,55 @@ mod tests {
             custom.family_provider_scope(ModelFamily::Speech).unwrap(),
             &ModelId::new(TTS_1).unwrap(),
         ));
+    }
+
+    #[test]
+    fn portable_speech_instructions_override_defaults_reject_conflicts_and_guard_tts_1() {
+        use crate::configured::{OpenAiCredential, OpenAiProvider};
+        use serde_json::{Value, json};
+
+        let provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .with_speech_defaults(
+                OpenAiSpeechOptions::new()
+                    .with_instructions("Default calm tone")
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let model = provider.speech(GPT_4O_MINI_TTS).unwrap();
+        let request = SpeechRequest::new("Hello")
+            .unwrap()
+            .with_voice("alloy")
+            .unwrap()
+            .with_instructions("Speak enthusiastically")
+            .unwrap();
+        let (options, per_call) = model.options(&CallOptions::default()).unwrap();
+        let (plan, _) = model.plan(&request, &options, per_call).unwrap();
+        let RequestBody::Bytes { data, .. } = plan.body() else {
+            panic!("expected JSON speech request");
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(data).unwrap()["instructions"],
+            json!("Speak enthusiastically")
+        );
+
+        let conflicting_call = CallOptions::default()
+            .with_provider_options_for(
+                &model,
+                &OpenAiSpeechOptions::new()
+                    .with_instructions("Conflicting tone")
+                    .unwrap(),
+            )
+            .unwrap();
+        let (options, per_call) = model.options(&conflicting_call).unwrap();
+        let err = model.plan(&request, &options, per_call).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        let legacy = provider.speech(TTS_1).unwrap();
+        let (legacy_opts, legacy_per_call) = legacy.options(&CallOptions::default()).unwrap();
+        let legacy_err = legacy
+            .plan(&request, &legacy_opts, legacy_per_call)
+            .unwrap_err();
+        assert_eq!(legacy_err.kind(), ErrorKind::Unsupported);
     }
 }

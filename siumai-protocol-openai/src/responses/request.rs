@@ -5,26 +5,45 @@ use std::{
     fmt,
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentAnnotations, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind,
     LanguageRequest, Message, MessageRole, ModelId, OpaqueProviderItem, ProviderScope,
-    StructuredOutputSpec, ToolChoice, ToolOutcome, ToolResult,
+    StructuredOutputSpec, ToolChoice, ToolOutcome, ToolResult, ToolResultPart,
 };
 
 use crate::{NoPromptCacheAnnotations, PromptCacheAnnotationResolver};
 
 use super::content::{
     ResponsesCacheBreakpoint, ResponsesContentAnnotationResolver, ResponsesContentNodeOptions,
+    ResponsesMessagePhase,
 };
 use super::media::{RequestMediaEncoder, ResponsesMediaDialect};
 use super::replay::{
     MAX_NATIVE_RESPONSES_INPUT_BYTES, NativeInputBudget, measure_input_item, validate_replay_item,
 };
+use super::response::is_client_tool_search_call;
 use super::video::ResponsesClientVideoOutput;
 use super::wire::{OutputContentPart, OutputItem};
 use super::{API_MODE_ID, OPENAI_RESPONSES_OPAQUE_KIND, OPENAI_RESPONSES_PROTOCOL};
 use crate::inbound::{AssistantRefusal, FunctionToolStrict};
+
+/// Controls how neutral [`MessageRole::System`] messages are projected into a Responses request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SystemMessageMode {
+    /// Keep system messages as `role: "system"` items inside `input` (default).
+    #[default]
+    System,
+    /// Hoist system messages into the top-level `instructions` request field.
+    Instructions,
+    /// Project system messages as `role: "developer"` items inside `input`.
+    Developer,
+    /// Omit system messages from the encoded Responses request.
+    Remove,
+}
 
 /// Internal merge key accepted from provider-owned typed options.
 pub const TEXT_VERBOSITY_OPTION: &str = "text_verbosity";
@@ -144,6 +163,7 @@ pub struct RequestEncodingOptions {
     native_tools: Vec<Value>,
     function_tools: BTreeMap<String, FunctionToolEncodingOptions>,
     media_dialect: ResponsesMediaDialect,
+    system_message_mode: SystemMessageMode,
 }
 
 impl fmt::Debug for RequestEncodingOptions {
@@ -157,6 +177,7 @@ impl fmt::Debug for RequestEncodingOptions {
             .field("native_tool_count", &self.native_tools.len())
             .field("function_tool_count", &self.function_tools.len())
             .field("media_dialect", &self.media_dialect)
+            .field("system_message_mode", &self.system_message_mode)
             .finish()
     }
 }
@@ -195,6 +216,7 @@ impl RequestEncodingOptions {
             native_tools: Vec::new(),
             function_tools: BTreeMap::new(),
             media_dialect: ResponsesMediaDialect::native(),
+            system_message_mode: SystemMessageMode::System,
         }
     }
 
@@ -227,6 +249,17 @@ impl RequestEncodingOptions {
         self.media_dialect = dialect;
         self
     }
+
+    /// Configure how neutral [`MessageRole::System`] messages are projected.
+    pub const fn with_system_message_mode(mut self, mode: SystemMessageMode) -> Self {
+        self.system_message_mode = mode;
+        self
+    }
+
+    /// Return the configured system-message projection mode.
+    pub const fn system_message_mode(&self) -> SystemMessageMode {
+        self.system_message_mode
+    }
 }
 
 impl Default for RequestEncodingOptions {
@@ -239,6 +272,7 @@ impl Default for RequestEncodingOptions {
             native_tools: Vec::new(),
             function_tools: BTreeMap::new(),
             media_dialect: ResponsesMediaDialect::default(),
+            system_message_mode: SystemMessageMode::System,
         }
     }
 }
@@ -374,6 +408,15 @@ fn encode_request_body(
             "OpenAI Responses does not encode neutral seed or stop-sequence controls",
         ));
     }
+    if request.generation.top_k.is_some()
+        || request.generation.presence_penalty.is_some()
+        || request.generation.frequency_penalty.is_some()
+    {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "OpenAI Responses does not encode neutral top_k or penalty controls",
+        ));
+    }
     if options.tools_disabled
         && ["conversation", "previous_response_id"]
             .iter()
@@ -460,7 +503,23 @@ fn encode_request_body(
         if key == TEXT_VERBOSITY_OPTION {
             continue;
         }
+        if key == "stream_options" && options.stream != Some(true) {
+            continue;
+        }
         body.insert(key.clone(), value.clone());
+    }
+    if options.system_message_mode == SystemMessageMode::Instructions
+        && let Some(instructions) = hoist_system_instructions(&request.messages, resolver)?
+    {
+        if body
+            .get("instructions")
+            .is_some_and(|existing| !existing.is_null())
+        {
+            return Err(Error::invalid_input(
+                "OpenAI Responses instructions option conflicts with hoisted system messages",
+            ));
+        }
+        body.insert("instructions".to_string(), Value::String(instructions));
     }
     if let Some(effort) = request.generation.reasoning {
         let reasoning = body
@@ -497,6 +556,7 @@ fn encode_request_body(
         request,
         RequestMediaEncoder::new(options.media_dialect),
         resolver,
+        options.system_message_mode,
         native.as_ref(),
         budget,
     )?;
@@ -507,11 +567,64 @@ fn encode_request_body(
     Ok(Value::Object(body))
 }
 
+fn hoist_system_instructions(
+    messages: &[Message],
+    resolver: &dyn ResponsesContentAnnotationResolver,
+) -> Result<Option<String>, Error> {
+    let mut sections = Vec::new();
+    for message in messages {
+        if message.role() != MessageRole::System {
+            continue;
+        }
+        if message
+            .annotations()
+            .decode::<ResponsesMessagePhase>()
+            .map_err(|source| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "OpenAI Responses message phase annotation was invalid",
+                )
+                .with_source(source)
+            })?
+            .is_some()
+        {
+            return Err(Error::invalid_input(
+                "OpenAI Responses message phase annotation requires an assistant message",
+            ));
+        }
+        let mut message_text = String::new();
+        for part in message.content() {
+            let node = resolver.resolve_content(part.annotations())?;
+            reject_prompt_cache_breakpoint(node.breakpoint.is_some())?;
+            if node.media.is_some() {
+                return Err(Error::invalid_input(
+                    "OpenAI Responses hoisted instructions cannot carry media intents",
+                ));
+            }
+            match part.content() {
+                ContentPart::Text { text } => message_text.push_str(text),
+                _ => {
+                    return Err(Error::unsupported(
+                        "OpenAI Responses instructions mode supports only text system messages",
+                    ));
+                }
+            }
+        }
+        sections.push(message_text);
+    }
+    if sections.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(sections.join("\n\n")))
+    }
+}
+
 fn encode_input(
     scope: &ProviderScope,
     request: &LanguageRequest,
     mut media: RequestMediaEncoder,
     resolver: &dyn ResponsesContentAnnotationResolver,
+    system_message_mode: SystemMessageMode,
     native: Option<&ResponsesNativeInput<'_>>,
     budget: Option<NativeInputBudget>,
 ) -> Result<Vec<Value>, Error> {
@@ -557,6 +670,7 @@ fn encode_input(
                 &mut media,
                 &call_contexts,
                 resolver,
+                system_message_mode,
                 &mut input,
             )?;
         }
@@ -683,6 +797,7 @@ fn encode_tools(
         if let Some(strict) = tool_options
             .and_then(|options| options.strict)
             .or(annotated_strict)
+            .or(tool.strict())
         {
             object.insert("strict".to_string(), Value::Bool(strict));
         }
@@ -811,6 +926,7 @@ struct NativeCallContext {
 enum NativeCallKind {
     Function,
     Custom,
+    ToolSearch,
 }
 
 fn collect_native_call_contexts(
@@ -847,17 +963,30 @@ fn collect_call_context(
     item: &OutputItem,
 ) -> Result<(), Error> {
     let (call_id, kind, caller) = match item {
-        OutputItem::FunctionCall(call) => (&call.call_id, NativeCallKind::Function, &call.caller),
-        OutputItem::CustomToolCall(call) => (&call.call_id, NativeCallKind::Custom, &call.caller),
+        OutputItem::FunctionCall(call) => (
+            call.call_id.as_str(),
+            NativeCallKind::Function,
+            call.caller
+                .as_ref()
+                .map(|caller| serde_json::to_value(caller).unwrap_or(Value::Null)),
+        ),
+        OutputItem::CustomToolCall(call) => (
+            call.call_id.as_str(),
+            NativeCallKind::Custom,
+            call.caller
+                .as_ref()
+                .map(|caller| serde_json::to_value(caller).unwrap_or(Value::Null)),
+        ),
+        OutputItem::ProviderTool(tool) if is_client_tool_search_call(item) => {
+            let Some(call_id) = tool.call_id() else {
+                return Ok(());
+            };
+            (call_id, NativeCallKind::ToolSearch, tool.caller().cloned())
+        }
         _ => return Ok(()),
     };
-    let context = NativeCallContext {
-        kind,
-        caller: caller
-            .as_ref()
-            .map(|caller| serde_json::to_value(caller).unwrap_or(Value::Null)),
-    };
-    if contexts.insert(call_id.clone(), context).is_some() {
+    let context = NativeCallContext { kind, caller };
+    if contexts.insert(call_id.to_owned(), context).is_some() {
         return Err(duplicate_native_identity());
     }
     Ok(())
@@ -879,8 +1008,44 @@ fn encode_message(
     media: &mut RequestMediaEncoder,
     call_contexts: &BTreeMap<String, NativeCallContext>,
     resolver: &dyn ResponsesContentAnnotationResolver,
+    system_message_mode: SystemMessageMode,
     input: &mut InputItems,
 ) -> Result<(), Error> {
+    if message.role() == MessageRole::System
+        && matches!(
+            system_message_mode,
+            SystemMessageMode::Instructions | SystemMessageMode::Remove
+        )
+    {
+        return Ok(());
+    }
+    let effective_role = if message.role() == MessageRole::System
+        && system_message_mode == SystemMessageMode::Developer
+    {
+        MessageRole::Developer
+    } else {
+        message.role()
+    };
+    let message_phase = message
+        .annotations()
+        .decode::<ResponsesMessagePhase>()
+        .map_err(|source| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "OpenAI Responses message phase annotation was invalid",
+            )
+            .with_source(source)
+        })?;
+    if let Some(ref phase) = message_phase {
+        if effective_role != MessageRole::Assistant {
+            return Err(Error::invalid_input(
+                "OpenAI Responses message phase annotation requires an assistant message",
+            ));
+        }
+        phase.validate()?;
+    }
+    let phase_str = message_phase.as_ref().map(ResponsesMessagePhase::as_str);
+
     let native_items = message
         .content()
         .iter()
@@ -895,7 +1060,7 @@ fn encode_message(
         input.push_native(&item, media)?;
     }
 
-    let message_role = message.role();
+    let message_role = effective_role;
     let mut message_content = MessageContent::default();
     for (content_index, part) in message.content().iter().enumerate() {
         let node = resolver.resolve_content(part.annotations())?;
@@ -991,7 +1156,7 @@ fn encode_message(
             }
             ContentPart::ToolCall(call) => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
-                message_content.flush(input, message_role)?;
+                message_content.flush(input, message_role, phase_str)?;
                 input.push(json!({
                     "type": "function_call",
                     "call_id": call.id(),
@@ -1004,7 +1169,8 @@ fn encode_message(
             }
             ContentPart::ToolResult(result) => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
-                input.push(encode_tool_result(result, call_contexts)?)?;
+                let remaining = message_content.remaining(input)?;
+                input.push(encode_tool_result(result, call_contexts, media, remaining)?)?;
             }
             ContentPart::ProviderOpaque(_) => {
                 reject_prompt_cache_breakpoint(explicit_cache)?;
@@ -1019,7 +1185,7 @@ fn encode_message(
         }
     }
 
-    message_content.flush(input, message_role)
+    message_content.flush(input, message_role, phase_str)
 }
 
 #[derive(Default)]
@@ -1050,15 +1216,24 @@ impl MessageContent {
         Ok(())
     }
 
-    fn flush(&mut self, input: &mut InputItems, role: MessageRole) -> Result<(), Error> {
+    fn flush(
+        &mut self,
+        input: &mut InputItems,
+        role: MessageRole,
+        phase: Option<&str>,
+    ) -> Result<(), Error> {
         if !self.blocks.is_empty() {
-            input.push(Value::Object(Map::from_iter([
+            let mut object = Map::from_iter([
                 ("role".to_string(), Value::from(encode_role(role)?)),
                 (
                     "content".to_string(),
                     Value::Array(std::mem::take(&mut self.blocks)),
                 ),
-            ])))?;
+            ]);
+            if let Some(phase) = phase {
+                object.insert("phase".to_string(), Value::String(phase.to_string()));
+            }
+            input.push(Value::Object(object))?;
             self.bytes = 0;
         }
         Ok(())
@@ -1235,6 +1410,9 @@ fn matched_native_tool_call_indices(
                 OutputItem::FunctionCall(call) => call.call_id == portable.id(),
                 OutputItem::CustomToolCall(call) => call.call_id == portable.id(),
                 OutputItem::Program(program) => program.call_id == portable.id(),
+                OutputItem::ProviderTool(tool) if is_client_tool_search_call(item) => {
+                    tool.call_id() == Some(portable.id())
+                }
                 _ => false,
             })
             .collect::<Vec<_>>();
@@ -1254,31 +1432,62 @@ fn matched_native_tool_call_indices(
             ));
         }
 
-        let OutputItem::FunctionCall(native) = native[0] else {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "a local OpenAI tool call collided with provider-owned native tool activity",
-            ));
-        };
-        if native.arguments.len() > DEFAULT_TOOL_INPUT_BYTE_LIMIT {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "native OpenAI function call arguments exceeded the semantic tool-input limit",
-            ));
-        }
-        let native_arguments =
-            serde_json::from_str::<Value>(&native.arguments).map_err(|source| {
-                Error::new(
+        match native[0] {
+            OutputItem::FunctionCall(native) => {
+                if native.arguments.len() > DEFAULT_TOOL_INPUT_BYTE_LIMIT {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "native OpenAI function call arguments exceeded the semantic tool-input limit",
+                    ));
+                }
+                let native_arguments =
+                    serde_json::from_str::<Value>(&native.arguments).map_err(|source| {
+                        Error::new(
+                            ErrorKind::InvalidInput,
+                            "native OpenAI function call arguments were not valid JSON",
+                        )
+                        .with_source(source)
+                    })?;
+                if native.name.as_str() != portable.name()
+                    || &native_arguments != portable.arguments()
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "portable OpenAI function call disagreed with its native replay item",
+                    ));
+                }
+            }
+            OutputItem::CustomToolCall(native) => {
+                if native.input.len() > DEFAULT_TOOL_INPUT_BYTE_LIMIT {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "native OpenAI custom tool call input exceeded the semantic tool-input limit",
+                    ));
+                }
+                if native.name.as_str() != portable.name()
+                    || portable.arguments().as_str() != Some(native.input.as_str())
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "a local OpenAI tool call collided with provider-owned native tool activity",
+                    ));
+                }
+            }
+            OutputItem::ProviderTool(tool) if is_client_tool_search_call(native[0]) => {
+                let expected_args = super::response::client_tool_search_arguments(tool)?;
+                if portable.name() != "tool_search" || &expected_args != portable.arguments() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "portable OpenAI tool_search call disagreed with its native replay item",
+                    ));
+                }
+            }
+            _ => {
+                return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    "native OpenAI function call arguments were not valid JSON",
-                )
-                .with_source(source)
-            })?;
-        if native.name.as_str() != portable.name() || &native_arguments != portable.arguments() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "portable OpenAI function call disagreed with its native replay item",
-            ));
+                    "a local OpenAI tool call collided with provider-owned native tool activity",
+                ));
+            }
         }
         matched.insert(content_index);
     }
@@ -1288,28 +1497,103 @@ fn matched_native_tool_call_indices(
 fn encode_tool_result(
     result: &ToolResult,
     contexts: &BTreeMap<String, NativeCallContext>,
+    media: &RequestMediaEncoder,
+    remaining_bytes: Option<usize>,
 ) -> Result<Value, Error> {
+    let context = contexts.get(&result.call_id);
+    if matches!(
+        context.map(|context| context.kind),
+        Some(NativeCallKind::ToolSearch)
+    ) {
+        let mut item = Map::new();
+        item.insert(
+            "type".to_string(),
+            Value::String("tool_search_output".to_string()),
+        );
+        item.insert("call_id".to_string(), Value::String(result.call_id.clone()));
+        item.insert("execution".to_string(), Value::String("client".to_string()));
+        match &result.outcome {
+            ToolOutcome::Success {
+                value: Value::Array(tools),
+            } => {
+                item.insert("tools".to_string(), Value::Array(tools.clone()));
+            }
+            ToolOutcome::Success {
+                value: Value::Object(map),
+            } if map.contains_key("tools") => {
+                for (k, v) in map {
+                    if !matches!(k.as_str(), "type" | "call_id" | "execution") {
+                        item.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            outcome => {
+                item.insert(
+                    "output".to_string(),
+                    Value::String(serde_json::to_string(outcome).map_err(|source| {
+                        Error::new(ErrorKind::InvalidInput, "failed to encode tool outcome")
+                            .with_source(source)
+                    })?),
+                );
+            }
+        }
+        return Ok(Value::Object(item));
+    }
+
     let output = match &result.outcome {
-        ToolOutcome::Success { value } => match value {
+        ToolOutcome::Success { value } => Value::String(match value {
             Value::String(value) => value.clone(),
             value => serde_json::to_string(value).map_err(|source| {
                 Error::new(ErrorKind::InvalidInput, "failed to encode tool result")
                     .with_source(source)
             })?,
-        },
-        outcome => serde_json::to_string(outcome).map_err(|source| {
+        }),
+        ToolOutcome::Parts { parts } => {
+            let mut items = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part {
+                    ToolResultPart::Text { text } => {
+                        items.push(json!({ "type": "input_text", "text": text }));
+                    }
+                    ToolResultPart::Json { value } => {
+                        items.push(json!({
+                            "type": "input_text",
+                            "text": serde_json::to_string(value).map_err(|source| {
+                                Error::new(
+                                    ErrorKind::InvalidInput,
+                                    "failed to encode JSON tool result part",
+                                )
+                                .with_source(source)
+                            })?,
+                        }));
+                    }
+                    ToolResultPart::Media(media_part) => {
+                        items.push(media.encode_tool_output_media(media_part, remaining_bytes)?);
+                    }
+                    _ => {
+                        return Err(Error::new(
+                            ErrorKind::Unsupported,
+                            "OpenAI Responses does not support this tool result part",
+                        ));
+                    }
+                }
+            }
+            Value::Array(items)
+        }
+        outcome => Value::String(serde_json::to_string(outcome).map_err(|source| {
             Error::new(ErrorKind::InvalidInput, "failed to encode tool outcome").with_source(source)
-        })?,
+        })?),
     };
-    let context = contexts.get(&result.call_id);
     let kind = match context.map(|context| context.kind) {
         Some(NativeCallKind::Custom) => "custom_tool_call_output",
-        Some(NativeCallKind::Function) | None => "function_call_output",
+        Some(NativeCallKind::Function) | Some(NativeCallKind::ToolSearch) | None => {
+            "function_call_output"
+        }
     };
     let mut item = Map::new();
     item.insert("type".to_string(), Value::String(kind.to_string()));
     item.insert("call_id".to_string(), Value::String(result.call_id.clone()));
-    item.insert("output".to_string(), Value::String(output));
+    item.insert("output".to_string(), output);
     if let Some(context) = context
         && matches!(context.kind, NativeCallKind::Function)
         && let Some(caller) = &context.caller
@@ -1496,6 +1780,7 @@ mod audio_budget_tests {
                     &request,
                     media,
                     &CacheOnlyAnnotations(&NoPromptCacheAnnotations),
+                    SystemMessageMode::System,
                     Some(&native),
                     Some(NativeInputBudget::new(8192)),
                 )

@@ -290,6 +290,7 @@ pub(crate) fn function_tool(fields: &Map<String, Value>) -> Result<ToolSpec, Err
     })?;
     match optional_bool(fields, "strict")? {
         Some(strict) => tool
+            .with_strict(strict)
             .with_provider_annotation(&FunctionToolStrict { strict })
             .map_err(|source| {
                 invalid("could not retain OpenAI function strictness").with_source(source)

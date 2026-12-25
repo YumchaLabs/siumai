@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use siumai_core::{
-    Citation, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorContext, ErrorKind,
-    LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageResponseError,
-    LanguageTermination, ModelId, OpaqueProviderItem, PartialLanguageOutput,
+    Citation, ContentPart, DEFAULT_OPAQUE_ITEM_LIMIT, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error,
+    ErrorContext, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse,
+    LanguageResponseError, LanguageTermination, ModelId, OpaqueProviderItem, PartialLanguageOutput,
     PartialLanguageOutputPart, ProviderItemRelation, ProviderProvenance, ProviderScope,
     ResponseDiagnostics, ToolCall, Usage, UsageUpdateKind, UsageValue, Warning, WarningKind,
 };
@@ -17,10 +17,40 @@ use crate::usage::merge_observed_count;
 
 use super::replay::{validate_replay_item, validate_video_history};
 use super::wire::{
-    AnnotationWire, ItemStatus, MessageItemWire, OutputContentPart, OutputItem, ResponseStatus,
-    ResponseUsageWire, ResponseWire,
+    AnnotationWire, ItemStatus, MessageItemWire, OutputContentPart, OutputItem,
+    ProviderToolItemWire, ResponseStatus, ResponseUsageWire, ResponseWire,
 };
 use super::{OPENAI_RESPONSES_OPAQUE_KIND, OPENAI_RESPONSES_PROTOCOL};
+
+const MAX_USAGE_EXTRA_ENTRIES: usize = 32;
+const MAX_USAGE_EXTRA_KEY_BYTES: usize = 128;
+const MAX_USAGE_EXTRA_BYTES: usize = 32 * 1024;
+const MAX_METADATA_LABEL_BYTES: usize = 128;
+
+pub(super) fn is_client_tool_search_call(item: &OutputItem) -> bool {
+    matches!(
+        item,
+        OutputItem::ProviderTool(tool)
+            if tool.kind() == "tool_search_call"
+                && tool.raw.get("execution").and_then(Value::as_str) == Some("client")
+    )
+}
+
+pub(super) fn client_tool_search_arguments(tool: &ProviderToolItemWire) -> Result<Value, Error> {
+    match tool.raw.get("arguments") {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::String(raw)) => {
+            if raw.len() > DEFAULT_TOOL_INPUT_BYTE_LIMIT {
+                return Err(Error::new(
+                    ErrorKind::ResponseLimit,
+                    "OpenAI tool_search_call arguments exceeded the byte limit",
+                ));
+            }
+            Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone())))
+        }
+        Some(value) => Ok(value.clone()),
+    }
+}
 
 /// A lossless native response paired with its portable call outcome.
 pub struct DecodedResponse {
@@ -340,7 +370,52 @@ fn project_item(
             }
             Err(_) => {}
         },
-        OutputItem::CustomToolCall(_) => {}
+        OutputItem::CustomToolCall(call) if call.input.len() > DEFAULT_TOOL_INPUT_BYTE_LIMIT => {
+            return Err(Error::new(
+                ErrorKind::ResponseLimit,
+                "OpenAI custom tool call input exceeded the byte limit",
+            ));
+        }
+        OutputItem::CustomToolCall(call)
+            if matches!(response_status, ResponseStatus::Incomplete)
+                && matches!(
+                    call.status,
+                    Some(ItemStatus::InProgress | ItemStatus::Incomplete | ItemStatus::Failed)
+                ) => {}
+        OutputItem::CustomToolCall(call) => {
+            let tool_call = ToolCall::local(
+                call.call_id.clone(),
+                call.name.clone(),
+                Value::String(call.input.clone()),
+            )
+            .map_err(|source| {
+                Error::new(
+                    ErrorKind::Protocol,
+                    "OpenAI custom tool call violated the canonical tool contract",
+                )
+                .with_source(source)
+            })?;
+            content.push(ContentPart::ToolCall(tool_call));
+        }
+        OutputItem::ProviderTool(tool) if is_client_tool_search_call(item) => {
+            let incomplete = matches!(response_status, ResponseStatus::Incomplete)
+                && matches!(tool.status(), Some("in_progress" | "incomplete" | "failed"));
+            if !incomplete {
+                let call_id = tool.call_id().ok_or_else(|| {
+                    protocol_error("OpenAI client tool_search_call omitted its call_id")
+                })?;
+                let arguments = client_tool_search_arguments(tool)?;
+                let tool_call =
+                    ToolCall::local(call_id, "tool_search", arguments).map_err(|source| {
+                        Error::new(
+                            ErrorKind::Protocol,
+                            "OpenAI client tool_search_call violated the canonical tool contract",
+                        )
+                        .with_source(source)
+                    })?;
+                content.push(ContentPart::ToolCall(tool_call));
+            }
+        }
         OutputItem::Program(_) | OutputItem::ProgramOutput(_) => {}
         OutputItem::Video(_) | OutputItem::ProviderTool(_) | OutputItem::Unknown(_) => {}
     }
@@ -540,6 +615,27 @@ pub(crate) fn decode_usage(wire: &ResponseUsageWire) -> Usage {
         .get("orchestration_tokens")
         .and_then(Value::as_u64)
         .into();
+    let mut extra_bytes = 0usize;
+    for (key, value) in &wire.extra {
+        if key == "orchestration_tokens"
+            || value.is_null()
+            || key.is_empty()
+            || key.len() > MAX_USAGE_EXTRA_KEY_BYTES
+            || key.chars().any(char::is_control)
+            || usage.provider.len() >= MAX_USAGE_EXTRA_ENTRIES
+        {
+            continue;
+        }
+        let Ok(encoded) = serde_json::to_vec(value) else {
+            continue;
+        };
+        let next_bytes = extra_bytes.saturating_add(key.len() + encoded.len());
+        if next_bytes > MAX_USAGE_EXTRA_BYTES {
+            break;
+        }
+        extra_bytes = next_bytes;
+        usage.provider.insert(key.clone(), value.clone());
+    }
     reconcile_orchestration_tokens(&mut usage);
     crate::usage::record_token_breakdown(&mut usage);
     usage
@@ -559,13 +655,12 @@ pub(super) fn merge_usage(current: &mut Usage, incoming: &Usage, kind: UsageUpda
         &mut current.orchestration_tokens,
         incoming.orchestration_tokens,
     );
-    for field in [
-        "orchestration_input_tokens",
-        "orchestration_input_cached_tokens",
-        "orchestration_output_tokens",
-    ] {
-        if let Some(count) = incoming.provider.get(field).and_then(Value::as_u64) {
-            current.provider.insert(field.into(), Value::from(count));
+    for (key, value) in &incoming.provider {
+        if !value.is_null()
+            && (current.provider.contains_key(key)
+                || current.provider.len() < MAX_USAGE_EXTRA_ENTRIES)
+        {
+            current.provider.insert(key.clone(), value.clone());
         }
     }
     reconcile_orchestration_tokens(current);
@@ -588,14 +683,87 @@ fn reconcile_orchestration_tokens(current: &mut Usage) {
 }
 
 fn response_metadata(native: &ResponseWire) -> Value {
-    json!({
-        "status": public_response_status(&native.status),
-        "created_at": native.created_at,
-        "has_incomplete_details": native.incomplete_details.is_some(),
-        "has_error": native.error.is_some(),
-        "has_reasoning": native.reasoning.is_some(),
-        "extra_field_count": native.extra.len(),
-    })
+    let mut metadata = Map::new();
+    metadata.insert(
+        "status".to_string(),
+        Value::String(public_response_status(&native.status).to_string()),
+    );
+    metadata.insert("created_at".to_string(), json!(native.created_at));
+    metadata.insert(
+        "has_incomplete_details".to_string(),
+        Value::Bool(native.incomplete_details.is_some()),
+    );
+    metadata.insert("has_error".to_string(), Value::Bool(native.error.is_some()));
+    metadata.insert(
+        "has_reasoning".to_string(),
+        Value::Bool(native.reasoning.is_some()),
+    );
+    metadata.insert(
+        "extra_field_count".to_string(),
+        Value::from(native.extra.len()),
+    );
+    if let Some(service_tier) = native
+        .extra
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.trim().is_empty()
+                && value.len() <= MAX_METADATA_LABEL_BYTES
+                && !value.chars().any(char::is_control)
+        })
+    {
+        metadata.insert(
+            "service_tier".to_string(),
+            Value::String(service_tier.to_string()),
+        );
+    }
+    let mut phases = Vec::new();
+    let mut logprobs = Vec::new();
+    let mut logprob_bytes = 0usize;
+    let mut logprobs_truncated = false;
+    for item in &native.output {
+        let OutputItem::Message(message) = item else {
+            continue;
+        };
+        if let Some(phase) = message.phase.as_deref().filter(|value| {
+            !value.trim().is_empty()
+                && value.len() <= MAX_METADATA_LABEL_BYTES
+                && !value.chars().any(char::is_control)
+        }) {
+            phases.push(Value::String(phase.to_string()));
+        }
+        for part in &message.content {
+            let OutputContentPart::Text(text) = part else {
+                continue;
+            };
+            let Some(value) = text.logprobs.as_ref().filter(|value| !value.is_null()) else {
+                continue;
+            };
+            if logprobs_truncated {
+                continue;
+            }
+            let Ok(encoded_len) = serde_json::to_vec(value).map(|bytes| bytes.len()) else {
+                continue;
+            };
+            if logprob_bytes.saturating_add(encoded_len) > DEFAULT_OPAQUE_ITEM_LIMIT {
+                logprobs_truncated = true;
+                continue;
+            }
+            logprob_bytes = logprob_bytes.saturating_add(encoded_len);
+            match value {
+                Value::Array(items) => logprobs.extend(items.iter().cloned()),
+                other => logprobs.push(other.clone()),
+            }
+        }
+    }
+    if let Some(last_phase) = phases.last().cloned() {
+        metadata.insert("phase".to_string(), last_phase);
+        metadata.insert("message_phases".to_string(), Value::Array(phases));
+    }
+    if !logprobs.is_empty() {
+        metadata.insert("logprobs".to_string(), Value::Array(logprobs));
+    }
+    Value::Object(metadata)
 }
 
 fn public_response_status(status: &ResponseStatus) -> &'static str {

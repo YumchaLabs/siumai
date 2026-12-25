@@ -5,11 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siumai_core::{
     ApiModeId, ContentAnnotationTarget, ContentAnnotations, ContentPart, Error, ErrorKind,
-    LanguageCompletionReason, LanguageIncompleteReason, LanguageRequest, LanguageStreamEvent,
-    LanguageTermination, MediaData, MediaPart, Message, MessagePart, MessageRole, ModelId,
-    PartialLanguageOutputPart, PlatformId, ProtocolId, ProviderId, ProviderScope, ReplayDomain,
-    ReplayDomainId, ResponseDiagnostics, StreamTerminal, StructuredOutputSpec, ToolCall,
-    ToolOutcome, ToolResult, ToolSpec, TypedProviderAnnotation, UsageValue,
+    ExecutionOwner, GenerationConfig, LanguageCompletionReason, LanguageIncompleteReason,
+    LanguageRequest, LanguageStreamEvent, LanguageTermination, MediaData, MediaPart, Message,
+    MessagePart, MessageRole, ModelId, PartialLanguageOutputPart, PlatformId, ProtocolId,
+    ProviderId, ProviderScope, ReplayDomain, ReplayDomainId, ResponseDiagnostics, StreamTerminal,
+    StructuredOutputSpec, ToolCall, ToolOutcome, ToolResult, ToolSpec, TypedProviderAnnotation,
+    UsageValue,
 };
 
 use crate::{PromptCacheAnnotationResolver, PromptCacheNodeOptions};
@@ -1524,7 +1525,7 @@ fn incomplete_terminal_rejects_an_omitted_in_progress_message() {
 }
 
 #[test]
-fn provider_owned_custom_tool_stream_stays_out_of_portable_tool_events() {
+fn custom_tool_call_stream_emits_portable_tool_events_and_tool_calls_termination() {
     let mut decoder = ResponsesStreamDecoder::new(scope(), model());
     decoder
         .decode(
@@ -1555,7 +1556,11 @@ fn provider_owned_custom_tool_stream_stays_out_of_portable_tool_events() {
             .to_string(),
         )
         .unwrap();
-    assert!(added.is_empty());
+    assert!(matches!(
+        added.as_slice(),
+        [LanguageStreamEvent::ToolInputStart { id, name, owner: ExecutionOwner::Local }]
+            if id == "call_custom" && name == "sql"
+    ));
 
     let delta = decoder
         .decode(
@@ -1569,7 +1574,11 @@ fn provider_owned_custom_tool_stream_stays_out_of_portable_tool_events() {
             .to_string(),
         )
         .unwrap();
-    assert!(delta.is_empty());
+    assert!(matches!(
+        delta.as_slice(),
+        [LanguageStreamEvent::ToolInputDelta { id, delta }]
+            if id == "call_custom" && delta == "SELECT 1"
+    ));
     let input_done = decoder
         .decode(
             &json!({
@@ -1603,6 +1612,42 @@ fn provider_owned_custom_tool_stream_stays_out_of_portable_tool_events() {
         )
         .unwrap();
     assert!(item_done.is_empty());
+
+    let terminal = decoder
+        .decode(
+            &json!({
+                "type": "response.completed",
+                "sequence_number": 5,
+                "response": {
+                    "id": "resp_stream",
+                    "model": "gpt-5.6",
+                    "status": "completed",
+                    "output": [{
+                        "id": "ctc_1",
+                        "type": "custom_tool_call",
+                        "status": "completed",
+                        "call_id": "call_custom",
+                        "name": "sql",
+                        "input": "SELECT 1"
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(terminal.iter().any(|event| matches!(
+        event,
+        LanguageStreamEvent::ToolCall(call)
+            if call.id() == "call_custom"
+                && call.name() == "sql"
+                && call.arguments() == &json!("SELECT 1")
+    )));
+    assert!(matches!(
+        terminal.last(),
+        Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+            if response.termination()
+                == &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+    ));
 }
 
 #[test]
@@ -4030,4 +4075,328 @@ fn split_orchestration_snapshots_match_buffered_usage() {
         assert_eq!(response.usage(), decoded.portable().unwrap().usage());
         assert_eq!(response.usage().orchestration_tokens.value(), expected);
     }
+}
+
+#[test]
+fn request_wires_tool_strict_rejects_unsupported_controls_and_encodes_multipart_tool_output() {
+    let tool = ToolSpec::new(
+        "inspect",
+        Some("Inspect asset".to_string()),
+        json!({"type": "object"}),
+    )
+    .unwrap()
+    .with_strict(true);
+
+    let request = LanguageRequest::new(vec![
+        Message::user("check"),
+        Message::tool_result(ToolResult {
+            call_id: "call_mm_1".to_string(),
+            name: "inspect".to_string(),
+            outcome: ToolOutcome::Parts {
+                parts: vec![
+                    siumai_core::ToolResultPart::text("caption"),
+                    siumai_core::ToolResultPart::json(json!({"score": 9})),
+                    siumai_core::ToolResultPart::media(MediaPart::url(
+                        "image/png",
+                        "https://example.com/a.png",
+                    )),
+                    siumai_core::ToolResultPart::media(
+                        MediaPart::bytes("application/pdf", vec![1, 2, 3]).with_name("doc.pdf"),
+                    ),
+                ],
+            },
+        }),
+    ])
+    .with_tools(vec![tool]);
+
+    let wire = encode_request(&scope(), &model(), &request, false, &BTreeMap::new()).unwrap();
+    assert_eq!(wire["tools"][0]["strict"], true);
+    assert_eq!(
+        wire["input"][1],
+        json!({
+            "type": "function_call_output",
+            "call_id": "call_mm_1",
+            "output": [
+                {"type": "input_text", "text": "caption"},
+                {"type": "input_text", "text": "{\"score\":9}"},
+                {"type": "input_image", "image_url": "https://example.com/a.png"},
+                {"type": "input_file", "filename": "doc.pdf", "file_data": "data:application/pdf;base64,AQID"}
+            ]
+        })
+    );
+
+    for generation in [
+        GenerationConfig::default().with_top_k(10),
+        GenerationConfig::default().with_presence_penalty(0.2),
+        GenerationConfig::default().with_frequency_penalty(0.3),
+    ] {
+        let invalid = LanguageRequest::new(vec![Message::user("hi")]).with_generation(generation);
+        let err =
+            encode_request(&scope(), &model(), &invalid, false, &BTreeMap::new()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+    }
+}
+
+#[test]
+fn client_tool_search_call_and_custom_tool_call_terminate_with_tool_calls_in_buffered_and_stream() {
+    let client_search_response = json!({
+        "id": "resp_ts_client",
+        "model": "gpt-5.6",
+        "status": "completed",
+        "output": [{
+            "id": "ts_1",
+            "type": "tool_search_call",
+            "call_id": "call_ts_1",
+            "execution": "client",
+            "arguments": {"query": "weather"},
+            "status": "completed"
+        }]
+    });
+    let decoded = decode_response(
+        &serde_json::to_vec(&client_search_response).unwrap(),
+        &scope(),
+        &model(),
+    )
+    .unwrap();
+    let portable = decoded.portable().unwrap();
+    assert_eq!(
+        portable.termination(),
+        &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+    );
+    assert!(portable.content().iter().any(|part| matches!(
+        part,
+        ContentPart::ToolCall(call)
+            if call.id() == "call_ts_1"
+                && call.name() == "tool_search"
+                && call.arguments() == &json!({"query": "weather"})
+    )));
+
+    let history = portable.project_assistant_history().into_message().unwrap();
+    let followup = LanguageRequest::new(vec![
+        history,
+        Message::tool_result(ToolResult {
+            call_id: "call_ts_1".to_string(),
+            name: "tool_search".to_string(),
+            outcome: ToolOutcome::Success {
+                value: json!([{"type": "function", "name": "get_weather"}]),
+            },
+        }),
+    ]);
+    let followup_wire =
+        encode_request(&scope(), &model(), &followup, false, &BTreeMap::new()).unwrap();
+    assert_eq!(followup_wire["input"][0]["type"], "tool_search_call");
+    assert_eq!(followup_wire["input"][1]["type"], "tool_search_output");
+    assert_eq!(followup_wire["input"][1]["execution"], "client");
+
+    let mut stream = ResponsesStreamDecoder::new(scope(), model());
+    stream
+        .decode(
+            &json!({
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": progress_response("in_progress")
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let added = stream
+        .decode(
+            &json!({
+                "type": "response.output_item.added",
+                "sequence_number": 1,
+                "output_index": 0,
+                "item": {
+                    "id": "ts_1",
+                    "type": "tool_search_call",
+                    "call_id": "call_ts_1",
+                    "execution": "client",
+                    "status": "in_progress"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        added.as_slice(),
+        [LanguageStreamEvent::ToolInputStart { id, name, owner: ExecutionOwner::Local }]
+            if id == "call_ts_1" && name == "tool_search"
+    ));
+    let done = stream
+        .decode(
+            &json!({
+                "type": "response.output_item.done",
+                "sequence_number": 2,
+                "output_index": 0,
+                "item": {
+                    "id": "ts_1",
+                    "type": "tool_search_call",
+                    "call_id": "call_ts_1",
+                    "execution": "client",
+                    "arguments": {"query": "weather"},
+                    "status": "completed"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        done.as_slice(),
+        [LanguageStreamEvent::ToolInputDelta { id, .. }] if id == "call_ts_1"
+    ));
+    let completed = stream
+        .decode(
+            &json!({
+                "type": "response.completed",
+                "sequence_number": 3,
+                "response": {
+                    "id": "resp_stream",
+                    "model": "gpt-5.6",
+                    "status": "completed",
+                    "output": [{
+                        "id": "ts_1",
+                        "type": "tool_search_call",
+                        "call_id": "call_ts_1",
+                        "execution": "client",
+                        "arguments": {"query": "weather"},
+                        "status": "completed"
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(completed.iter().any(|event| matches!(
+        event,
+        LanguageStreamEvent::ToolCall(call) if call.id() == "call_ts_1" && call.name() == "tool_search"
+    )));
+    assert!(matches!(
+        completed.last(),
+        Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+            if response.termination()
+                == &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+    ));
+
+    let server_search = json!({
+        "id": "resp_ts_server",
+        "model": "gpt-5.6",
+        "status": "completed",
+        "output": [{
+            "id": "ts_srv",
+            "type": "tool_search_call",
+            "execution": "server",
+            "arguments": {"query": "weather"},
+            "status": "completed"
+        }]
+    });
+    let server_decoded = decode_response(
+        &serde_json::to_vec(&server_search).unwrap(),
+        &scope(),
+        &model(),
+    )
+    .unwrap();
+    assert_eq!(
+        server_decoded.portable().unwrap().termination(),
+        &LanguageTermination::Completed(LanguageCompletionReason::Stop)
+    );
+}
+
+#[test]
+fn open_responses_parity_preserves_metadata_usage_extra_phase_and_system_message_modes() {
+    let raw = json!({
+        "id": "resp_open_1",
+        "model": "gpt-5.6",
+        "status": "completed",
+        "service_tier": "priority",
+        "output": [{
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "final_answer",
+            "content": [{
+                "type": "output_text",
+                "text": "hello",
+                "annotations": [],
+                "logprobs": [{"token": "hello", "logprob": -0.05}]
+            }]
+        }],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "total_tokens": 15,
+            "cost": 0.0012,
+            "cost_details": {"upstream_inference_cost": 0.001}
+        }
+    });
+    let decoded = decode_response(&serde_json::to_vec(&raw).unwrap(), &scope(), &model()).unwrap();
+    let portable = decoded.portable().unwrap();
+    let meta = &portable.provider_metadata()[OPENAI_RESPONSES_PROTOCOL];
+    assert_eq!(meta["service_tier"], "priority");
+    assert_eq!(meta["phase"], "final_answer");
+    assert_eq!(meta["message_phases"], json!(["final_answer"]));
+    assert_eq!(meta["logprobs"][0]["token"], "hello");
+    assert_eq!(portable.usage().provider["cost"], json!(0.0012));
+
+    let assistant_with_phase = Message::assistant("thinking aloud")
+        .with_provider_annotation(&ResponsesMessagePhase::commentary())
+        .unwrap();
+    let request = LanguageRequest::new(vec![
+        Message::system("You are concise."),
+        Message::user("hi"),
+        assistant_with_phase,
+    ]);
+
+    let hoisted = encode_request_with_options(
+        &scope(),
+        &model(),
+        &request,
+        &RequestEncodingOptions::new(false)
+            .with_system_message_mode(SystemMessageMode::Instructions)
+            .with_extra(BTreeMap::from([(
+                "stream_options".to_string(),
+                json!({"include_obfuscation": false}),
+            )])),
+    )
+    .unwrap();
+    assert_eq!(hoisted["instructions"], "You are concise.");
+    assert_eq!(hoisted["input"].as_array().unwrap().len(), 2);
+    assert_eq!(hoisted["input"][1]["phase"], "commentary");
+    assert!(hoisted.get("stream_options").is_none());
+
+    let streaming = encode_request_with_options(
+        &scope(),
+        &model(),
+        &request,
+        &RequestEncodingOptions::new(true)
+            .with_system_message_mode(SystemMessageMode::Developer)
+            .with_extra(BTreeMap::from([(
+                "stream_options".to_string(),
+                json!({"include_obfuscation": false}),
+            )])),
+    )
+    .unwrap();
+    assert_eq!(streaming["input"][0]["role"], "developer");
+    assert_eq!(streaming["stream_options"]["include_obfuscation"], false);
+
+    let removed = encode_request_with_options(
+        &scope(),
+        &model(),
+        &request,
+        &RequestEncodingOptions::new(false).with_system_message_mode(SystemMessageMode::Remove),
+    )
+    .unwrap();
+    assert_eq!(removed["input"].as_array().unwrap().len(), 2);
+    assert!(removed.get("instructions").is_none());
+
+    let inbound = decode_responses_request(
+        br#"{"model":"gpt-5.6","input":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"working"}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        inbound.request.messages[0]
+            .annotations()
+            .decode::<ResponsesMessagePhase>()
+            .unwrap(),
+        Some(ResponsesMessagePhase::commentary())
+    );
 }

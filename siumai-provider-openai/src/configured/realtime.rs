@@ -40,11 +40,16 @@ use super::{effective_deadline, wait_for_deadline};
 pub const OPENAI_REALTIME_MODEL: &str = "gpt-realtime-2.1";
 /// Current official OpenAI Realtime Translation model.
 pub const OPENAI_REALTIME_TRANSLATION_MODEL: &str = "gpt-realtime-translate";
+/// Current official OpenAI Realtime Transcription model.
+pub const OPENAI_REALTIME_TRANSCRIPTION_MODEL: &str = super::catalog::GPT_LIVE_TRANSCRIBE;
 /// Official Realtime WebSocket endpoint before the model query is applied.
 pub const OPENAI_REALTIME_WEBSOCKET_URL: &str = "wss://api.openai.com/v1/realtime";
 /// Official Realtime Translation WebSocket endpoint before the model query is applied.
 pub const OPENAI_REALTIME_TRANSLATION_WEBSOCKET_URL: &str =
     "wss://api.openai.com/v1/realtime/translations";
+/// Official Realtime Transcription WebSocket endpoint.
+pub const OPENAI_REALTIME_TRANSCRIPTION_WEBSOCKET_URL: &str =
+    "wss://api.openai.com/v1/realtime?intent=transcription";
 /// Official endpoint that creates Realtime client secrets.
 pub const OPENAI_REALTIME_CLIENT_SECRETS_URL: &str =
     "https://api.openai.com/v1/realtime/client_secrets";
@@ -64,6 +69,15 @@ pub const OPENAI_REALTIME_WEBSOCKET_SOURCE_URL: &str =
 /// Official source for the current Realtime Translation contract.
 pub const OPENAI_REALTIME_TRANSLATION_SOURCE_URL: &str =
     "https://developers.openai.com/api/docs/guides/realtime-translation";
+/// Official source for the current Realtime Transcription contract.
+pub const OPENAI_REALTIME_TRANSCRIPTION_SOURCE_URL: &str =
+    "https://developers.openai.com/api/docs/guides/realtime-transcription";
+
+const MAX_TRANSCRIPTION_KEYWORDS: usize = 100;
+const MAX_TRANSCRIPTION_KEYWORD_CHARS: usize = 128;
+const MAX_TRANSCRIPTION_KEYWORDS_TOTAL_CHARS: usize = 4_096;
+const MAX_TRANSCRIPTION_PROMPT_CHARS: usize = 4_096;
+const MAX_TRANSCRIPTION_LANGUAGES: usize = 32;
 
 const OFFICIAL_ORIGIN: &str = "https://api.openai.com";
 const DEFAULT_COMMAND_QUEUE_CAPACITY: usize = 64;
@@ -82,6 +96,7 @@ const SAFETY_IDENTIFIER_HEADER: HeaderName = HeaderName::from_static("openai-saf
 pub enum OpenAiRealtimeRoute {
     Conversation,
     Translation,
+    Transcription,
 }
 
 impl OpenAiRealtimeRoute {
@@ -89,19 +104,20 @@ impl OpenAiRealtimeRoute {
         match self {
             Self::Conversation => OPENAI_REALTIME_MODEL,
             Self::Translation => OPENAI_REALTIME_TRANSLATION_MODEL,
+            Self::Transcription => OPENAI_REALTIME_TRANSCRIPTION_MODEL,
         }
     }
 
     pub const fn client_secrets_url(self) -> &'static str {
         match self {
-            Self::Conversation => OPENAI_REALTIME_CLIENT_SECRETS_URL,
+            Self::Conversation | Self::Transcription => OPENAI_REALTIME_CLIENT_SECRETS_URL,
             Self::Translation => OPENAI_REALTIME_TRANSLATION_CLIENT_SECRETS_URL,
         }
     }
 
     pub const fn webrtc_calls_url(self) -> &'static str {
         match self {
-            Self::Conversation => OPENAI_REALTIME_WEBRTC_CALLS_URL,
+            Self::Conversation | Self::Transcription => OPENAI_REALTIME_WEBRTC_CALLS_URL,
             Self::Translation => OPENAI_REALTIME_TRANSLATION_WEBRTC_CALLS_URL,
         }
     }
@@ -110,6 +126,7 @@ impl OpenAiRealtimeRoute {
         match self {
             Self::Conversation => OPENAI_REALTIME_WEBSOCKET_URL,
             Self::Translation => OPENAI_REALTIME_TRANSLATION_WEBSOCKET_URL,
+            Self::Transcription => OPENAI_REALTIME_TRANSCRIPTION_WEBSOCKET_URL,
         }
     }
 
@@ -117,6 +134,7 @@ impl OpenAiRealtimeRoute {
         match self {
             Self::Conversation => "openai-realtime",
             Self::Translation => "openai-realtime-translation",
+            Self::Transcription => "openai-realtime-transcription",
         }
     }
 }
@@ -236,7 +254,12 @@ impl OpenAiRealtimeEndpoint {
             }
             RealtimeEndpointLocation::Explicit { url, policy } => (url.clone(), policy.clone()),
         };
-        ensure_model_query(&mut url, model)?;
+        match route {
+            OpenAiRealtimeRoute::Transcription => ensure_transcription_query(&mut url)?,
+            OpenAiRealtimeRoute::Conversation | OpenAiRealtimeRoute::Translation => {
+                ensure_model_query(&mut url, model)?;
+            }
+        }
         WebSocketEndpoint::new(url.as_str(), policy).map_err(Into::into)
     }
 }
@@ -269,6 +292,14 @@ pub enum OpenAiRealtimeConfigError {
     InvalidSafetyIdentifier,
     #[error("the explicit Realtime endpoint already selects a different model")]
     EndpointModelConflict,
+    #[error("the explicit Realtime Transcription endpoint selects an incompatible intent")]
+    EndpointIntentConflict,
+    #[error("OpenAI Realtime Transcription keywords are empty, malformed, or too large")]
+    InvalidTranscriptionKeywords,
+    #[error("OpenAI Realtime Transcription prompt is empty, malformed, or too large")]
+    InvalidTranscriptionPrompt,
+    #[error("OpenAI Realtime Transcription language hints must be ISO 639-1 codes")]
+    InvalidTranscriptionLanguages,
     #[error("the official OpenAI Realtime endpoint requires authentication")]
     OfficialEndpointRequiresAuthentication,
     #[error("a provider with a custom HTTP endpoint requires an explicit Realtime endpoint")]
@@ -810,6 +841,277 @@ impl OpenAiTranslationConfig {
 impl fmt::Debug for OpenAiTranslationConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.inner.debug("OpenAiTranslationConfig", formatter)
+    }
+}
+
+/// Latency / quality tradeoff for Realtime Transcription sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum OpenAiRealtimeTranscriptionDelay {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl OpenAiRealtimeTranscriptionDelay {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+}
+
+/// Construction configuration for a typed OpenAI Realtime Transcription session.
+///
+/// Connections target `wss://api.openai.com/v1/realtime?intent=transcription` (omitting
+/// `?model=`) and send an initial `session.update` configuring transcription options.
+#[derive(Clone)]
+pub struct OpenAiRealtimeTranscriptionConfig {
+    inner: SessionConfig,
+    keywords: Vec<String>,
+    prompt: Option<String>,
+    languages: Vec<String>,
+    delay: Option<OpenAiRealtimeTranscriptionDelay>,
+}
+
+impl OpenAiRealtimeTranscriptionConfig {
+    /// Use the current official Realtime Transcription model (`gpt-live-transcribe`) and endpoint.
+    pub fn official(credential: OpenAiCredential) -> Self {
+        Self {
+            inner: SessionConfig::official(OpenAiRealtimeRoute::Transcription, credential),
+            keywords: Vec::new(),
+            prompt: None,
+            languages: Vec::new(),
+            delay: None,
+        }
+    }
+
+    /// Use an explicit transcription model and policy-bound endpoint.
+    pub fn new(
+        credential: OpenAiCredential,
+        model: impl Into<String>,
+        endpoint: OpenAiRealtimeEndpoint,
+    ) -> Self {
+        Self {
+            inner: SessionConfig::new(
+                OpenAiRealtimeRoute::Transcription,
+                credential,
+                model,
+                endpoint,
+            ),
+            keywords: Vec::new(),
+            prompt: None,
+            languages: Vec::new(),
+            delay: None,
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        &self.inner.model
+    }
+
+    pub fn endpoint(&self) -> &OpenAiRealtimeEndpoint {
+        &self.inner.endpoint
+    }
+
+    pub fn keywords(&self) -> &[String] {
+        &self.keywords
+    }
+
+    pub fn prompt(&self) -> Option<&str> {
+        self.prompt.as_deref()
+    }
+
+    pub fn languages(&self) -> &[String] {
+        &self.languages
+    }
+
+    pub const fn delay(&self) -> Option<OpenAiRealtimeTranscriptionDelay> {
+        self.delay
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.inner.model = model.into();
+        self
+    }
+
+    pub fn with_endpoint(mut self, endpoint: OpenAiRealtimeEndpoint) -> Self {
+        self.inner.endpoint = endpoint;
+        self
+    }
+
+    pub fn with_organization(mut self, organization: impl Into<String>) -> Self {
+        self.inner.organization = Some(organization.into());
+        self
+    }
+
+    pub fn with_project(mut self, project: impl Into<String>) -> Self {
+        self.inner.project = Some(project.into());
+        self
+    }
+
+    pub fn with_safety_identifier(mut self, safety_identifier: impl Into<String>) -> Self {
+        self.inner.safety_identifier = Some(safety_identifier.into());
+        self
+    }
+
+    pub fn with_transport_limits(mut self, limits: TransportLimits) -> Self {
+        self.inner.limits = limits;
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.inner.connect_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_session_timeout(mut self, timeout: Duration) -> Self {
+        self.inner.session_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.inner.io_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_command_queue_capacity(mut self, capacity: usize) -> Self {
+        self.inner.command_queue_capacity = capacity;
+        self
+    }
+
+    pub fn with_incoming_queue_capacity(mut self, capacity: usize) -> Self {
+        self.inner.incoming_queue_capacity = capacity;
+        self
+    }
+
+    pub fn with_codec_limits(mut self, limits: RealtimeCodecLimits) -> Self {
+        self.inner.codec_limits = limits;
+        self
+    }
+
+    pub fn with_connector(mut self, connector: Arc<dyn OpenAiRealtimeConnector>) -> Self {
+        self.inner.connector = connector;
+        self
+    }
+
+    /// Provide vocabulary / keyword hints to improve transcription accuracy.
+    pub fn with_keywords(mut self, keywords: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.keywords = keywords.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Provide optional transcription prompt context.
+    pub fn with_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = Some(prompt.into());
+        self
+    }
+
+    /// Restrict or hint expected spoken ISO 639-1 language codes (e.g. `["en", "ja"]`).
+    pub fn with_languages(
+        mut self,
+        languages: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.languages = languages.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Configure the transcription latency / quality delay profile.
+    pub const fn with_delay(mut self, delay: OpenAiRealtimeTranscriptionDelay) -> Self {
+        self.delay = Some(delay);
+        self
+    }
+
+    /// Validate all transport, endpoint, and transcription session fields locally.
+    pub fn validate(&self) -> Result<(), OpenAiRealtimeConfigError> {
+        self.inner.prepare()?;
+        OpenAiRealtimeDecoder::new(self.inner.codec_limits)?;
+        validate_transcription_fields(&self.keywords, self.prompt.as_deref(), &self.languages)?;
+        Ok(())
+    }
+
+    /// Build the initial `session.update` client event describing this transcription session.
+    pub fn session_update_event(
+        &self,
+    ) -> Result<OpenAiRealtimeClientEvent, OpenAiRealtimeConfigError> {
+        validate_model(&self.inner.model)?;
+        validate_transcription_fields(&self.keywords, self.prompt.as_deref(), &self.languages)?;
+        let mut transcription = serde_json::Map::new();
+        transcription.insert("model".to_string(), Value::String(self.inner.model.clone()));
+        if !self.keywords.is_empty() {
+            transcription.insert(
+                "keywords".to_string(),
+                Value::Array(self.keywords.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if let Some(prompt) = &self.prompt {
+            transcription.insert("prompt".to_string(), Value::String(prompt.clone()));
+        }
+        if !self.languages.is_empty() {
+            transcription.insert(
+                "languages".to_string(),
+                Value::Array(
+                    self.languages
+                        .iter()
+                        .map(|lang| Value::String(lang.to_ascii_lowercase()))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(delay) = self.delay {
+            transcription.insert(
+                "delay".to_string(),
+                Value::String(delay.as_str().to_string()),
+            );
+        }
+        Ok(OpenAiRealtimeClientEvent::SessionUpdate {
+            event_id: None,
+            session: json!({
+                "type": "transcription",
+                "audio": {
+                    "input": {
+                        "transcription": Value::Object(transcription),
+                    }
+                }
+            }),
+        })
+    }
+
+    /// Open one Realtime Transcription lineage and transmit the initial `session.update`.
+    pub async fn connect(&self, options: CallOptions) -> Result<OpenAiRealtimeSession, Error> {
+        let update = self.session_update_event().map_err(configuration_error)?;
+        let protocol = ConversationProtocol::new(self.inner.codec_limits)
+            .map_err(OpenAiRealtimeConfigError::from)
+            .map_err(configuration_error)?;
+        let inner = connect_session(&self.inner, protocol, options).await?;
+        let session = OpenAiRealtimeSession { inner };
+        if let Err(error) = session.send(update).await {
+            let _ = session.close(SessionCloseRequest::new()).await;
+            return Err(error);
+        }
+        Ok(session)
+    }
+}
+
+impl fmt::Debug for OpenAiRealtimeTranscriptionConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiRealtimeTranscriptionConfig")
+            .field("route", &self.inner.route)
+            .field("model", &self.inner.model)
+            .field("endpoint", &self.inner.endpoint)
+            .field("keyword_count", &self.keywords.len())
+            .field("has_prompt", &self.prompt.is_some())
+            .field("language_count", &self.languages.len())
+            .field("delay", &self.delay)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1879,6 +2181,69 @@ fn ensure_model_query(url: &mut Url, model: &str) -> Result<(), OpenAiRealtimeCo
     }
 }
 
+fn ensure_transcription_query(url: &mut Url) -> Result<(), OpenAiRealtimeConfigError> {
+    if url.query_pairs().any(|(name, _)| name == "model") {
+        return Err(OpenAiRealtimeConfigError::EndpointModelConflict);
+    }
+    let intents = url
+        .query_pairs()
+        .filter_map(|(name, value)| (name == "intent").then_some(value.into_owned()))
+        .collect::<Vec<_>>();
+    match intents.as_slice() {
+        [] => {
+            url.query_pairs_mut().append_pair("intent", "transcription");
+            Ok(())
+        }
+        [intent] if intent == "transcription" => Ok(()),
+        _ => Err(OpenAiRealtimeConfigError::EndpointIntentConflict),
+    }
+}
+
+fn validate_transcription_fields(
+    keywords: &[String],
+    prompt: Option<&str>,
+    languages: &[String],
+) -> Result<(), OpenAiRealtimeConfigError> {
+    if keywords.len() > MAX_TRANSCRIPTION_KEYWORDS {
+        return Err(OpenAiRealtimeConfigError::InvalidTranscriptionKeywords);
+    }
+    let mut keyword_chars = 0usize;
+    for keyword in keywords {
+        let chars = keyword.chars().count();
+        if keyword.trim().is_empty()
+            || keyword != keyword.trim()
+            || chars > MAX_TRANSCRIPTION_KEYWORD_CHARS
+            || keyword
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '<' | '>'))
+        {
+            return Err(OpenAiRealtimeConfigError::InvalidTranscriptionKeywords);
+        }
+        keyword_chars = keyword_chars.saturating_add(chars);
+        if keyword_chars > MAX_TRANSCRIPTION_KEYWORDS_TOTAL_CHARS {
+            return Err(OpenAiRealtimeConfigError::InvalidTranscriptionKeywords);
+        }
+    }
+    if let Some(prompt) = prompt
+        && (prompt.trim().is_empty()
+            || prompt.chars().count() > MAX_TRANSCRIPTION_PROMPT_CHARS
+            || prompt
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')))
+    {
+        return Err(OpenAiRealtimeConfigError::InvalidTranscriptionPrompt);
+    }
+    if languages.len() > MAX_TRANSCRIPTION_LANGUAGES {
+        return Err(OpenAiRealtimeConfigError::InvalidTranscriptionLanguages);
+    }
+    for language in languages {
+        if language.len() != 2 || !language.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            return Err(OpenAiRealtimeConfigError::InvalidTranscriptionLanguages);
+        }
+    }
+    Ok(())
+}
+
 /// Route-specific endpoints and data-channel metadata for browser bootstrap.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OpenAiRealtimeBootstrapMetadata {
@@ -1896,7 +2261,12 @@ impl OpenAiRealtimeBootstrapMetadata {
         validate_model(&model)?;
         let mut websocket_url = Url::parse(route.websocket_url())
             .map_err(|_| OpenAiRealtimeConfigError::InvalidOfficialMetadata)?;
-        ensure_model_query(&mut websocket_url, &model)?;
+        match route {
+            OpenAiRealtimeRoute::Transcription => ensure_transcription_query(&mut websocket_url)?,
+            OpenAiRealtimeRoute::Conversation | OpenAiRealtimeRoute::Translation => {
+                ensure_model_query(&mut websocket_url, &model)?;
+            }
+        }
         Ok(Self {
             route,
             model,
@@ -2017,6 +2387,25 @@ impl OpenAiRealtimeClientSecretRequest {
         })
     }
 
+    pub fn transcription(model: impl Into<String>) -> Result<Self, OpenAiRealtimeConfigError> {
+        let model = model.into();
+        validate_model(&model)?;
+        Ok(Self {
+            route: OpenAiRealtimeRoute::Transcription,
+            expires_after: None,
+            session: json!({
+                "type": "transcription",
+                "audio": {
+                    "input": {
+                        "transcription": {
+                            "model": model,
+                        }
+                    }
+                }
+            }),
+        })
+    }
+
     pub const fn route(&self) -> OpenAiRealtimeRoute {
         self.route
     }
@@ -2095,7 +2484,7 @@ impl OpenAiRealtimeClientSecretResource {
     }
 
     pub fn model(&self) -> Option<&str> {
-        self.session.get("model").and_then(Value::as_str)
+        session_model(&self.session)
     }
 }
 
@@ -2143,6 +2532,14 @@ fn validate_client_secret(value: &str) -> Result<(), OpenAiRealtimeResourceError
     Ok(())
 }
 
+fn session_model(session: &Value) -> Option<&str> {
+    session.get("model").and_then(Value::as_str).or_else(|| {
+        session
+            .pointer("/audio/input/transcription/model")
+            .and_then(Value::as_str)
+    })
+}
+
 fn validate_client_secret_session(
     route: OpenAiRealtimeRoute,
     session: &Value,
@@ -2150,15 +2547,14 @@ fn validate_client_secret_session(
     let object = session
         .as_object()
         .ok_or(OpenAiRealtimeConfigError::InvalidClientSecretSession)?;
-    let model = object
-        .get("model")
-        .and_then(Value::as_str)
-        .ok_or(OpenAiRealtimeConfigError::InvalidClientSecretSession)?;
+    let model =
+        session_model(session).ok_or(OpenAiRealtimeConfigError::InvalidClientSecretSession)?;
     validate_model(model)?;
     if let Some(session_type) = object.get("type") {
         let expected = match route {
             OpenAiRealtimeRoute::Conversation => "realtime",
             OpenAiRealtimeRoute::Translation => "translation",
+            OpenAiRealtimeRoute::Transcription => "transcription",
         };
         if session_type.as_str() != Some(expected) {
             return Err(OpenAiRealtimeConfigError::InvalidClientSecretSession);
@@ -2174,10 +2570,7 @@ fn validate_resource_session(
     let object = session
         .as_object()
         .ok_or(OpenAiRealtimeResourceError::InvalidSession)?;
-    let model = object
-        .get("model")
-        .and_then(Value::as_str)
-        .ok_or(OpenAiRealtimeResourceError::InvalidSession)?;
+    let model = session_model(session).ok_or(OpenAiRealtimeResourceError::InvalidSession)?;
     if validate_model(model).is_err() {
         return Err(OpenAiRealtimeResourceError::InvalidSession);
     }
@@ -2185,6 +2578,7 @@ fn validate_resource_session(
         let expected = match route {
             OpenAiRealtimeRoute::Conversation => "realtime",
             OpenAiRealtimeRoute::Translation => "translation",
+            OpenAiRealtimeRoute::Transcription => "transcription",
         };
         if session_type.as_str() != Some(expected) {
             return Err(OpenAiRealtimeResourceError::InvalidSession);
@@ -3003,5 +3397,113 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn realtime_transcription_targets_intent_route_and_sends_session_update() {
+        let official_bootstrap = OpenAiRealtimeBootstrapMetadata::official(
+            OpenAiRealtimeRoute::Transcription,
+            OPENAI_REALTIME_TRANSCRIPTION_MODEL,
+        )
+        .unwrap();
+        assert_eq!(
+            official_bootstrap.websocket_url(),
+            "wss://api.openai.com/v1/realtime?intent=transcription"
+        );
+        assert!(!official_bootstrap.websocket_url().contains("model="));
+
+        let secret_req =
+            OpenAiRealtimeClientSecretRequest::transcription(OPENAI_REALTIME_TRANSCRIPTION_MODEL)
+                .unwrap();
+        assert_eq!(secret_req.route(), OpenAiRealtimeRoute::Transcription);
+        assert_eq!(
+            secret_req.session()["audio"]["input"]["transcription"]["model"],
+            OPENAI_REALTIME_TRANSCRIPTION_MODEL
+        );
+
+        let conflicting_endpoint =
+            OpenAiRealtimeEndpoint::local_explicit("ws://127.0.0.1:43191/v1/realtime?model=bad")
+                .unwrap();
+        assert!(matches!(
+            OpenAiRealtimeTranscriptionConfig::new(
+                OpenAiCredential::unauthenticated(),
+                OPENAI_REALTIME_TRANSCRIPTION_MODEL,
+                conflicting_endpoint,
+            )
+            .validate(),
+            Err(OpenAiRealtimeConfigError::EndpointModelConflict)
+        ));
+
+        let provider = OpenAiProvider::builder(OpenAiCredential::api_key("canary-key"))
+            .build()
+            .unwrap();
+        let official_config = provider
+            .realtime_transcription(OPENAI_REALTIME_TRANSCRIPTION_MODEL)
+            .unwrap()
+            .with_keywords(["Siumai", "OpenAI"])
+            .with_prompt("Technical speech")
+            .with_languages(["en", "ZH"])
+            .with_delay(OpenAiRealtimeTranscriptionDelay::Low);
+        official_config.validate().unwrap();
+        let debug = format!("{official_config:?}");
+        assert!(!debug.contains("Siumai"));
+        assert!(!debug.contains("Technical speech"));
+
+        let (socket, mut sent, _incoming) = mock_socket();
+        let (connector, requests) = connector_with_socket(socket);
+        let session = official_config
+            .with_endpoint(local_endpoint())
+            .with_connector(connector)
+            .connect(CallOptions::default())
+            .await
+            .unwrap();
+
+        let recorded = requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].route, OpenAiRealtimeRoute::Transcription);
+        assert!(recorded[0].endpoint.contains("intent=transcription"));
+        assert!(!recorded[0].endpoint.contains("model="));
+
+        let sent_frame = sent.recv().await.unwrap();
+        let WebSocketFrame::Text(payload) = sent_frame else {
+            panic!("expected session.update text frame");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&payload).unwrap(),
+            json!({
+                "type": "session.update",
+                "session": {
+                    "type": "transcription",
+                    "audio": {
+                        "input": {
+                            "transcription": {
+                                "model": "gpt-live-transcribe",
+                                "keywords": ["Siumai", "OpenAI"],
+                                "prompt": "Technical speech",
+                                "languages": ["en", "zh"],
+                                "delay": "low"
+                            }
+                        }
+                    }
+                }
+            })
+        );
+        let _ = session.close(SessionCloseRequest::new()).await;
+
+        assert!(matches!(
+            OpenAiRealtimeTranscriptionConfig::official(OpenAiCredential::api_key("k"))
+                .with_languages(["english"])
+                .validate(),
+            Err(OpenAiRealtimeConfigError::InvalidTranscriptionLanguages)
+        ));
+        assert!(matches!(
+            OpenAiRealtimeTranscriptionConfig::official(OpenAiCredential::api_key("k"))
+                .with_keywords(["bad<tag>"])
+                .validate(),
+            Err(OpenAiRealtimeConfigError::InvalidTranscriptionKeywords)
+        ));
     }
 }

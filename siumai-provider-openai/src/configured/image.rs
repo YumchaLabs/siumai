@@ -1161,4 +1161,28 @@ mod tests {
             .is_ok()
         );
     }
+
+    #[test]
+    fn rejects_unsupported_portable_aspect_ratio_and_seed() {
+        use crate::configured::{OpenAiCredential, OpenAiProvider};
+
+        let provider = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .build()
+            .unwrap();
+        let model = provider.image(GPT_IMAGE_2).unwrap();
+        let with_ratio = ImageRequest::new("Draw a bridge")
+            .unwrap()
+            .with_aspect_ratio("16:9")
+            .unwrap();
+        let ratio_err = model
+            .plan(&with_ratio, &OpenAiImageOptions::new())
+            .unwrap_err();
+        assert_eq!(ratio_err.kind(), ErrorKind::Unsupported);
+
+        let with_seed = ImageRequest::new("Draw a bridge").unwrap().with_seed(42);
+        let seed_err = model
+            .plan(&with_seed, &OpenAiImageOptions::new())
+            .unwrap_err();
+        assert_eq!(seed_err.kind(), ErrorKind::Unsupported);
+    }
 }

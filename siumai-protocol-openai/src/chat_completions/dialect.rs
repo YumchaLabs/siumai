@@ -72,6 +72,35 @@ pub enum ChatCompletionsAudioInput {
     DataUrlOrRemote,
 }
 
+/// Controls handling of structured `thinking` content blocks inside Chat Completions
+/// message `content` arrays (for example Mistral reasoning models).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContentThinkingMode {
+    /// Do not decode `thinking` content blocks into `ContentPart::Reasoning` and do not replay
+    /// assistant reasoning as content-array blocks.
+    #[default]
+    Disabled,
+    /// Decode `{"type":"thinking", ...}` content blocks into `ContentPart::Reasoning`, without
+    /// changing outbound assistant reasoning replay.
+    DecodeOnly,
+    /// Decode `{"type":"thinking", ...}` content blocks and replay assistant
+    /// `ContentPart::Reasoning` parts as Mistral-style `thinking` blocks in the `content` array.
+    MistralContentBlocks,
+}
+
+/// Controls whether `completion_tokens` already includes `completion_tokens_details.reasoning_tokens`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReasoningTokenAccounting {
+    /// `completion_tokens` includes `reasoning_tokens` (standard OpenAI accounting).
+    #[default]
+    IncludedInCompletion,
+    /// `completion_tokens` excludes `reasoning_tokens` (for example DeepInfra), so total output
+    /// tokens equal `completion_tokens + reasoning_tokens`.
+    ExcludedFromCompletion,
+}
+
 /// Validated non-standard JSON field used by one bounded dialect rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireFieldName(String);
@@ -121,6 +150,10 @@ pub struct ChatCompletionsDialect {
     reasoning_input: ReasoningInputPolicy,
     reasoning_output_field: Option<ReasoningOutput>,
     reasoning_details_field: Option<WireFieldName>,
+    content_thinking_mode: ContentThinkingMode,
+    reasoning_token_accounting: ReasoningTokenAccounting,
+    multipart_tool_results: bool,
+    top_k: bool,
     cache_read_tokens_field: Option<WireFieldName>,
     cache_write_tokens_field: Option<WireFieldName>,
     max_output_tokens_field: MaxOutputTokensField,
@@ -139,6 +172,10 @@ impl Default for ChatCompletionsDialect {
             reasoning_input: ReasoningInputPolicy::Reject,
             reasoning_output_field: None,
             reasoning_details_field: None,
+            content_thinking_mode: ContentThinkingMode::Disabled,
+            reasoning_token_accounting: ReasoningTokenAccounting::IncludedInCompletion,
+            multipart_tool_results: false,
+            top_k: false,
             cache_read_tokens_field: None,
             cache_write_tokens_field: None,
             max_output_tokens_field: MaxOutputTokensField::MaxTokens,
@@ -155,13 +192,14 @@ impl ChatCompletionsDialect {
         Self::default()
     }
 
-    /// Read common reasoning aliases and replay assistant reasoning as `reasoning_content`.
-    /// All other settings follow [`Self::generic`].
+    /// Read common reasoning aliases, decode `thinking` content blocks, and replay assistant
+    /// reasoning as `reasoning_content`. All other settings follow [`Self::generic`].
     pub fn openai_compatible() -> Self {
         let primary = WireFieldName("reasoning_content".into());
         Self::generic()
             .with_reasoning_input_field(primary.clone())
             .with_reasoning_output_fields([primary, WireFieldName("reasoning".into())])
+            .with_content_thinking_mode(ContentThinkingMode::DecodeOnly)
     }
 
     pub fn with_developer_role(mut self, supported: bool) -> Self {
@@ -272,6 +310,30 @@ impl ChatCompletionsDialect {
         self
     }
 
+    /// Select how `thinking` content blocks inside `content` arrays are decoded and replayed.
+    pub fn with_content_thinking_mode(mut self, mode: ContentThinkingMode) -> Self {
+        self.content_thinking_mode = mode;
+        self
+    }
+
+    /// Select how `completion_tokens_details.reasoning_tokens` relates to `completion_tokens`.
+    pub fn with_reasoning_token_accounting(mut self, accounting: ReasoningTokenAccounting) -> Self {
+        self.reasoning_token_accounting = accounting;
+        self
+    }
+
+    /// Allow encoding `ToolOutcome::Parts` as content-part arrays in `role: "tool"` messages.
+    pub fn with_multipart_tool_results(mut self, supported: bool) -> Self {
+        self.multipart_tool_results = supported;
+        self
+    }
+
+    /// Allow encoding canonical `GenerationConfig::top_k` as top-level `top_k`.
+    pub fn with_top_k(mut self, supported: bool) -> Self {
+        self.top_k = supported;
+        self
+    }
+
     /// Select the explicit wire evidence that completes an established stream.
     ///
     /// Keep the default for generic OpenAI-compatible profiles. The clean-EOF
@@ -360,6 +422,26 @@ impl ChatCompletionsDialect {
 
     pub fn supports_stream_choice_usage(&self) -> bool {
         self.stream_choice_usage
+    }
+
+    /// Return the configured `thinking` content-block handling mode.
+    pub fn content_thinking_mode(&self) -> ContentThinkingMode {
+        self.content_thinking_mode
+    }
+
+    /// Return the configured reasoning-token accounting mode.
+    pub fn reasoning_token_accounting(&self) -> ReasoningTokenAccounting {
+        self.reasoning_token_accounting
+    }
+
+    /// Return whether `ToolOutcome::Parts` may be encoded as multimodal content-part arrays.
+    pub fn supports_multipart_tool_results(&self) -> bool {
+        self.multipart_tool_results
+    }
+
+    /// Return whether canonical `GenerationConfig::top_k` may be emitted on the wire.
+    pub fn supports_top_k(&self) -> bool {
+        self.top_k
     }
 
     /// Return the configured Chat Completions stream-end evidence policy.
