@@ -42,7 +42,8 @@ pub use embedding::{
 };
 pub use files::{
     GeminiDownloadUri, GeminiFile, GeminiFileListQuery, GeminiFileName, GeminiFileNameError,
-    GeminiFilePage, GeminiFileProcessingError, GeminiFileSource, GeminiFileState, GeminiFiles,
+    GeminiFilePage, GeminiFilePollOptions, GeminiFileProcessingError, GeminiFileSource,
+    GeminiFileState, GeminiFileUploadRequest, GeminiFiles,
 };
 pub use generate_content::{
     GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentCacheControl,
@@ -73,9 +74,10 @@ pub use multimodal_embedding::{
 };
 pub use options::{
     GeminiImageAspectRatio, GeminiImageOptions, GeminiImageSize, GeminiInteractionStorage,
-    GeminiInteractionsControls, GeminiInteractionsHostedTool, GeminiInteractionsOptions,
-    GeminiInteractionsSearchType, GeminiInteractionsServiceTier, GeminiInteractionsVideoProcessing,
-    GeminiInteractionsVideoProcessingMode, GeminiThinkingLevel, GeminiThinkingSummaries,
+    GeminiInteractionsControls, GeminiInteractionsHostedTool, GeminiInteractionsMcpServerTool,
+    GeminiInteractionsOptions, GeminiInteractionsSearchType, GeminiInteractionsServiceTier,
+    GeminiInteractionsVideoProcessing, GeminiInteractionsVideoProcessingMode, GeminiThinkingLevel,
+    GeminiThinkingSummaries,
 };
 pub use profile::{GeminiProfile, GeminiProfileError};
 pub use provider::{GeminiConfigError, GeminiCredential, GeminiProvider, GeminiProviderBuilder};

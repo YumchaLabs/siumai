@@ -12,7 +12,8 @@ use siumai_protocol_anthropic::messages::{
     API_MODE_ID, CacheControl, CacheTtl, ContextManagement, InferenceGeo, InferenceSpeed,
     McpServer, MessagesContainer, MessagesMetadata, MessagesRequestOptions,
     MessagesServiceTierPreference, MessagesTokenCountOptions, OnDemandCompaction, OutputEffort,
-    ServerFallbacks, ThinkingConfig, ThinkingDisplay, TokenTaskBudget, is_protected_option_field,
+    ServerFallbacks, ThinkingBlockBinding, ThinkingConfig, ThinkingDisplay,
+    ThinkingPrefixMismatchBehavior, TokenTaskBudget, is_protected_option_field,
 };
 
 use crate::annotations::AnthropicCacheTtl;
@@ -27,10 +28,14 @@ pub enum AnthropicThinking {
         budget_tokens: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         display: Option<ThinkingDisplay>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_binding: Option<ThinkingBlockBinding>,
     },
     Adaptive {
         #[serde(skip_serializing_if = "Option::is_none")]
         display: Option<ThinkingDisplay>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_binding: Option<ThinkingBlockBinding>,
     },
     /// Disable up-front thinking while preserving thinking between tool calls.
     #[serde(rename = "between_tools")]
@@ -42,23 +47,68 @@ impl AnthropicThinking {
         Self::Enabled {
             budget_tokens,
             display: None,
+            block_binding: None,
         }
     }
 
     pub const fn adaptive() -> Self {
-        Self::Adaptive { display: None }
+        Self::Adaptive {
+            display: None,
+            block_binding: None,
+        }
     }
 
     pub const fn with_display(self, display: ThinkingDisplay) -> Self {
         match self {
             Self::Disabled | Self::BetweenTools => self,
-            Self::Enabled { budget_tokens, .. } => Self::Enabled {
+            Self::Enabled {
+                budget_tokens,
+                block_binding,
+                ..
+            } => Self::Enabled {
                 budget_tokens,
                 display: Some(display),
+                block_binding,
             },
-            Self::Adaptive { .. } => Self::Adaptive {
+            Self::Adaptive { block_binding, .. } => Self::Adaptive {
                 display: Some(display),
+                block_binding,
             },
+        }
+    }
+
+    pub const fn with_block_binding(self, block_binding: ThinkingBlockBinding) -> Self {
+        match self {
+            Self::Disabled | Self::BetweenTools => self,
+            Self::Enabled {
+                budget_tokens,
+                display,
+                ..
+            } => Self::Enabled {
+                budget_tokens,
+                display,
+                block_binding: Some(block_binding),
+            },
+            Self::Adaptive { display, .. } => Self::Adaptive {
+                display,
+                block_binding: Some(block_binding),
+            },
+        }
+    }
+
+    pub const fn with_prefix_mismatch_behavior(
+        self,
+        behavior: ThinkingPrefixMismatchBehavior,
+    ) -> Self {
+        self.with_block_binding(ThinkingBlockBinding::new(behavior))
+    }
+
+    pub const fn block_binding(self) -> Option<ThinkingBlockBinding> {
+        match self {
+            Self::Disabled | Self::BetweenTools => None,
+            Self::Enabled { block_binding, .. } | Self::Adaptive { block_binding, .. } => {
+                block_binding
+            }
         }
     }
 
@@ -69,11 +119,12 @@ impl AnthropicThinking {
             Self::Enabled {
                 budget_tokens,
                 display,
+                ..
             } => ThinkingConfig::Enabled {
                 budget_tokens,
                 display,
             },
-            Self::Adaptive { display } => ThinkingConfig::Adaptive { display },
+            Self::Adaptive { display, .. } => ThinkingConfig::Adaptive { display },
         }
     }
 }
@@ -91,6 +142,8 @@ pub struct AnthropicMessagesOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<AnthropicThinking>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_block_binding: Option<ThinkingBlockBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     output_effort: Option<OutputEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     task_budget: Option<TokenTaskBudget>,
@@ -98,6 +151,8 @@ pub struct AnthropicMessagesOptions {
     fallbacks: Option<ServerFallbacks>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disable_parallel_tool_use: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<MessagesServiceTierPreference>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -124,10 +179,15 @@ impl fmt::Debug for AnthropicMessagesOptions {
             .debug_struct("AnthropicMessagesOptions")
             .field("has_metadata", &self.metadata.is_some())
             .field("has_thinking", &self.thinking.is_some())
+            .field(
+                "has_thinking_block_binding",
+                &self.effective_thinking_block_binding().is_some(),
+            )
             .field("has_output_effort", &self.output_effort.is_some())
             .field("has_task_budget", &self.task_budget.is_some())
             .field("has_fallbacks", &self.fallbacks.is_some())
             .field("has_top_k", &self.top_k.is_some())
+            .field("disable_parallel_tool_use", &self.disable_parallel_tool_use)
             .field("has_service_tier", &self.service_tier.is_some())
             .field("has_cache_control", &self.cache_control.is_some())
             .field("has_speed", &self.speed.is_some())
@@ -154,6 +214,20 @@ impl AnthropicMessagesOptions {
         self.thinking
     }
 
+    pub const fn thinking_block_binding(&self) -> Option<ThinkingBlockBinding> {
+        self.effective_thinking_block_binding()
+    }
+
+    const fn effective_thinking_block_binding(&self) -> Option<ThinkingBlockBinding> {
+        match self.thinking_block_binding {
+            Some(binding) => Some(binding),
+            None => match self.thinking {
+                Some(thinking) => thinking.block_binding(),
+                None => None,
+            },
+        }
+    }
+
     pub const fn output_effort(&self) -> Option<OutputEffort> {
         self.output_effort
     }
@@ -168,6 +242,10 @@ impl AnthropicMessagesOptions {
 
     pub const fn top_k(&self) -> Option<u64> {
         self.top_k
+    }
+
+    pub const fn disable_parallel_tool_use(&self) -> Option<bool> {
+        self.disable_parallel_tool_use
     }
 
     pub const fn service_tier(&self) -> Option<MessagesServiceTierPreference> {
@@ -218,8 +296,26 @@ impl AnthropicMessagesOptions {
     }
 
     pub const fn with_thinking(mut self, thinking: AnthropicThinking) -> Self {
+        if let Some(binding) = thinking.block_binding() {
+            self.thinking_block_binding = Some(binding);
+        }
         self.thinking = Some(thinking);
         self
+    }
+
+    pub const fn with_thinking_block_binding(mut self, binding: ThinkingBlockBinding) -> Self {
+        self.thinking_block_binding = Some(binding);
+        if let Some(thinking) = self.thinking {
+            self.thinking = Some(thinking.with_block_binding(binding));
+        }
+        self
+    }
+
+    pub const fn with_thinking_prefix_mismatch_behavior(
+        self,
+        behavior: ThinkingPrefixMismatchBehavior,
+    ) -> Self {
+        self.with_thinking_block_binding(ThinkingBlockBinding::new(behavior))
     }
 
     pub const fn without_thinking(mut self) -> Self {
@@ -254,6 +350,11 @@ impl AnthropicMessagesOptions {
 
     pub const fn with_top_k(mut self, top_k: u64) -> Self {
         self.top_k = Some(top_k);
+        self
+    }
+
+    pub const fn with_disable_parallel_tool_use(mut self, disable: bool) -> Self {
+        self.disable_parallel_tool_use = Some(disable);
         self
     }
 
@@ -316,7 +417,10 @@ impl AnthropicMessagesOptions {
         if name.trim().is_empty()
             || name.chars().any(char::is_control)
             || is_protected_option_field(&name)
-            || name == "compaction"
+            || matches!(
+                name.as_str(),
+                "compaction" | "thinking_block_binding" | "disable_parallel_tool_use"
+            )
         {
             return Err(ProviderOptionError::Rejected {
                 path: name,
@@ -329,7 +433,11 @@ impl AnthropicMessagesOptions {
 
     /// Erase these options into one call-scoped `anthropic` layer.
     pub fn provider_options(&self) -> Result<ProviderOptions, ProviderOptionError> {
-        ProviderOptions::typed(self)
+        let mut normalized = self.clone();
+        if normalized.thinking_block_binding.is_none() {
+            normalized.thinking_block_binding = normalized.effective_thinking_block_binding();
+        }
+        ProviderOptions::typed(&normalized)
     }
 
     pub(crate) fn to_engine(&self) -> MessagesCallOptions {
@@ -337,6 +445,18 @@ impl AnthropicMessagesOptions {
         if let Some(compaction) = &self.compaction {
             // The shared engine carries additional body fields through its bounded extension map.
             extra.insert("compaction".to_string(), serde_json::json!(compaction));
+        }
+        if let Some(binding) = self.effective_thinking_block_binding() {
+            extra.insert(
+                "thinking_block_binding".to_string(),
+                serde_json::json!(binding),
+            );
+        }
+        if let Some(disable) = self.disable_parallel_tool_use {
+            extra.insert(
+                "disable_parallel_tool_use".to_string(),
+                Value::Bool(disable),
+            );
         }
         let mut options = MessagesCallOptions::new().with_extra(extra);
         if let Some(metadata) = &self.metadata {
@@ -383,6 +503,7 @@ impl AnthropicMessagesOptions {
 
     pub(crate) fn suppress_tools(&mut self) {
         self.mcp_servers = None;
+        self.disable_parallel_tool_use = None;
         if let Some(MessagesContainer::Configured { id, skills }) = &mut self.container
             && !skills.is_empty()
         {
@@ -401,6 +522,7 @@ impl AnthropicMessagesOptions {
                 name.as_str(),
                 "tools"
                     | "toolchoice"
+                    | "disableparalleltooluse"
                     | "paralleltoolcalls"
                     | "toolconfig"
                     | "nativetools"
@@ -439,6 +561,9 @@ impl AnthropicMessagesOptions {
         if let Some(thinking) = self.thinking {
             options = options.with_thinking(thinking.protocol());
         }
+        if let Some(binding) = self.effective_thinking_block_binding() {
+            options = options.with_thinking_block_binding(binding);
+        }
         if let Some(effort) = self.output_effort {
             options = options.with_output_effort(effort);
         }
@@ -450,6 +575,9 @@ impl AnthropicMessagesOptions {
         }
         if let Some(top_k) = self.top_k {
             options = options.with_top_k(top_k);
+        }
+        if let Some(disable) = self.disable_parallel_tool_use {
+            options = options.with_disable_parallel_tool_use(disable);
         }
         if let Some(service_tier) = self.service_tier {
             options = options.with_service_tier(service_tier);
@@ -483,6 +611,7 @@ impl AnthropicMessagesOptions {
 pub struct AnthropicTokenCountOptions {
     cache_control: Option<CacheControl>,
     thinking: Option<AnthropicThinking>,
+    thinking_block_binding: Option<ThinkingBlockBinding>,
     output_effort: Option<OutputEffort>,
     task_budget: Option<TokenTaskBudget>,
     speed: Option<InferenceSpeed>,
@@ -507,6 +636,16 @@ impl AnthropicTokenCountOptions {
 
     pub const fn thinking(&self) -> Option<AnthropicThinking> {
         self.thinking
+    }
+
+    pub const fn thinking_block_binding(&self) -> Option<ThinkingBlockBinding> {
+        match self.thinking_block_binding {
+            Some(binding) => Some(binding),
+            None => match self.thinking {
+                Some(thinking) => thinking.block_binding(),
+                None => None,
+            },
+        }
     }
 
     pub const fn output_effort(&self) -> Option<OutputEffort> {
@@ -539,8 +678,26 @@ impl AnthropicTokenCountOptions {
     }
 
     pub const fn with_thinking(mut self, thinking: AnthropicThinking) -> Self {
+        if let Some(binding) = thinking.block_binding() {
+            self.thinking_block_binding = Some(binding);
+        }
         self.thinking = Some(thinking);
         self
+    }
+
+    pub const fn with_thinking_block_binding(mut self, binding: ThinkingBlockBinding) -> Self {
+        self.thinking_block_binding = Some(binding);
+        if let Some(thinking) = self.thinking {
+            self.thinking = Some(thinking.with_block_binding(binding));
+        }
+        self
+    }
+
+    pub const fn with_thinking_prefix_mismatch_behavior(
+        self,
+        behavior: ThinkingPrefixMismatchBehavior,
+    ) -> Self {
+        self.with_thinking_block_binding(ThinkingBlockBinding::new(behavior))
     }
 
     pub const fn with_output_effort(mut self, output_effort: OutputEffort) -> Self {
@@ -576,6 +733,9 @@ impl AnthropicTokenCountOptions {
         if let Some(thinking) = self.thinking {
             options = options.with_thinking(thinking.protocol());
         }
+        if let Some(binding) = self.thinking_block_binding() {
+            options = options.with_thinking_block_binding(binding);
+        }
         if let Some(output_effort) = self.output_effort {
             options = options.with_output_effort(output_effort);
         }
@@ -605,6 +765,12 @@ impl AnthropicTokenCountOptions {
         }
         if let Some(thinking) = self.thinking {
             options = options.with_thinking(thinking.protocol());
+        }
+        if let Some(binding) = self.thinking_block_binding() {
+            options = options.with_extra(BTreeMap::from([(
+                "thinking_block_binding".to_string(),
+                serde_json::json!(binding),
+            )]));
         }
         if let Some(output_effort) = self.output_effort {
             options = options.with_output_effort(output_effort);
@@ -639,9 +805,29 @@ impl TypedProviderOptions for AnthropicMessagesOptions {
                 reason: "must be at least 1024".to_string(),
             });
         }
+        if let (Some(thinking_binding), Some(top_binding)) = (
+            self.thinking.and_then(AnthropicThinking::block_binding),
+            self.thinking_block_binding,
+        ) && thinking_binding != top_binding
+        {
+            return Err(ProviderOptionError::Rejected {
+                path: "thinking_block_binding".to_string(),
+                reason: "conflicts with thinking.block_binding".to_string(),
+            });
+        }
         let mut request =
             LanguageRequest::new(vec![Message::text(MessageRole::User, "option validation")]);
         request.generation.max_output_tokens = Some(u64::MAX);
+        if self.disable_parallel_tool_use.is_some() {
+            request.tools.push(
+                siumai_core::ToolSpec::new(
+                    "validation_tool",
+                    None,
+                    serde_json::json!({"type": "object"}),
+                )
+                .expect("validation tool"),
+            );
+        }
         self.to_protocol(false)
             .validate(&request)
             .map_err(|error| ProviderOptionError::Rejected {

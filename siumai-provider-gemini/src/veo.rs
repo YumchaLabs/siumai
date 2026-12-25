@@ -860,6 +860,39 @@ fn encode_video_request(
         }
         config.duration_seconds = Some(seconds);
     }
+    if let Some(resolution) = request.resolution() {
+        let resolution = match resolution.to_ascii_lowercase().as_str() {
+            "720p" => GeminiVeoResolution::Hd720,
+            "1080p" => GeminiVeoResolution::Hd1080,
+            "4k" => GeminiVeoResolution::FourK,
+            _ => {
+                return Err(Error::invalid_input(
+                    "Veo resolution must be 720p, 1080p, or 4k",
+                ));
+            }
+        };
+        if config.resolution.is_some_and(|value| value != resolution) {
+            return Err(Error::invalid_input(
+                "Veo resolution conflicts with the video request",
+            ));
+        }
+        config.resolution = Some(resolution);
+    }
+    if let Some(seed) = request.seed() {
+        let seed = u32::try_from(seed)
+            .map_err(|_| Error::invalid_input("Veo seed is outside the supported 32-bit range"))?;
+        if config.seed.is_some_and(|value| value != seed) {
+            return Err(Error::invalid_input(
+                "Veo seed conflicts with the video request",
+            ));
+        }
+        config.seed = Some(seed);
+    }
+    if request.fps().is_some() {
+        return Err(Error::unsupported(
+            "Veo does not expose a configurable frame-rate control",
+        ));
+    }
     validate_config(false, &config)?;
     let mut instance =
         serde_json::Map::from_iter([("prompt".to_string(), request.prompt().into())]);
@@ -1871,5 +1904,39 @@ mod tests {
             GeminiVeoOperationState::Cancelled(GeminiVeoFailure { code: Some(1), .. })
         ));
         server.verify().await;
+    }
+
+    #[test]
+    fn portable_video_request_resolution_seed_and_fps_are_handled() {
+        let request = VideoRequest::new("A sunrise over mountains")
+            .unwrap()
+            .with_resolution("1080p")
+            .unwrap()
+            .with_seed(12345);
+        let wire = encode_video_request(&request, GeminiVeoConfig::new()).unwrap();
+        assert_eq!(wire["parameters"]["resolution"], "1080p");
+        assert_eq!(wire["parameters"]["seed"], 12345);
+
+        let with_fps = VideoRequest::new("A sunrise")
+            .unwrap()
+            .with_fps(24)
+            .unwrap();
+        assert_eq!(
+            encode_video_request(&with_fps, GeminiVeoConfig::new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+
+        let bad_res = VideoRequest::new("A sunrise")
+            .unwrap()
+            .with_resolution("480p")
+            .unwrap();
+        assert_eq!(
+            encode_video_request(&bad_res, GeminiVeoConfig::new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
     }
 }

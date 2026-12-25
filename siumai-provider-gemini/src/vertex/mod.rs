@@ -95,7 +95,7 @@ pub use auth::{
 };
 pub use embedding::VertexGeminiEmbeddingModel;
 pub use endpoint::VertexGeminiEndpointError;
-pub use image::VertexGeminiImageModel;
+pub use image::{VertexGeminiImageModel, VertexGeminiImageOptions, VertexGeminiPersonGeneration};
 pub use language::{VertexGeminiGenerateContentControls, VertexGeminiGenerateContentOptions};
 pub use profile::{VERTEX_GEMINI_PROVIDER_ID, VertexGeminiProfileError};
 pub use provider::{VertexGeminiConfigError, VertexGeminiProvider, VertexGeminiProviderBuilder};

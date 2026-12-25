@@ -55,10 +55,14 @@ pub const fn current_image_models() -> [&'static str; 4] {
     ]
 }
 
-/// Current Gemini 4 Interactions hints verified from Google documentation on 2026-12-21.
+/// Current Gemini 4 and Helium Interactions hints verified from Google documentation on 2026-12-21.
 ///
-/// The list is advisory and retains its fixed 0.12.x array length; see [`GEMINI_HELIUM`]
-/// for the December 2026 high-efficiency addition. Future model IDs remain valid input.
-pub const fn current_interactions_models() -> [&'static str; 3] {
-    [GEMINI_4_NEON, GEMINI_4_HYDROGEN, GEMINI_4_CARBON]
+/// The list is advisory. Future model IDs remain valid input.
+pub const fn current_interactions_models() -> &'static [&'static str] {
+    &[
+        GEMINI_4_NEON,
+        GEMINI_4_HYDROGEN,
+        GEMINI_4_CARBON,
+        GEMINI_HELIUM,
+    ]
 }

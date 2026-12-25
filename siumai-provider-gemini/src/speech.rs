@@ -171,7 +171,17 @@ impl GeminiSpeechModel {
                 )
             })?;
         let mut config = InteractionSpeechConfig::new(voice)?;
-        if let Some(style) = &options.style {
+        let style = match (request.instructions(), options.style.as_deref()) {
+            (Some(instructions), Some(style)) if instructions != style => {
+                return Err(Error::invalid_input(
+                    "Gemini speech instructions conflict with typed GeminiSpeechStyle",
+                ));
+            }
+            (Some(instructions), _) => Some(instructions),
+            (None, Some(style)) => Some(style),
+            (None, None) => None,
+        };
+        if let Some(style) = style {
             config = config.with_style(style)?;
         }
         let (body, format) = match self.model_id().as_str() {
@@ -508,6 +518,44 @@ mod tests {
         assert_eq!(
             preview.plan(&request, &options).unwrap_err().kind(),
             ErrorKind::Unsupported
+        );
+
+        // Portable SpeechRequest::instructions maps to Interactions speech style.
+        let instructed = SpeechRequest::new("Speak gently")
+            .unwrap()
+            .with_voice("Kore")
+            .unwrap()
+            .with_instructions("Warm and calm")
+            .unwrap();
+        let (plan, _) = lite
+            .plan(
+                &instructed,
+                &SpeechCallOptions {
+                    voice: None,
+                    style: None,
+                },
+            )
+            .unwrap();
+        let RequestBody::Bytes { data, .. } = plan.body() else {
+            panic!("expected JSON body")
+        };
+        let wire: Value = serde_json::from_slice(data).unwrap();
+        assert_eq!(
+            wire["input"][0]["content"][0]["annotations"][0],
+            json!({"type": "speech_metadata", "style": "Warm and calm"})
+        );
+        // Conflicting instructions and GeminiSpeechStyle must fail locally.
+        assert_eq!(
+            lite.plan(
+                &instructed,
+                &SpeechCallOptions {
+                    voice: None,
+                    style: Some("Energetic".to_string()),
+                },
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
         );
     }
 }

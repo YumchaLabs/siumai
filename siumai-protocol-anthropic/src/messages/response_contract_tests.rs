@@ -2390,9 +2390,28 @@ fn truncated_tool_json_is_resolved_by_the_message_stop_reason() {
                 response.termination(),
                 &LanguageTermination::Incomplete(LanguageIncompleteReason::MaxOutputTokens)
             );
+            assert_eq!(response.content().len(), 2);
             assert_eq!(
-                response.content(),
-                &[ContentPart::text("Before the tool call")]
+                response.content()[0],
+                ContentPart::text("Before the tool call")
+            );
+            let ContentPart::ProviderOpaque(truncated) = &response.content()[1] else {
+                panic!("expected bounded truncated tool call opaque marker");
+            };
+            assert_eq!(truncated.kind(), super::OPAQUE_TRUNCATED_TOOL_CALL_KIND);
+            assert_eq!(
+                super::decode_truncated_tool_call(truncated),
+                Some(siumai_core::PartialLanguageOutputPart::TruncatedToolCall {
+                    call_id: Some("toolu_truncated".to_string()),
+                    name: "lookup".to_string(),
+                    raw_arguments: r#"{"city":"Os"#.to_string(),
+                })
+            );
+            assert!(
+                response
+                    .warnings()
+                    .iter()
+                    .any(|warning| *warning.kind() == siumai_core::WarningKind::PartialResult)
             );
             assert_eq!(response.usage().input_tokens, UsageValue::Known(7));
             assert_eq!(response.usage().output_tokens, UsageValue::Known(13));
@@ -2404,7 +2423,7 @@ fn truncated_tool_json_is_resolved_by_the_message_stop_reason() {
 }
 
 #[test]
-fn unclosed_client_tool_use_at_max_tokens_finalizes_or_discards_without_protocol_error() {
+fn unclosed_client_tool_use_at_max_tokens_finalizes_or_retains_truncated_marker() {
     // Recorded Anthropic behavior: max_tokens can end a stream inside a tool_use block
     // without emitting content_block_stop.
     for (partial_json, expect_call) in [("", true), (r#"{"city":"Os"#, false)] {
@@ -2440,7 +2459,24 @@ fn unclosed_client_tool_use_at_max_tokens_finalizes_or_discards_without_protocol
                 [ContentPart::ToolCall(call)] if call.id() == "toolu_1" && call.arguments() == &json!({})
             ));
         } else {
-            assert!(response.content().is_empty());
+            assert_eq!(response.content().len(), 1);
+            let ContentPart::ProviderOpaque(truncated) = &response.content()[0] else {
+                panic!("expected bounded truncated tool call opaque marker");
+            };
+            assert_eq!(
+                super::decode_truncated_tool_call(truncated),
+                Some(siumai_core::PartialLanguageOutputPart::TruncatedToolCall {
+                    call_id: Some("toolu_1".to_string()),
+                    name: "final_result".to_string(),
+                    raw_arguments: r#"{"city":"Os"#.to_string(),
+                })
+            );
+            assert!(
+                response
+                    .warnings()
+                    .iter()
+                    .any(|warning| *warning.kind() == siumai_core::WarningKind::PartialResult)
+            );
         }
     }
 
@@ -2979,4 +3015,148 @@ fn schema_failure_keeps_signed_thinking_in_both_decoders() {
         matches!(buffered.content(),[ContentPart::Reasoning{text},ContentPart::ProviderOpaque(item)] if text=="plan" && item.data()["signature"]=="proof")
     );
     assert_eq!(buffered.content(), response.content());
+}
+
+#[test]
+fn code_execution_20260521_caller_and_mcp_tool_listing_decode_in_buffered_and_streaming() {
+    use super::{AnthropicHostedToolBlockRef, AnthropicOpaqueContentExt};
+
+    let tool_use = json!({
+        "type": "tool_use",
+        "id": "toolu_ce_20260521",
+        "name": "query_db",
+        "input": {"sql": "select 1"},
+        "caller": {"type": "code_execution_20260521", "tool_id": "srvtoolu_99"}
+    });
+    let listing = json!({
+        "type": "mcp_tool_listing",
+        "mcp_server_name": "docs-server",
+        "tools": [{"name": "read_doc"}]
+    });
+
+    let buffered = decode_response(
+        &response_with_content(json!([listing, tool_use]), "tool_use"),
+        &scope(),
+        &model(),
+    )
+    .unwrap();
+    assert!(matches!(
+        &buffered.content()[0],
+        ContentPart::ProviderOpaque(item)
+            if matches!(
+                item.anthropic_hosted_tool().unwrap(),
+                Some(AnthropicHostedToolBlockRef::McpToolListing(listing))
+                    if listing.mcp_server_name() == "docs-server" && listing.tools().len() == 1
+            )
+    ));
+    assert!(matches!(
+        &buffered.content()[1],
+        ContentPart::ToolCall(call) if call.id() == "toolu_ce_20260521" && call.name() == "query_db"
+    ));
+    assert!(matches!(
+        &buffered.content()[2],
+        ContentPart::ProviderOpaque(item) if item.item_id() == Some("toolu_ce_20260521")
+    ));
+
+    // Missing tool_id on code_execution_20260521 must be rejected as protocol violation.
+    let missing_tool_id = json!({
+        "type": "tool_use",
+        "id": "toolu_bad",
+        "name": "query_db",
+        "input": {},
+        "caller": {"type": "code_execution_20260521"}
+    });
+    assert!(
+        decode_response(
+            &response_with_content(json!([missing_tool_id]), "tool_use"),
+            &scope(),
+            &model(),
+        )
+        .is_err()
+    );
+
+    // Streaming path must emit ContentPart::ToolCall for code_execution_20260521.
+    let mut decoder = MessagesStreamDecoder::new(scope(), model());
+    for frame in [
+        json!({"type":"message_start","message":{"id":"msg_ce","type":"message","role":"assistant","model":model().as_str(),"usage":{"input_tokens":5}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_ce_20260521","name":"query_db","input":{},"caller":{"type":"code_execution_20260521","tool_id":"srvtoolu_99"}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"sql\":\"select 1\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}),
+    ] {
+        decoder.decode(&frame.to_string()).unwrap();
+    }
+    let events = decoder.decode(r#"{"type":"message_stop"}"#).unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        LanguageStreamEvent::ToolCall(call)
+            if call.id() == "toolu_ce_20260521" && call.arguments() == &json!({"sql": "select 1"})
+    )));
+}
+
+#[test]
+fn lenient_mode_tolerates_unsigned_thinking_and_unknown_sse_events_while_strict_rejects() {
+    use super::{MessagesDecodeMode, decode_response_with_mode};
+
+    let unsigned_body = response_with_content(
+        json!([
+            {"type": "thinking", "thinking": "unsigned thoughts"},
+            {"type": "text", "text": "hello"}
+        ]),
+        "end_turn",
+    );
+    assert!(decode_response(&unsigned_body, &scope(), &model()).is_err());
+    let lenient = decode_response_with_mode(
+        &unsigned_body,
+        &scope(),
+        &model(),
+        MessagesDecodeMode::Lenient,
+    )
+    .unwrap();
+    assert_eq!(
+        lenient.content(),
+        &[
+            ContentPart::Reasoning {
+                text: "unsigned thoughts".to_string()
+            },
+            ContentPart::text("hello")
+        ]
+    );
+
+    // Strict streaming rejects unknown SSE event; lenient ignores it and accepts unsigned thinking.
+    let mut strict_stream = MessagesStreamDecoder::new(scope(), model());
+    strict_stream
+        .decode(&json!({"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","model":model().as_str(),"usage":{"input_tokens":1}}}).to_string())
+        .unwrap();
+    assert_eq!(
+        strict_stream
+            .decode(r#"{"type":"custom_proxy_keepalive","seq":1}"#)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+
+    let mut lenient_stream =
+        MessagesStreamDecoder::new(scope(), model()).with_decode_mode(MessagesDecodeMode::Lenient);
+    for frame in [
+        json!({"type":"message_start","message":{"id":"msg_l","type":"message","role":"assistant","model":model().as_str(),"usage":{"input_tokens":1}}}),
+        json!({"type":"custom_proxy_keepalive","seq":1}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}),
+    ] {
+        lenient_stream.decode(&frame.to_string()).unwrap();
+    }
+    let events = lenient_stream.decode(r#"{"type":"message_stop"}"#).unwrap();
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("expected completion");
+    };
+    assert_eq!(
+        response.content(),
+        &[ContentPart::Reasoning {
+            text: "plan".to_string()
+        }]
+    );
 }

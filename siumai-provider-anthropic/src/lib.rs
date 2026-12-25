@@ -52,17 +52,19 @@ pub use resources::{
 };
 pub use siumai_protocol_anthropic::messages::{
     AdvisorToolOptions, AnthropicHostedToolBlockRef, AnthropicHostedToolResultKind,
-    AnthropicHostedToolResultRef, AnthropicMcpToolUseRef, AnthropicOpaqueContentExt,
-    AnthropicServerToolUseRef, AnthropicTool, AnthropicToolReference, ClearThinkingEdit,
-    ClearThinkingKeep, ClearToolInputs, ClearToolUsesEdit, CompactionEdit, ComputerToolOptions,
-    ContainerSkill, ContainerSkillType, ContextManagement, ContextManagementEdit,
-    ContextManagementTrigger, FallbackOutputConfig, InferenceGeo, InferenceSpeed,
-    McpAuthorizationToken, McpServer, McpToolConfig, McpToolsetOptions, MessagesCodecError,
-    MessagesContainer, MessagesIterationCacheCreation, MessagesMetadata,
-    MessagesServiceTierPreference, MessagesUsageIteration, MessagesUsageIterationKind,
-    MidConversationToolChange, OnDemandCompaction, OutputEffort, ResponseInclusion, ServerFallback,
-    ServerFallbacks, TextEditorToolOptions, ThinkingDisplay, TokenTaskBudget, ToolCaller,
-    UserLocation, WebFetchToolOptions, WebSearchToolOptions,
+    AnthropicHostedToolResultRef, AnthropicMcpToolListingRef, AnthropicMcpToolUseRef,
+    AnthropicOpaqueContentExt, AnthropicServerToolUseRef, AnthropicTool, AnthropicToolReference,
+    ClearThinkingEdit, ClearThinkingKeep, ClearToolInputs, ClearToolUsesEdit, CompactionEdit,
+    ComputerToolOptions, ContainerSkill, ContainerSkillType, ContextManagement,
+    ContextManagementEdit, ContextManagementTrigger, FallbackOutputConfig, InferenceGeo,
+    InferenceSpeed, McpAuthorizationToken, McpServer, McpToolConfig, McpToolsetOptions,
+    MessagesCodecError, MessagesContainer, MessagesDecodeMode, MessagesIterationCacheCreation,
+    MessagesMetadata, MessagesServiceTierPreference, MessagesUsageIteration,
+    MessagesUsageIterationKind, MidConversationToolChange, OPAQUE_TRUNCATED_TOOL_CALL_KIND,
+    OnDemandCompaction, OutputEffort, ResponseInclusion, ServerFallback, ServerFallbacks,
+    TextEditorToolOptions, ThinkingBlockBinding, ThinkingDisplay, ThinkingPrefixMismatchBehavior,
+    TokenTaskBudget, ToolCaller, UserLocation, WebFetchToolOptions, WebSearchToolOptions,
+    decode_truncated_tool_call,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

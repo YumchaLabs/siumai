@@ -263,12 +263,15 @@ impl GenerateContentStreamDecoder {
                     "Gemini streamed candidate used an invalid content role",
                 ));
             }
-            let parts = content
-                .get("parts")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    Error::protocol_violation("Gemini streamed candidate content omitted its parts")
-                })?;
+            let parts = match content.get("parts") {
+                None | Some(Value::Null) => &[][..],
+                Some(Value::Array(parts)) => parts.as_slice(),
+                Some(_) => {
+                    return Err(Error::protocol_violation(
+                        "Gemini streamed candidate content parts were not an array",
+                    ));
+                }
+            };
             if self.finish_reason.is_some() && !parts.is_empty() {
                 return Err(Error::protocol_violation(
                     "Gemini stream emitted content after its finish reason",
@@ -1056,5 +1059,54 @@ mod tests {
             decoder.finish(),
             Err(error) if error.kind() == ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[test]
+    fn stream_tolerates_omitted_or_null_candidate_content_parts() {
+        let mut decoder = decoder();
+        decoder
+            .decode(
+                &json!({
+                    "responseId": "response-empty-parts",
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model"}
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        decoder
+            .decode(
+                &json!({
+                    "responseId": "response-empty-parts",
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": null}
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        decoder
+            .decode(
+                &json!({
+                    "responseId": "response-empty-parts",
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "ok"}]},
+                        "finishReason": "STOP"
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let events = decoder.finish().unwrap();
+        let Some(StreamTerminal::Completed { response }) =
+            events.last().and_then(LanguageStreamEvent::terminal)
+        else {
+            panic!("expected completed response");
+        };
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
     }
 }

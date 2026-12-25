@@ -3,6 +3,7 @@ use std::fmt;
 use serde_json::{Map, Value};
 use siumai_core::OpaqueProviderItem;
 
+use super::options::{MAX_TOOL_LIST, ToolCaller};
 use super::{MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND, PROTOCOL_ID};
 
 const MAX_NATIVE_IDENTIFIER_BYTES: usize = 512;
@@ -194,12 +195,45 @@ impl fmt::Debug for AnthropicHostedToolResultRef<'_> {
     }
 }
 
+/// Borrowed inspection of one Anthropic-managed MCP tool listing block.
+#[derive(Clone, Copy)]
+pub struct AnthropicMcpToolListingRef<'a> {
+    raw: &'a Value,
+    mcp_server_name: &'a str,
+    tools: &'a [Value],
+}
+
+impl<'a> AnthropicMcpToolListingRef<'a> {
+    pub fn mcp_server_name(self) -> &'a str {
+        self.mcp_server_name
+    }
+
+    pub fn tools(self) -> &'a [Value] {
+        self.tools
+    }
+
+    pub fn raw(self) -> &'a Value {
+        self.raw
+    }
+}
+
+impl fmt::Debug for AnthropicMcpToolListingRef<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicMcpToolListingRef")
+            .field("mcp_server_name_bytes", &self.mcp_server_name.len())
+            .field("tool_count", &self.tools.len())
+            .finish()
+    }
+}
+
 /// Borrowed, provider-owned view of maintained Anthropic hosted-tool content.
 #[derive(Clone, Copy)]
 #[non_exhaustive]
 pub enum AnthropicHostedToolBlockRef<'a> {
     ServerToolUse(AnthropicServerToolUseRef<'a>),
     McpToolUse(AnthropicMcpToolUseRef<'a>),
+    McpToolListing(AnthropicMcpToolListingRef<'a>),
     Result(AnthropicHostedToolResultRef<'a>),
 }
 
@@ -208,14 +242,14 @@ impl<'a> AnthropicHostedToolBlockRef<'a> {
         match self {
             Self::ServerToolUse(value) => Some(value.id()),
             Self::McpToolUse(value) => Some(value.id()),
-            Self::Result(_) => None,
+            Self::McpToolListing(_) | Self::Result(_) => None,
         }
     }
 
     pub fn related_tool_use_id(self) -> Option<&'a str> {
         match self {
             Self::Result(value) => Some(value.tool_use_id()),
-            Self::ServerToolUse(_) | Self::McpToolUse(_) => None,
+            Self::ServerToolUse(_) | Self::McpToolUse(_) | Self::McpToolListing(_) => None,
         }
     }
 
@@ -228,6 +262,7 @@ impl<'a> AnthropicHostedToolBlockRef<'a> {
         match self {
             Self::ServerToolUse(value) => value.caller(),
             Self::McpToolUse(value) => value.caller(),
+            Self::McpToolListing(_) => None,
             Self::Result(value) => value.caller(),
         }
     }
@@ -236,6 +271,7 @@ impl<'a> AnthropicHostedToolBlockRef<'a> {
         match self {
             Self::ServerToolUse(value) => value.raw(),
             Self::McpToolUse(value) => value.raw(),
+            Self::McpToolListing(value) => value.raw(),
             Self::Result(value) => value.raw(),
         }
     }
@@ -246,6 +282,7 @@ impl fmt::Debug for AnthropicHostedToolBlockRef<'_> {
         match self {
             Self::ServerToolUse(value) => value.fmt(formatter),
             Self::McpToolUse(value) => value.fmt(formatter),
+            Self::McpToolListing(value) => value.fmt(formatter),
             Self::Result(value) => value.fmt(formatter),
         }
     }
@@ -341,6 +378,36 @@ pub(crate) fn inspect_hosted_tool_value(
                 },
             )))
         }
+        "mcp_tool_listing" => {
+            if object.contains_key("cache_control") {
+                return Err(MessagesCodecError::ProtocolViolation {
+                    reason: "MCP tool listing block must not contain cache_control",
+                });
+            }
+            let mcp_server_name = required_identifier(object, "mcp_server_name")?;
+            let tools = object.get("tools").and_then(Value::as_array).ok_or(
+                MessagesCodecError::ProtocolViolation {
+                    reason: "MCP tool listing block omitted its tools array",
+                },
+            )?;
+            if tools.len() > MAX_TOOL_LIST {
+                return Err(MessagesCodecError::ProtocolViolation {
+                    reason: "MCP tool listing block exceeded the tool list bound",
+                });
+            }
+            if tools.iter().any(|tool| !tool.is_object()) {
+                return Err(MessagesCodecError::ProtocolViolation {
+                    reason: "MCP tool listing entry was not an object",
+                });
+            }
+            Ok(Some(AnthropicHostedToolBlockRef::McpToolListing(
+                AnthropicMcpToolListingRef {
+                    raw: value,
+                    mcp_server_name,
+                    tools,
+                },
+            )))
+        }
         kind if AnthropicHostedToolResultKind::from_wire_str(kind).is_some() => {
             let kind = AnthropicHostedToolResultKind::from_wire_str(kind)
                 .expect("matched hosted-tool result kind");
@@ -398,32 +465,33 @@ pub(crate) fn validate_caller(
             reason: "native tool caller was not an object",
         })?;
     let caller_type = required_identifier(caller_object, "type")?;
-    match caller_type {
-        "direct" if caller_object.contains_key("tool_id") => {
-            return Err(MessagesCodecError::ProtocolViolation {
-                reason: "direct native tool caller unexpectedly contained a tool ID",
-            });
+    match ToolCaller::from_wire_str(caller_type) {
+        Some(caller) if !caller.requires_tool_id() => {
+            if caller_object.contains_key("tool_id") {
+                return Err(MessagesCodecError::ProtocolViolation {
+                    reason: "direct native tool caller unexpectedly contained a tool ID",
+                });
+            }
         }
-        "code_execution_20250825" | "code_execution_20260120" => {
+        Some(_) => {
             required_identifier(caller_object, "tool_id")?;
         }
-        _ if caller_object.contains_key("tool_id") => {
+        None if caller_object.contains_key("tool_id") => {
             required_identifier(caller_object, "tool_id")?;
         }
-        _ => {}
+        None => {}
     }
     Ok(Some(caller))
 }
 
 pub(crate) fn caller_is_replayable(caller: Option<&Value>) -> bool {
     caller.is_none_or(|caller| {
-        matches!(
-            caller
-                .as_object()
-                .and_then(|object| object.get("type"))
-                .and_then(Value::as_str),
-            Some("direct" | "code_execution_20250825" | "code_execution_20260120")
-        )
+        caller
+            .as_object()
+            .and_then(|object| object.get("type"))
+            .and_then(Value::as_str)
+            .and_then(ToolCaller::from_wire_str)
+            .is_some()
     })
 }
 
@@ -432,7 +500,9 @@ pub(crate) fn is_hosted_tool_use_kind(kind: &str) -> bool {
 }
 
 pub(crate) fn is_maintained_hosted_kind(kind: &str) -> bool {
-    is_hosted_tool_use_kind(kind) || AnthropicHostedToolResultKind::from_wire_str(kind).is_some()
+    is_hosted_tool_use_kind(kind)
+        || kind == "mcp_tool_listing"
+        || AnthropicHostedToolResultKind::from_wire_str(kind).is_some()
 }
 
 fn required_identifier<'a>(

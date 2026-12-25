@@ -8,8 +8,8 @@ use siumai_core::{
     Citation, ContentPart, Error, ErrorKind, LanguageCompletionReason, LanguageIncompleteReason,
     LanguageRequest, LanguageResponse, LanguageTermination, MediaData, MediaPart, Message,
     MessageRole, ModelId, OpaqueProviderItem, ProviderItemRelation, ProviderProvenance,
-    ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, ToolSpec, Usage, Warning,
-    WarningKind,
+    ProviderScope, ToolCall, ToolChoice, ToolOutcome, ToolResult, ToolResultPart, ToolSpec, Usage,
+    Warning, WarningKind,
 };
 
 use crate::partial_output;
@@ -605,14 +605,27 @@ fn encode_generation_config(
         }
         wire.insert("seed".to_string(), Value::from(seed));
     }
-    if let Some(top_k) = config.top_k {
-        if top_k > i32::MAX as u32 {
+    if let Some(top_k) = config.top_k.or(generation.top_k) {
+        if top_k == 0 || top_k > i32::MAX as u32 {
             return Err(Error::new(
-                ErrorKind::Configuration,
-                "Gemini top-k exceeds the stable v1 integer range",
+                if config.top_k.is_some() {
+                    ErrorKind::Configuration
+                } else {
+                    ErrorKind::InvalidInput
+                },
+                "Gemini top-k must be positive and within the stable v1 integer range",
             ));
         }
         wire.insert("topK".to_string(), Value::from(top_k));
+    }
+    if let Some(presence_penalty) = generation.presence_penalty {
+        wire.insert("presencePenalty".to_string(), Value::from(presence_penalty));
+    }
+    if let Some(frequency_penalty) = generation.frequency_penalty {
+        wire.insert(
+            "frequencyPenalty".to_string(),
+            Value::from(frequency_penalty),
+        );
     }
     if let Some(resolution) = config.media_resolution {
         wire.insert("mediaResolution".to_string(), json!(resolution));
@@ -740,12 +753,13 @@ fn encode_messages(
             }
             MessageRole::Tool => {
                 if let Some(calls) = preceding_calls.take() {
-                    let parts = encode_tool_turn(turn, &calls)?;
+                    let parts = encode_tool_turn(turn, &calls, inline_media)?;
                     push_content(&mut contents, "user", parts)?;
                 } else {
                     let calls = BTreeMap::new();
                     for message in turn {
-                        let parts = encode_tool_turn(std::slice::from_ref(message), &calls)?;
+                        let parts =
+                            encode_tool_turn(std::slice::from_ref(message), &calls, inline_media)?;
                         push_content(&mut contents, "user", parts)?;
                     }
                 }
@@ -915,7 +929,8 @@ fn encode_assistant_message<'a>(
                     "functionCall": {
                         "name": call.name(),
                         "args": call.arguments(),
-                    }
+                    },
+                    "thoughtSignature": "skip_thought_signature_validator",
                 })
             }
             ContentPart::ProviderOpaque(opaque) => opaque.data().clone(),
@@ -1059,6 +1074,7 @@ fn encode_media_with_processing(
 fn encode_tool_turn(
     messages: &[Message],
     calls: &BTreeMap<&str, ReplayedCall<'_>>,
+    inline_media: &mut InlineMedia,
 ) -> Result<Vec<Value>, Error> {
     let mut responses = BTreeMap::new();
     for message in messages {
@@ -1094,7 +1110,10 @@ fn encode_tool_turn(
                 }
                 (call.position, call.native_id)
             };
-            responses.insert(position, encode_tool_result(result, native_id)?);
+            responses.insert(
+                position,
+                encode_tool_result(result, native_id, inline_media)?,
+            );
         }
     }
     if !calls.is_empty() && responses.len() != calls.len() {
@@ -1105,7 +1124,21 @@ fn encode_tool_turn(
     Ok(responses.into_values().collect())
 }
 
-fn encode_tool_result(result: &ToolResult, native_id: Option<&str>) -> Result<Value, Error> {
+fn contains_ref_key(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, child)| key == "$ref" || contains_ref_key(child)),
+        Value::Array(items) => items.iter().any(contains_ref_key),
+        _ => false,
+    }
+}
+
+fn encode_tool_result(
+    result: &ToolResult,
+    native_id: Option<&str>,
+    inline_media: &mut InlineMedia,
+) -> Result<Value, Error> {
     if !valid_bounded_text(&result.call_id, MAX_METADATA_TEXT_BYTES)
         || !valid_bounded_text(&result.name, 128)
     {
@@ -1114,29 +1147,49 @@ fn encode_tool_result(result: &ToolResult, native_id: Option<&str>) -> Result<Va
             "Gemini tool result contains an invalid identity",
         ));
     }
-    let response = match &result.outcome {
+    let (response, media_parts) = match &result.outcome {
         ToolOutcome::Success { value } => match value {
-            Value::Object(_) => value.clone(),
-            value => json!({"output": value}),
+            Value::Object(_) if contains_ref_key(value) => {
+                let serialized = serde_json::to_string(value).map_err(|source| {
+                    Error::new(
+                        ErrorKind::Internal,
+                        "Gemini tool result containing $ref could not be serialized",
+                    )
+                    .with_source(source)
+                })?;
+                (json!({"output": serialized}), Vec::new())
+            }
+            Value::Object(_) => (value.clone(), Vec::new()),
+            value => (json!({"output": value}), Vec::new()),
         },
-        ToolOutcome::Denied { reason } => json!({
-            "error": {"type": "denied", "message": reason}
-        }),
+        ToolOutcome::Parts { parts } => encode_tool_result_parts(parts, inline_media)?,
+        ToolOutcome::Denied { reason } => (
+            json!({
+                "error": {"type": "denied", "message": reason}
+            }),
+            Vec::new(),
+        ),
         ToolOutcome::ExecutionFailed {
             message,
             retryable,
             details,
-        } => json!({
-            "error": {
-                "type": "execution_failed",
-                "message": message,
-                "retryable": retryable,
-                "details": details,
-            }
-        }),
-        ToolOutcome::Cancelled { reason } => json!({
-            "error": {"type": "cancelled", "message": reason}
-        }),
+        } => (
+            json!({
+                "error": {
+                    "type": "execution_failed",
+                    "message": message,
+                    "retryable": retryable,
+                    "details": details,
+                }
+            }),
+            Vec::new(),
+        ),
+        ToolOutcome::Cancelled { reason } => (
+            json!({
+                "error": {"type": "cancelled", "message": reason}
+            }),
+            Vec::new(),
+        ),
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -1152,10 +1205,62 @@ fn encode_tool_result(result: &ToolResult, native_id: Option<&str>) -> Result<Va
     let mut function_response = Map::new();
     function_response.insert("name".to_string(), Value::from(result.name.as_str()));
     function_response.insert("response".to_string(), response);
+    if !media_parts.is_empty() {
+        function_response.insert("parts".to_string(), Value::Array(media_parts));
+    }
     if let Some(id) = native_id {
         function_response.insert("id".to_string(), Value::from(id));
     }
     Ok(json!({"functionResponse": function_response}))
+}
+
+fn encode_tool_result_parts(
+    parts: &[ToolResultPart],
+    inline_media: &mut InlineMedia,
+) -> Result<(Value, Vec<Value>), Error> {
+    if parts.is_empty() || parts.len() > MAX_PARTS_PER_CONTENT {
+        return Err(Error::invalid_input(
+            "Gemini multimodal tool result must contain between 1 and 256 parts",
+        ));
+    }
+    let mut outputs = Vec::new();
+    let mut media_parts = Vec::new();
+    for part in parts {
+        match part {
+            ToolResultPart::Text { text } => {
+                outputs.push(Value::String(text.clone()));
+            }
+            ToolResultPart::Json { value } => {
+                if contains_ref_key(value) {
+                    let serialized = serde_json::to_string(value).map_err(|source| {
+                        Error::new(
+                            ErrorKind::Internal,
+                            "Gemini tool result JSON containing $ref could not be serialized",
+                        )
+                        .with_source(source)
+                    })?;
+                    outputs.push(Value::String(serialized));
+                } else {
+                    outputs.push(value.clone());
+                }
+            }
+            ToolResultPart::Media(media) => {
+                media_parts.push(encode_media(media, inline_media)?);
+            }
+            _ => {
+                return Err(Error::unsupported(
+                    "Gemini does not support this tool-result part",
+                ));
+            }
+        }
+    }
+    let response = match outputs.as_slice() {
+        [] => json!({}),
+        [Value::Object(_)] => outputs.into_iter().next().expect("single object output"),
+        [_] => json!({"output": outputs.into_iter().next().expect("single output")}),
+        _ => json!({"output": outputs}),
+    };
+    Ok((response, media_parts))
 }
 
 fn encode_tools(
@@ -1795,6 +1900,14 @@ fn map_finish_reason(
         }
     };
     Ok(value)
+}
+
+/// Decode a Gemini Generate Content `usageMetadata` JSON object into canonical [`Usage`].
+pub fn decode_usage_metadata(value: &Value) -> Result<Usage, Error> {
+    let wire: UsageMetadataWire = serde_json::from_value(value.clone()).map_err(|source| {
+        Error::protocol_violation("Gemini usage metadata was malformed").with_source(source)
+    })?;
+    decode_usage(Some(wire))
 }
 
 pub(crate) fn decode_usage(wire: Option<UsageMetadataWire>) -> Result<Usage, Error> {
@@ -2879,6 +2992,90 @@ mod tests {
         assert_eq!(
             response.termination(),
             &LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter)
+        );
+    }
+
+    #[test]
+    fn dollar_ref_collision_thought_signature_sentinel_generation_controls_and_parts_encode() {
+        let model = ModelId::new("gemini-helium").unwrap();
+        let mut request = LanguageRequest::new(vec![
+            Message::user("Inspect schema"),
+            Message::new(
+                MessageRole::Assistant,
+                [ContentPart::ToolCall(
+                    ToolCall::local("call-cross-1", "read_schema", json!({"id": 1})).unwrap(),
+                )],
+            ),
+            Message::new(
+                MessageRole::Tool,
+                [ContentPart::ToolResult(ToolResult {
+                    call_id: "call-cross-1".to_string(),
+                    name: "read_schema".to_string(),
+                    outcome: ToolOutcome::Success {
+                        value: json!({
+                            "schema": {"$ref": "#/definitions/User"}
+                        }),
+                    },
+                })],
+            ),
+            Message::new(
+                MessageRole::Assistant,
+                [ContentPart::ToolCall(
+                    ToolCall::local("call-parts-1", "screenshot", json!({})).unwrap(),
+                )],
+            ),
+            Message::new(
+                MessageRole::Tool,
+                [ContentPart::ToolResult(ToolResult {
+                    call_id: "call-parts-1".to_string(),
+                    name: "screenshot".to_string(),
+                    outcome: ToolOutcome::Parts {
+                        parts: vec![
+                            ToolResultPart::text("captured"),
+                            ToolResultPart::media(MediaPart::bytes("image/png", vec![9, 8, 7])),
+                        ],
+                    },
+                })],
+            ),
+        ]);
+        request.generation.top_k = Some(40);
+        request.generation.presence_penalty = Some(0.25);
+        request.generation.frequency_penalty = Some(0.5);
+
+        let body = encode_language_request(
+            &request,
+            &model,
+            &scope(),
+            &GenerateContentLanguageConfig::new(),
+        )
+        .unwrap();
+
+        assert_eq!(body["generationConfig"]["topK"], 40);
+        assert_eq!(body["generationConfig"]["presencePenalty"], 0.25);
+        assert_eq!(body["generationConfig"]["frequencyPenalty"], 0.5);
+
+        // Portable tool call without native opaque thoughtSignature injects sentinel.
+        assert_eq!(
+            body["contents"][1]["parts"][0]["thoughtSignature"],
+            "skip_thought_signature_validator"
+        );
+
+        // Tool output object containing nested `$ref` is serialized into `output` string.
+        let wrapped = body["contents"][2]["parts"][0]["functionResponse"]["response"]["output"]
+            .as_str()
+            .expect("expected string-wrapped JSON output");
+        assert_eq!(
+            serde_json::from_str::<Value>(wrapped).unwrap(),
+            json!({"schema": {"$ref": "#/definitions/User"}})
+        );
+
+        // Multimodal ToolOutcome::Parts emits response + parts[].
+        let mm = &body["contents"][4]["parts"][0]["functionResponse"];
+        assert_eq!(mm["name"], "screenshot");
+        assert_eq!(mm["response"], json!({"output": "captured"}));
+        assert_eq!(
+            mm["parts"],
+            json!([{"inlineData": {"mimeType": "image/png", "data": "CQgH"}}])
         );
     }
 }

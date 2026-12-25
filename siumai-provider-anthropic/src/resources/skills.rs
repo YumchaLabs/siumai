@@ -1597,9 +1597,9 @@ mod tests {
         Mock::given(method("DELETE"))
             .and(path("/v1/skills/skill%2Ffailure"))
             .and(query_param("beta", "true"))
-            .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+            .respond_with(ResponseTemplate::new(502).set_body_json(json!({
                 "type": "error",
-                "error": {"type": "overloaded_error"}
+                "error": {"type": "api_error"}
             })))
             .expect(1)
             .mount(&server)
@@ -1607,9 +1607,9 @@ mod tests {
         Mock::given(method("DELETE"))
             .and(path("/v1/skills/skill%2Ffailure/versions/v%2Ffailure"))
             .and(query_param("beta", "true"))
-            .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+            .respond_with(ResponseTemplate::new(502).set_body_json(json!({
                 "type": "error",
-                "error": {"type": "overloaded_error"}
+                "error": {"type": "api_error"}
             })))
             .expect(1)
             .mount(&server)

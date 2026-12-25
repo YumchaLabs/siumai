@@ -74,7 +74,7 @@ fn validate_model_request(
     options: &MessagesCallOptions,
 ) -> Result<(), Error> {
     if uses_strict_sampling(model.as_str()) {
-        if options.top_k().is_some() {
+        if options.top_k().is_some() || request.generation.top_k.is_some() {
             return Err(invalid("Claude 4.7 and later do not accept top_k sampling"));
         }
         if request
@@ -152,10 +152,11 @@ pub(super) fn validate_model_options(
 
 fn validate_output_limit(model: &str, requested: Option<u64>) -> Result<(), Error> {
     let maximum = match model {
-        CLAUDE_FABLE_5_2 | CLAUDE_FABLE_5_1 | CLAUDE_FABLE_5 | CLAUDE_MYTHOS_5_2
-        | CLAUDE_MYTHOS_5_1 | CLAUDE_MYTHOS_5 | CLAUDE_OPUS_5_5 | CLAUDE_OPUS_5
-        | CLAUDE_SONNET_5_5 | CLAUDE_SONNET_5 | CLAUDE_HAIKU_5_5 | CLAUDE_OPUS_4_8
-        | CLAUDE_OPUS_4_7 | CLAUDE_OPUS_4_6 | CLAUDE_SONNET_4_6 => Some(MAX_OUTPUT_TOKENS_128K),
+        CLAUDE_OPUS_5_6 | CLAUDE_SONNET_5_6 | CLAUDE_FABLE_5_2 | CLAUDE_FABLE_5_1
+        | CLAUDE_FABLE_5 | CLAUDE_MYTHOS_5_2 | CLAUDE_MYTHOS_5_1 | CLAUDE_MYTHOS_5
+        | CLAUDE_OPUS_5_5 | CLAUDE_OPUS_5 | CLAUDE_SONNET_5_5 | CLAUDE_SONNET_5
+        | CLAUDE_HAIKU_5_5 | CLAUDE_OPUS_4_8 | CLAUDE_OPUS_4_7 | CLAUDE_OPUS_4_6
+        | CLAUDE_SONNET_4_6 => Some(MAX_OUTPUT_TOKENS_128K),
         CLAUDE_HAIKU_4_5_20251001 => Some(MAX_OUTPUT_TOKENS_64K),
         _ => None,
     };

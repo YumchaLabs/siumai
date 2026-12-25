@@ -89,7 +89,8 @@ fn verified_profile(
         ProtocolContractId::new("google-vertex-claude-models-2026-12")?,
     );
     let mut models = current_models()
-        .into_iter()
+        .iter()
+        .copied()
         .chain([
             CLAUDE_FABLE_5,
             CLAUDE_MYTHOS_5_2,
