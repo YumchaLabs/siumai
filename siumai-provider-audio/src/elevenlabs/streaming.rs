@@ -206,7 +206,7 @@ impl ElevenLabsStreamingSpeechModel {
                 };
                 let mut total_bytes = 0usize;
                 while let Some(chunk) = body_stream.next().await {
-                    let chunk = chunk.map_err(&with_context)?;
+                    let chunk = chunk.map_err(with_context)?;
                     if !chunk.is_empty() {
                         total_bytes = total_bytes.saturating_add(chunk.len());
                         yield SpeechStreamEvent::AudioDelta { chunk };
@@ -360,23 +360,23 @@ impl StreamingSpeechModel for ElevenLabsStreamingSpeechModel {
                 sender
                     .send(WebSocketFrame::Text(Value::Object(init_message).to_string()))
                     .await
-                    .map_err(&with_context)?;
+                    .map_err(with_context)?;
                 sender
                     .send(WebSocketFrame::Text(
                         json!({"text": text, "try_trigger_generation": true, "flush": true})
                             .to_string(),
                     ))
                     .await
-                    .map_err(&with_context)?;
+                    .map_err(with_context)?;
                 sender
                     .send(WebSocketFrame::Text(r#"{"text":""}"#.to_owned()))
                     .await
-                    .map_err(&with_context)?;
+                    .map_err(with_context)?;
 
                 let mut max_end_seconds: Option<f64> = None;
                 let mut total_audio_bytes: usize = 0;
 
-                while let Some(frame) = receiver.next().await.map_err(&with_context)? {
+                while let Some(frame) = receiver.next().await.map_err(with_context)? {
                     match frame {
                         WebSocketFrame::Text(payload) => {
                             let raw: Value = serde_json::from_str(&payload).map_err(|source| {
@@ -835,7 +835,7 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                                 sender_done = true;
                                 continue;
                             }
-                            PollOutcome::Frame(result) => result.map_err(&with_context)?,
+                            PollOutcome::Frame(result) => result.map_err(with_context)?,
                         };
                         match frame {
                             Some(WebSocketFrame::Text(text)) => {
@@ -911,7 +911,7 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                                                 &mut accumulated_text_bytes,
                                                 committed.clone(),
                                             )
-                                            .map_err(&with_context)?;
+                                            .map_err(with_context)?;
                                             yield TranscriptionStreamEvent::TranscriptDelta {
                                                 text: committed,
                                                 is_final: true,
@@ -964,7 +964,7 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                                                         confidence: None,
                                                     },
                                                 )
-                                                .map_err(&with_context)?;
+                                                .map_err(with_context)?;
                                             }
                                         }
                                         let committed = wire.text.trim().to_owned();
@@ -986,7 +986,7 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                                                 &mut accumulated_text_bytes,
                                                 committed.clone(),
                                             )
-                                            .map_err(&with_context)?;
+                                            .map_err(with_context)?;
                                             yield TranscriptionStreamEvent::TranscriptDelta {
                                                 text: committed,
                                                 is_final: true,

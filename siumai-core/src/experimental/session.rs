@@ -68,6 +68,14 @@ impl TryFrom<&str> for SessionLineageId {
     }
 }
 
+impl std::str::FromStr for SessionLineageId {
+    type Err = SessionLineageIdError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
 impl<'de> Deserialize<'de> for SessionLineageId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where

@@ -306,7 +306,7 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                 sender_done = true;
                                 continue;
                             }
-                            PollOutcome::Frame(result) => result.map_err(&with_context)?,
+                            PollOutcome::Frame(result) => result.map_err(with_context)?,
                         };
                         match frame {
                             Some(WebSocketFrame::Text(text)) => {
@@ -374,7 +374,7 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                                     &mut accumulated_text_bytes,
                                                     &mut segments,
                                                 )
-                                                .map_err(&with_context)?;
+                                                .map_err(with_context)?;
                                                 for delta in pending_deltas {
                                                     yield TranscriptionStreamEvent::TranscriptDelta {
                                                         text: delta,
@@ -449,7 +449,7 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                                     &mut accumulated_text_bytes,
                                                     alternative.transcript.clone(),
                                                 )
-                                                .map_err(&with_context)?;
+                                                .map_err(with_context)?;
                                             }
                                             for word in alternative.words {
                                                 if word.start.is_finite()
@@ -465,7 +465,7 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                                             confidence: word.confidence,
                                                         },
                                                     )
-                                                    .map_err(&with_context)?;
+                                                    .map_err(with_context)?;
                                                 }
                                             }
                                             yield TranscriptionStreamEvent::TranscriptDelta {
@@ -605,7 +605,7 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                             &mut accumulated_text_bytes,
                                             &mut segments,
                                         )
-                                        .map_err(&with_context)?;
+                                        .map_err(with_context)?;
                                         for delta in pending_deltas {
                                             yield TranscriptionStreamEvent::TranscriptDelta {
                                                 text: delta,
@@ -982,18 +982,18 @@ impl StreamingSpeechModel for DeepgramStreamingSpeechModel {
                 sender
                     .send(WebSocketFrame::Text(speak))
                     .await
-                    .map_err(&with_context)?;
+                    .map_err(with_context)?;
                 sender
                     .send(WebSocketFrame::Text(r#"{"type":"Flush"}"#.to_owned()))
                     .await
-                    .map_err(&with_context)?;
+                    .map_err(with_context)?;
 
                 let mut flushed = false;
                 let mut close_sent = false;
                 let mut request_id: Option<String> = None;
                 let mut model_name: Option<String> = None;
 
-                while let Some(frame) = receiver.next().await.map_err(&with_context)? {
+                while let Some(frame) = receiver.next().await.map_err(with_context)? {
                     match frame {
                         WebSocketFrame::Binary(chunk) => {
                             if !chunk.is_empty() {
@@ -1043,7 +1043,7 @@ impl StreamingSpeechModel for DeepgramStreamingSpeechModel {
                                                 r#"{"type":"Close"}"#.to_owned(),
                                             ))
                                             .await
-                                            .map_err(&with_context)?;
+                                            .map_err(with_context)?;
                                     }
                                 }
                                 "Warning" => {

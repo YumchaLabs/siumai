@@ -521,6 +521,14 @@ impl TryFrom<&str> for ModelId {
     }
 }
 
+impl std::str::FromStr for ModelId {
+    type Err = InvalidId;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
 impl<'de> Deserialize<'de> for ModelId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
