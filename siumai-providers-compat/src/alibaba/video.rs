@@ -1089,8 +1089,30 @@ impl VideoModel for AlibabaVideoModel {
                 native = native.with_media(media);
             }
             let mut parameters = AlibabaVideoParameters::new();
-            if let Some(ratio) = request.aspect_ratio() {
-                parameters = parameters.with_resolution("720P", ratio);
+            if request.fps().is_some() {
+                return Err(Error::unsupported(
+                    "Alibaba Wan video generation does not support portable fps",
+                ));
+            }
+            match (request.resolution(), request.aspect_ratio()) {
+                (Some(resolution), Some(ratio)) => {
+                    parameters = parameters
+                        .with_resolution(normalize_alibaba_video_resolution(resolution)?, ratio);
+                }
+                (Some(resolution), None) => {
+                    parameters = parameters
+                        .with_resolution(normalize_alibaba_video_resolution(resolution)?, "16:9");
+                }
+                (None, Some(ratio)) => {
+                    parameters = parameters.with_resolution("720P", ratio);
+                }
+                (None, None) => {}
+            }
+            if let Some(seed) = request.seed() {
+                let seed = u32::try_from(seed).map_err(|_| {
+                    Error::invalid_input("Alibaba video seed exceeds the native range")
+                })?;
+                parameters = parameters.with_seed(seed);
             }
             if let Some(seconds) = request.duration_seconds() {
                 let seconds = u16::try_from(seconds).map_err(|_| {
@@ -1129,6 +1151,17 @@ impl VideoModel for AlibabaVideoModel {
         }
         .await
         .map_err(|error| contextualize(error, ModelOperation::GetVideoStatus, self.descriptor()))
+    }
+}
+
+fn normalize_alibaba_video_resolution(value: &str) -> Result<&'static str, Error> {
+    match value.to_ascii_lowercase().as_str() {
+        "480p" => Ok("480P"),
+        "720p" => Ok("720P"),
+        "1080p" => Ok("1080P"),
+        _ => Err(Error::unsupported(
+            "Alibaba Wan video resolution must be 480P, 720P, or 1080P",
+        )),
     }
 }
 

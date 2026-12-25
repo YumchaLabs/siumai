@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 use siumai_core::{
@@ -17,10 +17,10 @@ use crate::extension::v1::{ChatCodecPolicy, CompatibleStreamDecoder, PreparedCha
 use super::super::chat::{apply_raw_chat_options, decode_options, encode_options};
 use super::options::{PerplexityOptions, validate_effort};
 
-const MAX_CITATIONS: usize = 128;
-const MAX_CITATION_URL_BYTES: usize = 2048;
-const MAX_CITATION_TITLE_BYTES: usize = 4096;
-const MAX_CITATION_BYTES: usize = 128 * 1024;
+pub(super) const MAX_CITATIONS: usize = 128;
+pub(super) const MAX_CITATION_URL_BYTES: usize = 2048;
+pub(super) const MAX_CITATION_TITLE_BYTES: usize = 4096;
+pub(super) const MAX_CITATION_BYTES: usize = 128 * 1024;
 
 pub(super) struct PerplexityChatCodec;
 
@@ -78,31 +78,129 @@ impl ChatCodecPolicy for PerplexityChatCodec {
         model: ModelId,
         dialect: ChatCompletionsDialect,
     ) -> CompatibleStreamDecoder {
-        Box::new(SonarStreamDecoder(ChatCompletionsStreamDecoder::new(
+        Box::new(SonarStreamDecoder::new(ChatCompletionsStreamDecoder::new(
             scope, model, dialect,
         )))
     }
 }
 
-struct SonarStreamDecoder(ChatCompletionsStreamDecoder);
+struct SonarStreamDecoder {
+    inner: ChatCompletionsStreamDecoder,
+    emitted_urls: BTreeSet<String>,
+    emitted_bytes: usize,
+    known_titles: BTreeMap<String, String>,
+}
+
+impl SonarStreamDecoder {
+    fn new(inner: ChatCompletionsStreamDecoder) -> Self {
+        Self {
+            inner,
+            emitted_urls: BTreeSet::new(),
+            emitted_bytes: 0,
+            known_titles: BTreeMap::new(),
+        }
+    }
+
+    fn extract_streaming_citations(&mut self, frame: &str) -> Result<Vec<Citation>, Error> {
+        let trimmed = frame.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(Vec::new());
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            return Ok(Vec::new());
+        };
+        if let Some(results) = value.get("search_results").and_then(Value::as_array) {
+            for result in results {
+                if let (Some(url), Some(title)) = (
+                    result.get("url").and_then(Value::as_str),
+                    result.get("title").and_then(Value::as_str),
+                ) && title.len() <= MAX_CITATION_TITLE_BYTES
+                    && !title.chars().any(char::is_control)
+                {
+                    self.known_titles
+                        .entry(url.to_owned())
+                        .or_insert_with(|| title.to_owned());
+                }
+            }
+        }
+        let Some(urls) = value.get("citations").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        if urls.len() > MAX_CITATIONS {
+            return Err(citation_limit());
+        }
+        let mut emitted = Vec::new();
+        for (index, raw_url) in urls.iter().enumerate() {
+            let Some(url) = raw_url.as_str().filter(|url| !url.is_empty()) else {
+                continue;
+            };
+            if self.emitted_urls.contains(url) {
+                continue;
+            }
+            if self.emitted_urls.len() >= MAX_CITATIONS {
+                return Err(citation_limit());
+            }
+            let title = self.known_titles.get(url).cloned();
+            if url.len() > MAX_CITATION_URL_BYTES
+                || title
+                    .as_deref()
+                    .is_some_and(|title| title.len() > MAX_CITATION_TITLE_BYTES)
+            {
+                return Err(citation_limit());
+            }
+            if !valid_citation_url(url) {
+                return Err(Error::new(
+                    ErrorKind::Protocol,
+                    "Perplexity returned an invalid citation URL",
+                ));
+            }
+            self.emitted_bytes = self
+                .emitted_bytes
+                .saturating_add(128 + url.len() + title.as_deref().map_or(0, str::len));
+            if self.emitted_bytes > MAX_CITATION_BYTES {
+                return Err(citation_limit());
+            }
+            self.emitted_urls.insert(url.to_owned());
+            emitted.push(Citation {
+                source_id: (index + 1).to_string(),
+                title,
+                url: Some(url.to_owned()),
+                start: None,
+                end: None,
+                provider: BTreeMap::new(),
+            });
+        }
+        Ok(emitted)
+    }
+}
 
 impl LanguageStreamDecoder for SonarStreamDecoder {
     type ProtocolFrame = str;
 
     fn set_response_diagnostics(&mut self, diagnostics: ResponseDiagnostics) {
-        self.0.set_response_diagnostics(diagnostics);
+        self.inner.set_response_diagnostics(diagnostics);
     }
 
     fn decode(&mut self, frame: &str) -> Result<Vec<LanguageStreamEvent>, Error> {
-        annotate_terminal(self.0.decode(frame)?)
+        let mut events = annotate_terminal(self.inner.decode(frame)?)?;
+        let citations = self.extract_streaming_citations(frame)?;
+        if !citations.is_empty() {
+            let insert_at = events
+                .iter()
+                .position(|event| event.terminal().is_some())
+                .unwrap_or(events.len());
+            let citation_events = citations.into_iter().map(LanguageStreamEvent::Citation);
+            events.splice(insert_at..insert_at, citation_events);
+        }
+        Ok(events)
     }
 
     fn finish(&mut self) -> Result<Vec<LanguageStreamEvent>, Error> {
-        annotate_terminal(self.0.finish()?)
+        annotate_terminal(self.inner.finish()?)
     }
 
     fn terminal_seen(&self) -> bool {
-        self.0.terminal_seen()
+        self.inner.terminal_seen()
     }
 }
 
@@ -217,7 +315,7 @@ fn project_citations(urls: &[Value], results: &[Value]) -> Result<Vec<ContentPar
         .collect())
 }
 
-fn valid_citation_url(raw: &str) -> bool {
+pub(super) fn valid_citation_url(raw: &str) -> bool {
     let Some((_, authority_and_path)) = raw.split_once("://") else {
         return false;
     };
@@ -242,7 +340,7 @@ fn valid_citation_url(raw: &str) -> bool {
     })
 }
 
-fn citation_limit() -> Error {
+pub(super) fn citation_limit() -> Error {
     Error::new(
         ErrorKind::ResponseLimit,
         "Perplexity citations exceed their count or byte limit",

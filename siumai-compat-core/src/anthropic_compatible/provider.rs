@@ -6,6 +6,7 @@ use siumai_core::{
     ModelListRequest, ModelLookupError, Provider, ProviderInstanceId, ProviderOptionError,
     ProviderRegistration, ProviderScope, RemoteModelCatalog,
 };
+use siumai_protocol_anthropic::messages::MessagesDecodeMode;
 use siumai_transport::experimental::provider_author::ProviderTransportSourceError;
 use siumai_transport::{
     AuthApplier, EndpointError, ProviderHttpTransportSettings, ProviderTransport, ReplaySafety,
@@ -220,6 +221,12 @@ impl AnthropicCompatibleProviderBuilder {
 
     pub fn with_default_options(mut self, options: MessagesCallOptions) -> Self {
         self.defaults = options;
+        self
+    }
+
+    /// Select strict or lenient Messages response and SSE decoding.
+    pub fn with_decode_mode(mut self, mode: MessagesDecodeMode) -> Self {
+        self.profile = self.profile.with_decode_mode(mode);
         self
     }
 

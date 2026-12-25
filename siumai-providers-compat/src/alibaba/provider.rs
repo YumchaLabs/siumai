@@ -142,7 +142,9 @@ pub struct AlibabaProvider {
 }
 
 impl AlibabaProvider {
-    /// Configure DashScope language models using `DASHSCOPE_API_KEY` and `DASHSCOPE_BASE_URL`.
+    /// Configure DashScope language models using `DASHSCOPE_API_KEY` (or `ALIBABA_API_KEY` as a
+    /// fallback) and optional `DASHSCOPE_BASE_URL` (defaulting to the international Singapore
+    /// `/compatible-mode/v1` endpoint when unset).
     ///
     /// A documented shared DashScope `/compatible-mode/v1` base also enables native embeddings
     /// on the same origin under `/api/v1`. Set `DASHSCOPE_NATIVE_BASE_URL` to supply an explicit
@@ -154,8 +156,11 @@ impl AlibabaProvider {
     fn from_env_lookup(
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, AlibabaConfigError> {
-        let key = lookup("DASHSCOPE_API_KEY").ok_or(AlibabaConfigError::MissingApiKey)?;
-        let base_url = lookup("DASHSCOPE_BASE_URL").ok_or(AlibabaConfigError::MissingBaseUrl)?;
+        let key = lookup("DASHSCOPE_API_KEY")
+            .or_else(|| lookup("ALIBABA_API_KEY"))
+            .ok_or(AlibabaConfigError::MissingApiKey)?;
+        let base_url = lookup("DASHSCOPE_BASE_URL")
+            .unwrap_or_else(|| LEGACY_SINGAPORE_LANGUAGE_BASE_URL.to_owned());
         let language = EndpointConfig::public_custom(base_url)?;
         let embedding = match lookup("DASHSCOPE_NATIVE_BASE_URL") {
             Some(base_url) => Some(EndpointConfig::public_custom(base_url)?),
@@ -1168,5 +1173,34 @@ mod tests {
         assert!(download_debug.contains("read_timeout: 4s"));
         assert!(download_debug.contains("proxy: \"disabled\""));
         assert!(download_debug.contains("authentication: \"disabled\""));
+    }
+
+    #[test]
+    fn alibaba_api_key_fallback_and_international_default_endpoint() {
+        let provider = AlibabaProvider::from_env_lookup(|name| match name {
+            "ALIBABA_API_KEY" => Some("fallback-key".to_owned()),
+            _ => None,
+        })
+        .expect("ALIBABA_API_KEY fallback should default to international Singapore base");
+        let language_url = provider
+            .language
+            .as_ref()
+            .expect("language runtime")
+            .transport()
+            .endpoint()
+            .expose_base_url()
+            .as_str()
+            .to_owned();
+        assert_eq!(language_url, LEGACY_SINGAPORE_LANGUAGE_BASE_URL);
+        let embedding_url = provider
+            .embedding
+            .as_ref()
+            .expect("auto-derived Singapore embedding runtime")
+            .transport
+            .endpoint()
+            .expose_base_url()
+            .as_str()
+            .to_owned();
+        assert_eq!(embedding_url, "https://dashscope-intl.aliyuncs.com/api/v1");
     }
 }

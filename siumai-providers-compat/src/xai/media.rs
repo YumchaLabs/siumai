@@ -78,16 +78,38 @@ impl XaiImageModel {
                 "xAI Images does not expose portable output-format selection",
             ));
         }
-        let body = serde_json::json!({
-            "model": self.model_id().as_str(),
-            "prompt": request.prompt(),
-            "n": request.count(),
-            "response_format": "url"
-        });
+        if request.seed().is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "xAI Images does not support seed",
+            ));
+        }
+        let mut body = serde_json::Map::from_iter([
+            (
+                "model".to_string(),
+                Value::String(self.model_id().as_str().to_string()),
+            ),
+            (
+                "prompt".to_string(),
+                Value::String(request.prompt().to_string()),
+            ),
+            ("n".to_string(), Value::from(request.count())),
+            (
+                "response_format".to_string(),
+                Value::String("url".to_string()),
+            ),
+        ]);
+        if let Some(aspect_ratio) = request.aspect_ratio() {
+            validate_text(aspect_ratio, 32, "xAI image aspect ratio is invalid")?;
+            body.insert(
+                "aspect_ratio".to_string(),
+                Value::String(aspect_ratio.to_string()),
+            );
+        }
         post_json(
             IMAGE_TARGET,
             RequestHeaders::new(),
-            &body,
+            &Value::Object(body),
             ReplaySafety::Never,
         )
         .map_err(request_build_error)
@@ -154,6 +176,12 @@ impl XaiSpeechModel {
     }
 
     fn plan(&self, request: &SpeechRequest) -> Result<(RequestPlan, SpeechFormat), Error> {
+        if request.instructions().is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "xAI TTS does not support portable speech synthesis instructions",
+            ));
+        }
         let format = SpeechFormat::parse(request.format())?;
         let voice = request.voice().unwrap_or("eve");
         validate_text(voice, 128, "xAI speech voice is invalid")?;

@@ -64,6 +64,12 @@ impl GroqSpeechModel {
                 "Groq Orpheus does not expose portable speech speed control",
             ));
         }
+        if request.instructions().is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "Groq Orpheus does not support portable speech synthesis instructions",
+            ));
+        }
         let format = request.format().unwrap_or("wav");
         if !format.eq_ignore_ascii_case("wav") {
             return Err(Error::new(

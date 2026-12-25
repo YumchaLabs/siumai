@@ -12,9 +12,9 @@ use siumai_core::{
 };
 
 use crate::minimax::resources::{
-    MAX_H3_IMAGE_COUNT, MAX_IMAGE_COUNT, MinimaxImageDimensions, MinimaxImageOutputFormat,
-    MinimaxImageRequest, MinimaxImageResponseFormat, MinimaxImages, MinimaxSpeech,
-    MinimaxSpeechAudioFormat, MinimaxSpeechAudioSettings, MinimaxSpeechOutput,
+    MAX_H3_IMAGE_COUNT, MAX_IMAGE_COUNT, MinimaxImageAspectRatio, MinimaxImageDimensions,
+    MinimaxImageOutputFormat, MinimaxImageRequest, MinimaxImageResponseFormat, MinimaxImages,
+    MinimaxSpeech, MinimaxSpeechAudioFormat, MinimaxSpeechAudioSettings, MinimaxSpeechOutput,
     MinimaxSpeechOutputFormat, MinimaxSpeechResponse, MinimaxSpeechSpeed,
     MinimaxSpeechSynthesisRequest, MinimaxVoiceId, MinimaxVoiceSettings, NativeRuntime,
     SYNCHRONOUS_TEXT_LIMIT,
@@ -93,6 +93,25 @@ impl MinimaxImageModel {
             .with_response_format(MinimaxImageResponseFormat::Base64);
         if let Some(format) = format {
             native = native.with_output_format(format);
+        }
+        if request.size().is_some() && request.aspect_ratio().is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "MiniMax image generation accepts either size or aspect_ratio, not both",
+            ));
+        }
+        if let Some(ratio) = request.aspect_ratio() {
+            native = native.with_aspect_ratio(parse_minimax_image_aspect_ratio(ratio)?);
+        }
+        if let Some(seed) = request.seed() {
+            let seed = i64::try_from(seed).map_err(|source| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "MiniMax portable image seed exceeds the provider wire range",
+                )
+                .with_source(source)
+            })?;
+            native = native.with_seed(seed);
         }
         if let Some(size) = request.size() {
             let width = u16::try_from(size.width()).map_err(|source| {
@@ -248,6 +267,12 @@ impl MinimaxSpeechModel {
                 "MiniMax portable speech does not map language selection to provider language boosting",
             ));
         }
+        if request.instructions().is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "MiniMax portable speech does not support synthesis instructions",
+            ));
+        }
         let voice = request.voice().ok_or_else(|| {
             Error::new(
                 ErrorKind::InvalidInput,
@@ -347,6 +372,23 @@ impl SpeechModel for MinimaxSpeechModel {
         };
         response.validate().map_err(contextualize)?;
         Ok(response)
+    }
+}
+
+fn parse_minimax_image_aspect_ratio(value: &str) -> Result<MinimaxImageAspectRatio, Error> {
+    match value {
+        "1:1" => Ok(MinimaxImageAspectRatio::Square),
+        "16:9" => Ok(MinimaxImageAspectRatio::Landscape16By9),
+        "4:3" => Ok(MinimaxImageAspectRatio::Landscape4By3),
+        "3:2" => Ok(MinimaxImageAspectRatio::Landscape3By2),
+        "2:3" => Ok(MinimaxImageAspectRatio::Portrait2By3),
+        "3:4" => Ok(MinimaxImageAspectRatio::Portrait3By4),
+        "9:16" => Ok(MinimaxImageAspectRatio::Portrait9By16),
+        "21:9" => Ok(MinimaxImageAspectRatio::Ultrawide21By9),
+        _ => Err(Error::new(
+            ErrorKind::Unsupported,
+            "MiniMax portable image aspect ratio must be 1:1, 16:9, 4:3, 3:2, 2:3, 3:4, 9:16, or 21:9",
+        )),
     }
 }
 

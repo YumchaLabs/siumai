@@ -502,6 +502,16 @@ impl ImageModel for ArkImageModel {
         let call = call.resolve_deadline().map_err(Error::from)?;
         let context = |error| contextualize(error, ModelOperation::GenerateImage, &self.descriptor);
         self.limits().validate(&request).map_err(context)?;
+        if request.aspect_ratio().is_some() {
+            return Err(context(Error::unsupported(
+                "ARK image generation does not support portable aspect_ratio; specify dimensions via size",
+            )));
+        }
+        if request.seed().is_some() {
+            return Err(context(Error::unsupported(
+                "ARK image generation does not support seed",
+            )));
+        }
         let options = self.options(&call).map_err(context)?;
         let output_format = request
             .format()

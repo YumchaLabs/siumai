@@ -1,6 +1,7 @@
 mod codec_policy;
 mod credentials;
 pub(crate) mod execution;
+mod media;
 mod mode;
 mod model;
 mod profile;
@@ -15,6 +16,7 @@ pub use credentials::{
     BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
     OpenAiCompatibleCredential,
 };
+pub use media::{OpenAiCompatibleEmbeddingModel, OpenAiCompatibleImageModel};
 pub use mode::OpenAiCompatibleApiMode;
 pub use model::OpenAiCompatibleLanguageModel;
 pub use profile::OpenAiCompatibleProfile;

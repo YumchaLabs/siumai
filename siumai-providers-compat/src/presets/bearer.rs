@@ -1,25 +1,25 @@
 #[cfg(any(
     feature = "together",
     feature = "fireworks",
-    feature = "perplexity",
     feature = "cerebras",
     feature = "deepinfra",
     feature = "siliconflow",
     feature = "nvidia",
 ))]
 macro_rules! bearer_preset {
-    ($(#[$doc:meta])* $provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal $(, $chat_target:literal)? $(; $codec:expr)?) => {
+    ($(#[$doc:meta])* $provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal $(, $chat_target:literal)? $(; dialect = $dialect:expr)? $(; codec = $codec:expr)?) => {
         preset_provider!($(#[$doc])* $provider, $builder);
         bearer_preset_builder!(
             $provider, $builder, $name, $url, $env, $tool_suppression, $provider
-            $(, $chat_target)? $(; $codec)?
+            $(, $chat_target)? $(; dialect = $dialect)? $(; codec = $codec)?
         );
     };
 }
 
 macro_rules! bearer_preset_builder {
-    ($provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal, $construct:path $(, $chat_target:literal)? $(; $codec:expr)?) => {
-        use siumai_transport::ProviderHttpTransportSettings;
+    ($provider:ident, $builder:ident, $name:literal, $url:literal, $env:literal, $tool_suppression:literal, $construct:path $(, $chat_target:literal)? $(; dialect = $dialect:expr)? $(; codec = $codec:expr)?) => {
+        use siumai_protocol_openai::chat_completions::ChatCompletionsDialect;
+        use siumai_transport::{EndpointConfig, ProviderHttpTransportSettings};
 
         use crate::openai_compatible::instance_profile;
         use crate::{OpenAiCompatibleApiMode, OpenAiCompatibleCredential, OpenAiCompatibleProvider};
@@ -44,7 +44,9 @@ macro_rules! bearer_preset_builder {
         #[derive(Debug, Default)]
         pub struct $builder {
             base_url: Option<secrecy::SecretString>,
+            endpoint: Option<EndpointConfig>,
             api_key: Option<secrecy::SecretString>,
+            chat_dialect: Option<ChatCompletionsDialect>,
             http_transport_settings: ProviderHttpTransportSettings,
         }
 
@@ -64,6 +66,21 @@ macro_rules! bearer_preset_builder {
             /// Replace the default endpoint with a caller-controlled base URL.
             pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
                 self.base_url = Some(secrecy::SecretString::from(base_url.into()));
+                self.endpoint = None;
+                self
+            }
+
+            /// Replace the default endpoint with an explicit [`EndpointConfig`]
+            /// (for example LAN, Docker, Tailscale, or internal HTTPS gateways).
+            pub fn with_endpoint(mut self, endpoint: EndpointConfig) -> Self {
+                self.endpoint = Some(endpoint);
+                self.base_url = None;
+                self
+            }
+
+            /// Override the Chat Completions compatibility dialect for this provider.
+            pub fn with_chat_dialect(mut self, dialect: ChatCompletionsDialect) -> Self {
+                self.chat_dialect = Some(dialect);
                 self
             }
 
@@ -80,13 +97,27 @@ macro_rules! bearer_preset_builder {
                 let api_key = self.api_key
                     .filter(|key| !key.expose_secret().trim().is_empty())
                     .ok_or(PresetConfigError::MissingSetting(ENV_API_KEY))?;
-                let base_url = self.base_url.as_ref().map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
+                let endpoint = match self.endpoint {
+                    Some(endpoint) => endpoint,
+                    None => {
+                        let base_url = self
+                            .base_url
+                            .as_ref()
+                            .map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
+                        EndpointConfig::public_or_loopback(base_url)?
+                    }
+                };
                 let profile = instance_profile(
                     $name,
-                    siumai_transport::EndpointConfig::public_or_loopback(base_url)?,
+                    endpoint,
                     OpenAiCompatibleApiMode::ChatCompletions,
                 )?
-                .with_tool_suppression($tool_suppression && base_url == DEFAULT_BASE_URL);
+                .with_tool_suppression($tool_suppression);
+                $(let profile = profile.with_chat_dialect($dialect);)?
+                let profile = match self.chat_dialect {
+                    Some(dialect) => profile.with_chat_dialect(dialect),
+                    None => profile,
+                };
                 $(let profile = profile.with_chat_codec_policy(std::sync::Arc::new($codec));)?
                 let credential = OpenAiCompatibleCredential::api_key(api_key.expose_secret());
                 let builder = OpenAiCompatibleProvider::builder(profile, credential)

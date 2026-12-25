@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use http::header::{HeaderName, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
+use siumai_protocol_openai::chat_completions::{ChatCompletionsDialect, WireFieldName};
 use siumai_transport::{EndpointConfig, ProviderHttpTransportSettings, RequestHeaders};
 
 use crate::openai_compatible::instance_profile;
@@ -61,7 +62,9 @@ impl OpenRouterProvider {
 #[derive(Debug, Default)]
 pub struct OpenRouterProviderBuilder {
     base_url: Option<SecretString>,
+    endpoint: Option<EndpointConfig>,
     api_key: Option<SecretString>,
+    chat_dialect: Option<ChatCompletionsDialect>,
     http_transport_settings: ProviderHttpTransportSettings,
     site_url: Option<SecretString>,
     app_name: Option<SecretString>,
@@ -83,6 +86,21 @@ impl OpenRouterProviderBuilder {
     /// Replace the preset with a caller-controlled base URL.
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(SecretString::from(base_url.into()));
+        self.endpoint = None;
+        self
+    }
+
+    /// Replace the default endpoint with an explicit [`EndpointConfig`]
+    /// (for example LAN, Docker, Tailscale, or internal HTTPS gateways).
+    pub fn with_endpoint(mut self, endpoint: EndpointConfig) -> Self {
+        self.endpoint = Some(endpoint);
+        self.base_url = None;
+        self
+    }
+
+    /// Override the Chat Completions compatibility dialect for OpenRouter.
+    pub fn with_chat_dialect(mut self, dialect: ChatCompletionsDialect) -> Self {
+        self.chat_dialect = Some(dialect);
         self
     }
 
@@ -110,11 +128,16 @@ impl OpenRouterProviderBuilder {
             .api_key
             .filter(|key| !key.expose_secret().trim().is_empty())
             .ok_or(PresetConfigError::MissingSetting(ENV_API_KEY))?;
-        let base_url = self
-            .base_url
-            .as_ref()
-            .map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
-        let endpoint = EndpointConfig::public_or_loopback(base_url)?;
+        let endpoint = match self.endpoint {
+            Some(endpoint) => endpoint,
+            None => {
+                let base_url = self
+                    .base_url
+                    .as_ref()
+                    .map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
+                EndpointConfig::public_or_loopback(base_url)?
+            }
+        };
         let mut headers = RequestHeaders::new();
         let attribution = [
             (
@@ -133,11 +156,17 @@ impl OpenRouterProviderBuilder {
                 headers = headers.try_insert(header, value)?;
             }
         }
+        let default_dialect = ChatCompletionsDialect::openai_compatible()
+            .with_replayable_reasoning_details_field(
+                WireFieldName::new("reasoning_details").expect("static wire field name"),
+            )
+            .expect("static reasoning_details dialect");
         let profile = instance_profile(
             "openrouter",
             endpoint,
             OpenAiCompatibleApiMode::ChatCompletions,
         )?
+        .with_chat_dialect(self.chat_dialect.unwrap_or(default_dialect))
         .with_chat_codec_policy(Arc::new(options::OpenRouterChatCodec(headers)))
         .with_tool_suppression_check(|model| tool_suppression_error(model.as_str()));
         let credential = OpenAiCompatibleCredential::api_key(api_key.expose_secret());

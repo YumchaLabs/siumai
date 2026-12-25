@@ -13,6 +13,7 @@ use siumai_core::{
     EmbeddingModelProvider, Error, LanguageModelProvider, ModelId, ModelLookupError, Provider,
     ProviderId, ProviderRegistration, ProviderScope, TranscriptionModelProvider,
 };
+use siumai_protocol_openai::chat_completions::ContentThinkingMode;
 
 use super::native::family_scope;
 
@@ -33,6 +34,11 @@ pub struct MistralProvider {
     transcription_scope: Arc<ProviderScope>,
 }
 
+fn mistral_dialect() -> ChatCompletionsDialect {
+    ChatCompletionsDialect::openai_compatible()
+        .with_content_thinking_mode(ContentThinkingMode::MistralContentBlocks)
+}
+
 bearer_preset_builder!(
     MistralProvider,
     MistralProviderBuilder,
@@ -41,7 +47,8 @@ bearer_preset_builder!(
     "MISTRAL_API_KEY",
     true,
     MistralProvider::from_inner;
-    options::MistralChatCodec
+    dialect = mistral_dialect();
+    codec = options::MistralChatCodec
 );
 
 impl MistralProvider {

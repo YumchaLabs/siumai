@@ -50,7 +50,7 @@ async fn ollama_sends_no_authorization_header_by_default() {
         .build()
         .unwrap();
     let model = provider.language_model("future-model").unwrap();
-    assert!(!model.supports_tool_suppression());
+    assert!(model.supports_tool_suppression());
     generate(model).await;
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
@@ -254,6 +254,14 @@ fn azure_speech_lookup_and_registration_agree_on_api_version_support() {
             "/openai/deployments/speech-prod?api-version=2025-04-01-preview",
             true,
         ),
+        (
+            "/openai/deployments/speech-prod?api-version=2025-04-01",
+            true,
+        ),
+        (
+            "/openai/deployments/speech-prod?api-version=2025-03-31-preview",
+            false,
+        ),
         ("/openai/deployments/speech-prod", false),
         (
             "/openai/deployments/speech-prod?api-version=2024-10-21",
@@ -269,6 +277,10 @@ fn azure_speech_lookup_and_registration_agree_on_api_version_support() {
         ),
         (
             "/openai/deployments/speech-prod?api-version=2099-01-01-preview",
+            true,
+        ),
+        (
+            "/openai/deployments/speech-prod?api-version=not-a-date",
             false,
         ),
     ] {
@@ -530,7 +542,7 @@ async fn presets_forward_direct_and_trusted_connect_settings() {
 #[cfg(feature = "perplexity")]
 #[tokio::test]
 async fn perplexity_uses_the_documented_sonar_target() {
-    use siumai_providers_compat::PerplexityProvider;
+    use siumai_providers_compat::{PerplexityApiMode, PerplexityProvider};
 
     let server = MockServer::start().await;
     chat_completion("/v1/sonar").mount(&server).await;
@@ -539,7 +551,14 @@ async fn perplexity_uses_the_documented_sonar_target() {
         .with_api_key("perplexity-canary-key")
         .build()
         .unwrap();
-    let model = provider.language_model("future-model").unwrap();
+    assert_eq!(provider.api_mode(), PerplexityApiMode::Agent);
+    assert!(
+        provider
+            .language_model("fast")
+            .unwrap()
+            .supports_tool_suppression()
+    );
+    let model = provider.sonar("future-model").unwrap();
     assert!(!model.supports_tool_suppression());
     let error = model
         .generate(
@@ -661,7 +680,7 @@ mod popular_presets {
                 let provider = builder.build().unwrap();
                 check_redacted(&provider);
                 let model = provider.language_model("future-model").unwrap();
-                check_model(&model, $id, false);
+                check_model(&model, $id, true);
                 generate(model).await;
                 let requests = server.received_requests().await.unwrap();
                 assert_eq!(
@@ -764,7 +783,7 @@ mod popular_presets {
                     let provider = builder.build().unwrap();
                     check_redacted(&provider);
                     let model = provider.language_model("future-model").unwrap();
-                    check_model(&model, $id, false);
+                    check_model(&model, $id, true);
                     generate(model).await;
                     let requests = server.received_requests().await.unwrap();
                     let authorization = requests[0]
@@ -845,8 +864,8 @@ mod popular_presets {
                 .unwrap()
                 .language_model("future-model")
                 .unwrap();
-            check_model(&lmstudio, "lmstudio", mode == "missing");
-            check_model(&vllm, "vllm", mode == "missing");
+            check_model(&lmstudio, "lmstudio", true);
+            check_model(&vllm, "vllm", true);
             if mode == "configured" {
                 generate(lmstudio).await;
                 generate(vllm).await;

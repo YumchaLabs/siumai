@@ -46,7 +46,6 @@ fn optional_env(name: &'static str) -> Result<Option<String>, PresetConfigError>
     feature = "openrouter",
     feature = "together",
     feature = "fireworks",
-    feature = "perplexity",
     feature = "cerebras",
     feature = "deepinfra",
     feature = "siliconflow",
@@ -119,7 +118,6 @@ macro_rules! preset_provider {
     feature = "mistral",
     feature = "together",
     feature = "fireworks",
-    feature = "perplexity",
     feature = "cerebras",
     feature = "deepinfra",
     feature = "siliconflow",
@@ -134,7 +132,7 @@ mod local;
 
 #[cfg(any(feature = "openrouter", feature = "mistral", feature = "perplexity"))]
 mod chat;
-#[cfg(any(feature = "azure-openai", feature = "mistral"))]
+#[cfg(any(feature = "azure-openai", feature = "mistral", feature = "perplexity"))]
 mod native;
 
 #[cfg(feature = "azure-openai")]
@@ -166,8 +164,9 @@ pub mod vllm;
 
 #[cfg(feature = "azure-openai")]
 pub use azure_openai::{
-    AzureOpenAiEmbeddingModel, AzureOpenAiImageModel, AzureOpenAiProvider,
-    AzureOpenAiProviderBuilder, AzureOpenAiSpeechModel, AzureOpenAiTranscriptionModel,
+    AzureCredential, AzureEndpoint, AzureOpenAiEmbeddingModel, AzureOpenAiImageModel,
+    AzureOpenAiProvider, AzureOpenAiProviderBuilder, AzureOpenAiSpeechModel,
+    AzureOpenAiTranscriptionModel, AzureTokenProvider,
 };
 #[cfg(feature = "cerebras")]
 pub use cerebras::{CerebrasProvider, CerebrasProviderBuilder};
@@ -195,9 +194,11 @@ pub use openrouter::{
 };
 #[cfg(feature = "perplexity")]
 pub use perplexity::{
-    PerplexityOptions, PerplexityProvider, PerplexityProviderBuilder, PerplexitySearchContextSize,
-    PerplexitySearchMode, PerplexitySearchRecency, PerplexityUserLocation,
-    PerplexityWebSearchOptions,
+    PerplexityAgentOptions, PerplexityAgentReasoning, PerplexityApiMode,
+    PerplexityEmbeddingEncodingFormat, PerplexityEmbeddingModel, PerplexityEmbeddingOptions,
+    PerplexityLanguageModel, PerplexityOptions, PerplexityProvider, PerplexityProviderBuilder,
+    PerplexitySearchContextSize, PerplexitySearchMode, PerplexitySearchRecency,
+    PerplexityUserLocation, PerplexityWebSearchOptions,
 };
 #[cfg(feature = "siliconflow")]
 pub use siliconflow::{SiliconFlowProvider, SiliconFlowProviderBuilder};

@@ -9,8 +9,9 @@ use crate::anthropic_compatible::{
 };
 use crate::internal::compat_delegate::chat_and_responses_profile;
 use crate::internal::language_codec::{
-    chat_call, encode_native_tools, has_unverified_messages_options, invalid, option_header,
-    parse_options, project_typed_reasoning, responses_call,
+    apply_raw_chat_body_overlay, apply_raw_responses_body_overlay, chat_call, encode_native_tools,
+    has_unverified_messages_options, invalid, option_header, parse_options,
+    project_typed_reasoning, responses_call,
 };
 use crate::internal::support::chat_and_responses_scopes;
 use crate::openai_compatible::extension::v1::{
@@ -307,12 +308,25 @@ impl ChatCodecPolicy for AlibabaChatCodecPolicy {
             "Alibaba Chat options are invalid",
         )?;
         validate_chat_reasoning(model, &request, &options)?;
+        let dialect = if options.preserve_thinking == Some(false) {
+            dialect.without_reasoning_input_field()
+        } else {
+            dialect
+        };
         let request = attach_chat_cache_annotations(request, &options.prompt_cache_breakpoints)?;
         extra.remove("prompt_cache_breakpoints");
         Ok(PreparedChatCall {
             prompt_cache_resolver: Some(Arc::new(AlibabaPromptCacheResolver)),
             ..chat_call(request, dialect, extra)
         })
+    }
+
+    fn apply_raw_body_overlay(
+        &self,
+        body: &mut Value,
+        raw: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<(), siumai_core::ProviderOptionError> {
+        apply_raw_chat_body_overlay(body, raw, &[])
     }
 
     fn encode_request(
@@ -443,6 +457,23 @@ impl ResponsesCodecPolicy for AlibabaResponsesCodecPolicy {
             &prepared.request,
             &encoding,
             &AlibabaPromptCacheResolver,
+        )
+    }
+
+    fn apply_raw_body_overlay(
+        &self,
+        body: &mut Value,
+        raw: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<(), siumai_core::ProviderOptionError> {
+        apply_raw_responses_body_overlay(
+            body,
+            raw,
+            &[
+                "background",
+                "enable_source",
+                "enable_citation",
+                "citation_format",
+            ],
         )
     }
 }
