@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/YumchaLabs/siumai/compare/siumai-runtime-v0.12.6...siumai-runtime-v0.13.0) - 2026-12-25
+
+### Added
+
+- *(workspace)* [**breaking**] Siumai v0.13.0 streaming audio, provider parity, security hardening, and docs overhaul ([#53](https://github.com/YumchaLabs/siumai/pull/53))
+
 ## [0.12.6](https://github.com/YumchaLabs/siumai/compare/siumai-runtime-v0.12.5...siumai-runtime-v0.12.6) - 2026-12-24
 
 ### Added
