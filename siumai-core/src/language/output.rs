@@ -10,10 +10,12 @@ pub struct PartialStructuredOutput {
 }
 
 impl PartialStructuredOutput {
+    /// Wrap a parsed but not yet schema-validated partial JSON value.
     pub fn unvalidated(value: Value) -> Self {
         Self { value }
     }
 
+    /// Borrow the unvalidated JSON value.
     pub fn value(&self) -> &Value {
         &self.value
     }
@@ -23,9 +25,13 @@ impl PartialStructuredOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum LanguageCompletionReason {
+    /// The model reached a natural end-of-turn or configured stop sequence.
     Stop,
+    /// The model stopped to request execution of one or more tool calls.
     ToolCalls,
+    /// The model declined the request with a refusal.
     Refusal,
+    /// Provider-specific completion reason not mapped to a standard variant.
     Other(String),
 }
 
@@ -33,8 +39,11 @@ pub enum LanguageCompletionReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum LanguageIncompleteReason {
+    /// Generation halted upon hitting the output token limit.
     MaxOutputTokens,
+    /// Generation was halted by a provider safety or content filter.
     ContentFilter,
+    /// Provider-specific incomplete reason not mapped to a standard variant.
     Other(String),
 }
 
@@ -45,7 +54,9 @@ pub enum LanguageIncompleteReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum LanguageTermination {
+    /// Generation completed normally for the given reason.
     Completed(LanguageCompletionReason),
+    /// Generation ended early before normal completion.
     Incomplete(LanguageIncompleteReason),
 }
 
@@ -65,6 +76,7 @@ pub struct PartialLanguageOutputBudget {
 }
 
 impl PartialLanguageOutputBudget {
+    /// Construct a partial-output retention budget with explicit item and byte caps.
     pub const fn new(max_items: usize, max_item_bytes: usize, max_total_bytes: usize) -> Self {
         Self {
             max_items,
@@ -73,14 +85,17 @@ impl PartialLanguageOutputBudget {
         }
     }
 
+    /// Maximum number of retained observational items.
     pub const fn max_items(self) -> usize {
         self.max_items
     }
 
+    /// Maximum JSON-encoded byte size of any single retained item.
     pub const fn max_item_bytes(self) -> usize {
         self.max_item_bytes
     }
 
+    /// Maximum combined JSON-encoded byte size of the partial output and usage.
     pub const fn max_total_bytes(self) -> usize {
         self.max_total_bytes
     }
@@ -103,20 +118,29 @@ impl Default for PartialLanguageOutputBudget {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PartialLanguageOutputPart {
+    /// Partial assistant text emitted before failure or cancellation.
     Text {
+        /// Observed UTF-8 text.
         text: String,
     },
+    /// Partial reasoning or thinking text emitted before failure or cancellation.
     Reasoning {
+        /// Observed UTF-8 reasoning text.
         text: String,
     },
+    /// Partial refusal observed before failure or cancellation.
     Refusal {
+        /// Optional refusal message.
         reason: Option<String>,
     },
     /// Non-executable observation of a tool call truncated mid-stream (e.g. by `max_tokens`).
     TruncatedToolCall {
+        /// Provider tool-call identifier, if already received before truncation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
+        /// Tool name emitted before truncation.
         name: String,
+        /// Unparsed raw JSON argument fragment accumulated before truncation.
         raw_arguments: String,
     },
 }
@@ -171,24 +195,43 @@ impl fmt::Debug for PartialLanguageOutput {
     }
 }
 
+/// Validation error when constructing or checking a [`PartialLanguageOutput`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum PartialLanguageOutputError {
+    /// Observed part count exceeded [`PartialLanguageOutputBudget::max_items`].
     #[error("partial language output contains {actual} items; maximum is {maximum}")]
-    TooManyItems { actual: usize, maximum: usize },
-    #[error("partial language output item {index} is {actual} encoded bytes; maximum is {maximum}")]
-    ItemTooLarge {
-        index: usize,
+    TooManyItems {
+        /// Observed item count.
         actual: usize,
+        /// Maximum allowed item count.
         maximum: usize,
     },
+    /// One item exceeded [`PartialLanguageOutputBudget::max_item_bytes`].
+    #[error("partial language output item {index} is {actual} encoded bytes; maximum is {maximum}")]
+    ItemTooLarge {
+        /// Zero-based index of the oversized item.
+        index: usize,
+        /// Measured JSON-encoded byte length.
+        actual: usize,
+        /// Maximum allowed byte length per item.
+        maximum: usize,
+    },
+    /// Total encoded output exceeded [`PartialLanguageOutputBudget::max_total_bytes`].
     #[error("partial language output is {actual} encoded bytes; maximum is {maximum}")]
-    TooLarge { actual: usize, maximum: usize },
+    TooLarge {
+        /// Measured total JSON-encoded byte length.
+        actual: usize,
+        /// Maximum allowed total byte length.
+        maximum: usize,
+    },
+    /// Measuring the encoded JSON size failed unexpectedly.
     #[error("failed to measure partial language output")]
     Encoding,
 }
 
 impl PartialLanguageOutput {
+    /// Validate and construct a bounded [`PartialLanguageOutput`] using default limits.
     pub fn new(
         content: Vec<PartialLanguageOutputPart>,
         usage: Usage,
@@ -196,6 +239,7 @@ impl PartialLanguageOutput {
         Self::with_budget(content, usage, PartialLanguageOutputBudget::default())
     }
 
+    /// Validate and construct a bounded [`PartialLanguageOutput`] using a custom budget.
     pub fn with_budget(
         content: Vec<PartialLanguageOutputPart>,
         mut usage: Usage,
@@ -212,6 +256,7 @@ impl PartialLanguageOutput {
         })
     }
 
+    /// Borrow the ordered slice of observed non-executable output parts.
     pub fn content(&self) -> &[PartialLanguageOutputPart] {
         &self.content
     }
@@ -236,22 +281,27 @@ impl PartialLanguageOutput {
         concatenate_text_parts(self.text_parts())
     }
 
+    /// Borrow the portable token usage observed before failure or cancellation.
     pub fn usage(&self) -> &Usage {
         &self.usage
     }
 
+    /// Return the measured JSON-encoded byte size of this partial output.
     pub fn encoded_json_bytes(&self) -> usize {
         self.encoded_json_bytes
     }
 
+    /// Decompose this partial output into its observed parts and portable usage.
     pub fn into_parts(self) -> (Vec<PartialLanguageOutputPart>, Usage) {
         (self.content, self.usage)
     }
 
+    /// Re-validate this partial output against [`PartialLanguageOutputBudget::default`].
     pub fn validate(&self) -> Result<(), PartialLanguageOutputError> {
         self.validate_with_budget(PartialLanguageOutputBudget::default())
     }
 
+    /// Re-validate this partial output against an explicit budget.
     pub fn validate_with_budget(
         &self,
         budget: PartialLanguageOutputBudget,

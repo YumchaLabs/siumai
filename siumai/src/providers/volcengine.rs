@@ -22,10 +22,12 @@ pub use siumai_providers_compat::volcengine::{
     VolcengineProvider, VolcengineProviderBuilder, VolcengineRegion,
 };
 
+/// Known Volcengine ARK model identifier constants.
 pub mod models {
     pub use siumai_providers_compat::volcengine::models::*;
 }
 
+/// Typed Volcengine ARK options for Chat, Responses, images, caching, thinking, and MCP tools.
 pub mod options {
     pub use siumai_providers_compat::volcengine::{
         ARK_BETA_IMAGE_PROCESS_HEADER, ARK_BETA_KNOWLEDGE_SEARCH_HEADER, ARK_BETA_MCP_HEADER,

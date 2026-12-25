@@ -8,8 +8,13 @@ description = "Native Cohere provider for Siumai"
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/siumai-provider-cohere"
+readme = "README.md"
 keywords = ["llm", "ai", "cohere"]
 categories = ["api-bindings"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 siumai-core.workspace = true

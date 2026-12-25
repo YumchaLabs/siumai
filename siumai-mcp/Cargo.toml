@@ -12,6 +12,10 @@ readme = "README.md"
 keywords = ["llm", "ai", "mcp", "tools"]
 categories = ["api-bindings"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true

@@ -23,13 +23,21 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ModelFamily {
+    /// Text and multimodal chat/completion generation and streaming.
     Language,
+    /// Dense vector text embedding generation.
     Embedding,
+    /// Query-to-document relevance reranking.
     Rerank,
+    /// Text-to-image generation.
     Image,
+    /// Image editing and mask-based inpainting/outpainting.
     ImageEdit,
+    /// Buffered text-to-speech synthesis.
     Speech,
+    /// Buffered speech-to-text audio transcription.
     Transcription,
+    /// Asynchronous text- or image-to-video job generation.
     Video,
 }
 
@@ -64,6 +72,7 @@ impl PartialEq for ModelDescriptor {
 impl Eq for ModelDescriptor {}
 
 impl ModelDescriptor {
+    /// Create a descriptor with a fresh opaque instance ID and minimal provider scope.
     pub fn new(provider: ProviderId, model: ModelId, family: ModelFamily) -> Self {
         Self::from_scope(
             Arc::new(ProviderScope::new(provider)),
@@ -88,21 +97,25 @@ impl ModelDescriptor {
         }
     }
 
+    /// Attach a technical platform identifier (for example `"vertex"` or `"bedrock"`).
     pub fn with_platform(mut self, platform: crate::provider::PlatformId) -> Self {
         self.scope = Arc::new(self.scope.as_ref().clone().with_platform(platform));
         self
     }
 
+    /// Attach the wire protocol identifier used by this model handle.
     pub fn with_protocol(mut self, protocol: crate::provider::ProtocolId) -> Self {
         self.scope = Arc::new(self.scope.as_ref().clone().with_protocol(protocol));
         self
     }
 
+    /// Attach the provider API mode identifier (for example `"responses"` or `"messages"`).
     pub fn with_api_mode(mut self, api_mode: crate::provider::ApiModeId) -> Self {
         self.scope = Arc::new(self.scope.as_ref().clone().with_api_mode(api_mode));
         self
     }
 
+    /// Attach the replay domain isolating opaque provider state for this handle.
     pub fn with_replay_domain(mut self, replay_domain: ReplayDomain) -> Self {
         self.scope = Arc::new(
             self.scope
@@ -113,6 +126,7 @@ impl ModelDescriptor {
         self
     }
 
+    /// Return the canonical provider identifier.
     pub fn provider(&self) -> &ProviderId {
         self.scope.provider_id()
     }
@@ -122,32 +136,38 @@ impl ModelDescriptor {
         self.scope.as_ref()
     }
 
+    /// Return the open model identifier targeted by this handle.
     pub fn model(&self) -> &ModelId {
         &self.model
     }
 
+    /// Return the [`ModelFamily`] implemented by this handle.
     pub fn family(&self) -> ModelFamily {
         self.family
     }
 
+    /// Return the optional technical platform identifier as a string slice.
     pub fn platform(&self) -> Option<&str> {
         self.scope
             .platform()
             .map(crate::provider::PlatformId::as_str)
     }
 
+    /// Return the optional wire protocol identifier as a string slice.
     pub fn protocol(&self) -> Option<&str> {
         self.scope
             .protocol()
             .map(crate::provider::ProtocolId::as_str)
     }
 
+    /// Return the optional API mode identifier as a string slice.
     pub fn api_mode(&self) -> Option<&str> {
         self.scope
             .api_mode()
             .map(crate::provider::ApiModeId::as_str)
     }
 
+    /// Return the optional [`ReplayDomain`] isolating opaque provider state.
     pub fn replay_domain(&self) -> Option<&ReplayDomain> {
         self.scope.replay_domain()
     }
@@ -160,6 +180,7 @@ impl ModelDescriptor {
 
 /// Shared metadata contract for every stable family.
 pub trait Model: Send + Sync {
+    /// Borrow the immutable [`ModelDescriptor`] identifying this model handle.
     fn descriptor(&self) -> &ModelDescriptor;
 
     /// Canonical Registry route that selected this model, when applicable.
@@ -170,14 +191,17 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// Return the canonical provider identifier.
     fn provider_id(&self) -> &ProviderId {
         self.descriptor().provider()
     }
 
+    /// Return the open model identifier.
     fn model_id(&self) -> &ModelId {
         self.descriptor().model()
     }
 
+    /// Return the model family implemented by this handle.
     fn family(&self) -> ModelFamily {
         self.descriptor().family()
     }
@@ -362,8 +386,11 @@ where
 /// Lightweight identifiers returned with a provider operation.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponseMetadata {
+    /// Provider-assigned response identifier, if reported.
     pub response_id: Option<String>,
+    /// Provider-assigned HTTP request identifier for support correlation, if reported.
     pub request_id: Option<String>,
+    /// Upstream-reported resolved model identifier, if reported.
     pub model: Option<ModelId>,
 }
 
@@ -381,11 +408,14 @@ impl fmt::Debug for ResponseMetadata {
 /// Published limits for one embedding model and API mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddingLimits {
+    /// Maximum number of text inputs accepted in a single embedding request.
     pub max_inputs: Option<usize>,
+    /// Maximum input token budget per request, when published by the provider.
     pub max_input_tokens: Option<u64>,
 }
 
 impl EmbeddingLimits {
+    /// Validate `request` against published embedding batch limits before network submission.
     pub fn validate(&self, request: &EmbeddingRequest) -> Result<(), Error> {
         if let Some(maximum) = self.max_inputs
             && request.inputs.len() > maximum
@@ -408,6 +438,7 @@ pub struct EmbeddingRequest {
 }
 
 impl EmbeddingRequest {
+    /// Validate and create a batch embedding request from one or more non-blank strings.
     pub fn new<I, S>(inputs: I) -> Result<Self, Error>
     where
         I: IntoIterator<Item = S>,
@@ -428,10 +459,12 @@ impl EmbeddingRequest {
         })
     }
 
+    /// Create an embedding request for a single non-blank text input.
     pub fn single(input: impl Into<String>) -> Result<Self, Error> {
         Self::new([input])
     }
 
+    /// Request a specific non-zero output vector dimension when supported by the model.
     pub fn with_dimensions(mut self, dimensions: u32) -> Result<Self, Error> {
         self.dimensions = Some(
             NonZeroU32::new(dimensions)
@@ -440,14 +473,17 @@ impl EmbeddingRequest {
         Ok(self)
     }
 
+    /// Borrow the ordered text inputs to embed.
     pub fn inputs(&self) -> &[String] {
         &self.inputs
     }
 
+    /// Return the requested output vector dimension, if specified.
     pub fn dimensions(&self) -> Option<NonZeroU32> {
         self.dimensions
     }
 
+    /// Decompose this request into its input strings and optional requested dimensions.
     pub fn into_parts(self) -> (Vec<String>, Option<NonZeroU32>) {
         (self.inputs, self.dimensions)
     }
@@ -475,14 +511,20 @@ impl<'de> Deserialize<'de> for EmbeddingRequest {
     }
 }
 
+/// Canonical response returned by an [`EmbeddingModel`] call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddingResponse {
+    /// Dense embedding vectors in the exact order of [`EmbeddingRequest::inputs`].
     pub embeddings: Vec<Vec<f32>>,
+    /// Provider response metadata.
     #[serde(default)]
     pub metadata: ResponseMetadata,
+    /// Token usage reported by the provider.
     pub usage: Usage,
+    /// Non-fatal warnings emitted during encoding or execution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    /// Provider-specific response metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
@@ -559,8 +601,10 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
     Some((dot / denom).clamp(-1.0, 1.0) as f32)
 }
 
+/// Canonical text embedding model contract.
 #[async_trait]
 pub trait EmbeddingModel: Model {
+    /// Published input and token limits for this embedding model.
     fn limits(&self) -> EmbeddingLimits {
         EmbeddingLimits::default()
     }
@@ -591,6 +635,7 @@ where
     }
 }
 
+/// One candidate document submitted to a [`RerankModel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RerankCandidate {
     id: Option<String>,
@@ -598,6 +643,7 @@ pub struct RerankCandidate {
 }
 
 impl RerankCandidate {
+    /// Create a rerank candidate from non-blank document text.
     pub fn new(text: impl Into<String>) -> Result<Self, Error> {
         let text = text.into();
         if text.trim().is_empty() {
@@ -606,6 +652,7 @@ impl RerankCandidate {
         Ok(Self { id: None, text })
     }
 
+    /// Attach a unique caller-defined identifier preserved in [`RerankResult`].
     pub fn with_id(mut self, id: impl Into<String>) -> Result<Self, Error> {
         let id = id.into();
         if id.trim().is_empty() {
@@ -615,10 +662,12 @@ impl RerankCandidate {
         Ok(self)
     }
 
+    /// Return the optional caller-defined candidate identifier.
     pub fn id(&self) -> Option<&str> {
         self.id.as_deref()
     }
 
+    /// Borrow the candidate document text.
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -644,6 +693,7 @@ impl<'de> Deserialize<'de> for RerankCandidate {
     }
 }
 
+/// Portable document reranking request pairing a query with candidate documents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RerankRequest {
     query: String,
@@ -652,6 +702,7 @@ pub struct RerankRequest {
 }
 
 impl RerankRequest {
+    /// Validate and create a rerank request from a non-blank query and one or more candidates.
     pub fn new(query: impl Into<String>, candidates: Vec<RerankCandidate>) -> Result<Self, Error> {
         let query = query.into();
         if query.trim().is_empty() {
@@ -677,6 +728,7 @@ impl RerankRequest {
         })
     }
 
+    /// Limit the response to the top `top_n` highest-scoring candidates (`1..=candidates.len()`).
     pub fn with_top_n(mut self, top_n: usize) -> Result<Self, Error> {
         let top_n = NonZeroUsize::new(top_n)
             .ok_or_else(|| invalid_input("rerank top_n must be greater than zero"))?;
@@ -689,18 +741,22 @@ impl RerankRequest {
         Ok(self)
     }
 
+    /// Borrow the query string used to score candidates.
     pub fn query(&self) -> &str {
         &self.query
     }
 
+    /// Borrow the ordered slice of candidate documents.
     pub fn candidates(&self) -> &[RerankCandidate] {
         &self.candidates
     }
 
+    /// Return the optional maximum number of returned results.
     pub fn top_n(&self) -> Option<usize> {
         self.top_n.map(NonZeroUsize::get)
     }
 
+    /// Decompose this request into its query, candidates, and optional `top_n`.
     pub fn into_parts(self) -> (String, Vec<RerankCandidate>, Option<usize>) {
         (
             self.query,
@@ -731,12 +787,15 @@ impl<'de> Deserialize<'de> for RerankRequest {
     }
 }
 
+/// Published candidate-count limits for one [`RerankModel`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RerankLimits {
+    /// Maximum number of candidate documents accepted per rerank call.
     pub max_candidates: Option<usize>,
 }
 
 impl RerankLimits {
+    /// Validate `request` against published rerank limits before network submission.
     pub fn validate(&self, request: &RerankRequest) -> Result<(), Error> {
         if let Some(maximum) = self.max_candidates
             && request.candidates.len() > maximum
@@ -751,6 +810,7 @@ impl RerankLimits {
     }
 }
 
+/// One ranked candidate score returned by a [`RerankModel`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RerankResult {
     index: usize,
@@ -759,6 +819,7 @@ pub struct RerankResult {
 }
 
 impl RerankResult {
+    /// Validate and construct a single rerank result entry.
     pub fn new(index: usize, score: f64, candidate_id: Option<String>) -> Result<Self, Error> {
         if !score.is_finite() {
             return Err(Error::protocol_violation(
@@ -780,32 +841,42 @@ impl RerankResult {
         })
     }
 
+    /// Return the zero-based index of the candidate in [`RerankRequest::candidates`].
     pub fn index(&self) -> usize {
         self.index
     }
 
+    /// Return the finite relevance score assigned by the reranker.
     pub fn score(&self) -> f64 {
         self.score
     }
 
+    /// Return the optional caller-supplied candidate identifier matching [`RerankCandidate::id`].
     pub fn candidate_id(&self) -> Option<&str> {
         self.candidate_id.as_deref()
     }
 }
 
+/// Canonical response returned by a [`RerankModel`] call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RerankResponse {
+    /// Ranked candidate results ordered by descending relevance.
     pub results: Vec<RerankResult>,
+    /// Provider response metadata.
     #[serde(default)]
     pub metadata: ResponseMetadata,
+    /// Usage reported by the provider.
     pub usage: Usage,
+    /// Non-fatal warnings emitted during encoding or execution.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    /// Provider-specific response metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
 
 impl RerankResponse {
+    /// Validate result cardinality, candidate indices, finite scores, and candidate IDs against `request`.
     pub fn validate(&self, request: &RerankRequest) -> Result<(), Error> {
         let expected = request.top_n().unwrap_or(request.candidates.len());
         if self.results.len() < expected {
@@ -842,12 +913,15 @@ impl RerankResponse {
     }
 }
 
+/// Canonical document reranking model contract.
 #[async_trait]
 pub trait RerankModel: Model {
+    /// Published candidate limits for this rerank model.
     fn limits(&self) -> RerankLimits {
         RerankLimits::default()
     }
 
+    /// Score and rank candidate documents against the request query.
     async fn rerank(
         &self,
         request: RerankRequest,
@@ -873,6 +947,7 @@ where
     }
 }
 
+/// Non-zero pixel dimensions `(width, height)` for image generation or editing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageSize {
     width: NonZeroU32,
@@ -880,6 +955,7 @@ pub struct ImageSize {
 }
 
 impl ImageSize {
+    /// Validate and construct non-zero image dimensions in pixels.
     pub fn new(width: u32, height: u32) -> Result<Self, Error> {
         let width = NonZeroU32::new(width)
             .ok_or_else(|| invalid_input("image width must be greater than zero"))?;
@@ -888,15 +964,18 @@ impl ImageSize {
         Ok(Self { width, height })
     }
 
+    /// Return the image width in pixels.
     pub fn width(self) -> u32 {
         self.width.get()
     }
 
+    /// Return the image height in pixels.
     pub fn height(self) -> u32 {
         self.height.get()
     }
 }
 
+/// Portable text-to-image generation request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImageRequest {
     prompt: String,
@@ -910,6 +989,7 @@ pub struct ImageRequest {
 }
 
 impl ImageRequest {
+    /// Validate and create an image generation request for a single image.
     pub fn new(prompt: impl Into<String>) -> Result<Self, Error> {
         let prompt = prompt.into();
         if prompt.trim().is_empty() {
@@ -925,17 +1005,20 @@ impl ImageRequest {
         })
     }
 
+    /// Set the number of images to generate (must be greater than zero).
     pub fn with_count(mut self, count: u32) -> Result<Self, Error> {
         self.count = NonZeroU32::new(count)
             .ok_or_else(|| invalid_input("image count must be greater than zero"))?;
         Ok(self)
     }
 
+    /// Set explicit target pixel dimensions `(width, height)`.
     pub fn with_size(mut self, width: u32, height: u32) -> Result<Self, Error> {
         self.size = Some(ImageSize::new(width, height)?);
         Ok(self)
     }
 
+    /// Request an output image encoding format (for example `"png"`, `"jpeg"`, or `"webp"`).
     pub fn with_format(mut self, format: impl Into<String>) -> Result<Self, Error> {
         let format = format.into();
         if format.trim().is_empty() {
@@ -945,6 +1028,7 @@ impl ImageRequest {
         Ok(self)
     }
 
+    /// Request a target aspect ratio string (for example `"16:9"` or `"1:1"`).
     pub fn with_aspect_ratio(mut self, aspect_ratio: impl Into<String>) -> Result<Self, Error> {
         self.aspect_ratio = Some(non_empty_option(
             aspect_ratio,
@@ -953,31 +1037,38 @@ impl ImageRequest {
         Ok(self)
     }
 
+    /// Set a best-effort deterministic generation seed when supported by the provider.
     pub const fn with_seed(mut self, seed: u64) -> Self {
         self.seed = Some(seed);
         self
     }
 
+    /// Borrow the image generation prompt.
     pub fn prompt(&self) -> &str {
         &self.prompt
     }
 
+    /// Return the requested image count.
     pub fn count(&self) -> u32 {
         self.count.get()
     }
 
+    /// Return the requested pixel dimensions, if specified.
     pub fn size(&self) -> Option<ImageSize> {
         self.size
     }
 
+    /// Return the requested output format hint, if specified.
     pub fn format(&self) -> Option<&str> {
         self.format.as_deref()
     }
 
+    /// Return the requested aspect ratio hint, if specified.
     pub fn aspect_ratio(&self) -> Option<&str> {
         self.aspect_ratio.as_deref()
     }
 
+    /// Return the optional deterministic generation seed.
     pub const fn seed(&self) -> Option<u64> {
         self.seed
     }
@@ -1020,12 +1111,15 @@ impl<'de> Deserialize<'de> for ImageRequest {
     }
 }
 
+/// Published output-count limits for one [`ImageModel`] or [`ImageEditModel`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageLimits {
+    /// Maximum number of generated images allowed in a single call.
     pub max_outputs_per_call: Option<u32>,
 }
 
 impl ImageLimits {
+    /// Validate `request` against published image output limits before network submission.
     pub fn validate(&self, request: &ImageRequest) -> Result<(), Error> {
         if let Some(maximum) = self.max_outputs_per_call
             && request.count() > maximum
@@ -1040,26 +1134,37 @@ impl ImageLimits {
     }
 }
 
+/// One generated or edited image artifact returned by a provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageArtifact {
+    /// MIME media type of the image (for example `"image/png"`).
     pub media_type: String,
+    /// Inline image bytes or remote artifact URL.
     pub data: MediaData,
+    /// Optional revised prompt reported by providers that rewrite prompts automatically.
     pub revised_prompt: Option<String>,
 }
 
+/// Canonical response returned by [`ImageModel`] and [`ImageEditModel`] calls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageResponse {
+    /// Generated or edited image artifacts.
     pub images: Vec<ImageArtifact>,
+    /// Provider response metadata.
     #[serde(default)]
     pub metadata: ResponseMetadata,
+    /// Usage reported by the provider.
     pub usage: Usage,
+    /// Non-fatal warnings emitted during generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    /// Provider-specific response metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
 
 impl ImageResponse {
+    /// Validate returned artifact count, MIME types, and non-empty payloads against `request`.
     pub fn validate(&self, request: &ImageRequest) -> Result<(), Error> {
         let expected = usize::try_from(request.count()).unwrap_or(usize::MAX);
         if self.images.len() < expected {
@@ -1088,8 +1193,10 @@ impl ImageResponse {
     }
 }
 
+/// Canonical text-to-image generation model contract.
 #[async_trait]
 pub trait ImageModel: Model {
+    /// Published output limits for this image model.
     fn limits(&self) -> ImageLimits {
         ImageLimits::default()
     }
@@ -1120,6 +1227,7 @@ where
     }
 }
 
+/// Portable text-to-speech synthesis request.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SpeechRequest {
     text: String,
@@ -1132,6 +1240,7 @@ pub struct SpeechRequest {
 }
 
 impl SpeechRequest {
+    /// Validate and create a speech synthesis request for non-blank `text`.
     pub fn new(text: impl Into<String>) -> Result<Self, Error> {
         let text = text.into();
         if text.trim().is_empty() {
@@ -1147,16 +1256,19 @@ impl SpeechRequest {
         })
     }
 
+    /// Select a provider-specific voice name or identifier.
     pub fn with_voice(mut self, voice: impl Into<String>) -> Result<Self, Error> {
         self.voice = Some(non_empty_option(voice, "speech voice must not be empty")?);
         Ok(self)
     }
 
+    /// Request an output audio encoding format (for example `"mp3"`, `"wav"`, or `"opus"`).
     pub fn with_format(mut self, format: impl Into<String>) -> Result<Self, Error> {
         self.format = Some(non_empty_option(format, "speech format must not be empty")?);
         Ok(self)
     }
 
+    /// Hint the spoken language code (for example `"en"` or `"zh"`).
     pub fn with_language(mut self, language: impl Into<String>) -> Result<Self, Error> {
         self.language = Some(non_empty_option(
             language,
@@ -1165,6 +1277,7 @@ impl SpeechRequest {
         Ok(self)
     }
 
+    /// Set the playback speed multiplier (must be finite and greater than zero).
     pub fn with_speed(mut self, speed: f32) -> Result<Self, Error> {
         if !speed.is_finite() || speed <= 0.0 {
             return Err(invalid_input(
@@ -1175,6 +1288,7 @@ impl SpeechRequest {
         Ok(self)
     }
 
+    /// Supply style or delivery instructions for expressive TTS models.
     pub fn with_instructions(mut self, instructions: impl Into<String>) -> Result<Self, Error> {
         self.instructions = Some(non_empty_option(
             instructions,
@@ -1183,26 +1297,32 @@ impl SpeechRequest {
         Ok(self)
     }
 
+    /// Borrow the input text to synthesize.
     pub fn text(&self) -> &str {
         &self.text
     }
 
+    /// Return the requested voice identifier, if specified.
     pub fn voice(&self) -> Option<&str> {
         self.voice.as_deref()
     }
 
+    /// Return the requested output audio format, if specified.
     pub fn format(&self) -> Option<&str> {
         self.format.as_deref()
     }
 
+    /// Return the requested language hint, if specified.
     pub fn language(&self) -> Option<&str> {
         self.language.as_deref()
     }
 
+    /// Return the requested speaking speed multiplier, if specified.
     pub fn speed(&self) -> Option<f32> {
         self.speed
     }
 
+    /// Return the optional delivery instructions, if specified.
     pub fn instructions(&self) -> Option<&str> {
         self.instructions.as_deref()
     }
@@ -1255,13 +1375,17 @@ impl<'de> Deserialize<'de> for SpeechRequest {
     }
 }
 
+/// Published text-length limits for one [`SpeechModel`] or [`StreamingSpeechModel`](crate::StreamingSpeechModel).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeechLimits {
+    /// Maximum UTF-8 byte length of input text.
     pub max_text_bytes: Option<usize>,
+    /// Maximum Unicode scalar value count of input text.
     pub max_text_chars: Option<usize>,
 }
 
 impl SpeechLimits {
+    /// Validate `request` against published speech text limits before network submission.
     pub fn validate(&self, request: &SpeechRequest) -> Result<(), Error> {
         if let Some(maximum) = self.max_text_bytes
             && request.text.len() > maximum
@@ -1286,22 +1410,32 @@ impl SpeechLimits {
     }
 }
 
+/// Canonical buffered audio response returned by a [`SpeechModel`] call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeechResponse {
+    /// MIME media type of the synthesized audio (for example `"audio/mpeg"`).
     pub media_type: String,
+    /// Encoded or raw PCM audio bytes.
     pub audio: Bytes,
+    /// Synthesized audio duration in seconds, if reported.
     pub duration_seconds: Option<f64>,
+    /// Audio sample rate in Hertz, if reported.
     pub sample_rate_hz: Option<u32>,
+    /// Provider response metadata.
     #[serde(default)]
     pub metadata: ResponseMetadata,
+    /// Usage reported by the provider.
     pub usage: Usage,
+    /// Non-fatal warnings emitted during synthesis.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    /// Provider-specific response metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
 
 impl SpeechResponse {
+    /// Validate non-empty audio bytes, MIME media type, and optional duration/sample-rate metadata.
     pub fn validate(&self) -> Result<(), Error> {
         if !valid_media_type(&self.media_type) || self.audio.is_empty() {
             return Err(Error::protocol_violation(
@@ -1321,12 +1455,15 @@ impl SpeechResponse {
     }
 }
 
+/// Canonical buffered text-to-speech synthesis model contract.
 #[async_trait]
 pub trait SpeechModel: Model {
+    /// Published input text limits for this speech model.
     fn limits(&self) -> SpeechLimits {
         SpeechLimits::default()
     }
 
+    /// Synthesize buffered audio for `request`.
     async fn synthesize(
         &self,
         request: SpeechRequest,
@@ -1352,6 +1489,7 @@ where
     }
 }
 
+/// Portable buffered speech-to-text transcription request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TranscriptionRequest {
     audio: Bytes,
@@ -1361,6 +1499,7 @@ pub struct TranscriptionRequest {
 }
 
 impl TranscriptionRequest {
+    /// Validate and construct a transcription request from non-empty audio bytes and a MIME type.
     pub fn new(audio: impl Into<Bytes>, media_type: impl Into<String>) -> Result<Self, Error> {
         let audio = audio.into();
         let media_type = media_type.into();
@@ -1380,6 +1519,7 @@ impl TranscriptionRequest {
         })
     }
 
+    /// Hint the spoken language code (for example `"en"` or `"fr"`).
     pub fn with_language(mut self, language: impl Into<String>) -> Result<Self, Error> {
         self.language = Some(non_empty_option(
             language,
@@ -1388,6 +1528,7 @@ impl TranscriptionRequest {
         Ok(self)
     }
 
+    /// Supply an optional domain context or vocabulary prompt.
     pub fn with_prompt(mut self, prompt: impl Into<String>) -> Result<Self, Error> {
         self.prompt = Some(non_empty_option(
             prompt,
@@ -1396,18 +1537,22 @@ impl TranscriptionRequest {
         Ok(self)
     }
 
+    /// Borrow the raw audio bytes to transcribe.
     pub fn audio(&self) -> &Bytes {
         &self.audio
     }
 
+    /// Return the MIME media type describing [`Self::audio`].
     pub fn media_type(&self) -> &str {
         &self.media_type
     }
 
+    /// Return the optional spoken language hint.
     pub fn language(&self) -> Option<&str> {
         self.language.as_deref()
     }
 
+    /// Return the optional context prompt.
     pub fn prompt(&self) -> Option<&str> {
         self.prompt.as_deref()
     }
@@ -1443,13 +1588,17 @@ impl<'de> Deserialize<'de> for TranscriptionRequest {
     }
 }
 
+/// Published payload size and duration limits for one [`TranscriptionModel`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptionLimits {
+    /// Maximum audio payload size in bytes accepted per request.
     pub max_audio_bytes: Option<usize>,
+    /// Maximum audio duration in seconds accepted per request, if published.
     pub max_duration_seconds: Option<f64>,
 }
 
 impl TranscriptionLimits {
+    /// Validate `request` against published audio byte limits before network submission.
     pub fn validate(&self, request: &TranscriptionRequest) -> Result<(), Error> {
         if let Some(maximum) = self.max_audio_bytes
             && request.audio.len() > maximum
@@ -1464,15 +1613,21 @@ impl TranscriptionLimits {
     }
 }
 
+/// One timestamped segment within a [`TranscriptionResponse`] or [`TranscriptionStreamCompletion`](crate::TranscriptionStreamCompletion).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptSegment {
+    /// Inclusive segment start time in seconds.
     pub start_seconds: f64,
+    /// Exclusive or inclusive segment end time in seconds (`>= start_seconds`).
     pub end_seconds: f64,
+    /// Transcribed UTF-8 text for this interval.
     pub text: String,
+    /// Optional confidence score in `[0.0, 1.0]`.
     pub confidence: Option<f64>,
 }
 
 impl TranscriptSegment {
+    /// Validate finite non-negative timestamps (`end >= start`) and optional confidence bounds.
     pub fn validate(&self) -> Result<(), Error> {
         if !self.start_seconds.is_finite()
             || !self.end_seconds.is_finite()
@@ -1490,23 +1645,34 @@ impl TranscriptSegment {
     }
 }
 
+/// Canonical response returned by a buffered [`TranscriptionModel`] call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptionResponse {
+    /// Complete transcribed text.
     pub text: String,
+    /// Detected or configured spoken language, if reported.
     pub language: Option<String>,
+    /// Optional overall confidence score in `[0.0, 1.0]`.
     pub confidence: Option<f64>,
+    /// Total transcribed audio duration in seconds, if reported.
     pub duration_seconds: Option<f64>,
+    /// Optional timestamped transcript segments.
     pub segments: Vec<TranscriptSegment>,
+    /// Provider response metadata.
     #[serde(default)]
     pub metadata: ResponseMetadata,
+    /// Usage reported by the provider.
     pub usage: Usage,
+    /// Non-fatal warnings emitted during transcription.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    /// Provider-specific response metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
 
 impl TranscriptionResponse {
+    /// Validate optional confidence, duration, and every [`TranscriptSegment`].
     pub fn validate(&self) -> Result<(), Error> {
         if self
             .confidence
@@ -1525,12 +1691,15 @@ impl TranscriptionResponse {
     }
 }
 
+/// Canonical buffered speech-to-text transcription model contract.
 #[async_trait]
 pub trait TranscriptionModel: Model {
+    /// Published audio payload limits for this transcription model.
     fn limits(&self) -> TranscriptionLimits {
         TranscriptionLimits::default()
     }
 
+    /// Transcribe buffered audio in `request` into text and optional timed segments.
     async fn transcribe(
         &self,
         request: TranscriptionRequest,
@@ -1582,12 +1751,16 @@ pub enum MaskSemantics {
 /// One input image supplied to an [`ImageEditRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImageEditInput {
+    /// MIME media type of the input image (for example `"image/png"`).
     pub media_type: String,
+    /// Inline image bytes or remote URL.
     pub data: MediaData,
+    /// Optional filename hint forwarded in multipart uploads.
     pub filename: Option<String>,
 }
 
 impl ImageEditInput {
+    /// Validate and construct an image edit input from inline bytes.
     pub fn from_bytes(
         media_type: impl Into<String>,
         bytes: impl Into<Bytes>,
@@ -1607,6 +1780,7 @@ impl ImageEditInput {
         })
     }
 
+    /// Validate and construct an image edit input referencing a remote URL.
     pub fn from_url(media_type: impl Into<String>, url: impl Into<String>) -> Result<Self, Error> {
         let media_type = media_type.into();
         let url = url.into();
@@ -1623,6 +1797,7 @@ impl ImageEditInput {
         })
     }
 
+    /// Attach an optional non-blank upload filename hint.
     pub fn with_filename(mut self, filename: impl Into<String>) -> Result<Self, Error> {
         self.filename = Some(non_empty_option(
             filename,
@@ -1662,11 +1837,14 @@ impl<'de> Deserialize<'de> for ImageEditInput {
 /// Explicit edit mask attached to an [`ImageEditRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageEditMask {
+    /// Mask image bytes or URL.
     pub input: ImageEditInput,
+    /// Explicit pixel convention identifying the editable region.
     pub semantics: MaskSemantics,
 }
 
 impl ImageEditMask {
+    /// Construct an [`ImageEditMask`] pairing an image with its [`MaskSemantics`].
     pub fn new(input: ImageEditInput, semantics: MaskSemantics) -> Self {
         Self { input, semantics }
     }
@@ -1684,6 +1862,7 @@ pub struct ImageEditRequest {
 }
 
 impl ImageEditRequest {
+    /// Validate and create an image edit request from a non-blank prompt and source images.
     pub fn new(prompt: impl Into<String>, images: Vec<ImageEditInput>) -> Result<Self, Error> {
         let prompt = prompt.into();
         if prompt.trim().is_empty() {
@@ -1704,47 +1883,57 @@ impl ImageEditRequest {
         })
     }
 
+    /// Attach an [`ImageEditMask`] defining which pixels may be edited.
     pub fn with_mask(mut self, mask: ImageEditMask) -> Self {
         self.mask = Some(mask);
         self
     }
 
+    /// Set the number of edited output images to generate (must be greater than zero).
     pub fn with_count(mut self, count: u32) -> Result<Self, Error> {
         self.count = NonZeroU32::new(count)
             .ok_or_else(|| invalid_input("image count must be greater than zero"))?;
         Ok(self)
     }
 
+    /// Set explicit output pixel dimensions `(width, height)`.
     pub fn with_size(mut self, width: u32, height: u32) -> Result<Self, Error> {
         self.size = Some(ImageSize::new(width, height)?);
         Ok(self)
     }
 
+    /// Request an output image encoding format (for example `"png"` or `"webp"`).
     pub fn with_format(mut self, format: impl Into<String>) -> Result<Self, Error> {
         self.format = Some(non_empty_option(format, "image format must not be empty")?);
         Ok(self)
     }
 
+    /// Borrow the editing instruction prompt.
     pub fn prompt(&self) -> &str {
         &self.prompt
     }
 
+    /// Borrow the input images to edit.
     pub fn images(&self) -> &[ImageEditInput] {
         &self.images
     }
 
+    /// Borrow the optional edit mask.
     pub fn mask(&self) -> Option<&ImageEditMask> {
         self.mask.as_ref()
     }
 
+    /// Return the requested output image count.
     pub fn count(&self) -> u32 {
         self.count.get()
     }
 
+    /// Return the requested pixel dimensions, if specified.
     pub fn size(&self) -> Option<ImageSize> {
         self.size
     }
 
+    /// Return the requested output format hint, if specified.
     pub fn format(&self) -> Option<&str> {
         self.format.as_deref()
     }
@@ -1785,6 +1974,7 @@ impl<'de> Deserialize<'de> for ImageEditRequest {
 /// Separate model family trait for image editing and inpainting.
 #[async_trait]
 pub trait ImageEditModel: Model {
+    /// Published output limits for this image editing model.
     fn limits(&self) -> ImageLimits {
         ImageLimits::default()
     }
@@ -1795,6 +1985,7 @@ pub trait ImageEditModel: Model {
         None
     }
 
+    /// Edit one or more source images according to `request`.
     async fn edit_image(
         &self,
         request: ImageEditRequest,
@@ -1840,6 +2031,7 @@ impl<'de> Deserialize<'de> for VideoJobId {
 }
 
 impl VideoJobId {
+    /// Validate and wrap a non-blank provider-assigned video job identifier.
     pub fn new(value: impl Into<String>) -> Result<Self, Error> {
         let value = value.into();
         if value.trim().is_empty() {
@@ -1848,6 +2040,7 @@ impl VideoJobId {
         Ok(Self(value))
     }
 
+    /// Borrow the underlying video job identifier string.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -1863,14 +2056,20 @@ impl fmt::Display for VideoJobId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum VideoJobState {
+    /// Job has been accepted and is waiting to start.
     Queued,
+    /// Job is actively generating video frames.
     Running,
+    /// Job completed successfully and artifacts are ready.
     Succeeded,
+    /// Job terminated with a provider-side failure.
     Failed,
+    /// Job was cancelled before completion.
     Cancelled,
 }
 
 impl VideoJobState {
+    /// Return `true` when the job is in a terminal state (`Succeeded`, `Failed`, or `Cancelled`).
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
@@ -1879,24 +2078,36 @@ impl VideoJobState {
 /// One generated video artifact returned once a job succeeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoArtifact {
+    /// MIME media type of the video (for example `"video/mp4"`).
     pub media_type: String,
+    /// Inline video bytes or remote download URL.
     pub data: MediaData,
+    /// Video clip duration in seconds, if reported.
     pub duration_seconds: Option<u32>,
 }
 
 /// Status snapshot of an asynchronous video generation job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoJobStatus {
+    /// Provider-assigned video job identifier.
     pub id: VideoJobId,
+    /// Current canonical lifecycle state.
     pub state: VideoJobState,
+    /// Optional completion percentage (`0..=100`).
     pub progress_percent: Option<u8>,
+    /// Generated video artifacts once [`VideoJobState::Succeeded`] is reached.
     pub videos: Vec<VideoArtifact>,
+    /// Optional sanitized failure explanation when [`VideoJobState::Failed`].
     pub failure_message: Option<String>,
+    /// Provider response metadata.
     #[serde(default)]
     pub metadata: ResponseMetadata,
+    /// Reported usage counts.
     pub usage: Usage,
+    /// Non-fatal warnings emitted by the provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    /// Provider-specific status metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
@@ -1917,6 +2128,7 @@ pub struct VideoRequest {
 }
 
 impl VideoRequest {
+    /// Validate and construct a video generation request from a non-blank text prompt.
     pub fn new(prompt: impl Into<String>) -> Result<Self, Error> {
         let prompt = prompt.into();
         if prompt.trim().is_empty() {
@@ -1933,6 +2145,7 @@ impl VideoRequest {
         })
     }
 
+    /// Request a target aspect ratio string (for example `"16:9"` or `"9:16"`).
     pub fn with_aspect_ratio(mut self, aspect_ratio: impl Into<String>) -> Result<Self, Error> {
         self.aspect_ratio = Some(non_empty_option(
             aspect_ratio,
@@ -1941,6 +2154,7 @@ impl VideoRequest {
         Ok(self)
     }
 
+    /// Request a clip duration in seconds (must be greater than zero).
     pub fn with_duration_seconds(mut self, seconds: u32) -> Result<Self, Error> {
         if seconds == 0 {
             return Err(invalid_input("video duration must be greater than zero"));
@@ -1949,11 +2163,13 @@ impl VideoRequest {
         Ok(self)
     }
 
+    /// Attach a starting or reference image for image-to-video generation.
     pub fn with_reference_image(mut self, image: ImageEditInput) -> Self {
         self.reference_image = Some(image);
         self
     }
 
+    /// Request an output resolution label (for example `"720p"` or `"1080p"`).
     pub fn with_resolution(mut self, resolution: impl Into<String>) -> Result<Self, Error> {
         self.resolution = Some(non_empty_option(
             resolution,
@@ -1962,11 +2178,13 @@ impl VideoRequest {
         Ok(self)
     }
 
+    /// Set a best-effort deterministic generation seed when supported by the provider.
     pub const fn with_seed(mut self, seed: u64) -> Self {
         self.seed = Some(seed);
         self
     }
 
+    /// Request a target frame rate in frames per second (must be greater than zero).
     pub fn with_fps(mut self, fps: u32) -> Result<Self, Error> {
         if fps == 0 {
             return Err(invalid_input("video fps must be greater than zero"));
@@ -1975,30 +2193,37 @@ impl VideoRequest {
         Ok(self)
     }
 
+    /// Borrow the video generation prompt.
     pub fn prompt(&self) -> &str {
         &self.prompt
     }
 
+    /// Return the requested aspect ratio hint, if specified.
     pub fn aspect_ratio(&self) -> Option<&str> {
         self.aspect_ratio.as_deref()
     }
 
+    /// Return the requested clip duration in seconds, if specified.
     pub fn duration_seconds(&self) -> Option<u32> {
         self.duration_seconds
     }
 
+    /// Borrow the optional starting/reference image.
     pub fn reference_image(&self) -> Option<&ImageEditInput> {
         self.reference_image.as_ref()
     }
 
+    /// Return the requested output resolution label, if specified.
     pub fn resolution(&self) -> Option<&str> {
         self.resolution.as_deref()
     }
 
+    /// Return the optional deterministic generation seed.
     pub const fn seed(&self) -> Option<u64> {
         self.seed
     }
 
+    /// Return the requested frame rate in frames per second, if specified.
     pub const fn fps(&self) -> Option<u32> {
         self.fps
     }
@@ -2054,8 +2279,11 @@ impl<'de> Deserialize<'de> for VideoRequest {
 /// Bounded local polling configuration for asynchronous video jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoPollOptions {
+    /// Delay between consecutive status poll requests.
     pub poll_interval: Duration,
+    /// Maximum total wall-clock wait duration before timing out.
     pub max_wait: Duration,
+    /// Maximum number of status poll attempts before timing out.
     pub max_polls: u32,
 }
 
@@ -2075,12 +2303,14 @@ impl Default for VideoPollOptions {
 /// on provider-native job resources rather than this shared trait.
 #[async_trait]
 pub trait VideoModel: Model {
+    /// Submit a new asynchronous video generation job and return its initial status.
     async fn submit_video(
         &self,
         request: VideoRequest,
         options: CallOptions,
     ) -> Result<VideoJobStatus, Error>;
 
+    /// Poll the current status (and artifacts once succeeded) of an existing video job.
     async fn video_status(
         &self,
         job_id: &VideoJobId,

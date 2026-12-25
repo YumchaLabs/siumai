@@ -1,9 +1,30 @@
-//! Reusable provider execution for Siumai.
+//! Reusable provider execution primitives and protocol engines for Siumai.
 //!
-//! HTTP diagnostics, SSE framing, and bounded job polling are available with the empty default
-//! feature set. Enable `openai-compatible` for Chat Completions and Responses execution or
-//! `anthropic-compatible` for Messages execution. Enable `support` to build provider evidence
-//! and model profiles with dated verification.
+//! `siumai-compat-core` provides the shared infrastructure consumed by both branded provider crates
+//! and compatibility presets, without owning any commercial vendor identity or native resource API.
+//!
+//! # Always-Available Primitives
+//!
+//! With the empty default feature set, this crate exposes:
+//!
+//! - [`auth`] — static secret-header [`siumai_transport::AuthApplier`] helpers.
+//! - [`configured`] — shared provider construction and [`siumai_core::ProviderRegistration`]
+//!   wiring.
+//! - [`mod@env`] — secret-safe environment variable readers that never echo raw values in errors.
+//! - [`http`] — bounded HTTP error capture, request-ID extraction, and sanitized diagnostics.
+//! - [`media`] — shared multipart/JSON request and response helpers for audio, image, and file APIs.
+//! - [`polling`] — deadline-aware bounded polling loops for asynchronous media jobs.
+//! - [`sse`] — [`sse::SseFrames`] framing over bounded transport byte streams with strict EOF
+//!   validation.
+//!
+//! # Feature-Gated Engines & Evidence
+//!
+//! - `openai-compatible` — enables the `openai_compatible` execution engine covering Chat
+//!   Completions, Responses, Embeddings, and Images with pluggable wire dialects.
+//! - `anthropic-compatible` — enables the `anthropic_compatible` execution engine for Anthropic
+//!   Messages-compatible endpoints and request projections.
+//! - `support` — enables the `support` module for constructing dated provider evidence and model
+//!   profiles.
 #![deny(unsafe_code)]
 
 pub mod auth;

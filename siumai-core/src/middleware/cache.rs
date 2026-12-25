@@ -34,7 +34,9 @@ static PROCESS_CACHE_SCOPE: LazyLock<[u64; 2]> = LazyLock::new(|| {
 /// Storage for replayable language responses. Middleware supplies namespaced
 /// digest keys. Responses may contain private application data.
 pub trait ResponseCache: Send + Sync {
+    /// Look up a cached language response by its digest key.
     fn get(&self, key: &str) -> Option<LanguageResponse>;
+    /// Store a language response under the given digest key.
     fn insert(&self, key: String, response: LanguageResponse);
 
     /// Maximum key bytes plus encoded response bytes accepted from middleware.
@@ -103,14 +105,17 @@ impl InMemoryResponseCache {
         self
     }
 
+    /// Return the number of cached responses currently retained.
     pub fn len(&self) -> usize {
         self.entries().responses.len()
     }
 
+    /// Return `true` when the cache contains no entries.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Remove all cached entries and reset retained byte accounting.
     pub fn clear(&self) {
         *self.entries() = Entries::default();
     }
@@ -234,6 +239,7 @@ pub struct CacheMiddleware {
 }
 
 impl CacheMiddleware {
+    /// Create a cache middleware backed by the given [`ResponseCache`] implementation.
     pub fn new(cache: Arc<dyn ResponseCache>) -> Self {
         Self {
             cache,
@@ -244,6 +250,7 @@ impl CacheMiddleware {
         }
     }
 
+    /// Create a cache middleware backed by a new [`InMemoryResponseCache`] with `max_entries`.
     pub fn in_memory(max_entries: usize) -> Self {
         Self::new(Arc::new(InMemoryResponseCache::new(max_entries)))
     }

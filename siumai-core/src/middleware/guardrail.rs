@@ -18,8 +18,13 @@ const MAX_STREAM_TEXT_BYTES: usize = 64 * 1024;
 /// policy. Model calls return a fixed diagnostic identifying the policy stage.
 #[derive(Clone, PartialEq, Eq)]
 pub enum GuardrailDecision {
+    /// Permit the request or output to proceed.
     Allow,
-    Reject { reason: String },
+    /// Block the request or output with an internal host-side reason.
+    Reject {
+        /// Host-private explanation (never leaked into default diagnostics).
+        reason: String,
+    },
 }
 
 impl fmt::Debug for GuardrailDecision {
@@ -49,6 +54,7 @@ pub struct GuardrailMiddleware {
 }
 
 impl GuardrailMiddleware {
+    /// Start building a [`GuardrailMiddleware`] with request and/or output hooks.
     pub fn builder() -> GuardrailMiddlewareBuilder {
         GuardrailMiddlewareBuilder::default()
     }
@@ -86,6 +92,7 @@ impl fmt::Debug for GuardrailMiddleware {
 pub struct GuardrailMiddlewareBuilder(GuardrailMiddleware);
 
 impl GuardrailMiddlewareBuilder {
+    /// Inspect each outgoing [`LanguageRequest`] before calling the model.
     pub fn before_request(
         mut self,
         hook: impl Fn(&LanguageRequest, &ModelDescriptor) -> GuardrailDecision + Send + Sync + 'static,
@@ -115,6 +122,7 @@ impl GuardrailMiddlewareBuilder {
         self
     }
 
+    /// Finalize the configured [`GuardrailMiddleware`].
     pub fn build(self) -> GuardrailMiddleware {
         self.0
     }

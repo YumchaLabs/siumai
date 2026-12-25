@@ -10,13 +10,19 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use thiserror::Error;
+/// Canonical participant role for a conversation [`Message`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum MessageRole {
+    /// High-level system instruction governing assistant behavior.
     System,
+    /// Developer instruction distinct from end-user input on supporting APIs.
     Developer,
+    /// Input authored by the end user.
     User,
+    /// Output or tool calls produced by the model.
     Assistant,
+    /// Result returned from executing one or more tool calls.
     Tool,
 }
 
@@ -24,7 +30,9 @@ pub enum MessageRole {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum MediaData {
+    /// Raw inline media bytes.
     Bytes(Bytes),
+    /// Remote or data URL referencing media content (redacted in `Debug`).
     Url(String),
 }
 
@@ -40,10 +48,14 @@ impl fmt::Debug for MediaData {
     }
 }
 
+/// Multimodal attachment carrying a MIME type, [`MediaData`], and optional filename.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaPart {
+    /// IANA MIME media type (for example `"image/png"`, `"audio/wav"`, or `"application/pdf"`).
     pub media_type: String,
+    /// Inline bytes or remote URL payload.
     pub data: MediaData,
+    /// Optional display filename hint.
     pub name: Option<String>,
 }
 
@@ -76,11 +88,17 @@ impl MediaPart {
 /// A source cited by generated content. Debug output redacts source data.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Citation {
+    /// Provider-supplied or local identifier for the cited source.
     pub source_id: String,
+    /// Optional human-readable title of the cited source.
     pub title: Option<String>,
+    /// Optional URL of the cited source (redacted in `Debug`).
     pub url: Option<String>,
+    /// Optional inclusive start offset in the generated text.
     pub start: Option<u64>,
+    /// Optional exclusive end offset in the generated text.
     pub end: Option<u64>,
+    /// Additional provider-specific citation metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
@@ -106,16 +124,34 @@ impl fmt::Debug for Citation {
     }
 }
 
+/// One canonical unit of content inside a [`Message`] or [`LanguageResponse`](super::LanguageResponse).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ContentPart {
-    Text { text: String },
-    Reasoning { text: String },
+    /// Plain UTF-8 text.
+    Text {
+        /// Text content.
+        text: String,
+    },
+    /// Model-emitted reasoning or thinking text.
+    Reasoning {
+        /// Reasoning text content.
+        text: String,
+    },
+    /// Multimodal attachment (image, audio, PDF, or file).
     Media(MediaPart),
+    /// Source citation emitted by the model.
     Citation(Citation),
-    Refusal { reason: Option<String> },
+    /// Model safety or policy refusal.
+    Refusal {
+        /// Optional provider-supplied refusal explanation.
+        reason: Option<String>,
+    },
+    /// Executable tool invocation emitted by the assistant.
     ToolCall(ToolCall),
+    /// Tool execution output sent back to the model.
     ToolResult(ToolResult),
+    /// Replay-scoped opaque provider item preserved across turns.
     ProviderOpaque(OpaqueProviderItem),
 }
 
@@ -161,6 +197,7 @@ impl ContentPart {
     }
 }
 
+/// One role-attributed conversation message with content parts and optional provider annotations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     role: MessageRole,
@@ -186,6 +223,7 @@ pub struct MessagePart {
 }
 
 impl MessagePart {
+    /// Wrap a [`ContentPart`] without provider annotations.
     pub fn new(content: ContentPart) -> Self {
         Self::from_parts(content, ContentAnnotations::default())
     }
@@ -198,6 +236,7 @@ impl MessagePart {
         }
     }
 
+    /// Construct a plain text [`MessagePart`].
     pub fn text(text: impl Into<String>) -> Self {
         Self::new(ContentPart::Text { text: text.into() })
     }
@@ -237,18 +276,22 @@ impl MessagePart {
         Self::new(ContentPart::pdf_url(url))
     }
 
+    /// Borrow the underlying [`ContentPart`].
     pub fn content(&self) -> &ContentPart {
         &self.content
     }
 
+    /// Mutably borrow the underlying [`ContentPart`].
     pub fn content_mut(&mut self) -> &mut ContentPart {
         &mut self.content
     }
 
+    /// Borrow content-scoped durable provider annotations attached to this part.
     pub fn annotations(&self) -> &ContentAnnotations {
         &self.provider_annotations
     }
 
+    /// Attach a typed content-scoped provider annotation (for example a prompt-cache breakpoint).
     pub fn with_provider_annotation<T>(
         mut self,
         annotation: &T,
@@ -260,6 +303,7 @@ impl MessagePart {
         Ok(self)
     }
 
+    /// Decompose this message part into its content and annotations.
     pub fn into_parts(self) -> (ContentPart, ContentAnnotations) {
         (self.content, self.provider_annotations)
     }
@@ -272,6 +316,7 @@ impl From<ContentPart> for MessagePart {
 }
 
 impl Message {
+    /// Construct a message with the given [`MessageRole`] and content parts.
     pub fn new<I, Part>(role: MessageRole, content: I) -> Self
     where
         I: IntoIterator<Item = Part>,
@@ -297,6 +342,7 @@ impl Message {
         }
     }
 
+    /// Construct a single-part plain text message with the given [`MessageRole`].
     pub fn text(role: MessageRole, text: impl Into<String>) -> Self {
         Self::new(role, [MessagePart::text(text)])
     }
@@ -379,22 +425,27 @@ impl Message {
         Ok(())
     }
 
+    /// Return the role of this message.
     pub fn role(&self) -> MessageRole {
         self.role
     }
 
+    /// Borrow the ordered slice of content parts in this message.
     pub fn content(&self) -> &[MessagePart] {
         &self.content
     }
 
+    /// Mutably borrow the content parts vector in this message.
     pub fn content_mut(&mut self) -> &mut Vec<MessagePart> {
         &mut self.content
     }
 
+    /// Borrow message-scoped durable provider annotations attached to this message.
     pub fn annotations(&self) -> &MessageAnnotations {
         &self.provider_annotations
     }
 
+    /// Attach a typed message-scoped provider annotation.
     pub fn with_provider_annotation<T>(
         mut self,
         annotation: &T,
@@ -406,6 +457,7 @@ impl Message {
         Ok(self)
     }
 
+    /// Decompose this message into its role, content parts, and provider annotations.
     pub fn into_parts(self) -> (MessageRole, Vec<MessagePart>, MessageAnnotations) {
         (self.role, self.content, self.provider_annotations)
     }
@@ -415,10 +467,14 @@ impl Message {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum MessageValidationError {
+    /// A content part variant is disallowed for the message's role.
     #[error("{content_kind} content at index {content_index} is not allowed for role {role:?}")]
     ContentNotAllowed {
+        /// Message role that rejected the content.
         role: MessageRole,
+        /// Zero-based index of the disallowed content part.
         content_index: usize,
+        /// Human-readable label of the rejected content kind.
         content_kind: &'static str,
     },
 }
@@ -427,8 +483,11 @@ pub enum MessageValidationError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum AssistantHistoryOmissionKind {
+    /// A [`ContentPart::Citation`] part was omitted.
     Citation,
+    /// A [`ContentPart::Refusal`] part was omitted.
     Refusal,
+    /// A [`ContentPart::ToolResult`] part was omitted.
     ToolResult,
 }
 
@@ -440,10 +499,12 @@ pub struct AssistantHistoryOmission {
 }
 
 impl AssistantHistoryOmission {
+    /// Zero-based index of the omitted part in the original response content.
     pub const fn content_index(self) -> usize {
         self.content_index
     }
 
+    /// Category of the response-only part that was omitted.
     pub const fn kind(self) -> AssistantHistoryOmissionKind {
         self.kind
     }
@@ -457,18 +518,22 @@ pub struct AssistantHistoryProjection {
 }
 
 impl AssistantHistoryProjection {
+    /// Borrow the projected assistant [`Message`], or `None` if all parts were omitted.
     pub fn message(&self) -> Option<&Message> {
         self.message.as_ref()
     }
 
+    /// Borrow the list of response-only parts omitted during projection.
     pub fn omissions(&self) -> &[AssistantHistoryOmission] {
         &self.omissions
     }
 
+    /// Consume the projection into its optional message and omission diagnostics.
     pub fn into_parts(self) -> (Option<Message>, Vec<AssistantHistoryOmission>) {
         (self.message, self.omissions)
     }
 
+    /// Consume the projection and return only the projected assistant [`Message`].
     pub fn into_message(self) -> Option<Message> {
         self.message
     }

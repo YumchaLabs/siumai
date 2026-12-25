@@ -19,13 +19,21 @@ use super::{LanguageModelMiddleware, NextGenerate, NextStream};
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct TelemetryEvent {
+    /// Descriptor of the target model.
     pub descriptor: ModelDescriptor,
+    /// Whether the call used streaming (`true`) or buffered generation (`false`).
     pub is_stream: bool,
+    /// Total wall-clock elapsed time for the call.
     pub elapsed: Duration,
+    /// Latency to the first non-empty stream delta, if observed.
     pub time_to_first_token: Option<Duration>,
+    /// Final or partial usage recorded for the call, if available.
     pub usage: Option<Usage>,
+    /// Terminal completion or incompleteness outcome, if the call completed.
     pub termination: Option<LanguageTermination>,
+    /// Failure classification if the call ended in an error or cancellation.
     pub error_kind: Option<ErrorKind>,
+    /// `true` when the call terminated due to cancellation.
     pub cancelled: bool,
 }
 
@@ -58,6 +66,7 @@ pub struct TelemetryMiddleware {
 }
 
 impl TelemetryMiddleware {
+    /// Create a telemetry middleware that invokes `callback` once per finished call.
     pub fn new(callback: impl Fn(TelemetryEvent) + Send + Sync + 'static) -> Self {
         Self {
             callback: Arc::new(callback),
@@ -132,6 +141,7 @@ pub struct TracingMiddleware {
 }
 
 impl TracingMiddleware {
+    /// Create a tracing middleware with default sanitized GenAI span attributes.
     pub const fn new() -> Self {
         Self {
             record_upstream_response_model: false,

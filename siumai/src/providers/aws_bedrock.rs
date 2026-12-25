@@ -42,10 +42,12 @@ pub use siumai_provider_bedrock::{
     BedrockThinkingDisplay, BedrockToolResultContent,
 };
 
+/// Known Amazon Bedrock model identifier constants.
 pub mod models {
     pub use siumai_provider_bedrock::models::*;
 }
 
+/// Typed Amazon Bedrock options for Converse, embeddings, images, and reranking.
 pub mod options {
     pub use siumai_provider_bedrock::{
         BedrockConverseOptions, BedrockEmbeddingDialect, BedrockEmbeddingInputType,

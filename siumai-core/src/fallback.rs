@@ -23,12 +23,15 @@ pub const MAX_FALLBACK_CANDIDATES: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FallbackConfigError {
+    /// No candidate models were supplied.
     #[error("a fallback language model requires at least one candidate")]
     EmptyCandidates,
+    /// Candidate count exceeded [`MAX_FALLBACK_CANDIDATES`].
     #[error("fallback candidate count {count} exceeds the maximum of {maximum}")]
     TooManyCandidates {
         /// The supplied count, or a lower bound for an iterator of unknown length.
         count: usize,
+        /// Maximum permitted candidate count.
         maximum: usize,
     },
 }
@@ -450,6 +453,7 @@ pub struct FallbackPlan<'a> {
 }
 
 impl<'a> FallbackPlan<'a> {
+    /// Construct a borrowed fallback plan from candidates, policy, and an optional observer.
     pub fn new(
         candidates: &'a [Arc<dyn LanguageModel>],
         policy: &'a FallbackPolicy,
@@ -462,18 +466,22 @@ impl<'a> FallbackPlan<'a> {
         }
     }
 
+    /// Borrow the ordered slice of fallback candidate models.
     pub fn candidates(&self) -> &'a [Arc<dyn LanguageModel>] {
         self.candidates
     }
 
+    /// Borrow the governing failover policy.
     pub fn policy(&self) -> &'a FallbackPolicy {
         self.policy
     }
 
+    /// Borrow the optional fallback observer callback.
     pub fn observer(&self) -> Option<&'a FallbackObserver> {
         self.observer
     }
 
+    /// Return whether the policy allows advancing to the next candidate after `error`.
     pub fn allows_failover(&self, error: &Error) -> bool {
         self.policy.allows_failover(error)
     }
@@ -483,6 +491,7 @@ impl<'a> FallbackPlan<'a> {
         self.policy.pre_output_stream_failover_enabled()
     }
 
+    /// Return whether mismatched required provider options should be stripped on fallback attempts.
     pub fn strip_mismatched_provider_options(&self) -> bool {
         self.policy.strip_mismatched_provider_options
     }
@@ -507,6 +516,7 @@ impl<'a> FallbackPlan<'a> {
         Ok(options)
     }
 
+    /// Emit a fallback lifecycle event to the configured observer, if present.
     pub fn observe(&self, event: FallbackEvent) {
         if let Some(observer) = self.observer {
             observer(&event);

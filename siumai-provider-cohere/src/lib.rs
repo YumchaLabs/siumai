@@ -1,9 +1,23 @@
-//! Cohere provider and model APIs.
+//! Native Cohere provider integration for Siumai.
 //!
-//! Native Cohere v2 Chat, embedding, rerank, audio transcription, and v1 model listing APIs.
+//! `siumai-provider-cohere` implements Cohere's v2 Chat, Embeddings, Rerank, and Audio
+//! Transcription APIs along with v1 model catalog introspection, using bounded transport and
+//! provider-owned typed options.
 //!
-//! Use [`CohereProvider::language`] for Chat generation and SSE streaming.
-//! Chat-specific controls live in [`provider_options::CohereChatOptions`].
+//! # Primary Entry Points
+//!
+//! - [`CohereProvider`] / [`CohereProviderBuilder`] — construct a shared provider with
+//!   [`CohereProvider::from_env`] or [`CohereProvider::builder`], then obtain lightweight model
+//!   handles synchronously without network I/O.
+//! - **Model families**:
+//!   - [`CohereProvider::language`] → [`CohereLanguageModel`] (v2 Chat generation & SSE streaming,
+//!     configured via [`provider_options::CohereChatOptions`]).
+//!   - [`CohereProvider::embedding`] → [`CohereEmbeddingModel`] (text and multimodal v2 embeddings).
+//!   - [`CohereProvider::reranker`] → [`CohereRerankModel`] (v2 document reranking).
+//!   - [`CohereProvider::transcription`] / [`CohereProvider::transcriptions`] →
+//!     [`CohereTranscriptionModel`] and [`CohereTranscriptions`] (v2 audio transcription).
+//! - **Catalog & advisories**: [`CohereProvider::models`] returns [`CohereModels`] for remote
+//!   model listing and retrieval; known model ID constants live in [`models`].
 #![deny(unsafe_code)]
 
 mod chat;

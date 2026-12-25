@@ -43,6 +43,7 @@ pub use siumai_provider_gemini::{
     GeminiVeoSource, GeminiVideoModel,
 };
 
+/// Known Google Gemini, embedding, TTS, image, and Veo model constants.
 pub mod models {
     pub use siumai_provider_gemini::{
         GEMINI_2_5_FLASH_PREVIEW_TTS, GEMINI_2_5_PRO_PREVIEW_TTS, GEMINI_3_1_FLASH_IMAGE,
@@ -58,6 +59,7 @@ pub mod models {
     };
 }
 
+/// Typed Google Gemini options for Interactions, Generate Content, embeddings, images, and speech.
 pub mod options {
     pub use siumai_provider_gemini::{
         GeminiEmbeddingOptions, GeminiEmbeddingTaskType, GeminiGenerateContentCacheControl,

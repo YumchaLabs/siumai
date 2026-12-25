@@ -1,7 +1,22 @@
-//! Native buffered and streaming speech and transcription providers for Siumai.
+//! Native buffered and streaming audio providers (Deepgram and ElevenLabs) for Siumai.
 //!
-//! Enable `deepgram` or `elevenlabs` for the corresponding provider, `streaming` for
-//! WebSocket/streaming audio support, or `all-audio` for everything.
+//! `siumai-provider-audio` implements Siumai's buffered `SpeechModel` / `TranscriptionModel` and
+//! real-time WebSocket `StreamingSpeechModel` / `StreamingTranscriptionModel` traits for dedicated
+//! audio vendors, with feature flags keeping unused providers and WebSocket dependencies out of
+//! your build.
+//!
+//! # Feature Flags
+//!
+//! - `deepgram` — enables the `deepgram` module (`DeepgramProvider`, `DeepgramTranscriptionModel`
+//!   for Nova/Flux batch transcription, and `DeepgramSpeechModel` for Aura buffered TTS).
+//! - `elevenlabs` — enables the `elevenlabs` module (`ElevenLabsProvider`, `ElevenLabsSpeechModel`
+//!   for buffered TTS, and `ElevenLabsTranscriptionModel` for Scribe batch transcription).
+//! - `streaming` — enables shared WebSocket audio transport mechanics.
+//! - `deepgram-streaming` — enables `deepgram` + `streaming` (`DeepgramStreamingTranscriptionModel`
+//!   and `DeepgramStreamingSpeechModel`).
+//! - `elevenlabs-streaming` — enables `elevenlabs` + `streaming` (`ElevenLabsStreamingSpeechModel`
+//!   and `ElevenLabsStreamingTranscriptionModel`).
+//! - `all-audio` — enables both providers together with WebSocket streaming support.
 #![deny(unsafe_code)]
 
 #[cfg(feature = "deepgram")]

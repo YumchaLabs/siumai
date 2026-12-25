@@ -1,6 +1,6 @@
 //! Switch between OpenAI, Anthropic, and Google Gemini with identical call code.
 //!
-//! Run with: `cargo check --example provider_switching --features openai,anthropic,google`
+//! Run with: `cargo check -p siumai --example provider_switching --no-default-features --features openai,anthropic,google,runtime`
 
 #![deny(unsafe_code)]
 
@@ -20,9 +20,9 @@ async fn summarize(model: impl ModelSource, topic: &str) -> Result<String, Error
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (label, model) in [
-        ("openai", openai("gpt-5")),
-        ("anthropic", anthropic("claude-sonnet-4-6")),
-        ("google", google("gemini-3.5-flash")),
+        ("openai", openai(openai::models::GPT_6_2_SOL)),
+        ("anthropic", anthropic(anthropic::models::CLAUDE_SONNET_5_5)),
+        ("google", google(google::models::GEMINI_4_CARBON)),
     ] {
         match summarize(model, "WebAssembly").await {
             Ok(text) => println!("[{label}] {text}"),

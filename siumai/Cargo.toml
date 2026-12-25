@@ -168,7 +168,7 @@ required-features = ["openai", "runtime"]
 [[example]]
 name = "structured_and_tools"
 path = "examples/structured_and_tools.rs"
-required-features = ["openai", "runtime", "macros"]
+required-features = ["openai", "runtime", "json-schema", "macros"]
 
 [[example]]
 name = "ollama_local"
@@ -219,6 +219,16 @@ required-features = ["server", "runtime"]
 name = "vertex_gemini"
 path = "examples/vertex_gemini.rs"
 required-features = ["google-vertex-gemini", "runtime"]
+
+[[example]]
+name = "tool_repair_and_multimodal_output"
+path = "examples/tool_repair_and_multimodal_output.rs"
+required-features = ["runtime", "json-schema", "macros"]
+
+[[example]]
+name = "streaming_audio_and_catalog"
+path = "examples/streaming_audio_and_catalog.rs"
+required-features = ["deepgram-streaming", "elevenlabs-streaming"]
 
 [dev-dependencies]
 axum.workspace = true

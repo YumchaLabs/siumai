@@ -70,6 +70,7 @@ where
 
 /// Source of a shared [`ImageModel`] for [`generate_image`].
 pub trait ImageModelSource: Send + 'static {
+    /// Resolve this source into a shared image generation model handle.
     fn resolve_image_model(self) -> Result<Arc<dyn ImageModel>, Error>;
 }
 

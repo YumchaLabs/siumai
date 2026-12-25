@@ -35,6 +35,7 @@ pub mod models {
     };
 }
 
+/// Typed Google Vertex AI Gemini, Imagen, and Veo request options.
 pub mod options {
     pub use siumai_provider_gemini::vertex::{
         GeminiGenerateContentCacheControl, GeminiGenerateContentCacheControlMode,

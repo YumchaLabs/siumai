@@ -6,6 +6,7 @@ use thiserror::Error;
 /// Default per-item bound leaves room for encrypted reasoning and provider tool
 /// payloads while remaining small enough to reject unbounded history growth.
 pub const DEFAULT_OPAQUE_ITEM_LIMIT: usize = 1024 * 1024;
+/// Default maximum number of opaque provider items in one request or response.
 pub const DEFAULT_OPAQUE_ITEM_COUNT_LIMIT: usize = 128;
 /// Default aggregate bound for one request or response's provider-native state.
 pub const DEFAULT_OPAQUE_COLLECTION_BYTE_LIMIT: usize = 16 * 1024 * 1024;
@@ -24,6 +25,7 @@ pub struct ProviderProvenance {
 }
 
 impl ProviderProvenance {
+    /// Build validated provenance from a [`ProviderScope`] that includes protocol and replay domain.
     pub fn from_scope(
         scope: &ProviderScope,
         model: ModelId,
@@ -40,34 +42,41 @@ impl ProviderProvenance {
         })
     }
 
+    /// Borrow the underlying [`ProviderScope`].
     pub fn scope(&self) -> &ProviderScope {
         &self.scope
     }
 
+    /// Return the originating canonical provider identifier.
     pub fn provider(&self) -> &ProviderId {
         self.scope.provider_id()
     }
 
+    /// Return the optional platform identifier within the provider scope.
     pub fn platform(&self) -> Option<&PlatformId> {
         self.scope.platform()
     }
 
+    /// Return the wire protocol identifier that produced this state.
     pub fn protocol(&self) -> &ProtocolId {
         self.scope
             .protocol()
             .expect("validated provider provenance always has a protocol")
     }
 
+    /// Return the replay domain isolating this provider state.
     pub fn replay_domain(&self) -> &ReplayDomain {
         self.scope
             .replay_domain()
             .expect("validated provider provenance always has a replay domain")
     }
 
+    /// Return the model identifier that produced this state.
     pub fn model(&self) -> &ModelId {
         &self.model
     }
 
+    /// Return `true` when `target` shares the same replay domain and may safely replay this item.
     pub fn matches_replay_target(&self, target: &ProviderScope) -> bool {
         self.scope.shares_replay_domain(target)
     }
@@ -143,6 +152,7 @@ impl fmt::Debug for ProviderItemRelation {
 }
 
 impl ProviderItemRelation {
+    /// Validate and construct a custom directed relation to `target_id`.
     pub fn new(
         kind: impl Into<String>,
         target_id: impl Into<String>,
@@ -158,22 +168,27 @@ impl ProviderItemRelation {
         Ok(Self { kind, target_id })
     }
 
+    /// Construct a `"related_item"` relation pointing to another provider item ID.
     pub fn related_item(item_id: impl Into<String>) -> Result<Self, OpaqueProviderItemError> {
         Self::new("related_item", item_id)
     }
 
+    /// Construct a `"call"` relation pointing to a tool call ID.
     pub fn call(call_id: impl Into<String>) -> Result<Self, OpaqueProviderItemError> {
         Self::new("call", call_id)
     }
 
+    /// Construct a `"caller"` relation pointing to an enclosing program/tool call ID.
     pub fn caller(caller_id: impl Into<String>) -> Result<Self, OpaqueProviderItemError> {
         Self::new("caller", caller_id)
     }
 
+    /// Return the provider-defined relation kind label.
     pub fn kind(&self) -> &str {
         &self.kind
     }
 
+    /// Return the target identifier referenced by this relation.
     pub fn target_id(&self) -> &str {
         &self.target_id
     }
@@ -204,6 +219,7 @@ pub struct OpaqueProviderBudget {
 }
 
 impl OpaqueProviderBudget {
+    /// Construct an opaque-item retention budget with explicit count and byte limits.
     pub const fn new(max_items: usize, max_item_bytes: usize, max_total_bytes: usize) -> Self {
         Self {
             max_items,
@@ -212,18 +228,22 @@ impl OpaqueProviderBudget {
         }
     }
 
+    /// Maximum number of opaque provider items allowed in one collection.
     pub const fn max_items(self) -> usize {
         self.max_items
     }
 
+    /// Maximum encoded JSON byte size for a single opaque item.
     pub const fn max_item_bytes(self) -> usize {
         self.max_item_bytes
     }
 
+    /// Maximum total encoded JSON byte size across all opaque items in one collection.
     pub const fn max_total_bytes(self) -> usize {
         self.max_total_bytes
     }
 
+    /// Validate an iterator of [`OpaqueProviderItem`] values against this budget.
     pub fn validate<'a>(
         self,
         items: impl IntoIterator<Item = &'a OpaqueProviderItem>,
@@ -281,29 +301,68 @@ impl Default for OpaqueProviderBudget {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ProviderProvenanceError {
+    /// The supplied [`ProviderScope`] omitted an exact protocol ID.
     #[error("provider provenance requires an exact protocol")]
     MissingProtocol,
+    /// The supplied [`ProviderScope`] omitted an explicit non-secret replay domain.
     #[error("provider provenance requires an explicit non-secret replay domain")]
     MissingReplayDomain,
 }
 
+/// Validation failure when constructing or checking an [`OpaqueProviderItem`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum OpaqueProviderItemError {
+    /// Item kind string was empty or whitespace-only.
     #[error("opaque provider item kind must not be empty")]
     EmptyKind,
+    /// A metadata field exceeded its maximum UTF-8 byte length.
     #[error("opaque provider item {field} exceeds {maximum} bytes")]
-    FieldTooLarge { field: &'static str, maximum: usize },
+    FieldTooLarge {
+        /// Offending field name.
+        field: &'static str,
+        /// Maximum permitted byte length.
+        maximum: usize,
+    },
+    /// A metadata field was blank or contained control characters.
     #[error("opaque provider item {field} must not be empty or contain control characters")]
-    InvalidField { field: &'static str },
+    InvalidField {
+        /// Offending field name.
+        field: &'static str,
+    },
+    /// Attached identity relations exceeded the per-item cap.
     #[error("opaque provider item has {actual} relations; maximum is {maximum}")]
-    TooManyRelations { actual: usize, maximum: usize },
+    TooManyRelations {
+        /// Observed relation count.
+        actual: usize,
+        /// Maximum permitted relation count.
+        maximum: usize,
+    },
+    /// One opaque item envelope exceeded its encoded JSON byte limit.
     #[error("opaque provider item envelope is {actual} bytes; maximum is {maximum}")]
-    TooLarge { actual: usize, maximum: usize },
+    TooLarge {
+        /// Measured envelope byte length.
+        actual: usize,
+        /// Maximum permitted byte length.
+        maximum: usize,
+    },
+    /// Collection exceeded [`OpaqueProviderBudget::max_items`].
     #[error("opaque provider item collection has {actual} items; maximum is {maximum}")]
-    TooManyItems { actual: usize, maximum: usize },
+    TooManyItems {
+        /// Observed item count.
+        actual: usize,
+        /// Maximum permitted item count.
+        maximum: usize,
+    },
+    /// Collection exceeded [`OpaqueProviderBudget::max_total_bytes`].
     #[error("opaque provider item collection is {actual} bytes; maximum is {maximum}")]
-    CollectionTooLarge { actual: usize, maximum: usize },
+    CollectionTooLarge {
+        /// Measured aggregate byte length.
+        actual: usize,
+        /// Maximum permitted aggregate byte length.
+        maximum: usize,
+    },
+    /// Measuring the item's JSON size failed.
     #[error("failed to measure opaque provider item: {0}")]
     Serialization(String),
 }
@@ -331,16 +390,19 @@ impl fmt::Debug for OpaqueProviderItemBuilder {
 }
 
 impl OpaqueProviderItemBuilder {
+    /// Set the provider-assigned identifier for this opaque item.
     pub fn item_id(mut self, item_id: impl Into<String>) -> Self {
         self.item_id = Some(item_id.into());
         self
     }
 
+    /// Append one directed [`ProviderItemRelation`] edge.
     pub fn relation(mut self, relation: ProviderItemRelation) -> Self {
         self.relations.push(relation);
         self
     }
 
+    /// Append multiple directed [`ProviderItemRelation`] edges.
     pub fn relations(mut self, relations: impl IntoIterator<Item = ProviderItemRelation>) -> Self {
         self.relations.extend(relations);
         self
@@ -352,6 +414,7 @@ impl OpaqueProviderItemBuilder {
         self
     }
 
+    /// Validate fields, relations, and byte size and build the [`OpaqueProviderItem`].
     pub fn build(self) -> Result<OpaqueProviderItem, OpaqueProviderItemError> {
         build_opaque_provider_item(
             self.provenance,
@@ -365,6 +428,7 @@ impl OpaqueProviderItemBuilder {
 }
 
 impl OpaqueProviderItem {
+    /// Start building an [`OpaqueProviderItem`] with explicit provenance, kind, and payload.
     pub fn builder(
         provenance: ProviderProvenance,
         kind: impl Into<String>,
@@ -380,6 +444,7 @@ impl OpaqueProviderItem {
         }
     }
 
+    /// Validate and construct an [`OpaqueProviderItem`] using [`DEFAULT_OPAQUE_ITEM_LIMIT`].
     pub fn new(
         provenance: ProviderProvenance,
         kind: impl Into<String>,
@@ -388,6 +453,7 @@ impl OpaqueProviderItem {
         Self::builder(provenance, kind, data).build()
     }
 
+    /// Validate and construct an [`OpaqueProviderItem`] with a tighter custom byte ceiling.
     pub fn with_limit(
         provenance: ProviderProvenance,
         kind: impl Into<String>,
@@ -399,26 +465,32 @@ impl OpaqueProviderItem {
             .build()
     }
 
+    /// Borrow the [`ProviderProvenance`] governing replay eligibility.
     pub fn provenance(&self) -> &ProviderProvenance {
         &self.provenance
     }
 
+    /// Return the provider-defined opaque item kind label.
     pub fn kind(&self) -> &str {
         &self.kind
     }
 
+    /// Return the optional provider-assigned item identifier.
     pub fn item_id(&self) -> Option<&str> {
         self.item_id.as_deref()
     }
 
+    /// Borrow all directed identity relations attached to this item.
     pub fn relations(&self) -> &[ProviderItemRelation] {
         &self.relations
     }
 
+    /// Borrow the opaque JSON payload preserved for same-domain replay.
     pub fn data(&self) -> &Value {
         &self.data
     }
 
+    /// Return the measured encoded JSON byte size of the validated item envelope.
     pub fn encoded_json_bytes(&self) -> usize {
         self.encoded_json_bytes
     }

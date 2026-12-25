@@ -15,6 +15,10 @@ categories = ["api-bindings", "development-tools::procedural-macro-helpers"]
 [lib]
 proc-macro = true
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 proc-macro-crate = "3"
 proc-macro2 = "1"

@@ -72,6 +72,7 @@ where
 
 /// Source of a shared [`RerankModel`] for the root [`rerank`](crate::rerank()) builder.
 pub trait RerankModelSource: Send + 'static {
+    /// Resolve this source into a shared rerank model handle.
     fn resolve_rerank_model(self) -> Result<Arc<dyn RerankModel>, Error>;
 }
 

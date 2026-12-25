@@ -240,6 +240,7 @@ impl<B, P, E> SiumaiProviderBuilder<B, P, E>
 where
     P: Provider,
 {
+    /// Wrap a native provider builder together with its terminal build function.
     pub fn new(inner: B, build_fn: fn(B) -> Result<P, E>) -> Self {
         Self { inner, build_fn }
     }
@@ -272,6 +273,7 @@ where
 pub struct SiumaiBuilder;
 
 impl SiumaiBuilder {
+    /// Create a zero-state [`SiumaiBuilder`] entry point.
     pub const fn new() -> Self {
         Self
     }
@@ -535,8 +537,9 @@ impl SiumaiBuilder {
         ))
     }
 
-    /// Start configuring a custom OpenAI-compatible hub with an explicit [`EndpointConfig`]
-    /// (supporting LAN, Docker, Tailscale, or internal HTTPS gateways).
+    /// Start configuring a custom OpenAI-compatible hub with an explicit
+    /// [`siumai_transport::EndpointConfig`] (supporting LAN, Docker, Tailscale, or internal HTTPS
+    /// gateways).
     pub fn openai_compatible_endpoint(
         self,
         name: impl Into<String>,

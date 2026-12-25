@@ -415,6 +415,7 @@ pub struct NextEmbed<'a> {
 }
 
 impl<'a> NextEmbed<'a> {
+    /// Forward the embedding request to the next middleware or inner [`EmbeddingModel`].
     pub async fn run(
         self,
         request: EmbeddingRequest,
@@ -430,10 +431,12 @@ impl<'a> NextEmbed<'a> {
         first.wrap_embed(request, options, next).await
     }
 
+    /// Borrow the target model's [`ModelDescriptor`].
     pub fn descriptor(&self) -> &ModelDescriptor {
         self.model.descriptor()
     }
 
+    /// Borrow the optional Registry route associated with the target model.
     pub fn route_id(&self) -> Option<&RouteId> {
         self.model.route_id()
     }
@@ -579,6 +582,7 @@ pub struct NextGenerateImage<'a> {
 }
 
 impl<'a> NextGenerateImage<'a> {
+    /// Forward the image request to the next middleware or inner [`ImageModel`].
     pub async fn run(
         self,
         request: ImageRequest,
@@ -594,10 +598,12 @@ impl<'a> NextGenerateImage<'a> {
         first.wrap_generate_image(request, options, next).await
     }
 
+    /// Borrow the target model's [`ModelDescriptor`].
     pub fn descriptor(&self) -> &ModelDescriptor {
         self.model.descriptor()
     }
 
+    /// Borrow the optional Registry route associated with the target model.
     pub fn route_id(&self) -> Option<&RouteId> {
         self.model.route_id()
     }
@@ -770,6 +776,7 @@ impl fmt::Debug for DefaultSettingsMiddleware {
 }
 
 impl DefaultSettingsMiddleware {
+    /// Create a middleware that fills omitted [`GenerationConfig`] fields from `generation`.
     pub fn new(generation: GenerationConfig) -> Self {
         Self {
             generation,
@@ -777,6 +784,7 @@ impl DefaultSettingsMiddleware {
         }
     }
 
+    /// Prepend a default system instruction when the request contains no system message.
     pub fn with_system(mut self, system: impl Into<String>) -> Self {
         self.system = Some(system.into());
         self
@@ -1173,6 +1181,7 @@ impl LanguageModelMiddleware for ExtractReasoningMiddleware {
 pub struct ExtractJsonMiddleware;
 
 impl ExtractJsonMiddleware {
+    /// Create a new [`ExtractJsonMiddleware`] instance.
     pub const fn new() -> Self {
         Self
     }
@@ -1402,6 +1411,7 @@ impl LanguageModelMiddleware for ExtractJsonMiddleware {
 pub struct SimulateStreamingMiddleware;
 
 impl SimulateStreamingMiddleware {
+    /// Create a new [`SimulateStreamingMiddleware`] instance.
     pub const fn new() -> Self {
         Self
     }

@@ -1,6 +1,37 @@
-//! siumai-core
-//!
 //! Provider-neutral model-family contracts for Siumai.
+//!
+//! `siumai-core` defines the shared, transport-free abstractions implemented by all Siumai
+//! provider crates and consumed by `siumai-registry`, `siumai-runtime`, and the `siumai` facade.
+//! It intentionally owns no HTTP clients, wire schemas, credentials, or workflow loops.
+//!
+//! # Model-Family Traits
+//!
+//! Siumai models capabilities through eight portable model-family traits plus two real-time
+//! streaming audio traits:
+//!
+//! - [`LanguageModel`] — text/multimodal generation, tool calling, structured outputs, and SSE
+//!   streaming ([`LanguageRequest`], [`LanguageResponse`], [`LanguageStream`]).
+//! - [`EmbeddingModel`] — batch text embeddings and vector math ([`cosine_similarity`]).
+//! - [`RerankModel`] — query-to-document relevance scoring.
+//! - [`ImageModel`] and [`ImageEditModel`] — image generation and mask/reference-based editing.
+//! - [`SpeechModel`] and [`TranscriptionModel`] — buffered text-to-speech and speech-to-text.
+//! - [`VideoModel`] — asynchronous video generation job submission, polling, and download.
+//! - [`StreamingSpeechModel`] and [`StreamingTranscriptionModel`] — incremental real-time audio
+//!   synthesis and live transcription streams.
+//!
+//! # Shared Contracts & Utilities
+//!
+//! - **Errors & usage**: sanitized, matchable [`Error`] and [`ErrorKind`], plus [`Usage`] and
+//!   [`UsageValue`] that preserve unknown provider counts instead of normalizing them to zero.
+//! - **Options & annotations**: per-call [`CallOptions`] (deadlines, [`Cancellation`], headers,
+//!   [`RetryIntent`]), typed namespaced [`ProviderOptions`], and node-scoped
+//!   [`ProviderAnnotations`] attached to messages, content parts, or tools.
+//! - **Middleware & failover**: composable [`LanguageModelMiddleware`],
+//!   [`EmbeddingModelMiddleware`], and [`ImageModelMiddleware`] chains (caching, guardrails,
+//!   telemetry, tracing, reasoning/JSON extraction, simulated streaming), plus
+//!   [`FallbackLanguageModel`] for deterministic ordered failover.
+//! - **Catalog & offline testing**: [`RemoteModelCatalog`] for explicit remote model discovery and
+//!   [`testing`] for deterministic, secret-free mock models in unit and integration tests.
 #![deny(unsafe_code)]
 
 pub mod annotations;

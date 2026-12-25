@@ -24,12 +24,20 @@ use thiserror::Error;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum WarningKind {
+    /// A requested option was not supported by the target model or API mode.
     UnsupportedOption,
+    /// A requested option was ignored or superseded during encoding.
     IgnoredOption,
+    /// Only a subset of requested output details was produced.
     PartialResult,
-    Provider { code: PublicDiagnosticText },
+    /// Provider-specific warning identified by a sanitized provider code.
+    Provider {
+        /// Sanitized provider warning code.
+        code: PublicDiagnosticText,
+    },
 }
 
+/// Non-fatal diagnostic warning attached to a model response or stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Warning {
     kind: WarningKind,
@@ -37,6 +45,7 @@ pub struct Warning {
 }
 
 impl Warning {
+    /// Create a warning with a [`WarningKind`] and approved public diagnostic text.
     pub fn new(kind: WarningKind, message: impl Into<PublicDiagnosticText>) -> Self {
         Self {
             kind,
@@ -44,6 +53,7 @@ impl Warning {
         }
     }
 
+    /// Create a [`WarningKind::Provider`] warning with a provider code and message.
     pub fn provider(
         code: impl Into<PublicDiagnosticText>,
         message: impl Into<PublicDiagnosticText>,
@@ -51,15 +61,18 @@ impl Warning {
         Self::new(WarningKind::Provider { code: code.into() }, message)
     }
 
+    /// Return the warning category.
     pub fn kind(&self) -> &WarningKind {
         &self.kind
     }
 
+    /// Borrow the sanitized warning message.
     pub fn message(&self) -> &str {
         self.message.as_str()
     }
 }
 
+/// Canonical terminal response returned by a [`LanguageModel`](crate::LanguageModel) call.
 #[derive(Clone, Serialize)]
 pub struct LanguageResponse {
     id: Option<String>,
@@ -106,18 +119,23 @@ impl fmt::Debug for LanguageResponse {
     }
 }
 
+/// Validation failure when constructing or checking a [`LanguageResponse`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum LanguageResponseError {
+    /// [`LanguageCompletionReason::Other`] carried an empty or blank string.
     #[error("custom completion reason must not be empty")]
     EmptyCompletionReason,
+    /// [`LanguageIncompleteReason::Other`] carried an empty or blank string.
     #[error("custom incomplete reason must not be empty")]
     EmptyIncompleteReason,
+    /// Retained opaque provider items violated size or count limits.
     #[error(transparent)]
     OpaqueProviderItems(#[from] OpaqueProviderItemError),
 }
 
 impl LanguageResponse {
+    /// Construct and validate a [`LanguageResponse`] from its termination, content, and usage.
     pub fn new(
         termination: LanguageTermination,
         content: Vec<ContentPart>,
@@ -138,6 +156,7 @@ impl LanguageResponse {
         Ok(response)
     }
 
+    /// Construct a completed [`LanguageResponse`] with the given [`LanguageCompletionReason`].
     pub fn completed(
         content: Vec<ContentPart>,
         reason: LanguageCompletionReason,
@@ -146,6 +165,7 @@ impl LanguageResponse {
         Self::new(LanguageTermination::Completed(reason), content, usage)
     }
 
+    /// Construct an incomplete [`LanguageResponse`] with the given [`LanguageIncompleteReason`].
     pub fn incomplete(
         content: Vec<ContentPart>,
         reason: LanguageIncompleteReason,
@@ -154,21 +174,25 @@ impl LanguageResponse {
         Self::new(LanguageTermination::Incomplete(reason), content, usage)
     }
 
+    /// Attach the provider-assigned response identifier.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
         self
     }
 
+    /// Attach the provider-reported resolved model identifier.
     pub fn with_model(mut self, model: ModelId) -> Self {
         self.model = Some(model);
         self
     }
 
+    /// Attach non-fatal warnings emitted while serving the request.
     pub fn with_warnings(mut self, warnings: Vec<Warning>) -> Self {
         self.warnings = warnings;
         self
     }
 
+    /// Attach provider-specific structured response metadata.
     pub fn with_provider_metadata(mut self, provider: BTreeMap<String, Value>) -> Self {
         self.provider = provider;
         self
@@ -238,18 +262,22 @@ impl LanguageResponse {
         self.executed_route.as_ref()
     }
 
+    /// Return the provider-assigned response identifier, if reported.
     pub fn id(&self) -> Option<&str> {
         self.id.as_deref()
     }
 
+    /// Return the upstream-reported model identifier, if reported.
     pub fn model(&self) -> Option<&ModelId> {
         self.model.as_ref()
     }
 
+    /// Return why generation terminated (completed or incomplete).
     pub fn termination(&self) -> &LanguageTermination {
         &self.termination
     }
 
+    /// Borrow all canonical [`ContentPart`] entries in response order.
     pub fn content(&self) -> &[ContentPart] {
         &self.content
     }
@@ -310,6 +338,7 @@ impl LanguageResponse {
         })
     }
 
+    /// Borrow the token usage reported for this response.
     pub fn usage(&self) -> &Usage {
         &self.usage
     }
@@ -318,6 +347,7 @@ impl LanguageResponse {
         &mut self.usage
     }
 
+    /// Borrow any non-fatal [`Warning`] diagnostics attached to this response.
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
@@ -363,10 +393,12 @@ impl LanguageResponse {
         AssistantHistoryProjection { message, omissions }
     }
 
+    /// Validate termination reasons and opaque item budgets using default limits.
     pub fn validate(&self) -> Result<(), LanguageResponseError> {
         self.validate_with_opaque_budget(OpaqueProviderBudget::default())
     }
 
+    /// Validate termination reasons and opaque item budgets using an explicit budget.
     pub fn validate_with_opaque_budget(
         &self,
         opaque_budget: OpaqueProviderBudget,

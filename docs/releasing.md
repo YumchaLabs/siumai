@@ -35,7 +35,7 @@ Pull requests run the full workspace suite across Ubuntu and Windows; hermetic m
 (`macos-26`) runs during the manual release workflow (`release-plz.yml`) before publishing. They
 also compile the facade without default features for bare, Registry-only, OpenAI,
 Anthropic, Google, Bedrock, all-provider, and combined Responses WebSocket/Realtime feature
-ownership paths, compile all 12 facade examples with their exact minimal Cargo features via
+ownership paths, compile all 14 facade examples with their exact minimal Cargo features via
 `scripts/test-workspace.py examples`, and run `facade_v2_contract` under `--no-default-features
 --features openai,anthropic,registry`. Together they protect the canonical concrete-to-erased
 construction path and provider-backed dispatch behavior. This remains a small fixed Cargo-native

@@ -80,8 +80,13 @@ resolution. Model identifiers remain open caller-supplied strings.
 | Video | `start_video`, `video_status`, `generate_video`, `wait_for_video` | `google::video` / `gemini::video`, `vertex_gemini::video`, `alibaba::video`, `volcengine::video`, `xai::video`, `minimax::video` |
 
 All eight families return owned `IntoFuture` builders that support direct `.await` and `.send()`.
-See the [multimodal and embedding example](siumai/examples/multimodal_and_embeddings.rs) and the
-[all modalities example](siumai/examples/all_modalities.rs).
+`embed_many` automatically chunks batches exceeding `EmbeddingLimits::max_inputs` with optional
+`.max_parallel_calls(...)` and `.chunk_size(...)`. For low-latency bidirectional/WebSocket audio,
+enable `deepgram-streaming` or `elevenlabs-streaming` to use `StreamingSpeechModel` and
+`StreamingTranscriptionModel`. See the
+[multimodal and embedding example](siumai/examples/multimodal_and_embeddings.rs), the
+[all modalities example](siumai/examples/all_modalities.rs), and the
+[streaming audio and catalog example](siumai/examples/streaming_audio_and_catalog.rs).
 
 ## Build an agent
 
@@ -97,32 +102,41 @@ and `stream_object`, returning a single canonical `RunOutcome<T>` (`Completed`, 
   `on_finish`).
 - `#[siumai::tool]` keeps your original Rust function directly callable and unit-testable (with
   `#[state]` attributes stripped) and generates an explicit `<fn_name>_tool(state...) -> Tool`
-  factory (configurable via `factory = "..."`). Distinguish recoverable model feedback from fatal
+  factory (configurable via `factory = "..."`). Return structured JSON, text, or multimodal
+  `ToolOutput::parts(...)` (`ToolResultPart`), distinguish recoverable model feedback from fatal
   host failures with `ToolError::recoverable(...)` vs `ToolError::fatal(...)`, emit live progress
   via `ToolContext::report_progress(...)`, and configure `needs_approval`, `to_model_output`,
-  `strict`, `input_examples`, and `allowed_callers`.
-- Structured output (`Output::object::<T>().repair_once()`) uses model-declared
-  `StructuredOutputSchemaRules` for reversible wire schema lowering, buffers candidate JSON within
-  strict byte bounds during streaming, runs repair as an observable budget-consuming step with tool
-  suppression before terminal settlement, and supports opt-in attempt-scoped provisional previews.
+  `strict`, `input_examples`, and `allowed_callers`. Invalid arguments on known local tools default
+  to `InvalidArgumentsPolicy::Recoverable`, and `.repair_tool_call(...)` lets callers repair
+  unknown tool names or malformed arguments before fallback.
+- Structured output (`Output::object::<T>().repair_once()`, `Output::array::<T>()`) uses
+  model-declared `StructuredOutputSchemaRules` for reversible wire schema lowering, buffers
+  candidate JSON within strict byte bounds during streaming, supports true incremental
+  `RunStream::element_stream()` and local deterministic `Output::with_repair_text(...)`, runs LLM
+  repair as an observable budget-consuming step with tool suppression before terminal settlement,
+  and supports opt-in attempt-scoped provisional previews.
 - `Conversation::commit(&outcome)` commits canonical grouped tool-result history after settlement;
   `siumai::runtime::history` provides composable compaction primitives (`group_exchanges`,
   `split_messages`, `prune_messages`, `map_tool_results`, `validate_messages`).
 
 See [structured output](siumai/examples/structured_and_tools.rs),
-[offline delegation and state](siumai/examples/agent_delegation_and_state.rs), and
+[offline delegation and state](siumai/examples/agent_delegation_and_state.rs),
+[tool repair and multimodal output](siumai/examples/tool_repair_and_multimodal_output.rs), and
 [migrating from 0.12 to 0.13](docs/migration/v0.13.md).
 
 ## Compose middleware, failover, and test offline
 
-Wrap a language model with `siumai::middleware::wrap_language_model(model).layer(...)` or attach a
-layer to a selector with `.with_middleware(...)`. Use
+Wrap a language model with `siumai::middleware::wrap_language_model(model).layer(...)` (including
+`AddToolInputExamplesMiddleware` for dialects without native `input_examples` wire fields), attach
+a layer to a selector with `.with_middleware(...)`, or register default middleware layers on
+`RegistryBuilder`. Use
 `siumai::fallback::FallbackLanguageModel::builder(primary).fallback(secondary).build()?` for
 ordered cross-provider failover; the runtime inspects `FallbackPlan` to re-project history and
 re-lower structured wire schemas per candidate while stamping `executed_descriptor` and
 `executed_route`.
 
-`siumai::testing` provides offline mocks for testing without network calls or credentials. See the
+`siumai::testing` provides offline mocks (`MockLanguageModel`, `MockEmbeddingModel`,
+`MockModelCatalog`, and more) for testing without network calls or credentials. See the
 [offline middleware example](siumai/examples/middleware_and_testing.rs).
 
 ## Serve streams and connect MCP tools
@@ -143,12 +157,14 @@ Use `siumai::server::axum::BoundedJson<T>` for bounded, content-type-validated A
 See [Axum UI stream](siumai/examples/axum_ui_stream.rs) and the
 [Axum approval gateway example](siumai/examples/anthropic_and_ui_approval_gateway.rs).
 
-Enable `mcp` for `McpSession` (stdio and composable `McpHttpConfig` Streamable HTTP with Bearer,
-custom headers, `HttpTransportRoute`, endpoint policy, limits, and connect/discovery/call timeouts).
+Enable `mcp` for `McpSession` (stdio via `McpStdioConfig` and composable `McpHttpConfig`
+Streamable HTTP with Bearer, dynamic `McpHttpAuthProvider` 401 refresh, custom headers,
+`HttpTransportRoute`, endpoint policy, limits, and connect/discovery/call timeouts).
 `McpSession` exposes server capabilities, resources, resource templates, prompts, Roots,
-Elicitation, and `.discover_tools().await?.into_tool_set()` with pre-approval local JSON Schema
-validation, 3-way execution outcomes (`NotDispatched`, `RemoteError`, `Indeterminate`), and live
-progress forwarding to `ToolContext::report_progress`.
+Elicitation, non-destructive per-request cancellation, multimodal `ToolOutcome::Parts`, and
+`.discover_tools().await?.into_tool_set()` with pre-approval local JSON Schema validation, 3-way
+execution outcomes (`NotDispatched`, `RemoteError`, `Indeterminate`), and live progress forwarding
+to `ToolContext::report_progress`.
 
 ## Configure providers and routes
 
@@ -157,10 +173,14 @@ builder with `.configure(|builder| ...)` when explicit credentials, endpoints, o
 are needed. `Siumai<P>` implements `Deref<Target = P>` (calling `hub.files()` or `hub.batches()`
 directly) and returns concrete `P::Model` handles directly from `hub.language(...)`,
 `hub.embedding(...)`, `hub.image(...)`, `hub.image_edit(...)`, `hub.speech(...)`,
-`hub.transcription(...)`, `hub.rerank(...)`, and `hub.video(...)`. Use immutable `Registry`
-(accepting `impl TryIntoModelReference` across all 8 families) when the host needs deterministic
-local `route:model` lookup. See the
-[typed hub and Registry example](siumai/examples/registry_and_builder.rs).
+`hub.streaming_speech(...)`, `hub.transcription(...)`, `hub.streaming_transcription(...)`,
+`hub.rerank(...)`, and `hub.video(...)`. For explicit, opt-in non-billable connectivity checks and
+bounded remote model discovery, pass any `RemoteModelCatalog` (or `hub.catalog()`) to
+`probe_connection(&catalog)` and `list_models(&catalog)`. Use immutable `Registry` (accepting
+`impl TryIntoModelReference` across all 8 families plus streaming audio routes and default
+middleware layering) when the host needs deterministic local `route:model` lookup. See the
+[typed hub and Registry example](siumai/examples/registry_and_builder.rs) and the
+[streaming audio and catalog example](siumai/examples/streaming_audio_and_catalog.rs).
 
 ## Cargo features
 
@@ -184,7 +204,7 @@ local `route:model` lookup. See the
 - [Architecture and ownership map](docs/architecture/overview.md)
 - [Public API and ergonomics](docs/architecture/public-api.md)
 - [Provider support policy and exact API claims](docs/providers/support-policy.md)
-- [All 12 examples and their required features](docs/README.md#examples)
+- [All 14 examples and their required features](docs/README.md#examples)
 - [Documentation index](docs/README.md)
 
 ## License

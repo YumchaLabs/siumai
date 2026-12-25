@@ -24,6 +24,7 @@ pub use siumai_runtime::{
 #[cfg(feature = "json-schema")]
 pub use siumai_runtime::decide_typed;
 
+/// Local JSON Schema compilation and validation utilities (`json-schema` feature).
 #[cfg(feature = "json-schema")]
 pub mod json_schema {
     pub use siumai_runtime::{

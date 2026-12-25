@@ -25,12 +25,17 @@ pub const DEFAULT_MAX_COLLECTED_AUDIO_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct SpeechStreamCompletion {
+    /// Total synthesized audio duration in seconds, if reported.
     pub duration_seconds: Option<f64>,
+    /// Provider response metadata.
     #[serde(default)]
     pub metadata: ResponseMetadata,
+    /// Token or character usage reported by the provider.
     pub usage: Usage,
+    /// Non-fatal warnings emitted during synthesis.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    /// Additional provider-specific completion fields.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
@@ -49,6 +54,7 @@ impl fmt::Debug for SpeechStreamCompletion {
 }
 
 impl SpeechStreamCompletion {
+    /// Construct completion metadata carrying `usage` and default optional fields.
     pub fn new(usage: Usage) -> Self {
         Self {
             usage,
@@ -61,9 +67,18 @@ impl SpeechStreamCompletion {
 #[derive(Serialize)]
 #[non_exhaustive]
 pub enum SpeechStreamTerminal {
+    /// Speech synthesis finished cleanly.
     Completed(Box<SpeechStreamCompletion>),
-    Failed { error: Error },
-    Cancelled { reason: String },
+    /// Speech synthesis failed after stream establishment.
+    Failed {
+        /// Sanitized terminal error.
+        error: Error,
+    },
+    /// Speech synthesis was cancelled before completion.
+    Cancelled {
+        /// Sanitized cancellation reason.
+        reason: String,
+    },
 }
 
 impl fmt::Debug for SpeechStreamTerminal {
@@ -89,21 +104,33 @@ impl fmt::Debug for SpeechStreamTerminal {
 #[derive(Serialize)]
 #[non_exhaustive]
 pub enum SpeechStreamEvent {
+    /// Stream format header emitted once the provider establishes audio output.
     Started {
+        /// MIME media type of the streamed audio chunks (for example `"audio/mpeg"` or `"audio/pcm"`).
         media_type: String,
+        /// Optional audio sample rate in Hertz.
         sample_rate_hz: Option<u32>,
+        /// Provider response metadata.
         #[serde(default)]
         metadata: ResponseMetadata,
     },
+    /// Incremental synthesized audio bytes.
     AudioDelta {
+        /// Encoded or raw PCM audio bytes.
         chunk: Bytes,
     },
+    /// Optional word or phrase timing alignment emitted alongside audio.
     Alignment {
+        /// Spoken text slice.
         text: String,
+        /// Start offset in seconds.
         start_seconds: f64,
+        /// End offset in seconds.
         end_seconds: f64,
     },
+    /// Non-fatal provider warning emitted mid-stream.
     Warning(Warning),
+    /// Unique terminal event closing the speech stream.
     Terminal(SpeechStreamTerminal),
 }
 
@@ -250,13 +277,21 @@ impl SpeechStream {
 #[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct CollectedSpeechStream {
+    /// MIME media type announced by [`SpeechStreamEvent::Started`], if any.
     pub media_type: Option<String>,
+    /// Sample rate in Hertz announced by [`SpeechStreamEvent::Started`], if any.
     pub sample_rate_hz: Option<u32>,
+    /// Concatenated audio payload bytes.
     pub audio: Bytes,
+    /// Total duration in seconds reported at completion, if any.
     pub duration_seconds: Option<f64>,
+    /// Provider response metadata.
     pub metadata: ResponseMetadata,
+    /// Final reported usage.
     pub usage: Usage,
+    /// All non-fatal warnings emitted during streaming and at completion.
     pub warnings: Vec<Warning>,
+    /// Provider-specific completion metadata.
     pub provider: BTreeMap<String, Value>,
 }
 
@@ -347,10 +382,12 @@ where
 /// Streaming text-to-speech synthesis contract.
 #[async_trait]
 pub trait StreamingSpeechModel: Model {
+    /// Published input length limits for this speech model.
     fn limits(&self) -> SpeechLimits {
         SpeechLimits::default()
     }
 
+    /// Establish a streaming speech synthesis session for `request`.
     async fn stream_speech(
         &self,
         request: SpeechRequest,
@@ -460,6 +497,7 @@ impl fmt::Debug for StreamingTranscriptionRequest {
 }
 
 impl StreamingTranscriptionRequest {
+    /// Create a streaming transcription request for audio with the given MIME `media_type`.
     pub fn new(media_type: impl Into<String>) -> Result<Self, Error> {
         let media_type = media_type.into();
         let trimmed = media_type.trim();
@@ -485,6 +523,7 @@ impl StreamingTranscriptionRequest {
         })
     }
 
+    /// Specify the input audio sample rate in Hertz (must be greater than zero).
     pub fn with_sample_rate_hz(mut self, sample_rate_hz: u32) -> Result<Self, Error> {
         if sample_rate_hz == 0 {
             return Err(Error::new(
@@ -496,6 +535,7 @@ impl StreamingTranscriptionRequest {
         Ok(self)
     }
 
+    /// Specify the number of audio channels (must be greater than zero).
     pub fn with_channels(mut self, channels: u16) -> Result<Self, Error> {
         if channels == 0 {
             return Err(Error::new(
@@ -507,6 +547,7 @@ impl StreamingTranscriptionRequest {
         Ok(self)
     }
 
+    /// Hint the expected spoken language (for example `"en"` or `"ja"`).
     pub fn with_language(mut self, language: impl Into<String>) -> Result<Self, Error> {
         let language = language.into();
         if language.trim().is_empty() {
@@ -519,6 +560,7 @@ impl StreamingTranscriptionRequest {
         Ok(self)
     }
 
+    /// Supply an optional domain vocabulary or context prompt.
     pub fn with_prompt(mut self, prompt: impl Into<String>) -> Result<Self, Error> {
         let prompt = prompt.into();
         if prompt.trim().is_empty() {
@@ -531,31 +573,38 @@ impl StreamingTranscriptionRequest {
         Ok(self)
     }
 
+    /// Control whether non-final interim transcript hypotheses should be emitted.
     pub const fn with_interim_results(mut self, enabled: bool) -> Self {
         self.interim_results = enabled;
         self
     }
 
+    /// Return the configured input MIME media type.
     pub fn media_type(&self) -> &str {
         &self.media_type
     }
 
+    /// Return the configured audio sample rate in Hertz, if set.
     pub const fn sample_rate_hz(&self) -> Option<u32> {
         self.sample_rate_hz
     }
 
+    /// Return the configured audio channel count, if set.
     pub const fn channels(&self) -> Option<u16> {
         self.channels
     }
 
+    /// Return the optional language hint.
     pub fn language(&self) -> Option<&str> {
         self.language.as_deref()
     }
 
+    /// Return the optional context prompt.
     pub fn prompt(&self) -> Option<&str> {
         self.prompt.as_deref()
     }
 
+    /// Return whether interim non-final transcript deltas are enabled.
     pub const fn interim_results(&self) -> bool {
         self.interim_results
     }
@@ -565,16 +614,24 @@ impl StreamingTranscriptionRequest {
 #[derive(Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct TranscriptionStreamCompletion {
+    /// Complete aggregated transcript text.
     pub text: String,
+    /// Detected or configured spoken language, if reported.
     pub language: Option<String>,
+    /// Total transcribed audio duration in seconds, if reported.
     pub duration_seconds: Option<f64>,
+    /// Final timed transcript segments, if available.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<TranscriptSegment>,
+    /// Provider response metadata.
     #[serde(default)]
     pub metadata: ResponseMetadata,
+    /// Reported usage counts.
     pub usage: Usage,
+    /// Non-fatal warnings emitted during the session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    /// Additional provider-specific completion metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
@@ -596,6 +653,7 @@ impl fmt::Debug for TranscriptionStreamCompletion {
 }
 
 impl TranscriptionStreamCompletion {
+    /// Construct completion metadata from the final transcript `text` and `usage`.
     pub fn new(text: impl Into<String>, usage: Usage) -> Self {
         Self {
             text: text.into(),
@@ -609,9 +667,18 @@ impl TranscriptionStreamCompletion {
 #[derive(Serialize)]
 #[non_exhaustive]
 pub enum TranscriptionStreamTerminal {
+    /// Transcription completed cleanly with final text and metadata.
     Completed(Box<TranscriptionStreamCompletion>),
-    Failed { error: Error },
-    Cancelled { reason: String },
+    /// Transcription failed after stream establishment.
+    Failed {
+        /// Sanitized terminal error.
+        error: Error,
+    },
+    /// Transcription was cancelled before completion.
+    Cancelled {
+        /// Sanitized cancellation reason.
+        reason: String,
+    },
 }
 
 impl fmt::Debug for TranscriptionStreamTerminal {
@@ -637,20 +704,31 @@ impl fmt::Debug for TranscriptionStreamTerminal {
 #[derive(Serialize)]
 #[non_exhaustive]
 pub enum TranscriptionStreamEvent {
+    /// Session handshake succeeded and transcription has started.
     Started {
+        /// Provider response metadata.
         #[serde(default)]
         metadata: ResponseMetadata,
     },
+    /// Incremental interim or finalized transcript segment.
     TranscriptDelta {
+        /// Recognized transcript text.
         text: String,
+        /// `true` when this text has been finalized rather than an interim hypothesis.
         is_final: bool,
+        /// Optional timestamped segment detail.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         segment: Option<TranscriptSegment>,
     },
+    /// Voice activity detector observed speech onset.
     SpeechStarted,
+    /// Voice activity detector observed speech offset.
     SpeechEnded,
+    /// Provider detected an utterance boundary.
     UtteranceEnd,
+    /// Non-fatal provider warning emitted mid-stream.
     Warning(Warning),
+    /// Unique terminal event closing the transcription stream.
     Terminal(TranscriptionStreamTerminal),
 }
 
@@ -781,6 +859,7 @@ where
 /// Streaming speech-to-text transcription contract.
 #[async_trait]
 pub trait StreamingTranscriptionModel: Model {
+    /// Establish a live transcription session consuming `audio` chunks.
     async fn stream_transcribe(
         &self,
         request: StreamingTranscriptionRequest,

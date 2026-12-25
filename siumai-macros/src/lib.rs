@@ -1,8 +1,25 @@
-//! Procedural macros for defining typed Siumai tools.
+//! Procedural macros for defining typed, callable Siumai tools.
 //!
-//! `#[tool]` preserves the original function and generates a separate factory returning
-//! `siumai_runtime::Tool`. The factory accepts the function's `#[state]` parameters and
-//! derives the tool's input schema from the parameters supplied by the model.
+//! This crate provides the [`tool`] attribute macro (re-exported as `#[siumai::tool]` when the
+//! `macros` feature is enabled on `siumai`).
+//!
+//! # How `#[tool]` Works
+//!
+//! - **Preserves the original function**: the annotated `fn` or `async fn` remains directly
+//!   callable in normal Rust code and unit tests with its original signature (minus `#[state]`
+//!   helper attributes).
+//! - **Generates a typed factory**: emits a sibling `<fn>_tool(...) -> siumai_runtime::Tool`
+//!   factory (customizable via `factory = "..."`) with the same visibility and generics.
+//! - **Injects host state & runtime context**: parameters marked `#[state]` become owned,
+//!   `Clone + Send + Sync + 'static` factory arguments excluded from the model's JSON Schema; an
+//!   optional `ToolContext` parameter receives per-invocation runtime metadata and cancellation.
+//! - **Derives schemas & execution metadata**: remaining parameters form a `serde::Deserialize +
+//!   schemars::JsonSchema` input schema, doc comments become the default tool description, and
+//!   attributes configure `name`, `description`, `read_only`, `parallel_safe`, `needs_approval`,
+//!   `to_model_output`, `strict`, `input_examples`, `allowed_callers`, `blocking`, `revision`, and
+//!   `crate`.
+//!
+//! See [`tool`] for full attribute documentation and examples.
 
 #![deny(unsafe_code)]
 

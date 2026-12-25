@@ -7,6 +7,7 @@ pub use siumai_providers_compat::deepseek::{
 };
 pub use siumai_providers_compat::{BearerCredential, CredentialRequest};
 
+/// Known DeepSeek model identifier constants and catalog verification metadata.
 pub mod models {
     pub use siumai_providers_compat::deepseek::models::{
         ALL, ALL_CHAT, ALL_RESPONSES, DEEPSEEK_CHAT, DEEPSEEK_FLASH, DEEPSEEK_REASONER,
@@ -16,6 +17,7 @@ pub mod models {
     };
 }
 
+/// Typed DeepSeek options for Chat Completions, Responses, and Anthropic Messages modes.
 pub mod options {
     pub use siumai_providers_compat::deepseek::{
         DeepSeekChatOptions, DeepSeekMessagesEffort, DeepSeekMessagesOptions,

@@ -77,6 +77,7 @@ where
 
 /// Source of a shared [`TranscriptionModel`] for [`crate::transcribe`].
 pub trait TranscriptionModelSource: Send + 'static {
+    /// Resolve this source into a shared audio transcription model handle.
     fn resolve_transcription_model(self) -> Result<Arc<dyn TranscriptionModel>, Error>;
 }
 

@@ -22,69 +22,88 @@ use crate::model::{
 /// registrations, and separate provider-owned support evidence rather than
 /// the provider as a whole.
 pub trait Provider: Send + Sync {
+    /// Return the canonical provider identifier.
     fn provider_id(&self) -> &ProviderId;
 }
 
 /// A configured provider that constructs lightweight language model handles.
 pub trait LanguageModelProvider: Provider {
+    /// Concrete [`LanguageModel`] handle type returned by this provider.
     type Model: LanguageModel;
 
+    /// Construct a lightweight, network-free language model handle for `model`.
     fn language_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// A configured provider that constructs lightweight embedding model handles.
 pub trait EmbeddingModelProvider: Provider {
+    /// Concrete [`EmbeddingModel`] handle type returned by this provider.
     type Model: EmbeddingModel;
 
+    /// Construct a lightweight, network-free embedding model handle for `model`.
     fn embedding_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// A configured provider that constructs lightweight rerank model handles.
 pub trait RerankModelProvider: Provider {
+    /// Concrete [`RerankModel`] handle type returned by this provider.
     type Model: RerankModel;
 
+    /// Construct a lightweight, network-free rerank model handle for `model`.
     fn rerank_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// A configured provider that constructs lightweight image model handles.
 pub trait ImageModelProvider: Provider {
+    /// Concrete [`ImageModel`] handle type returned by this provider.
     type Model: ImageModel;
 
+    /// Construct a lightweight, network-free image generation model handle for `model`.
     fn image_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// A configured provider that constructs lightweight speech model handles.
 pub trait SpeechModelProvider: Provider {
+    /// Concrete [`SpeechModel`] handle type returned by this provider.
     type Model: SpeechModel;
 
+    /// Construct a lightweight, network-free buffered speech model handle for `model`.
     fn speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// A configured provider that constructs lightweight streaming speech model handles.
 pub trait StreamingSpeechModelProvider: Provider {
+    /// Concrete [`StreamingSpeechModel`] handle type returned by this provider.
     type Model: StreamingSpeechModel;
 
+    /// Construct a lightweight, network-free streaming speech model handle for `model`.
     fn streaming_speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// A configured provider that constructs lightweight image editing model handles.
 pub trait ImageEditModelProvider: Provider {
+    /// Concrete [`ImageEditModel`] handle type returned by this provider.
     type Model: ImageEditModel;
 
+    /// Construct a lightweight, network-free image editing model handle for `model`.
     fn image_edit_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// A configured provider that constructs lightweight transcription model handles.
 pub trait TranscriptionModelProvider: Provider {
+    /// Concrete [`TranscriptionModel`] handle type returned by this provider.
     type Model: TranscriptionModel;
 
+    /// Construct a lightweight, network-free buffered transcription model handle for `model`.
     fn transcription_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// A configured provider that constructs lightweight streaming transcription model handles.
 pub trait StreamingTranscriptionModelProvider: Provider {
+    /// Concrete [`StreamingTranscriptionModel`] handle type returned by this provider.
     type Model: StreamingTranscriptionModel;
 
+    /// Construct a lightweight, network-free streaming transcription model handle for `model`.
     fn streaming_transcription_model(
         &self,
         model: ModelId,
@@ -93,8 +112,10 @@ pub trait StreamingTranscriptionModelProvider: Provider {
 
 /// A configured provider that constructs lightweight asynchronous video model handles.
 pub trait VideoModelProvider: Provider {
+    /// Concrete [`VideoModel`] handle type returned by this provider.
     type Model: VideoModel;
 
+    /// Construct a lightweight, network-free video generation model handle for `model`.
     fn video_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
@@ -284,17 +305,21 @@ impl Eq for ProviderInstanceId {}
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ReplayAudience {
+    /// Audited official vendor endpoint audience.
     Official(ReplayDomainId),
+    /// Caller-declared custom gateway, self-hosted, or private endpoint audience.
     Custom(ReplayDomainId),
 }
 
 impl ReplayAudience {
+    /// Borrow the underlying [`ReplayDomainId`] label.
     pub fn id(&self) -> &ReplayDomainId {
         match self {
             Self::Official(id) | Self::Custom(id) => id,
         }
     }
 
+    /// Return `true` when this audience represents an official provider origin.
     pub const fn is_official(&self) -> bool {
         matches!(self, Self::Official(_))
     }
@@ -313,6 +338,7 @@ pub struct ReplayDomain {
 }
 
 impl ReplayDomain {
+    /// Construct a replay domain scoped to an official provider `audience`.
     pub fn official(audience: ReplayDomainId) -> Self {
         Self {
             audience: ReplayAudience::Official(audience),
@@ -320,6 +346,7 @@ impl ReplayDomain {
         }
     }
 
+    /// Construct a replay domain scoped to a caller-declared custom `audience`.
     pub fn custom(audience: ReplayDomainId) -> Self {
         Self {
             audience: ReplayAudience::Custom(audience),
@@ -327,15 +354,18 @@ impl ReplayDomain {
         }
     }
 
+    /// Narrow this replay domain to a specific account, workspace, project, or deployment label.
     pub fn with_caller_scope(mut self, caller_scope: ReplayDomainId) -> Self {
         self.caller_scope = Some(caller_scope);
         self
     }
 
+    /// Borrow the replay audience.
     pub fn audience(&self) -> &ReplayAudience {
         &self.audience
     }
 
+    /// Borrow the optional caller-defined sub-scope label.
     pub fn caller_scope(&self) -> Option<&ReplayDomainId> {
         self.caller_scope.as_ref()
     }
@@ -356,6 +386,7 @@ pub struct ProviderScope {
 }
 
 impl ProviderScope {
+    /// Create a minimal scope identifying only the canonical `provider`.
     pub fn new(provider: ProviderId) -> Self {
         Self {
             provider,
@@ -366,42 +397,51 @@ impl ProviderScope {
         }
     }
 
+    /// Set the technical platform identifier (for example `"vertex"` or `"public-api"`).
     pub fn with_platform(mut self, platform: PlatformId) -> Self {
         self.platform = Some(platform);
         self
     }
 
+    /// Set the wire protocol identifier.
     pub fn with_protocol(mut self, protocol: ProtocolId) -> Self {
         self.protocol = Some(protocol);
         self
     }
 
+    /// Set the API mode identifier (for example `"responses"`, `"messages"`, or `"converse"`).
     pub fn with_api_mode(mut self, api_mode: ApiModeId) -> Self {
         self.api_mode = Some(api_mode);
         self
     }
 
+    /// Set the non-secret [`ReplayDomain`] isolating opaque provider state.
     pub fn with_replay_domain(mut self, replay_domain: ReplayDomain) -> Self {
         self.replay_domain = Some(replay_domain);
         self
     }
 
+    /// Return the canonical provider identifier.
     pub fn provider_id(&self) -> &ProviderId {
         &self.provider
     }
 
+    /// Return the optional technical platform identifier.
     pub fn platform(&self) -> Option<&PlatformId> {
         self.platform.as_ref()
     }
 
+    /// Return the optional wire protocol identifier.
     pub fn protocol(&self) -> Option<&ProtocolId> {
         self.protocol.as_ref()
     }
 
+    /// Return the optional API mode identifier.
     pub fn api_mode(&self) -> Option<&ApiModeId> {
         self.api_mode.as_ref()
     }
 
+    /// Return the optional [`ReplayDomain`].
     pub fn replay_domain(&self) -> Option<&ReplayDomain> {
         self.replay_domain.as_ref()
     }
@@ -495,15 +535,25 @@ impl<'de> Deserialize<'de> for ModelId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ModelOperation {
+    /// Buffered language generation (`LanguageModel::generate`).
     Generate,
+    /// Streaming language generation (`LanguageModel::stream`).
     Stream,
+    /// Batch text embedding (`EmbeddingModel::embed`).
     Embed,
+    /// Document relevance reranking (`RerankModel::rerank`).
     Rerank,
+    /// Text-to-image generation (`ImageModel::generate_image`).
     GenerateImage,
+    /// Image editing and inpainting (`ImageEditModel::edit_image`).
     EditImage,
+    /// Text-to-speech synthesis (`SpeechModel::synthesize`).
     SynthesizeSpeech,
+    /// Speech-to-text transcription (`TranscriptionModel::transcribe`).
     Transcribe,
+    /// Asynchronous video job submission (`VideoModel::submit_video`).
     SubmitVideo,
+    /// Asynchronous video job status polling (`VideoModel::video_status`).
     GetVideoStatus,
 }
 
@@ -527,28 +577,39 @@ impl ModelOperation {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ModelLookupError {
+    /// The registered provider does not expose a factory for `family`.
     #[error("provider `{provider}` does not expose the {family:?} family")]
     UnsupportedFamily {
+        /// Canonical provider identifier.
         provider: ProviderId,
+        /// Requested model family.
         family: ModelFamily,
     },
+    /// Supplied model identifier failed [`ModelId::new`] validation.
     #[error(transparent)]
     InvalidModelId(#[from] InvalidId),
+    /// Supplied `route:model` or structured model reference was invalid.
     #[error("invalid model reference: {source}")]
     InvalidModelReference {
+        /// Underlying reference parsing error.
         #[source]
         source: Error,
     },
+    /// The provider's model factory returned an error while constructing the handle.
     #[error("model construction failed: {source}")]
     Construction {
+        /// Underlying construction error.
         #[source]
         source: Error,
     },
+    /// A factory returned a handle whose descriptor disagreed with its registration scope.
     #[error(
         "provider registration returned an inconsistent model descriptor: expected {expected:?}, got {actual:?}"
     )]
     IdentityMismatch {
+        /// Expected descriptor derived from the registration.
         expected: Box<ModelDescriptor>,
+        /// Actual descriptor reported by the constructed model handle.
         actual: Box<ModelDescriptor>,
     },
 }
@@ -557,21 +618,29 @@ pub enum ModelLookupError {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ProviderRegistrationError {
+    /// Attempted to bind or merge a scope belonging to a different canonical provider.
     #[error("provider registration expected `{expected}` but received scope for `{found}`")]
     ProviderMismatch {
+        /// Provider ID owning the registration.
         expected: ProviderId,
+        /// Conflicting provider ID on the incoming scope or registration.
         found: ProviderId,
     },
+    /// Attempted to bind or merge a model family that is already bound on this registration.
     #[error(
         "provider registration already contains a {family:?} binding for {existing:?}; cannot add {incoming:?}"
     )]
     DuplicateFamily {
+        /// Conflicting model family.
         family: ModelFamily,
+        /// Scope of the existing binding.
         existing: Box<ProviderScope>,
+        /// Scope of the rejected duplicate binding.
         incoming: Box<ProviderScope>,
     },
 }
 
+/// Thread-safe synchronous factory closure constructing erased model handles for a [`ModelId`].
 pub type ModelFactory<T> =
     Arc<dyn Fn(ModelId) -> Result<Arc<T>, ModelLookupError> + Send + Sync + 'static>;
 
@@ -672,6 +741,7 @@ impl ProviderRegistration {
         }
     }
 
+    /// Start a registration initialized with a [`LanguageModel`] factory.
     pub fn from_language(
         scope: impl Into<Arc<ProviderScope>>,
         factory: ModelFactory<dyn LanguageModel>,
@@ -683,6 +753,7 @@ impl ProviderRegistration {
             .expect("initial family scope defines the registration provider")
     }
 
+    /// Start a registration initialized with an [`EmbeddingModel`] factory.
     pub fn from_embedding(
         scope: impl Into<Arc<ProviderScope>>,
         factory: ModelFactory<dyn EmbeddingModel>,
@@ -694,6 +765,7 @@ impl ProviderRegistration {
             .expect("initial family scope defines the registration provider")
     }
 
+    /// Start a registration initialized with a [`RerankModel`] factory.
     pub fn from_rerank(
         scope: impl Into<Arc<ProviderScope>>,
         factory: ModelFactory<dyn RerankModel>,
@@ -705,6 +777,7 @@ impl ProviderRegistration {
             .expect("initial family scope defines the registration provider")
     }
 
+    /// Start a registration initialized with an [`ImageModel`] factory.
     pub fn from_image(
         scope: impl Into<Arc<ProviderScope>>,
         factory: ModelFactory<dyn ImageModel>,
@@ -716,6 +789,7 @@ impl ProviderRegistration {
             .expect("initial family scope defines the registration provider")
     }
 
+    /// Start a registration initialized with an [`ImageEditModel`] factory.
     pub fn from_image_edit(
         scope: impl Into<Arc<ProviderScope>>,
         factory: ModelFactory<dyn ImageEditModel>,
@@ -727,6 +801,7 @@ impl ProviderRegistration {
             .expect("initial family scope defines the registration provider")
     }
 
+    /// Start a registration initialized with a [`SpeechModel`] factory.
     pub fn from_speech(
         scope: impl Into<Arc<ProviderScope>>,
         factory: ModelFactory<dyn SpeechModel>,
@@ -738,6 +813,7 @@ impl ProviderRegistration {
             .expect("initial family scope defines the registration provider")
     }
 
+    /// Start a registration initialized with a [`TranscriptionModel`] factory.
     pub fn from_transcription(
         scope: impl Into<Arc<ProviderScope>>,
         factory: ModelFactory<dyn TranscriptionModel>,
@@ -749,6 +825,7 @@ impl ProviderRegistration {
             .expect("initial family scope defines the registration provider")
     }
 
+    /// Start a registration initialized with a [`VideoModel`] factory.
     pub fn from_video(
         scope: impl Into<Arc<ProviderScope>>,
         factory: ModelFactory<dyn VideoModel>,
@@ -760,10 +837,12 @@ impl ProviderRegistration {
             .expect("initial family scope defines the registration provider")
     }
 
+    /// Return the canonical provider identifier owning this registration.
     pub fn provider_id(&self) -> &ProviderId {
         &self.provider_id
     }
 
+    /// Return the technical [`ProviderScope`] bound for `family`, if registered.
     pub fn scope(&self, family: ModelFamily) -> Option<&ProviderScope> {
         self.scope_arc(family).map(Arc::as_ref)
     }
@@ -781,14 +860,17 @@ impl ProviderRegistration {
         }
     }
 
+    /// Return the API mode bound for `family`, if any.
     pub fn api_mode(&self, family: ModelFamily) -> Option<&ApiModeId> {
         self.scope(family).and_then(|scope| scope.api_mode())
     }
 
+    /// Return the technical platform bound for `family`, if any.
     pub fn platform(&self, family: ModelFamily) -> Option<&PlatformId> {
         self.scope(family).and_then(|scope| scope.platform())
     }
 
+    /// Return the wire protocol bound for `family`, if any.
     pub fn protocol(&self, family: ModelFamily) -> Option<&ProtocolId> {
         self.scope(family).and_then(|scope| scope.protocol())
     }
@@ -847,6 +929,7 @@ impl ProviderRegistration {
         registration.supports_family(family).then_some(registration)
     }
 
+    /// Attach a [`LanguageModel`] factory for the same canonical provider.
     pub fn bind_language(
         mut self,
         scope: impl Into<Arc<ProviderScope>>,
@@ -858,6 +941,7 @@ impl ProviderRegistration {
         Ok(self)
     }
 
+    /// Attach an [`EmbeddingModel`] factory for the same canonical provider.
     pub fn bind_embedding(
         mut self,
         scope: impl Into<Arc<ProviderScope>>,
@@ -869,6 +953,7 @@ impl ProviderRegistration {
         Ok(self)
     }
 
+    /// Attach a [`RerankModel`] factory for the same canonical provider.
     pub fn bind_rerank(
         mut self,
         scope: impl Into<Arc<ProviderScope>>,
@@ -880,6 +965,7 @@ impl ProviderRegistration {
         Ok(self)
     }
 
+    /// Attach an [`ImageModel`] factory for the same canonical provider.
     pub fn bind_image(
         mut self,
         scope: impl Into<Arc<ProviderScope>>,
@@ -891,6 +977,7 @@ impl ProviderRegistration {
         Ok(self)
     }
 
+    /// Attach an [`ImageEditModel`] factory for the same canonical provider.
     pub fn bind_image_edit(
         mut self,
         scope: impl Into<Arc<ProviderScope>>,
@@ -902,6 +989,7 @@ impl ProviderRegistration {
         Ok(self)
     }
 
+    /// Attach a [`SpeechModel`] factory for the same canonical provider.
     pub fn bind_speech(
         mut self,
         scope: impl Into<Arc<ProviderScope>>,
@@ -913,6 +1001,7 @@ impl ProviderRegistration {
         Ok(self)
     }
 
+    /// Attach a [`TranscriptionModel`] factory for the same canonical provider.
     pub fn bind_transcription(
         mut self,
         scope: impl Into<Arc<ProviderScope>>,
@@ -924,6 +1013,7 @@ impl ProviderRegistration {
         Ok(self)
     }
 
+    /// Attach a [`VideoModel`] factory for the same canonical provider.
     pub fn bind_video(
         mut self,
         scope: impl Into<Arc<ProviderScope>>,
@@ -970,6 +1060,7 @@ impl ProviderRegistration {
         Ok(self)
     }
 
+    /// Resolve a validated [`LanguageModel`] handle for `model`.
     pub fn language_model(
         &self,
         model: ModelId,
@@ -987,6 +1078,7 @@ impl ProviderRegistration {
         )
     }
 
+    /// Resolve a validated [`EmbeddingModel`] handle for `model`.
     pub fn embedding_model(
         &self,
         model: ModelId,
@@ -1004,6 +1096,7 @@ impl ProviderRegistration {
         )
     }
 
+    /// Resolve a validated [`RerankModel`] handle for `model`.
     pub fn rerank_model(&self, model: ModelId) -> Result<Arc<dyn RerankModel>, ModelLookupError> {
         let binding = self
             .rerank
@@ -1018,6 +1111,7 @@ impl ProviderRegistration {
         )
     }
 
+    /// Resolve a validated [`ImageModel`] handle for `model`.
     pub fn image_model(&self, model: ModelId) -> Result<Arc<dyn ImageModel>, ModelLookupError> {
         let binding = self
             .image
@@ -1032,6 +1126,7 @@ impl ProviderRegistration {
         )
     }
 
+    /// Resolve a validated [`ImageEditModel`] handle for `model`.
     pub fn image_edit_model(
         &self,
         model: ModelId,
@@ -1049,6 +1144,7 @@ impl ProviderRegistration {
         )
     }
 
+    /// Resolve a validated [`VideoModel`] handle for `model`.
     pub fn video_model(&self, model: ModelId) -> Result<Arc<dyn VideoModel>, ModelLookupError> {
         let binding = self
             .video
@@ -1063,6 +1159,7 @@ impl ProviderRegistration {
         )
     }
 
+    /// Resolve a validated [`SpeechModel`] handle for `model`.
     pub fn speech_model(&self, model: ModelId) -> Result<Arc<dyn SpeechModel>, ModelLookupError> {
         let binding = self
             .speech
@@ -1077,6 +1174,7 @@ impl ProviderRegistration {
         )
     }
 
+    /// Resolve a validated [`TranscriptionModel`] handle for `model`.
     pub fn transcription_model(
         &self,
         model: ModelId,

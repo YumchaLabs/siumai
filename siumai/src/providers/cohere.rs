@@ -18,10 +18,12 @@ pub use siumai_provider_cohere::{
     CohereTranscriptionRequest, CohereTranscriptions,
 };
 
+/// Known Cohere model identifier constants.
 pub mod models {
     pub use siumai_provider_cohere::models::*;
 }
 
+/// Typed Cohere options for v2 Chat, embeddings, reranking, and transcription.
 pub mod options {
     pub use siumai_provider_cohere::provider_options::{
         CohereChatOptions, CohereCitationMode, CohereCitationOptions, CohereDocument,

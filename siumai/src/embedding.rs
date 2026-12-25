@@ -79,6 +79,7 @@ where
 
 /// Source that resolves into a shared [`EmbeddingModel`] handle for [`embed_text`] and [`embed_many`].
 pub trait EmbeddingModelSource: Send + 'static {
+    /// Resolve this source into a shared embedding model handle.
     fn resolve_embedding_model(self) -> Result<Arc<dyn EmbeddingModel>, Error>;
 }
 
@@ -92,9 +93,13 @@ impl_model_sources!(
 /// Result returned by [`embed_text`] for a single embedded text input.
 #[derive(Clone, PartialEq)]
 pub struct EmbedResult {
+    /// Dense embedding vector for the input text.
     pub embedding: Vec<f32>,
+    /// Token usage reported by the provider (with unknown counts preserved).
     pub usage: Usage,
+    /// Provider response metadata such as model ID and request ID.
     pub metadata: ResponseMetadata,
+    /// Non-fatal warnings emitted while encoding or decoding the request.
     pub warnings: Vec<Warning>,
 }
 
@@ -157,7 +162,7 @@ impl_fluent_call!(EmbedTextCall, EmbedResult);
 
 /// Build one embedding request for a batch of text values in input order.
 ///
-/// When the batch exceeds the model's declared [`EmbeddingLimits::max_inputs`] (or an
+/// When the batch exceeds the model's declared [`crate::EmbeddingLimits::max_inputs`] (or an
 /// explicit [`EmbedManyCall::chunk_size`]), `embed_many` automatically splits the inputs
 /// into ordered chunks and executes up to [`EmbedManyCall::max_parallel_calls`] chunks
 /// concurrently, preserving input order and reconciling usage across chunks.
@@ -200,7 +205,7 @@ impl EmbedManyCall {
 
     /// Override the maximum number of inputs per request chunk.
     ///
-    /// When the model also declares [`EmbeddingLimits::max_inputs`], the smaller positive cap
+    /// When the model also declares [`crate::EmbeddingLimits::max_inputs`], the smaller positive cap
     /// is used so requests never exceed provider limits.
     pub fn chunk_size(mut self, chunk_size: usize) -> Self {
         self.chunk_size = Some(chunk_size);

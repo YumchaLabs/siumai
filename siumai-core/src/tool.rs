@@ -52,16 +52,24 @@ pub struct ToolSpec {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ToolSpecParts {
+    /// Model-visible tool name (`1..=128` ASCII letters, digits, `-`, or `_`).
     pub name: String,
+    /// Optional human-readable description shown to the model.
     pub description: Option<String>,
+    /// JSON Schema object or boolean describing accepted tool arguments.
     pub input_schema: Value,
+    /// Optional hint requesting strict provider-side argument schema adherence.
     pub strict: Option<bool>,
+    /// Optional example JSON input objects illustrating valid calls.
     pub input_examples: Vec<Value>,
+    /// Optional list of callers permitted to invoke this tool (for example `"direct"` or `"code_execution"`).
     pub allowed_callers: Vec<String>,
+    /// Tool-scoped durable provider annotations.
     pub provider_annotations: ToolAnnotations,
 }
 
 impl ToolSpecParts {
+    /// Construct minimal [`ToolSpecParts`] with default optional metadata.
     pub fn new(name: impl Into<String>, description: Option<String>, input_schema: Value) -> Self {
         Self {
             name: name.into(),
@@ -76,6 +84,7 @@ impl ToolSpecParts {
 }
 
 impl ToolSpec {
+    /// Validate and construct a new model-visible [`ToolSpec`].
     pub fn new(
         name: impl Into<String>,
         description: Option<String>,
@@ -118,45 +127,55 @@ impl ToolSpec {
         })
     }
 
+    /// Return the validated model-visible tool name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Return the optional tool description shown to the model.
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
     }
 
+    /// Borrow the JSON Schema defining the tool's input payload.
     pub fn input_schema(&self) -> &Value {
         &self.input_schema
     }
 
+    /// Return the optional strict-schema enforcement hint.
     pub const fn strict(&self) -> Option<bool> {
         self.strict
     }
 
+    /// Borrow the list of model-visible JSON input examples.
     pub fn input_examples(&self) -> &[Value] {
         &self.input_examples
     }
 
+    /// Borrow the list of permitted caller labels.
     pub fn allowed_callers(&self) -> &[String] {
         &self.allowed_callers
     }
 
+    /// Borrow durable tool-scoped provider annotations.
     pub fn annotations(&self) -> &ToolAnnotations {
         &self.provider_annotations
     }
 
+    /// Set the strict-schema hint for supporting providers.
     pub const fn with_strict(mut self, strict: bool) -> Self {
         self.strict = Some(strict);
         self
     }
 
+    /// Attach validated JSON object examples illustrating valid tool inputs.
     pub fn with_input_examples(mut self, examples: Vec<Value>) -> Result<Self, InvalidToolSpec> {
         validate_input_examples(&examples)?;
         self.input_examples = examples;
         Ok(self)
     }
 
+    /// Restrict or annotate which callers may invoke this tool on supporting APIs.
     pub fn with_allowed_callers<I, S>(mut self, callers: I) -> Result<Self, InvalidToolSpec>
     where
         I: IntoIterator<Item = S>,
@@ -168,6 +187,7 @@ impl ToolSpec {
         Ok(self)
     }
 
+    /// Attach a typed tool-scoped provider annotation (such as a cache breakpoint).
     pub fn with_provider_annotation<T>(
         mut self,
         annotation: &T,
@@ -179,6 +199,7 @@ impl ToolSpec {
         Ok(self)
     }
 
+    /// Decompose this tool specification into owned [`ToolSpecParts`].
     pub fn into_parts(self) -> ToolSpecParts {
         ToolSpecParts {
             name: self.name,
@@ -277,18 +298,30 @@ impl<'de> Deserialize<'de> for ToolSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ExecutionOwner {
+    /// Executed locally by the host application or Siumai runtime.
     Local,
-    Provider { provider: ProviderId },
+    /// Executed remotely by the named provider's hosted tool infrastructure.
+    Provider {
+        /// Owning provider identifier.
+        provider: ProviderId,
+    },
 }
 
 /// Invalid canonical tool input.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum InvalidToolInput {
+    /// Measuring or encoding the JSON value failed.
     #[error("tool input could not be encoded as JSON")]
     Encoding,
+    /// Encoded JSON payload exceeded the byte limit.
     #[error("tool input is {actual} encoded bytes; maximum is {maximum}")]
-    TooLarge { actual: usize, maximum: usize },
+    TooLarge {
+        /// Measured UTF-8 JSON byte length.
+        actual: usize,
+        /// Maximum permitted byte length.
+        maximum: usize,
+    },
 }
 
 /// One parsed JSON value used as the semantic input of an executable tool call.
@@ -305,10 +338,12 @@ pub struct ToolInput {
 }
 
 impl ToolInput {
+    /// Validate and wrap a parsed JSON value under [`DEFAULT_TOOL_INPUT_BYTE_LIMIT`].
     pub fn new(value: Value) -> Result<Self, InvalidToolInput> {
         Self::with_byte_limit(value, DEFAULT_TOOL_INPUT_BYTE_LIMIT)
     }
 
+    /// Validate and wrap a parsed JSON value under a tighter custom byte ceiling.
     pub fn with_byte_limit(value: Value, maximum: usize) -> Result<Self, InvalidToolInput> {
         let maximum = maximum.min(DEFAULT_TOOL_INPUT_BYTE_LIMIT);
         let encoded_json_bytes = serde_json::to_vec(&value)
@@ -326,14 +361,17 @@ impl ToolInput {
         })
     }
 
+    /// Borrow the underlying parsed JSON argument value.
     pub fn value(&self) -> &Value {
         &self.value
     }
 
+    /// Return the measured encoded JSON byte size of this input.
     pub fn encoded_json_bytes(&self) -> usize {
         self.encoded_json_bytes
     }
 
+    /// Consume this wrapper and return the inner JSON value.
     pub fn into_value(self) -> Value {
         self.value
     }
@@ -362,14 +400,18 @@ impl<'de> Deserialize<'de> for ToolInput {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum InvalidToolCall {
+    /// Tool call identifier was empty, oversized, or contained control characters.
     #[error(
         "tool call ID must be non-empty, at most {MAX_TOOL_CALL_ID_BYTES} bytes, and contain no control characters"
     )]
     InvalidId,
+    /// Tool name violated the ASCII tool identifier rules.
     #[error("tool call name must be 1..=128 ASCII letters, digits, '-' or '_'")]
     InvalidName,
+    /// Attempted to construct a portable executable [`ToolCall`] with provider ownership.
     #[error("provider-owned tool activity is not a portable executable tool call")]
     ProviderOwned,
+    /// Tool input JSON violated size or encoding constraints.
     #[error(transparent)]
     Input(#[from] InvalidToolInput),
 }
@@ -377,16 +419,22 @@ pub enum InvalidToolCall {
 /// Owned components returned when decomposing a [`ToolCall`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCallParts {
+    /// Provider-assigned opaque call identifier.
     pub id: String,
+    /// Invoked tool name.
     pub name: String,
+    /// Bounded parsed JSON input arguments.
     pub input: ToolInput,
+    /// Execution owner for this call.
     pub owner: ExecutionOwner,
 }
 
 /// Immutable identity of a local executable binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolBindingIdentity {
+    /// Tool name bound in the runtime.
     pub name: String,
+    /// Digest identifying the bound schema, revision, and policy.
     pub fingerprint: String,
 }
 
@@ -401,6 +449,7 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
+    /// Validate and construct a [`ToolCall`] with explicit [`ExecutionOwner`].
     pub fn new(
         id: impl Into<String>,
         name: impl Into<String>,
@@ -415,6 +464,7 @@ impl ToolCall {
         })
     }
 
+    /// Validate and construct a locally executed [`ToolCall`].
     pub fn local(
         id: impl Into<String>,
         name: impl Into<String>,
@@ -423,6 +473,7 @@ impl ToolCall {
         Self::new(id, name, arguments, ExecutionOwner::Local)
     }
 
+    /// Rebuild and validate a [`ToolCall`] from decomposed [`ToolCallParts`].
     pub fn from_parts(parts: ToolCallParts) -> Result<Self, InvalidToolCall> {
         let ToolCallParts {
             id,
@@ -447,26 +498,32 @@ impl ToolCall {
         })
     }
 
+    /// Return the provider-assigned opaque tool call identifier.
     pub fn id(&self) -> &str {
         &self.id
     }
 
+    /// Return the invoked tool name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Borrow the bounded [`ToolInput`] wrapper.
     pub fn input(&self) -> &ToolInput {
         &self.input
     }
 
+    /// Borrow the parsed JSON arguments value.
     pub fn arguments(&self) -> &Value {
         self.input.value()
     }
 
+    /// Return the execution owner for this call.
     pub fn owner(&self) -> &ExecutionOwner {
         &self.owner
     }
 
+    /// Decompose this call into owned [`ToolCallParts`].
     pub fn into_parts(self) -> ToolCallParts {
         ToolCallParts {
             id: self.id,
@@ -525,20 +582,32 @@ fn is_valid_tool_name(value: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ToolResultPart {
-    Text { text: String },
+    /// Plain text result fragment.
+    Text {
+        /// UTF-8 text content.
+        text: String,
+    },
+    /// Multimodal attachment returned by a tool (such as an image or audio clip).
     Media(MediaPart),
-    Json { value: Value },
+    /// Structured JSON fragment returned by a tool.
+    Json {
+        /// JSON value.
+        value: Value,
+    },
 }
 
 impl ToolResultPart {
+    /// Construct a text [`ToolResultPart`].
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text { text: text.into() }
     }
 
+    /// Construct a media [`ToolResultPart`].
     pub fn media(media: MediaPart) -> Self {
         Self::Media(media)
     }
 
+    /// Construct a structured JSON [`ToolResultPart`].
     pub fn json(value: Value) -> Self {
         Self::Json { value }
     }
@@ -548,18 +617,26 @@ impl ToolResultPart {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ToolOutcome {
+    /// Tool succeeded with a single JSON value.
     Success {
+        /// Structured JSON result.
         value: Value,
     },
     /// Multimodal successful tool outcome containing text, media, or structured JSON parts.
     Parts {
+        /// Ordered multimodal result parts.
         parts: Vec<ToolResultPart>,
     },
+    /// Host policy or approval workflow denied executing the tool call.
     Denied {
+        /// Sanitized denial reason visible to the model.
         reason: String,
     },
+    /// Tool execution failed with a recoverable or non-retryable error.
     ExecutionFailed {
+        /// Sanitized failure summary returned to the model.
         message: String,
+        /// Whether retrying the call with adjusted or identical arguments may succeed.
         retryable: bool,
         /// Optional provider-native or integration-specific diagnostic data.
         ///
@@ -569,16 +646,20 @@ pub enum ToolOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<Value>,
     },
+    /// Tool execution was cancelled before producing a result.
     Cancelled {
+        /// Sanitized cancellation reason.
         reason: String,
     },
 }
 
 impl ToolOutcome {
+    /// Construct a [`ToolOutcome::Success`] carrying `value`.
     pub fn success(value: Value) -> Self {
         Self::Success { value }
     }
 
+    /// Construct a multimodal [`ToolOutcome::Parts`] outcome.
     pub fn parts(parts: Vec<ToolResultPart>) -> Self {
         Self::Parts { parts }
     }
@@ -587,8 +668,11 @@ impl ToolOutcome {
 /// A tool result retains its call identity and typed outcome.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolResult {
+    /// Opaque identifier matching the originating [`ToolCall::id`].
     pub call_id: String,
+    /// Name of the tool that produced this result.
     pub name: String,
+    /// Typed success, denial, failure, or cancellation outcome.
     pub outcome: ToolOutcome,
 }
 

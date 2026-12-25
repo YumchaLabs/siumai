@@ -19,6 +19,7 @@ pub use siumai_provider_openai::{
     OpenAiLanguageCapabilities, OpenAiProfile, OpenAiProvider, OpenAiProviderBuilder,
 };
 
+/// Known OpenAI model identifier constants, classification, and shutdown advisories.
 pub mod models {
     pub use siumai_provider_openai::{
         GPT_5_5, GPT_5_5_PRO, GPT_5_6, GPT_5_6_LUNA, GPT_5_6_SOL, GPT_5_6_TERRA, GPT_6_1_SOL,
@@ -29,12 +30,14 @@ pub mod models {
     };
 }
 
+/// Shared OpenAI request controls used across Chat Completions and Responses.
 pub mod common {
     pub use siumai_provider_openai::{
         OpenAiReasoningEffort, OpenAiServiceTier, OpenAiTextVerbosity,
     };
 }
 
+/// OpenAI Chat Completions model handle and typed request options.
 pub mod chat_completions {
     pub use super::common::{OpenAiReasoningEffort, OpenAiServiceTier, OpenAiTextVerbosity};
     pub use siumai_provider_openai::{
@@ -43,6 +46,7 @@ pub mod chat_completions {
     };
 }
 
+/// OpenAI prompt-cache options and content-level cache annotations.
 pub mod prompt_cache {
     pub use siumai_provider_openai::prompt_cache::{
         OpenAiContentOptions, OpenAiPromptCacheMode, OpenAiPromptCacheOptions,
@@ -50,6 +54,7 @@ pub mod prompt_cache {
     };
 }
 
+/// OpenAI text embedding model handle, options, and model constants.
 pub mod embeddings {
     pub use siumai_provider_openai::{
         OpenAiEmbeddingModel, OpenAiEmbeddingOptions, TEXT_EMBEDDING_3_LARGE,
@@ -57,6 +62,7 @@ pub mod embeddings {
     };
 }
 
+/// OpenAI image generation and image editing models, options, and constants.
 pub mod images {
     pub use siumai_provider_openai::{
         CHATGPT_IMAGE_LATEST, DALL_E_2, DALL_E_3, GPT_IMAGE_1, GPT_IMAGE_1_5,
@@ -71,7 +77,9 @@ pub mod images {
     };
 }
 
+/// OpenAI buffered speech synthesis and audio transcription APIs.
 pub mod audio {
+    /// OpenAI text-to-speech model handle, options, and model constants.
     pub mod speech {
         pub use siumai_provider_openai::{
             GPT_4O_MINI_TTS, GPT_4O_MINI_TTS_2025_03_20, GPT_4O_MINI_TTS_2025_12_15,
@@ -79,6 +87,7 @@ pub mod audio {
         };
     }
 
+    /// OpenAI audio transcription model handle, options, and model constants.
     pub mod transcription {
         pub use siumai_provider_openai::{
             GPT_4O_MINI_TRANSCRIBE, GPT_4O_MINI_TRANSCRIBE_2025_03_20,
@@ -91,7 +100,9 @@ pub mod audio {
     }
 }
 
+/// OpenAI-native REST resource APIs (batches, conversations, files, models, and vector stores).
 pub mod resources {
+    /// OpenAI Batch API resource client and typed batch records.
     pub mod batches {
         pub use siumai_provider_openai::{
             OpenAiBatch, OpenAiBatchCompletionWindow, OpenAiBatchCreateRequest,
@@ -101,6 +112,7 @@ pub mod resources {
         };
     }
 
+    /// OpenAI Conversations resource client and item types.
     pub mod conversations {
         pub use siumai_provider_openai::{
             OpenAiConversation, OpenAiConversationCreateRequest, OpenAiConversationDeleted,
@@ -110,6 +122,7 @@ pub mod resources {
         };
     }
 
+    /// OpenAI Files upload, download, and reference types.
     pub mod files {
         pub use siumai_provider_openai::{
             OpenAiBinaryContent, OpenAiFile, OpenAiFileDeleted, OpenAiFileExpirationAnchor,
@@ -118,10 +131,12 @@ pub mod resources {
         };
     }
 
+    /// OpenAI remote model catalog client and model object types.
     pub mod remote_models {
         pub use siumai_provider_openai::{OpenAiModelObject, OpenAiModels};
     }
 
+    /// OpenAI Vector Stores resource client and chunking configuration types.
     pub mod vector_stores {
         pub use siumai_provider_openai::{
             OpenAiChunkingStrategy, OpenAiStaticChunkingSettings, OpenAiVectorStore,
@@ -231,6 +246,7 @@ pub mod responses {
     };
 }
 
+/// Explicit opt-in namespace for unstable OpenAI APIs (skills, Realtime, Responses WebSocket).
 pub mod experimental {
     /// OpenAI Responses beta APIs.
     pub mod responses {
@@ -238,6 +254,7 @@ pub mod experimental {
             OpenAiPersistentReasoning, OpenAiPersistentReasoningDeadline,
         };
     }
+    /// OpenAI Skills directory and version management APIs.
     pub mod skills {
         pub use siumai_provider_openai::experimental::skills::{
             OpenAiDeletedSkill, OpenAiDeletedSkillVersion, OpenAiSkill, OpenAiSkillFile,
@@ -246,6 +263,7 @@ pub mod experimental {
         };
     }
 
+    /// OpenAI Realtime and Realtime Translation WebSocket sessions (`openai-realtime` feature).
     #[cfg(feature = "openai-realtime")]
     pub mod realtime {
         pub use siumai_provider_openai::experimental::realtime::{
@@ -271,6 +289,7 @@ pub mod experimental {
             TranslationAudioDeltaEvent, TranslationSessionState, UnknownRealtimeEvent,
         };
 
+        /// Low-level connector and socket primitives for custom Realtime transports.
         pub mod advanced {
             pub use siumai_provider_openai::experimental::realtime::advanced::{
                 OpenAiRealtimeConnectRequest, OpenAiRealtimeConnector, OpenAiRealtimeSocket,
@@ -279,6 +298,7 @@ pub mod experimental {
         }
     }
 
+    /// Persistent OpenAI Responses WebSocket sessions (`openai-responses-websocket` feature).
     #[cfg(feature = "openai-responses-websocket")]
     pub mod responses_websocket {
         pub use siumai_provider_openai::experimental::responses_websocket::{

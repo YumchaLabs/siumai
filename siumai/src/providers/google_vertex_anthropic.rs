@@ -8,6 +8,7 @@ pub use siumai_provider_anthropic::vertex::{
     GoogleVertexTokenSource,
 };
 
+/// Known Claude-on-Vertex model identifier constants.
 pub mod models {
     pub use siumai_provider_anthropic::vertex::{
         CLAUDE_FABLE_5, CLAUDE_FABLE_5_1, CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5_20251001,
@@ -18,6 +19,7 @@ pub mod models {
     };
 }
 
+/// Typed Anthropic-on-Vertex Messages options, thinking controls, and context management.
 pub mod options {
     pub use siumai_provider_anthropic::vertex::{
         ClearThinkingEdit, ClearThinkingKeep, ClearToolInputs, ClearToolUsesEdit, CompactionEdit,
@@ -28,6 +30,7 @@ pub mod options {
     };
 }
 
+/// Node-scoped prompt-cache and tool annotations for Claude on Vertex AI.
 pub mod annotations {
     pub use siumai_provider_anthropic::vertex::{
         GoogleVertexAnthropicAnnotationResolver, GoogleVertexAnthropicCacheTtl,
@@ -37,6 +40,7 @@ pub mod annotations {
     };
 }
 
+/// Hosted tool configuration types supported by Claude on Vertex AI.
 pub mod tools {
     pub use siumai_provider_anthropic::vertex::{
         ComputerToolOptions, TextEditorToolOptions, WebSearchToolOptions,

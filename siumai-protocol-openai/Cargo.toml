@@ -12,6 +12,10 @@ readme = "../README.md"
 keywords = ["llm", "ai", "openai", "protocol"]
 categories = ["api-bindings"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 siumai-core = { workspace = true, default-features = false }
 serde.workspace = true

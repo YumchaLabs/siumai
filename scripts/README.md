@@ -20,6 +20,9 @@ python3 scripts/test-workspace.py flagship
 
 # One release-level workspace/all-features suite
 python3 scripts/test-workspace.py full
+
+# Compile all 14 facade examples with their declared minimal Cargo features
+python3 scripts/test-workspace.py examples
 ```
 
 Useful options:
@@ -72,8 +75,11 @@ cargo check -p siumai --no-default-features --features openai,runtime,json-schem
 cargo check -p siumai --no-default-features --features ollama,runtime --example ollama_local
 cargo check -p siumai --no-default-features --features openai,anthropic,google,runtime --example provider_switching
 cargo check -p siumai --no-default-features --features openai,ollama,registry --example registry_and_builder
-cargo check -p siumai --no-default-features --features openai,server --example axum_ui_stream
+cargo check -p siumai --no-default-features --features openai,server-ui --example axum_ui_stream
 cargo check -p siumai --no-default-features --features openai,runtime --example multimodal_and_embeddings
+cargo check -p siumai --no-default-features --features runtime,json-schema,macros --example tool_repair_and_multimodal_output
+cargo check -p siumai --no-default-features --features deepgram-streaming,elevenlabs-streaming --example streaming_audio_and_catalog
+python3 -B scripts/test-workspace.py examples
 cargo test -p siumai --doc --all-features
 cargo metadata --format-version 1 --locked --no-deps
 cargo doc -p siumai-provider-openai --all-features --no-deps

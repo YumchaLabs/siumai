@@ -15,6 +15,10 @@ categories = ["api-bindings"]
 [lib]
 doctest = false
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 siumai-core = { workspace = true, default-features = false }
 siumai-compat-core = { workspace = true, default-features = false, features = ["anthropic-compatible"] }

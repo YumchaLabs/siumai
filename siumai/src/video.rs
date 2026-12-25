@@ -18,6 +18,7 @@ use crate::{CallOptions, Error, ErrorKind};
 /// Source of a shared [`VideoModel`] for [`start_video`], [`video_status`], [`generate_video`],
 /// and [`wait_for_video`].
 pub trait VideoModelSource: Send + 'static {
+    /// Resolve this source into a shared video generation model handle.
     fn resolve_video_model(self) -> Result<Arc<dyn VideoModel>, Error>;
 }
 

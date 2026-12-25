@@ -30,22 +30,28 @@ impl fmt::Debug for Cancellation {
 }
 
 impl Cancellation {
+    /// Create a new active (uncancelled) cancellation handle.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Signal cancellation to this handle and all derived child handles.
     pub fn cancel(&self) {
         self.token.cancel();
     }
 
+    /// Return `true` if cancellation has already been signaled.
     pub fn is_cancelled(&self) -> bool {
         self.token.is_cancelled()
     }
 
+    /// Return a future that completes once cancellation is signaled.
     pub fn cancelled(&self) -> WaitForCancellationFuture<'_> {
         self.token.cancelled()
     }
 
+    /// Derive a child cancellation handle that cancels when this handle cancels,
+    /// without propagating child cancellation back to the parent.
     pub fn child(&self) -> Self {
         Self {
             token: self.token.child_token(),
@@ -82,20 +88,30 @@ impl RetryIntent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum CallOptionsError {
+    /// Relative timeout was zero.
     #[error("call timeout must be greater than zero")]
     ZeroTimeout,
+    /// Relative timeout overflowed [`Instant`] arithmetic on this platform.
     #[error("call timeout is too large for this platform")]
     TimeoutTooLarge,
+    /// Caller attempt cap was set to zero.
     #[error("caller attempt cap must allow at least one total attempt")]
     ZeroAttempts,
+    /// Custom HTTP header name was empty, oversized, or contained invalid token characters.
     #[error("custom call header name is invalid")]
     InvalidHeaderName,
+    /// Custom HTTP header value was oversized or contained disallowed characters.
     #[error("custom call header value is invalid or exceeds byte limit")]
     InvalidHeaderValue,
+    /// Custom HTTP header collides with a transport- or credential-protected header.
     #[error("custom call header is protected and cannot be set per call")]
     ProtectedHeader,
+    /// Custom HTTP header count exceeded [`MAX_CALL_HEADERS`].
     #[error("custom call headers exceed the {maximum}-header limit")]
-    TooManyHeaders { maximum: usize },
+    TooManyHeaders {
+        /// Maximum number of per-call custom headers permitted.
+        maximum: usize,
+    },
 }
 
 impl From<CallOptionsError> for Error {
@@ -108,47 +124,109 @@ impl From<CallOptionsError> for Error {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ProviderOptionError {
+    /// Provider option namespace failed [`ProviderId`] validation.
     #[error("provider options namespace `{0}` is invalid")]
     InvalidNamespace(String),
+    /// Serialized provider options were not a JSON object.
     #[error("provider options for `{namespace}` must serialize to an object")]
-    ExpectedObject { namespace: String },
+    ExpectedObject {
+        /// Offending provider namespace.
+        namespace: String,
+    },
+    /// Provider option attempted to override a protected credential, endpoint, or transport path.
     #[error("provider option `{path}` is protected and cannot be set per call")]
-    ProtectedField { path: String },
+    ProtectedField {
+        /// Rejected option field path.
+        path: String,
+    },
+    /// Options namespace did not match the target provider.
     #[error("provider options namespace `{actual}` does not match `{expected}`")]
-    NamespaceMismatch { expected: String, actual: String },
+    NamespaceMismatch {
+        /// Target provider namespace.
+        expected: String,
+        /// Supplied options namespace.
+        actual: String,
+    },
+    /// Provider options declared an invalid API mode identifier.
     #[error("provider options API mode `{0}` is invalid")]
     InvalidApiMode(String),
+    /// Typed provider options targeted a different model family or API mode.
     #[error(
         "typed provider options target {actual_family:?}/{actual_api_mode:?} does not match {expected_family:?}/{expected_api_mode:?}"
     )]
     TargetMismatch {
+        /// Expected model family of the selected model.
         expected_family: ModelFamily,
+        /// Expected API mode of the selected model, if scoped.
         expected_api_mode: Option<String>,
+        /// Model family declared by the typed options.
         actual_family: ModelFamily,
+        /// API mode declared by the typed options, if scoped.
         actual_api_mode: Option<String>,
     },
+    /// Total provider option entries on one call exceeded [`MAX_PROVIDER_OPTION_ENTRIES`].
     #[error("provider options exceed the {maximum}-entry call limit")]
-    TooManyEntries { maximum: usize },
+    TooManyEntries {
+        /// Maximum permitted entry count.
+        maximum: usize,
+    },
+    /// Distinct provider option targets on one call exceeded [`MAX_PROVIDER_OPTION_TARGETS`].
     #[error("provider options exceed the {maximum}-target call limit")]
-    TooManyTargets { maximum: usize },
+    TooManyTargets {
+        /// Maximum permitted distinct target count.
+        maximum: usize,
+    },
+    /// Combined encoded size across all provider options on one call exceeded [`MAX_PROVIDER_OPTION_TOTAL_BYTES`].
     #[error("provider options exceed the {maximum}-byte aggregate call limit")]
-    AggregateTooLarge { maximum: usize },
+    AggregateTooLarge {
+        /// Maximum aggregate byte size.
+        maximum: usize,
+    },
+    /// Instance-sensitive options were attached without binding to a concrete model instance.
     #[error("instance-sensitive provider options for `{namespace}` require an exact model binding")]
-    InstanceBindingRequired { namespace: String },
+    InstanceBindingRequired {
+        /// Provider namespace requiring exact binding.
+        namespace: String,
+    },
+    /// Required provider options were bound to a different route, scope, or provider instance.
     #[error("provider options for `{provider}` do not match the selected exact target")]
-    ExactTargetMismatch { provider: String },
+    ExactTargetMismatch {
+        /// Provider namespace of the mismatched option entry.
+        provider: String,
+    },
+    /// More than one raw option patch was attached for the same exact target.
     #[error("raw provider options for one exact target may be configured only once")]
     DuplicateRawTarget,
+    /// Raw option JSON bytes failed to parse.
     #[error("raw provider options contain invalid JSON: {0}")]
     InvalidJson(String),
+    /// A single provider option patch exceeded its maximum encoded byte size.
     #[error("provider options exceed the {maximum}-byte limit")]
-    TooLarge { maximum: usize },
+    TooLarge {
+        /// Maximum permitted per-patch byte size.
+        maximum: usize,
+    },
+    /// Provider option JSON exceeded the maximum nesting depth.
     #[error("provider options exceed the maximum JSON nesting depth of {maximum}")]
-    TooDeep { maximum: usize },
+    TooDeep {
+        /// Maximum permitted nesting depth.
+        maximum: usize,
+    },
+    /// Provider option JSON exceeded the maximum field count.
     #[error("provider options exceed the {maximum}-field limit")]
-    TooManyFields { maximum: usize },
+    TooManyFields {
+        /// Maximum permitted total object fields.
+        maximum: usize,
+    },
+    /// Provider codec rejected a specific option field or combination.
     #[error("provider rejected option `{path}`: {reason}")]
-    Rejected { path: String, reason: String },
+    Rejected {
+        /// Field path rejected by the provider.
+        path: String,
+        /// Sanitized explanation of why the option was rejected.
+        reason: String,
+    },
+    /// Serializing a typed provider option struct failed.
     #[error("failed to serialize provider options: {0}")]
     Serialization(String),
 }
@@ -159,7 +237,9 @@ pub enum ProviderOptionError {
 /// provider still owns request-body schema and relationship validation after
 /// core has checked the exact target and generic resource bounds.
 pub trait TypedProviderOptions: Serialize {
+    /// Canonical provider namespace (must be a valid [`ProviderId`]).
     const NAMESPACE: &'static str;
+    /// Model family to which this option struct applies.
     const MODEL_FAMILY: ModelFamily;
     /// Exact API mode for mode-specific options; `None` denotes a family-wide contract.
     const API_MODE: Option<&'static str> = None;
@@ -284,18 +364,22 @@ impl ProviderOptions {
         })
     }
 
+    /// Return the provider namespace owning these options.
     pub fn namespace(&self) -> &ProviderId {
         &self.namespace
     }
 
+    /// Borrow the serialized JSON object map for this option patch.
     pub fn value(&self) -> &Map<String, Value> {
         &self.value
     }
 
+    /// Return `true` when constructed via the checked raw escape hatch rather than a typed struct.
     pub fn is_raw(&self) -> bool {
         matches!(self.kind, ProviderOptionKind::Raw)
     }
 
+    /// Return the target [`ModelFamily`] for typed options, or `None` for raw options.
     pub fn model_family(&self) -> Option<ModelFamily> {
         match self.kind {
             ProviderOptionKind::Typed { family, .. } => Some(family),
@@ -303,6 +387,7 @@ impl ProviderOptions {
         }
     }
 
+    /// Return the optional API mode scope for typed options, or `None` for family-wide/raw options.
     pub fn api_mode(&self) -> Option<&ApiModeId> {
         match &self.kind {
             ProviderOptionKind::Typed { api_mode, .. } => api_mode.as_ref(),
@@ -310,10 +395,12 @@ impl ProviderOptions {
         }
     }
 
+    /// Return the measured encoded JSON byte size of this option patch.
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }
 
+    /// Return `true` if this option patch requires an exact configured-instance binding.
     pub fn is_instance_sensitive(&self) -> bool {
         matches!(
             self.kind,
@@ -403,18 +490,22 @@ impl ProviderOptionTarget {
         }
     }
 
+    /// Return the provider identifier targeted by this entry.
     pub fn provider(&self) -> &ProviderId {
         &self.provider
     }
 
+    /// Return the model family targeted by this entry.
     pub const fn family(&self) -> ModelFamily {
         self.family
     }
 
+    /// Return the optional API mode targeted by this entry.
     pub fn api_mode(&self) -> Option<&ApiModeId> {
         self.api_mode.as_ref()
     }
 
+    /// Return `true` when bound to a specific configured provider instance.
     pub const fn is_instance_bound(&self) -> bool {
         matches!(self.binding, ProviderOptionBinding::Model { .. })
     }
@@ -505,10 +596,12 @@ impl fmt::Debug for ProviderOptionSelection<'_> {
 }
 
 impl<'a> ProviderOptionSelection<'a> {
+    /// Iterate over all matching typed [`ProviderOptions`] entries in insertion order.
     pub fn typed(&self) -> impl ExactSizeIterator<Item = &'a ProviderOptions> + '_ {
         self.typed.iter().copied()
     }
 
+    /// Return the matching checked-raw override patch, if configured for this model.
     pub const fn raw_override(&self) -> Option<&'a ProviderOptions> {
         self.raw_override
     }
@@ -581,10 +674,12 @@ impl ProviderOptionPatch {
         Ok(Self { target, options })
     }
 
+    /// Return whether this patch targets the exact configured `model`.
     pub fn matches_model<M: Model + ?Sized>(&self, model: &M) -> bool {
         self.target.matches_model(model, model.route_id())
     }
 
+    /// Return whether two patches target the exact same provider, family, mode, route, and instance.
     pub fn same_target(&self, other: &Self) -> bool {
         self.target == other.target
     }
@@ -641,6 +736,7 @@ impl fmt::Debug for CallOptions {
 }
 
 impl CallOptions {
+    /// Return the resolved absolute deadline for this call, if set.
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -650,6 +746,7 @@ impl CallOptions {
         self.timeout
     }
 
+    /// Borrow the cooperative [`Cancellation`] token attached to this call.
     pub fn cancellation(&self) -> &Cancellation {
         &self.cancellation
     }
@@ -661,6 +758,7 @@ impl CallOptions {
             .fold(0usize, usize::saturating_add)
     }
 
+    /// Return the caller-configured [`RetryIntent`] for this call.
     pub fn retry(&self) -> RetryIntent {
         self.retry
     }
@@ -679,6 +777,7 @@ impl CallOptions {
         self
     }
 
+    /// Return `true` if any typed or raw provider options are attached to this call.
     pub fn has_provider_options(&self) -> bool {
         !self.exact_provider_options.is_empty()
     }
@@ -954,6 +1053,7 @@ impl CallOptions {
         Ok(())
     }
 
+    /// Set an absolute wall-clock [`Instant`] deadline for this call.
     pub fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
         self
@@ -994,6 +1094,7 @@ impl CallOptions {
         Ok(self)
     }
 
+    /// Attach a cooperative [`Cancellation`] token to this call.
     pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
         self.cancellation = cancellation;
         self
@@ -1094,9 +1195,13 @@ const ANNOTATION_PROTECTED_FIELDS: &[&str] = &[
 const MAX_PROVIDER_OPTION_BYTES: usize = 64 * 1024;
 const MAX_PROVIDER_OPTION_DEPTH: usize = 32;
 const MAX_PROVIDER_OPTION_FIELDS: usize = 1024;
+/// Maximum number of provider option entries accepted in a single [`CallOptions`].
 pub const MAX_PROVIDER_OPTION_ENTRIES: usize = 64;
+/// Maximum number of distinct [`ProviderOptionTarget`] values in a single [`CallOptions`].
 pub const MAX_PROVIDER_OPTION_TARGETS: usize = 32;
+/// Maximum aggregate JSON byte size across all provider options in a single [`CallOptions`] (512 KiB).
 pub const MAX_PROVIDER_OPTION_TOTAL_BYTES: usize = 512 * 1024;
+/// Maximum number of per-call custom HTTP headers accepted by [`CallOptions::with_header`].
 pub const MAX_CALL_HEADERS: usize = 32;
 const MAX_CALL_HEADER_NAME_BYTES: usize = 128;
 const MAX_CALL_HEADER_VALUE_BYTES: usize = 4 * 1024;

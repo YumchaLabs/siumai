@@ -1,13 +1,32 @@
-//! Native Anthropic provider integration for Siumai.
+//! Native Anthropic Claude provider integration for Siumai.
 //!
-//! This crate owns Anthropic identity, authentication, official endpoint policy,
-//! typed Messages options, durable prompt-cache annotations, model catalog introspection,
-//! and provider-native resource APIs. Canonical Anthropic Messages wire semantics
-//! and reusable execution live in the protocol and compatible-engine crates.
+//! This crate owns Anthropic identity, API-key and custom authentication, official endpoint policy,
+//! typed Messages options, prompt-cache and file annotations, model catalog introspection, and
+//! provider-native resource APIs. Canonical Anthropic Messages wire codecs and reusable execution
+//! live in `siumai-protocol-anthropic` and `siumai-compat-core`.
 //!
-//! Use `provider.models().list(AnthropicModelListRequest::new()).await?` or
-//! `provider.models().retrieve(id).await?` through [`AnthropicProvider::models`].
-//! [`siumai_core::list_all_models`] follows forward cursors on the same provider.
+//! # Primary Entry Points
+//!
+//! - [`AnthropicProvider`] / [`AnthropicProviderBuilder`] — synchronous, network-free provider
+//!   construction (`AnthropicProvider::from_env()` or `AnthropicProvider::builder(...)`), creating
+//!   [`AnthropicLanguageModel`] handles and [`siumai_core::ProviderRegistration`] entries.
+//! - **Typed controls & caching**: [`AnthropicMessagesOptions`] and [`AnthropicThinking`] configure
+//!   thinking budgets/efforts, service tiers, inference geography, and context management;
+//!   [`AnthropicMessageCache`], [`AnthropicContentOptions`], and [`AnthropicToolOptions`] attach
+//!   durable prompt-cache breakpoints and Anthropic file references to individual nodes.
+//! - **Hosted tools & metadata**: [`AnthropicTool`] exposes Anthropic server tools (web search,
+//!   web fetch, computer use, text editor, advisor, MCP toolsets), and
+//!   [`AnthropicLanguageResponseExt`] inspects typed response metadata and cache-creation usage.
+//! - **Native resources** ([`resources`]): [`AnthropicProvider::models`] (paired with
+//!   [`siumai_core::list_all_models`]), [`AnthropicProvider::files`],
+//!   [`AnthropicProvider::message_batches`], [`AnthropicProvider::tokens`], and
+//!   [`AnthropicProvider::skills`].
+//!
+//! # Optional Features
+//!
+//! - `vertex` — enables the `vertex` module with `GoogleVertexAnthropicProvider`, Google bearer
+//!   token authentication, regional Vertex endpoint routing, and Vertex-specific Messages options
+//!   and annotations for Claude on Google Cloud Vertex AI.
 #![deny(unsafe_code)]
 
 mod annotations;
