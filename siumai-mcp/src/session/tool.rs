@@ -1,23 +1,29 @@
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
 
+use base64::Engine as _;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CallToolResult, ClientJsonRpcMessage, ClientRequest,
-    ErrorData, GetExtensions, JsonObject, MetaObject, ServerResult,
+    CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotificationParam,
+    ClientJsonRpcMessage, ClientRequest, ContentBlock, ErrorData, GetExtensions, JsonObject,
+    MetaObject, RequestId, ResourceContents, ServerResult,
 };
-use rmcp::service::{RequestHandle, RoleClient, ServiceError};
+use rmcp::service::{Peer, RequestHandle, RoleClient, ServiceError};
 use serde_json::{Value, json};
-use siumai_core::{CallOptions, Cancellation, Error, ErrorKind};
+use siumai_core::{CallOptions, Cancellation, Error, ErrorKind, MediaPart, ToolResultPart};
 use siumai_runtime::ToolContext;
 use siumai_runtime::tool::{EffectCertainty, ToolEffect, ToolExecutionError};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::limits::fits_json;
+use crate::limits::{JsonBudget, fits_json};
 use crate::{McpCatalogFingerprint, McpError};
 
 use super::{McpProgress, McpSession, OperationControl, service_error};
+
+const MAX_MCP_TOOL_ERROR_BYTES: usize = 4 * 1024;
+const CANCEL_NOTIFICATION_TIMEOUT: Duration = Duration::from_millis(500);
 
 impl McpSession {
     pub(crate) async fn execute_bound_tool(
@@ -107,11 +113,16 @@ impl McpSession {
             }
         };
         if result.is_error == Some(true) {
-            return Ok(siumai_runtime::ToolOutput::recoverable_error(
-                "MCP peer reported a tool error",
-            ));
+            let message = extract_sanitized_tool_error(&result);
+            return Ok(siumai_runtime::ToolOutput::recoverable_error(message));
         }
-        if !fits_json(&result, self.0.config.limits.max_result_bytes()) {
+        let max_result_bytes = self.0.config.limits.max_result_bytes();
+        if has_multimodal_content(&result) {
+            let parts = map_multimodal_tool_result(result, max_result_bytes)
+                .map_err(|message| failure(message, EffectCertainty::Applied))?;
+            return Ok(siumai_runtime::ToolOutput::parts(parts));
+        }
+        if !fits_json(&result, max_result_bytes) {
             return Err(failure(
                 "MCP tool result exceeded the configured byte limit",
                 EffectCertainty::Applied,
@@ -125,6 +136,222 @@ impl McpSession {
         })?;
         Ok(siumai_runtime::ToolOutput::value(value))
     }
+}
+
+fn has_multimodal_content(result: &CallToolResult) -> bool {
+    result.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Image(_)
+                | ContentBlock::Audio(_)
+                | ContentBlock::Resource(_)
+                | ContentBlock::ResourceLink(_)
+        )
+    })
+}
+
+fn extract_sanitized_tool_error(result: &CallToolResult) -> String {
+    const FALLBACK: &str = "MCP peer reported a tool error";
+    const ELLIPSIS: &str = "...";
+    let mut combined = String::new();
+    let mut truncated = false;
+
+    let append_segment = |out: &mut String, truncated: &mut bool, raw: &str| {
+        let mut segment = String::new();
+        for ch in raw.chars() {
+            if ch == '\n' {
+                segment.push('\n');
+            } else if ch.is_control() {
+                segment.push(' ');
+            } else {
+                segment.push(ch);
+            }
+        }
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return;
+        }
+        if !out.is_empty() {
+            if out.len() + 1 > MAX_MCP_TOOL_ERROR_BYTES {
+                *truncated = true;
+                return;
+            }
+            out.push('\n');
+        }
+        let remaining = MAX_MCP_TOOL_ERROR_BYTES.saturating_sub(out.len());
+        if segment.len() <= remaining {
+            out.push_str(segment);
+        } else {
+            let end = segment.floor_char_boundary(remaining);
+            out.push_str(&segment[..end]);
+            *truncated = true;
+        }
+    };
+
+    for block in &result.content {
+        if truncated {
+            break;
+        }
+        match block {
+            ContentBlock::Text(text) => append_segment(&mut combined, &mut truncated, &text.text),
+            ContentBlock::Resource(embedded) => {
+                if let ResourceContents::TextResourceContents { text, .. } = &embedded.resource {
+                    append_segment(&mut combined, &mut truncated, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if truncated {
+        let body_limit = MAX_MCP_TOOL_ERROR_BYTES.saturating_sub(ELLIPSIS.len());
+        let cut = combined.floor_char_boundary(combined.len().min(body_limit));
+        combined.truncate(cut);
+        let trimmed_len = combined.trim_end().len();
+        combined.truncate(trimmed_len);
+        combined.push_str(ELLIPSIS);
+    }
+
+    if combined.trim().is_empty() {
+        FALLBACK.to_owned()
+    } else {
+        combined
+    }
+}
+
+fn map_multimodal_tool_result(
+    result: CallToolResult,
+    max_result_bytes: usize,
+) -> Result<Vec<ToolResultPart>, &'static str> {
+    let mut parts = Vec::with_capacity(
+        result
+            .content
+            .len()
+            .saturating_add(usize::from(result.structured_content.is_some())),
+    );
+    let mut remaining = max_result_bytes;
+
+    let charge = |remaining: &mut usize, bytes: usize| -> Result<(), &'static str> {
+        *remaining = remaining
+            .checked_sub(bytes)
+            .ok_or("MCP tool result exceeded the configured byte limit")?;
+        Ok(())
+    };
+
+    let decode_bounded_base64 =
+        |encoded: &str, remaining: &mut usize| -> Result<Vec<u8>, &'static str> {
+            let trimmed = encoded.trim();
+            // Bound encoded length before allocating the decoded buffer (base64 expands by <= 4/3).
+            let max_encoded = remaining.saturating_mul(2).saturating_add(4);
+            if trimmed.len() > max_encoded {
+                return Err("MCP tool result exceeded the configured byte limit");
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(trimmed)
+                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+                .map_err(|_| "MCP tool result contained invalid base64 media data")?;
+            charge(remaining, decoded.len())?;
+            Ok(decoded)
+        };
+
+    for block in result.content {
+        match block {
+            ContentBlock::Text(text) => {
+                charge(&mut remaining, text.text.len())?;
+                parts.push(ToolResultPart::text(text.text));
+            }
+            ContentBlock::Image(image) => {
+                if image.mime_type.trim().is_empty() {
+                    return Err("MCP tool result image is missing a MIME type");
+                }
+                charge(&mut remaining, image.mime_type.len())?;
+                let bytes = decode_bounded_base64(&image.data, &mut remaining)?;
+                parts.push(ToolResultPart::media(MediaPart::bytes(
+                    image.mime_type,
+                    bytes,
+                )));
+            }
+            ContentBlock::Audio(audio) => {
+                if audio.mime_type.trim().is_empty() {
+                    return Err("MCP tool result audio is missing a MIME type");
+                }
+                charge(&mut remaining, audio.mime_type.len())?;
+                let bytes = decode_bounded_base64(&audio.data, &mut remaining)?;
+                parts.push(ToolResultPart::media(MediaPart::bytes(
+                    audio.mime_type,
+                    bytes,
+                )));
+            }
+            ContentBlock::Resource(embedded) => match embedded.resource {
+                ResourceContents::TextResourceContents { text, .. } => {
+                    charge(&mut remaining, text.len())?;
+                    parts.push(ToolResultPart::text(text));
+                }
+                ResourceContents::BlobResourceContents {
+                    uri,
+                    mime_type,
+                    blob,
+                    ..
+                } => {
+                    let mime_type =
+                        mime_type.unwrap_or_else(|| "application/octet-stream".to_owned());
+                    charge(&mut remaining, mime_type.len().saturating_add(uri.len()))?;
+                    let bytes = decode_bounded_base64(&blob, &mut remaining)?;
+                    let media = MediaPart::bytes(mime_type, bytes).with_name(uri);
+                    parts.push(ToolResultPart::media(media));
+                }
+                other => {
+                    let value = serde_json::to_value(&other)
+                        .map_err(|_| "MCP tool result could not be encoded")?;
+                    let mut budget = JsonBudget::new(remaining);
+                    if !budget.charge(&value) {
+                        return Err("MCP tool result exceeded the configured byte limit");
+                    }
+                    let encoded_len = serde_json::to_vec(&value)
+                        .map_err(|_| "MCP tool result could not be encoded")?
+                        .len();
+                    charge(&mut remaining, encoded_len)?;
+                    parts.push(ToolResultPart::json(value));
+                }
+            },
+            ContentBlock::ResourceLink(resource) => {
+                let value = serde_json::to_value(&resource)
+                    .map_err(|_| "MCP tool result could not be encoded")?;
+                let mut budget = JsonBudget::new(remaining);
+                if !budget.charge(&value) {
+                    return Err("MCP tool result exceeded the configured byte limit");
+                }
+                let encoded_len = serde_json::to_vec(&value)
+                    .map_err(|_| "MCP tool result could not be encoded")?
+                    .len();
+                charge(&mut remaining, encoded_len)?;
+                parts.push(ToolResultPart::json(value));
+            }
+            other => {
+                let value = serde_json::to_value(&other)
+                    .map_err(|_| "MCP tool result could not be encoded")?;
+                let mut budget = JsonBudget::new(remaining);
+                if !budget.charge(&value) {
+                    return Err("MCP tool result exceeded the configured byte limit");
+                }
+                let encoded_len = serde_json::to_vec(&value)
+                    .map_err(|_| "MCP tool result could not be encoded")?
+                    .len();
+                charge(&mut remaining, encoded_len)?;
+                parts.push(ToolResultPart::json(value));
+            }
+        }
+    }
+
+    if let Some(structured) = result.structured_content {
+        let mut budget = JsonBudget::new(remaining);
+        if !budget.charge(&structured) {
+            return Err("MCP tool result exceeded the configured byte limit");
+        }
+        parts.push(ToolResultPart::json(structured));
+    }
+
+    Ok(parts)
 }
 
 fn is_pre_execution_rpc_error(code: i32) -> bool {
@@ -184,6 +411,14 @@ fn call_failure_message(error: &Error) -> &'static str {
     }
 }
 
+pub(super) fn cancellation_reason(error: &Error) -> &'static str {
+    match error.kind() {
+        ErrorKind::Timeout => "request timed out",
+        ErrorKind::Cancelled => "request cancelled by caller",
+        _ => "request interrupted",
+    }
+}
+
 const QUEUED: u8 = 0;
 const SUBMITTED: u8 = 1;
 const STOPPED: u8 = 2;
@@ -199,6 +434,7 @@ struct DispatchInner {
     cancellation: Cancellation,
     session: CancellationToken,
     stopped: CancellationToken,
+    request_id: StdMutex<Option<RequestId>>,
 }
 
 impl DispatchState {
@@ -206,7 +442,17 @@ impl DispatchState {
         let ClientJsonRpcMessage::Request(request) = message else {
             return None;
         };
-        request.request.extensions().get::<Self>().cloned()
+        let dispatch = request.request.extensions().get::<Self>().cloned()?;
+        let mut slot = dispatch
+            .0
+            .request_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(request.id.clone());
+        }
+        drop(slot);
+        Some(dispatch)
     }
 
     /// Establish the point after which a local transport failure cannot rule out a remote effect.
@@ -221,6 +467,13 @@ impl DispatchState {
                 .is_ok()
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0.stopped.is_cancelled()
+            || self.0.session.is_cancelled()
+            || self.0.cancellation.is_cancelled()
+            || Instant::now() >= self.0.deadline
+    }
+
     pub(crate) async fn stopped(&self) {
         self.0.stopped.cancelled().await;
     }
@@ -228,10 +481,16 @@ impl DispatchState {
 
 pub(super) struct RequestLifetime {
     dispatch: DispatchState,
+    peer: Peer<RoleClient>,
+    notified: AtomicBool,
 }
 
 impl RequestLifetime {
-    pub(super) fn new(control: &OperationControl, session: CancellationToken) -> Self {
+    pub(super) fn new(
+        control: &OperationControl,
+        session: CancellationToken,
+        peer: Peer<RoleClient>,
+    ) -> Self {
         Self {
             dispatch: DispatchState(Arc::new(DispatchInner {
                 state: AtomicU8::new(QUEUED),
@@ -239,7 +498,10 @@ impl RequestLifetime {
                 cancellation: control.cancellation.clone(),
                 session,
                 stopped: CancellationToken::new(),
+                request_id: StdMutex::new(None),
             })),
+            peer,
+            notified: AtomicBool::new(false),
         }
     }
 
@@ -247,17 +509,51 @@ impl RequestLifetime {
         request.extensions_mut().insert(self.dispatch.clone());
     }
 
+    pub(super) fn attach_request_id(&self, request_id: RequestId) {
+        *self
+            .dispatch
+            .0
+            .request_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(request_id);
+    }
+
     pub(super) fn stop(&self) -> bool {
         // The atomic transition prevents a queued request from being sent after cancellation.
+        // Never cancel `dispatch.session` here: cancelling a single request must keep the
+        // shared MCP session healthy and notify the peer with `notifications/cancelled`.
         let dispatch = &self.dispatch.0;
         let previous = dispatch.state.swap(STOPPED, Ordering::AcqRel);
         if matches!(previous, QUEUED | SUBMITTED) {
             dispatch.stopped.cancel();
         }
-        if previous == SUBMITTED {
-            dispatch.session.cancel();
-        }
         previous == SUBMITTED
+    }
+
+    pub(super) async fn stop_and_notify(&self, reason: &'static str) -> bool {
+        let submitted = self.stop();
+        if submitted
+            && !self.dispatch.0.session.is_cancelled()
+            && !self.notified.swap(true, Ordering::AcqRel)
+        {
+            let request_id = self
+                .dispatch
+                .0
+                .request_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(request_id) = request_id {
+                let param =
+                    CancelledNotificationParam::new(Some(request_id), Some(reason.to_owned()));
+                let _ = tokio::time::timeout(
+                    CANCEL_NOTIFICATION_TIMEOUT,
+                    self.peer.notify_cancelled(param),
+                )
+                .await;
+            }
+        }
+        submitted
     }
 
     fn complete(&self) {
@@ -267,7 +563,30 @@ impl RequestLifetime {
 
 impl Drop for RequestLifetime {
     fn drop(&mut self) {
-        self.stop();
+        let submitted = self.stop();
+        if submitted
+            && !self.dispatch.0.session.is_cancelled()
+            && !self.notified.swap(true, Ordering::AcqRel)
+            && let Some(request_id) = self
+                .dispatch
+                .0
+                .request_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let peer = self.peer.clone();
+            handle.spawn(async move {
+                let param = CancelledNotificationParam::new(
+                    Some(request_id),
+                    Some("request cancelled by caller".to_owned()),
+                );
+                let _ =
+                    tokio::time::timeout(CANCEL_NOTIFICATION_TIMEOUT, peer.notify_cancelled(param))
+                        .await;
+            });
+        }
     }
 }
 
@@ -278,6 +597,7 @@ pub(super) struct PendingRequest {
 
 impl PendingRequest {
     pub(super) fn new(lifetime: RequestLifetime, handle: RequestHandle<RoleClient>) -> Self {
+        lifetime.attach_request_id(handle.id.clone());
         Self { lifetime, handle }
     }
 
@@ -287,14 +607,16 @@ impl PendingRequest {
         progress: Option<(&ToolContext, broadcast::Receiver<McpProgress>)>,
     ) -> Result<ServerResult, RequestFailure> {
         let Self { lifetime, handle } = self;
-        let session = &lifetime.dispatch.0.session;
-        let response = control.run(async {
-            tokio::select! {
-                biased;
-                response = receive(handle, progress) => Ok(response),
-                () = session.cancelled() => Err(Error::new(ErrorKind::Transport, "MCP session is closed")),
-            }
-        }).await;
+        let session = lifetime.dispatch.0.session.clone();
+        let response = control
+            .run(async {
+                tokio::select! {
+                    biased;
+                    response = receive(handle, progress) => Ok(response),
+                    () = session.cancelled() => Err(Error::new(ErrorKind::Transport, "MCP session is closed")),
+                }
+            })
+            .await;
         match response {
             Ok(Ok(response)) => {
                 lifetime.complete();
@@ -305,15 +627,18 @@ impl PendingRequest {
                 Err(RequestFailure::RemoteError(remote))
             }
             Ok(Err(error)) => {
-                let submitted = lifetime.stop();
                 // The transport may have reached its guard before the caller's timer was polled.
                 let source = control
                     .check()
                     .err()
                     .unwrap_or_else(|| service_error(error));
+                let submitted = lifetime.stop_and_notify(cancellation_reason(&source)).await;
                 Err(RequestFailure::interrupted(source, submitted))
             }
-            Err(source) => Err(RequestFailure::interrupted(source, lifetime.stop())),
+            Err(source) => {
+                let submitted = lifetime.stop_and_notify(cancellation_reason(&source)).await;
+                Err(RequestFailure::interrupted(source, submitted))
+            }
         }
     }
 }

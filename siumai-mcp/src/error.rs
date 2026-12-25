@@ -78,6 +78,8 @@ pub enum McpError {
     ProtectedHttpHeader,
     #[error("MCP HTTP authorization was configured more than once")]
     ConflictingHttpAuthorization,
+    #[error("MCP stdio configuration is invalid")]
+    InvalidStdioConfig,
     #[error("failed to establish the MCP service")]
     Connect(#[source] siumai_core::Error),
     #[error("the MCP service is closed")]
@@ -151,6 +153,7 @@ impl fmt::Debug for McpError {
             Self::ConflictingHttpAuthorization => {
                 debug.field("kind", &"ConflictingHttpAuthorization")
             }
+            Self::InvalidStdioConfig => debug.field("kind", &"InvalidStdioConfig"),
             Self::Connect(_) => debug
                 .field("kind", &"Connect")
                 .field("source", &"[REDACTED]"),

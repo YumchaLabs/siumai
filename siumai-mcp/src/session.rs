@@ -17,6 +17,7 @@ use rmcp::service::{
     Peer, PeerRequestOptions, QuitReason, RoleClient, RunningService, ServiceError, ServiceExt,
 };
 use rmcp::transport::Transport;
+use secrecy::ExposeSecret;
 use siumai_core::{CallOptions, Cancellation, Error, ErrorKind};
 use tokio::sync::{Mutex, broadcast};
 use tokio::time::Instant;
@@ -26,9 +27,9 @@ use crate::catalog::McpCatalogFingerprint;
 use crate::error::{backend_error, operation_error};
 use crate::limits::{JsonBudget, fits_json};
 use crate::transport::{
-    BoundedChildProcess, http_transport, validate_http_endpoint, validate_http_route,
+    BoundedChildProcess, StderrBuffer, http_transport, validate_http_endpoint, validate_http_route,
 };
-use crate::{McpError, McpHttpConfig, McpSessionConfig, McpToolCatalog};
+use crate::{McpError, McpHttpConfig, McpSessionConfig, McpStdioConfig, McpToolCatalog};
 
 mod handler;
 mod tool;
@@ -56,6 +57,7 @@ struct SessionInner {
     discovery: Arc<Mutex<()>>,
     catalog: Arc<RwLock<CatalogState>>,
     progress: broadcast::Sender<McpProgress>,
+    stderr: Option<StderrBuffer>,
 }
 
 #[derive(Default)]
@@ -94,19 +96,56 @@ impl McpSession {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let maximum = config.limits.max_message_bytes();
-        Self::connect(config, move |lifetime| {
-            let mut command = tokio::process::Command::new(program);
-            command.args(args);
-            BoundedChildProcess::spawn(command, maximum, lifetime).map_err(|error| {
-                McpError::Connect(backend_error(
-                    ErrorKind::Transport,
-                    "MCP child process spawn failed",
-                    error,
-                ))
-            })
-        })
-        .await
+        Self::connect_stdio_config(McpStdioConfig::new(program, args).with_session_config(config))
+            .await
+    }
+
+    /// Start a stdio MCP server process with explicit environment, working directory,
+    /// stderr handling, and session configuration.
+    pub async fn connect_stdio_config(config: McpStdioConfig) -> Result<Self, McpError> {
+        let McpStdioConfig {
+            program,
+            args,
+            env,
+            clear_env,
+            cwd,
+            stderr,
+            session,
+        } = config;
+        let maximum = session.limits.max_message_bytes();
+        let captured_stderr = Arc::new(std::sync::Mutex::new(None::<StderrBuffer>));
+        let slot = Arc::clone(&captured_stderr);
+        let session = Self::connect_with_stderr(
+            session,
+            move |lifetime| {
+                let mut command = tokio::process::Command::new(&program);
+                command.args(&args);
+                if clear_env {
+                    command.env_clear();
+                }
+                for (key, value) in &env {
+                    command.env(key, value.expose_secret());
+                }
+                if let Some(dir) = &cwd {
+                    command.current_dir(dir);
+                }
+                let (process, buffer) = BoundedChildProcess::spawn(
+                    command, maximum, stderr, lifetime,
+                )
+                .map_err(|error| {
+                    McpError::Connect(backend_error(
+                        ErrorKind::Transport,
+                        "MCP child process spawn failed",
+                        error,
+                    ))
+                })?;
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = buffer;
+                Ok(process)
+            },
+            captured_stderr,
+        )
+        .await?;
+        Ok(session)
     }
 
     /// Connect to a Streamable HTTP endpoint using the configured origin, credentials, and route.
@@ -114,26 +153,49 @@ impl McpSession {
         validate_http_endpoint(&config.url, config.endpoint_policy)?;
         validate_http_route(&config.url, &config.route)?;
         let headers = config.origin_headers()?;
-        let (url, route, session) = config.into_parts();
+        let (url, route, session, auth_provider) = config.into_parts();
         let maximum = session.limits.max_message_bytes();
         let close_timeout = session.limits.close_timeout();
         Self::connect(session, move |lifetime| {
-            http_transport(&url, maximum, close_timeout, &route, headers, lifetime).map_err(
-                |error| {
-                    McpError::Connect(backend_error(
-                        ErrorKind::Transport,
-                        "MCP HTTP client construction failed",
-                        error,
-                    ))
-                },
+            http_transport(
+                &url,
+                maximum,
+                close_timeout,
+                &route,
+                headers,
+                auth_provider,
+                lifetime,
             )
+            .map_err(|error| {
+                McpError::Connect(backend_error(
+                    ErrorKind::Transport,
+                    "MCP HTTP client construction failed",
+                    error,
+                ))
+            })
         })
         .await
     }
 
     async fn connect<T>(
+        config: McpSessionConfig,
+        make_transport: impl FnOnce(CancellationToken) -> Result<T, McpError>,
+    ) -> Result<Self, McpError>
+    where
+        T: Transport<RoleClient> + 'static,
+    {
+        Self::connect_with_stderr(
+            config,
+            make_transport,
+            Arc::new(std::sync::Mutex::new(None)),
+        )
+        .await
+    }
+
+    async fn connect_with_stderr<T>(
         mut config: McpSessionConfig,
         make_transport: impl FnOnce(CancellationToken) -> Result<T, McpError>,
+        captured_stderr: Arc<std::sync::Mutex<Option<StderrBuffer>>>,
     ) -> Result<Self, McpError>
     where
         T: Transport<RoleClient> + 'static,
@@ -145,6 +207,10 @@ impl McpSession {
         let lifetime = CancellationToken::new();
         let guard = lifetime.clone().drop_guard();
         let transport = make_transport(lifetime.clone())?;
+        let stderr = captured_stderr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let catalog = Arc::new(RwLock::new(CatalogState::default()));
         let (progress, _) = broadcast::channel(config.limits.progress_queue_capacity());
         let transport = SessionTransport {
@@ -182,7 +248,17 @@ impl McpSession {
             discovery: Arc::new(Mutex::new(())),
             catalog,
             progress,
+            stderr,
         })))
+    }
+
+    /// Explicitly inspect the bounded stderr tail captured when using
+    /// [`crate::McpStdioStderr::PipedBounded`].
+    pub fn sensitive_stderr_excerpt(&self) -> Option<String> {
+        let buffer = self.0.stderr.as_ref()?;
+        let guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes: Vec<u8> = guard.iter().copied().collect();
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// Inspect the negotiated protocol version, server identity, and instructions.
@@ -564,7 +640,7 @@ impl McpSession {
         mut request: ClientRequest,
         control: &OperationControl,
     ) -> Result<PendingRequest, RequestFailure> {
-        let lifetime = RequestLifetime::new(control, self.0.lifetime.clone());
+        let lifetime = RequestLifetime::new(control, self.0.lifetime.clone(), self.0.peer.clone());
         lifetime.attach(&mut request);
         let handle = match control
             .run(async {
@@ -578,7 +654,9 @@ impl McpSession {
         {
             Ok(handle) => handle,
             Err(error) => {
-                let submitted = lifetime.stop();
+                let submitted = lifetime
+                    .stop_and_notify(tool::cancellation_reason(&error))
+                    .await;
                 return Err(RequestFailure::interrupted(error, submitted));
             }
         };

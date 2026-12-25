@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use siumai_core::{ToolBindingIdentity, ToolCall, ToolOutcome, ToolSpec};
+use siumai_core::{InvalidToolSpec, ToolBindingIdentity, ToolCall, ToolOutcome, ToolSpec};
 use thiserror::Error;
 
 use super::execution::{
@@ -57,9 +57,6 @@ struct BindingContract {
     approval: ApprovalRequirement,
     recovery_policy: RecoveryPolicy,
     idempotency_key_provider: Option<Arc<dyn ToolIdempotencyKeyProvider>>,
-    strict: bool,
-    input_examples: Arc<[Value]>,
-    allowed_callers: Arc<[String]>,
 }
 
 #[derive(Clone)]
@@ -79,12 +76,14 @@ pub struct ToolBinding {
     inner: Arc<ToolBindingInner>,
 }
 
-/// Invalid host-controlled binding identity configuration.
+/// Invalid host-controlled binding identity or model-visible spec configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ToolBindingConfigError {
     #[error("tool binding revision must be 1..=128 bytes and contain no control characters")]
     InvalidRevision,
+    #[error(transparent)]
+    InvalidSpec(#[from] InvalidToolSpec),
 }
 
 impl fmt::Debug for ToolBinding {
@@ -192,24 +191,30 @@ impl ToolBinding {
         self.update(|inner| inner.contract.recovery_policy = recovery_policy)
     }
 
-    /// Record whether the host requests strict schema adherence for this tool.
+    /// Record whether the host requests strict schema adherence on the wire [`ToolSpec`].
     pub fn with_strict(self, strict: bool) -> Self {
-        self.update(|inner| inner.contract.strict = strict)
+        self.update(|inner| {
+            inner.spec = inner.spec.clone().with_strict(strict);
+        })
     }
 
-    /// Store model-safe examples of the tool's input arguments.
-    pub fn with_input_examples(self, examples: impl IntoIterator<Item = Value>) -> Self {
-        self.update(|inner| inner.contract.input_examples = examples.into_iter().collect())
+    /// Store validated model-safe argument examples on the wire [`ToolSpec`].
+    pub fn with_input_examples(
+        self,
+        examples: impl IntoIterator<Item = Value>,
+    ) -> Result<Self, ToolBindingConfigError> {
+        let examples = examples.into_iter().collect();
+        let spec = self.inner.spec.clone().with_input_examples(examples)?;
+        Ok(self.update(|inner| inner.spec = spec))
     }
 
-    /// Store caller labels for host or integration inspection.
+    /// Store validated caller labels on the wire [`ToolSpec`].
     pub fn with_allowed_callers(
         self,
         callers: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        self.update(|inner| {
-            inner.contract.allowed_callers = callers.into_iter().map(Into::into).collect();
-        })
+    ) -> Result<Self, ToolBindingConfigError> {
+        let spec = self.inner.spec.clone().with_allowed_callers(callers)?;
+        Ok(self.update(|inner| inner.spec = spec))
     }
 
     pub(crate) fn with_output_mapper(
@@ -284,18 +289,23 @@ impl ToolBinding {
         self.inner.contract.idempotency_key_provider.is_some()
     }
 
-    /// Requested strict schema adherence, independent of the local argument validator.
+    /// Requested strict schema adherence forwarded on [`Self::spec`].
     pub fn strict(&self) -> bool {
-        self.inner.contract.strict
+        self.inner.spec.strict().unwrap_or(false)
+    }
+
+    /// Explicit wire strictness override on [`Self::spec`], when configured.
+    pub fn strict_mode(&self) -> Option<bool> {
+        self.inner.spec.strict()
     }
 
     pub fn input_examples(&self) -> &[Value] {
-        &self.inner.contract.input_examples
+        self.inner.spec.input_examples()
     }
 
-    /// Opaque caller labels stored as metadata. Local dispatch uses the binding's approval policy.
+    /// Caller labels forwarded on [`Self::spec`]. Local dispatch uses the binding's approval policy.
     pub fn allowed_callers(&self) -> &[String] {
-        &self.inner.contract.allowed_callers
+        self.inner.spec.allowed_callers()
     }
 
     /// Return whether two handles point to the exact same frozen binding.
@@ -617,21 +627,9 @@ fn binding_identity(
     update_recovery_policy(&mut digest, contract.recovery_policy);
     digest.update([u8::from(contract.idempotency_key_provider.is_some())]);
     let has_predicate = matches!(contract.approval, ApprovalRequirement::Predicate(_));
-    if has_predicate
-        || contract.strict
-        || !contract.input_examples.is_empty()
-        || !contract.allowed_callers.is_empty()
-    {
+    if has_predicate {
         digest.update(b"siumai.tool-binding.metadata.v1");
-        digest.update([u8::from(has_predicate), u8::from(contract.strict)]);
-        update_len(&mut digest, contract.input_examples.len());
-        for example in &*contract.input_examples {
-            CanonicalJson(example).update_digest(&mut digest);
-        }
-        update_len(&mut digest, contract.allowed_callers.len());
-        for caller in &*contract.allowed_callers {
-            update_string(&mut digest, caller);
-        }
+        digest.update([u8::from(has_predicate)]);
     }
 
     let fingerprint = digest.finalize();
@@ -674,6 +672,25 @@ fn update_tool_spec(digest: &mut Sha256, spec: &ToolSpec) {
         "validated provider annotations must retain their infallible JSON serialization contract",
     );
     CanonicalJson(&annotations).update_digest(digest);
+    if spec.strict().is_some()
+        || !spec.input_examples().is_empty()
+        || !spec.allowed_callers().is_empty()
+    {
+        digest.update(b"siumai.tool-spec.contract.v1");
+        match spec.strict() {
+            None => digest.update([0]),
+            Some(false) => digest.update([1]),
+            Some(true) => digest.update([2]),
+        }
+        update_len(digest, spec.input_examples().len());
+        for example in spec.input_examples() {
+            CanonicalJson(example).update_digest(digest);
+        }
+        update_len(digest, spec.allowed_callers().len());
+        for caller in spec.allowed_callers() {
+            update_string(digest, caller);
+        }
+    }
 }
 
 /// Return the runtime-defined digest used to bind untrusted tool arguments to

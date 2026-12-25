@@ -6,10 +6,11 @@ use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::error::Category;
 use siumai_core::{
-    ContentPart, Error, ErrorKind, MediaData, Message, MessageRole, ModelDescriptor,
+    ContentPart, Error, ErrorKind, MediaData, Message, MessageRole, ModelDescriptor, ToolOutcome,
+    ToolResultPart,
 };
 
-use crate::history::{HistoryValidationError, validate_messages};
+use crate::history::{HistoryValidationError, ProjectionPolicy, validate_messages};
 use crate::{Agent, ModelSource, RunOutcome, RunReport, RunResult, generate_text};
 
 const DEFAULT_MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -50,10 +51,11 @@ impl ConversationError {
 /// Mutable history for a multi-turn conversation.
 ///
 /// Sending a turn updates the stored history only after generation succeeds. The history
-/// includes the assistant and tool messages produced by the runtime. Strict history projection
-/// checks replay provenance before submitting history. Snapshots include message contents and omit
-/// the in-memory source target. Imported provider-opaque history therefore requires a known
-/// source before it can be replayed. Serialization rejects URL-backed media by default.
+/// includes the assistant and tool messages produced by the runtime. Snapshots serialize
+/// message contents together with optional replay-scope metadata (`source`) so deserialized
+/// conversations can continue cleanly on the same model/replay domain or transition to another
+/// model using [`Conversation::with_projection_policy`]. Serialization rejects URL-backed media
+/// by default.
 ///
 /// ```no_run
 /// use siumai_runtime::{Agent, Conversation};
@@ -69,14 +71,20 @@ impl ConversationError {
 #[derive(Clone, Default, Deserialize)]
 pub struct Conversation {
     messages: Vec<Message>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<ModelDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection_policy: Option<ProjectionPolicy>,
 }
 
 #[derive(Serialize)]
 #[serde(rename = "Conversation")]
 struct Snapshot<'a> {
     messages: &'a [Message],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a ModelDescriptor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection_policy: Option<ProjectionPolicy>,
 }
 
 impl Serialize for Conversation {
@@ -111,7 +119,30 @@ impl Conversation {
         Self {
             messages,
             source: None,
+            projection_policy: None,
         }
+    }
+
+    /// Configure the history projection policy used when continuing this conversation
+    /// across providers, protocols, or deserialized replay boundaries.
+    pub fn with_projection_policy(mut self, policy: ProjectionPolicy) -> Self {
+        self.projection_policy = Some(policy);
+        self
+    }
+
+    /// Update the history projection policy in place.
+    pub fn set_projection_policy(&mut self, policy: ProjectionPolicy) {
+        self.projection_policy = Some(policy);
+    }
+
+    /// Return the effective projection policy configured on this conversation.
+    pub fn projection_policy(&self) -> ProjectionPolicy {
+        self.projection_policy.unwrap_or_default()
+    }
+
+    /// Borrow the recorded replay source descriptor from the last committed turn, if any.
+    pub fn source(&self) -> Option<&ModelDescriptor> {
+        self.source.as_ref()
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -209,7 +240,7 @@ impl Conversation {
             max_messages,
             exceeded: false,
         };
-        let messages = reader.deserialize(&mut deserializer).map_err(|error| {
+        let snapshot = reader.deserialize(&mut deserializer).map_err(|error| {
             if reader.exceeded {
                 ConversationError::TooManyMessages {
                     maximum: max_messages,
@@ -219,7 +250,11 @@ impl Conversation {
             }
         })?;
         deserializer.end().map_err(ConversationError::json)?;
-        Ok(Self::from_messages(messages))
+        Ok(Self {
+            messages: snapshot.messages,
+            source: snapshot.source,
+            projection_policy: snapshot.projection_policy,
+        })
     }
 
     /// Send a user text message with the stored history and commit the successful turn.
@@ -229,11 +264,13 @@ impl Conversation {
         user_message: impl Into<String>,
     ) -> Result<RunResult<String>, Error> {
         let messages = self.next_messages(Message::user(user_message))?;
-        let result = generate_text(model)
+        let mut call = generate_text(model)
             .messages(messages)
-            .with_conversation_history(self.source.clone())
-            .await?
-            .into_completed()?;
+            .with_conversation_history(self.source.clone());
+        if let Some(policy) = self.projection_policy {
+            call = call.projection_policy(policy);
+        }
+        let result = call.await?.into_completed()?;
         self.commit_report(result.report()).map_err(commit_error)?;
         Ok(result)
     }
@@ -258,11 +295,13 @@ impl Conversation {
         message: Message,
     ) -> Result<RunResult<T>, Error> {
         let messages = self.next_messages(message)?;
-        let result = agent
+        let mut call = agent
             .generate(messages)
-            .with_conversation_history(self.source.clone())
-            .await?
-            .into_completed()?;
+            .with_conversation_history(self.source.clone());
+        if let Some(policy) = self.projection_policy {
+            call = call.projection_policy(policy);
+        }
+        let result = call.await?.into_completed()?;
         self.commit_report(result.report()).map_err(commit_error)?;
         Ok(result)
     }
@@ -279,13 +318,31 @@ impl Conversation {
     fn snapshot(&self) -> Snapshot<'_> {
         Snapshot {
             messages: &self.messages,
+            source: self.source.as_ref(),
+            projection_policy: self.projection_policy,
         }
     }
 
     fn check_media_urls(&self) -> Result<(), ConversationError> {
-        let has_urls = self.messages.iter().flat_map(Message::content).any(|part| {
-            matches!(part.content(), ContentPart::Media(media) if matches!(media.data, MediaData::Url(_)))
-        });
+        let has_urls =
+            self.messages
+                .iter()
+                .flat_map(Message::content)
+                .any(|part| {
+                    match part.content() {
+                ContentPart::Media(media) => matches!(media.data, MediaData::Url(_)),
+                ContentPart::ToolResult(result) => match &result.outcome {
+                    ToolOutcome::Parts { parts } => parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            ToolResultPart::Media(media) if matches!(media.data, MediaData::Url(_))
+                        )
+                    }),
+                    _ => false,
+                },
+                _ => false,
+            }
+                });
         if has_urls {
             return Err(ConversationError::MediaUrls);
         }
@@ -320,6 +377,12 @@ fn commit_error(error: ConversationError) -> Error {
     .with_source(error)
 }
 
+struct OwnedSnapshot {
+    messages: Vec<Message>,
+    source: Option<ModelDescriptor>,
+    projection_policy: Option<ProjectionPolicy>,
+}
+
 struct SnapshotReader {
     max_messages: usize,
     exceeded: bool,
@@ -329,20 +392,26 @@ struct SnapshotReader {
 #[serde(field_identifier, rename_all = "snake_case")]
 enum SnapshotField {
     Messages,
+    Source,
+    ProjectionPolicy,
     #[serde(other)]
     Other,
 }
 
 impl<'de> DeserializeSeed<'de> for &mut SnapshotReader {
-    type Value = Vec<Message>;
+    type Value = OwnedSnapshot;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_struct("Conversation", &["messages"], self)
+        deserializer.deserialize_struct(
+            "Conversation",
+            &["messages", "source", "projection_policy"],
+            self,
+        )
     }
 }
 
 impl<'de> Visitor<'de> for &mut SnapshotReader {
-    type Value = Vec<Message>;
+    type Value = OwnedSnapshot;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a conversation snapshot")
@@ -350,6 +419,8 @@ impl<'de> Visitor<'de> for &mut SnapshotReader {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut messages = None;
+        let mut source = None;
+        let mut projection_policy = None;
         while let Some(field) = map.next_key()? {
             match field {
                 SnapshotField::Messages => {
@@ -358,18 +429,46 @@ impl<'de> Visitor<'de> for &mut SnapshotReader {
                     }
                     messages = Some(map.next_value_seed(MessageReader(self))?);
                 }
+                SnapshotField::Source => {
+                    if source.is_some() {
+                        return Err(de::Error::duplicate_field("source"));
+                    }
+                    source = Some(map.next_value::<Option<ModelDescriptor>>()?);
+                }
+                SnapshotField::ProjectionPolicy => {
+                    if projection_policy.is_some() {
+                        return Err(de::Error::duplicate_field("projection_policy"));
+                    }
+                    projection_policy = Some(map.next_value::<Option<ProjectionPolicy>>()?);
+                }
                 SnapshotField::Other => {
                     map.next_value::<IgnoredAny>()?;
                 }
             }
         }
-        messages.ok_or_else(|| de::Error::missing_field("messages"))
+        let messages = messages.ok_or_else(|| de::Error::missing_field("messages"))?;
+        Ok(OwnedSnapshot {
+            messages,
+            source: source.flatten(),
+            projection_policy: projection_policy.flatten(),
+        })
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
-        sequence
+        let messages = sequence
             .next_element_seed(MessageReader(self))?
-            .ok_or_else(|| de::Error::missing_field("messages"))
+            .ok_or_else(|| de::Error::missing_field("messages"))?;
+        let source = sequence
+            .next_element::<Option<ModelDescriptor>>()?
+            .flatten();
+        let projection_policy = sequence
+            .next_element::<Option<ProjectionPolicy>>()?
+            .flatten();
+        Ok(OwnedSnapshot {
+            messages,
+            source,
+            projection_policy,
+        })
     }
 }
 

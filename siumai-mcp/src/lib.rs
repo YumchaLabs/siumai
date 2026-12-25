@@ -17,7 +17,10 @@ mod session;
 mod transport;
 
 pub use catalog::{McpCatalogFingerprint, McpToolCatalog, McpToolDefinition};
-pub use config::{McpHttpConfig, McpHttpEndpointPolicy, McpSessionConfig, McpToolPolicy};
+pub use config::{
+    DEFAULT_STDIO_STDERR_BYTES, McpHttpAuthProvider, McpHttpConfig, McpHttpEndpointPolicy,
+    McpSessionConfig, McpStdioConfig, McpStdioStderr, McpToolPolicy,
+};
 pub use error::McpError;
 pub use limits::McpLimits;
 pub use rmcp::model as protocol;

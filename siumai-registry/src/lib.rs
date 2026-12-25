@@ -15,4 +15,8 @@ pub use error::{RegistryBuildError, RegistryResolveError};
 pub use reference::{ModelReference, ModelReferenceError, TryIntoModelReference};
 pub use registry::{Registry, RegistryBuilder, RegistrySnapshot};
 pub use route::RegistryModelContext;
-pub use siumai_core::{ModelFamily, ProviderRegistration, RouteId};
+pub use siumai_core::{
+    EmbeddingModelMiddleware, ImageModelMiddleware, LanguageModelMiddleware, ModelFamily,
+    ProviderRegistration, RouteId, StreamingSpeechModelProvider,
+    StreamingTranscriptionModelProvider,
+};

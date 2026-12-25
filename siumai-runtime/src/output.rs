@@ -21,12 +21,30 @@ use crate::JsonSchemaValidator;
 use crate::schema_dialect::{PreparedWireSchema, schema_for, validate_schema_budget};
 
 const REPAIR_INSTRUCTION: &str = "The previous structured-output response was invalid. Return one replacement JSON value that matches the requested schema. Do not call tools and do not wrap the JSON in Markdown or prose.";
+const MAX_REPAIR_PATHS: usize = 8;
+const MAX_REPAIR_PATH_BYTES: usize = 256;
+
+/// Local deterministic text repair hook applied before JSON parsing fails.
+pub type RepairTextFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Deterministic helper that extracts JSON enclosed in a Markdown code fence
+/// (such as ```` ```json ... ``` ````), returning `None` when the text is not fenced.
+pub fn strip_markdown_code_fences(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let after_open = trimmed.strip_prefix("```")?;
+    let newline = after_open.find('\n')?;
+    let body = &after_open[newline + 1..];
+    let body = body.trim_end();
+    let body = body.strip_suffix("```")?.trim();
+    (!body.is_empty()).then(|| body.to_owned())
+}
 
 /// A JSON Schema validation failure reported by a validator adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{message}")]
 pub struct SchemaValidationError {
     message: String,
+    violation_paths: Vec<String>,
 }
 
 impl SchemaValidationError {
@@ -38,12 +56,64 @@ impl SchemaValidationError {
             } else {
                 message
             },
+            violation_paths: Vec::new(),
         }
+    }
+
+    /// Record a sanitized, value-free JSON Pointer violation path (and optional schema keyword)
+    /// that may be surfaced in structured-output repair instructions.
+    pub fn with_violation_path(
+        mut self,
+        instance_path: impl AsRef<str>,
+        keyword: Option<&str>,
+    ) -> Self {
+        if self.violation_paths.len() < MAX_REPAIR_PATHS {
+            let formatted = format_sanitized_violation_path(instance_path.as_ref(), keyword);
+            if !self.violation_paths.contains(&formatted) {
+                self.violation_paths.push(formatted);
+            }
+        }
+        self
     }
 
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// Value-free JSON Pointer paths (and optional keywords) for reported schema violations.
+    pub fn violation_paths(&self) -> &[String] {
+        &self.violation_paths
+    }
+}
+
+fn format_sanitized_violation_path(instance_path: &str, keyword: Option<&str>) -> String {
+    let path = sanitize_pointer_token(instance_path);
+    let display_path = if path.is_empty() {
+        "root"
+    } else {
+        path.as_str()
+    };
+    match keyword
+        .map(sanitize_pointer_token)
+        .filter(|k| !k.is_empty())
+    {
+        Some(keyword) => format!("{display_path} ({keyword})"),
+        None => display_path.to_owned(),
+    }
+}
+
+fn sanitize_pointer_token(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(MAX_REPAIR_PATH_BYTES));
+    for ch in input.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_REPAIR_PATH_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
 }
 
 /// Pluggable JSON Schema validation owned by the structured-output consumer.
@@ -378,6 +448,7 @@ pub struct Output<T = String> {
     structured: Result<Option<Arc<StructuredConfig>>, Arc<Error>>,
     decoder: Decoder<T>,
     repair: RepairPolicy,
+    repair_text: Option<RepairTextFn>,
     provisional_preview: bool,
     preview_min_bytes: usize,
     preview_min_interval: Option<Duration>,
@@ -390,6 +461,7 @@ impl<T> Clone for Output<T> {
             structured: self.structured.clone(),
             decoder: self.decoder.clone(),
             repair: self.repair,
+            repair_text: self.repair_text.clone(),
             provisional_preview: self.provisional_preview,
             preview_min_bytes: self.preview_min_bytes,
             preview_min_interval: self.preview_min_interval,
@@ -403,6 +475,7 @@ impl<T> fmt::Debug for Output<T> {
             .debug_struct("Output")
             .field("mode", &self.mode)
             .field("repair", &self.repair)
+            .field("has_repair_text", &self.repair_text.is_some())
             .field("provisional_preview", &self.provisional_preview)
             .finish_non_exhaustive()
     }
@@ -419,6 +492,7 @@ impl Output<String> {
                 value => Ok(value.to_string()),
             }),
             repair: RepairPolicy::Disabled,
+            repair_text: None,
             provisional_preview: false,
             preview_min_bytes: 0,
             preview_min_interval: None,
@@ -531,6 +605,7 @@ impl Output<String> {
                 .map_err(Arc::new),
             decoder: Arc::new(decode_json::<T>),
             repair: RepairPolicy::Disabled,
+            repair_text: None,
             provisional_preview: false,
             preview_min_bytes: 0,
             preview_min_interval: None,
@@ -576,6 +651,7 @@ impl<T: DeserializeOwned + 'static> Output<T> {
             structured: structured.map_err(Arc::new),
             decoder: Arc::new(decode_json::<T>),
             repair: RepairPolicy::Disabled,
+            repair_text: None,
             provisional_preview: false,
             preview_min_bytes: 0,
             preview_min_interval: None,
@@ -630,6 +706,20 @@ impl<T> Output<T> {
 
     pub fn repair_policy(&self) -> RepairPolicy {
         self.repair
+    }
+
+    /// Install a local deterministic text repair hook (for example
+    /// [`strip_markdown_code_fences`]) attempted when raw model text fails JSON parsing,
+    /// before failing or invoking an LLM repair step.
+    ///
+    /// Repaired output still undergoes strict JSON parsing, local schema validation, and
+    /// typed decoding.
+    pub fn with_repair_text(
+        mut self,
+        repair: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.repair_text = Some(Arc::new(repair));
+        self
     }
 
     /// Emit unvalidated, attempt-scoped JSON previews as the model streams.
@@ -710,6 +800,7 @@ impl<T> Output<T> {
             mode: self.mode,
             structured: self.structured,
             repair: self.repair,
+            repair_text: self.repair_text,
             provisional_preview: self.provisional_preview,
             preview_min_bytes: self.preview_min_bytes,
             preview_min_interval: self.preview_min_interval,
@@ -744,9 +835,31 @@ impl<T> Output<T> {
                 response.clone(),
             ));
         }
-        let parsed = serde_json::from_str(&text).map_err(|source| {
-            StructuredOutputError::invalid_json(attempt, response.clone(), text.clone(), source)
-        })?;
+        let parsed = match serde_json::from_str(&text) {
+            Ok(parsed) => parsed,
+            Err(first_error) => {
+                if let Some(repair_text) = &self.repair_text
+                    && let Some(repaired) = repair_text(&text)
+                    && !repaired.trim().is_empty()
+                {
+                    serde_json::from_str(&repaired).map_err(|source| {
+                        StructuredOutputError::invalid_json(
+                            attempt,
+                            response.clone(),
+                            text.clone(),
+                            source,
+                        )
+                    })?
+                } else {
+                    return Err(StructuredOutputError::invalid_json(
+                        attempt,
+                        response.clone(),
+                        text.clone(),
+                        first_error,
+                    ));
+                }
+            }
+        };
         let json = prepared.unwrap_value(parsed).map_err(|err| {
             StructuredOutputError::response_failure(
                 StructuredOutputFailureKind::SchemaMismatch,
@@ -866,7 +979,31 @@ impl StructuredOutputRepair {
         {
             messages.push(Message::assistant(text));
         }
-        messages.push(Message::user(REPAIR_INSTRUCTION));
+        messages.push(Message::user(self.repair_instruction()));
+    }
+
+    /// Build the sanitized repair prompt, including value-free schema violation pointers
+    /// or structural JSON parse coordinates when available.
+    pub fn repair_instruction(&self) -> String {
+        match self.initial_failure.details.source.as_ref() {
+            Some(StructuredOutputErrorSource::Schema(schema_error))
+                if !schema_error.violation_paths().is_empty() =>
+            {
+                format!(
+                    "{REPAIR_INSTRUCTION}\nSchema violations: {}.",
+                    schema_error.violation_paths().join(", ")
+                )
+            }
+            Some(StructuredOutputErrorSource::Json(json_error)) => {
+                format!(
+                    "{REPAIR_INSTRUCTION}\nJSON parse error ({:?}) at line {}, column {}.",
+                    json_error.classify(),
+                    json_error.line(),
+                    json_error.column()
+                )
+            }
+            _ => REPAIR_INSTRUCTION.to_owned(),
+        }
     }
 }
 

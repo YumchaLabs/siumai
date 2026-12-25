@@ -151,8 +151,7 @@ impl PreparedWireSchema {
     }
 
     /// Restore a completed element at its zero-based index in the unwrapped array.
-    #[cfg(test)]
-    fn restore_array_element(&self, index: usize, value: &mut Value) {
+    pub(crate) fn restore_array_element(&self, index: usize, value: &mut Value) {
         self.restore(Some(index), value, false);
     }
 

@@ -1,12 +1,18 @@
 //! Freeze the local work in an authoritative model response before dispatching any of it.
 
-use siumai_core::{ContentPart, Error, ExecutionOwner, LanguageResponse, ToolOutcome, ToolResult};
+use siumai_core::{
+    ContentPart, Error, ExecutionOwner, LanguageResponse, ToolCall, ToolOutcome, ToolResult,
+};
 
 use crate::tool::{
-    ApprovalDecision, ApprovalPolicy, ApprovalRequest, ToolExecutionError, ToolSet,
-    ValidatedToolCall,
+    ApprovalDecision, ApprovalPolicy, ApprovalRequest, InvalidArgumentsPolicy, ToolExecutionError,
+    ToolSet, ValidatedToolCall,
 };
-use crate::{BudgetLedger, RunBudget, RunEvent, RunStopReason, RunTimeoutKind, ToolOutcomeAction};
+use crate::typed_tool::sanitize_argument_diagnostic;
+use crate::{
+    BudgetLedger, RunBudget, RunEvent, RunStopReason, RunTimeoutKind, ToolCallRepairContext,
+    ToolCallRepairFailureKind, ToolOutcomeAction,
+};
 
 use super::tool_dispatch::{IndexedAuthorizedCall, IndexedResult, execution_error_outcome};
 use super::{Halt, RunEngine, WaitResult, wait_for};
@@ -27,7 +33,7 @@ pub(super) struct ToolPlan {
 impl<T> RunEngine<T> {
     pub(super) async fn plan_tools(
         &mut self,
-        response: &LanguageResponse,
+        response: &mut LanguageResponse,
         tools: &ToolSet,
         step: u32,
     ) -> Result<ToolPlan, Halt> {
@@ -35,16 +41,23 @@ impl<T> RunEngine<T> {
         let mut budget = self.report.budget.clone();
         let mut validated = Vec::new();
         let mut events = Vec::new();
+        let mut repaired_calls: Vec<(usize, ToolCall)> = Vec::new();
 
-        for (ordinal, call) in response
+        let local_calls: Vec<(usize, usize, ToolCall)> = response
             .content()
             .iter()
-            .filter_map(|part| match part {
-                ContentPart::ToolCall(call) if call.owner() == &ExecutionOwner::Local => Some(call),
+            .enumerate()
+            .filter_map(|(content_idx, part)| match part {
+                ContentPart::ToolCall(call) if call.owner() == &ExecutionOwner::Local => {
+                    Some((content_idx, call.clone()))
+                }
                 _ => None,
             })
             .enumerate()
-        {
+            .map(|(ordinal, (content_idx, call))| (ordinal, content_idx, call))
+            .collect();
+
+        for (ordinal, content_idx, call) in local_calls {
             if !self.local_call_ids.insert(call.id().to_owned()) {
                 return Err(Error::protocol_violation(
                     "duplicate local tool call identifier in run",
@@ -57,12 +70,49 @@ impl<T> RunEngine<T> {
                 );
             }
             budget.charge_tool_call(call.input().encoded_json_bytes(), &self.config.budget)?;
-            match tools.resolve(call.clone()) {
+
+            let initial = match tools.resolve(call.clone()) {
+                Ok(request) => request.into_validated(),
+                Err(error) => Err(error),
+            };
+            let initial_error = match initial {
                 Ok(request) => {
-                    let request = request.into_validated().map_err(invalid_tool_work)?;
                     validated.push((ordinal, request));
+                    continue;
                 }
-                Err(error @ ToolExecutionError::UnknownLocalTool { .. }) => {
+                Err(error) => error,
+            };
+
+            let failure_kind = match &initial_error {
+                ToolExecutionError::UnknownLocalTool { .. } => {
+                    Some(ToolCallRepairFailureKind::UnknownTool)
+                }
+                ToolExecutionError::InvalidArguments { .. } => {
+                    Some(ToolCallRepairFailureKind::InvalidArguments)
+                }
+                _ => None,
+            };
+
+            if let Some(failure_kind) = failure_kind
+                && let Some(repaired) = self
+                    .try_repair_tool_call(
+                        step,
+                        &call,
+                        failure_kind,
+                        &initial_error,
+                        tools,
+                        &mut budget,
+                    )
+                    .await?
+            {
+                let repaired_call = repaired.request().call().clone();
+                repaired_calls.push((content_idx, repaired_call));
+                validated.push((ordinal, repaired));
+                continue;
+            }
+
+            match initial_error {
+                error @ ToolExecutionError::UnknownLocalTool { .. } => {
                     let result = ToolResult {
                         call_id: call.id().to_owned(),
                         name: call.name().to_owned(),
@@ -79,8 +129,46 @@ impl<T> RunEngine<T> {
                         )?;
                     }
                 }
-                Err(error) => return Err(invalid_tool_work(error).into()),
+                error @ ToolExecutionError::InvalidArguments { .. } => {
+                    if self.config.tool_outcome_policy.invalid_arguments()
+                        == InvalidArgumentsPolicy::Fatal
+                    {
+                        return Err(invalid_tool_work(error).into());
+                    }
+                    let message = sanitized_invalid_arguments_message(&error);
+                    let result = ToolResult {
+                        call_id: call.id().to_owned(),
+                        name: call.name().to_owned(),
+                        outcome: ToolOutcome::ExecutionFailed {
+                            message,
+                            retryable: false,
+                            details: None,
+                        },
+                    };
+                    if plan.stop.is_none() {
+                        self.plan_result(
+                            &mut plan,
+                            &mut budget,
+                            ordinal,
+                            result,
+                            step,
+                            &mut events,
+                        )?;
+                    }
+                }
+                error => return Err(invalid_tool_work(error).into()),
             }
+        }
+
+        if !repaired_calls.is_empty() {
+            let mut content = response.content().to_vec();
+            for (content_idx, repaired_call) in repaired_calls {
+                content[content_idx] = ContentPart::ToolCall(repaired_call);
+            }
+            *response = response
+                .clone()
+                .with_content(content)
+                .map_err(invalid_tool_work)?;
         }
 
         if plan.stop.is_none() {
@@ -181,6 +269,84 @@ impl<T> RunEngine<T> {
         Ok(plan)
     }
 
+    async fn try_repair_tool_call(
+        &self,
+        step: u32,
+        original_call: &ToolCall,
+        failure_kind: ToolCallRepairFailureKind,
+        initial_error: &ToolExecutionError,
+        tools: &ToolSet,
+        budget: &mut BudgetLedger,
+    ) -> Result<Option<ValidatedToolCall>, Halt> {
+        let Some(hook) = &self.config.repair_tool_call else {
+            return Ok(None);
+        };
+        let error_message = match initial_error {
+            ToolExecutionError::InvalidArguments { .. } => {
+                sanitized_invalid_arguments_message(initial_error)
+            }
+            ToolExecutionError::UnknownLocalTool { tool, .. } => {
+                format!("unknown local tool `{tool}`")
+            }
+            _ => initial_error.to_string(),
+        };
+        let context = ToolCallRepairContext {
+            step_index: step,
+            call: original_call.clone(),
+            failure_kind,
+            error_message,
+            available_tools: tools.specs().to_vec(),
+            messages: self.report.messages.clone(),
+            cancellation: self.cancellation.clone(),
+        };
+        let repaired = match wait_for(
+            hook(context),
+            &self.cancellation,
+            self.deadline,
+            RunTimeoutKind::Total,
+        )
+        .await
+        {
+            WaitResult::Ready(Some(repaired)) => repaired,
+            WaitResult::Ready(None) => return Ok(None),
+            WaitResult::TimedOut(kind) => return Err(Halt::timeout(kind, None)),
+            WaitResult::Cancelled => return Err(Halt::cancelled()),
+        };
+
+        // Preserve call identity and active-catalog boundaries.
+        if repaired.id() != original_call.id()
+            || repaired.owner() != &ExecutionOwner::Local
+            || (tools.get(repaired.name()).is_none() && self.tools.get(repaired.name()).is_some())
+        {
+            return Ok(None);
+        }
+
+        let repaired_bytes = repaired.input().encoded_json_bytes();
+        let original_bytes = original_call.input().encoded_json_bytes();
+        if repaired_bytes > original_bytes {
+            let mut candidate_budget = budget.clone();
+            candidate_budget
+                .charge_tool_call(repaired_bytes - original_bytes, &self.config.budget)?;
+            // Only replace the byte accounting if the repaired call actually validates.
+            let Ok(request) = tools.resolve(repaired) else {
+                return Ok(None);
+            };
+            let Ok(validated) = request.into_validated() else {
+                return Ok(None);
+            };
+            *budget = candidate_budget;
+            return Ok(Some(validated));
+        }
+
+        let Ok(request) = tools.resolve(repaired) else {
+            return Ok(None);
+        };
+        let Ok(validated) = request.into_validated() else {
+            return Ok(None);
+        };
+        Ok(Some(validated))
+    }
+
     pub(super) fn plan_result(
         &self,
         plan: &mut ToolPlan,
@@ -206,6 +372,15 @@ impl<T> RunEngine<T> {
         });
         plan.results.push(IndexedResult { ordinal, result });
         Ok(())
+    }
+}
+
+fn sanitized_invalid_arguments_message(error: &ToolExecutionError) -> String {
+    match error {
+        ToolExecutionError::InvalidArguments { message, .. } => {
+            sanitize_argument_diagnostic(message)
+        }
+        _ => "invalid tool arguments".to_owned(),
     }
 }
 

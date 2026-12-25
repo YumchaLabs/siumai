@@ -22,9 +22,9 @@ use siumai_runtime::tool::{
     ToolBinding, ToolConcurrency, ToolEffect, ToolExecutionError, ToolSet,
 };
 use siumai_runtime::{
-    Agent, AgentBuilder, BudgetError, BudgetKind, IndeterminateEffect, RunBudget, RunEvent,
-    RunOutcome, RunReport, RunStatus, RunStopReason, RunTimeoutKind, RunTimeouts,
-    ToolOutcomeAction, ToolOutcomePolicy,
+    Agent, AgentBuilder, BudgetError, BudgetKind, IndeterminateEffect, InvalidArgumentsPolicy,
+    RunBudget, RunEvent, RunOutcome, RunReport, RunStatus, RunStopReason, RunTimeoutKind,
+    RunTimeouts, ToolOutcomeAction, ToolOutcomePolicy,
 };
 
 struct ScriptStep {
@@ -1109,18 +1109,22 @@ async fn completed_step_planning_is_semantically_atomic_on_late_argument_failure
     .with_approval_policy(ApprovalPolicy::NotRequired);
     let tools = ToolSet::from_bindings([binding]).expect("unique tool");
     let model = ScriptedModel::new([terminal_step(response)]);
-    let builder = agent(model, tools).on_finish(|event| {
-        assert_eq!(event.status, RunStatus::Failed);
-        let report = event.report;
-        assert_eq!(report.messages().len(), 1);
-        assert_eq!(report.steps().len(), 1);
-        assert!(report.steps()[0].tool_results().is_empty());
-        assert!(report.provider_deferred().is_empty());
-        assert_eq!(report.budget().model_steps(), 1);
-        assert_eq!(report.budget().tool_calls(), 0);
-        assert_eq!(report.budget().known_tokens(), 11);
-        assert_eq!(report.total_usage().total_tokens, UsageValue::Known(11));
-    });
+    let builder = agent(model, tools)
+        .tool_outcome_policy(
+            ToolOutcomePolicy::default().with_invalid_arguments(InvalidArgumentsPolicy::Fatal),
+        )
+        .on_finish(|event| {
+            assert_eq!(event.status, RunStatus::Failed);
+            let report = event.report;
+            assert_eq!(report.messages().len(), 1);
+            assert_eq!(report.steps().len(), 1);
+            assert!(report.steps()[0].tool_results().is_empty());
+            assert!(report.provider_deferred().is_empty());
+            assert_eq!(report.budget().model_steps(), 1);
+            assert_eq!(report.budget().tool_calls(), 0);
+            assert_eq!(report.budget().known_tokens(), 11);
+            assert_eq!(report.total_usage().total_tokens, UsageValue::Known(11));
+        });
     let (trace, result) = collect_run(builder, user_request()).await;
     assert_eq!(result.unwrap_err().kind(), ErrorKind::Tool);
     assert_eq!(
