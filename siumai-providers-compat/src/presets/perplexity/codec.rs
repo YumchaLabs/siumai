@@ -89,6 +89,8 @@ struct SonarStreamDecoder {
     emitted_urls: BTreeSet<String>,
     emitted_bytes: usize,
     known_titles: BTreeMap<String, String>,
+    known_titles_bytes: usize,
+    collected_citations: Vec<Citation>,
 }
 
 impl SonarStreamDecoder {
@@ -98,6 +100,8 @@ impl SonarStreamDecoder {
             emitted_urls: BTreeSet::new(),
             emitted_bytes: 0,
             known_titles: BTreeMap::new(),
+            known_titles_bytes: 0,
+            collected_citations: Vec::new(),
         }
     }
 
@@ -109,17 +113,27 @@ impl SonarStreamDecoder {
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             return Ok(Vec::new());
         };
+        if value.get("error").is_some_and(|error| !error.is_null())
+            || value.get("type").and_then(Value::as_str) == Some("error")
+        {
+            return Ok(Vec::new());
+        }
         if let Some(results) = value.get("search_results").and_then(Value::as_array) {
             for result in results {
                 if let (Some(url), Some(title)) = (
                     result.get("url").and_then(Value::as_str),
                     result.get("title").and_then(Value::as_str),
-                ) && title.len() <= MAX_CITATION_TITLE_BYTES
+                ) && url.len() <= MAX_CITATION_URL_BYTES
+                    && title.len() <= MAX_CITATION_TITLE_BYTES
                     && !title.chars().any(char::is_control)
+                    && !self.known_titles.contains_key(url)
+                    && self.known_titles.len() < MAX_CITATIONS * 4
                 {
-                    self.known_titles
-                        .entry(url.to_owned())
-                        .or_insert_with(|| title.to_owned());
+                    let entry_bytes = url.len().saturating_add(title.len());
+                    if self.known_titles_bytes.saturating_add(entry_bytes) <= MAX_CITATION_BYTES {
+                        self.known_titles_bytes += entry_bytes;
+                        self.known_titles.insert(url.to_owned(), title.to_owned());
+                    }
                 }
             }
         }
@@ -161,16 +175,77 @@ impl SonarStreamDecoder {
                 return Err(citation_limit());
             }
             self.emitted_urls.insert(url.to_owned());
-            emitted.push(Citation {
+            let citation = Citation {
                 source_id: (index + 1).to_string(),
                 title,
                 url: Some(url.to_owned()),
                 start: None,
                 end: None,
                 provider: BTreeMap::new(),
-            });
+            };
+            self.collected_citations.push(citation.clone());
+            emitted.push(citation);
         }
         Ok(emitted)
+    }
+
+    fn reconcile_terminal(
+        &self,
+        events: Vec<LanguageStreamEvent>,
+    ) -> Result<Vec<LanguageStreamEvent>, Error> {
+        let mut events = annotate_terminal(events)?;
+        if self.collected_citations.is_empty() {
+            return Ok(events);
+        }
+        for event in &mut events {
+            if let LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) = event {
+                let present_urls: BTreeSet<&str> = response
+                    .content()
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::Citation(citation) => citation.url.as_deref(),
+                        _ => None,
+                    })
+                    .collect();
+                let missing: Vec<ContentPart> = self
+                    .collected_citations
+                    .iter()
+                    .filter(|citation| {
+                        citation
+                            .url
+                            .as_deref()
+                            .is_some_and(|url| !present_urls.contains(url))
+                    })
+                    .cloned()
+                    .map(ContentPart::Citation)
+                    .collect();
+                if !missing.is_empty() {
+                    let mut content = response.content().to_vec();
+                    content.extend(missing);
+                    let mut merged = LanguageResponse::new(
+                        response.termination().clone(),
+                        content,
+                        response.usage().clone(),
+                    )
+                    .map_err(|source| {
+                        Error::protocol_violation(
+                            "Perplexity stream produced an invalid reconciled response",
+                        )
+                        .with_source(source)
+                    })?
+                    .with_provider_metadata(response.provider_metadata().clone())
+                    .with_warnings(response.warnings().to_vec());
+                    if let Some(id) = response.id() {
+                        merged = merged.with_id(id);
+                    }
+                    if let Some(model) = response.model() {
+                        merged = merged.with_model(model.clone());
+                    }
+                    **response = merged;
+                }
+            }
+        }
+        Ok(events)
     }
 }
 
@@ -182,8 +257,9 @@ impl LanguageStreamDecoder for SonarStreamDecoder {
     }
 
     fn decode(&mut self, frame: &str) -> Result<Vec<LanguageStreamEvent>, Error> {
-        let mut events = annotate_terminal(self.inner.decode(frame)?)?;
+        let inner_events = self.inner.decode(frame)?;
         let citations = self.extract_streaming_citations(frame)?;
+        let mut events = self.reconcile_terminal(inner_events)?;
         if !citations.is_empty() {
             let insert_at = events
                 .iter()
@@ -196,7 +272,8 @@ impl LanguageStreamDecoder for SonarStreamDecoder {
     }
 
     fn finish(&mut self) -> Result<Vec<LanguageStreamEvent>, Error> {
-        annotate_terminal(self.inner.finish()?)
+        let inner_events = self.inner.finish()?;
+        self.reconcile_terminal(inner_events)
     }
 
     fn terminal_seen(&self) -> bool {

@@ -195,18 +195,18 @@ async fn poll_video_job(
             break;
         }
         let now = Instant::now();
-        if now >= effective_deadline {
+        if now
+            .checked_add(poll.poll_interval)
+            .is_none_or(|next_poll| next_poll >= effective_deadline)
+        {
             return Err(Error::new(
                 ErrorKind::Timeout,
                 "video job polling exceeded deadline",
             ));
         }
-        let sleep_duration = poll
-            .poll_interval
-            .min(effective_deadline.saturating_duration_since(now));
-        if !sleep_duration.is_zero() {
+        if !poll.poll_interval.is_zero() {
             let cancelled = options.cancellation().cancelled().fuse();
-            let delay = Delay::new(sleep_duration).fuse();
+            let delay = Delay::new(poll.poll_interval).fuse();
             pin_mut!(cancelled);
             pin_mut!(delay);
             select_biased! {

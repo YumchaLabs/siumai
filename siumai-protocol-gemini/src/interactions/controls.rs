@@ -189,6 +189,7 @@ impl InteractionMcpServerTool {
                 "Gemini Interactions MCP server headers exceed the maximum count of 32",
             ));
         }
+        let mut seen_headers = BTreeSet::new();
         for (name, value) in &self.headers {
             if name.is_empty()
                 || name.len() > MAX_MCP_HEADER_NAME_BYTES
@@ -196,6 +197,11 @@ impl InteractionMcpServerTool {
             {
                 return Err(Error::invalid_input(
                     "Gemini Interactions MCP server header name is invalid",
+                ));
+            }
+            if !seen_headers.insert(name.to_ascii_lowercase()) {
+                return Err(Error::invalid_input(
+                    "Gemini Interactions MCP server headers contain duplicate names",
                 ));
             }
             let secret = value.expose_secret();

@@ -9,7 +9,8 @@ use siumai_protocol_anthropic::messages::{InferenceSpeed, OutputEffort, Thinking
 use super::annotations::{GoogleVertexAnthropicTool, GoogleVertexAnthropicToolOptions};
 use super::models::*;
 use crate::request_policy::{
-    COMPUTER_USE_20250124_BETA, COMPUTER_USE_BETA, context_requirements, prepare_claude_reasoning,
+    ADVANCED_TOOL_USE_BETA, COMPUTER_USE_20250124_BETA, COMPUTER_USE_BETA, context_requirements,
+    prepare_claude_reasoning,
 };
 
 const MAX_OUTPUT_TOKENS_128K: u64 = 128_000;
@@ -48,6 +49,17 @@ impl MessagesRequestPolicy for GoogleVertexAnthropicRequestPolicy {
         }
         let mut requirements = context_requirements(request, options)?;
         for tool in &request.tools {
+            for caller in tool.allowed_callers() {
+                if siumai_protocol_anthropic::messages::ToolCaller::from_wire_str(caller).is_none()
+                {
+                    return Err(invalid(
+                        "tool allowed_callers contains an unsupported Anthropic caller",
+                    ));
+                }
+            }
+            if !tool.input_examples().is_empty() || !tool.allowed_callers().is_empty() {
+                requirements = requirements.with_beta_feature(ADVANCED_TOOL_USE_BETA)?;
+            }
             let annotation = tool
                 .annotations()
                 .decode::<GoogleVertexAnthropicToolOptions>()
@@ -192,11 +204,19 @@ fn reject_mid_conversation_system_messages(request: &LanguageRequest) -> Result<
 
 fn reject_url_media(request: &LanguageRequest) -> Result<(), Error> {
     if request.messages.iter().any(|message| {
-        message.content().iter().any(|part| {
-            matches!(
-                part.content(),
-                ContentPart::Media(media) if matches!(&media.data, MediaData::Url(_))
-            )
+        message.content().iter().any(|part| match part.content() {
+            ContentPart::Media(media) => matches!(&media.data, MediaData::Url(_)),
+            ContentPart::ToolResult(result) => match &result.outcome {
+                siumai_core::ToolOutcome::Parts { parts } => parts.iter().any(|item| {
+                    matches!(
+                        item,
+                        siumai_core::ToolResultPart::Media(media)
+                            if matches!(&media.data, MediaData::Url(_))
+                    )
+                }),
+                _ => false,
+            },
+            _ => false,
         })
     }) {
         return Err(Error::new(

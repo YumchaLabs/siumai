@@ -323,27 +323,20 @@ impl<T> RunEngine<T> {
 
         let repaired_bytes = repaired.input().encoded_json_bytes();
         let original_bytes = original_call.input().encoded_json_bytes();
-        if repaired_bytes > original_bytes {
-            let mut candidate_budget = budget.clone();
-            candidate_budget
-                .charge_tool_call(repaired_bytes - original_bytes, &self.config.budget)?;
-            // Only replace the byte accounting if the repaired call actually validates.
-            let Ok(request) = tools.resolve(repaired) else {
-                return Ok(None);
-            };
-            let Ok(validated) = request.into_validated() else {
-                return Ok(None);
-            };
-            *budget = candidate_budget;
-            return Ok(Some(validated));
-        }
-
         let Ok(request) = tools.resolve(repaired) else {
             return Ok(None);
         };
         let Ok(validated) = request.into_validated() else {
             return Ok(None);
         };
+        let mut candidate_budget = budget.clone();
+        if candidate_budget
+            .adjust_tool_call_bytes(original_bytes, repaired_bytes, &self.config.budget)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        *budget = candidate_budget;
         Ok(Some(validated))
     }
 

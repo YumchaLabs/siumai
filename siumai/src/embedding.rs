@@ -248,6 +248,14 @@ async fn embed_many_chunked(
             "embedding request requires at least one input",
         ));
     }
+    if values.iter().any(|value| value.trim().is_empty()) {
+        return Err(Error::invalid_input("embedding inputs must not be empty"));
+    }
+    if dimensions == Some(0) {
+        return Err(Error::invalid_input(
+            "embedding dimensions must be greater than zero",
+        ));
+    }
     if requested_chunk_size == Some(0) {
         return Err(Error::invalid_input(
             "embedding chunk_size must be greater than zero",
@@ -284,9 +292,11 @@ async fn embed_many_chunked(
 
     let chunk_count = chunks.len();
     let mut ordered: Vec<Option<EmbeddingResponse>> = vec![None; chunk_count];
+    let batch_cancellation = options.cancellation().child();
+    let chunk_options = options.with_cancellation(batch_cancellation.clone());
     let mut tasks = stream::iter(chunks.into_iter().enumerate().map(|(index, chunk)| {
         let model = Arc::clone(&model);
-        let options = options.clone();
+        let options = chunk_options.clone();
         async move {
             let mut request = EmbeddingRequest::new(chunk)?;
             if let Some(dimensions) = dimensions {
@@ -300,8 +310,13 @@ async fn embed_many_chunked(
     .buffer_unordered(max_parallel_calls.max(1));
 
     while let Some(result) = tasks.next().await {
-        let (index, response) = result?;
-        ordered[index] = Some(response);
+        match result {
+            Ok((index, response)) => ordered[index] = Some(response),
+            Err(error) => {
+                batch_cancellation.cancel();
+                return Err(error);
+            }
+        }
     }
 
     let mut embeddings = Vec::new();
@@ -324,7 +339,7 @@ async fn embed_many_chunked(
         }
         usage = Some(match usage {
             None => response.usage,
-            Some(existing) => sum_usage(existing, response.usage),
+            Some(existing) => existing.checked_add(&response.usage),
         });
         if provider.is_empty() {
             provider = response.provider;
@@ -338,17 +353,4 @@ async fn embed_many_chunked(
         warnings,
         provider,
     })
-}
-
-fn sum_usage(left: Usage, right: Usage) -> Usage {
-    Usage::default()
-        .with_input_tokens(left.input_tokens.checked_add(right.input_tokens))
-        .with_output_tokens(left.output_tokens.checked_add(right.output_tokens))
-        .with_total_tokens(left.total_tokens.checked_add(right.total_tokens))
-        .with_reasoning_tokens(left.reasoning_tokens.checked_add(right.reasoning_tokens))
-        .with_cache_read_tokens(left.cache_read_tokens.checked_add(right.cache_read_tokens))
-        .with_cache_write_tokens(
-            left.cache_write_tokens
-                .checked_add(right.cache_write_tokens),
-        )
 }

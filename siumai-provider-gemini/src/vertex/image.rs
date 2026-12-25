@@ -432,6 +432,9 @@ fn decode_generate_content_images(
             continue;
         };
         for part in parts {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
             let Some(inline) = part.get("inlineData").and_then(Value::as_object) else {
                 continue;
             };

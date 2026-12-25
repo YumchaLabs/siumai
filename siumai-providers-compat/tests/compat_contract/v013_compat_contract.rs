@@ -747,7 +747,12 @@ async fn perplexity_agent_default_buffered_stream_citations_tool_suppression_and
         .embed(EmbeddingRequest::new(["beta"]).unwrap(), bin_call)
         .await
         .unwrap();
-    assert_eq!(bin_resp.embeddings, vec![vec![128.0, 5.0]]);
+    assert_eq!(
+        bin_resp.embeddings,
+        vec![vec![
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0
+        ]]
+    );
     server.verify().await;
 }
 
@@ -1333,5 +1338,103 @@ async fn media_portable_fields_are_encoded_or_explicitly_rejected_never_dropped(
         .unwrap();
     assert_eq!(xai_job.id.as_str(), "xai-vid-1");
 
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn perplexity_agent_stream_emits_started_without_created_and_rejects_post_terminal_frames() {
+    let server = MockServer::start().await;
+
+    // 1. Stream omits `response.created` and omits `item.id` inside `response.completed`:
+    //    must still emit `Started` first and must not duplicate text.
+    let no_created_sse = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-2\",\"model\":\"perplexity/sonar\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}]}}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/agent"))
+        .and(body_partial_json(
+            json!({"input": [{"type": "message", "role": "user", "content": "case1"}]}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(no_created_sse, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 2. Stream emits an illegal trailing frame after `response.completed`:
+    //    must fail with a single `Protocol` terminal.
+    let trailing_after_terminal_sse = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-3\",\"model\":\"perplexity/sonar\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}]}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"extra\"}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/agent"))
+        .and(body_partial_json(
+            json!({"input": [{"type": "message", "role": "user", "content": "case2"}]}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(trailing_after_terminal_sse, "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = PerplexityProvider::builder()
+        .with_endpoint(EndpointConfig::custom(server.uri()).unwrap())
+        .with_api_key("pplx-key")
+        .build()
+        .unwrap();
+    let model = provider.language_model("perplexity/sonar").unwrap();
+
+    let ok_events: Vec<_> = model
+        .stream(
+            LanguageRequest::new(vec![Message::user("case1")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(
+        ok_events.first(),
+        Some(LanguageStreamEvent::Started { .. })
+    ));
+    assert_eq!(
+        ok_events
+            .iter()
+            .filter(|event| event.terminal().is_some())
+            .count(),
+        1
+    );
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+        ok_events.last()
+    else {
+        panic!("expected completed terminal: {ok_events:?}");
+    };
+    assert_eq!(response.output_text().as_deref(), Some("hello"));
+
+    let bad_events: Vec<_> = model
+        .stream(
+            LanguageRequest::new(vec![Message::user("case2")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(
+        bad_events
+            .iter()
+            .filter(|event| event.terminal().is_some())
+            .count(),
+        1
+    );
+    assert!(matches!(
+        bad_events.last(),
+        Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. }))
+            if error.kind() == ErrorKind::Protocol
+    ));
     server.verify().await;
 }

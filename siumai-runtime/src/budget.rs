@@ -525,6 +525,42 @@ impl BudgetLedger {
         Ok(())
     }
 
+    /// Adjust argument byte accounting for an already-charged tool call whose arguments
+    /// were replaced by a repair hook without double-charging `BudgetKind::ToolCalls`.
+    pub(crate) fn adjust_tool_call_bytes(
+        &mut self,
+        original_bytes: usize,
+        repaired_bytes: usize,
+        budget: &RunBudget,
+    ) -> Result<(), BudgetError> {
+        enforce(
+            BudgetKind::ArgumentBytesPerCall,
+            usize_to_u64(repaired_bytes, BudgetKind::ArgumentBytesPerCall)?,
+            usize_to_u64(
+                budget.max_argument_bytes_per_call,
+                BudgetKind::ArgumentBytesPerCall,
+            )?,
+        )?;
+        if repaired_bytes > original_bytes {
+            let delta = repaired_bytes - original_bytes;
+            let next_argument_bytes = checked_add(
+                self.argument_bytes,
+                usize_to_u64(delta, BudgetKind::ArgumentBytesTotal)?,
+                BudgetKind::ArgumentBytesTotal,
+            )?;
+            enforce(
+                BudgetKind::ArgumentBytesTotal,
+                next_argument_bytes,
+                usize_to_u64(
+                    budget.max_argument_bytes_total,
+                    BudgetKind::ArgumentBytesTotal,
+                )?,
+            )?;
+            self.argument_bytes = next_argument_bytes;
+        }
+        Ok(())
+    }
+
     pub fn charge_tool_result(
         &mut self,
         result_bytes: usize,
@@ -746,5 +782,28 @@ mod tests {
                 field: "first_chunk_timeout"
             }
         );
+    }
+
+    #[test]
+    fn adjust_tool_call_bytes_charges_delta_without_double_counting_tool_calls() {
+        let budget = RunBudget::builder()
+            .max_tool_calls(1)
+            .max_argument_bytes(16, 16)
+            .build()
+            .unwrap();
+        let mut ledger = BudgetLedger::default();
+        ledger.charge_tool_call(6, &budget).unwrap();
+        // Repairing arguments from 6 bytes to 12 bytes must not consume a second tool call slot.
+        ledger.adjust_tool_call_bytes(6, 12, &budget).unwrap();
+        assert_eq!(ledger.tool_calls, 1);
+        assert_eq!(ledger.argument_bytes, 12);
+        // Exceeding the per-call/total byte ceiling still fails cleanly.
+        assert!(matches!(
+            ledger.adjust_tool_call_bytes(12, 20, &budget),
+            Err(BudgetError::Exceeded {
+                kind: BudgetKind::ArgumentBytesPerCall,
+                ..
+            })
+        ));
     }
 }

@@ -27,7 +27,7 @@ const SKILLS_BETA: &str = "skills-2025-10-02";
 const ADVISOR_TOOL_BETA: &str = "advisor-tool-2026-03-01";
 pub(crate) const MCP_CLIENT_BETA: &str = "mcp-client-2025-11-20";
 pub(crate) const MCP_CLIENT_BETA_PREFIX: &str = "mcp-client-";
-const ADVANCED_TOOL_USE_BETA: &str = "advanced-tool-use-2025-11-20";
+pub(crate) const ADVANCED_TOOL_USE_BETA: &str = "advanced-tool-use-2025-11-20";
 pub(crate) const COMPUTER_USE_BETA: &str = "computer-use-2025-11-24";
 const MID_CONVERSATION_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
 const FILES_BETA: &str = "files-api-2025-04-14";
@@ -291,7 +291,10 @@ pub(crate) fn prepare_claude_reasoning(
         if thinking.is_none() {
             thinking = Some(ThinkingConfig::adaptive());
         }
-        if !options
+        if matches!(
+            thinking,
+            Some(ThinkingConfig::Enabled { .. } | ThinkingConfig::Adaptive { .. })
+        ) && !options
             .extra()
             .get("thinking_block_binding")
             .is_some_and(|value| !value.is_null())

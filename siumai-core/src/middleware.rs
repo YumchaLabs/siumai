@@ -800,6 +800,15 @@ impl LanguageModelMiddleware for DefaultSettingsMiddleware {
         if request.generation.top_p.is_none() {
             request.generation.top_p = self.generation.top_p;
         }
+        if request.generation.top_k.is_none() {
+            request.generation.top_k = self.generation.top_k;
+        }
+        if request.generation.presence_penalty.is_none() {
+            request.generation.presence_penalty = self.generation.presence_penalty;
+        }
+        if request.generation.frequency_penalty.is_none() {
+            request.generation.frequency_penalty = self.generation.frequency_penalty;
+        }
         if request.generation.stop_sequences.is_empty()
             && !self.generation.stop_sequences.is_empty()
         {

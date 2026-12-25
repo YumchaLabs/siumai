@@ -48,7 +48,21 @@ pub(super) fn client_tool_search_arguments(tool: &ProviderToolItemWire) -> Resul
             }
             Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.clone())))
         }
-        Some(value) => Ok(value.clone()),
+        Some(value) => {
+            let encoded_len = serde_json::to_vec(value)
+                .map_err(|source| {
+                    Error::protocol_violation("OpenAI tool_search_call arguments were invalid JSON")
+                        .with_source(source)
+                })?
+                .len();
+            if encoded_len > DEFAULT_TOOL_INPUT_BYTE_LIMIT {
+                return Err(Error::new(
+                    ErrorKind::ResponseLimit,
+                    "OpenAI tool_search_call arguments exceeded the byte limit",
+                ));
+            }
+            Ok(value.clone())
+        }
     }
 }
 

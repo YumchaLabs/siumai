@@ -311,6 +311,30 @@ fn interleaved(model: &str, request: &LanguageRequest, fields: &Map<String, Valu
             })
 }
 
+fn insert_nova_top_k(fields: &mut Map<String, Value>, top_k: u32) -> Result<(), Error> {
+    if fields.keys().any(|key| normalized_key(key) == "topk") {
+        return Err(Error::invalid_input(
+            "top_k conflicts with an additional topK field",
+        ));
+    }
+    if let Some(existing) = fields.get_mut("inferenceConfig") {
+        let Some(object) = existing.as_object_mut() else {
+            return Err(Error::invalid_input(
+                "Bedrock additional inferenceConfig must be a JSON object",
+            ));
+        };
+        if object.keys().any(|key| normalized_key(key) == "topk") {
+            return Err(Error::invalid_input(
+                "top_k conflicts with an additional inferenceConfig.topK field",
+            ));
+        }
+        object.insert("topK".into(), json!(top_k));
+    } else {
+        fields.insert("inferenceConfig".into(), json!({"topK": top_k}));
+    }
+    Ok(())
+}
+
 pub(super) fn encode_top_k(
     model: &str,
     family: Option<BedrockModelFamily>,
@@ -318,10 +342,18 @@ pub(super) fn encode_top_k(
     nova_top_k_opt: Option<u8>,
     fields: &mut Map<String, Value>,
 ) -> Result<(), Error> {
+    if portable_top_k == Some(0) {
+        return Err(Error::invalid_input("Bedrock top_k must be at least 1"));
+    }
     if let Some(value) = nova_top_k_opt {
         if !(is_nova_v1_understanding(model) || family == Some(BedrockModelFamily::AmazonNova)) {
             return Err(Error::unsupported(
                 "nova_top_k requires a Bedrock Nova v1 understanding model",
+            ));
+        }
+        if value == 0 || value > 128 {
+            return Err(Error::invalid_input(
+                "Bedrock Nova top_k must be between 1 and 128",
             ));
         }
         if let Some(portable) = portable_top_k
@@ -331,23 +363,17 @@ pub(super) fn encode_top_k(
                 "portable top_k conflicts with nova_top_k",
             ));
         }
-        if fields.keys().any(|key| normalized_key(key) == "topk") {
-            return Err(Error::invalid_input(
-                "nova_top_k conflicts with an additional topK field",
-            ));
-        }
-        fields.insert("inferenceConfig".into(), json!({"topK": value}));
-        return Ok(());
+        return insert_nova_top_k(fields, u32::from(value));
     }
     let Some(top_k) = portable_top_k else {
         return Ok(());
     };
-    if fields.keys().any(|key| normalized_key(key) == "topk") {
-        return Err(Error::invalid_input(
-            "portable top_k conflicts with an additional top_k field",
-        ));
-    }
     if is_claude_model(model, family) {
+        if fields.keys().any(|key| normalized_key(key) == "topk") {
+            return Err(Error::invalid_input(
+                "portable top_k conflicts with an additional top_k field",
+            ));
+        }
         fields.insert("top_k".into(), json!(top_k));
         return Ok(());
     }
@@ -357,8 +383,7 @@ pub(super) fn encode_top_k(
                 "Bedrock Nova top_k must be between 1 and 128",
             ));
         }
-        fields.insert("inferenceConfig".into(), json!({"topK": top_k}));
-        return Ok(());
+        return insert_nova_top_k(fields, top_k);
     }
     Err(Error::unsupported(
         "Bedrock Converse portable top_k requires an Anthropic Claude or Amazon Nova model",

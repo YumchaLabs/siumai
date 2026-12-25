@@ -460,6 +460,9 @@ pub(crate) fn merge_generation(base: &mut GenerationConfig, overrides: Generatio
     base.max_output_tokens = overrides.max_output_tokens.or(base.max_output_tokens);
     base.temperature = overrides.temperature.or(base.temperature);
     base.top_p = overrides.top_p.or(base.top_p);
+    base.top_k = overrides.top_k.or(base.top_k);
+    base.presence_penalty = overrides.presence_penalty.or(base.presence_penalty);
+    base.frequency_penalty = overrides.frequency_penalty.or(base.frequency_penalty);
     base.seed = overrides.seed.or(base.seed);
     base.reasoning = overrides.reasoning.or(base.reasoning.take());
     if !overrides.stop_sequences.is_empty() {

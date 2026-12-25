@@ -346,6 +346,31 @@ pub(super) fn compare_terminal_item(
             }
         }
         (OutputItem::CustomToolCall(streamed), OutputItem::CustomToolCall(terminal)) => {
+            if streamed.call_id != terminal.call_id
+                || streamed.name != terminal.name
+                || streamed.input != terminal.input
+            {
+                return Err(protocol_error(
+                    "OpenAI terminal response changed completed streamed custom tool semantics",
+                ));
+            }
+            if streamed != terminal {
+                replay_status.record_provider_item_conflict();
+            }
+        }
+        (OutputItem::ProviderTool(streamed), OutputItem::ProviderTool(terminal))
+            if is_client_tool_search_provider_tool(streamed)
+                || is_client_tool_search_provider_tool(terminal) =>
+        {
+            if is_client_tool_search_provider_tool(streamed)
+                != is_client_tool_search_provider_tool(terminal)
+                || streamed.call_id() != terminal.call_id()
+                || streamed.raw.get("arguments") != terminal.raw.get("arguments")
+            {
+                return Err(protocol_error(
+                    "OpenAI terminal response changed completed streamed client tool_search_call semantics",
+                ));
+            }
             if streamed != terminal {
                 replay_status.record_provider_item_conflict();
             }
@@ -442,12 +467,12 @@ pub(super) fn compare_item_transition(
             }
         }
         (OutputItem::CustomToolCall(added), OutputItem::CustomToolCall(completed)) => {
-            if added.call_id != completed.call_id
-                || added.name != completed.name
-                || stable_optional_changed(
-                    added.namespace.as_deref(),
-                    completed.namespace.as_deref(),
-                )
+            if added.call_id != completed.call_id || added.name != completed.name {
+                return Err(protocol_error(
+                    "OpenAI completed custom tool call changed its executable identity",
+                ));
+            }
+            if stable_optional_changed(added.namespace.as_deref(), completed.namespace.as_deref())
                 || stable_optional_changed(added.caller.as_ref(), completed.caller.as_ref())
                 || (!added.input.is_empty() && !completed.input.starts_with(&added.input))
             {
@@ -476,6 +501,14 @@ pub(super) fn compare_item_transition(
             }
         }
         (OutputItem::ProviderTool(added), OutputItem::ProviderTool(completed)) => {
+            if (is_client_tool_search_provider_tool(added)
+                || is_client_tool_search_provider_tool(completed))
+                && stable_optional_changed(added.call_id(), completed.call_id())
+            {
+                return Err(protocol_error(
+                    "OpenAI completed client tool_search_call changed its executable identity",
+                ));
+            }
             if stable_optional_changed(added.call_id(), completed.call_id())
                 || stable_optional_changed(added.caller(), completed.caller())
             {
@@ -627,6 +660,11 @@ fn annotations_semantically_equal(
         native_conflict |= streamed != terminal;
     }
     (true, native_conflict)
+}
+
+fn is_client_tool_search_provider_tool(tool: &super::super::wire::ProviderToolItemWire) -> bool {
+    tool.kind() == "tool_search_call"
+        && tool.raw.get("execution").and_then(Value::as_str) == Some("client")
 }
 
 pub(super) fn is_portable_item(item: &OutputItem) -> bool {

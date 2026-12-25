@@ -80,12 +80,14 @@ impl ReasoningDetailsSnapshot {
 
 /// Incremental accumulator for streamed `reasoning_details` arrays.
 ///
-/// Handles both incremental per-chunk deltas (appending `text`/`summary`/`data`) and
-/// cumulative snapshots (replacing when an incoming field extends an existing prefix),
-/// keyed by `(index, id, type)` and bounded by [`DEFAULT_OPAQUE_ITEM_LIMIT`].
+/// Appends incremental `text`/`summary`/`data` deltas without dropping repeated tokens,
+/// handles cumulative snapshots for formats known to emit full prefixes (such as
+/// `MiniMax-response-v1`), keys entries by explicit `index` or `id`, and enforces
+/// [`DEFAULT_OPAQUE_ITEM_LIMIT`].
 #[derive(Clone, Default)]
 pub(crate) struct ReasoningDetailsAccumulator {
     items: Vec<Map<String, Value>>,
+    estimated_bytes: usize,
 }
 
 impl ReasoningDetailsAccumulator {
@@ -97,6 +99,7 @@ impl ReasoningDetailsAccumulator {
             )
         })?;
         let mut next = self.items.clone();
+        let mut added_bytes = 0usize;
         for detail in array {
             let incoming = detail.as_object().ok_or_else(|| {
                 Error::new(
@@ -104,6 +107,7 @@ impl ReasoningDetailsAccumulator {
                     "Chat Completions reasoning_details had an invalid response shape",
                 )
             })?;
+            added_bytes = added_bytes.saturating_add(estimate_map_bytes(incoming));
             if let Some(position) = find_matching_detail(&next, incoming) {
                 merge_detail(&mut next[position], incoming);
             } else {
@@ -116,20 +120,26 @@ impl ReasoningDetailsAccumulator {
                 next.push(incoming.clone());
             }
         }
-        let encoded_bytes = serde_json::to_vec(&next)
-            .map_err(|source| {
-                Error::new(
-                    ErrorKind::Protocol,
-                    "Chat Completions reasoning_details had an invalid response shape",
-                )
-                .with_source(source)
-            })?
-            .len();
-        if encoded_bytes > MAX_REASONING_DETAILS_BYTES {
-            return Err(Error::new(
-                ErrorKind::ResponseLimit,
-                "Chat Completions reasoning_details exceeded its preservation limit",
-            ));
+        let next_estimated = self.estimated_bytes.saturating_add(added_bytes);
+        if next_estimated > MAX_REASONING_DETAILS_BYTES {
+            let encoded_bytes = serde_json::to_vec(&next)
+                .map_err(|source| {
+                    Error::new(
+                        ErrorKind::Protocol,
+                        "Chat Completions reasoning_details had an invalid response shape",
+                    )
+                    .with_source(source)
+                })?
+                .len();
+            if encoded_bytes > MAX_REASONING_DETAILS_BYTES {
+                return Err(Error::new(
+                    ErrorKind::ResponseLimit,
+                    "Chat Completions reasoning_details exceeded its preservation limit",
+                ));
+            }
+            self.estimated_bytes = encoded_bytes;
+        } else {
+            self.estimated_bytes = next_estimated;
         }
         self.items = next;
         Ok(())
@@ -141,7 +151,28 @@ impl ReasoningDetailsAccumulator {
         model: &ModelId,
     ) -> Result<OpaqueProviderItem, Error> {
         let value = Value::Array(self.items.into_iter().map(Value::Object).collect());
-        ReasoningDetailsSnapshot { value }.into_opaque(scope, model)
+        ReasoningDetailsSnapshot::response(&value)?.into_opaque(scope, model)
+    }
+}
+
+fn estimate_map_bytes(map: &Map<String, Value>) -> usize {
+    let mut total = 2usize;
+    for (key, value) in map {
+        total = total.saturating_add(key.len() + 4 + estimate_value_bytes(value));
+    }
+    total
+}
+
+fn estimate_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(estimate_value_bytes(item) + 1)
+        }),
+        Value::Object(map) => estimate_map_bytes(map),
     }
 }
 
@@ -163,7 +194,9 @@ fn find_matching_detail(
     incoming: &Map<String, Value>,
 ) -> Option<usize> {
     let (in_index, in_id, in_kind) = detail_key(incoming);
-    if in_index.is_none() && in_id.is_none() && in_kind.is_none() {
+    // Require an explicit index or id to merge deltas; bare type-only blocks
+    // (e.g. multiple encrypted reasoning blocks) must remain separate entries.
+    if in_index.is_none() && in_id.is_none() {
         return None;
     }
     if let Some(pos) = existing
@@ -172,22 +205,36 @@ fn find_matching_detail(
     {
         return Some(pos);
     }
-    if in_id.is_none() && in_index.is_some() {
+    if in_index.is_some() {
         return existing.iter().position(|item| {
-            let (ex_index, _, ex_kind) = detail_key(item);
-            ex_index == in_index && (in_kind.is_none() || ex_kind == in_kind)
+            let (ex_index, ex_id, ex_kind) = detail_key(item);
+            ex_index == in_index
+                && (ex_id.is_none() || in_id.is_none() || ex_id == in_id)
+                && (in_kind.is_none() || ex_kind.is_none() || ex_kind == in_kind)
         });
     }
-    if in_index.is_none() && in_id.is_some() {
+    if in_id.is_some() {
         return existing.iter().position(|item| {
             let (_, ex_id, ex_kind) = detail_key(item);
-            ex_id == in_id && (in_kind.is_none() || ex_kind == in_kind)
+            ex_id == in_id && (in_kind.is_none() || ex_kind.is_none() || ex_kind == in_kind)
         });
     }
     None
 }
 
+fn is_cumulative_reasoning_format(
+    target: &Map<String, Value>,
+    incoming: &Map<String, Value>,
+) -> bool {
+    let format = incoming
+        .get("format")
+        .or_else(|| target.get("format"))
+        .and_then(Value::as_str);
+    format.is_some_and(|value| value.eq_ignore_ascii_case("minimax-response-v1"))
+}
+
 fn merge_detail(target: &mut Map<String, Value>, incoming: &Map<String, Value>) {
+    let cumulative = is_cumulative_reasoning_format(target, incoming);
     for (key, value) in incoming {
         if value.is_null() {
             continue;
@@ -196,11 +243,18 @@ fn merge_detail(target: &mut Map<String, Value>, incoming: &Map<String, Value>) 
             && let (Some(Value::String(existing)), Some(delta)) =
                 (target.get_mut(key), value.as_str())
         {
-            if delta.is_empty() || delta == existing.as_str() {
+            if delta.is_empty() {
                 continue;
             }
-            if !existing.is_empty() && delta.starts_with(existing.as_str()) {
-                *existing = delta.to_owned();
+            if cumulative {
+                if delta == existing.as_str() {
+                    continue;
+                }
+                if !existing.is_empty() && delta.starts_with(existing.as_str()) {
+                    *existing = delta.to_owned();
+                } else {
+                    existing.push_str(delta);
+                }
             } else {
                 existing.push_str(delta);
             }
@@ -320,12 +374,13 @@ fn merge_json_object(target: &mut Map<String, Value>, incoming: Map<String, Valu
 
 pub(crate) fn replay_tool_call_extra_content(
     scope: &ProviderScope,
+    model: &ModelId,
     item: &OpaqueProviderItem,
 ) -> Result<Option<(String, Value)>, Error> {
     if item.kind() != TOOL_CALL_EXTRA_CONTENT_OPAQUE_KIND {
         return Ok(None);
     }
-    if !item.provenance().matches_replay_target(scope) {
+    if !provenance_matches(item.provenance(), scope, model) {
         return Ok(None);
     }
     let call_id = item

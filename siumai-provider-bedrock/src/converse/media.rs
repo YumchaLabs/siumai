@@ -288,7 +288,8 @@ fn s3_location(
             "Bedrock s3:// media URI has an invalid bucket name or empty key",
         ));
     }
-    let mut location = json!({"uri": uri});
+    let normalized_uri = format!("s3://{rest}");
+    let mut location = json!({"uri": normalized_uri});
     if let Some(owner) = s3_annotation.and_then(BedrockS3SourceAnnotation::bucket_owner) {
         if owner.len() != 12 || !owner.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(Error::invalid_input(

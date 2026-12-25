@@ -166,7 +166,11 @@ fn decode_embedding_response(
         let slot = ordered.get_mut(index).ok_or_else(|| {
             Error::protocol_violation("Perplexity embedding response index is out of range")
         })?;
-        let vector = decode_quantized_embedding(&item.embedding, encoding_format)?;
+        let vector = decode_quantized_embedding(
+            &item.embedding,
+            encoding_format,
+            request.dimensions().map(|dims| dims.get() as usize),
+        )?;
         if slot.replace(vector).is_some() {
             return Err(Error::protocol_violation(
                 "Perplexity embedding response contains a duplicate index",
@@ -214,18 +218,41 @@ fn decode_embedding_response(
 fn decode_quantized_embedding(
     encoded: &str,
     encoding_format: PerplexityEmbeddingEncodingFormat,
+    expected_dimensions: Option<usize>,
 ) -> Result<Vec<f32>, Error> {
     let bytes = STANDARD.decode(encoded).map_err(|source| {
         Error::protocol_violation("Perplexity embedding response contains invalid base64")
             .with_source(source)
     })?;
-    Ok(match encoding_format {
-        PerplexityEmbeddingEncodingFormat::Base64Int8 => bytes
+    match encoding_format {
+        PerplexityEmbeddingEncodingFormat::Base64Int8 => Ok(bytes
             .into_iter()
             .map(|byte| f32::from(byte as i8))
-            .collect(),
+            .collect()),
         PerplexityEmbeddingEncodingFormat::Base64Binary => {
-            bytes.into_iter().map(f32::from).collect()
+            let total_bits = bytes.len().checked_mul(8).ok_or_else(|| {
+                Error::protocol_violation("Perplexity binary embedding length overflowed")
+            })?;
+            let target_len = match expected_dimensions {
+                Some(dims) if dims == total_bits => dims,
+                Some(dims) if bytes.len() == dims.div_ceil(8) => dims,
+                Some(_) => {
+                    return Err(Error::protocol_violation(
+                        "Perplexity binary embedding bit length does not match requested dimensions",
+                    ));
+                }
+                None => total_bits,
+            };
+            let mut unpacked = Vec::with_capacity(target_len);
+            for byte in bytes {
+                for bit in (0..8).rev() {
+                    if unpacked.len() == target_len {
+                        break;
+                    }
+                    unpacked.push(if (byte >> bit) & 1 == 1 { 1.0 } else { 0.0 });
+                }
+            }
+            Ok(unpacked)
         }
-    })
+    }
 }

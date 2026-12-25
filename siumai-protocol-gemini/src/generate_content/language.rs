@@ -902,6 +902,16 @@ fn encode_assistant_message<'a>(
         }
     }
 
+    let mut has_function_call_signature = message.content().iter().any(|part| {
+        matches!(
+            part.content(),
+            ContentPart::ProviderOpaque(opaque)
+                if opaque.data().get("functionCall").is_some()
+                    && opaque.data().get("thoughtSignature").is_some()
+        )
+    });
+    let supports_signature_sentinel = model_accepts_thought_signature_sentinel(model);
+
     for (index, part) in message.content().iter().enumerate() {
         if suppressed.contains(&index) {
             continue;
@@ -925,13 +935,22 @@ fn encode_assistant_message<'a>(
                         position: index,
                     },
                 )?;
-                json!({
-                    "functionCall": {
+                let mut part_obj = Map::new();
+                part_obj.insert(
+                    "functionCall".to_string(),
+                    json!({
                         "name": call.name(),
                         "args": call.arguments(),
-                    },
-                    "thoughtSignature": "skip_thought_signature_validator",
-                })
+                    }),
+                );
+                if supports_signature_sentinel && !has_function_call_signature {
+                    part_obj.insert(
+                        "thoughtSignature".to_string(),
+                        Value::String("skip_thought_signature_validator".to_string()),
+                    );
+                    has_function_call_signature = true;
+                }
+                Value::Object(part_obj)
             }
             ContentPart::ProviderOpaque(opaque) => opaque.data().clone(),
             _ => {
@@ -1124,14 +1143,50 @@ fn encode_tool_turn(
     Ok(responses.into_values().collect())
 }
 
-fn contains_ref_key(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map
-            .iter()
-            .any(|(key, child)| key == "$ref" || contains_ref_key(child)),
-        Value::Array(items) => items.iter().any(contains_ref_key),
-        _ => false,
+fn model_accepts_thought_signature_sentinel(model: &ModelId) -> bool {
+    let bare = model
+        .as_str()
+        .strip_prefix("models/")
+        .unwrap_or(model.as_str())
+        .to_ascii_lowercase();
+    !(bare.starts_with("gemini-1.")
+        || bare.starts_with("gemini-2.0")
+        || bare.starts_with("gemini-2.5")
+        || bare.starts_with("gemini-pro"))
+}
+
+const MAX_REF_SCAN_DEPTH: usize = 64;
+const MAX_REF_SCAN_NODES: usize = 16_384;
+
+fn contains_ref_key(root: &Value) -> Result<bool, Error> {
+    let mut stack = vec![(root, 0usize)];
+    let mut visited = 0usize;
+    while let Some((value, depth)) = stack.pop() {
+        visited += 1;
+        if depth > MAX_REF_SCAN_DEPTH || visited > MAX_REF_SCAN_NODES {
+            return Err(Error::new(
+                ErrorKind::LimitExceeded,
+                "Gemini tool result JSON exceeded traversal depth or node limits",
+            ));
+        }
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "$ref" {
+                        return Ok(true);
+                    }
+                    stack.push((child, depth + 1));
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    stack.push((child, depth + 1));
+                }
+            }
+            _ => {}
+        }
     }
+    Ok(false)
 }
 
 fn encode_tool_result(
@@ -1149,7 +1204,7 @@ fn encode_tool_result(
     }
     let (response, media_parts) = match &result.outcome {
         ToolOutcome::Success { value } => match value {
-            Value::Object(_) if contains_ref_key(value) => {
+            Value::Object(_) | Value::Array(_) if contains_ref_key(value)? => {
                 let serialized = serde_json::to_string(value).map_err(|source| {
                     Error::new(
                         ErrorKind::Internal,
@@ -1173,17 +1228,32 @@ fn encode_tool_result(
             message,
             retryable,
             details,
-        } => (
-            json!({
-                "error": {
-                    "type": "execution_failed",
-                    "message": message,
-                    "retryable": retryable,
-                    "details": details,
+        } => {
+            let safe_details = match details {
+                Some(detail_value) if contains_ref_key(detail_value)? => {
+                    let serialized = serde_json::to_string(detail_value).map_err(|source| {
+                        Error::new(
+                            ErrorKind::Internal,
+                            "Gemini tool error details containing $ref could not be serialized",
+                        )
+                        .with_source(source)
+                    })?;
+                    Some(Value::String(serialized))
                 }
-            }),
-            Vec::new(),
-        ),
+                other => other.clone(),
+            };
+            (
+                json!({
+                    "error": {
+                        "type": "execution_failed",
+                        "message": message,
+                        "retryable": retryable,
+                        "details": safe_details,
+                    }
+                }),
+                Vec::new(),
+            )
+        }
         ToolOutcome::Cancelled { reason } => (
             json!({
                 "error": {"type": "cancelled", "message": reason}
@@ -1231,7 +1301,7 @@ fn encode_tool_result_parts(
                 outputs.push(Value::String(text.clone()));
             }
             ToolResultPart::Json { value } => {
-                if contains_ref_key(value) {
+                if contains_ref_key(value)? {
                     let serialized = serde_json::to_string(value).map_err(|source| {
                         Error::new(
                             ErrorKind::Internal,

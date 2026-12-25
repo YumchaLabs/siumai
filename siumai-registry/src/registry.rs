@@ -441,7 +441,7 @@ fn validate_streaming_model<T: Model + ?Sized>(
         return Ok(model);
     }
     let expected = ModelDescriptor::from_scope(
-        descriptor.scope().clone(),
+        siumai_core::ProviderScope::new(expected_provider.clone()),
         expected_model,
         expected_family,
         descriptor.instance_id().clone(),
@@ -536,6 +536,17 @@ impl RegistryBuilder {
             return Err(RegistryBuildError::DuplicateRoute { route });
         }
         let provider_id = provider.provider_id().clone();
+        if self
+            .routes
+            .get(&route)
+            .is_some_and(|reg| reg.provider_id() != &provider_id)
+            || self
+                .streaming_transcription
+                .get(&route)
+                .is_some_and(|binding| binding.provider_id != provider_id)
+        {
+            return Err(RegistryBuildError::DuplicateRoute { route });
+        }
         let factory: ModelFactory<dyn StreamingSpeechModel> = Arc::new(move |model_id| {
             let model = provider.streaming_speech_model(model_id)?;
             Ok(Arc::new(model) as Arc<dyn StreamingSpeechModel>)
@@ -581,6 +592,17 @@ impl RegistryBuilder {
             return Err(RegistryBuildError::DuplicateRoute { route });
         }
         let provider_id = provider.provider_id().clone();
+        if self
+            .routes
+            .get(&route)
+            .is_some_and(|reg| reg.provider_id() != &provider_id)
+            || self
+                .streaming_speech
+                .get(&route)
+                .is_some_and(|binding| binding.provider_id != provider_id)
+        {
+            return Err(RegistryBuildError::DuplicateRoute { route });
+        }
         let factory: ModelFactory<dyn StreamingTranscriptionModel> = Arc::new(move |model_id| {
             let model = provider.streaming_transcription_model(model_id)?;
             Ok(Arc::new(model) as Arc<dyn StreamingTranscriptionModel>)

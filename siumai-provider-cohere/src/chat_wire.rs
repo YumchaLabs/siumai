@@ -431,6 +431,32 @@ pub(super) fn validate_historical_tool_owner(owner: &ExecutionOwner) -> Result<(
     Ok(())
 }
 
+const MAX_INLINE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_TOOL_RESULT_PARTS: usize = 128;
+
+fn valid_image_media_type(media_type: &str) -> Result<String, Error> {
+    let essence = media_type.split(';').next().unwrap_or_default().trim();
+    let Some(subtype) = essence
+        .strip_prefix("image/")
+        .or_else(|| essence.strip_prefix("IMAGE/"))
+    else {
+        return Err(invalid(
+            "Cohere Chat image media type must start with image/",
+        ));
+    };
+    let valid_subtype = !subtype.is_empty()
+        && subtype.len() <= 127
+        && subtype
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'+' | b'_'));
+    if !valid_subtype {
+        return Err(invalid(
+            "Cohere Chat image media type has an invalid subtype",
+        ));
+    }
+    Ok(format!("image/{}", subtype.to_ascii_lowercase()))
+}
+
 fn encode_image_url(media: &MediaPart) -> Result<String, Error> {
     match &media.data {
         MediaData::Url(url) => {
@@ -443,13 +469,12 @@ fn encode_image_url(media: &MediaPart) -> Result<String, Error> {
             if bytes.is_empty() {
                 return Err(invalid("Cohere Chat image bytes must not be empty"));
             }
-            let essence = media
-                .media_type
-                .split(';')
-                .next()
-                .map(str::trim)
-                .filter(|media_type| !media_type.is_empty())
-                .unwrap_or(&media.media_type);
+            if bytes.len() > MAX_INLINE_IMAGE_BYTES {
+                return Err(invalid(
+                    "Cohere Chat inline image bytes exceed the 20 MiB limit",
+                ));
+            }
+            let essence = valid_image_media_type(&media.media_type)?;
             Ok(format!("data:{essence};base64,{}", STANDARD.encode(bytes)))
         }
         _ => Err(unsupported("Cohere Chat cannot encode this image source")),
@@ -470,6 +495,11 @@ fn encode_tool_outcome(outcome: &ToolOutcome) -> Result<Value, Error> {
             if parts.is_empty() {
                 return Err(invalid("Cohere tool result parts must not be empty"));
             }
+            if parts.len() > MAX_TOOL_RESULT_PARTS {
+                return Err(invalid(
+                    "Cohere tool result parts exceed the maximum part limit",
+                ));
+            }
             let mut items = Vec::with_capacity(parts.len());
             for part in parts {
                 items.push(match part {
@@ -482,7 +512,13 @@ fn encode_tool_outcome(outcome: &ToolOutcome) -> Result<Value, Error> {
                             json!({"type": "text", "text": text})
                         }
                     }
-                    ToolResultPart::Media(media) if media.media_type.starts_with("image/") => {
+                    ToolResultPart::Media(media)
+                        if media
+                            .media_type
+                            .trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("image/") =>
+                    {
                         let url = encode_image_url(media)?;
                         json!({"type": "image_url", "image_url": {"url": url}})
                     }

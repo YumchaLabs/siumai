@@ -140,9 +140,13 @@ fn apply_raw_body_overlay_inner(
             matches!(
                 normalized.as_str(),
                 "model" | "messages" | "stream" | "streamoptions"
-            )
+            ) || (matches!(normalized.as_str(), "topk" | "reasoningeffort")
+                && body.get(key).is_some())
         } else {
-            matches!(normalized.as_str(), "model" | "input" | "stream")
+            matches!(
+                normalized.as_str(),
+                "model" | "input" | "stream" | "streamoptions"
+            )
         };
         if is_protocol_protected(key)
             || canonical
@@ -153,10 +157,14 @@ fn apply_raw_body_overlay_inner(
                     | "authorization"
                     | "auth"
                     | "accesstoken"
+                    | "bearer"
                     | "bearertoken"
+                    | "token"
+                    | "xapikey"
                     | "credential"
                     | "credentials"
                     | "secret"
+                    | "secretkey"
                     | "headers"
                     | "defaultheaders"
                     | "extraheaders"

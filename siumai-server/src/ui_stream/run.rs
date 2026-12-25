@@ -77,6 +77,14 @@ pub fn project_run_stream_to_ui_chunks_with_state<'a, T: Send + 'a>(
         .and_then(|hook| hook(UiMessageMetadataEvent::Start))
         .or(options.message_metadata);
     let limits = options.limits;
+    let sse_limit = limits.sse_event_bytes().saturating_sub(b"data: \n\n".len());
+    let validated_start_chunk = {
+        let candidate = UiMessageChunk::Start {
+            message_id: message_id.clone(),
+            message_metadata: start_metadata,
+        };
+        json_size(&candidate, sse_limit).ok().map(|_| candidate)
+    };
     let initial_resume = match projection.resume_replay_mode {
         UiResumeReplayMode::Delta => resume.or_else(|| {
             stream.borrow_mut().resumed_step_progress().map(|progress| {
@@ -96,41 +104,42 @@ pub fn project_run_stream_to_ui_chunks_with_state<'a, T: Send + 'a>(
 
     let output = Box::pin(async_stream::stream! {
         let text_mode = stream.borrow_mut().is_text_output();
-        let send_reasoning = projection.send_reasoning;
-        let send_sources = projection.send_sources;
+        let flags = UiProjectionFlags {
+            send_reasoning: projection.send_reasoning,
+            send_sources: projection.send_sources,
+            send_tool_errors: projection.send_tool_errors,
+        };
         let mut step_open = false;
+        let Some(start_chunk) = validated_start_chunk else {
+            yield stream_error_chunk();
+            return;
+        };
         let mut step = match initial_resume {
-            Some(state) => match UiStep::from_resume(state, limits, text_mode, send_reasoning, send_sources) {
+            Some(state) => match UiStep::from_resume(state, limits, text_mode, flags) {
                 Ok(resumed) => resumed,
                 Err(InvalidStep) => {
-                    yield UiMessageChunk::Start {
-                        message_id,
-                        message_metadata: start_metadata,
-                    };
+                    yield start_chunk;
                     yield stream_error_chunk();
                     return;
                 }
             },
-            None => UiStep::new(0, limits, text_mode, send_reasoning, send_sources),
+            None => UiStep::new(0, limits, text_mode, flags),
         };
         let mut finish_reason = None;
         let mut last_step_record: Option<Box<StepRecord>> = None;
         state_handle.update(step.snapshot_state(message_id.clone(), step_open));
-        yield UiMessageChunk::Start {
-            message_id: message_id.clone(),
-            message_metadata: start_metadata,
-        };
+        yield start_chunk;
         while let Some(event) = stream.borrow_mut().next_event().await {
             let chunks = match event {
                 Ok(RunEvent::StepStarted { index, .. }) => {
                     step_open = true;
-                    step = UiStep::new(index, limits, text_mode, send_reasoning, send_sources);
+                    step = UiStep::new(index, limits, text_mode, flags);
                     state_handle.update(step.snapshot_state(message_id.clone(), step_open));
                     yield UiMessageChunk::StartStep;
                     continue;
                 }
                 Ok(RunEvent::StepReset { step: index, .. }) => {
-                    step = UiStep::new(index, limits, text_mode, send_reasoning, send_sources);
+                    step = UiStep::new(index, limits, text_mode, flags);
                     state_handle.update(step.snapshot_state(message_id.clone(), step_open));
                     yield UiMessageChunk::ResetStep;
                     continue;
@@ -254,6 +263,13 @@ fn transient_data(data_type: &str, attempt: u32, field: &str, value: Value) -> U
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct UiProjectionFlags {
+    send_reasoning: bool,
+    send_sources: bool,
+    send_tool_errors: bool,
+}
+
 #[derive(Default)]
 struct UiStep {
     index: u32,
@@ -263,6 +279,7 @@ struct UiStep {
     text_mode: bool,
     send_reasoning: bool,
     send_sources: bool,
+    send_tool_errors: bool,
     validated: bool,
     resumed_text_bytes: usize,
     emitted_text_bytes: usize,
@@ -304,19 +321,14 @@ enum ResultSource {
 pub(super) struct InvalidStep;
 
 impl UiStep {
-    fn new(
-        index: u32,
-        limits: GatewayLimits,
-        text_mode: bool,
-        send_reasoning: bool,
-        send_sources: bool,
-    ) -> Self {
+    fn new(index: u32, limits: GatewayLimits, text_mode: bool, flags: UiProjectionFlags) -> Self {
         Self {
             index,
             limits,
             text_mode,
-            send_reasoning,
-            send_sources,
+            send_reasoning: flags.send_reasoning,
+            send_sources: flags.send_sources,
+            send_tool_errors: flags.send_tool_errors,
             ..Self::default()
         }
     }
@@ -325,16 +337,9 @@ impl UiStep {
         state: UiStreamResumeState,
         limits: GatewayLimits,
         text_mode: bool,
-        send_reasoning: bool,
-        send_sources: bool,
+        flags: UiProjectionFlags,
     ) -> Result<Self, InvalidStep> {
-        let mut step = Self::new(
-            state.step_index,
-            limits,
-            text_mode,
-            send_reasoning,
-            send_sources,
-        );
+        let mut step = Self::new(state.step_index, limits, text_mode, flags);
         step.resumed_text_bytes = state.emitted_text_bytes;
         step.emitted_text_bytes = state.emitted_text_bytes;
         step.resumed_truncated = state.truncated;
@@ -582,8 +587,13 @@ impl UiStep {
             ResultSource::Local => None,
             ResultSource::Model | ResultSource::Response => Some(true),
         };
-        let chunk = tool_result_chunk(result, provider_executed, self.limits.sse_event_bytes())
-            .map_err(|_| InvalidStep)?;
+        let chunk = tool_result_chunk(
+            result,
+            provider_executed,
+            self.send_tool_errors,
+            self.limits.sse_event_bytes(),
+        )
+        .map_err(|_| InvalidStep)?;
         let bytes = json_size(&chunk, self.limits.sse_event_bytes() - b"data: \n\n".len())
             .map_err(|_| InvalidStep)?;
         let previous = tool.result.as_ref().map_or(0, |pending| pending.bytes);
@@ -1343,7 +1353,16 @@ mod tests {
 
     #[test]
     fn run_pairs_early_and_terminal_only_results_after_input_publication() {
-        let mut step = UiStep::new(0, GatewayLimits::default(), true, true, true);
+        let mut step = UiStep::new(
+            0,
+            GatewayLimits::default(),
+            true,
+            UiProjectionFlags {
+                send_reasoning: true,
+                send_sources: true,
+                send_tool_errors: false,
+            },
+        );
         let result = |id: &str, value: &str| ToolResult {
             call_id: id.into(),
             name: "lookup".into(),

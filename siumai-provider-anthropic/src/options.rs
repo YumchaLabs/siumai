@@ -112,6 +112,26 @@ impl AnthropicThinking {
         }
     }
 
+    const fn without_block_binding(self) -> Self {
+        match self {
+            Self::Disabled => Self::Disabled,
+            Self::BetweenTools => Self::BetweenTools,
+            Self::Enabled {
+                budget_tokens,
+                display,
+                ..
+            } => Self::Enabled {
+                budget_tokens,
+                display,
+                block_binding: None,
+            },
+            Self::Adaptive { display, .. } => Self::Adaptive {
+                display,
+                block_binding: None,
+            },
+        }
+    }
+
     const fn protocol(self) -> ThinkingConfig {
         match self {
             Self::Disabled => ThinkingConfig::Disabled,
@@ -320,6 +340,7 @@ impl AnthropicMessagesOptions {
 
     pub const fn without_thinking(mut self) -> Self {
         self.thinking = Some(AnthropicThinking::Disabled);
+        self.thinking_block_binding = None;
         self
     }
 
@@ -434,9 +455,10 @@ impl AnthropicMessagesOptions {
     /// Erase these options into one call-scoped `anthropic` layer.
     pub fn provider_options(&self) -> Result<ProviderOptions, ProviderOptionError> {
         let mut normalized = self.clone();
-        if normalized.thinking_block_binding.is_none() {
-            normalized.thinking_block_binding = normalized.effective_thinking_block_binding();
-        }
+        normalized.thinking_block_binding = normalized.effective_thinking_block_binding();
+        normalized.thinking = normalized
+            .thinking
+            .map(AnthropicThinking::without_block_binding);
         ProviderOptions::typed(&normalized)
     }
 
@@ -828,7 +850,14 @@ impl TypedProviderOptions for AnthropicMessagesOptions {
                 .expect("validation tool"),
             );
         }
-        self.to_protocol(false)
+        let mut protocol = self.to_protocol(false);
+        if self.thinking.is_none() && self.effective_thinking_block_binding().is_some() {
+            // Allow partial option layers that supply only a thinking_block_binding override
+            // on top of a provider default or Claude 5.6 model policy; protocol encoding still
+            // enforces enabled or adaptive thinking once all layers are merged.
+            protocol = protocol.with_thinking(ThinkingConfig::adaptive());
+        }
+        protocol
             .validate(&request)
             .map_err(|error| ProviderOptionError::Rejected {
                 path: "messages".to_string(),
@@ -861,5 +890,42 @@ mod tests {
         assert!(!debug.contains("provider-body-token-canary"));
         assert!(!debug.contains("url-canary"));
         assert!(!debug.contains("Authorization"));
+    }
+
+    #[test]
+    fn provider_options_hoist_block_binding_so_call_override_merges_without_conflict() {
+        let base = AnthropicMessagesOptions::new().with_thinking(
+            AnthropicThinking::adaptive().with_block_binding(ThinkingBlockBinding::drop_block()),
+        );
+        let base_json = base.provider_options().unwrap();
+        assert!(
+            base_json.value()["thinking"]
+                .as_object()
+                .unwrap()
+                .get("block_binding")
+                .is_none()
+        );
+        assert_eq!(
+            base_json.value()["thinking_block_binding"],
+            json!({"prefix_mismatch_behavior": "drop_block"})
+        );
+
+        let override_layer = AnthropicMessagesOptions::new()
+            .with_thinking_block_binding(ThinkingBlockBinding::error())
+            .provider_options()
+            .unwrap();
+        let mut merged = base_json.value().clone();
+        merged.extend(override_layer.value().clone());
+        let decoded: AnthropicMessagesOptions =
+            serde_json::from_value(Value::Object(merged)).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(
+            decoded.thinking_block_binding(),
+            Some(ThinkingBlockBinding::error())
+        );
+
+        let cleared = base.without_thinking();
+        assert_eq!(cleared.thinking_block_binding(), None);
+        cleared.validate().unwrap();
     }
 }

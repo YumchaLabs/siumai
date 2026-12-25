@@ -619,25 +619,18 @@ impl BoundedHttpClient {
             let effective_auth = auth_token
                 .as_deref()
                 .or_else(|| dynamic_token.as_ref().map(ExposeSecret::expose_secret));
-            let body = if !refreshed {
-                match dispatch.clone() {
-                    Some(dispatch) => {
-                        let bytes = encoded.clone();
-                        reqwest::Body::wrap_stream(futures_util::stream::once(async move {
-                            // DNS, TLS, and the transport queue may stall before HTTP requests their body.
-                            dispatch
-                                .begin_submission()
-                                .then_some(bytes)
-                                .ok_or(McpHttpClientError::Interrupted)
-                        }))
-                    }
-                    None => reqwest::Body::from(encoded.clone()),
+            let body = match dispatch.clone() {
+                Some(dispatch) => {
+                    let bytes = encoded.clone();
+                    reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+                        // DNS, TLS, and the transport queue may stall before HTTP requests their body.
+                        dispatch
+                            .begin_submission()
+                            .then_some(bytes)
+                            .ok_or(McpHttpClientError::Interrupted)
+                    }))
                 }
-            } else {
-                if dispatch.as_ref().is_some_and(DispatchState::is_stopped) {
-                    return Err(StreamableHttpError::Client(McpHttpClientError::Interrupted));
-                }
-                reqwest::Body::from(encoded.clone())
+                None => reqwest::Body::from(encoded.clone()),
             };
             let request = self
                 .request(
@@ -665,6 +658,9 @@ impl BoundedHttpClient {
 
             if candidate.status() == reqwest::StatusCode::UNAUTHORIZED && can_refresh && !refreshed
             {
+                if let Some(dispatch) = &dispatch {
+                    dispatch.reset_after_unauthorized();
+                }
                 continue;
             }
             response = Some(candidate);

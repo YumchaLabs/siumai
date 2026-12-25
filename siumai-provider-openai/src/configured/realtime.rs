@@ -2484,7 +2484,7 @@ impl OpenAiRealtimeClientSecretResource {
     }
 
     pub fn model(&self) -> Option<&str> {
-        session_model(&self.session)
+        session_model(self.route, &self.session)
     }
 }
 
@@ -2532,12 +2532,16 @@ fn validate_client_secret(value: &str) -> Result<(), OpenAiRealtimeResourceError
     Ok(())
 }
 
-fn session_model(session: &Value) -> Option<&str> {
-    session.get("model").and_then(Value::as_str).or_else(|| {
-        session
+fn session_model(route: OpenAiRealtimeRoute, session: &Value) -> Option<&str> {
+    match route {
+        OpenAiRealtimeRoute::Transcription => session
             .pointer("/audio/input/transcription/model")
             .and_then(Value::as_str)
-    })
+            .or_else(|| session.get("model").and_then(Value::as_str)),
+        OpenAiRealtimeRoute::Conversation | OpenAiRealtimeRoute::Translation => {
+            session.get("model").and_then(Value::as_str)
+        }
+    }
 }
 
 fn validate_client_secret_session(
@@ -2547,8 +2551,8 @@ fn validate_client_secret_session(
     let object = session
         .as_object()
         .ok_or(OpenAiRealtimeConfigError::InvalidClientSecretSession)?;
-    let model =
-        session_model(session).ok_or(OpenAiRealtimeConfigError::InvalidClientSecretSession)?;
+    let model = session_model(route, session)
+        .ok_or(OpenAiRealtimeConfigError::InvalidClientSecretSession)?;
     validate_model(model)?;
     if let Some(session_type) = object.get("type") {
         let expected = match route {
@@ -2570,7 +2574,7 @@ fn validate_resource_session(
     let object = session
         .as_object()
         .ok_or(OpenAiRealtimeResourceError::InvalidSession)?;
-    let model = session_model(session).ok_or(OpenAiRealtimeResourceError::InvalidSession)?;
+    let model = session_model(route, session).ok_or(OpenAiRealtimeResourceError::InvalidSession)?;
     if validate_model(model).is_err() {
         return Err(OpenAiRealtimeResourceError::InvalidSession);
     }

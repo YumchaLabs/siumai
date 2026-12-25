@@ -261,8 +261,8 @@ fn map_multimodal_tool_result(
                 parts.push(ToolResultPart::text(text.text));
             }
             ContentBlock::Image(image) => {
-                if image.mime_type.trim().is_empty() {
-                    return Err("MCP tool result image is missing a MIME type");
+                if !is_valid_mime_type(&image.mime_type) {
+                    return Err("MCP tool result image contains an invalid MIME type");
                 }
                 charge(&mut remaining, image.mime_type.len())?;
                 let bytes = decode_bounded_base64(&image.data, &mut remaining)?;
@@ -272,8 +272,8 @@ fn map_multimodal_tool_result(
                 )));
             }
             ContentBlock::Audio(audio) => {
-                if audio.mime_type.trim().is_empty() {
-                    return Err("MCP tool result audio is missing a MIME type");
+                if !is_valid_mime_type(&audio.mime_type) {
+                    return Err("MCP tool result audio contains an invalid MIME type");
                 }
                 charge(&mut remaining, audio.mime_type.len())?;
                 let bytes = decode_bounded_base64(&audio.data, &mut remaining)?;
@@ -293,8 +293,13 @@ fn map_multimodal_tool_result(
                     blob,
                     ..
                 } => {
-                    let mime_type =
-                        mime_type.unwrap_or_else(|| "application/octet-stream".to_owned());
+                    let mime_type = match mime_type {
+                        Some(raw) if is_valid_mime_type(&raw) => raw,
+                        Some(_) => {
+                            return Err("MCP tool result blob contains an invalid MIME type");
+                        }
+                        None => "application/octet-stream".to_owned(),
+                    };
                     charge(&mut remaining, mime_type.len().saturating_add(uri.len()))?;
                     let bytes = decode_bounded_base64(&blob, &mut remaining)?;
                     let media = MediaPart::bytes(mime_type, bytes).with_name(uri);
@@ -352,6 +357,23 @@ fn map_multimodal_tool_result(
     }
 
     Ok(parts)
+}
+
+fn is_valid_mime_type(mime: &str) -> bool {
+    let trimmed = mime.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    let essence = trimmed.split(';').next().unwrap_or_default();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    !kind.is_empty() && !subtype.is_empty() && !subtype.contains('/')
 }
 
 fn is_pre_execution_rpc_error(code: i32) -> bool {
@@ -467,11 +489,14 @@ impl DispatchState {
                 .is_ok()
     }
 
-    pub(crate) fn is_stopped(&self) -> bool {
-        self.0.stopped.is_cancelled()
-            || self.0.session.is_cancelled()
-            || self.0.cancellation.is_cancelled()
-            || Instant::now() >= self.0.deadline
+    /// Reset a submitted request back to queued after an explicit pre-execution HTTP 401
+    /// rejection so a subsequent token-refresh failure or cancellation does not report
+    /// `EffectCertainty::Indeterminate` or send a bogus `notifications/cancelled`.
+    pub(crate) fn reset_after_unauthorized(&self) {
+        let _ =
+            self.0
+                .state
+                .compare_exchange(SUBMITTED, QUEUED, Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub(crate) async fn stopped(&self) {

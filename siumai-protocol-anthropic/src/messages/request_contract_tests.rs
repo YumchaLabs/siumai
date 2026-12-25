@@ -1656,3 +1656,29 @@ fn mcp_tool_listing_and_code_execution_20260521_replay_with_complete_scope() {
         json!([listing_block, tool_use_block])
     );
 }
+
+#[test]
+fn thinking_block_binding_rejects_missing_disabled_and_between_tools_thinking() {
+    let model = ModelId::new("claude-opus-5-6").unwrap();
+    let mut req = LanguageRequest::new(vec![Message::user("hi")]);
+    req.generation.max_output_tokens = Some(1_024);
+
+    for bad_options in [
+        MessagesRequestOptions::new(false)
+            .with_thinking_block_binding(super::ThinkingBlockBinding::drop_block()),
+        MessagesRequestOptions::new(false)
+            .with_thinking(ThinkingConfig::Disabled)
+            .with_thinking_block_binding(super::ThinkingBlockBinding::error()),
+        MessagesRequestOptions::new(false)
+            .with_thinking(ThinkingConfig::BetweenTools)
+            .with_thinking_block_binding(super::ThinkingBlockBinding::drop_block()),
+    ] {
+        assert!(matches!(
+            encode_request(&model, &req, &bad_options),
+            Err(MessagesCodecError::InvalidOption {
+                field: "thinking.block_binding",
+                ..
+            })
+        ));
+    }
+}

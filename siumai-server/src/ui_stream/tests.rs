@@ -272,22 +272,65 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
         outcome,
     };
 
-    let failed = tool_result_chunk(
+    // By default (`send_tool_errors = false`), local tool failures stay masked even when retryable.
+    let default_masked = tool_result_chunk(
         &result(ToolOutcome::ExecutionFailed {
-            message: "choose a supported city".to_owned(),
+            message: format!("db failed: {marker}"),
+            retryable: true,
+            details: Some(json!({"body": marker})),
+        }),
+        None,
+        false,
+        DEFAULT_SSE_EVENT_LIMIT_BYTES,
+    )
+    .unwrap();
+    let default_json = serde_json::to_value(&default_masked).unwrap();
+    assert_eq!(
+        default_json,
+        json!({"type": "tool-output-error", "toolCallId": "call-1", "errorText": "The tool execution failed."})
+    );
+    assert!(!default_json.to_string().contains(marker));
+
+    // Explicit opt-in (`send_tool_errors = true`) exposes sanitized local tool error text.
+    let opted_in = tool_result_chunk(
+        &result(ToolOutcome::ExecutionFailed {
+            message: "choose a supported city\nnow".to_owned(),
             retryable: false,
             details: Some(json!({"body": marker})),
         }),
         None,
+        true,
         DEFAULT_SSE_EVENT_LIMIT_BYTES,
     )
     .unwrap();
-    let failed_json = serde_json::to_value(&failed).unwrap();
+    let opted_in_json = serde_json::to_value(&opted_in).unwrap();
     assert_eq!(
-        failed_json,
-        json!({"type": "tool-output-error", "toolCallId": "call-1", "errorText": "choose a supported city"})
+        opted_in_json,
+        json!({"type": "tool-output-error", "toolCallId": "call-1", "errorText": "choose a supported city now"})
     );
-    assert!(!failed_json.to_string().contains(marker));
+    assert!(!opted_in_json.to_string().contains(marker));
+
+    // Provider-executed failures stay masked even when `send_tool_errors = true`.
+    let provider_failed = tool_result_chunk(
+        &result(ToolOutcome::ExecutionFailed {
+            message: format!("provider raw: {marker}"),
+            retryable: true,
+            details: None,
+        }),
+        Some(true),
+        true,
+        DEFAULT_SSE_EVENT_LIMIT_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&provider_failed).unwrap(),
+        json!({
+            "type": "tool-output-error",
+            "toolCallId": "call-1",
+            "errorText": "The tool execution failed.",
+            "providerExecuted": true,
+        })
+    );
 
     let blank_failed = tool_result_chunk(
         &result(ToolOutcome::ExecutionFailed {
@@ -296,6 +339,7 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
             details: Some(json!({"body": marker})),
         }),
         Some(true),
+        true,
         DEFAULT_SSE_EVENT_LIMIT_BYTES,
     )
     .unwrap();
@@ -315,6 +359,7 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
                 reason: marker.to_owned()
             }),
             None,
+            false,
             DEFAULT_SSE_EVENT_LIMIT_BYTES,
         )
         .unwrap(),
@@ -327,6 +372,7 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
             value: json!(marker),
         }),
         Some(true),
+        false,
         DEFAULT_SSE_EVENT_LIMIT_BYTES,
     )
     .unwrap();
@@ -371,7 +417,8 @@ fn multimodal_tool_outcome_parts_project_to_bounded_ui_output() {
             ],
         },
     };
-    let chunk = tool_result_chunk(&result, Some(true), DEFAULT_SSE_EVENT_LIMIT_BYTES).unwrap();
+    let chunk =
+        tool_result_chunk(&result, Some(true), false, DEFAULT_SSE_EVENT_LIMIT_BYTES).unwrap();
     assert_eq!(
         serde_json::to_value(&chunk).unwrap(),
         json!({
@@ -387,17 +434,31 @@ fn multimodal_tool_outcome_parts_project_to_bounded_ui_output() {
         })
     );
 
-    let signed_url_result = ToolResult {
-        call_id: "call-bad-url".to_owned(),
-        name: "render_chart".to_owned(),
-        outcome: ToolOutcome::Parts {
-            parts: vec![ToolResultPart::media(MediaPart::url(
-                "image/png",
-                "https://cdn.example.test/chart.png?sig=PRIVATE",
-            ))],
-        },
-    };
-    assert!(tool_result_chunk(&signed_url_result, None, DEFAULT_SSE_EVENT_LIMIT_BYTES).is_err());
+    for blocked_url in [
+        "https://cdn.example.test/chart.png?sig=PRIVATE",
+        "https://localhost/internal.png",
+        "https://127.0.0.1/secret.png",
+        "https://169.254.169.254/latest/meta-data",
+        "https://100.64.0.1/cgnat.png",
+        "https://10.0.0.5/private.png",
+        "https://[::ffff:127.0.0.1]/mapped.png",
+        "https://cdn.example.test\\@evil.test/x.png",
+    ] {
+        let blocked = ToolResult {
+            call_id: "call-bad-url".to_owned(),
+            name: "render_chart".to_owned(),
+            outcome: ToolOutcome::Parts {
+                parts: vec![ToolResultPart::media(MediaPart::url(
+                    "image/png",
+                    blocked_url,
+                ))],
+            },
+        };
+        assert!(
+            tool_result_chunk(&blocked, None, false, DEFAULT_SSE_EVENT_LIMIT_BYTES).is_err(),
+            "expected blocked file URL: {blocked_url}"
+        );
+    }
 }
 
 #[test]

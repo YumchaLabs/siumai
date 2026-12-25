@@ -18,8 +18,11 @@ use crate::model::{Model, ResponseMetadata, SpeechLimits, SpeechRequest, Transcr
 use crate::options::{CallOptions, Cancellation};
 use crate::usage::Usage;
 
+/// Default maximum bytes buffered by [`SpeechStream::collect_audio`] (64 MiB).
+pub const DEFAULT_MAX_COLLECTED_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+
 /// Final completion metadata for a [`SpeechStream`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct SpeechStreamCompletion {
     pub duration_seconds: Option<f64>,
@@ -32,6 +35,19 @@ pub struct SpeechStreamCompletion {
     pub provider: BTreeMap<String, Value>,
 }
 
+impl fmt::Debug for SpeechStreamCompletion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SpeechStreamCompletion")
+            .field("duration_seconds", &self.duration_seconds)
+            .field("metadata", &self.metadata)
+            .field("usage", &self.usage)
+            .field("warnings", &self.warnings.len())
+            .field("provider_entries", &self.provider.len())
+            .finish()
+    }
+}
+
 impl SpeechStreamCompletion {
     pub fn new(usage: Usage) -> Self {
         Self {
@@ -42,7 +58,7 @@ impl SpeechStreamCompletion {
 }
 
 /// Terminal outcome for an established [`SpeechStream`].
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[non_exhaustive]
 pub enum SpeechStreamTerminal {
     Completed(Box<SpeechStreamCompletion>),
@@ -50,8 +66,27 @@ pub enum SpeechStreamTerminal {
     Cancelled { reason: String },
 }
 
+impl fmt::Debug for SpeechStreamTerminal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Completed(completion) => formatter
+                .debug_tuple("Completed")
+                .field(completion)
+                .finish(),
+            Self::Failed { error } => formatter
+                .debug_struct("Failed")
+                .field("error_kind", &error.kind())
+                .finish_non_exhaustive(),
+            Self::Cancelled { reason } => formatter
+                .debug_struct("Cancelled")
+                .field("reason_bytes", &reason.len())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// Canonical event vocabulary emitted by a [`SpeechStream`].
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[non_exhaustive]
 pub enum SpeechStreamEvent {
     Started {
@@ -70,6 +105,39 @@ pub enum SpeechStreamEvent {
     },
     Warning(Warning),
     Terminal(SpeechStreamTerminal),
+}
+
+impl fmt::Debug for SpeechStreamEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Started {
+                media_type,
+                sample_rate_hz,
+                metadata,
+            } => formatter
+                .debug_struct("Started")
+                .field("media_type", media_type)
+                .field("sample_rate_hz", sample_rate_hz)
+                .field("metadata", metadata)
+                .finish(),
+            Self::AudioDelta { chunk } => formatter
+                .debug_struct("AudioDelta")
+                .field("bytes", &chunk.len())
+                .finish(),
+            Self::Alignment {
+                text,
+                start_seconds,
+                end_seconds,
+            } => formatter
+                .debug_struct("Alignment")
+                .field("text_bytes", &text.len())
+                .field("start_seconds", start_seconds)
+                .field("end_seconds", end_seconds)
+                .finish(),
+            Self::Warning(warning) => formatter.debug_tuple("Warning").field(warning).finish(),
+            Self::Terminal(terminal) => formatter.debug_tuple("Terminal").field(terminal).finish(),
+        }
+    }
 }
 
 /// An established speech synthesis stream with canonical single-terminal lifecycle.
@@ -105,9 +173,18 @@ impl Drop for SpeechStream {
 }
 
 impl SpeechStream {
-    /// Collect all audio chunks from the stream, returning the concatenated audio bytes
-    /// and terminal completion metadata.
-    pub async fn collect_audio(mut self) -> Result<CollectedSpeechStream, Error> {
+    /// Collect all audio chunks from the stream up to [`DEFAULT_MAX_COLLECTED_AUDIO_BYTES`],
+    /// returning the concatenated audio bytes and terminal completion metadata.
+    pub async fn collect_audio(self) -> Result<CollectedSpeechStream, Error> {
+        self.collect_audio_with_limit(DEFAULT_MAX_COLLECTED_AUDIO_BYTES)
+            .await
+    }
+
+    /// Collect all audio chunks from the stream with an explicit maximum byte ceiling.
+    pub async fn collect_audio_with_limit(
+        mut self,
+        max_bytes: usize,
+    ) -> Result<CollectedSpeechStream, Error> {
         let mut media_type = None;
         let mut sample_rate_hz = None;
         let mut audio = BytesMut::new();
@@ -123,6 +200,13 @@ impl SpeechStream {
                     sample_rate_hz = started_rate;
                 }
                 SpeechStreamEvent::AudioDelta { chunk } => {
+                    let next_len = audio.len().checked_add(chunk.len());
+                    if next_len.is_none_or(|len| len > max_bytes) {
+                        return Err(Error::new(
+                            ErrorKind::ResponseLimit,
+                            "speech stream audio exceeded the configured byte limit",
+                        ));
+                    }
                     audio.extend_from_slice(&chunk);
                 }
                 SpeechStreamEvent::Alignment { .. } => {}
@@ -163,7 +247,7 @@ impl SpeechStream {
 }
 
 /// Collected audio bytes and terminal metadata produced by [`SpeechStream::collect_audio`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct CollectedSpeechStream {
     pub media_type: Option<String>,
@@ -174,6 +258,22 @@ pub struct CollectedSpeechStream {
     pub usage: Usage,
     pub warnings: Vec<Warning>,
     pub provider: BTreeMap<String, Value>,
+}
+
+impl fmt::Debug for CollectedSpeechStream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CollectedSpeechStream")
+            .field("media_type", &self.media_type)
+            .field("sample_rate_hz", &self.sample_rate_hz)
+            .field("audio_bytes", &self.audio.len())
+            .field("duration_seconds", &self.duration_seconds)
+            .field("metadata", &self.metadata)
+            .field("usage", &self.usage)
+            .field("warnings", &self.warnings.len())
+            .field("provider_entries", &self.provider.len())
+            .finish()
+    }
 }
 
 /// Wrap a provider event source into a canonical [`SpeechStream`].
@@ -335,7 +435,7 @@ impl Stream for AudioChunkStream {
 }
 
 /// Configuration for a streaming transcription session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct StreamingTranscriptionRequest {
     media_type: String,
     sample_rate_hz: Option<u32>,
@@ -343,6 +443,20 @@ pub struct StreamingTranscriptionRequest {
     language: Option<String>,
     prompt: Option<String>,
     interim_results: bool,
+}
+
+impl fmt::Debug for StreamingTranscriptionRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamingTranscriptionRequest")
+            .field("media_type", &self.media_type)
+            .field("sample_rate_hz", &self.sample_rate_hz)
+            .field("channels", &self.channels)
+            .field("language", &self.language)
+            .field("prompt_present", &self.prompt.is_some())
+            .field("interim_results", &self.interim_results)
+            .finish()
+    }
 }
 
 impl StreamingTranscriptionRequest {
@@ -448,7 +562,7 @@ impl StreamingTranscriptionRequest {
 }
 
 /// Final completion metadata for a [`TranscriptionStream`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct TranscriptionStreamCompletion {
     pub text: String,
@@ -465,6 +579,22 @@ pub struct TranscriptionStreamCompletion {
     pub provider: BTreeMap<String, Value>,
 }
 
+impl fmt::Debug for TranscriptionStreamCompletion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TranscriptionStreamCompletion")
+            .field("text_bytes", &self.text.len())
+            .field("language", &self.language)
+            .field("duration_seconds", &self.duration_seconds)
+            .field("segments", &self.segments.len())
+            .field("metadata", &self.metadata)
+            .field("usage", &self.usage)
+            .field("warnings", &self.warnings.len())
+            .field("provider_entries", &self.provider.len())
+            .finish()
+    }
+}
+
 impl TranscriptionStreamCompletion {
     pub fn new(text: impl Into<String>, usage: Usage) -> Self {
         Self {
@@ -476,7 +606,7 @@ impl TranscriptionStreamCompletion {
 }
 
 /// Terminal outcome for an established [`TranscriptionStream`].
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[non_exhaustive]
 pub enum TranscriptionStreamTerminal {
     Completed(Box<TranscriptionStreamCompletion>),
@@ -484,8 +614,27 @@ pub enum TranscriptionStreamTerminal {
     Cancelled { reason: String },
 }
 
+impl fmt::Debug for TranscriptionStreamTerminal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Completed(completion) => formatter
+                .debug_tuple("Completed")
+                .field(completion)
+                .finish(),
+            Self::Failed { error } => formatter
+                .debug_struct("Failed")
+                .field("error_kind", &error.kind())
+                .finish_non_exhaustive(),
+            Self::Cancelled { reason } => formatter
+                .debug_struct("Cancelled")
+                .field("reason_bytes", &reason.len())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// Canonical event vocabulary emitted by a [`TranscriptionStream`].
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[non_exhaustive]
 pub enum TranscriptionStreamEvent {
     Started {
@@ -503,6 +652,32 @@ pub enum TranscriptionStreamEvent {
     UtteranceEnd,
     Warning(Warning),
     Terminal(TranscriptionStreamTerminal),
+}
+
+impl fmt::Debug for TranscriptionStreamEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Started { metadata } => formatter
+                .debug_struct("Started")
+                .field("metadata", metadata)
+                .finish(),
+            Self::TranscriptDelta {
+                text,
+                is_final,
+                segment,
+            } => formatter
+                .debug_struct("TranscriptDelta")
+                .field("text_bytes", &text.len())
+                .field("is_final", is_final)
+                .field("has_segment", &segment.is_some())
+                .finish(),
+            Self::SpeechStarted => formatter.write_str("SpeechStarted"),
+            Self::SpeechEnded => formatter.write_str("SpeechEnded"),
+            Self::UtteranceEnd => formatter.write_str("UtteranceEnd"),
+            Self::Warning(warning) => formatter.debug_tuple("Warning").field(warning).finish(),
+            Self::Terminal(terminal) => formatter.debug_tuple("Terminal").field(terminal).finish(),
+        }
+    }
 }
 
 /// An established streaming transcription session with canonical single-terminal lifecycle.

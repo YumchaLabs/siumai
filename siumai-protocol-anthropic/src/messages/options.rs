@@ -1331,6 +1331,11 @@ impl ServerFallback {
         )?;
         let effective_max_tokens = self.max_tokens.or(request_max_tokens);
         validate_thinking(self.thinking, effective_max_tokens, "fallbacks[].thinking")?;
+        validate_thinking_block_binding(
+            self.thinking,
+            self.thinking_block_binding,
+            "fallbacks[].thinking.block_binding",
+        )?;
         Ok(())
     }
 }
@@ -2384,6 +2389,11 @@ impl MessagesTokenCountOptions {
 
     pub fn validate(&self, request: &LanguageRequest) -> Result<(), MessagesCodecError> {
         validate_thinking(self.thinking, None, "thinking")?;
+        validate_thinking_block_binding(
+            self.thinking,
+            self.thinking_block_binding,
+            "thinking.block_binding",
+        )?;
         if let Some(task_budget) = self.task_budget {
             task_budget.validate()?;
         }
@@ -2713,6 +2723,12 @@ impl MessagesRequestOptions {
                 }
             })?;
         }
+        let effective_binding = self.resolved_thinking_block_binding()?;
+        validate_thinking_block_binding(
+            self.thinking,
+            effective_binding,
+            "thinking.block_binding",
+        )?;
         if self.disable_parallel_tool_use.is_some()
             && self.extra.contains_key("disable_parallel_tool_use")
         {
@@ -2820,6 +2836,25 @@ fn validate_thinking(
                 reason: "enabled thinking budget must be less than max_tokens",
             });
         }
+    }
+    Ok(())
+}
+
+fn validate_thinking_block_binding(
+    thinking: Option<ThinkingConfig>,
+    block_binding: Option<ThinkingBlockBinding>,
+    field: &'static str,
+) -> Result<(), MessagesCodecError> {
+    if block_binding.is_some()
+        && !matches!(
+            thinking,
+            Some(ThinkingConfig::Enabled { .. } | ThinkingConfig::Adaptive { .. })
+        )
+    {
+        return Err(MessagesCodecError::InvalidOption {
+            field,
+            reason: "requires enabled or adaptive thinking",
+        });
     }
     Ok(())
 }

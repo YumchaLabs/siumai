@@ -398,7 +398,8 @@ fn encode_message(
             ContentPart::ProviderOpaque(item) if message_role == MessageRole::Assistant => {
                 reject_prompt_cache_breakpoint(prompt_cache_breakpoint)?;
                 if item.kind() == TOOL_CALL_EXTRA_CONTENT_OPAQUE_KIND {
-                    if let Some((call_id, value)) = replay_tool_call_extra_content(scope, item)?
+                    if let Some((call_id, value)) =
+                        replay_tool_call_extra_content(scope, model, item)?
                         && tool_call_extra_contents.insert(call_id, value).is_some()
                     {
                         return Err(Error::new(

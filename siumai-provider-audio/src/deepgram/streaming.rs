@@ -31,6 +31,10 @@ const LIVE_LISTEN_TARGET: &str = "v1/listen";
 const FLUX_LISTEN_TARGET: &str = "v2/listen";
 const SPEAK_WS_TARGET: &str = "v1/speak";
 const MAX_SPEECH_TEXT_CHARACTERS: usize = 2_000;
+const MAX_OUTBOUND_AUDIO_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_ACCUMULATED_TRANSCRIPT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ACCUMULATED_SEGMENTS: usize = 100_000;
+const MAX_FLUX_TURNS: usize = 10_000;
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
@@ -209,9 +213,10 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                     let with_context = |error: Error| {
                         with_model_context(error, &descriptor, ModelOperation::Transcribe)
                     };
-                    let input_ended = Arc::new(AtomicBool::new(false));
-                    let input_ended_sender = Arc::clone(&input_ended);
-                    let (send_err_tx, mut send_err_rx) = tokio::sync::mpsc::channel::<Error>(1);
+                    let input_closing = Arc::new(AtomicBool::new(false));
+                    let input_closing_sender = Arc::clone(&input_closing);
+                    let (sender_done_tx, mut sender_done_rx) =
+                        tokio::sync::oneshot::channel::<Result<(), Error>>();
                     let sender_cancel = cancel.clone();
 
                     let sender_task = tokio::spawn(async move {
@@ -225,26 +230,33 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                     if chunk.is_empty() {
                                         continue;
                                     }
+                                    if chunk.len() > MAX_OUTBOUND_AUDIO_CHUNK_BYTES {
+                                        let _ = sender_done_tx.send(Err(Error::invalid_input(
+                                            "Deepgram streaming audio chunk exceeds maximum size limit",
+                                        )));
+                                        return;
+                                    }
                                     if let Err(error) = sender.send(WebSocketFrame::Binary(chunk)).await {
-                                        let _ = send_err_tx.try_send(error);
+                                        let _ = sender_done_tx.send(Err(error));
                                         return;
                                     }
                                 }
                                 Err(error) => {
-                                    let _ = send_err_tx.try_send(error);
+                                    let _ = sender_done_tx.send(Err(error));
                                     return;
                                 }
                             }
                         }
                         if !sender_cancel.is_cancelled() {
-                            input_ended_sender.store(true, Ordering::Release);
+                            input_closing_sender.store(true, Ordering::Release);
                             if let Err(error) = sender
                                 .send(WebSocketFrame::Text(r#"{"type":"CloseStream"}"#.to_owned()))
                                 .await
                             {
-                                let _ = send_err_tx.try_send(error);
+                                let _ = sender_done_tx.send(Err(error));
                                 return;
                             }
+                            let _ = sender_done_tx.send(Ok(()));
                         }
                         // Keep WebSocketSender alive until the receiver closes or stream cancels
                         // because dropping either half terminates the shared WebSocket session.
@@ -261,32 +273,39 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                     };
 
                     let mut final_texts: Vec<String> = Vec::new();
+                    let mut accumulated_text_bytes: usize = 0;
                     let mut segments: Vec<TranscriptSegment> = Vec::new();
                     let mut language = initial_language;
                     let mut duration_seconds: Option<f64> = None;
                     let mut request_id: Option<String> = None;
                     let mut flux_turns: BTreeMap<u64, FluxTurnState> = BTreeMap::new();
+                    let mut input_ended = false;
+                    let mut sender_done = false;
 
                     loop {
                         enum PollOutcome {
-                            SenderError(Error),
-                            SenderChannelClosed,
+                            SenderFinished(Result<Result<(), Error>, tokio::sync::oneshot::error::RecvError>),
                             Frame(Result<Option<WebSocketFrame>, Error>),
                         }
                         let outcome = tokio::select! {
                             biased;
-                            maybe_err = send_err_rx.recv() => match maybe_err {
-                                Some(error) => PollOutcome::SenderError(error),
-                                None => PollOutcome::SenderChannelClosed,
-                            },
+                            done = &mut sender_done_rx, if !sender_done => PollOutcome::SenderFinished(done),
                             next_frame = receiver.next() => PollOutcome::Frame(next_frame),
                         };
                         let frame = match outcome {
-                            PollOutcome::SenderError(error) => {
+                            PollOutcome::SenderFinished(Ok(Ok(()))) => {
+                                sender_done = true;
+                                input_ended = true;
+                                continue;
+                            }
+                            PollOutcome::SenderFinished(Ok(Err(error))) => {
                                 Err(with_context(error))?;
                                 unreachable!()
                             }
-                            PollOutcome::SenderChannelClosed => continue,
+                            PollOutcome::SenderFinished(Err(_)) => {
+                                sender_done = true;
+                                continue;
+                            }
                             PollOutcome::Frame(result) => result.map_err(&with_context)?,
                         };
                         match frame {
@@ -337,7 +356,33 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                         if let Some(duration) = wire.duration.filter(|d| d.is_finite() && *d >= 0.0) {
                                             duration_seconds = Some(duration);
                                         }
-                                        if input_ended.load(Ordering::Acquire) {
+                                        if !sender_done && input_closing.load(Ordering::Acquire) {
+                                            sender_done = true;
+                                            match (&mut sender_done_rx).await {
+                                                Ok(Ok(())) => input_ended = true,
+                                                Ok(Err(error)) => {
+                                                    Err(with_context(error))?;
+                                                }
+                                                Err(_) => {}
+                                            }
+                                        }
+                                        if input_ended {
+                                            if is_flux {
+                                                let pending_deltas = drain_flux_turns(
+                                                    &mut flux_turns,
+                                                    &mut final_texts,
+                                                    &mut accumulated_text_bytes,
+                                                    &mut segments,
+                                                )
+                                                .map_err(&with_context)?;
+                                                for delta in pending_deltas {
+                                                    yield TranscriptionStreamEvent::TranscriptDelta {
+                                                        text: delta,
+                                                        is_final: true,
+                                                        segment: None,
+                                                    };
+                                                }
+                                            }
                                             let completion = build_transcription_completion(
                                                 &model_id,
                                                 request_id,
@@ -399,19 +444,28 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                         };
                                         if is_final {
                                             if !alternative.transcript.is_empty() {
-                                                final_texts.push(alternative.transcript.clone());
+                                                push_bounded_text(
+                                                    &mut final_texts,
+                                                    &mut accumulated_text_bytes,
+                                                    alternative.transcript.clone(),
+                                                )
+                                                .map_err(&with_context)?;
                                             }
                                             for word in alternative.words {
                                                 if word.start.is_finite()
                                                     && word.end.is_finite()
                                                     && word.end >= word.start
                                                 {
-                                                    segments.push(TranscriptSegment {
-                                                        start_seconds: word.start,
-                                                        end_seconds: word.end,
-                                                        text: word.punctuated_word.unwrap_or(word.word),
-                                                        confidence: word.confidence,
-                                                    });
+                                                    push_bounded_segment(
+                                                        &mut segments,
+                                                        TranscriptSegment {
+                                                            start_seconds: word.start,
+                                                            end_seconds: word.end,
+                                                            text: word.punctuated_word.unwrap_or(word.word),
+                                                            confidence: word.confidence,
+                                                        },
+                                                    )
+                                                    .map_err(&with_context)?;
                                                 }
                                             }
                                             yield TranscriptionStreamEvent::TranscriptDelta {
@@ -494,6 +548,13 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                         if wire.event == "StartOfTurn" {
                                             yield TranscriptionStreamEvent::SpeechStarted;
                                         }
+                                        if !flux_turns.contains_key(&wire.turn_index)
+                                            && flux_turns.len() >= MAX_FLUX_TURNS
+                                        {
+                                            Err(with_context(Error::protocol_violation(
+                                                "Deepgram Flux exceeded maximum buffered turn count",
+                                            )))?;
+                                        }
                                         flux_turns.insert(
                                             wire.turn_index,
                                             FluxTurnState {
@@ -526,20 +587,31 @@ impl StreamingTranscriptionModel for DeepgramStreamingTranscriptionModel {
                                     _ => None,
                                 };
                                 let clean_code = matches!(code, None | Some(1000) | Some(1005));
-                                if input_ended.load(Ordering::Acquire) && clean_code {
+                                if !sender_done && input_closing.load(Ordering::Acquire) {
+                                    sender_done = true;
+                                    match (&mut sender_done_rx).await {
+                                        Ok(Ok(())) => input_ended = true,
+                                        Ok(Err(error)) => {
+                                            Err(with_context(error))?;
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                if input_ended && clean_code {
                                     if is_flux {
-                                        for turn in flux_turns.into_values() {
-                                            if !turn.is_final && !turn.text.is_empty() {
-                                                yield TranscriptionStreamEvent::TranscriptDelta {
-                                                    text: turn.text.clone(),
-                                                    is_final: true,
-                                                    segment: None,
-                                                };
-                                            }
-                                            if !turn.text.is_empty() {
-                                                final_texts.push(turn.text);
-                                            }
-                                            segments.extend(turn.words);
+                                        let pending_deltas = drain_flux_turns(
+                                            &mut flux_turns,
+                                            &mut final_texts,
+                                            &mut accumulated_text_bytes,
+                                            &mut segments,
+                                        )
+                                        .map_err(&with_context)?;
+                                        for delta in pending_deltas {
+                                            yield TranscriptionStreamEvent::TranscriptDelta {
+                                                text: delta,
+                                                is_final: true,
+                                                segment: None,
+                                            };
                                         }
                                     }
                                     let completion = build_transcription_completion(
@@ -570,6 +642,56 @@ struct FluxTurnState {
     text: String,
     words: Vec<TranscriptSegment>,
     is_final: bool,
+}
+
+fn push_bounded_text(
+    texts: &mut Vec<String>,
+    total_bytes: &mut usize,
+    text: String,
+) -> Result<(), Error> {
+    let next_bytes = total_bytes.saturating_add(text.len());
+    if next_bytes > MAX_ACCUMULATED_TRANSCRIPT_BYTES {
+        return Err(Error::protocol_violation(
+            "Deepgram streaming transcription exceeded maximum accumulated transcript size",
+        ));
+    }
+    *total_bytes = next_bytes;
+    texts.push(text);
+    Ok(())
+}
+
+fn push_bounded_segment(
+    segments: &mut Vec<TranscriptSegment>,
+    segment: TranscriptSegment,
+) -> Result<(), Error> {
+    if segments.len() >= MAX_ACCUMULATED_SEGMENTS {
+        return Err(Error::protocol_violation(
+            "Deepgram streaming transcription exceeded maximum accumulated segment count",
+        ));
+    }
+    segments.push(segment);
+    Ok(())
+}
+
+fn drain_flux_turns(
+    flux_turns: &mut BTreeMap<u64, FluxTurnState>,
+    final_texts: &mut Vec<String>,
+    accumulated_text_bytes: &mut usize,
+    segments: &mut Vec<TranscriptSegment>,
+) -> Result<Vec<String>, Error> {
+    let mut pending_deltas = Vec::new();
+    for (_, turn) in std::mem::take(flux_turns) {
+        if !turn.is_final && !turn.text.is_empty() {
+            pending_deltas.push(turn.text.clone());
+        }
+        if !turn.text.is_empty() {
+            push_bounded_text(final_texts, accumulated_text_bytes, turn.text)?;
+        }
+        for word in turn.words {
+            push_bounded_segment(segments, word)?;
+        }
+    }
+    Ok(pending_deltas)
 }
 
 fn build_transcription_completion(
@@ -1470,5 +1592,79 @@ mod tests {
             Some(SpeechStreamEvent::Terminal(SpeechStreamTerminal::Failed { error }))
                 if error.kind() == ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[tokio::test]
+    async fn flux_streaming_drains_turns_on_metadata_terminal_without_livelock() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg {
+                    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if parsed["type"] == "CloseStream" {
+                        // Brief pause ensures sender_task has completed and dropped/signaled before
+                        // Metadata arrives (verifying the receiver loop does not livelock).
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        ws.send(Message::text(
+                            serde_json::json!({
+                                "type": "TurnInfo",
+                                "event": "EndOfTurn",
+                                "turn_index": 0,
+                                "audio_window_start": 0.0,
+                                "audio_window_end": 0.8,
+                                "transcript": "flux metadata drained",
+                                "words": [{"word": "flux", "start": 0.0, "end": 0.3}]
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::text(
+                            r#"{"type":"Metadata","request_id":"flux-meta-1","duration":0.8}"#,
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                }
+            }
+        });
+
+        let provider = DeepgramProvider::builder(DeepgramCredential::unauthenticated())
+            .with_endpoint(EndpointConfig::local_explicit(format!("http://{addr}")).unwrap())
+            .build()
+            .unwrap();
+        let model = provider
+            .streaming_transcription(models::realtime::FLUX_GENERAL_EN)
+            .unwrap();
+        let request = StreamingTranscriptionRequest::new("audio/pcm")
+            .unwrap()
+            .with_sample_rate_hz(16_000)
+            .unwrap();
+        let audio = AudioChunkStream::from_bytes(b"abcd".as_slice(), 4).unwrap();
+        let events: Vec<_> = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            model
+                .stream_transcribe(request, audio, CallOptions::default())
+                .await
+                .unwrap()
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("flux metadata stream must not livelock");
+        server.await.unwrap();
+
+        let Some(TranscriptionStreamEvent::Terminal(TranscriptionStreamTerminal::Completed(done))) =
+            events.last()
+        else {
+            panic!("expected completed flux stream on Metadata: {events:?}");
+        };
+        assert_eq!(done.text, "flux metadata drained");
+        assert_eq!(done.segments.len(), 1);
+        assert_eq!(done.metadata.request_id.as_deref(), Some("flux-meta-1"));
     }
 }

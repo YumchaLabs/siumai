@@ -218,6 +218,55 @@ impl ConverseDecoder {
 
     fn partial_output(&self) -> Option<PartialLanguageOutput> {
         let mut parts = Vec::new();
+        let mut remaining_total =
+            siumai_core::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT.saturating_sub(4096);
+        let max_items = siumai_core::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_COUNT_LIMIT;
+        let max_item_text =
+            siumai_core::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT.saturating_sub(2048);
+
+        let mut push_part = |part: PartialLanguageOutputPart| {
+            if parts.len() >= max_items || remaining_total == 0 {
+                return;
+            }
+            let cap = max_item_text.min(remaining_total);
+            let bounded = match part {
+                PartialLanguageOutputPart::Text { text } => {
+                    let truncated = truncate_utf8_prefix(&text, cap);
+                    if truncated.is_empty() {
+                        return;
+                    }
+                    remaining_total = remaining_total.saturating_sub(truncated.len());
+                    PartialLanguageOutputPart::Text { text: truncated }
+                }
+                PartialLanguageOutputPart::Reasoning { text } => {
+                    let truncated = truncate_utf8_prefix(&text, cap);
+                    if truncated.is_empty() {
+                        return;
+                    }
+                    remaining_total = remaining_total.saturating_sub(truncated.len());
+                    PartialLanguageOutputPart::Reasoning { text: truncated }
+                }
+                PartialLanguageOutputPart::TruncatedToolCall {
+                    call_id,
+                    name,
+                    raw_arguments,
+                } => {
+                    let overhead = name.len() + call_id.as_ref().map_or(0, String::len) + 64;
+                    let arg_cap = cap.saturating_sub(overhead);
+                    let truncated = truncate_utf8_prefix(&raw_arguments, arg_cap);
+                    remaining_total =
+                        remaining_total.saturating_sub(overhead.saturating_add(truncated.len()));
+                    PartialLanguageOutputPart::TruncatedToolCall {
+                        call_id,
+                        name,
+                        raw_arguments: truncated,
+                    }
+                }
+                other => other,
+            };
+            parts.push(bounded);
+        };
+
         let mut indices = BTreeSet::new();
         indices.extend(self.completed.keys().copied());
         indices.extend(self.active.keys().copied());
@@ -226,10 +275,10 @@ impl ConverseDecoder {
                 for part in completed_parts {
                     match part {
                         ContentPart::Text { text } if !text.is_empty() => {
-                            parts.push(PartialLanguageOutputPart::Text { text: text.clone() });
+                            push_part(PartialLanguageOutputPart::Text { text: text.clone() });
                         }
                         ContentPart::Reasoning { text } if !text.is_empty() => {
-                            parts.push(PartialLanguageOutputPart::Reasoning { text: text.clone() });
+                            push_part(PartialLanguageOutputPart::Reasoning { text: text.clone() });
                         }
                         _ => {}
                     }
@@ -240,15 +289,15 @@ impl ConverseDecoder {
                     Block::Text {
                         text: Some(text), ..
                     } if !text.is_empty() => {
-                        parts.push(PartialLanguageOutputPart::Text { text: text.clone() });
+                        push_part(PartialLanguageOutputPart::Text { text: text.clone() });
                     }
                     Block::Reasoning(reasoning) if !reasoning.text.is_empty() => {
-                        parts.push(PartialLanguageOutputPart::Reasoning {
+                        push_part(PartialLanguageOutputPart::Reasoning {
                             text: reasoning.text.clone(),
                         });
                     }
                     Block::Tool { tool, input } => {
-                        parts.push(PartialLanguageOutputPart::TruncatedToolCall {
+                        push_part(PartialLanguageOutputPart::TruncatedToolCall {
                             call_id: Some(tool.tool_use_id.clone()),
                             name: tool.name.clone(),
                             raw_arguments: input.clone(),
@@ -261,7 +310,15 @@ impl ConverseDecoder {
         if parts.is_empty() && self.usage == Usage::default() {
             return None;
         }
-        PartialLanguageOutput::new(parts, self.usage.clone()).ok()
+        PartialLanguageOutput::new(parts, self.usage.clone())
+            .or_else(|err| {
+                if self.usage != Usage::default() {
+                    PartialLanguageOutput::new(Vec::new(), self.usage.clone())
+                } else {
+                    Err(err)
+                }
+            })
+            .ok()
     }
 
     fn apply_event(
@@ -797,4 +854,15 @@ fn mixed_block() -> Error {
 
 fn limit(message: &'static str) -> Error {
     Error::new(ErrorKind::ResponseLimit, message)
+}
+
+fn truncate_utf8_prefix(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
 }

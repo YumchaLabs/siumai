@@ -322,7 +322,11 @@ fn encode_count_tokens_request_with_optional_scope(
             encode_cache_control(cache_control, cache_style)?,
         );
     }
-    if let Some(thinking) = encode_thinking_with_binding(thinking, options.thinking_block_binding) {
+    if let Some(thinking) = encode_thinking_with_binding(
+        thinking,
+        options.thinking_block_binding,
+        "thinking.block_binding",
+    )? {
         body.insert("thinking".to_string(), thinking);
     }
     if let Some(speed) = options.speed {
@@ -615,9 +619,11 @@ fn encode_request_with_optional_scope(
             json!({ "user_id": metadata.user_id() }),
         );
     }
-    if let Some(thinking) =
-        encode_thinking_with_binding(effective_thinking, effective_block_binding)
-    {
+    if let Some(thinking) = encode_thinking_with_binding(
+        effective_thinking,
+        effective_block_binding,
+        "thinking.block_binding",
+    )? {
         body.insert("thinking".to_string(), thinking);
     }
     if let Some(fallbacks) = &options.fallbacks {
@@ -2257,17 +2263,29 @@ fn validate_toolset_choice(
 fn encode_thinking_with_binding(
     thinking: Option<ThinkingConfig>,
     block_binding: Option<ThinkingBlockBinding>,
-) -> Option<Value> {
-    if thinking.is_none() && block_binding.is_none() {
-        return None;
+    binding_field: &'static str,
+) -> Result<Option<Value>, MessagesCodecError> {
+    if block_binding.is_some()
+        && !matches!(
+            thinking,
+            Some(ThinkingConfig::Enabled { .. } | ThinkingConfig::Adaptive { .. })
+        )
+    {
+        return Err(MessagesCodecError::InvalidOption {
+            field: binding_field,
+            reason: "requires enabled or adaptive thinking",
+        });
     }
+    let Some(thinking) = thinking else {
+        return Ok(None);
+    };
     let mut encoded = match thinking {
-        Some(ThinkingConfig::Disabled) => {
+        ThinkingConfig::Disabled => {
             let mut map = Map::new();
             map.insert("type".to_string(), Value::String("disabled".to_string()));
             map
         }
-        Some(ThinkingConfig::BetweenTools) => {
+        ThinkingConfig::BetweenTools => {
             let mut map = Map::new();
             map.insert(
                 "type".to_string(),
@@ -2275,20 +2293,19 @@ fn encode_thinking_with_binding(
             );
             map
         }
-        Some(ThinkingConfig::Enabled { budget_tokens, .. }) => {
+        ThinkingConfig::Enabled { budget_tokens, .. } => {
             let mut map = Map::new();
             map.insert("type".to_string(), Value::String("enabled".to_string()));
             map.insert("budget_tokens".to_string(), Value::from(budget_tokens));
             map
         }
-        Some(ThinkingConfig::Adaptive { .. }) => {
+        ThinkingConfig::Adaptive { .. } => {
             let mut map = Map::new();
             map.insert("type".to_string(), Value::String("adaptive".to_string()));
             map
         }
-        None => Map::new(),
     };
-    if let Some(display) = thinking.and_then(ThinkingConfig::display) {
+    if let Some(display) = thinking.display() {
         encoded.insert(
             "display".to_string(),
             Value::String(display.as_wire_str().to_string()),
@@ -2302,7 +2319,7 @@ fn encode_thinking_with_binding(
             }),
         );
     }
-    Some(Value::Object(encoded))
+    Ok(Some(Value::Object(encoded)))
 }
 
 fn encode_output_config(
@@ -2375,9 +2392,11 @@ fn encode_fallback(fallback: &ServerFallback) -> Result<Value, MessagesCodecErro
     if let Some(max_tokens) = fallback.max_tokens() {
         encoded.insert("max_tokens".to_string(), Value::from(max_tokens));
     }
-    if let Some(thinking) =
-        encode_thinking_with_binding(fallback.thinking(), fallback.thinking_block_binding())
-    {
+    if let Some(thinking) = encode_thinking_with_binding(
+        fallback.thinking(),
+        fallback.thinking_block_binding(),
+        "fallbacks[].thinking.block_binding",
+    )? {
         encoded.insert("thinking".to_string(), thinking);
     }
     if let Some(output_config) = fallback.output_config()

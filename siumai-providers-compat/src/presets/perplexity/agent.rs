@@ -219,7 +219,8 @@ fn encode_agent_request(
             Value::String(lang.clone()),
         );
     }
-    if !options.skills.is_empty() {
+    let suppress_tools = tools_disabled || matches!(request.tool_choice, Some(ToolChoice::None));
+    if !suppress_tools && !options.skills.is_empty() {
         body.insert("skills".to_owned(), Value::Array(options.skills.clone()));
     }
 
@@ -307,7 +308,6 @@ fn encode_agent_request(
         );
     }
 
-    let suppress_tools = tools_disabled || matches!(request.tool_choice, Some(ToolChoice::None));
     if suppress_tools {
         body.insert("max_tool_calls".to_owned(), json!(0));
     } else {
@@ -583,14 +583,22 @@ fn apply_raw_agent_options(
                 | "authorization"
                 | "auth"
                 | "accesstoken"
+                | "bearer"
                 | "bearertoken"
+                | "token"
+                | "xapikey"
+                | "secret"
+                | "secretkey"
                 | "credential"
                 | "credentials"
                 | "headers"
                 | "defaultheaders"
+                | "extraheaders"
                 | "endpoint"
                 | "baseurl"
                 | "baseuri"
+                | "url"
+                | "uri"
                 | "host"
                 | "proxy"
         ) {
@@ -602,7 +610,12 @@ fn apply_raw_agent_options(
         if tools_disabled
             && matches!(
                 normalized.as_str(),
-                "tools" | "toolchoice" | "maxtoolcalls" | "websearch" | "websearchoptions"
+                "tools"
+                    | "toolchoice"
+                    | "maxtoolcalls"
+                    | "websearch"
+                    | "websearchoptions"
+                    | "skills"
             )
         {
             continue;
@@ -813,9 +826,8 @@ fn decode_agent_response(
                 }
             }
             "function_call" => {
-                if let (Some(call_id), Some(name), Some(arguments)) =
-                    (item.call_id, item.name, item.arguments)
-                {
+                if let (Some(call_id), Some(name)) = (item.call_id, item.name) {
+                    let arguments = item.arguments.unwrap_or_default();
                     has_function_call = true;
                     let tool_call = parse_tool_call(call_id, name, &arguments)?;
                     content.push(ContentPart::ToolCall(tool_call));
@@ -920,18 +932,28 @@ impl CitationTracker {
             ));
         }
         let title = title.filter(|title| !title.chars().any(char::is_control));
+        let provider_bytes = serde_json::to_vec(&provider)
+            .map_err(|_| citation_limit())?
+            .len();
         let is_new = !self.seen_urls.contains(&url);
+        let entry_bytes = 128usize
+            .saturating_add(url.len())
+            .saturating_add(title.as_deref().map_or(0, str::len))
+            .saturating_add(provider_bytes);
         if is_new {
             if self.seen_urls.len() >= MAX_CITATIONS {
                 return Err(citation_limit());
             }
-            self.total_bytes = self
-                .total_bytes
-                .saturating_add(128 + url.len() + title.as_deref().map_or(0, str::len));
+            self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
             if self.total_bytes > MAX_CITATION_BYTES {
                 return Err(citation_limit());
             }
             self.seen_urls.insert(url.clone());
+        } else {
+            self.total_bytes = self.total_bytes.saturating_add(provider_bytes);
+            if self.total_bytes > MAX_CITATION_BYTES {
+                return Err(citation_limit());
+            }
         }
         let source_id = match explicit_id {
             Some(id) => id,
@@ -982,6 +1004,12 @@ fn collect_unique_queries(target: &mut Vec<String>, queries: Option<&[String]>) 
 }
 
 fn parse_tool_call(call_id: String, name: String, raw_arguments: &str) -> Result<ToolCall, Error> {
+    if raw_arguments.len() > siumai_core::DEFAULT_TOOL_INPUT_BYTE_LIMIT {
+        return Err(Error::new(
+            ErrorKind::ResponseLimit,
+            "Perplexity Agent tool call arguments exceeded the byte limit",
+        ));
+    }
     let arguments = if raw_arguments.trim().is_empty() {
         json!({})
     } else {
@@ -1147,6 +1175,7 @@ struct AgentStreamDecoder {
     reasoning_text: String,
     text_order: Vec<String>,
     text_states: BTreeMap<String, TextStreamState>,
+    output_index_text_ids: BTreeMap<(usize, usize), String>,
     citation_tracker: CitationTracker,
     emitted_citation_urls: BTreeSet<String>,
     collected_citations: Vec<Citation>,
@@ -1171,6 +1200,7 @@ impl AgentStreamDecoder {
             reasoning_text: String::new(),
             text_order: Vec::new(),
             text_states: BTreeMap::new(),
+            output_index_text_ids: BTreeMap::new(),
             citation_tracker: CitationTracker::default(),
             emitted_citation_urls: BTreeSet::new(),
             collected_citations: Vec::new(),
@@ -1183,17 +1213,46 @@ impl AgentStreamDecoder {
         }
     }
 
-    fn text_id(
+    fn ensure_started(&mut self, events: &mut Vec<LanguageStreamEvent>) {
+        if !self.started_emitted {
+            self.started_emitted = true;
+            events.push(LanguageStreamEvent::Started {
+                id: self.response_id.clone(),
+                model: Some(
+                    self.response_model
+                        .clone()
+                        .unwrap_or_else(|| self.requested_model.clone()),
+                ),
+            });
+        }
+    }
+
+    fn resolve_text_id(
+        &mut self,
         item_id: Option<&str>,
         output_index: Option<usize>,
         content_index: Option<usize>,
     ) -> String {
-        let base = match item_id {
-            Some(id) if !id.is_empty() => id.to_owned(),
-            _ => output_index
-                .map(|index| index.to_string())
-                .unwrap_or_else(|| "text".to_owned()),
-        };
+        let content_slot = content_index.unwrap_or(0);
+        if let Some(id) = item_id.filter(|id| !id.is_empty()) {
+            let resolved = match content_index {
+                None | Some(0) => id.to_owned(),
+                Some(index) => format!("{id}:{index}"),
+            };
+            if let Some(out_idx) = output_index {
+                self.output_index_text_ids
+                    .insert((out_idx, content_slot), resolved.clone());
+            }
+            return resolved;
+        }
+        if let Some(out_idx) = output_index
+            && let Some(existing) = self.output_index_text_ids.get(&(out_idx, content_slot))
+        {
+            return existing.clone();
+        }
+        let base = output_index
+            .map(|index| index.to_string())
+            .unwrap_or_else(|| "text".to_owned());
         match content_index {
             None | Some(0) => base,
             Some(index) => format!("{base}:{index}"),
@@ -1311,8 +1370,11 @@ impl AgentStreamDecoder {
                     item.content.unwrap_or_default().into_iter().enumerate()
                 {
                     if part.part_type == "output_text" {
-                        let id =
-                            Self::text_id(item.id.as_deref(), output_index, Some(content_index));
+                        let id = self.resolve_text_id(
+                            item.id.as_deref(),
+                            output_index,
+                            Some(content_index),
+                        );
                         self.finish_text(id, part.text.as_deref(), events);
                     }
                     for annotation in part.annotations.unwrap_or_default() {
@@ -1343,20 +1405,22 @@ impl AgentStreamDecoder {
                 }
             }
             "function_call" => {
-                if let (Some(call_id), Some(name), Some(arguments)) =
-                    (item.call_id, item.name, item.arguments)
+                if let (Some(call_id), Some(name)) = (item.call_id, item.name)
                     && self.seen_function_calls.insert(call_id.clone())
                 {
+                    let arguments = item.arguments.unwrap_or_default();
                     let tool_call = parse_tool_call(call_id.clone(), name.clone(), &arguments)?;
                     events.push(LanguageStreamEvent::ToolInputStart {
                         id: call_id.clone(),
                         name,
                         owner: ExecutionOwner::Local,
                     });
-                    events.push(LanguageStreamEvent::ToolInputDelta {
-                        id: call_id,
-                        delta: arguments,
-                    });
+                    if !arguments.is_empty() {
+                        events.push(LanguageStreamEvent::ToolInputDelta {
+                            id: call_id,
+                            delta: arguments,
+                        });
+                    }
                     events.push(LanguageStreamEvent::ToolCall(tool_call.clone()));
                     self.tool_calls.push(tool_call);
                 }
@@ -1381,27 +1445,59 @@ impl AgentStreamDecoder {
     }
 
     fn partial_output(&self) -> Option<PartialLanguageOutput> {
+        let max_items = siumai_core::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_COUNT_LIMIT;
+        let max_item_text =
+            siumai_core::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT.saturating_sub(2048);
+        let mut remaining_total =
+            siumai_core::DEFAULT_PARTIAL_LANGUAGE_OUTPUT_TOTAL_BYTE_LIMIT.saturating_sub(4096);
         let mut parts = Vec::new();
-        if !self.reasoning_text.is_empty() {
-            parts.push(PartialLanguageOutputPart::Reasoning {
-                text: self.reasoning_text.clone(),
-            });
+        if !self.reasoning_text.is_empty() && parts.len() < max_items && remaining_total > 0 {
+            let truncated =
+                truncate_utf8_prefix(&self.reasoning_text, max_item_text.min(remaining_total));
+            if !truncated.is_empty() {
+                remaining_total = remaining_total.saturating_sub(truncated.len());
+                parts.push(PartialLanguageOutputPart::Reasoning { text: truncated });
+            }
         }
         for id in &self.text_order {
+            if parts.len() >= max_items || remaining_total == 0 {
+                break;
+            }
             if let Some(state) = self.text_states.get(id)
                 && !state.text.is_empty()
             {
-                parts.push(PartialLanguageOutputPart::Text {
-                    text: state.text.clone(),
-                });
+                let truncated =
+                    truncate_utf8_prefix(&state.text, max_item_text.min(remaining_total));
+                if !truncated.is_empty() {
+                    remaining_total = remaining_total.saturating_sub(truncated.len());
+                    parts.push(PartialLanguageOutputPart::Text { text: truncated });
+                }
             }
         }
-        if parts.is_empty() {
-            None
-        } else {
-            PartialLanguageOutput::new(parts, self.usage.clone()).ok()
+        if parts.is_empty() && self.usage == Usage::default() {
+            return None;
         }
+        PartialLanguageOutput::new(parts, self.usage.clone())
+            .or_else(|err| {
+                if self.usage != Usage::default() {
+                    PartialLanguageOutput::new(Vec::new(), self.usage.clone())
+                } else {
+                    Err(err)
+                }
+            })
+            .ok()
     }
+}
+
+fn truncate_utf8_prefix(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
 }
 
 impl SseStreamDecoder for AgentStreamDecoder {
@@ -1412,6 +1508,11 @@ impl SseStreamDecoder for AgentStreamDecoder {
     }
 
     fn decode(&mut self, data: &str) -> Result<Vec<Self::Event>, Error> {
+        if self.terminal_seen {
+            return Err(Error::protocol_violation(
+                "Perplexity Agent SSE stream emitted a frame after its terminal event",
+            ));
+        }
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(Vec::new());
@@ -1434,23 +1535,14 @@ impl SseStreamDecoder for AgentStreamDecoder {
                         self.response_model = Some(parsed);
                     }
                 }
-                if !self.started_emitted {
-                    self.started_emitted = true;
-                    events.push(LanguageStreamEvent::Started {
-                        id: self.response_id.clone(),
-                        model: Some(
-                            self.response_model
-                                .clone()
-                                .unwrap_or_else(|| self.requested_model.clone()),
-                        ),
-                    });
-                }
+                self.ensure_started(&mut events);
             }
             "response.output_text.delta" => {
+                self.ensure_started(&mut events);
                 if let Some(delta) = chunk.delta
                     && !delta.is_empty()
                 {
-                    let id = Self::text_id(
+                    let id = self.resolve_text_id(
                         chunk.item_id.as_deref(),
                         chunk.output_index,
                         chunk.content_index,
@@ -1459,7 +1551,8 @@ impl SseStreamDecoder for AgentStreamDecoder {
                 }
             }
             "response.output_text.done" => {
-                let id = Self::text_id(
+                self.ensure_started(&mut events);
+                let id = self.resolve_text_id(
                     chunk.item_id.as_deref(),
                     chunk.output_index,
                     chunk.content_index,
@@ -1467,6 +1560,7 @@ impl SseStreamDecoder for AgentStreamDecoder {
                 self.finish_text(id, chunk.text.as_deref(), &mut events);
             }
             "response.reasoning.started" => {
+                self.ensure_started(&mut events);
                 if let Some(previous) = self.active_reasoning_id.take() {
                     events.push(LanguageStreamEvent::ReasoningEnd { id: previous });
                 }
@@ -1476,13 +1570,16 @@ impl SseStreamDecoder for AgentStreamDecoder {
                 self.emit_reasoning_delta(chunk.thought.as_deref(), &mut events);
             }
             "response.reasoning.search_queries" => {
+                self.ensure_started(&mut events);
                 self.emit_reasoning_delta(chunk.thought.as_deref(), &mut events);
                 collect_unique_queries(&mut self.search_queries, chunk.queries.as_deref());
             }
             "response.reasoning.fetch_url_queries" => {
+                self.ensure_started(&mut events);
                 self.emit_reasoning_delta(chunk.thought.as_deref(), &mut events);
             }
             "response.reasoning.search_results" => {
+                self.ensure_started(&mut events);
                 self.emit_reasoning_delta(chunk.thought.as_deref(), &mut events);
                 for result in chunk.results.unwrap_or_default() {
                     let has_id = result.id.is_some();
@@ -1491,6 +1588,7 @@ impl SseStreamDecoder for AgentStreamDecoder {
                 }
             }
             "response.reasoning.fetch_url_results" => {
+                self.ensure_started(&mut events);
                 self.emit_reasoning_delta(chunk.thought.as_deref(), &mut events);
                 for fetched in chunk.contents.unwrap_or_default() {
                     let citation = self.citation_tracker.record_fetched_content(fetched)?;
@@ -1498,12 +1596,14 @@ impl SseStreamDecoder for AgentStreamDecoder {
                 }
             }
             "response.reasoning.stopped" => {
+                self.ensure_started(&mut events);
                 self.emit_reasoning_delta(chunk.thought.as_deref(), &mut events);
                 if let Some(id) = self.active_reasoning_id.take() {
                     events.push(LanguageStreamEvent::ReasoningEnd { id });
                 }
             }
             "response.output_item.done" => {
+                self.ensure_started(&mut events);
                 if let Some(item) = chunk.item {
                     self.process_output_item(item, chunk.output_index, &mut events)?;
                 }
@@ -1511,16 +1611,20 @@ impl SseStreamDecoder for AgentStreamDecoder {
             "response.completed" | "response.incomplete" => {
                 let mut status = None;
                 let mut incomplete_reason = None;
-                if let Some(response) = chunk.response {
+                let response_wire = chunk.response;
+                if let Some(ref response) = response_wire {
                     if response.id.is_some() {
-                        self.response_id = response.id;
+                        self.response_id = response.id.clone();
                     }
-                    if let Some(model) = response.model
+                    if let Some(ref model) = response.model
                         && !model.is_empty()
-                        && let Ok(parsed) = ModelId::new(model)
+                        && let Ok(parsed) = ModelId::new(model.clone())
                     {
                         self.response_model = Some(parsed);
                     }
+                }
+                self.ensure_started(&mut events);
+                if let Some(response) = response_wire {
                     status = response.status;
                     incomplete_reason = response.incomplete_details.map(|details| details.reason);
                     for (index, item) in response.output.into_iter().enumerate() {

@@ -286,6 +286,7 @@ impl CacheMiddleware {
     ) -> Option<String> {
         let mut json_nodes_left = MAX_CACHE_KEY_BYTES;
         if options.has_provider_options()
+            || !options.headers().is_empty()
             || (!self.cache_structured_output && request.structured_output.is_some())
             || (!self.cache_non_deterministic
                 && request
@@ -302,6 +303,9 @@ impl CacheMiddleware {
                         MAX_CACHE_JSON_DEPTH,
                         &mut json_nodes_left,
                     )
+                    || tool.input_examples().iter().any(|example| {
+                        !bounded_json(example, MAX_CACHE_JSON_DEPTH, &mut json_nodes_left)
+                    })
             })
             || request.messages.iter().any(|message| {
                 !message.annotations().is_empty()
@@ -491,7 +495,19 @@ fn cacheable_part(part: &MessagePart, json_nodes_left: &mut usize) -> bool {
                 details: Some(value),
                 ..
             } => bounded_json(value, MAX_CACHE_JSON_DEPTH, json_nodes_left),
-            _ => true,
+            ToolOutcome::Parts { parts } => parts.iter().all(|part| match part {
+                crate::ToolResultPart::Text { .. } => true,
+                crate::ToolResultPart::Media(media) => match &media.data {
+                    MediaData::Url(_) => false,
+                    MediaData::Bytes(bytes) => bytes.len() <= MAX_INLINE_MEDIA_BYTES,
+                },
+                crate::ToolResultPart::Json { value } => {
+                    bounded_json(value, MAX_CACHE_JSON_DEPTH, json_nodes_left)
+                }
+            }),
+            ToolOutcome::Denied { .. }
+            | ToolOutcome::ExecutionFailed { details: None, .. }
+            | ToolOutcome::Cancelled { .. } => true,
         },
         ContentPart::ProviderOpaque(_) | ContentPart::Citation(_) | ContentPart::Refusal { .. } => {
             false
@@ -723,6 +739,76 @@ mod tests {
                 b"Test Using Larger Than Block-Size Key - Hash Key First"
             )),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn cache_key_bypasses_custom_headers_and_url_media_tool_parts() {
+        struct DummyModel(crate::ModelDescriptor);
+
+        impl crate::Model for DummyModel {
+            fn descriptor(&self) -> &crate::ModelDescriptor {
+                &self.0
+            }
+        }
+
+        #[async_trait]
+        impl LanguageModel for DummyModel {
+            async fn generate(
+                &self,
+                _request: LanguageRequest,
+                _options: CallOptions,
+            ) -> Result<LanguageResponse, Error> {
+                unreachable!()
+            }
+
+            async fn stream(
+                &self,
+                _request: LanguageRequest,
+                _options: CallOptions,
+            ) -> Result<LanguageStream, Error> {
+                unreachable!()
+            }
+        }
+
+        let model = DummyModel(crate::ModelDescriptor::from_scope(
+            crate::ProviderScope::new(crate::ProviderId::new("openai").unwrap())
+                .with_platform(crate::PlatformId::new("openai-api").unwrap())
+                .with_protocol(crate::ProtocolId::new("openai").unwrap())
+                .with_api_mode(crate::ApiModeId::new("chat-completions").unwrap()),
+            crate::ModelId::new("gpt-5.4").unwrap(),
+            crate::ModelFamily::Language,
+            crate::ProviderInstanceId::new(),
+        ));
+        let middleware = CacheMiddleware::new(Arc::new(InMemoryResponseCache::new(8)));
+        let request = LanguageRequest::new(vec![crate::Message::user("hello")]);
+        let with_header = CallOptions::default()
+            .with_header("x-tenant-id", "tenant-a")
+            .unwrap();
+        assert!(middleware.key(&model, &request, &with_header).is_none());
+        assert!(
+            middleware
+                .key(&model, &request, &CallOptions::default())
+                .is_some()
+        );
+
+        let url_part_request = LanguageRequest::new(vec![crate::Message::new(
+            crate::MessageRole::Tool,
+            [crate::ContentPart::ToolResult(crate::ToolResult {
+                call_id: "call-1".to_owned(),
+                name: "fetch".to_owned(),
+                outcome: crate::ToolOutcome::Parts {
+                    parts: vec![crate::ToolResultPart::media(crate::MediaPart::url(
+                        "image/png",
+                        "https://example.com/private.png",
+                    ))],
+                },
+            })],
+        )]);
+        assert!(
+            middleware
+                .key(&model, &url_part_request, &CallOptions::default())
+                .is_none()
         );
     }
 }

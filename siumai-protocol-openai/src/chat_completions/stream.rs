@@ -11,7 +11,7 @@ use siumai_core::{
 
 use crate::openai_error::{SanitizedJsonError, classify_stream_error};
 
-use super::dialect::ContentThinkingMode;
+use super::dialect::{ContentThinkingMode, ReasoningTokenAccounting};
 use super::reasoning::{
     ReasoningDetailsAccumulator, merge_tool_call_extra_content, preserve_tool_call_extra_content,
 };
@@ -22,8 +22,63 @@ use super::response::{
     sanitize_citation_bounds, selected_response_metadata, synthesize_fallback_tool_call_id,
     with_refusal_termination,
 };
-use super::wire::{ChatStreamChunkWire, ToolCallDeltaWire, WireMessageContent};
+use super::wire::{ChatStreamChunkWire, ToolCallDeltaWire, UsageWire, WireMessageContent};
 use super::{ChatCompletionsDialect, ChatCompletionsStreamEndPolicy};
+
+const MAX_STREAM_TOOL_CALLS: usize = 256;
+
+#[derive(Debug, Default)]
+struct RawStreamUsageState {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+}
+
+impl RawStreamUsageState {
+    fn observe_and_reconcile(
+        &mut self,
+        wire: &UsageWire,
+        accounting: ReasoningTokenAccounting,
+        usage: &mut Usage,
+    ) {
+        if let Some(prompt) = wire.prompt_tokens {
+            self.prompt_tokens = Some(prompt);
+        }
+        if let Some(completion) = wire.completion_tokens {
+            self.completion_tokens = Some(completion);
+        }
+        if let Some(total) = wire.total_tokens {
+            self.total_tokens = Some(total);
+        }
+        if let Some(reasoning) = wire
+            .completion_tokens_details
+            .as_ref()
+            .and_then(|details| details.reasoning_tokens)
+        {
+            self.reasoning_tokens = Some(reasoning);
+        }
+        if accounting == ReasoningTokenAccounting::ExcludedFromCompletion {
+            if let (Some(completion), Some(reasoning)) =
+                (self.completion_tokens, self.reasoning_tokens)
+                && let Some(adjusted) = completion.checked_add(reasoning)
+            {
+                usage.output_tokens = siumai_core::UsageValue::Known(adjusted);
+            }
+            if let (Some(total), Some(reasoning)) = (self.total_tokens, self.reasoning_tokens)
+                && self
+                    .prompt_tokens
+                    .zip(self.completion_tokens)
+                    .and_then(|(prompt, completion)| prompt.checked_add(completion))
+                    == Some(total)
+                && let Some(adjusted) = total.checked_add(reasoning)
+            {
+                usage.total_tokens = siumai_core::UsageValue::Known(adjusted);
+            }
+            crate::usage::record_token_breakdown(usage);
+        }
+    }
+}
 
 /// Stateful Chat Completions stream decoder.
 ///
@@ -49,6 +104,7 @@ pub struct ChatCompletionsStreamDecoder {
     last_tool_index: Option<u32>,
     order: Vec<ContentOrder>,
     usage: Usage,
+    raw_usage: RawStreamUsageState,
     audio_output_observed: bool,
     streamed_logprobs: Option<Value>,
     streamed_audio: Option<Map<String, Value>>,
@@ -119,6 +175,7 @@ impl ChatCompletionsStreamDecoder {
             last_tool_index: None,
             order: Vec::new(),
             usage: Usage::default(),
+            raw_usage: RawStreamUsageState::default(),
             audio_output_observed: false,
             streamed_logprobs: None,
             streamed_audio: None,
@@ -209,8 +266,13 @@ impl ChatCompletionsStreamDecoder {
                 .flatten()
         });
         if let Some(usage) = usage {
-            let update = decode_usage(usage, &self.dialect)?;
+            let update = decode_usage(usage.clone(), &self.dialect)?;
             merge_usage(&mut self.usage, update);
+            self.raw_usage.observe_and_reconcile(
+                &usage,
+                self.dialect.reasoning_token_accounting(),
+                &mut self.usage,
+            );
             preserve_audio_usage_scope(&mut self.usage, self.audio_output_observed);
             events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
                 self.usage.clone(),
@@ -407,7 +469,7 @@ impl ChatCompletionsStreamDecoder {
             self.last_tool_index = Some(index);
             return Ok(index);
         }
-        if let Some(id) = delta.id.as_deref().filter(|value| !value.is_empty())
+        if let Some(id) = delta.id.as_deref().filter(|value| !value.trim().is_empty())
             && let Some((&existing_index, _)) = self
                 .tools
                 .iter()
@@ -420,16 +482,18 @@ impl ChatCompletionsStreamDecoder {
             .id
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty());
-        let has_name = delta
+        let delta_name = delta
             .function
             .as_ref()
             .and_then(|function| function.name.as_deref())
-            .is_some_and(|value| !value.trim().is_empty());
-        if !has_id
-            && !has_name
-            && let Some(last_index) = self.last_tool_index
-        {
-            return Ok(last_index);
+            .filter(|value| !value.trim().is_empty());
+        if !has_id && let Some(last_index) = self.last_tool_index {
+            let can_continue_last = self.tools.get(&last_index).is_some_and(|tool| {
+                delta_name.is_none() || tool.name.is_none() || tool.name.as_deref() == delta_name
+            });
+            if can_continue_last {
+                return Ok(last_index);
+            }
         }
         let mut index = self.next_auto_tool_index;
         while self.tools.contains_key(&index) {
@@ -457,6 +521,12 @@ impl ChatCompletionsStreamDecoder {
         }
         let index = self.resolve_tool_delta_index(&delta)?;
         let is_new = !self.tools.contains_key(&index);
+        if is_new && self.tools.len() >= MAX_STREAM_TOOL_CALLS {
+            return Err(Error::new(
+                ErrorKind::ResponseLimit,
+                "Chat Completions stream exceeded the maximum tool call count",
+            ));
+        }
         let tool = self.tools.entry(index).or_default();
         if is_new {
             self.order.push(ContentOrder::Tool(index));
@@ -812,7 +882,7 @@ fn merge_identity(
     incoming: Option<String>,
     _field: &'static str,
 ) -> Result<(), Error> {
-    let Some(incoming) = incoming.filter(|value| !value.is_empty()) else {
+    let Some(incoming) = incoming.filter(|value| !value.trim().is_empty()) else {
         return Ok(());
     };
     if current
@@ -1546,5 +1616,99 @@ mod tests {
             response.provider_metadata()["openai"]["audio"]["transcript"],
             "你好"
         );
+    }
+
+    #[test]
+    fn reasoning_details_preserves_repeated_tokens_bare_encrypted_blocks_and_split_usage() {
+        let scope = ProviderScope::new(ProviderId::new("openrouter").unwrap())
+            .with_platform(PlatformId::new("public-api").unwrap())
+            .with_protocol(ProtocolId::new("openai").unwrap())
+            .with_api_mode(ApiModeId::new("chat-completions").unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("openrouter-stream-test").unwrap(),
+            ));
+        let dialect = ChatCompletionsDialect::openai_compatible()
+            .with_replayable_reasoning_details_field(
+                WireFieldName::new("reasoning_details").unwrap(),
+            )
+            .unwrap()
+            .with_reasoning_token_accounting(
+                super::super::dialect::ReasoningTokenAccounting::ExcludedFromCompletion,
+            );
+        let mut decoder =
+            ChatCompletionsStreamDecoder::new(scope, ModelId::new("test-model").unwrap(), dialect);
+
+        for chunk in [
+            serde_json::json!({
+                "id": "chat-or-1",
+                "model": "test-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "index": 0, "text": "a"},
+                            {"type": "reasoning.encrypted", "data": "enc1"}
+                        ]
+                    },
+                    "finish_reason": null
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+            }),
+            serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "index": 0, "id": "r0", "text": "a"},
+                            {"type": "reasoning.encrypted", "data": "enc2"}
+                        ]
+                    },
+                    "finish_reason": null
+                }]
+            }),
+            serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "index": 0, "id": "r0", "text": "ab"}
+                        ],
+                        "content": "ok"
+                    },
+                    "finish_reason": "stop"
+                }],
+                "usage": {"completion_tokens_details": {"reasoning_tokens": 5}}
+            }),
+        ] {
+            decoder.decode(&chunk.to_string()).unwrap();
+        }
+
+        let terminal = decoder.decode("[DONE]").unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            terminal.last()
+        else {
+            panic!("expected completed terminal")
+        };
+        let details = response
+            .content()
+            .iter()
+            .find_map(|part| match part {
+                ContentPart::ProviderOpaque(item)
+                    if item.kind() == crate::chat_completions::REASONING_DETAILS_OPAQUE_KIND =>
+                {
+                    Some(item.data().as_array().unwrap())
+                }
+                _ => None,
+            })
+            .expect("reasoning_details");
+        assert_eq!(details.len(), 3);
+        assert_eq!(details[0]["id"], "r0");
+        assert_eq!(details[0]["text"], "aaab");
+        assert_eq!(details[1]["data"], "enc1");
+        assert_eq!(details[2]["data"], "enc2");
+        // Split completion_tokens (20) + reasoning_tokens (5) reconciled under ExcludedFromCompletion.
+        assert_eq!(response.usage().output_tokens, UsageValue::Known(25));
+        assert_eq!(response.usage().total_tokens, UsageValue::Known(35));
+        assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(5));
     }
 }

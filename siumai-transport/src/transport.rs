@@ -1929,7 +1929,7 @@ pub fn parse_retry_after_ms(value: &str) -> Option<Duration> {
     trimmed.parse::<u64>().ok().map(Duration::from_millis)
 }
 
-/// Extract the bounded server retry-after hint from HTTP response headers.
+/// Extract the bounded server retry-after hint from HTTP response headers for public diagnostics.
 ///
 /// Prefers `retry-after-ms` when valid and within [`siumai_core::MAX_RETRY_AFTER_HINT`]
 /// (matching OpenAI, Anthropic, and Azure sub-second hints), falling back to RFC 9110
@@ -1965,8 +1965,18 @@ fn unique_header_duration(
     resolved
 }
 
+/// Extract unclamped server retry advice for transport retry decisions so unusually large
+/// delays (e.g. > 24h) are declined by `RetryLimit::ServerDelayPolicy` instead of falling
+/// back to local exponential backoff.
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    retry_after_from_headers(headers)
+    let ms = unique_header_duration(headers, "retry-after-ms", parse_retry_after_ms);
+    if ms.is_some() {
+        return ms;
+    }
+    let now = SystemTime::now();
+    unique_header_duration(headers, RETRY_AFTER.as_str(), |value| {
+        parse_retry_after_at(value, now)
+    })
 }
 
 pub(crate) fn effective_deadline(

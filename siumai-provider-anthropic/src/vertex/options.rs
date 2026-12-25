@@ -308,7 +308,11 @@ impl TypedProviderOptions for GoogleVertexAnthropicMessagesOptions {
         let mut request =
             LanguageRequest::new(vec![Message::text(MessageRole::User, "option validation")]);
         request.generation.max_output_tokens = Some(u64::MAX);
-        self.to_protocol()
+        let mut protocol = self.to_protocol();
+        if self.thinking.is_none() && self.thinking_block_binding.is_some() {
+            protocol = protocol.with_thinking(ThinkingConfig::adaptive());
+        }
+        protocol
             .validate(&request)
             .map_err(|error| ProviderOptionError::Rejected {
                 path: "messages".to_string(),

@@ -564,6 +564,8 @@ impl GeminiFiles {
             .deadline()
             .map_or(poll_deadline, |deadline| deadline.min(poll_deadline));
 
+        let poll_options = options.clone().with_deadline(effective_deadline);
+
         for attempt in 1..=poll.max_polls {
             if options.cancellation().is_cancelled() {
                 return Err(
@@ -576,7 +578,7 @@ impl GeminiFiles {
                     "Gemini file did not become active before the polling deadline",
                 )));
             }
-            let file = self.get_with_options(name, options.clone()).await?;
+            let file = self.get_with_options(name, poll_options.clone()).await?;
             match file.state {
                 GeminiFileState::Active => return Ok(file),
                 GeminiFileState::Failed => {

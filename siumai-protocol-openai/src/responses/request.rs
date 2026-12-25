@@ -1521,6 +1521,11 @@ fn encode_tool_result(
             ToolOutcome::Success {
                 value: Value::Object(map),
             } if map.contains_key("tools") => {
+                if !map.get("tools").is_some_and(Value::is_array) {
+                    return Err(Error::invalid_input(
+                        "OpenAI tool_search_output tools field must be a JSON array",
+                    ));
+                }
                 for (k, v) in map {
                     if !matches!(k.as_str(), "type" | "call_id" | "execution") {
                         item.insert(k.clone(), v.clone());

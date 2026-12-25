@@ -334,10 +334,19 @@ impl MessagesCallOptions {
         let mut request =
             LanguageRequest::new(vec![Message::text(MessageRole::User, "option validation")]);
         request.generation.max_output_tokens = Some(u64::MAX);
-        self.clone()
-            .into_protocol(false)
-            .validate(&request)
-            .map_err(codec_option_error)
+        let mut protocol = self.clone().into_protocol(false);
+        if self.thinking.is_none()
+            && self
+                .extra
+                .get("thinking_block_binding")
+                .is_some_and(|value| !value.is_null())
+        {
+            // Model policies (such as Claude 5.6) or portable generation.reasoning may populate
+            // enabled/adaptive thinking during request preparation; final encoding still enforces
+            // that thinking is enabled or adaptive before sending wire JSON.
+            protocol = protocol.with_thinking(ThinkingConfig::adaptive());
+        }
+        protocol.validate(&request).map_err(codec_option_error)
     }
 }
 
@@ -398,6 +407,12 @@ fn parse_patch(
     tools_disabled: bool,
 ) -> Result<OptionsPatch, ProviderOptionError> {
     let mut patch = OptionsPatch::default();
+    let mut inline_thinking_binding: Option<
+        siumai_protocol_anthropic::messages::ThinkingBlockBinding,
+    > = None;
+    let mut explicit_thinking_binding: Option<
+        siumai_protocol_anthropic::messages::ThinkingBlockBinding,
+    > = None;
     for (name, value) in options.value() {
         if tools_disabled && is_tool_option(name) {
             continue;
@@ -412,7 +427,26 @@ fn parse_patch(
                 patch.metadata = Some(parse_metadata(value)?);
             }
             "thinking" => {
-                patch.thinking = Some(parse_thinking(value)?);
+                let (thinking, inline_binding) = parse_thinking(value)?;
+                patch.thinking = Some(thinking);
+                if let Some(binding) = inline_binding {
+                    inline_thinking_binding = Some(binding);
+                }
+            }
+            "thinkingblockbinding" => {
+                if !value.is_null() {
+                    let parsed = serde_json::from_value::<
+                        siumai_protocol_anthropic::messages::ThinkingBlockBinding,
+                    >(value.clone())
+                    .map_err(|_| {
+                        rejected(
+                            "thinking_block_binding",
+                            "must contain a valid prefix_mismatch_behavior",
+                        )
+                    })?;
+                    explicit_thinking_binding = Some(parsed);
+                }
+                insert_extra(&mut patch.extra, "thinking_block_binding", value)?;
             }
             "outputeffort" | "effort" => {
                 patch.output_effort = Some(parse_output_effort(value)?);
@@ -474,6 +508,24 @@ fn parse_patch(
             }
         }
     }
+    if let Some(inline_binding) = inline_thinking_binding {
+        if let Some(explicit_binding) = explicit_thinking_binding {
+            if inline_binding != explicit_binding {
+                return Err(rejected(
+                    "thinking_block_binding",
+                    "conflicts with thinking.block_binding",
+                ));
+            }
+        } else if !patch.extra.contains_key("thinking_block_binding") {
+            let value = serde_json::to_value(inline_binding).map_err(|_| {
+                rejected(
+                    "thinking.block_binding",
+                    "must contain a valid prefix_mismatch_behavior",
+                )
+            })?;
+            insert_extra(&mut patch.extra, "thinking_block_binding", &value)?;
+        }
+    }
     Ok(patch)
 }
 
@@ -488,18 +540,53 @@ fn parse_metadata(value: &Value) -> Result<Option<MessagesMetadata>, ProviderOpt
         .map_err(codec_option_error)
 }
 
-fn parse_thinking(value: &Value) -> Result<Option<ThinkingConfig>, ProviderOptionError> {
+fn parse_thinking(
+    value: &Value,
+) -> Result<
+    (
+        Option<ThinkingConfig>,
+        Option<siumai_protocol_anthropic::messages::ThinkingBlockBinding>,
+    ),
+    ProviderOptionError,
+> {
     if value.is_null() {
-        return Ok(None);
+        return Ok((None, None));
     }
-    serde_json::from_value::<ThinkingConfig>(value.clone())
-        .map(Some)
+    let mut normalized = value.clone();
+    let mut inline_binding = None;
+    if let Some(object) = normalized.as_object_mut()
+        && let Some(raw_binding) = object.remove("block_binding")
+        && !raw_binding.is_null()
+    {
+        let parsed = serde_json::from_value::<
+            siumai_protocol_anthropic::messages::ThinkingBlockBinding,
+        >(raw_binding)
         .map_err(|_| {
             rejected(
-                "thinking",
-                "must be a typed disabled, enabled, or adaptive thinking object",
+                "thinking.block_binding",
+                "must contain a valid prefix_mismatch_behavior",
             )
-        })
+        })?;
+        inline_binding = Some(parsed);
+    }
+    let thinking = serde_json::from_value::<ThinkingConfig>(normalized).map_err(|_| {
+        rejected(
+            "thinking",
+            "must be a typed disabled, enabled, or adaptive thinking object",
+        )
+    })?;
+    if inline_binding.is_some()
+        && !matches!(
+            thinking,
+            ThinkingConfig::Enabled { .. } | ThinkingConfig::Adaptive { .. }
+        )
+    {
+        return Err(rejected(
+            "thinking.block_binding",
+            "requires enabled or adaptive thinking",
+        ));
+    }
+    Ok((Some(thinking), inline_binding))
 }
 
 fn parse_output_effort(value: &Value) -> Result<Option<OutputEffort>, ProviderOptionError> {
@@ -576,6 +663,7 @@ fn is_tool_option(name: &str) -> bool {
         "tools"
             | "toolchoice"
             | "paralleltoolcalls"
+            | "disableparalleltooluse"
             | "toolconfig"
             | "nativetools"
             | "servertools"

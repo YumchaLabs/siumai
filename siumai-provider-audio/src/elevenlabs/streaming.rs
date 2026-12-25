@@ -37,6 +37,10 @@ use super::options::ElevenLabsSpeechOptions;
 use super::provider::{ProviderRuntime, TranscriptionRuntime, normalized_voice_id};
 use super::{models, native_status_error_kind};
 
+const MAX_OUTBOUND_AUDIO_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_ACCUMULATED_TRANSCRIPT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ACCUMULATED_SEGMENTS: usize = 100_000;
+
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
 impl Drop for AbortOnDrop {
@@ -370,6 +374,7 @@ impl StreamingSpeechModel for ElevenLabsStreamingSpeechModel {
                     .map_err(&with_context)?;
 
                 let mut max_end_seconds: Option<f64> = None;
+                let mut total_audio_bytes: usize = 0;
 
                 while let Some(frame) = receiver.next().await.map_err(&with_context)? {
                     match frame {
@@ -391,10 +396,12 @@ impl StreamingSpeechModel for ElevenLabsStreamingSpeechModel {
                                 .get("audio")
                                 .and_then(Value::as_str)
                                 .is_some_and(|audio| !audio.is_empty());
-                            if !has_audio
-                                && !is_final
-                                && (raw.get("error").is_some()
-                                    || raw.get("message").and_then(Value::as_str).is_some())
+                            let has_explicit_error =
+                                raw.get("error").is_some_and(|value| !value.is_null());
+                            if has_explicit_error
+                                || (!has_audio
+                                    && !is_final
+                                    && raw.get("message").and_then(Value::as_str).is_some())
                             {
                                 Err(with_context(elevenlabs_ws_error(
                                     &raw,
@@ -414,6 +421,7 @@ impl StreamingSpeechModel for ElevenLabsStreamingSpeechModel {
                                     )
                                 })?;
                                 if !bytes.is_empty() {
+                                    total_audio_bytes = total_audio_bytes.saturating_add(bytes.len());
                                     yield SpeechStreamEvent::AudioDelta {
                                         chunk: Bytes::from(bytes),
                                     };
@@ -437,6 +445,11 @@ impl StreamingSpeechModel for ElevenLabsStreamingSpeechModel {
 
                             if is_final {
                                 let _ = sender.close().await;
+                                if total_audio_bytes == 0 {
+                                    Err(with_context(Error::protocol_violation(
+                                        "ElevenLabs streaming speech returned empty audio",
+                                    )))?;
+                                }
                                 let mut provider = BTreeMap::new();
                                 provider.insert(
                                     "output_format".to_owned(),
@@ -714,9 +727,10 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                     };
                     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
                     let mut started_tx = Some(started_tx);
-                    let input_ended = Arc::new(AtomicBool::new(false));
-                    let input_ended_sender = Arc::clone(&input_ended);
-                    let (send_err_tx, mut send_err_rx) = tokio::sync::mpsc::channel::<Error>(1);
+                    let input_closing = Arc::new(AtomicBool::new(false));
+                    let input_closing_sender = Arc::clone(&input_closing);
+                    let (sender_done_tx, mut sender_done_rx) =
+                        tokio::sync::oneshot::channel::<Result<(), Error>>();
                     let sender_cancel = cancel.clone();
 
                     let sender_task = tokio::spawn(async move {
@@ -734,6 +748,12 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                                     if chunk.is_empty() {
                                         continue;
                                     }
+                                    if chunk.len() > MAX_OUTBOUND_AUDIO_CHUNK_BYTES {
+                                        let _ = sender_done_tx.send(Err(Error::invalid_input(
+                                            "ElevenLabs Scribe Realtime audio chunk exceeds maximum size limit",
+                                        )));
+                                        return;
+                                    }
                                     let mut payload = json!({
                                         "message_type": "input_audio_chunk",
                                         "audio_base_64": STANDARD.encode(&chunk),
@@ -749,18 +769,18 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                                     if let Err(error) =
                                         sender.send(WebSocketFrame::Text(payload.to_string())).await
                                     {
-                                        let _ = send_err_tx.try_send(error);
+                                        let _ = sender_done_tx.send(Err(error));
                                         return;
                                     }
                                 }
                                 Err(error) => {
-                                    let _ = send_err_tx.try_send(error);
+                                    let _ = sender_done_tx.send(Err(error));
                                     return;
                                 }
                             }
                         }
                         if !sender_cancel.is_cancelled() {
-                            input_ended_sender.store(true, Ordering::Release);
+                            input_closing_sender.store(true, Ordering::Release);
                             let commit = json!({
                                 "message_type": "input_audio_chunk",
                                 "audio_base_64": "",
@@ -769,9 +789,10 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                             })
                             .to_string();
                             if let Err(error) = sender.send(WebSocketFrame::Text(commit)).await {
-                                let _ = send_err_tx.try_send(error);
+                                let _ = sender_done_tx.send(Err(error));
                                 return;
                             }
+                            let _ = sender_done_tx.send(Ok(()));
                         }
                         // Keep WebSocketSender alive until the receiver closes or stream cancels.
                         sender_cancel.cancelled().await;
@@ -781,32 +802,39 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                     let mut session_id: Option<String> = None;
                     let mut started_emitted = false;
                     let mut final_texts: Vec<String> = Vec::new();
+                    let mut accumulated_text_bytes: usize = 0;
                     let mut segments: Vec<TranscriptSegment> = Vec::new();
                     let mut language = initial_language;
                     let mut duration_seconds: Option<f64> = None;
                     let mut unpaired_commits: usize = 0;
                     let mut post_input_commit = false;
+                    let mut input_ended = false;
+                    let mut sender_done = false;
 
                     loop {
                         enum PollOutcome {
-                            SenderError(Error),
-                            SenderChannelClosed,
+                            SenderFinished(Result<Result<(), Error>, tokio::sync::oneshot::error::RecvError>),
                             Frame(Result<Option<WebSocketFrame>, Error>),
                         }
                         let outcome = tokio::select! {
                             biased;
-                            maybe_err = send_err_rx.recv() => match maybe_err {
-                                Some(error) => PollOutcome::SenderError(error),
-                                None => PollOutcome::SenderChannelClosed,
-                            },
+                            done = &mut sender_done_rx, if !sender_done => PollOutcome::SenderFinished(done),
                             next_frame = receiver.next() => PollOutcome::Frame(next_frame),
                         };
                         let frame = match outcome {
-                            PollOutcome::SenderError(error) => {
+                            PollOutcome::SenderFinished(Ok(Ok(()))) => {
+                                sender_done = true;
+                                input_ended = true;
+                                continue;
+                            }
+                            PollOutcome::SenderFinished(Ok(Err(error))) => {
                                 Err(with_context(error))?;
                                 unreachable!()
                             }
-                            PollOutcome::SenderChannelClosed => continue,
+                            PollOutcome::SenderFinished(Err(_)) => {
+                                sender_done = true;
+                                continue;
+                            }
                             PollOutcome::Frame(result) => result.map_err(&with_context)?,
                         };
                         match frame {
@@ -876,16 +904,21 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                                             .unwrap_or_default()
                                             .trim()
                                             .to_owned();
-                                        unpaired_commits = unpaired_commits.saturating_add(1);
                                         if !committed.is_empty() {
-                                            final_texts.push(committed.clone());
+                                            unpaired_commits = unpaired_commits.saturating_add(1);
+                                            push_bounded_text(
+                                                &mut final_texts,
+                                                &mut accumulated_text_bytes,
+                                                committed.clone(),
+                                            )
+                                            .map_err(&with_context)?;
                                             yield TranscriptionStreamEvent::TranscriptDelta {
                                                 text: committed,
                                                 is_final: true,
                                                 segment: None,
                                             };
                                         }
-                                        if input_ended.load(Ordering::Acquire) {
+                                        if input_ended || input_closing.load(Ordering::Acquire) {
                                             post_input_commit = true;
                                         }
                                     }
@@ -922,38 +955,45 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                                                 duration_seconds = Some(
                                                     duration_seconds.map_or(end, |cur| cur.max(end)),
                                                 );
-                                                segments.push(TranscriptSegment {
-                                                    start_seconds: start,
-                                                    end_seconds: end,
-                                                    text: word.text,
-                                                    confidence: None,
-                                                });
+                                                push_bounded_segment(
+                                                    &mut segments,
+                                                    TranscriptSegment {
+                                                        start_seconds: start,
+                                                        end_seconds: end,
+                                                        text: word.text,
+                                                        confidence: None,
+                                                    },
+                                                )
+                                                .map_err(&with_context)?;
                                             }
                                         }
-                                        let paired = unpaired_commits > 0;
+                                        let committed = wire.text.trim().to_owned();
+                                        let paired = !committed.is_empty() && unpaired_commits > 0;
                                         if paired {
                                             unpaired_commits -= 1;
-                                        } else {
-                                            let committed = wire.text.trim().to_owned();
-                                            if !committed.is_empty() {
-                                                let segment =
-                                                    first_start.zip(last_end).map(|(start, end)| {
-                                                        TranscriptSegment {
-                                                            start_seconds: start,
-                                                            end_seconds: end,
-                                                            text: committed.clone(),
-                                                            confidence: None,
-                                                        }
-                                                    });
-                                                final_texts.push(committed.clone());
-                                                yield TranscriptionStreamEvent::TranscriptDelta {
-                                                    text: committed,
-                                                    is_final: true,
-                                                    segment,
-                                                };
-                                            }
+                                        } else if !committed.is_empty() {
+                                            let segment =
+                                                first_start.zip(last_end).map(|(start, end)| {
+                                                    TranscriptSegment {
+                                                        start_seconds: start,
+                                                        end_seconds: end,
+                                                        text: committed.clone(),
+                                                        confidence: None,
+                                                    }
+                                                });
+                                            push_bounded_text(
+                                                &mut final_texts,
+                                                &mut accumulated_text_bytes,
+                                                committed.clone(),
+                                            )
+                                            .map_err(&with_context)?;
+                                            yield TranscriptionStreamEvent::TranscriptDelta {
+                                                text: committed,
+                                                is_final: true,
+                                                segment,
+                                            };
                                         }
-                                        if input_ended.load(Ordering::Acquire) {
+                                        if input_ended || input_closing.load(Ordering::Acquire) {
                                             post_input_commit = true;
                                         }
                                     }
@@ -971,8 +1011,20 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
                                     Some(WebSocketFrame::Close { code, .. }) => code,
                                     _ => None,
                                 };
-                                let clean_code = matches!(code, None | Some(1000) | Some(1005));
-                                if input_ended.load(Ordering::Acquire) && post_input_commit && clean_code {
+                                if !sender_done && input_closing.load(Ordering::Acquire) {
+                                    sender_done = true;
+                                    match (&mut sender_done_rx).await {
+                                        Ok(Ok(())) => input_ended = true,
+                                        Ok(Err(error)) => {
+                                            Err(with_context(error))?;
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                let clean_close = code == Some(1000)
+                                    || (post_input_commit
+                                        && matches!(code, None | Some(1000) | Some(1005)));
+                                if input_ended && clean_close {
                                     let mut provider = BTreeMap::new();
                                     if let Some(id) = session_id.clone() {
                                         provider.insert("session_id".to_owned(), Value::String(id));
@@ -1004,6 +1056,35 @@ impl StreamingTranscriptionModel for ElevenLabsStreamingTranscriptionModel {
             },
         ))
     }
+}
+
+fn push_bounded_text(
+    texts: &mut Vec<String>,
+    total_bytes: &mut usize,
+    text: String,
+) -> Result<(), Error> {
+    let next_bytes = total_bytes.saturating_add(text.len());
+    if next_bytes > MAX_ACCUMULATED_TRANSCRIPT_BYTES {
+        return Err(Error::protocol_violation(
+            "ElevenLabs Scribe Realtime exceeded maximum accumulated transcript size",
+        ));
+    }
+    *total_bytes = next_bytes;
+    texts.push(text);
+    Ok(())
+}
+
+fn push_bounded_segment(
+    segments: &mut Vec<TranscriptSegment>,
+    segment: TranscriptSegment,
+) -> Result<(), Error> {
+    if segments.len() >= MAX_ACCUMULATED_SEGMENTS {
+        return Err(Error::protocol_violation(
+            "ElevenLabs Scribe Realtime exceeded maximum accumulated segment count",
+        ));
+    }
+    segments.push(segment);
+    Ok(())
 }
 
 #[derive(Deserialize)]

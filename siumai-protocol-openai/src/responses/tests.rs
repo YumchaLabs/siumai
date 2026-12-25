@@ -3191,32 +3191,6 @@ fn terminal_reconciliation_marks_typed_native_mutations_non_replayable() {
     for (added, done, terminal) in [
         (
             json!({
-                "id": "custom_1",
-                "type": "custom_tool_call",
-                "status": "in_progress",
-                "call_id": "call_custom",
-                "name": "grammar",
-                "input": "opaque"
-            }),
-            json!({
-                "id": "custom_1",
-                "type": "custom_tool_call",
-                "status": "completed",
-                "call_id": "call_custom",
-                "name": "grammar",
-                "input": "opaque"
-            }),
-            json!({
-                "id": "custom_1",
-                "type": "custom_tool_call",
-                "status": "completed",
-                "call_id": "call_custom",
-                "name": "grammar",
-                "input": "changed"
-            }),
-        ),
-        (
-            json!({
                 "id": "program_1",
                 "type": "program",
                 "call_id": "call_program",
@@ -3274,6 +3248,70 @@ fn terminal_reconciliation_marks_typed_native_mutations_non_replayable() {
         ));
         assert!(!decoder.replay_status().is_available());
         assert_eq!(decoder.replay_status().provider_item_conflicts(), 1);
+    }
+}
+
+#[test]
+fn terminal_reconciliation_rejects_executable_custom_tool_and_client_tool_search_mutations() {
+    for (added, done, terminal) in [
+        (
+            json!({
+                "id": "custom_1",
+                "type": "custom_tool_call",
+                "status": "in_progress",
+                "call_id": "call_custom",
+                "name": "grammar",
+                "input": "opaque"
+            }),
+            json!({
+                "id": "custom_1",
+                "type": "custom_tool_call",
+                "status": "completed",
+                "call_id": "call_custom",
+                "name": "grammar",
+                "input": "opaque"
+            }),
+            json!({
+                "id": "custom_1",
+                "type": "custom_tool_call",
+                "status": "completed",
+                "call_id": "call_custom",
+                "name": "grammar",
+                "input": "changed"
+            }),
+        ),
+        (
+            json!({
+                "id": "ts_1",
+                "type": "tool_search_call",
+                "status": "in_progress",
+                "call_id": "call_search",
+                "execution": "client",
+                "arguments": {"query": "weather"}
+            }),
+            json!({
+                "id": "ts_1",
+                "type": "tool_search_call",
+                "status": "completed",
+                "call_id": "call_search",
+                "execution": "client",
+                "arguments": {"query": "weather"}
+            }),
+            json!({
+                "id": "ts_1",
+                "type": "tool_search_call",
+                "status": "completed",
+                "call_id": "call_search",
+                "execution": "client",
+                "arguments": {"query": "mutated"}
+            }),
+        ),
+    ] {
+        let mut decoder = completed_native_item_decoder(added, done);
+        let error = decoder
+            .decode(&completed_function_response(3, json!([terminal])))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Protocol);
     }
 }
 

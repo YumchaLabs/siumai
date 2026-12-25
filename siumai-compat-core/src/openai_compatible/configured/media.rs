@@ -141,11 +141,16 @@ impl ImageModel for OpenAiCompatibleImageModel {
         let operation = ModelOperation::GenerateImage;
         async {
             let options = options.resolve_deadline().map_err(Error::from)?;
-            let mut body = image::encode_image_request(
-                &request,
-                self.model_id(),
-                &ImageGenerationConfig::default(),
-            )?;
+            let mut config = ImageGenerationConfig::default();
+            if let Some(format) = request.format() {
+                let parsed = parse_output_format(format).ok_or_else(|| {
+                    Error::unsupported(
+                        "OpenAI-compatible image generation does not support this output format",
+                    )
+                })?;
+                config.output_format = Some(parsed);
+            }
+            let mut body = image::encode_image_request(&request, self.model_id(), &config)?;
             apply_media_options(
                 self,
                 &options,

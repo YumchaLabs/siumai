@@ -1999,7 +1999,8 @@ async fn ui_projection_options_control_reasoning_sources_metadata_errors_and_res
             .max_steps(2)
             .await
             .unwrap(),
-        UiStreamOptions::default(),
+        UiStreamOptions::new()
+            .with_projection(UiStreamProjectionOptions::new().with_send_tool_errors(true)),
     )
     .map(|c| serde_json::to_value(c).unwrap())
     .collect()

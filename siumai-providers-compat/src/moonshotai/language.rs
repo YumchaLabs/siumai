@@ -461,11 +461,13 @@ fn validate_schema_annotations(request: &LanguageRequest) -> Result<(), Error> {
     Ok(())
 }
 
+const MAX_MFJS_DEPTH: usize = 64;
 const MFJS_ARRAY_KEYS: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
 const MFJS_MAP_KEYS: &[&str] = &[
     "properties",
     "patternProperties",
     "$defs",
+    "definitions",
     "dependentSchemas",
 ];
 const MFJS_SINGLE_KEYS: &[&str] = &[
@@ -513,10 +515,20 @@ fn normalize_body_schemas_for_mfjs(body: &mut Value) -> Result<(), Error> {
 /// - Tuple array `items: [...]` is rewritten to `prefixItems`.
 /// - Non-root sibling `type` next to `anyOf` is pushed down into untyped branches.
 pub(crate) fn normalize_json_schema_for_mfjs(schema: Value) -> Result<Value, Error> {
-    normalize_mfjs_definition(schema, true)
+    normalize_mfjs_definition(schema, true, 0)
 }
 
-fn normalize_mfjs_definition(definition: Value, is_root: bool) -> Result<Value, Error> {
+fn normalize_mfjs_definition(
+    definition: Value,
+    is_root: bool,
+    depth: usize,
+) -> Result<Value, Error> {
+    if depth > MAX_MFJS_DEPTH {
+        return Err(Error::new(
+            siumai_core::ErrorKind::LimitExceeded,
+            "Kimi MFJS schema normalization exceeded maximum nesting depth",
+        ));
+    }
     let mut map = match definition {
         Value::Object(map) => map,
         other if !is_root => return Ok(other),
@@ -555,6 +567,7 @@ fn normalize_mfjs_definition(definition: Value, is_root: bool) -> Result<Value, 
             for branch in branches {
                 if let Some(branch_obj) = branch.as_object_mut()
                     && !branch_obj.contains_key("type")
+                    && !branch_obj.contains_key("$ref")
                 {
                     branch_obj.insert("type".to_owned(), Value::String(parent_type.clone()));
                 }
@@ -566,7 +579,7 @@ fn normalize_mfjs_definition(definition: Value, is_root: bool) -> Result<Value, 
         if let Some(Value::Array(items)) = map.remove(key) {
             let normalized = items
                 .into_iter()
-                .map(|item| normalize_mfjs_definition(item, false))
+                .map(|item| normalize_mfjs_definition(item, false, depth + 1))
                 .collect::<Result<Vec<_>, _>>()?;
             map.insert(key.to_owned(), Value::Array(normalized));
         }
@@ -576,7 +589,10 @@ fn normalize_mfjs_definition(definition: Value, is_root: bool) -> Result<Value, 
         if let Some(Value::Object(entries)) = map.remove(key) {
             let mut normalized = Map::with_capacity(entries.len());
             for (entry_key, entry_val) in entries {
-                normalized.insert(entry_key, normalize_mfjs_definition(entry_val, false)?);
+                normalized.insert(
+                    entry_key,
+                    normalize_mfjs_definition(entry_val, false, depth + 1)?,
+                );
             }
             map.insert(key.to_owned(), Value::Object(normalized));
         }
@@ -587,7 +603,7 @@ fn normalize_mfjs_definition(definition: Value, is_root: bool) -> Result<Value, 
             && (value.is_object() || value.is_boolean())
         {
             let value = map.remove(key).expect("present");
-            let normalized = normalize_mfjs_definition(value, false)?;
+            let normalized = normalize_mfjs_definition(value, false, depth + 1)?;
             map.insert(key.to_owned(), normalized);
         }
     }

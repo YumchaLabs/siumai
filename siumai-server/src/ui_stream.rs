@@ -77,6 +77,7 @@ pub type UiMessageMetadataHook =
 pub struct UiStreamProjectionOptions {
     pub send_reasoning: bool,
     pub send_sources: bool,
+    pub send_tool_errors: bool,
     pub on_error: Option<UiStreamErrorHook>,
     pub message_metadata: Option<UiMessageMetadataHook>,
     pub resume_replay_mode: UiResumeReplayMode,
@@ -87,6 +88,7 @@ impl Default for UiStreamProjectionOptions {
         Self {
             send_reasoning: true,
             send_sources: true,
+            send_tool_errors: false,
             on_error: None,
             message_metadata: None,
             resume_replay_mode: UiResumeReplayMode::Delta,
@@ -109,6 +111,15 @@ impl UiStreamProjectionOptions {
     /// Control whether source chunks (`source-url`/`source-document`) and `text-end.citations` are emitted.
     pub fn with_send_sources(mut self, send_sources: bool) -> Self {
         self.send_sources = send_sources;
+        self
+    }
+
+    /// Control whether sanitized local tool execution error messages are exposed in `tool-output-error`.
+    ///
+    /// Defaults to `false` so internal tool errors stay masked behind a fixed generic message.
+    /// Provider-executed remote tool failures remain masked regardless of this flag.
+    pub fn with_send_tool_errors(mut self, send_tool_errors: bool) -> Self {
+        self.send_tool_errors = send_tool_errors;
         self
     }
 
@@ -143,6 +154,7 @@ impl fmt::Debug for UiStreamProjectionOptions {
             .debug_struct("UiStreamProjectionOptions")
             .field("send_reasoning", &self.send_reasoning)
             .field("send_sources", &self.send_sources)
+            .field("send_tool_errors", &self.send_tool_errors)
             .field("has_on_error", &self.on_error.is_some())
             .field("has_message_metadata", &self.message_metadata.is_some())
             .field("resume_replay_mode", &self.resume_replay_mode)
@@ -819,6 +831,7 @@ fn provider_executed(owner: &ExecutionOwner) -> Option<bool> {
 fn tool_result_chunk(
     result: &ToolResult,
     provider_executed: Option<bool>,
+    send_tool_errors: bool,
     limit: usize,
 ) -> Result<UiMessageChunk, JsonEncodingError> {
     let tool_call_id = result.call_id.clone();
@@ -873,11 +886,16 @@ fn tool_result_chunk(
         }
         ToolOutcome::Denied { .. } => Ok(UiMessageChunk::ToolOutputDenied { tool_call_id }),
         ToolOutcome::ExecutionFailed { message, .. } => {
-            let error_text = if message.trim().is_empty() {
-                TOOL_EXECUTION_FAILED_TEXT.to_owned()
+            // Preserve the default zero-leak server trust boundary: local tool failure text
+            // is exposed only when explicitly opted in via `send_tool_errors`, and remote
+            // provider-executed failures always fall back to the fixed generic message.
+            let sanitized_message = if send_tool_errors && provider_executed != Some(true) {
+                sanitize_client_tool_error_text(message)
             } else {
-                message.clone()
+                None
             };
+            let error_text =
+                sanitized_message.unwrap_or_else(|| TOOL_EXECUTION_FAILED_TEXT.to_owned());
             const ERROR_FRAME_JSON_OVERHEAD: usize =
                 br#"{"type":"tool-output-error","toolCallId":,"errorText":}"#.len();
             let id_bytes = json_size(&result.call_id, limit)?;
@@ -1069,22 +1087,115 @@ pub(super) fn encode_bounded_media_url(
     Ok((url, total))
 }
 
+fn sanitize_client_tool_error_text(message: &str) -> Option<String> {
+    const MAX_CLIENT_TOOL_ERROR_BYTES: usize = 512;
+    let cleaned: String = message
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_CLIENT_TOOL_ERROR_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_CLIENT_TOOL_ERROR_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(trimmed[..end].to_owned())
+}
+
 fn is_public_file_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         return false;
     }
     if rest.is_empty()
+        || url.contains('\\')
         || url
             .chars()
             .any(|character| character.is_control() || character.is_whitespace())
     {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty() && !authority.contains('@') && !rest.contains('?') && !rest.contains('#')
+    if rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((ip, trailing)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if !trailing.is_empty() {
+            let Some(port) = trailing.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        ip
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        return is_globally_routable_ip(ip);
+    }
+    true
+}
+
+fn is_globally_routable_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            let is_benchmark = a == 198 && (18..=19).contains(&b);
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !is_cgnat
+                && !is_benchmark
+                && a != 0
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_globally_routable_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_ula
+                && !is_link_local
+        }
+    }
 }
 
 fn stream_error_chunk() -> UiMessageChunk {

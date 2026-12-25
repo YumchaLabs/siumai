@@ -158,7 +158,10 @@ impl<T> RunEngine<T> {
         let array_extractor = flight
             .wire
             .as_ref()
-            .filter(|_| self.output.mode() == OutputMode::Array)
+            .filter(|_| {
+                self.output.mode() == OutputMode::Array
+                    && self.output.repair_policy() == crate::RepairPolicy::Disabled
+            })
             .map(|wire| {
                 ArrayElementExtractor::with_limit(wire.unwrap_key(), maximum)
                     .with_eager_containers(true)
