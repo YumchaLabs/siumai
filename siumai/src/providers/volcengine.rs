@@ -19,7 +19,7 @@ pub use siumai_providers_compat::volcengine::{
     DEFAULT_BASE_URL, DynamicCredentialSource, MODEL_LIFECYCLE_SOURCE, MODEL_SOURCE, PLATFORM_ID,
     PROVIDER_ID, REASONING_SOURCE, RESPONSES_SOURCE, VERIFIED_ON, VolcengineConfigError,
     VolcengineCredential, VolcengineLanguageApi, VolcengineLanguageModel, VolcengineProfileError,
-    VolcengineProvider, VolcengineProviderBuilder,
+    VolcengineProvider, VolcengineProviderBuilder, VolcengineRegion,
 };
 
 pub mod models {

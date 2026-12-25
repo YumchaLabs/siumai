@@ -3,9 +3,9 @@
 pub use crate::rerank::fluent::rerank;
 pub use crate::{
     CallOptions, Cancellation, ConnectionProbe, ContentPart, Error, Message, RemoteModelCatalog,
-    RemoteModelInfo, Siumai, Usage, cosine_similarity, edit_image, embed_many, embed_text,
-    generate_image, generate_speech, list_models, list_models_page, probe_connection, start_video,
-    transcribe, video_status,
+    RemoteModelInfo, Siumai, ToolResultPart, Usage, cosine_similarity, edit_image, embed_many,
+    embed_text, generate_image, generate_speech, generate_video, list_models, list_models_page,
+    probe_connection, start_video, transcribe, video_status, wait_for_video,
 };
 
 #[cfg(feature = "registry")]

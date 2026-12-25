@@ -14,6 +14,10 @@ pub use siumai_provider_audio::elevenlabs::configured::{
     ElevenLabsSpeechModel, ElevenLabsTimestampGranularity, ElevenLabsTranscriptionFileFormat,
     ElevenLabsTranscriptionModel, ElevenLabsTranscriptionOptions,
 };
+#[cfg(feature = "elevenlabs-streaming")]
+pub use siumai_provider_audio::elevenlabs::{
+    ElevenLabsStreamingSpeechModel, ElevenLabsStreamingTranscriptionModel,
+};
 
 pub mod models {
     pub use siumai_provider_audio::elevenlabs::configured::models::{

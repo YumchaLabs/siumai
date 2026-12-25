@@ -2448,19 +2448,17 @@ fn facade_openai_exposes_typed_language_image_and_audio_controls() {
             effort: OpenAiReasoningEffort::Low,
         }),
     };
-    let responses = OpenAiResponsesOptions {
-        service_tier: Some(OpenAiServiceTier::Ultrafast),
-        ..Default::default()
-    }
-    .with_tool(OpenAiResponsesTool::web_search_2025_08_26())
-    .with_tool(OpenAiResponsesTool::ImageGeneration(
-        OpenAiImageGenerationTool {
-            model: Some(GPT_IMAGE_2_6_SUNBURST.into()),
-            output_format: Some(OpenAiImageOutputFormat::Svg),
-            svg: Some(svg.clone()),
-            ..Default::default()
-        },
-    ));
+    let responses = OpenAiResponsesOptions::new()
+        .with_service_tier(OpenAiServiceTier::Ultrafast)
+        .with_tool(OpenAiResponsesTool::web_search_2025_08_26())
+        .with_tool(OpenAiResponsesTool::ImageGeneration(
+            OpenAiImageGenerationTool {
+                model: Some(GPT_IMAGE_2_6_SUNBURST.into()),
+                output_format: Some(OpenAiImageOutputFormat::Svg),
+                svg: Some(svg.clone()),
+                ..Default::default()
+            },
+        ));
     let patch = ProviderOptions::typed(&responses).unwrap();
     assert_eq!(patch.value()["service_tier"], "ultrafast");
     assert_eq!(patch.value()["tools"][1]["svg"]["model"], GPT_6_2_SOL);
@@ -3772,4 +3770,217 @@ async fn facade_server_and_openai_compatible_round_trip_reasoning()
     ));
     server.verify().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn v013_embed_many_auto_chunks_in_order_and_propagates_headers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use siumai::{
+        CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Model,
+        ModelDescriptor, ModelFamily, ModelId, ProviderId, ResponseMetadata, Usage, embed_many,
+    };
+
+    struct ChunkedMockEmbedding {
+        descriptor: ModelDescriptor,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Model for ChunkedMockEmbedding {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.descriptor
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingModel for ChunkedMockEmbedding {
+        fn limits(&self) -> EmbeddingLimits {
+            EmbeddingLimits {
+                max_inputs: Some(2),
+                max_input_tokens: None,
+            }
+        }
+
+        async fn embed(
+            &self,
+            request: EmbeddingRequest,
+            options: CallOptions,
+        ) -> Result<EmbeddingResponse, siumai::Error> {
+            assert_eq!(
+                options.headers(),
+                &[("x-tenant".to_owned(), "acme".to_owned())]
+            );
+            assert!(request.inputs().len() <= 2);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let embeddings = request
+                .inputs()
+                .iter()
+                .map(|input| vec![input.len() as f32])
+                .collect();
+            let count = request.inputs().len() as u64;
+            Ok(EmbeddingResponse {
+                embeddings,
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default()
+                    .with_input_tokens(count * 10)
+                    .with_total_tokens(count * 10),
+                warnings: Vec::new(),
+                provider: BTreeMap::new(),
+            })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = ChunkedMockEmbedding {
+        descriptor: ModelDescriptor::new(
+            ProviderId::new("mock")?,
+            ModelId::new("embed-1")?,
+            ModelFamily::Embedding,
+        ),
+        calls: Arc::clone(&calls),
+    };
+
+    let response = embed_many(model, ["a", "bb", "ccc", "dddd", "eeeee"])
+        .max_parallel_calls(2)
+        .with_header("X-Tenant", "acme")
+        .await?;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        response.embeddings,
+        vec![vec![1.0], vec![2.0], vec![3.0], vec![4.0], vec![5.0]]
+    );
+    assert_eq!(response.usage.input_tokens_opt(), Some(50));
+    assert_eq!(response.usage.total_tokens_opt(), Some(50));
+    Ok(())
+}
+
+#[tokio::test]
+async fn v013_generate_video_and_wait_for_video_poll_until_terminal()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use siumai::{
+        CallOptions, MediaData, Model, ModelDescriptor, ModelFamily, ModelId, ProviderId,
+        ResponseMetadata, Usage, VideoArtifact, VideoJobId, VideoJobState, VideoJobStatus,
+        VideoModel, VideoPollOptions, VideoRequest, generate_video, wait_for_video,
+    };
+
+    struct PollingMockVideo {
+        descriptor: ModelDescriptor,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Model for PollingMockVideo {
+        fn descriptor(&self) -> &ModelDescriptor {
+            &self.descriptor
+        }
+    }
+
+    #[async_trait]
+    impl VideoModel for PollingMockVideo {
+        async fn submit_video(
+            &self,
+            _request: VideoRequest,
+            _options: CallOptions,
+        ) -> Result<VideoJobStatus, siumai::Error> {
+            Ok(VideoJobStatus {
+                id: VideoJobId::new("job-1")?,
+                state: VideoJobState::Queued,
+                progress_percent: Some(0),
+                videos: Vec::new(),
+                failure_message: None,
+                metadata: ResponseMetadata::default(),
+                usage: Usage::default(),
+                warnings: Vec::new(),
+                provider: BTreeMap::new(),
+            })
+        }
+
+        async fn video_status(
+            &self,
+            job_id: &VideoJobId,
+            _options: CallOptions,
+        ) -> Result<VideoJobStatus, siumai::Error> {
+            let poll = self.polls.fetch_add(1, Ordering::SeqCst);
+            if poll == 0 {
+                Ok(VideoJobStatus {
+                    id: job_id.clone(),
+                    state: VideoJobState::Running,
+                    progress_percent: Some(50),
+                    videos: Vec::new(),
+                    failure_message: None,
+                    metadata: ResponseMetadata::default(),
+                    usage: Usage::default(),
+                    warnings: Vec::new(),
+                    provider: BTreeMap::new(),
+                })
+            } else {
+                Ok(VideoJobStatus {
+                    id: job_id.clone(),
+                    state: VideoJobState::Succeeded,
+                    progress_percent: Some(100),
+                    videos: vec![VideoArtifact {
+                        media_type: "video/mp4".to_owned(),
+                        data: MediaData::Url("https://example.invalid/out.mp4".to_owned()),
+                        duration_seconds: Some(4),
+                    }],
+                    failure_message: None,
+                    metadata: ResponseMetadata::default(),
+                    usage: Usage::default(),
+                    warnings: Vec::new(),
+                    provider: BTreeMap::new(),
+                })
+            }
+        }
+    }
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(PollingMockVideo {
+        descriptor: ModelDescriptor::new(
+            ProviderId::new("mock")?,
+            ModelId::new("video-1")?,
+            ModelFamily::Video,
+        ),
+        polls: Arc::clone(&polls),
+    });
+
+    let poll_options = VideoPollOptions {
+        poll_interval: Duration::from_millis(1),
+        max_wait: Duration::from_secs(5),
+        max_polls: 5,
+    };
+    let done = generate_video(
+        Arc::clone(&model),
+        VideoRequest::new("A sunset over mountains")?,
+    )
+    .poll_options(poll_options)
+    .await?;
+    assert_eq!(done.state, VideoJobState::Succeeded);
+    assert_eq!(done.videos.len(), 1);
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+
+    let waited = wait_for_video(model, VideoJobId::new("job-1")?)
+        .poll_options(poll_options)
+        .await?;
+    assert_eq!(waited.state, VideoJobState::Succeeded);
+    Ok(())
+}
+
+#[cfg(feature = "transport")]
+#[test]
+fn v013_transport_reexports_trusted_http_client_and_request_headers() {
+    let _headers = siumai::transport::RequestHeaders::new();
+    assert!(
+        std::any::type_name::<siumai::transport::TrustedHttpClient>()
+            .ends_with("TrustedHttpClient")
+    );
 }

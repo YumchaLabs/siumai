@@ -13,6 +13,10 @@ pub use siumai_provider_audio::deepgram::{
     DeepgramProfileError, DeepgramProvider, DeepgramProviderBuilder, DeepgramSpeechModel,
     DeepgramTranscriptionModel,
 };
+#[cfg(feature = "deepgram-streaming")]
+pub use siumai_provider_audio::deepgram::{
+    DeepgramStreamingSpeechModel, DeepgramStreamingTranscriptionModel,
+};
 
 pub mod models {
     pub use siumai_provider_audio::deepgram::models::{

@@ -49,17 +49,19 @@ character, with optional pacing.
 | Family | Calls | Lazy selectors |
 |---|---|---|
 | Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
-| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `alibaba::embedding`, `cohere::embedding` |
+| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `perplexity::embedding`, `alibaba::embedding`, `cohere::embedding` |
 | Image | `generate_image` | `openai::image`, `google::image` / `gemini::image`, `vertex_gemini::image`, `bedrock::image`, `azure_openai::image`, `volcengine::image`, `xai::image`, `minimax::image` |
 | Speech | `generate_speech` | `openai::speech`, `google::speech` / `gemini::speech`, `azure_openai::speech`, `groq::speech`, `deepgram::speech`, `elevenlabs::speech`, `xai::speech`, `minimax::speech` |
 | Transcription | `transcribe` | `openai::transcription`, `azure_openai::transcription`, `mistral::transcription`, `groq::transcription`, `deepgram::transcription`, `elevenlabs::transcription`, `xai::transcription` |
 | Rerank | `rerank` | `bedrock::rerank`, `cohere::rerank` |
 
 The calls use owned builders that implement `IntoFuture` and expose `.send()`. Set vector size
-with `.dimensions(...)` on `embed_text` or `embed_many`. Typed options passed to
-`.with_provider_option(...)` bind to the selected model when the call executes. The high-level
-language builders require `runtime`. Use `edit_image`, `start_video`, and `video_status` with
-configured models or Registry handles implementing the respective media traits.
+with `.dimensions(...)` on `embed_text` or `embed_many` (`embed_many` automatically chunks batches
+exceeding `EmbeddingLimits::max_inputs` with optional `.max_parallel_calls(...)`). Typed options
+passed to `.with_provider_option(...)` bind to the selected model when the call executes. The
+high-level language builders require `runtime`. Use `edit_image`, `start_video`, `video_status`,
+`generate_video`, and `wait_for_video` with configured models or Registry handles implementing the
+respective media traits.
 
 `transcribe` accepts audio bytes or a `MediaPart`. With `transport`, `audio_url` can load public
 HTTPS or `data:` URLs under bounded download rules. A concrete source MIME type for a `data:` URL
@@ -240,7 +242,7 @@ dynamic `BedrockCredentialSource` there when a service rotates temporary STS cre
 | `runtime`, `json-schema`, `macros` | High-level language builders and agents, local JSON Schema validation, and `#[siumai::tool]`, respectively. The latter two enable `runtime`. |
 | `registry`, `transport` | Local route lookup and shared HTTP configuration, respectively. Provider features enable `transport`. |
 | Native provider features | `openai`, `anthropic`, `google`, `google-vertex-anthropic`, `google-vertex-gemini`, `aws-bedrock` |
-| OpenAI session features | `openai-realtime`, `openai-responses-websocket`. Each enables `openai`. |
+| OpenAI & Audio streaming features | `openai-realtime`, `openai-responses-websocket`, `deepgram-streaming`, `elevenlabs-streaming`. Each enables its parent provider. |
 | Compatible engines | `openai-compatible`, `anthropic-compatible` |
 | Compatible presets | `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` |
 | Focused vendor features | `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs` |

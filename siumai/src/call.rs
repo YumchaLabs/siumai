@@ -238,6 +238,7 @@ impl<T: TypedProviderOptions> TypedProviderOptions for SerializedProviderOption<
 struct FluentCallOptions<M: ?Sized> {
     options: CallOptions,
     provider_options: Vec<PendingProviderOption<M>>,
+    raw_provider_option: Option<serde_json::Value>,
 }
 
 /// Common model and option state for the owned family builders.
@@ -253,6 +254,7 @@ impl<M: Model + ?Sized> FluentCall<M> {
             options: Ok(FluentCallOptions {
                 options: CallOptions::default(),
                 provider_options: Vec::new(),
+                raw_provider_option: None,
             }),
         }
     }
@@ -301,8 +303,28 @@ impl<M: Model + ?Sized> FluentCall<M> {
         self.options = Ok(FluentCallOptions {
             options,
             provider_options: Vec::new(),
+            raw_provider_option: None,
         });
         self
+    }
+
+    pub(crate) fn with_raw_provider_option(mut self, value: serde_json::Value) -> Self {
+        self.options = self.options.and_then(|mut state| {
+            if state.raw_provider_option.is_some() {
+                return Err(invalid_provider_option(
+                    ProviderOptionError::DuplicateRawTarget,
+                ));
+            }
+            state.raw_provider_option = Some(value);
+            Ok(state)
+        });
+        self
+    }
+
+    pub(crate) fn with_header(self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        let name = name.as_ref().to_owned();
+        let value = value.as_ref().to_owned();
+        self.with_options(move |options| Ok(options.with_header(name, value)?))
     }
 
     pub(crate) fn with_timeout(self, timeout: Duration) -> Self {
@@ -333,6 +355,13 @@ impl<M: Model + ?Sized> FluentCall<M> {
             options.append_provider_options(patches).map_err(|source| {
                 contextualize_error(model.as_ref(), invalid_provider_option(source))
             })?;
+        }
+        if let Some(raw) = state.raw_provider_option {
+            options = options
+                .with_raw_provider_options_for(model.as_ref(), raw)
+                .map_err(|source| {
+                    contextualize_error(model.as_ref(), invalid_provider_option(source))
+                })?;
         }
         Ok((model, options))
     }
@@ -367,6 +396,18 @@ macro_rules! impl_fluent_call {
                 value: &T,
             ) -> Self {
                 self.call = self.call.with_provider_option(value);
+                self
+            }
+
+            /// Attach a checked raw provider option overlay bound to the exact resolved model.
+            pub fn with_raw_provider_option(mut self, value: serde_json::Value) -> Self {
+                self.call = self.call.with_raw_provider_option(value);
+                self
+            }
+
+            /// Attach one validated non-credential HTTP header to this call.
+            pub fn with_header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+                self.call = self.call.with_header(name, value);
                 self
             }
 

@@ -107,6 +107,12 @@ pub mod openrouter {
 pub mod perplexity {
     pub use siumai_providers_compat::presets::PresetConfigError;
     pub use siumai_providers_compat::presets::perplexity::*;
+
+    crate::selectors::vendor_selectors! {
+        PERPLEXITY_SLOT;
+        /// Select a Perplexity embedding model using `PERPLEXITY_API_KEY`.
+        embedding: EmbeddingSelector,
+    }
 }
 #[cfg(feature = "siliconflow")]
 pub mod siliconflow {

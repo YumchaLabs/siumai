@@ -35,10 +35,11 @@ pub use siumai_provider_bedrock::{
     BedrockEmbeddingModel, BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
     BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
     BedrockImageEditModel, BedrockImageEditOptions, BedrockImageModel, BedrockImageOptions,
-    BedrockImageQuality, BedrockImageStyle, BedrockLanguageModel, BedrockOutpaintingMode,
-    BedrockPerformanceLatency, BedrockProvider, BedrockProviderBuilder, BedrockReasoningConfig,
-    BedrockReasoningEffort, BedrockRerankModel, BedrockRerankOptions, BedrockRerankPage,
-    BedrockServiceTier, BedrockSigV4Credentials, BedrockToolResultContent,
+    BedrockImageQuality, BedrockImageStyle, BedrockLanguageModel, BedrockModelFamily,
+    BedrockOutpaintingMode, BedrockPerformanceLatency, BedrockProvider, BedrockProviderBuilder,
+    BedrockReasoningConfig, BedrockReasoningEffort, BedrockRerankModel, BedrockRerankOptions,
+    BedrockRerankPage, BedrockS3SourceAnnotation, BedrockServiceTier, BedrockSigV4Credentials,
+    BedrockThinkingDisplay, BedrockToolResultContent,
 };
 
 pub mod models {
@@ -52,7 +53,7 @@ pub mod options {
         BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
         BedrockImageEditOptions, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle,
         BedrockOutpaintingMode, BedrockPerformanceLatency, BedrockReasoningConfig,
-        BedrockReasoningEffort, BedrockRerankOptions, BedrockServiceTier,
+        BedrockReasoningEffort, BedrockRerankOptions, BedrockServiceTier, BedrockThinkingDisplay,
     };
 }
 
@@ -71,6 +72,6 @@ pub mod options {
 /// ```
 pub mod annotations {
     pub use siumai_provider_bedrock::{
-        BedrockCachePoint, BedrockCacheTtl, BedrockDocumentCitations,
+        BedrockCachePoint, BedrockCacheTtl, BedrockDocumentCitations, BedrockS3SourceAnnotation,
     };
 }

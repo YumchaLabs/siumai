@@ -9,7 +9,8 @@
 pub use siumai_transport::{
     AttemptLoopOutcome, AuthRefresh, CredentialRevision, EndpointConfig, EndpointError,
     EndpointPolicy, HttpClientTlsConfig, HttpTransportRoute, LocalNetworkGrant, OfficialOrigin,
-    ProviderHttpTransportSettings, ProxyBasicCredential, ProxyEndpoint, RetryLimit, RetryPolicy,
-    RetryReason, TransportCallId, TransportConfigError, TransportEvent, TransportLimits,
-    TransportObserver, TransportRetryPolicyError,
+    ProviderHttpTransportSettings, ProxyBasicCredential, ProxyEndpoint, RequestBuildError,
+    RequestHeaders, RetryLimit, RetryPolicy, RetryReason, TransportCallId, TransportConfigError,
+    TransportEvent, TransportLimits, TransportObserver, TransportRetryPolicyError,
+    TrustedHttpClient,
 };

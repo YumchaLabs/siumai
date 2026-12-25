@@ -226,7 +226,8 @@ pub mod responses {
         OpenAiResponsesInputTokenCountRequest, OpenAiResponsesMediaIntent, OpenAiResponsesModel,
         OpenAiResponsesOptions, OpenAiResponsesResource, OpenAiResponsesResponse,
         OpenAiResponsesRetrieveOptions, OpenAiResponsesStream, OpenAiResponsesStreamFrame,
-        OpenAiServiceTier, OpenAiTextVerbosity, OpenAiToolCaller, OpenAiTruncation,
+        OpenAiResponsesStreamOptions, OpenAiServiceTier, OpenAiTextVerbosity, OpenAiToolCaller,
+        OpenAiTruncation, ResponsesMessagePhase, SystemMessageMode,
     };
 }
 
@@ -250,6 +251,8 @@ pub mod experimental {
         pub use siumai_provider_openai::experimental::realtime::{
             DecodedRealtimeEvent, FunctionCallArgumentsDeltaEvent, FunctionCallArgumentsDoneEvent,
             IncompleteFunctionCall, OPENAI_REALTIME_CLIENT_SECRETS_URL, OPENAI_REALTIME_MODEL,
+            OPENAI_REALTIME_TRANSCRIPTION_MODEL, OPENAI_REALTIME_TRANSCRIPTION_SOURCE_URL,
+            OPENAI_REALTIME_TRANSCRIPTION_WEBSOCKET_URL,
             OPENAI_REALTIME_TRANSLATION_CLIENT_SECRETS_URL, OPENAI_REALTIME_TRANSLATION_MODEL,
             OPENAI_REALTIME_TRANSLATION_SOURCE_URL, OPENAI_REALTIME_TRANSLATION_WEBRTC_CALLS_URL,
             OPENAI_REALTIME_TRANSLATION_WEBSOCKET_URL, OPENAI_REALTIME_WEBRTC_CALLS_URL,
@@ -261,6 +264,7 @@ pub mod experimental {
             OpenAiRealtimeEndpoint, OpenAiRealtimeEndpointKind, OpenAiRealtimeInbound,
             OpenAiRealtimeResource, OpenAiRealtimeResourceError, OpenAiRealtimeRoute,
             OpenAiRealtimeServerError, OpenAiRealtimeServerEvent, OpenAiRealtimeSession,
+            OpenAiRealtimeTranscriptionConfig, OpenAiRealtimeTranscriptionDelay,
             OpenAiTranslationClientEvent, OpenAiTranslationConfig, OpenAiTranslationInbound,
             OpenAiTranslationServerEvent, OpenAiTranslationSession, RealtimeCodecError,
             RealtimeCodecLimits, RealtimeResponseDoneEvent, RealtimeResponseStatus,

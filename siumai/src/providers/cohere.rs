@@ -24,8 +24,9 @@ pub mod models {
 
 pub mod options {
     pub use siumai_provider_cohere::provider_options::{
-        CohereChatOptions, CohereDocument, CohereEmbeddingInputType, CohereEmbeddingOptions,
-        CohereEmbeddingTruncate, CohereEmbeddingType, CohereRerankOptions, CohereResponseFormat,
-        CohereSafetyMode, CohereThinking, CohereToolPlan, CohereTranscriptionOptions,
+        CohereChatOptions, CohereCitationMode, CohereCitationOptions, CohereDocument,
+        CohereEmbeddingInputType, CohereEmbeddingOptions, CohereEmbeddingTruncate,
+        CohereEmbeddingType, CohereRerankOptions, CohereResponseFormat, CohereSafetyMode,
+        CohereThinking, CohereToolPlan, CohereTranscriptionOptions,
     };
 }

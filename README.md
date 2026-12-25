@@ -7,7 +7,7 @@ contracts (`Language`, `Embedding`, `Image`, `ImageEdit`, `Speech`, `Transcripti
 
 ## Quickstart
 
-Siumai `0.12.0` requires Rust 1.95 or later. Run a two-turn agent with a scripted model and no
+Siumai `0.13.0` requires Rust 1.95 or later. Run a two-turn agent with a scripted model and no
 provider credentials from the workspace root.
 
 ```sh
@@ -24,7 +24,7 @@ Add `siumai` to your application with the provider and runtime features you need
 
 ```toml
 [dependencies]
-siumai = { version = "0.12.0", default-features = false, features = ["openai", "runtime"] }
+siumai = { version = "0.13.0", default-features = false, features = ["openai", "runtime"] }
 futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -71,13 +71,13 @@ resolution. Model identifiers remain open caller-supplied strings.
 | Family | Facade calls | Lazy selectors |
 |---|---|---|
 | Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
-| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `alibaba::embedding`, `cohere::embedding` |
+| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `perplexity::embedding`, `alibaba::embedding`, `cohere::embedding` |
 | Image | `generate_image` | `openai::image`, `google::image` / `gemini::image`, `vertex_gemini::image`, `bedrock::image`, `azure_openai::image`, `volcengine::image`, `xai::image`, `minimax::image` |
 | Image Edit | `edit_image` | `openai::image_edit`, `bedrock::image_edit` |
 | Speech | `generate_speech` | `openai::speech`, `google::speech` / `gemini::speech`, `azure_openai::speech`, `groq::speech`, `deepgram::speech`, `elevenlabs::speech`, `xai::speech`, `minimax::speech` |
 | Transcription | `transcribe` | `openai::transcription`, `azure_openai::transcription`, `mistral::transcription`, `groq::transcription`, `cohere::transcription`, `deepgram::transcription`, `elevenlabs::transcription`, `xai::transcription` |
 | Rerank | `rerank` | `bedrock::rerank`, `cohere::rerank` |
-| Video | `start_video`, `video_status` | `google::video` / `gemini::video`, `vertex_gemini::video`, `alibaba::video`, `volcengine::video`, `xai::video`, `minimax::video` |
+| Video | `start_video`, `video_status`, `generate_video`, `wait_for_video` | `google::video` / `gemini::video`, `vertex_gemini::video`, `alibaba::video`, `volcengine::video`, `xai::video`, `minimax::video` |
 
 All eight families return owned `IntoFuture` builders that support direct `.await` and `.send()`.
 See the [multimodal and embedding example](siumai/examples/multimodal_and_embeddings.rs) and the
@@ -111,7 +111,7 @@ and `stream_object`, returning a single canonical `RunOutcome<T>` (`Completed`, 
 
 See [structured output](siumai/examples/structured_and_tools.rs),
 [offline delegation and state](siumai/examples/agent_delegation_and_state.rs), and
-[migrating from 0.11 to 0.12](docs/migration/v0.12.md).
+[migrating from 0.12 to 0.13](docs/migration/v0.13.md).
 
 ## Compose middleware, failover, and test offline
 
@@ -170,7 +170,7 @@ local `route:model` lookup. See the
 | `runtime`, `json-schema`, `macros` | Unified `RunEngine`, `Agent<T>`, `Conversation`, local JSON Schema validation, and `#[siumai::tool]`. |
 | `registry`, `transport` | Local 8-family route lookup and shared bounded HTTP configuration. Every provider feature enables `transport`. |
 | Native provider features | `openai`, `anthropic`, `google`, `google-vertex-anthropic`, `google-vertex-gemini`, `aws-bedrock`, `cohere`, `deepgram`, `elevenlabs` |
-| OpenAI session features | `openai-realtime`, `openai-responses-websocket`. Each enables `openai`. |
+| OpenAI & Audio streaming features | `openai-realtime`, `openai-responses-websocket`, `deepgram-streaming`, `elevenlabs-streaming` |
 | Compatible engines & presets | `openai-compatible`, `anthropic-compatible`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` |
 | Multi-mode compatible vendors | `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax` |
 | `all-providers` | All native providers, compatible engines, presets, and compatible vendors. |
@@ -179,6 +179,7 @@ local `route:model` lookup. See the
 ## Documentation
 
 - [Facade guide and code samples](siumai/README.md)
+- [Migrating from 0.12.x to 0.13.0](docs/migration/v0.13.md)
 - [Migrating from 0.11.0 to 0.12.0](docs/migration/v0.12.md)
 - [Architecture and ownership map](docs/architecture/overview.md)
 - [Public API and ergonomics](docs/architecture/public-api.md)

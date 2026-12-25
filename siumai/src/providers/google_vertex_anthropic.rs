@@ -13,8 +13,8 @@ pub mod models {
         CLAUDE_FABLE_5, CLAUDE_FABLE_5_1, CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5_20251001,
         CLAUDE_HAIKU_5_5, CLAUDE_MYTHOS_5, CLAUDE_MYTHOS_5_1, CLAUDE_MYTHOS_5_2,
         CLAUDE_OPUS_4_5_20251101, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5,
-        CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_5_20250929, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5,
-        CLAUDE_SONNET_5_5, current_models,
+        CLAUDE_OPUS_5_5, CLAUDE_OPUS_5_6, CLAUDE_SONNET_4_5_20250929, CLAUDE_SONNET_4_6,
+        CLAUDE_SONNET_5, CLAUDE_SONNET_5_5, CLAUDE_SONNET_5_6, current_models,
     };
 }
 
@@ -23,7 +23,8 @@ pub mod options {
         ClearThinkingEdit, ClearThinkingKeep, ClearToolInputs, ClearToolUsesEdit, CompactionEdit,
         ContextManagement, ContextManagementEdit, ContextManagementTrigger,
         GoogleVertexAnthropicMessagesOptions, InferenceSpeed, MessagesMetadata, OnDemandCompaction,
-        OutputEffort, ThinkingConfig, ThinkingDisplay, TokenTaskBudget,
+        OutputEffort, ThinkingBlockBinding, ThinkingConfig, ThinkingDisplay,
+        ThinkingPrefixMismatchBehavior, TokenTaskBudget,
     };
 }
 

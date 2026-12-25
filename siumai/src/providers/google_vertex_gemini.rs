@@ -21,9 +21,9 @@ pub use siumai_provider_gemini::vertex::{
     GeminiGenerateContentThinkingLevel, VERTEX_GEMINI_PROVIDER_ID, VertexGeminiAccessToken,
     VertexGeminiConfigError, VertexGeminiCredential, VertexGeminiCredentialError,
     VertexGeminiEmbeddingModel, VertexGeminiEndpointError, VertexGeminiGenerateContentControls,
-    VertexGeminiGenerateContentOptions, VertexGeminiImageModel, VertexGeminiLanguageModel,
-    VertexGeminiProfileError, VertexGeminiProvider, VertexGeminiProviderBuilder,
-    VertexGeminiTokenSource, VertexVeoOptions,
+    VertexGeminiGenerateContentOptions, VertexGeminiImageModel, VertexGeminiImageOptions,
+    VertexGeminiLanguageModel, VertexGeminiPersonGeneration, VertexGeminiProfileError,
+    VertexGeminiProvider, VertexGeminiProviderBuilder, VertexGeminiTokenSource, VertexVeoOptions,
 };
 
 /// Model identifiers from the Vertex Gemini language catalog.
@@ -45,6 +45,7 @@ pub mod options {
         GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
         GeminiGenerateContentSearchTypes, GeminiGenerateContentThinking,
         GeminiGenerateContentThinkingLevel, VertexGeminiGenerateContentControls,
-        VertexGeminiGenerateContentOptions, VertexVeoOptions,
+        VertexGeminiGenerateContentOptions, VertexGeminiImageOptions, VertexGeminiPersonGeneration,
+        VertexVeoOptions,
     };
 }

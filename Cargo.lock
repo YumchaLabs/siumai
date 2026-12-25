@@ -1994,6 +1994,7 @@ dependencies = [
  "async-trait",
  "axum",
  "futures",
+ "futures-timer",
  "schemars",
  "serde",
  "serde_json",
@@ -2168,8 +2169,11 @@ dependencies = [
 name = "siumai-provider-audio"
 version = "0.13.0"
 dependencies = [
+ "async-stream",
  "async-trait",
+ "base64 0.23.1",
  "bytes",
+ "futures-util",
  "http",
  "jiff",
  "secrecy",
@@ -2180,6 +2184,7 @@ dependencies = [
  "siumai-transport",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "wiremock",
 ]
@@ -2215,6 +2220,7 @@ version = "0.13.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "futures-util",
  "http",

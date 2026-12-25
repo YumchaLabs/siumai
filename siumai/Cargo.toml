@@ -31,12 +31,17 @@ features = [
     "anthropic-compatible",
     "openai-realtime",
     "openai-responses-websocket",
+    "deepgram-streaming",
+    "elevenlabs-streaming",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 async-trait.workspace = true
+futures.workspace = true
+futures-timer = "3.0.4"
 serde.workspace = true
+serde_json.workspace = true
 siumai-core = { workspace = true, default-features = false }
 siumai-transport = { workspace = true, default-features = false, optional = true }
 siumai-runtime = { workspace = true, default-features = false, optional = true }
@@ -109,7 +114,9 @@ minimax = ["dep:siumai-providers-compat", "siumai-providers-compat/minimax", "tr
 # Native Cohere and audio providers
 cohere = ["dep:siumai-provider-cohere", "transport"]
 deepgram = ["dep:siumai-provider-audio", "siumai-provider-audio/deepgram", "transport"]
+deepgram-streaming = ["deepgram", "siumai-provider-audio/deepgram-streaming"]
 elevenlabs = ["dep:siumai-provider-audio", "siumai-provider-audio/elevenlabs", "transport"]
+elevenlabs-streaming = ["elevenlabs", "siumai-provider-audio/elevenlabs-streaming"]
 
 all-providers = [
     "openai",
