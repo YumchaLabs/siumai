@@ -291,7 +291,12 @@ async fn axum_messages_helpers_emit_safe_headers_bounded_json_and_named_sse() {
         http.headers()[header::CONTENT_TYPE],
         "text/event-stream; charset=utf-8"
     );
+    assert_eq!(
+        http.headers()[header::CACHE_CONTROL],
+        "no-store, no-cache, must-revalidate"
+    );
     assert_eq!(http.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(http.headers()["x-accel-buffering"], "no");
     let body = http.into_body().collect().await.unwrap().to_bytes();
     assert!(
         std::str::from_utf8(&body)
@@ -464,4 +469,128 @@ async fn axum_messages_helpers_use_explicit_projection_mode() {
     assert!(body.contains("Visible"));
     assert!(!body.contains("Unsigned thought"));
     assert!(body.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn axum_anthropic_sse_emits_error_frame_without_tcp_reset_and_streams_cross_protocol_ttft() {
+    use std::time::Duration;
+
+    use axum::{
+        body::to_bytes,
+        http::{StatusCode, header},
+    };
+    use http_body_util::BodyExt;
+    use siumai_server::{
+        GatewayHeaderPolicy, GatewayPolicy, MessagesProjectionMode,
+        into_anthropic_messages_sse_response, into_anthropic_messages_sse_response_with_policy,
+    };
+
+    // 1. Mid-stream projection error (e.g. Strict unsigned reasoning) emits Anthropic SSE error frame, not TCP reset.
+    let failing = source(vec![
+        observed_usage(),
+        LanguageStreamEvent::TextStart { id: "t0".into() },
+        LanguageStreamEvent::TextDelta {
+            id: "t0".into(),
+            delta: "Partial".into(),
+        },
+        LanguageStreamEvent::ReasoningStart { id: "r0".into() },
+    ]);
+    let http = into_anthropic_messages_sse_response(failing, "public-model");
+    assert_eq!(http.status(), StatusCode::OK);
+    assert_eq!(http.headers()["x-accel-buffering"], "no");
+    assert_eq!(http.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let bytes = to_bytes(http.into_body(), 16 * 1024)
+        .await
+        .expect("mid-stream Anthropic projection error must emit SSE error frame instead of resetting stream");
+    let body = std::str::from_utf8(&bytes).unwrap();
+    let frames: Vec<Value> = body
+        .split_inclusive("\n\n")
+        .map(|f| decode_frame(f.as_bytes()))
+        .collect();
+    assert_eq!(
+        frames.last().unwrap(),
+        &json!({
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": "response stream could not be encoded"
+            }
+        })
+    );
+
+    // 2. CrossProtocol immediate TTFT: message_start + content_block_start + delta arrive BEFORE upstream usage or terminal!
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<LanguageStreamEvent, Error>>(8);
+    let live_stream = established_stream(Cancellation::new(), |_| {
+        async_stream::stream! {
+            while let Some(item) = rx.recv().await {
+                yield item;
+            }
+        }
+    });
+    let policy = GatewayPolicy::default()
+        .with_header_policy(GatewayHeaderPolicy::default().with_projection_policy_header(true));
+    let http = into_anthropic_messages_sse_response_with_policy(
+        live_stream,
+        "public-model",
+        MessagesProjectionMode::CrossProtocol,
+        policy,
+    );
+    assert_eq!(http.status(), StatusCode::OK);
+    assert_eq!(http.headers()["x-accel-buffering"], "no");
+    assert_eq!(http.headers()["x-siumai-projection-policy"], "report");
+
+    tx.send(Ok(LanguageStreamEvent::TextStart { id: "t0".into() }))
+        .await
+        .unwrap();
+    tx.send(Ok(LanguageStreamEvent::TextDelta {
+        id: "t0".into(),
+        delta: "Immediate".into(),
+    }))
+    .await
+    .unwrap();
+
+    let mut body = http.into_body();
+    let mut early_events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while early_events.len() < 3 {
+            let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            early_events.push(decode_frame(&frame));
+        }
+    })
+    .await
+    .expect("CrossProtocol must flush message_start and text delta immediately without waiting for terminal usage");
+
+    assert_eq!(early_events[0]["type"], "message_start");
+    assert_eq!(early_events[0]["message"]["model"], "public-model");
+    assert_eq!(early_events[1]["type"], "content_block_start");
+    assert_eq!(early_events[2]["type"], "content_block_delta");
+    assert_eq!(early_events[2]["delta"]["text"], "Immediate");
+
+    // Now finish the stream and verify final message_delta usage + message_stop.
+    tx.send(Ok(LanguageStreamEvent::TextEnd { id: "t0".into() }))
+        .await
+        .unwrap();
+    tx.send(Ok(complete(response(
+        vec![ContentPart::text("Immediate")],
+        LanguageCompletionReason::Stop,
+    ))))
+    .await
+    .unwrap();
+    drop(tx);
+
+    let rest_bytes = body.collect().await.unwrap().to_bytes();
+    let rest_events: Vec<Value> = std::str::from_utf8(&rest_bytes)
+        .unwrap()
+        .split_inclusive("\n\n")
+        .map(|f| decode_frame(f.as_bytes()))
+        .collect();
+    let delta = rest_events
+        .iter()
+        .find(|e| e["type"] == "message_delta")
+        .expect("message_delta");
+    assert_eq!(delta["delta"]["stop_reason"], "end_turn");
+    assert_eq!(delta["usage"]["input_tokens"], 7);
+    assert_eq!(delta["usage"]["output_tokens"], 3);
+    assert_eq!(rest_events.last().unwrap()["type"], "message_stop");
 }

@@ -14,7 +14,9 @@ use crate::{
 use super::response::apply_gateway_headers;
 
 pub(crate) fn data_sse_response(body: Body) -> Response {
-    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
+
+    const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 
     let mut response = Response::new(body);
     let headers = response.headers_mut();
@@ -23,34 +25,101 @@ pub(crate) fn data_sse_response(body: Body) -> Response {
         HeaderValue::from_static("text/event-stream; charset=utf-8"),
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(X_ACCEL_BUFFERING, HeaderValue::from_static("no"));
     response
 }
 
-#[cfg(any(feature = "gemini-sse", feature = "openai-responses-sse"))]
-pub(crate) fn protocol_sse_response(
-    mut frames: impl Stream<Item = Result<axum::body::Bytes, siumai_core::Error>>
-    + Send
-    + Unpin
-    + 'static,
-    error_frame: fn(u64, siumai_core::ErrorKind) -> axum::body::Bytes,
-) -> Response {
+pub(crate) fn wrap_sse_keep_alive<S>(
+    downstream: S,
+    keep_alive_interval: Option<std::time::Duration>,
+) -> Body
+where
+    S: Stream<Item = Result<Bytes, Infallible>> + Send + 'static,
+{
+    match keep_alive_interval.filter(|interval| !interval.is_zero()) {
+        Some(interval) => Body::from_stream(async_stream::stream! {
+            futures::pin_mut!(downstream);
+            loop {
+                tokio::select! {
+                    biased;
+                    item = downstream.next() => match item {
+                        Some(frame) => yield frame,
+                        None => break,
+                    },
+                    _ = tokio::time::sleep(interval) => {
+                        yield Ok(Bytes::from_static(b": keep-alive\n\n"));
+                    }
+                }
+            }
+        }),
+        None => Body::from_stream(downstream),
+    }
+}
+
+#[cfg(any(
+    feature = "anthropic-sse",
+    feature = "gemini-sse",
+    feature = "openai-responses-sse",
+    feature = "openai-sse"
+))]
+pub(crate) fn protocol_sse_response_with_policy<F>(
+    mut frames: impl Stream<Item = Result<Bytes, siumai_core::Error>> + Send + Unpin + 'static,
+    policy: &GatewayPolicy,
+    error_frames: F,
+) -> Response
+where
+    F: FnOnce(u64, siumai_core::ErrorKind, usize) -> Vec<Bytes> + Send + 'static,
+{
+    let limit = policy.limits().sse_event_bytes();
+    let idle_timeout = policy.stream().idle_timeout();
     let downstream = async_stream::stream! {
         let mut sequence = 0;
-        while let Some(item) = frames.next().await {
+        let mut error_frames = Some(error_frames);
+        loop {
+            let next = match idle_timeout {
+                Some(timeout) => match tokio::time::timeout(timeout, frames.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        if let Some(build) = error_frames.take() {
+                            for frame in build(sequence, siumai_core::ErrorKind::Timeout, limit) {
+                                yield Ok::<_, Infallible>(frame);
+                            }
+                        }
+                        break;
+                    }
+                },
+                None => frames.next().await,
+            };
+            let Some(item) = next else {
+                break;
+            };
             match item {
-                Ok(frame) => {
+                Ok(frame) if frame.len() <= limit => {
                     yield Ok::<_, Infallible>(frame);
                     sequence += 1;
                 }
+                Ok(_) => {
+                    if let Some(build) = error_frames.take() {
+                        for frame in build(sequence, siumai_core::ErrorKind::ResponseLimit, limit) {
+                            yield Ok::<_, Infallible>(frame);
+                        }
+                    }
+                    break;
+                }
                 Err(error) => {
-                    yield Ok(error_frame(sequence, error.kind()));
+                    if let Some(build) = error_frames.take() {
+                        for frame in build(sequence, error.kind(), limit) {
+                            yield Ok::<_, Infallible>(frame);
+                        }
+                    }
                     break;
                 }
             }
         }
     };
-    let mut response = data_sse_response(Body::from_stream(downstream));
-    apply_gateway_headers(&mut response, None, &GatewayPolicy::default());
+    let body = wrap_sse_keep_alive(downstream, policy.stream().keep_alive_interval());
+    let mut response = data_sse_response(body);
+    apply_gateway_headers(&mut response, None, policy);
     response
 }
 
@@ -174,24 +243,7 @@ where
         }
     };
 
-    let body = match policy.stream().keep_alive_interval() {
-        Some(interval) => Body::from_stream(async_stream::stream! {
-            futures::pin_mut!(downstream);
-            loop {
-                tokio::select! {
-                    biased;
-                    item = downstream.next() => match item {
-                        Some(frame) => yield frame,
-                        None => break,
-                    },
-                    _ = tokio::time::sleep(interval) => {
-                        yield Ok(Bytes::from_static(b": keep-alive\n\n"));
-                    }
-                }
-            }
-        }),
-        None => Body::from_stream(downstream),
-    };
+    let body = wrap_sse_keep_alive(downstream, policy.stream().keep_alive_interval());
     let mut response = data_sse_response(body);
     apply_gateway_headers(&mut response, trust.as_ref(), &policy);
     response

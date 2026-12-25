@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::Stream;
 use serde_json::{Map, Value};
 use siumai_core::{
-    ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, ErrorKind, LanguageStreamEvent, MediaData,
-    MediaPart, ToolCall, ToolOutcome, ToolResult,
+    Citation, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, ErrorKind, ExecutionOwner,
+    LanguageStreamEvent, MediaPart, ToolCall, ToolResult,
 };
 use siumai_runtime::{RunEvent, RunStatus, RunStopReason, RunStream, StepRecord};
 
@@ -19,8 +19,10 @@ use crate::json::json_size;
 
 use super::resume::{ResumedUiPart, UiStreamResumeState, UiStreamStateHandle};
 use super::{
-    TOOL_EXECUTION_FAILED_TEXT, UiMessageChunk, UiStreamOptions, citation_chunk, refusal_chunks,
-    stream_error_chunk, text_chunks, tool_input_chunk, tool_input_start_chunk, tool_result_chunk,
+    TOOL_EXECUTION_FAILED_TEXT, UiMessageChunk, UiMessageMetadataEvent, UiResumeReplayMode,
+    UiStreamOptions, citation_annotation_value, citation_chunk, encode_bounded_media_url,
+    finish_step_chunk, format_stream_error, refusal_chunks, stream_error_chunk, text_chunks,
+    text_chunks_with_citations, tool_input_chunk, tool_input_start_chunk, tool_result_chunk,
     ui_finish_reason,
 };
 
@@ -68,13 +70,21 @@ pub fn project_run_stream_to_ui_chunks_with_state<'a, T: Send + 'a>(
     let message_id = options
         .message_id
         .or_else(|| resume.as_ref().and_then(|state| state.message_id.clone()));
-    let message_metadata = options.message_metadata;
+    let projection = options.projection;
+    let start_metadata = projection
+        .message_metadata
+        .as_ref()
+        .and_then(|hook| hook(UiMessageMetadataEvent::Start))
+        .or(options.message_metadata);
     let limits = options.limits;
-    let initial_resume = resume.or_else(|| {
-        stream.borrow_mut().resumed_step_progress().map(|progress| {
-            UiStreamResumeState::from_runtime_progress(message_id.clone(), progress)
-        })
-    });
+    let initial_resume = match projection.resume_replay_mode {
+        UiResumeReplayMode::Delta => resume.or_else(|| {
+            stream.borrow_mut().resumed_step_progress().map(|progress| {
+                UiStreamResumeState::from_runtime_progress(message_id.clone(), progress)
+            })
+        }),
+        UiResumeReplayMode::Full => None,
+    };
     let initial_snapshot = initial_resume
         .clone()
         .unwrap_or_else(|| UiStreamResumeState {
@@ -86,38 +96,41 @@ pub fn project_run_stream_to_ui_chunks_with_state<'a, T: Send + 'a>(
 
     let output = Box::pin(async_stream::stream! {
         let text_mode = stream.borrow_mut().is_text_output();
+        let send_reasoning = projection.send_reasoning;
+        let send_sources = projection.send_sources;
         let mut step_open = false;
         let mut step = match initial_resume {
-            Some(state) => match UiStep::from_resume(state, limits, text_mode) {
+            Some(state) => match UiStep::from_resume(state, limits, text_mode, send_reasoning, send_sources) {
                 Ok(resumed) => resumed,
                 Err(InvalidStep) => {
                     yield UiMessageChunk::Start {
                         message_id,
-                        message_metadata,
+                        message_metadata: start_metadata,
                     };
                     yield stream_error_chunk();
                     return;
                 }
             },
-            None => UiStep::new(0, limits, text_mode),
+            None => UiStep::new(0, limits, text_mode, send_reasoning, send_sources),
         };
         let mut finish_reason = None;
+        let mut last_step_record: Option<Box<StepRecord>> = None;
         state_handle.update(step.snapshot_state(message_id.clone(), step_open));
         yield UiMessageChunk::Start {
             message_id: message_id.clone(),
-            message_metadata,
+            message_metadata: start_metadata,
         };
         while let Some(event) = stream.borrow_mut().next_event().await {
             let chunks = match event {
                 Ok(RunEvent::StepStarted { index, .. }) => {
                     step_open = true;
-                    step = UiStep::new(index, limits, text_mode);
+                    step = UiStep::new(index, limits, text_mode, send_reasoning, send_sources);
                     state_handle.update(step.snapshot_state(message_id.clone(), step_open));
                     yield UiMessageChunk::StartStep;
                     continue;
                 }
                 Ok(RunEvent::StepReset { step: index, .. }) => {
-                    step = UiStep::new(index, limits, text_mode);
+                    step = UiStep::new(index, limits, text_mode, send_reasoning, send_sources);
                     state_handle.update(step.snapshot_state(message_id.clone(), step_open));
                     yield UiMessageChunk::ResetStep;
                     continue;
@@ -140,12 +153,26 @@ pub fn project_run_stream_to_ui_chunks_with_state<'a, T: Send + 'a>(
                         }
                         step_open = false;
                         state_handle.update(step.snapshot_state(message_id.clone(), step_open));
-                        yield UiMessageChunk::FinishStep;
+                        yield finish_step_chunk();
                     }
-                    yield UiMessageChunk::Finish {
+                    let finish_metadata = projection
+                        .message_metadata
+                        .as_ref()
+                        .and_then(|hook| {
+                            hook(UiMessageMetadataEvent::Finish {
+                                finish_reason: reason,
+                                last_step: last_step_record.as_deref(),
+                            })
+                        });
+                    let finish_chunk = UiMessageChunk::Finish {
                         finish_reason: reason.map(str::to_owned),
-                        message_metadata: None,
+                        message_metadata: finish_metadata,
                     };
+                    if json_size(&finish_chunk, limits.sse_event_bytes() - b"data: \n\n".len()).is_err() {
+                        yield stream_error_chunk();
+                        return;
+                    }
+                    yield finish_chunk;
                     return;
                 }
                 Ok(RunEvent::Model { event, .. }) => step.model_chunks(event),
@@ -169,17 +196,34 @@ pub fn project_run_stream_to_ui_chunks_with_state<'a, T: Send + 'a>(
                 Ok(RunEvent::StepFinished { record }) => {
                     finish_reason = Some(ui_finish_reason(record.response().termination()));
                     step_open = false;
-                    step.finish(&record).map(|mut chunks| {
-                        chunks.push(UiMessageChunk::FinishStep);
-                        chunks
-                    })
+                    let step_metadata = projection
+                        .message_metadata
+                        .as_ref()
+                        .and_then(|hook| hook(UiMessageMetadataEvent::StepFinished { record: &record }));
+                    let result = step.finish(&record).and_then(|mut chunks| {
+                        if let Some(metadata) = step_metadata {
+                            let metadata_chunk = UiMessageChunk::MessageMetadata {
+                                message_metadata: metadata,
+                            };
+                            step.measure(&metadata_chunk)?;
+                            chunks.push(metadata_chunk);
+                        }
+                        chunks.push(finish_step_chunk());
+                        Ok(chunks)
+                    });
+                    last_step_record = Some(record);
+                    result
                 }
                 Ok(_) => continue,
                 Err(error) => {
                     yield if error.kind() == ErrorKind::Cancelled {
                         UiMessageChunk::Abort { reason: None }
                     } else {
-                        stream_error_chunk()
+                        format_stream_error(
+                            &error,
+                            projection.on_error.as_ref(),
+                            limits.sse_event_bytes(),
+                        )
                     };
                     return;
                 }
@@ -217,6 +261,8 @@ struct UiStep {
     text_id: Option<String>,
     text_without_model_part: bool,
     text_mode: bool,
+    send_reasoning: bool,
+    send_sources: bool,
     validated: bool,
     resumed_text_bytes: usize,
     emitted_text_bytes: usize,
@@ -235,6 +281,7 @@ struct StepTool {
     result_published: bool,
     local: bool,
     input_bytes: usize,
+    streamed_input: String,
     approval_id: Option<String>,
     call_name: Option<String>,
     result: Option<BufferedResult>,
@@ -257,11 +304,19 @@ enum ResultSource {
 pub(super) struct InvalidStep;
 
 impl UiStep {
-    fn new(index: u32, limits: GatewayLimits, text_mode: bool) -> Self {
+    fn new(
+        index: u32,
+        limits: GatewayLimits,
+        text_mode: bool,
+        send_reasoning: bool,
+        send_sources: bool,
+    ) -> Self {
         Self {
             index,
             limits,
             text_mode,
+            send_reasoning,
+            send_sources,
             ..Self::default()
         }
     }
@@ -270,8 +325,16 @@ impl UiStep {
         state: UiStreamResumeState,
         limits: GatewayLimits,
         text_mode: bool,
+        send_reasoning: bool,
+        send_sources: bool,
     ) -> Result<Self, InvalidStep> {
-        let mut step = Self::new(state.step_index, limits, text_mode);
+        let mut step = Self::new(
+            state.step_index,
+            limits,
+            text_mode,
+            send_reasoning,
+            send_sources,
+        );
         step.resumed_text_bytes = state.emitted_text_bytes;
         step.emitted_text_bytes = state.emitted_text_bytes;
         step.resumed_truncated = state.truncated;
@@ -295,7 +358,11 @@ impl UiStep {
                     source_id,
                     url,
                     title,
-                } => source_id.len() + url.len() + title.as_ref().map_or(0, String::len),
+                } => {
+                    source_id.len()
+                        + url.as_ref().map_or(0, String::len)
+                        + title.as_ref().map_or(0, String::len)
+                }
             };
             step.observe(observed, bytes)?;
         }
@@ -384,11 +451,24 @@ impl UiStep {
                 }
                 self.end_text(id, false)?
             }
-            LanguageStreamEvent::ReasoningStart { id } => self.start_text(id, true)?,
+            LanguageStreamEvent::ReasoningStart { id } => {
+                if !self.send_reasoning {
+                    return Ok(Vec::new());
+                }
+                self.start_text(id, true)?
+            }
             LanguageStreamEvent::ReasoningDelta { id, delta } => {
+                if !self.send_reasoning {
+                    return Ok(Vec::new());
+                }
                 self.text_delta(id, delta, true)?
             }
-            LanguageStreamEvent::ReasoningEnd { id } => self.end_text(id, true)?,
+            LanguageStreamEvent::ReasoningEnd { id } => {
+                if !self.send_reasoning {
+                    return Ok(Vec::new());
+                }
+                self.end_text(id, true)?
+            }
             LanguageStreamEvent::Refusal { reason } => {
                 let id = format!("step-{}-refusal-{}", self.index, self.observed.len());
                 let bytes = self.measure(&reason)?;
@@ -396,28 +476,21 @@ impl UiStep {
                 return Ok(refusal_chunks(id, reason).into());
             }
             LanguageStreamEvent::Citation(citation) => {
-                let Some(chunk) = citation_chunk(&citation, self.limits.sse_event_bytes())
-                    .map_err(|_| InvalidStep)?
-                else {
+                if !self.send_sources {
                     return Ok(Vec::new());
-                };
-                let bytes = self.measure(&chunk)?;
-                if let UiMessageChunk::SourceUrl {
-                    source_id,
-                    url,
-                    title,
-                    ..
-                } = &chunk
-                {
-                    self.observe(
-                        ObservedPart::Citation {
-                            source_id: source_id.clone(),
-                            url: url.clone(),
-                            title: title.clone(),
-                        },
-                        bytes,
-                    )?;
                 }
+                let chunk = citation_chunk(&citation, self.limits.sse_event_bytes())
+                    .map_err(|_| InvalidStep)?;
+                let bytes = self.measure(&chunk)?;
+                self.observe(
+                    ObservedPart::Citation {
+                        source_id: citation.source_id.clone(),
+                        url: citation.url.clone(),
+                        title: citation.title.clone(),
+                    },
+                    bytes,
+                )?;
+                self.attach_citation_to_open_text(&citation)?;
                 chunk
             }
             LanguageStreamEvent::ToolInputStart { id, name, owner } => {
@@ -429,6 +502,8 @@ impl UiStep {
                     return Ok(Vec::new());
                 }
                 tool.started = true;
+                tool.local = matches!(owner, ExecutionOwner::Local);
+                tool.call_name.get_or_insert_with(|| name.clone());
                 tool_input_start_chunk(id, name, &owner)
             }
             LanguageStreamEvent::ToolInputDelta { id, delta } => {
@@ -444,6 +519,9 @@ impl UiStep {
                     &mut self.tool_input_bytes,
                     tool.input_bytes.saturating_add(delta.len()),
                 )?;
+                if !tool.local {
+                    tool.streamed_input.push_str(&delta);
+                }
                 let chunk = UiMessageChunk::ToolInputDelta {
                     tool_call_id: id,
                     input_text_delta: delta,
@@ -500,8 +578,12 @@ impl UiStep {
             return Err(InvalidStep);
         }
         let name = result.name.clone();
-        preflight_tool_result(result, self.limits.sse_event_bytes())?;
-        let chunk = tool_result_chunk(result);
+        let provider_executed = match source {
+            ResultSource::Local => None,
+            ResultSource::Model | ResultSource::Response => Some(true),
+        };
+        let chunk = tool_result_chunk(result, provider_executed, self.limits.sse_event_bytes())
+            .map_err(|_| InvalidStep)?;
         let bytes = json_size(&chunk, self.limits.sse_event_bytes() - b"data: \n\n".len())
             .map_err(|_| InvalidStep)?;
         let previous = tool.result.as_ref().map_or(0, |pending| pending.bytes);
@@ -597,6 +679,7 @@ impl UiStep {
         if !tool.published || tool.result_published {
             return Ok(Vec::new());
         }
+        let provider_executed = (!tool.local).then_some(true);
         if let Some(result) = tool.result.take() {
             self.tool_result_bytes -= result.bytes;
         }
@@ -604,7 +687,7 @@ impl UiStep {
         Ok(vec![UiMessageChunk::ToolOutputError {
             tool_call_id: call_id,
             error_text: TOOL_EXECUTION_FAILED_TEXT.to_owned(),
-            provider_executed: None,
+            provider_executed,
             provider_metadata: None,
             tool_metadata: None,
             dynamic: None,
@@ -652,6 +735,13 @@ impl UiStep {
 
     fn finish(&mut self, record: &StepRecord) -> Result<Vec<UiMessageChunk>, InvalidStep> {
         let content = record.response().content();
+        // Reserve all local tool calls first so response-only ToolResult parts for
+        // unexecuted local calls are never mistaken for provider-executed tools.
+        for part in content {
+            if let ContentPart::ToolCall(call) = part {
+                self.reserve_call(call)?;
+            }
+        }
         // Local outcomes are authoritative for calls executed by the runtime.
         for result in record.tool_results() {
             self.record_result(result, ResultSource::Local)?;
@@ -659,6 +749,23 @@ impl UiStep {
         for part in content {
             if let ContentPart::ToolResult(result) = part {
                 self.record_result(result, ResultSource::Response)?;
+            }
+        }
+        if self.send_sources && self.open_text_index().is_some() {
+            let mut matched_citations = vec![false; self.observed.len()];
+            for part in content {
+                if let ContentPart::Citation(citation) = part {
+                    if let Some((_, seen)) = self
+                        .observed
+                        .iter()
+                        .zip(&mut matched_citations)
+                        .find(|(obs, seen)| !**seen && obs.matches(part))
+                    {
+                        *seen = true;
+                        continue;
+                    }
+                    self.attach_citation_to_open_text(citation)?;
+                }
             }
         }
         let mut chunks = self.close_text();
@@ -687,6 +794,50 @@ impl UiStep {
             if let ContentPart::ToolCall(call) = part {
                 self.publish_call(call.clone(), &mut chunks)?;
                 self.publish_result(call.id(), &mut chunks)?;
+                continue;
+            }
+            if let ContentPart::ToolResult(result) = part {
+                let publish_provider = self
+                    .tools
+                    .get(&result.call_id)
+                    .is_some_and(|tool| !tool.local && !tool.result_published);
+                if publish_provider {
+                    let tool = self.tools.get_mut(&result.call_id).ok_or(InvalidStep)?;
+                    if !tool.published {
+                        let input = if tool.streamed_input.is_empty() {
+                            Value::Null
+                        } else {
+                            serde_json::from_str(&tool.streamed_input).unwrap_or(Value::Null)
+                        };
+                        let tool_name = tool
+                            .call_name
+                            .get_or_insert_with(|| result.name.clone())
+                            .clone();
+                        let input_chunk = UiMessageChunk::ToolInputAvailable {
+                            tool_call_id: result.call_id.clone(),
+                            tool_name,
+                            input,
+                            provider_executed: Some(true),
+                            provider_metadata: None,
+                            tool_metadata: None,
+                            dynamic: None,
+                            title: None,
+                        };
+                        let input_bytes = json_size(
+                            &input_chunk,
+                            self.limits.sse_event_bytes() - b"data: \n\n".len(),
+                        )
+                        .map_err(|_| InvalidStep)?;
+                        charge_bytes(
+                            &mut self.display_bytes,
+                            input_bytes,
+                            self.limits.json_response_bytes(),
+                        )?;
+                        tool.published = true;
+                        chunks.push(input_chunk);
+                    }
+                    self.publish_result(&result.call_id, &mut chunks)?;
+                }
                 continue;
             }
             if let ContentPart::Text { text } = part {
@@ -722,6 +873,44 @@ impl UiStep {
                 if missing.is_empty() {
                     continue;
                 }
+                let part_id = format!("step-{}-part-{index}", record.index());
+                let part_citations = if self.send_sources {
+                    let mut annotations = Vec::new();
+                    for next_part in &content[index + 1..] {
+                        match next_part {
+                            ContentPart::Citation(citation) => {
+                                if self.observed.iter().any(|seen| seen.matches(next_part)) {
+                                    continue;
+                                }
+                                let value = citation_annotation_value(citation);
+                                let mut candidate = annotations.clone();
+                                candidate.push(value.clone());
+                                let candidate_end = UiMessageChunk::TextEnd {
+                                    id: part_id.clone(),
+                                    citations: Some(candidate),
+                                    provider_metadata: None,
+                                };
+                                self.measure(&candidate_end)?;
+                                annotations.push(value);
+                            }
+                            ContentPart::Text { .. }
+                            | ContentPart::ToolCall(_)
+                            | ContentPart::Refusal { .. } => break,
+                            _ => {}
+                        }
+                    }
+                    (!annotations.is_empty()).then_some(annotations)
+                } else {
+                    None
+                };
+                if let Some(citations) = &part_citations {
+                    let citation_bytes = self.measure(citations)?;
+                    charge_bytes(
+                        &mut self.display_bytes,
+                        citation_bytes,
+                        self.limits.json_response_bytes(),
+                    )?;
+                }
                 let bytes = self.measure(missing)?;
                 charge_bytes(
                     &mut self.display_bytes,
@@ -730,10 +919,11 @@ impl UiStep {
                 )?;
                 charge_bytes(&mut display_parts, 1, MAX_STEP_DISPLAY_PARTS)?;
                 self.emitted_text_bytes = self.emitted_text_bytes.saturating_add(missing.len());
-                chunks.extend(text_chunks(
-                    format!("step-{}-part-{index}", record.index()),
+                chunks.extend(text_chunks_with_citations(
+                    part_id,
                     missing.to_owned(),
                     false,
+                    part_citations,
                 ));
                 continue;
             }
@@ -756,6 +946,9 @@ impl UiStep {
             let id = || format!("step-{}-part-{index}", record.index());
             let added: Vec<_> = match part {
                 ContentPart::Reasoning { text } => {
+                    if !self.send_reasoning {
+                        continue;
+                    }
                     let bytes = self.measure(text)?;
                     charge_bytes(
                         &mut self.display_bytes,
@@ -774,11 +967,11 @@ impl UiStep {
                     refusal_chunks(id(), reason.clone()).into()
                 }
                 ContentPart::Citation(citation) => {
-                    let Some(chunk) = citation_chunk(citation, self.limits.sse_event_bytes())
-                        .map_err(|_| InvalidStep)?
-                    else {
+                    if !self.send_sources {
                         continue;
-                    };
+                    }
+                    let chunk = citation_chunk(citation, self.limits.sse_event_bytes())
+                        .map_err(|_| InvalidStep)?;
                     let bytes = self.measure(&chunk)?;
                     charge_bytes(
                         &mut self.display_bytes,
@@ -861,6 +1054,7 @@ impl UiStep {
                 reasoning,
                 text: String::new(),
                 ended: false,
+                citations: Vec::new(),
             },
             bytes,
         )?;
@@ -919,12 +1113,61 @@ impl UiStep {
         })
     }
 
+    fn open_text_index(&self) -> Option<usize> {
+        self.observed.iter().rposition(|part| {
+            matches!(
+                part,
+                ObservedPart::Text {
+                    reasoning: false,
+                    ended: false,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn attach_citation_to_open_text(&mut self, citation: &Citation) -> Result<(), InvalidStep> {
+        let Some(index) = self.open_text_index() else {
+            return Ok(());
+        };
+        let value = citation_annotation_value(citation);
+        let value_bytes = self.measure(&value)?;
+        let candidate_end = match &self.observed[index] {
+            ObservedPart::Text { id, citations, .. } => {
+                let mut next = citations.clone();
+                next.push(value.clone());
+                UiMessageChunk::TextEnd {
+                    id: id.clone(),
+                    citations: Some(next),
+                    provider_metadata: None,
+                }
+            }
+            _ => return Ok(()),
+        };
+        self.measure(&candidate_end)?;
+        charge_bytes(
+            &mut self.display_bytes,
+            value_bytes,
+            self.limits.json_response_bytes(),
+        )?;
+        if let ObservedPart::Text { citations, .. } = &mut self.observed[index] {
+            citations.push(value);
+        }
+        Ok(())
+    }
+
     fn end_text(&mut self, id: String, reasoning: bool) -> Result<UiMessageChunk, InvalidStep> {
         let index = self.active_text(&id, reasoning).ok_or(InvalidStep)?;
-        if let ObservedPart::Text { ended, .. } = &mut self.observed[index] {
+        let citations = if let ObservedPart::Text {
+            ended, citations, ..
+        } = &mut self.observed[index]
+        {
             *ended = true;
-        }
-        Ok(text_end(id, reasoning))
+            (!citations.is_empty()).then(|| std::mem::take(citations))
+        } else {
+            None
+        };
+        Ok(text_end(id, reasoning, citations))
     }
 
     fn close_text(&mut self) -> Vec<UiMessageChunk> {
@@ -935,10 +1178,12 @@ impl UiStep {
                     id,
                     reasoning,
                     ended,
+                    citations,
                     ..
                 } if !*ended => {
                     *ended = true;
-                    Some(text_end(id.clone(), *reasoning))
+                    let citations = (!citations.is_empty()).then(|| std::mem::take(citations));
+                    Some(text_end(id.clone(), *reasoning, citations))
                 }
                 _ => None,
             })
@@ -952,11 +1197,12 @@ pub(super) enum ObservedPart {
         reasoning: bool,
         text: String,
         ended: bool,
+        citations: Vec<Value>,
     },
     Refusal(Option<String>),
     Citation {
         source_id: String,
-        url: String,
+        url: Option<String>,
         title: Option<String>,
     },
 }
@@ -989,9 +1235,7 @@ impl ObservedPart {
                 },
                 ContentPart::Citation(citation),
             ) => {
-                *source_id == citation.source_id
-                    && Some(url) == citation.url.as_ref()
-                    && *title == citation.title
+                *source_id == citation.source_id && *url == citation.url && *title == citation.title
             }
             _ => false,
         }
@@ -1031,113 +1275,20 @@ fn charge_bytes(total: &mut usize, bytes: usize, limit: usize) -> Result<(), Inv
     Ok(())
 }
 
-fn preflight_tool_result(result: &ToolResult, limit: usize) -> Result<(), InvalidStep> {
-    if let ToolOutcome::Success { value } = &result.outcome {
-        const OUTPUT_FRAME_JSON_OVERHEAD: usize =
-            br#"{"type":"tool-output-available","toolCallId":,"output":}"#.len();
-        let id_bytes = json_size(&result.call_id, limit).map_err(|_| InvalidStep)?;
-        let value_bytes = json_size(value, limit).map_err(|_| InvalidStep)?;
-        OUTPUT_FRAME_JSON_OVERHEAD
-            .checked_add(id_bytes)
-            .and_then(|bytes| bytes.checked_add(value_bytes))
-            .and_then(|bytes| bytes.checked_add(b"data: \n\n".len()))
-            .filter(|bytes| *bytes <= limit)
-            .ok_or(InvalidStep)?;
-    }
-    Ok(())
-}
-
 pub(super) fn file_chunk(media: &MediaPart, limit: usize) -> Result<UiMessageChunk, InvalidStep> {
-    use std::fmt::Write as _;
-
-    if !super::messages::is_valid_media_type(&media.media_type) {
-        return Err(InvalidStep);
-    }
     const FILE_JSON_OVERHEAD: usize = br#"{"type":"file","url":,"mediaType":}"#.len();
-    let media_type_bytes = json_size(&media.media_type, limit).map_err(|_| InvalidStep)?;
-    let url = match &media.data {
-        MediaData::Url(url) if is_public_file_url(url) => {
-            let url_bytes = json_size(url, limit).map_err(|_| InvalidStep)?;
-            check_file_chunk_size(FILE_JSON_OVERHEAD, url_bytes, media_type_bytes, limit)?;
-            url.clone()
-        }
-        MediaData::Url(_) => return Err(InvalidStep),
-        MediaData::Bytes(bytes) => {
-            const DATA_URL_PREFIX: &str = "data:";
-            const DATA_URL_SUFFIX: &str = ";base64,";
-            let base64_len = base64::encoded_len(bytes.len(), true).ok_or(InvalidStep)?;
-            let escaping_bytes = media
-                .media_type
-                .bytes()
-                .filter(|byte| matches!(byte, b'"' | b'\\'))
-                .count();
-            let url_len = DATA_URL_PREFIX
-                .len()
-                .checked_add(media.media_type.len())
-                .and_then(|len| len.checked_add(DATA_URL_SUFFIX.len()))
-                .and_then(|len| len.checked_add(base64_len))
-                .ok_or(InvalidStep)?;
-            let url_json_bytes = url_len
-                .checked_add(2)
-                .and_then(|len| len.checked_add(escaping_bytes))
-                .ok_or(InvalidStep)?;
-            check_file_chunk_size(FILE_JSON_OVERHEAD, url_json_bytes, media_type_bytes, limit)?;
-            let mut url = String::with_capacity(url_len);
-            write!(
-                url,
-                "data:{};base64,{}",
-                media.media_type,
-                base64::display::Base64Display::new(
-                    bytes,
-                    &base64::engine::general_purpose::STANDARD
-                )
-            )
-            .map_err(|_| InvalidStep)?;
-            url
-        }
-        _ => return Err(InvalidStep),
-    };
+    let budget = limit.checked_sub(b"data: \n\n".len()).ok_or(InvalidStep)?;
+    let (url, _) = encode_bounded_media_url(media, FILE_JSON_OVERHEAD, budget, limit)
+        .map_err(|_| InvalidStep)?;
     Ok(UiMessageChunk::File {
         url,
         media_type: media.media_type.clone(),
+        filename: media.name.clone(),
         provider_metadata: None,
     })
 }
 
-fn is_public_file_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-    if rest.is_empty()
-        || url
-            .chars()
-            .any(|character| character.is_control() || character.is_whitespace())
-    {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty() && !authority.contains('@') && !rest.contains('?') && !rest.contains('#')
-}
-
-fn check_file_chunk_size(
-    json_overhead: usize,
-    url_json_bytes: usize,
-    media_type_json_bytes: usize,
-    limit: usize,
-) -> Result<(), InvalidStep> {
-    json_overhead
-        .checked_add(url_json_bytes)
-        .and_then(|bytes| bytes.checked_add(media_type_json_bytes))
-        .and_then(|bytes| bytes.checked_add(b"data: \n\n".len()))
-        .filter(|bytes| *bytes <= limit)
-        .map(|_| ())
-        .ok_or(InvalidStep)
-}
-
-fn text_end(id: String, reasoning: bool) -> UiMessageChunk {
+fn text_end(id: String, reasoning: bool, citations: Option<Vec<Value>>) -> UiMessageChunk {
     if reasoning {
         UiMessageChunk::ReasoningEnd {
             id,
@@ -1147,7 +1298,7 @@ fn text_end(id: String, reasoning: bool) -> UiMessageChunk {
         UiMessageChunk::TextEnd {
             id,
             provider_metadata: None,
-            citations: None,
+            citations,
         }
     }
 }
@@ -1186,13 +1337,13 @@ fn approval_request(tool_call_id: String, approval_id: String) -> UiMessageChunk
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use siumai_core::{ExecutionOwner, ProviderId};
+    use siumai_core::{ExecutionOwner, ProviderId, ToolOutcome};
 
     use super::*;
 
     #[test]
     fn run_pairs_early_and_terminal_only_results_after_input_publication() {
-        let mut step = UiStep::new(0, GatewayLimits::default(), true);
+        let mut step = UiStep::new(0, GatewayLimits::default(), true, true, true);
         let result = |id: &str, value: &str| ToolResult {
             call_id: id.into(),
             name: "lookup".into(),
@@ -1236,9 +1387,9 @@ mod tests {
             serde_json::to_value(chunks).unwrap(),
             json!([
                 {"type":"tool-input-start", "toolCallId":"early", "toolName":"lookup", "providerExecuted":true},
-                {"type":"tool-output-available", "toolCallId":"early", "output":"early-result"},
+                {"type":"tool-output-available", "toolCallId":"early", "output":"early-result", "providerExecuted":true},
                 {"type":"tool-input-start", "toolCallId":"terminal", "toolName":"lookup", "providerExecuted":true},
-                {"type":"tool-output-available", "toolCallId":"terminal", "output":"terminal-result"},
+                {"type":"tool-output-available", "toolCallId":"terminal", "output":"terminal-result", "providerExecuted":true},
             ])
         );
     }

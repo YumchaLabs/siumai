@@ -18,7 +18,7 @@ use siumai_protocol_gemini::generate_content::{
 };
 
 use crate::protocol::{
-    WireBudget, bounded_frame, bounded_json, check_request_body, unstreamed_text,
+    WireBudget, bounded_frame_with_limit, bounded_json, check_request_body, unstreamed_text,
 };
 use crate::{DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_SSE_EVENT_LIMIT_BYTES};
 
@@ -55,21 +55,22 @@ pub fn encode_language_stream_as_gemini_sse(
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
     let model = model.into();
     let encoder = GenerateContentSseEncoder::new(&model);
-    encode_frames(stream, encoder, model)
+    encode_frames(stream, encoder, model, DEFAULT_SSE_EVENT_LIMIT_BYTES)
 }
 
 fn encode_frames(
     mut stream: LanguageStream,
     encoder: Result<GenerateContentSseEncoder, Error>,
     model: String,
+    frame_limit: usize,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
     Box::pin(async_stream::try_stream! {
         let mut encoder = encoder?;
-        let mut budget = GeminiFrameBudget::new(&model)?;
+        let mut budget = GeminiFrameBudget::new(&model, frame_limit)?;
         while let Some(event) = stream.next().await {
             budget.check(&event)?;
             for frame in encoder.encode(&event)? {
-                yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+                yield bounded_frame_with_limit(frame, frame_limit, FRAME_LIMIT_MESSAGE)?;
             }
             if encoder.terminal_seen() {
                 break;
@@ -119,8 +120,8 @@ struct GeminiFrameBudget {
 }
 
 impl GeminiFrameBudget {
-    fn new(model: &str) -> Result<Self, Error> {
-        let mut frame = WireBudget::new(DEFAULT_SSE_EVENT_LIMIT_BYTES, FRAME_LIMIT_MESSAGE);
+    fn new(model: &str, frame_limit: usize) -> Result<Self, Error> {
+        let mut frame = WireBudget::new(frame_limit, FRAME_LIMIT_MESSAGE);
         charge_envelope(&mut frame, model)?;
         Ok(Self {
             frame,
@@ -327,36 +328,60 @@ pub fn into_gemini_sse_response(
     stream: LanguageStream,
     model: impl Into<String>,
 ) -> axum::response::Response {
+    into_gemini_sse_response_with_policy(stream, model, crate::GatewayPolicy::default())
+}
+
+/// Turn a canonical stream into an Axum GenerateContent SSE response with an explicit gateway policy.
+/// Invalid public model IDs produce a Gemini JSON error with HTTP 400.
+#[cfg(feature = "axum")]
+pub fn into_gemini_sse_response_with_policy(
+    stream: LanguageStream,
+    model: impl Into<String>,
+    policy: crate::GatewayPolicy,
+) -> axum::response::Response {
     use axum::http::StatusCode;
     use siumai_core::ErrorKind;
 
     let model = model.into();
     let Ok(encoder) = GenerateContentSseEncoder::new(&model) else {
-        return crate::axum::invalid_public_model_response(error_body);
+        return crate::axum::invalid_public_model_response_with_policy(error_body, &policy);
     };
-    crate::axum::protocol_sse_response(encode_frames(stream, Ok(encoder), model), |_, kind| {
-        let (status, message) = match kind {
-            ErrorKind::ResponseLimit => (
-                StatusCode::BAD_GATEWAY,
-                "response exceeded the SSE frame byte limit",
-            ),
-            _ => (
-                StatusCode::BAD_GATEWAY,
-                "response stream could not be encoded",
-            ),
-        };
-        let data = error_body(status, message);
-        crate::json::bounded_sse_frame(None, &data, DEFAULT_SSE_EVENT_LIMIT_BYTES).map_or_else(
-            |_| Bytes::from_static(b"data: {\"error\":{\"code\":502,\"status\":\"INTERNAL\"}}\n\n"),
-            Bytes::from,
-        )
-    })
+    let frame_limit = policy.limits().sse_event_bytes();
+    crate::axum::protocol_sse_response_with_policy(
+        encode_frames(stream, Ok(encoder), model, frame_limit),
+        &policy,
+        |_, kind, limit| {
+            let (status, message) = match kind {
+                ErrorKind::ResponseLimit => (
+                    StatusCode::BAD_GATEWAY,
+                    "response exceeded the SSE frame byte limit",
+                ),
+                ErrorKind::Timeout => (StatusCode::GATEWAY_TIMEOUT, "gateway stream idle timeout"),
+                _ => (
+                    StatusCode::BAD_GATEWAY,
+                    "response stream could not be encoded",
+                ),
+            };
+            let data = error_body(status, message);
+            let frame = crate::json::bounded_sse_frame(None, &data, limit).map_or_else(
+                |_| {
+                    Bytes::from_static(
+                        b"data: {\"error\":{\"code\":502,\"status\":\"INTERNAL\"}}\n\n",
+                    )
+                },
+                Bytes::from,
+            );
+            vec![frame]
+        },
+    )
 }
 
 #[cfg(feature = "axum")]
 fn error_body(status: axum::http::StatusCode, message: &str) -> Value {
     let kind = if status == axum::http::StatusCode::BAD_REQUEST {
         "INVALID_ARGUMENT"
+    } else if status == axum::http::StatusCode::GATEWAY_TIMEOUT {
+        "DEADLINE_EXCEEDED"
     } else {
         "INTERNAL"
     };

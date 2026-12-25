@@ -15,8 +15,8 @@ use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::json::json_size;
 
 use super::{
-    TOOL_EXECUTION_FAILED_TEXT, UiSteeringPart, deserialize_data_type, deserialize_present_json,
-    serialize_data_type,
+    TOOL_EXECUTION_FAILED_TEXT, UiSteeringPart, UiToolInputEncoding, deserialize_data_type,
+    deserialize_present_json, serialize_data_type,
 };
 
 const MAX_MESSAGES: usize = 1024;
@@ -65,6 +65,7 @@ pub enum UiMessageRole {
 /// Browser message parts supported by the history converter.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum UiMessagePart {
     Text {
         text: String,
@@ -128,6 +129,7 @@ pub enum UiMessagePart {
         data_type: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        #[serde(default)]
         data: Value,
     },
     /// A `tool-<name>` or `dynamic-tool` part with a tool invocation.
@@ -203,22 +205,43 @@ impl fmt::Debug for UiApprovalDecision {
     }
 }
 
-/// States of a local tool invocation carried in UI history.
+/// States of a tool invocation carried in UI history.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum UiToolState {
-    InputStreaming,
+    InputStreaming {
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        input: Option<Value>,
+        #[serde(default, rename = "rawInput", skip_serializing_if = "Option::is_none")]
+        raw_input: Option<String>,
+        #[serde(
+            default,
+            rename = "inputEncoding",
+            skip_serializing_if = "Option::is_none"
+        )]
+        input_encoding: Option<UiToolInputEncoding>,
+    },
     InputAvailable {
+        #[serde(default)]
         input: Value,
     },
     ApprovalRequested {
+        #[serde(default)]
         input: Value,
     },
     ApprovalResponded {
+        #[serde(default)]
         input: Value,
     },
     OutputAvailable {
+        #[serde(default)]
         input: Value,
+        #[serde(default)]
         output: Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         preliminary: Option<bool>,
@@ -241,6 +264,7 @@ pub enum UiToolState {
         error_text: String,
     },
     OutputDenied {
+        #[serde(default)]
         input: Value,
     },
 }
@@ -248,7 +272,7 @@ pub enum UiToolState {
 impl fmt::Debug for UiToolState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::InputStreaming => "InputStreaming",
+            Self::InputStreaming { .. } => "InputStreaming",
             Self::InputAvailable { .. } => "InputAvailable",
             Self::ApprovalRequested { .. } => "ApprovalRequested",
             Self::ApprovalResponded { .. } => "ApprovalResponded",
@@ -262,7 +286,7 @@ impl fmt::Debug for UiToolState {
 impl UiToolState {
     fn input(&self) -> Option<&Value> {
         match self {
-            Self::InputStreaming => None,
+            Self::InputStreaming { .. } => None,
             Self::InputAvailable { input }
             | Self::ApprovalRequested { input }
             | Self::ApprovalResponded { input }
@@ -277,7 +301,7 @@ impl UiToolState {
     fn outcome(&self, approved: Option<bool>) -> Option<ToolOutcome> {
         match self {
             Self::ApprovalResponded { .. } if approved == Some(false) => Some(denied_outcome()),
-            Self::InputStreaming
+            Self::InputStreaming { .. }
             | Self::InputAvailable { .. }
             | Self::ApprovalRequested { .. }
             | Self::ApprovalResponded { .. }
@@ -419,13 +443,13 @@ pub fn extract_ui_approval_decisions(
 
 /// Convert `useChat` history into canonical messages under the default request byte limit.
 ///
-/// Assistant steps preserve tool calls and put their results in separate tool messages.
+/// Assistant steps preserve local tool calls and put their results in separate tool messages.
 /// Pending approvals are omitted. Denied approvals produce a tool result
 /// with a fixed public reason.
-/// Citations, custom data, reasoning files, and in-progress tool calls are display-only.
-/// Provider-executed
-/// tools require provider-native history. The caller decides which client
-/// history it trusts.
+/// Citations, custom data, reasoning files, in-progress tool calls, and provider-executed
+/// hosted tool parts (`providerExecuted: true`) are omitted from portable client history so
+/// multi-turn conversations after hosted tool invocations continue cleanly without leaking
+/// orphaned local function calls. The caller decides which client history it trusts.
 pub fn convert_ui_messages_to_model_messages(
     messages: &[UiMessage],
 ) -> Result<Vec<Message>, UiMessageError> {
@@ -552,6 +576,12 @@ pub fn convert_ui_messages_to_model_messages(
                     state,
                 } if role == MessageRole::Assistant => {
                     let name = tool_part_name(kind, tool_name.as_deref()).ok_or(invalid_part)?;
+                    if *provider_executed == Some(true) {
+                        // Hosted / provider-executed tool invocations carry no portable local
+                        // tool-result contract in browser UI history; omit them so follow-up
+                        // turns preserve surrounding assistant text and local tools cleanly.
+                        continue;
+                    }
                     let Some(input) = state.input() else { continue };
                     let approved = approval.as_ref().and_then(|approval| approval.approved);
                     if matches!(
@@ -563,12 +593,6 @@ pub fn convert_ui_messages_to_model_messages(
                             }
                     ) {
                         continue;
-                    }
-                    if *provider_executed == Some(true) {
-                        return Err(UiMessageError::InvalidPart {
-                            message_index,
-                            part_index,
-                        });
                     }
                     let call =
                         ToolCall::local(tool_call_id, name, input.clone()).map_err(|source| {
@@ -648,7 +672,7 @@ fn validate_history_limits(messages: &[UiMessage]) -> Result<(), UiMessageError>
             } = part
             {
                 let valid_state = match state {
-                    UiToolState::InputStreaming | UiToolState::InputAvailable { .. } => {
+                    UiToolState::InputStreaming { .. } | UiToolState::InputAvailable { .. } => {
                         approval.is_none()
                     }
                     UiToolState::ApprovalRequested { .. } => {

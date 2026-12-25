@@ -18,7 +18,9 @@ use siumai_protocol_openai::responses::{
     ResponsesSseEncoder, decode_responses_request, encode_responses_response,
 };
 
-use crate::protocol::{TextLanes, WireBudget, bounded_frame, bounded_json, check_request_body};
+use crate::protocol::{
+    TextLanes, WireBudget, bounded_frame_with_limit, bounded_json, check_request_body,
+};
 use crate::{DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_SSE_EVENT_LIMIT_BYTES};
 
 const FRAME_LIMIT_MESSAGE: &str = "OpenAI Responses SSE frame exceeded the server byte limit";
@@ -64,15 +66,23 @@ pub fn encode_language_response_as_openai_responses_json(
 /// appending content carried only on the failure. Projection failures
 /// terminate this stream with an error item.
 pub fn encode_language_stream_as_openai_responses_sse(
+    stream: LanguageStream,
+    model: impl Into<String>,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
+    encode_responses_sse_with_limit(stream, model, DEFAULT_SSE_EVENT_LIMIT_BYTES)
+}
+
+fn encode_responses_sse_with_limit(
     mut stream: LanguageStream,
     model: impl Into<String>,
+    frame_limit: usize,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
     let model = model.into();
     Box::pin(async_stream::try_stream! {
         let model = ModelId::new(model).map_err(|source| {
             Error::invalid_input("invalid public OpenAI Responses model ID").with_source(source)
         })?;
-        let mut budget = ResponsesFrameBudget::new(model.as_str())?;
+        let mut budget = ResponsesFrameBudget::new(model.as_str(), frame_limit)?;
         let mut encoder = ResponsesSseEncoder::new().with_model(model);
         let mut started = false;
         while let Some(event) = stream.next().await {
@@ -83,7 +93,7 @@ pub fn encode_language_stream_as_openai_responses_sse(
                     let start = LanguageStreamEvent::Started { id: None, model: None };
                     budget.check(&start)?;
                     for frame in encoder.encode(&start)? {
-                        yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+                        yield bounded_frame_with_limit(frame, frame_limit, FRAME_LIMIT_MESSAGE)?;
                     }
                     started = true;
                 }
@@ -106,14 +116,14 @@ pub fn encode_language_stream_as_openai_responses_sse(
             };
             budget.check(&event)?;
             for frame in encoder.encode(&event)? {
-                yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+                yield bounded_frame_with_limit(frame, frame_limit, FRAME_LIMIT_MESSAGE)?;
             }
             if encoder.terminal_seen() {
                 break;
             }
         }
         for frame in encoder.finish()? {
-            yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+            yield bounded_frame_with_limit(frame, frame_limit, FRAME_LIMIT_MESSAGE)?;
         }
     })
 }
@@ -138,8 +148,8 @@ struct ResponsesFrameBudget {
 }
 
 impl ResponsesFrameBudget {
-    fn new(model: &str) -> Result<Self, Error> {
-        let budget = WireBudget::new(DEFAULT_SSE_EVENT_LIMIT_BYTES, FRAME_LIMIT_MESSAGE);
+    fn new(model: &str, frame_limit: usize) -> Result<Self, Error> {
+        let budget = WireBudget::new(frame_limit, FRAME_LIMIT_MESSAGE);
         Ok(Self::empty(response_envelope(budget, model)?))
     }
 
@@ -401,18 +411,31 @@ pub fn into_openai_responses_sse_response(
     stream: LanguageStream,
     model: impl Into<String>,
 ) -> axum::response::Response {
+    into_openai_responses_sse_response_with_policy(stream, model, crate::GatewayPolicy::default())
+}
+
+/// Turn a canonical stream into an Axum Responses SSE response with an explicit gateway policy.
+#[cfg(feature = "axum")]
+pub fn into_openai_responses_sse_response_with_policy(
+    stream: LanguageStream,
+    model: impl Into<String>,
+    policy: crate::GatewayPolicy,
+) -> axum::response::Response {
     use serde_json::json;
     use siumai_core::ErrorKind;
 
-    crate::axum::protocol_sse_response(
-        encode_language_stream_as_openai_responses_sse(stream, model),
-        |sequence_number, kind| {
+    let frame_limit = policy.limits().sse_event_bytes();
+    crate::axum::protocol_sse_response_with_policy(
+        encode_responses_sse_with_limit(stream, model, frame_limit),
+        &policy,
+        |sequence_number, kind, limit| {
             let (code, message) = match kind {
                 ErrorKind::InvalidInput => ("invalid_model", "invalid public model ID"),
                 ErrorKind::ResponseLimit => (
                     "response_limit",
                     "response exceeded the SSE frame byte limit",
                 ),
+                ErrorKind::Timeout => ("timeout", "gateway stream idle timeout"),
                 _ => ("server_error", "response stream could not be encoded"),
             };
             let data = json!({
@@ -422,11 +445,11 @@ pub fn into_openai_responses_sse_response(
                 "message": message,
                 "param": null,
             });
-            crate::json::bounded_sse_frame(Some("error"), &data, DEFAULT_SSE_EVENT_LIMIT_BYTES)
-                .map_or_else(
-                    |_| Bytes::from_static(b"event: error\ndata: {\"type\":\"error\"}\n\n"),
-                    Bytes::from,
-                )
+            let frame = crate::json::bounded_sse_frame(Some("error"), &data, limit).map_or_else(
+                |_| Bytes::from_static(b"event: error\ndata: {\"type\":\"error\"}\n\n"),
+                Bytes::from,
+            );
+            vec![frame]
         },
     )
 }

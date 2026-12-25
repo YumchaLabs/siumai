@@ -399,6 +399,7 @@ async fn axum_responses_emits_json_and_named_sse_with_safe_headers() {
         response.headers()[header::X_CONTENT_TYPE_OPTIONS],
         "nosniff"
     );
+    assert_eq!(response.headers()["x-accel-buffering"], "no");
     let body = to_bytes(response.into_body(), 8192).await.unwrap();
     let frames: Vec<_> = std::str::from_utf8(&body)
         .unwrap()
@@ -450,5 +451,25 @@ async fn axum_responses_uses_sanitized_bounded_error_bodies() {
     assert_eq!(
         failed["response"]["error"]["message"],
         "Upstream generation failed"
+    );
+
+    let policy = siumai_server::GatewayPolicy::default().with_header_policy(
+        siumai_server::GatewayHeaderPolicy::default().with_projection_policy_header(true),
+    );
+    let terminal = LanguageResponse::completed(
+        vec![ContentPart::text("Policy")],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let with_policy = siumai_server::into_openai_responses_sse_response_with_policy(
+        source([complete(terminal)]),
+        MODEL,
+        policy,
+    );
+    assert_eq!(with_policy.headers()["x-accel-buffering"], "no");
+    assert_eq!(
+        with_policy.headers()["x-siumai-projection-policy"],
+        "report"
     );
 }

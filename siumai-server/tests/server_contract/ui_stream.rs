@@ -159,7 +159,15 @@ async fn ui_response_streams_two_steps_with_live_tool_progress_and_text() {
         response.headers()[header::CONTENT_TYPE],
         "text/event-stream; charset=utf-8"
     );
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store, no-cache, must-revalidate"
+    );
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert_eq!(response.headers()["x-accel-buffering"], "no");
     assert_eq!(
         response.headers()[UI_MESSAGE_STREAM_HEADER],
         UI_MESSAGE_STREAM_VERSION
@@ -1135,7 +1143,7 @@ async fn prefix_streamed_text_reconciles_identically_across_text_stream_ui_and_f
 }
 
 #[tokio::test]
-async fn terminal_citation_without_url_skips_provider_metadata_without_emitting_chunk() {
+async fn terminal_citation_without_url_emits_source_document_and_omits_provider_metadata() {
     use siumai_core::Citation;
 
     let mut provider = std::collections::BTreeMap::new();
@@ -1144,8 +1152,8 @@ async fn terminal_citation_without_url_skips_provider_metadata_without_emitting_
         source_id: "src-1".to_owned(),
         url: None,
         title: Some("Untitled".to_owned()),
-        start: None,
-        end: None,
+        start: Some(0),
+        end: Some(2),
         provider,
     };
     let terminal = LanguageResponse::completed(
@@ -1171,8 +1179,34 @@ async fn terminal_citation_without_url_skips_provider_metadata_without_emitting_
         },
     );
     let bytes = http.into_body().collect().await.unwrap().to_bytes();
-    let chunks = decode_body(std::str::from_utf8(&bytes).unwrap());
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(!body.contains("blob"));
+    let chunks = decode_body(body);
     assert!(!chunks.iter().any(|chunk| chunk["type"] == "source-url"));
+    assert!(chunks.contains(&json!({
+        "type": "source-document",
+        "sourceId": "src-1",
+        "mediaType": "text/plain",
+        "title": "Untitled",
+    })));
+    let text_end = chunks
+        .iter()
+        .find(|chunk| chunk["type"] == "text-end")
+        .expect("text-end chunk");
+    assert_eq!(
+        text_end["citations"],
+        json!([{
+            "source": {
+                "type": "source",
+                "sourceType": "document",
+                "id": "src-1",
+                "mediaType": "text/plain",
+                "title": "Untitled"
+            },
+            "startIndex": 0,
+            "endIndex": 2
+        }])
+    );
     assert!(chunks.iter().any(|chunk| chunk["type"] == "finish"));
 }
 
@@ -1705,7 +1739,10 @@ async fn schema_failure_resets_ui_text_and_tool_previews() {
             );
             assert!(matches!(
                 &chunks[reset + 1..],
-                [UiMessageChunk::FinishStep, UiMessageChunk::Finish { .. }]
+                [
+                    UiMessageChunk::FinishStep { .. },
+                    UiMessageChunk::Finish { .. }
+                ]
             ));
             let result = stream.finish().await.unwrap().into_completed().unwrap();
             assert_eq!(
@@ -1717,4 +1754,412 @@ async fn schema_failure_resets_ui_text_and_tool_previews() {
             assert!(result.text.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn ui_projection_options_control_reasoning_sources_metadata_errors_and_resume_mode() {
+    use siumai_core::{ProviderId, ToolResultPart};
+    use siumai_runtime::tool::ApprovalDecision;
+    use siumai_server::{
+        UiMessageMetadataEvent, UiResumeReplayMode, UiStreamProjectionOptions,
+        project_run_stream_to_ui_chunks_with_state,
+    };
+
+    let citation_url = Citation {
+        source_id: "src-url".into(),
+        title: Some("Docs".into()),
+        url: Some("https://example.test/docs".into()),
+        start: Some(0),
+        end: Some(5),
+        provider: Default::default(),
+    };
+    let citation_doc = Citation {
+        source_id: "src-doc".into(),
+        title: Some("Handbook".into()),
+        url: None,
+        start: None,
+        end: None,
+        provider: Default::default(),
+    };
+    let terminal = LanguageResponse::completed(
+        vec![
+            ContentPart::Reasoning {
+                text: "Private reasoning".into(),
+            },
+            ContentPart::text("Hello world"),
+            ContentPart::Citation(citation_url.clone()),
+            ContentPart::Citation(citation_doc.clone()),
+        ],
+        LanguageCompletionReason::Stop,
+        Usage::default().with_input_tokens(11).with_output_tokens(4),
+    )
+    .unwrap();
+
+    // 1. Suppress reasoning & sources, attach dynamic start/step/finish metadata.
+    let model = scripted_model([vec![
+        Ok(LanguageStreamEvent::ReasoningStart { id: "r0".into() }),
+        Ok(LanguageStreamEvent::ReasoningDelta {
+            id: "r0".into(),
+            delta: "Private reasoning".into(),
+        }),
+        Ok(LanguageStreamEvent::ReasoningEnd { id: "r0".into() }),
+        Ok(LanguageStreamEvent::TextStart { id: "t0".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t0".into(),
+            delta: "Hello world".into(),
+        }),
+        Ok(LanguageStreamEvent::Citation(citation_url.clone())),
+        Ok(LanguageStreamEvent::Citation(citation_doc.clone())),
+        Ok(LanguageStreamEvent::TextEnd { id: "t0".into() }),
+        Ok(completed(terminal.clone())),
+    ]]);
+    let options = UiStreamOptions::new()
+        .with_message_id("msg-opts")
+        .with_projection(
+            UiStreamProjectionOptions::new()
+                .with_send_reasoning(false)
+                .with_send_sources(false)
+                .with_message_metadata(|event| match event {
+                    UiMessageMetadataEvent::Start => Some(json!({"phase": "start"})),
+                    UiMessageMetadataEvent::StepFinished { record } => {
+                        Some(json!({"step": record.index()}))
+                    }
+                    UiMessageMetadataEvent::Finish {
+                        finish_reason,
+                        last_step,
+                    } => Some(json!({
+                        "reason": finish_reason,
+                        "outputTokens": last_step.and_then(|s| s.usage().output_tokens.value()),
+                    })),
+                    _ => None,
+                }),
+        );
+    let chunks: Vec<Value> =
+        project_run_stream_to_ui_chunks(stream_text(model).prompt("hi").await.unwrap(), options)
+            .map(|c| serde_json::to_value(c).unwrap())
+            .collect()
+            .await;
+    assert!(!chunks.iter().any(|c| matches!(
+        c["type"].as_str(),
+        Some(
+            "reasoning-start"
+                | "reasoning-delta"
+                | "reasoning-end"
+                | "source-url"
+                | "source-document"
+        )
+    )));
+    assert_eq!(chunks[0]["messageMetadata"], json!({"phase": "start"}));
+    assert!(
+        chunks
+            .iter()
+            .find(|c| c["type"] == "text-end")
+            .unwrap()
+            .get("citations")
+            .is_none()
+    );
+    assert!(chunks.contains(&json!({"type": "message-metadata", "messageMetadata": {"step": 0}})));
+    assert_eq!(
+        chunks.last().unwrap(),
+        &json!({
+            "type": "finish",
+            "finishReason": "stop",
+            "messageMetadata": {"reason": "stop", "outputTokens": 4}
+        })
+    );
+
+    // 2. Streaming citations while text is open attach to TextEnd.citations AND emit SourceUrl/SourceDocument once.
+    let model_with_sources = scripted_model([vec![
+        Ok(LanguageStreamEvent::TextStart { id: "t0".into() }),
+        Ok(LanguageStreamEvent::TextDelta {
+            id: "t0".into(),
+            delta: "Hello world".into(),
+        }),
+        Ok(LanguageStreamEvent::Citation(citation_url)),
+        Ok(LanguageStreamEvent::Citation(citation_doc)),
+        Ok(LanguageStreamEvent::TextEnd { id: "t0".into() }),
+        Ok(completed(terminal)),
+    ]]);
+    let chunks: Vec<Value> = project_run_stream_to_ui_chunks(
+        stream_text(model_with_sources).prompt("hi").await.unwrap(),
+        UiStreamOptions::default(),
+    )
+    .map(|c| serde_json::to_value(c).unwrap())
+    .collect()
+    .await;
+    assert_eq!(
+        chunks.iter().filter(|c| c["type"] == "source-url").count(),
+        1
+    );
+    assert_eq!(
+        chunks
+            .iter()
+            .filter(|c| c["type"] == "source-document")
+            .count(),
+        1
+    );
+    let text_end = chunks.iter().find(|c| c["type"] == "text-end").unwrap();
+    assert_eq!(text_end["citations"].as_array().unwrap().len(), 2);
+
+    // 3. Custom sanitized on_error hook formats mid-stream failures.
+    let err_model = scripted_model([vec![Err(Error::new(
+        ErrorKind::RateLimited,
+        "PRIVATE_UPSTREAM_QUOTA",
+    ))]]);
+    let err_chunks: Vec<Value> = project_run_stream_to_ui_chunks(
+        stream_text(err_model).prompt("hi").await.unwrap(),
+        UiStreamOptions::new().with_projection(
+            UiStreamProjectionOptions::new()
+                .with_on_error(|err| format!("Sanitized error: {:?}", err.kind())),
+        ),
+    )
+    .map(|c| serde_json::to_value(c).unwrap())
+    .collect()
+    .await;
+    assert!(!json!(err_chunks).to_string().contains("PRIVATE_"));
+    assert_eq!(
+        err_chunks.last().unwrap(),
+        &json!({"type": "error", "errorText": "Sanitized error: RateLimited"})
+    );
+
+    // 4. Multimodal ToolOutcome::Parts + sanitized recoverable ToolOutcome::ExecutionFailed + providerExecuted propagation.
+    let provider_owner = ExecutionOwner::Provider {
+        provider: ProviderId::new("openai").unwrap(),
+    };
+    let hosted_result = ToolResult {
+        call_id: "srv-1".into(),
+        name: "web_search".into(),
+        outcome: ToolOutcome::Success {
+            value: json!({"hits": 1}),
+        },
+    };
+    let local_mm_call = ToolCall::local("local-mm", "chart", json!({})).unwrap();
+    let local_err_call = ToolCall::local("local-err", "validate", json!({})).unwrap();
+    let step0 = LanguageResponse::completed(
+        vec![
+            ContentPart::ToolResult(hosted_result.clone()),
+            ContentPart::ToolCall(local_mm_call.clone()),
+            ContentPart::ToolCall(local_err_call.clone()),
+        ],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    let step1 = LanguageResponse::completed(
+        vec![ContentPart::text("Done")],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let tool_model = scripted_model([
+        vec![
+            Ok(LanguageStreamEvent::ToolInputStart {
+                id: "srv-1".into(),
+                name: "web_search".into(),
+                owner: provider_owner,
+            }),
+            Ok(LanguageStreamEvent::ToolInputDelta {
+                id: "srv-1".into(),
+                delta: r#"{"q":"rust"}"#.into(),
+            }),
+            Ok(LanguageStreamEvent::ToolResult(hosted_result)),
+            Ok(LanguageStreamEvent::ToolCall(local_mm_call)),
+            Ok(LanguageStreamEvent::ToolCall(local_err_call)),
+            Ok(completed(step0)),
+        ],
+        vec![Ok(completed(step1))],
+    ]);
+    let chart_tool = Tool::dynamic_with_validator(
+        "chart",
+        "Render a chart",
+        json!({"type": "object"}),
+        |_| Ok(()),
+        |_, _| async {
+            Ok(ToolOutput::parts(vec![
+                ToolResultPart::text("Generated"),
+                ToolResultPart::media(siumai_core::MediaPart::bytes(
+                    "image/png",
+                    bytes::Bytes::from_static(b"img"),
+                )),
+            ]))
+        },
+    );
+    let validate_tool = Tool::dynamic_with_validator(
+        "validate",
+        "Validate input",
+        json!({"type": "object"}),
+        |_| Ok(()),
+        |_, _| async { Ok(ToolOutput::recoverable_error("choose a supported city")) },
+    );
+    let tool_chunks: Vec<Value> = project_run_stream_to_ui_chunks(
+        stream_text(tool_model)
+            .prompt("run tools")
+            .tool(chart_tool)
+            .tool(validate_tool)
+            .max_steps(2)
+            .await
+            .unwrap(),
+        UiStreamOptions::default(),
+    )
+    .map(|c| serde_json::to_value(c).unwrap())
+    .collect()
+    .await;
+    assert!(tool_chunks.contains(&json!({
+        "type": "tool-input-available",
+        "toolCallId": "srv-1",
+        "toolName": "web_search",
+        "input": {"q": "rust"},
+        "providerExecuted": true
+    })));
+    assert!(tool_chunks.contains(&json!({
+        "type": "tool-output-available",
+        "toolCallId": "srv-1",
+        "output": {"hits": 1},
+        "providerExecuted": true
+    })));
+    assert!(tool_chunks.contains(&json!({
+        "type": "tool-output-available",
+        "toolCallId": "local-mm",
+        "output": [
+            {"type": "text", "text": "Generated"},
+            {"type": "file", "mediaType": "image/png", "url": "data:image/png;base64,aW1n"}
+        ]
+    })));
+    assert!(tool_chunks.contains(&json!({
+        "type": "tool-output-error",
+        "toolCallId": "local-err",
+        "errorText": "choose a supported city"
+    })));
+
+    // 5. UiResumeReplayMode::Full replays prior step text when resuming after approval.
+    let approval_step0 = LanguageResponse::completed(
+        vec![
+            ContentPart::text("Checking first."),
+            ContentPart::ToolCall(ToolCall::local("c-full", "lookup", json!({})).unwrap()),
+        ],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    let agent = Agent::builder(
+        MockLanguageModel::new()
+            .with_response(approval_step0)
+            .with_text("All done."),
+    )
+    .tool(
+        Tool::dynamic_with_validator(
+            "lookup",
+            "Lookup",
+            json!({"type": "object"}),
+            |_| Ok(()),
+            |_, _| async { Ok(ToolOutput::text("ok")) },
+        )
+        .needs_approval(),
+    )
+    .build()
+    .unwrap();
+    let mut run = agent.stream("Status?").await.unwrap();
+    let (ui1, handle1) = project_run_stream_to_ui_chunks_with_state(
+        &mut run,
+        UiStreamOptions::new().with_message_id("msg-full"),
+        None,
+    );
+    let _before: Vec<_> = ui1.collect().await;
+    let RunOutcome::Suspended(suspended) = run.finish().await.unwrap() else {
+        panic!("expected suspended");
+    };
+    let mut resumed = suspended
+        .resume_stream([("c-full", ApprovalDecision::Approve)])
+        .unwrap();
+    let (ui_full, _) = project_run_stream_to_ui_chunks_with_state(
+        &mut resumed,
+        UiStreamOptions::new().with_projection(
+            UiStreamProjectionOptions::new().with_resume_replay_mode(UiResumeReplayMode::Full),
+        ),
+        Some(handle1.snapshot()),
+    );
+    let replayed: Vec<Value> = ui_full
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect()
+        .await;
+    assert_eq!(
+        replayed[0],
+        json!({"type": "start", "messageId": "msg-full"})
+    );
+    let replayed_text: String = replayed
+        .iter()
+        .filter(|c| c["type"] == "text-delta")
+        .map(|c| c["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(replayed_text, "Checking first.All done.");
+}
+
+#[tokio::test]
+async fn ui_sse_emits_keep_alive_comment_frames_when_configured() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_tool = release.clone();
+    let call = ToolCall::local("call-ka", "slow", json!({})).unwrap();
+    let step0 = LanguageResponse::completed(
+        vec![ContentPart::ToolCall(call.clone())],
+        LanguageCompletionReason::ToolCalls,
+        Usage::default(),
+    )
+    .unwrap();
+    let step1 = LanguageResponse::completed(
+        vec![ContentPart::text("Done")],
+        LanguageCompletionReason::Stop,
+        Usage::default(),
+    )
+    .unwrap();
+    let model = scripted_model([vec![Ok(completed(step0))], vec![Ok(completed(step1))]]);
+    let slow_tool = Tool::dynamic_with_validator(
+        "slow",
+        "Slow tool",
+        json!({"type": "object"}),
+        |_| Ok(()),
+        move |_, _| {
+            let release = release_tool.clone();
+            async move {
+                release.notified().await;
+                Ok(ToolOutput::text("ok"))
+            }
+        },
+    );
+    let stream = stream_text(model)
+        .prompt("wait")
+        .tool(slow_tool)
+        .max_steps(2)
+        .await
+        .unwrap();
+    let response = into_ui_message_sse_response_with_options(
+        stream,
+        UiStreamOptions::new().with_keep_alive_interval(Some(Duration::from_millis(20))),
+    );
+    assert_eq!(response.headers()["x-accel-buffering"], "no");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+
+    let mut body = response.into_body();
+    let mut saw_keep_alive = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            let data = frame.unwrap().into_data().unwrap();
+            if data.as_ref() == b": keep-alive\n\n" {
+                saw_keep_alive = true;
+                release.notify_one();
+                break;
+            }
+        }
+    })
+    .await
+    .expect("expected keep-alive comment frame while tool is pending");
+    assert!(saw_keep_alive);
+    let rest = body.collect().await.unwrap().to_bytes();
+    assert!(
+        std::str::from_utf8(&rest)
+            .unwrap()
+            .ends_with(UI_MESSAGE_STREAM_DONE)
+    );
 }

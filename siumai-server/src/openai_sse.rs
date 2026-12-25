@@ -14,11 +14,52 @@ use siumai_protocol_openai::chat_completions::{
     ChatCompletionsSseEncoder, decode_chat_completions_request, encode_chat_completions_response,
 };
 
-use crate::protocol::{TextLanes, WireBudget, bounded_frame, bounded_json, check_request_body};
+use crate::protocol::{
+    TextLanes, WireBudget, bounded_frame_with_limit, bounded_json, check_request_body,
+};
 use crate::{DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_SSE_EVENT_LIMIT_BYTES};
 
 const FRAME_LIMIT_MESSAGE: &str = "Chat Completions SSE frame exceeded the server byte limit";
 const JSON_LIMIT_MESSAGE: &str = "Chat Completions response exceeded the JSON byte limit";
+
+/// Options controlling OpenAI Chat Completions SSE projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenAiChatSseOptions {
+    include_usage: bool,
+}
+
+impl Default for OpenAiChatSseOptions {
+    fn default() -> Self {
+        Self {
+            include_usage: true,
+        }
+    }
+}
+
+impl OpenAiChatSseOptions {
+    /// Create default options (emits usage chunks).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Derive SSE projection options from a decoded inbound Chat Completions request.
+    pub fn from_request(decoded: &DecodedChatCompletionsRequest) -> Self {
+        Self {
+            include_usage: decoded.include_usage,
+        }
+    }
+
+    /// Control whether usage SSE chunks are emitted.
+    pub fn with_include_usage(mut self, include_usage: bool) -> Self {
+        self.include_usage = include_usage;
+        self
+    }
+
+    /// Return whether usage SSE chunks are emitted.
+    pub const fn include_usage(self) -> bool {
+        self.include_usage
+    }
+}
 
 /// Decode a Chat Completions request under the server's default body byte limit.
 pub fn decode_openai_chat_request(body: &[u8]) -> Result<DecodedChatCompletionsRequest, Error> {
@@ -64,16 +105,39 @@ fn project_chat_response(response: &LanguageResponse, model: &str) -> Result<Val
 /// representable terminal event. Encoding and lifecycle errors terminate the
 /// stream with an error item.
 pub fn encode_language_stream_as_openai_sse(
+    stream: LanguageStream,
+    model: impl Into<String>,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
+    encode_language_stream_as_openai_sse_with_options(
+        stream,
+        model,
+        OpenAiChatSseOptions::default(),
+    )
+}
+
+/// Encode a canonical language stream with explicit OpenAI Chat Completions SSE options.
+pub fn encode_language_stream_as_openai_sse_with_options(
+    stream: LanguageStream,
+    model: impl Into<String>,
+    options: OpenAiChatSseOptions,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
+    encode_openai_sse_with_limit(stream, model, options, DEFAULT_SSE_EVENT_LIMIT_BYTES)
+}
+
+fn encode_openai_sse_with_limit(
     mut stream: LanguageStream,
     model: impl Into<String>,
+    options: OpenAiChatSseOptions,
+    frame_limit: usize,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
     let model = model.into();
     Box::pin(async_stream::try_stream! {
         let model = ModelId::new(model).map_err(|source| {
             Error::invalid_input("invalid public Chat Completions model ID").with_source(source)
         })?;
-        let mut encoder = ChatCompletionsSseEncoder::new();
-        let mut budget = ChatFrameBudget::new(&model)?;
+        let mut encoder = ChatCompletionsSseEncoder::new()
+            .with_include_usage(options.include_usage());
+        let mut budget = ChatFrameBudget::new(&model, frame_limit)?;
         let mut started = false;
 
         while let Some(event) = stream.next().await {
@@ -90,7 +154,7 @@ pub fn encode_language_stream_as_openai_sse(
                 };
                 budget.check(&start)?;
                 for frame in encoder.encode(&start)? {
-                    yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+                    yield bounded_frame_with_limit(frame, frame_limit, FRAME_LIMIT_MESSAGE)?;
                 }
             }
             started = true;
@@ -123,7 +187,7 @@ pub fn encode_language_stream_as_openai_sse(
             };
             budget.check(&event)?;
             for frame in encoder.encode(&event)? {
-                yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+                yield bounded_frame_with_limit(frame, frame_limit, FRAME_LIMIT_MESSAGE)?;
             }
             if encoder.terminal_seen() {
                 break;
@@ -140,8 +204,8 @@ struct ChatFrameBudget {
 }
 
 impl ChatFrameBudget {
-    fn new(model: &ModelId) -> Result<Self, Error> {
-        let mut frame = WireBudget::new(DEFAULT_SSE_EVENT_LIMIT_BYTES, FRAME_LIMIT_MESSAGE);
+    fn new(model: &ModelId, frame_limit: usize) -> Result<Self, Error> {
+        let mut frame = WireBudget::new(frame_limit, FRAME_LIMIT_MESSAGE);
         // Cover the chunk envelope, field names, usage counters, and SSE framing.
         frame.charge(640)?;
         frame.json(model)?;
@@ -233,9 +297,86 @@ pub fn into_openai_chat_sse_response(
     stream: LanguageStream,
     model: impl Into<String>,
 ) -> axum::response::Response {
-    use axum::body::Body;
+    into_openai_chat_sse_response_with_policy(
+        stream,
+        model,
+        OpenAiChatSseOptions::default(),
+        crate::GatewayPolicy::default(),
+    )
+}
 
-    crate::axum::data_sse_response(Body::from_stream(encode_language_stream_as_openai_sse(
-        stream, model,
-    )))
+/// Turn a canonical model stream into an Axum Chat Completions SSE response with explicit options.
+#[cfg(feature = "axum")]
+pub fn into_openai_chat_sse_response_with_options(
+    stream: LanguageStream,
+    model: impl Into<String>,
+    options: OpenAiChatSseOptions,
+) -> axum::response::Response {
+    into_openai_chat_sse_response_with_policy(
+        stream,
+        model,
+        options,
+        crate::GatewayPolicy::default(),
+    )
+}
+
+/// Turn a canonical model stream into an Axum Chat Completions SSE response with explicit options and policy.
+#[cfg(feature = "axum")]
+pub fn into_openai_chat_sse_response_with_policy(
+    stream: LanguageStream,
+    model: impl Into<String>,
+    options: OpenAiChatSseOptions,
+    policy: crate::GatewayPolicy,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use siumai_core::ErrorKind;
+
+    let model = model.into();
+    if ModelId::new(&model).is_err() {
+        return crate::axum::invalid_public_model_response_with_policy(
+            |status, message| {
+                let kind = if status == StatusCode::BAD_REQUEST {
+                    "invalid_request_error"
+                } else {
+                    "server_error"
+                };
+                json!({"error": {"type": kind, "message": message}})
+            },
+            &policy,
+        );
+    }
+
+    let frame_limit = policy.limits().sse_event_bytes();
+    crate::axum::protocol_sse_response_with_policy(
+        encode_openai_sse_with_limit(stream, model, options, frame_limit),
+        &policy,
+        |_, kind, limit| {
+            let (code, message) = match kind {
+                ErrorKind::InvalidInput => ("invalid_model", "invalid public model ID"),
+                ErrorKind::ResponseLimit => (
+                    "response_limit",
+                    "response exceeded the SSE frame byte limit",
+                ),
+                ErrorKind::Timeout => ("timeout", "gateway stream idle timeout"),
+                _ => ("server_error", "response stream could not be encoded"),
+            };
+            let data = json!({
+                "error": {
+                    "message": message,
+                    "type": "stream_error",
+                    "code": code,
+                }
+            });
+            let error_frame = crate::json::bounded_sse_frame(None, &data, limit).map_or_else(
+                |_| {
+                    Bytes::from_static(
+                        b"data: {\"error\":{\"message\":\"response stream could not be encoded\",\"type\":\"stream_error\",\"code\":\"server_error\"}}\n\n",
+                    )
+                },
+                Bytes::from,
+            );
+            vec![error_frame, Bytes::from_static(b"data: [DONE]\n\n")]
+        },
+    )
 }

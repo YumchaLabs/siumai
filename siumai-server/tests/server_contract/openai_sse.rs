@@ -239,7 +239,15 @@ async fn axum_response_emits_codec_frames_and_done() {
         response.headers()[header::CONTENT_TYPE],
         "text/event-stream; charset=utf-8"
     );
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store, no-cache, must-revalidate"
+    );
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert_eq!(response.headers()["x-accel-buffering"], "no");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body = std::str::from_utf8(&bytes).unwrap();
     let chunks: Vec<_> = body
@@ -386,4 +394,124 @@ async fn axum_chat_json_sets_safe_headers_and_sanitizes_model_errors() {
         value,
         json!({"error":{"type":"invalid_request_error","message":"invalid public model ID"}})
     );
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn axum_chat_sse_emits_protocol_error_frame_on_midstream_failure_and_honors_include_usage_and_policy()
+ {
+    use axum::{
+        body::to_bytes,
+        http::{StatusCode, header},
+    };
+    use siumai_server::{
+        GatewayHeaderPolicy, GatewayPolicy, OpenAiChatSseOptions, decode_openai_chat_request,
+        into_openai_chat_sse_response, into_openai_chat_sse_response_with_options,
+        into_openai_chat_sse_response_with_policy,
+    };
+
+    // 1. Mid-stream frame limit failure must emit sanitized SSE error + [DONE], NOT abort the body stream.
+    let oversized_source = established_stream(Cancellation::new(), |_| {
+        stream::iter([
+            Ok(LanguageStreamEvent::Started {
+                id: Some("chatcmpl-err".into()),
+                model: None,
+            }),
+            Ok(LanguageStreamEvent::TextStart { id: "t".into() }),
+            Ok(LanguageStreamEvent::TextDelta {
+                id: "t".into(),
+                delta: "\n".repeat(siumai_server::DEFAULT_SSE_EVENT_LIMIT_BYTES / 2),
+            }),
+        ])
+    });
+    let response = into_openai_chat_sse_response(oversized_source, "public-model");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-accel-buffering"], "no");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    let bytes = to_bytes(response.into_body(), 16 * 1024)
+        .await
+        .expect("mid-stream SSE failure must not reset the HTTP body");
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(body.ends_with("data: [DONE]\n\n"));
+    let frames: Vec<Value> = body
+        .strip_suffix("data: [DONE]\n\n")
+        .unwrap()
+        .split_terminator("\n\n")
+        .map(|f| serde_json::from_str(f.strip_prefix("data: ").unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        frames.last().unwrap(),
+        &json!({
+            "error": {
+                "message": "response exceeded the SSE frame byte limit",
+                "type": "stream_error",
+                "code": "response_limit"
+            }
+        })
+    );
+
+    // 2. Wire decoded `stream_options.include_usage` through OpenAiChatSseOptions::from_request.
+    for (include_usage_flag, expect_usage_chunk) in [(false, false), (true, true)] {
+        let req_body = serde_json::to_vec(&json!({
+            "model": "public-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": true,
+            "stream_options": {"include_usage": include_usage_flag}
+        }))
+        .unwrap();
+        let decoded = decode_openai_chat_request(&req_body).unwrap();
+        assert_eq!(decoded.include_usage, include_usage_flag);
+        let options = OpenAiChatSseOptions::from_request(&decoded);
+        let with_usage = LanguageResponse::completed(
+            vec![siumai_core::ContentPart::text("Hi")],
+            LanguageCompletionReason::Stop,
+            Usage::default().with_input_tokens(5).with_output_tokens(2),
+        )
+        .unwrap();
+        let src = established_stream(Cancellation::new(), |_| {
+            stream::iter([Ok(LanguageStreamEvent::Terminal(
+                StreamTerminal::Completed {
+                    response: Box::new(with_usage),
+                },
+            ))])
+        });
+        let http = into_openai_chat_sse_response_with_options(src, decoded.model.as_str(), options);
+        let bytes = to_bytes(http.into_body(), 8192).await.unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        let chunks: Vec<Value> = body
+            .strip_suffix("data: [DONE]\n\n")
+            .unwrap()
+            .split_terminator("\n\n")
+            .map(|f| serde_json::from_str(f.strip_prefix("data: ").unwrap()).unwrap())
+            .collect();
+        let has_usage = chunks.iter().any(|c| c.get("usage").is_some());
+        assert_eq!(has_usage, expect_usage_chunk);
+    }
+
+    // 3. Explicit GatewayPolicy headers and invalid model 400 handling.
+    let policy = GatewayPolicy::default()
+        .with_header_policy(GatewayHeaderPolicy::default().with_projection_policy_header(true));
+    let ok_src = established_stream(Cancellation::new(), |_| stream::iter([Ok(completed())]));
+    let http = into_openai_chat_sse_response_with_policy(
+        ok_src,
+        "public-model",
+        OpenAiChatSseOptions::default(),
+        policy.clone(),
+    );
+    assert_eq!(http.headers()["x-siumai-projection-policy"], "report");
+    assert_eq!(http.headers()["x-accel-buffering"], "no");
+
+    let bad_model_src =
+        established_stream(Cancellation::new(), |_| stream::iter([Ok(completed())]));
+    let bad = into_openai_chat_sse_response_with_policy(
+        bad_model_src,
+        " bad-model",
+        OpenAiChatSseOptions::default(),
+        policy,
+    );
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(bad.headers()["x-siumai-projection-policy"], "report");
 }

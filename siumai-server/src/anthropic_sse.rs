@@ -14,8 +14,8 @@ use siumai_protocol_anthropic::messages::{
     MessagesSseEncoder, PROTOCOL_ID, decode_messages_request, encode_messages_response_with_mode,
 };
 
-use crate::DEFAULT_JSON_RESPONSE_LIMIT_BYTES;
-use crate::protocol::{WireBudget, bounded_frame, bounded_json, check_request_body};
+use crate::protocol::{WireBudget, bounded_frame_with_limit, bounded_json, check_request_body};
+use crate::{DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_SSE_EVENT_LIMIT_BYTES};
 
 const FRAME_LIMIT_MESSAGE: &str = "Anthropic Messages SSE frame exceeded the server byte limit";
 const JSON_LIMIT_MESSAGE: &str = "Anthropic Messages response exceeded the JSON byte limit";
@@ -74,9 +74,18 @@ pub fn encode_language_stream_as_anthropic_sse(
 
 /// Encode bounded named Anthropic Messages SSE frames with an explicit content omission policy.
 pub fn encode_language_stream_as_anthropic_sse_with_mode(
+    stream: LanguageStream,
+    model: impl Into<String>,
+    mode: MessagesProjectionMode,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
+    encode_anthropic_sse_with_limit(stream, model, mode, DEFAULT_SSE_EVENT_LIMIT_BYTES)
+}
+
+fn encode_anthropic_sse_with_limit(
     mut stream: LanguageStream,
     model: impl Into<String>,
     mode: MessagesProjectionMode,
+    frame_limit: usize,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> {
     let model = model.into();
     Box::pin(async_stream::try_stream! {
@@ -89,7 +98,7 @@ pub fn encode_language_stream_as_anthropic_sse_with_mode(
                     id: None,
                     model: Some(model.clone()),
                 })? {
-                    yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+                    yield bounded_frame_with_limit(frame, frame_limit, FRAME_LIMIT_MESSAGE)?;
                 }
             }
             first = false;
@@ -106,7 +115,7 @@ pub fn encode_language_stream_as_anthropic_sse_with_mode(
                 event => event,
             };
             for frame in encoder.encode(&event)? {
-                yield bounded_frame(frame, FRAME_LIMIT_MESSAGE)?;
+                yield bounded_frame_with_limit(frame, frame_limit, FRAME_LIMIT_MESSAGE)?;
             }
             if encoder.terminal_seen() {
                 break;
@@ -132,13 +141,56 @@ pub fn into_anthropic_messages_sse_response_with_mode(
     model: impl Into<String>,
     mode: MessagesProjectionMode,
 ) -> axum::response::Response {
-    use axum::body::Body;
+    into_anthropic_messages_sse_response_with_policy(
+        stream,
+        model,
+        mode,
+        crate::GatewayPolicy::default(),
+    )
+}
 
-    let mut response = crate::axum::data_sse_response(Body::from_stream(
-        encode_language_stream_as_anthropic_sse_with_mode(stream, model, mode),
-    ));
-    crate::axum::apply_gateway_headers(&mut response, None, &crate::GatewayPolicy::default());
-    response
+/// Turn a canonical stream into an Axum Messages SSE response with explicit projection mode and policy.
+#[cfg(feature = "axum")]
+pub fn into_anthropic_messages_sse_response_with_policy(
+    stream: LanguageStream,
+    model: impl Into<String>,
+    mode: MessagesProjectionMode,
+    policy: crate::GatewayPolicy,
+) -> axum::response::Response {
+    use serde_json::json;
+    use siumai_core::ErrorKind;
+
+    let frame_limit = policy.limits().sse_event_bytes();
+    crate::axum::protocol_sse_response_with_policy(
+        encode_anthropic_sse_with_limit(stream, model, mode, frame_limit),
+        &policy,
+        |_, kind, limit| {
+            let (error_type, message) = match kind {
+                ErrorKind::InvalidInput => ("invalid_request_error", "invalid public model ID"),
+                ErrorKind::ResponseLimit => {
+                    ("api_error", "response exceeded the SSE frame byte limit")
+                }
+                ErrorKind::Timeout => ("api_error", "gateway stream idle timeout"),
+                _ => ("api_error", "response stream could not be encoded"),
+            };
+            let data = json!({
+                "type": "error",
+                "error": {
+                    "type": error_type,
+                    "message": message,
+                }
+            });
+            let frame = crate::json::bounded_sse_frame(Some("error"), &data, limit).map_or_else(
+                |_| {
+                    Bytes::from_static(
+                        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"response stream could not be encoded\"}}\n\n",
+                    )
+                },
+                Bytes::from,
+            );
+            vec![frame]
+        },
+    )
 }
 
 /// Turn a canonical response into bounded Anthropic Messages JSON for Axum.
