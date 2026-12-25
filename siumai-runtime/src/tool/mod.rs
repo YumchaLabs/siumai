@@ -30,6 +30,6 @@ pub use execution::{
 };
 pub(crate) use execution::{AuthorizedToolCall, ValidatedToolCall};
 pub(crate) use outcome::tool_result_bytes;
-pub use outcome::{ToolOutcomeAction, ToolOutcomePolicy};
+pub use outcome::{InvalidArgumentsPolicy, ToolOutcomeAction, ToolOutcomePolicy};
 pub use search::{DeferredTool, DeferredToolSet, ToolSearchOptions};
 pub(crate) use search::{ToolSearchConfig, ToolVisibility};

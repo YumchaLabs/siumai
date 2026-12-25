@@ -282,8 +282,14 @@ impl OutputSchemaValidator for JsonSchemaValidator {
 
     fn validate(&self, schema: &Value, instance: &Value) -> Result<(), SchemaValidationError> {
         self.ensure_same_schema(schema)?;
-        JsonSchemaValidator::validate(self, instance)
-            .map_err(|error| SchemaValidationError::new(error.to_string()))
+        JsonSchemaValidator::validate(self, instance).map_err(|error| {
+            let mut validation_error = SchemaValidationError::new(error.to_string());
+            for violation in error.violations() {
+                validation_error = validation_error
+                    .with_violation_path(violation.instance_path(), Some(violation.keyword()));
+            }
+            validation_error
+        })
     }
 }
 

@@ -17,8 +17,8 @@ use siumai_runtime::tool::{
     ToolSet,
 };
 use siumai_runtime::{
-    Agent, ApprovalContinuation, IndeterminateEffect, RunEvent, RunOutcome, RunStopReason,
-    ToolOutcomeAction, ToolOutcomePolicy, generate_text, stream_text,
+    Agent, ApprovalContinuation, IndeterminateEffect, InvalidArgumentsPolicy, RunEvent, RunOutcome,
+    RunStopReason, ToolOutcomeAction, ToolOutcomePolicy, generate_text, stream_text,
 };
 use tokio::io::{
     AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
@@ -470,12 +470,32 @@ async fn schema_validation_precedes_approval_and_tool_dispatch() {
         json!({"key": 9}),
         json!({"key": "rust", "extra": 1}),
     ] {
+        // Default v0.13.0 policy returns a recoverable ExecutionFailed outcome without invoking
+        // approval or dispatching to the peer.
         let mut model = LookupModel::new();
-        model.arguments = arguments;
-        let error = generate_text(model)
+        model.arguments = arguments.clone();
+        let outcome = generate_text(model)
             .prompt("Look up Rust")
             .tool_set(set.clone())
             .approval_decider(decider.clone())
+            .tool_outcome_policy(stop_on_failure())
+            .await
+            .unwrap();
+        assert!(matches!(
+            stopped_tool_outcome(outcome),
+            ToolOutcome::ExecutionFailed { .. }
+        ));
+
+        // Explicit InvalidArgumentsPolicy::Fatal preserves the fatal NotDispatched error path.
+        let mut fatal_model = LookupModel::new();
+        fatal_model.arguments = arguments;
+        let error = generate_text(fatal_model)
+            .prompt("Look up Rust")
+            .tool_set(set.clone())
+            .approval_decider(decider.clone())
+            .tool_outcome_policy(
+                ToolOutcomePolicy::default().with_invalid_arguments(InvalidArgumentsPolicy::Fatal),
+            )
             .await
             .unwrap_err();
         let error = error
@@ -507,7 +527,7 @@ async fn schema_validation_precedes_approval_and_tool_dispatch() {
 async fn json_rpc_and_tool_errors_are_sanitized_known_remote_outcomes() {
     let (session, mut peer) = MockPeer::connect(trusted_config()).await;
     let set = bindings(&session, &mut peer).await;
-    for rpc in [true, false] {
+    for case in ["rpc", "tool_error_detail", "tool_error_empty"] {
         let (outcome, ()) = tokio::join!(
             async {
                 generate_text(LookupModel::new())
@@ -518,17 +538,26 @@ async fn json_rpc_and_tool_errors_are_sanitized_known_remote_outcomes() {
             },
             async {
                 let call = peer.expect_call().await;
-                if rpc {
-                    peer.send(json!({"jsonrpc": "2.0", "id": call["id"], "error": {"code": -32602, "message": "private-canary", "data": {"secret": "private-canary"}}})).await;
-                } else {
-                    peer.reply(&call, json!({"isError": true, "content": [{"type": "text", "text": "private-canary"}]})).await;
+                match case {
+                    "rpc" => {
+                        peer.send(json!({"jsonrpc": "2.0", "id": call["id"], "error": {"code": -32602, "message": "private-canary", "data": {"secret": "private-canary"}}})).await;
+                    }
+                    "tool_error_detail" => {
+                        peer.reply(&call, json!({"isError": true, "content": [{"type": "text", "text": "invalid key:\x07try a lowercase slug"}]})).await;
+                    }
+                    "tool_error_empty" => {
+                        peer.reply(&call, json!({"isError": true, "content": []}))
+                            .await;
+                    }
+                    _ => unreachable!(),
                 }
             },
         );
-        let expected = if rpc {
-            "MCP peer returned a JSON-RPC error (code -32602)"
-        } else {
-            "MCP peer reported a tool error"
+        let expected = match case {
+            "rpc" => "MCP peer returned a JSON-RPC error (code -32602)",
+            "tool_error_detail" => "invalid key: try a lowercase slug",
+            "tool_error_empty" => "MCP peer reported a tool error",
+            _ => unreachable!(),
         };
         assert_eq!(
             stopped_tool_outcome(outcome.unwrap()),
@@ -567,9 +596,10 @@ async fn assert_approved_call_interrupted(
     let (result, ()) = tokio::join!(
         continuation.resume([(pending.call_id(), ApprovalDecision::Approve)]),
         async {
-            peer.expect_call().await;
+            let call = peer.expect_call().await;
             after_submission(cancellation);
-            assert!(peer.receive().await.is_none(), "approved call was replayed");
+            let cancelled = peer.request("notifications/cancelled").await;
+            assert_eq!(cancelled["params"]["requestId"], call["id"]);
         },
     );
     let error = result.unwrap_err();
@@ -577,11 +607,11 @@ async fn assert_approved_call_interrupted(
     let effect = IndeterminateEffect::from_error(&error).expect("unconfirmed remote effect");
     assert_eq!(effect.call_id, pending.call_id());
     assert_eq!(effect.binding_fingerprint, pending.binding().fingerprint);
-    assert!(matches!(
-        session.discover_tools().await,
-        Err(McpError::Closed)
-    ));
+    // Shared session stays healthy after single-call interruption.
+    let (catalog, ()) = tokio::join!(session.discover_tools(), peer.list_tools());
+    assert_eq!(catalog.unwrap().len(), 1);
     session.close().await.unwrap();
+    assert!(peer.receive().await.is_none());
 }
 
 #[tokio::test]
@@ -598,18 +628,22 @@ async fn post_send_timeout_is_indeterminate_without_replay() {
                 .unwrap_err()
         },
         async {
-            peer.expect_call().await;
-            assert!(peer.receive().await.is_none());
+            let call = peer.expect_call().await;
+            let cancelled = peer.request("notifications/cancelled").await;
+            assert_eq!(cancelled["params"]["requestId"], call["id"]);
+            assert_eq!(cancelled["params"]["reason"], "request timed out");
         },
     );
     assert_eq!(
         IndeterminateEffect::from_error(&error).unwrap().call_id,
         "call-1"
     );
+    session.close().await.unwrap();
+    assert!(peer.receive().await.is_none());
 }
 
 #[tokio::test]
-async fn runtime_cancellation_after_tool_submission_closes_the_session() {
+async fn runtime_cancellation_after_tool_submission_notifies_peer_and_keeps_session_alive() {
     let (session, mut peer) = MockPeer::connect(trusted_config()).await;
     let set = bindings(&session, &mut peer).await;
     let cancellation = Cancellation::new();
@@ -617,26 +651,46 @@ async fn runtime_cancellation_after_tool_submission_closes_the_session() {
         async {
             generate_text(LookupModel::new())
                 .prompt("Look up Rust")
-                .tool_set(set)
+                .tool_set(set.clone())
                 .cancellation(cancellation.clone())
                 .await
                 .unwrap_err()
         },
         async {
-            peer.expect_call().await;
+            let call = peer.expect_call().await;
             cancellation.cancel();
-            assert!(peer.receive().await.is_none());
+            let cancelled = peer.request("notifications/cancelled").await;
+            assert_eq!(cancelled["params"]["requestId"], call["id"]);
+            assert_eq!(cancelled["params"]["reason"], "request cancelled by caller");
         },
     );
     assert_eq!(
         IndeterminateEffect::from_error(&error).unwrap().call_id,
         "call-1"
     );
-    assert!(matches!(
-        session.discover_tools().await,
-        Err(McpError::Closed)
-    ));
+    // Subsequent calls on the same shared McpSession still succeed.
+    let (result, ()) = tokio::join!(
+        async {
+            generate_text(LookupModel::new())
+                .prompt("Look up Rust again")
+                .tool_set(set)
+                .await
+                .unwrap()
+                .into_completed()
+                .unwrap()
+        },
+        async {
+            let call = peer.expect_call().await;
+            peer.reply(
+                &call,
+                json!({"content": [{"type": "text", "text": LOOKUP_RESULT}]}),
+            )
+            .await;
+        },
+    );
+    assert_eq!(result.text, LOOKUP_RESULT);
     session.close().await.unwrap();
+    assert!(peer.receive().await.is_none());
 }
 
 #[tokio::test]
@@ -865,7 +919,7 @@ async fn connection_timeout_and_cancellation_release_stalled_stdio() {
 }
 
 #[tokio::test]
-async fn discovery_timeout_and_cancellation_close_stalled_session() {
+async fn discovery_timeout_and_cancellation_notify_peer_and_keep_session_alive() {
     for cancel in [false, true] {
         let config = McpSessionConfig::default()
             .with_discovery_timeout(if cancel { TEST_TIMEOUT } else { STALL_TIMEOUT })
@@ -874,11 +928,12 @@ async fn discovery_timeout_and_cancellation_close_stalled_session() {
         let cancellation = Cancellation::new();
         let options = CallOptions::default().with_cancellation(cancellation.clone());
         let (result, ()) = tokio::join!(session.discover_tools_with_options(options), async {
-            peer.request("tools/list").await;
+            let list = peer.request("tools/list").await;
             if cancel {
                 cancellation.cancel();
             }
-            assert!(peer.receive().await.is_none());
+            let cancelled = peer.request("notifications/cancelled").await;
+            assert_eq!(cancelled["params"]["requestId"], list["id"]);
         });
         assert_eq!(
             result.unwrap_err().kind(),
@@ -888,10 +943,13 @@ async fn discovery_timeout_and_cancellation_close_stalled_session() {
                 ErrorKind::Timeout
             }
         );
-        assert!(matches!(
-            session.list_prompts().await,
-            Err(McpError::Closed)
-        ));
+        let (prompts, ()) = tokio::join!(session.list_prompts(), async {
+            let list = peer.request("prompts/list").await;
+            peer.reply(&list, json!({"prompts": []})).await;
+        });
+        assert!(prompts.unwrap().is_empty());
+        session.close().await.unwrap();
+        assert!(peer.receive().await.is_none());
     }
 }
 
@@ -1261,4 +1319,195 @@ async fn roots_handler_accounts_for_json_rpc_envelope_limit() {
         "roots reply exceeding max_message_bytes with JSON-RPC envelope must return bounded JSON-RPC error"
     );
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn is_error_details_are_bounded_to_4kib_and_control_chars_sanitized() {
+    let (session, mut peer) = MockPeer::connect(trusted_config()).await;
+    let set = bindings(&session, &mut peer).await;
+    let huge = format!("line1\x00\x1b[31m{}", "a".repeat(6000));
+    let (outcome, ()) = tokio::join!(
+        async {
+            generate_text(LookupModel::new())
+                .prompt("Look up Rust")
+                .tool_set(set)
+                .tool_outcome_policy(stop_on_failure())
+                .await
+                .unwrap()
+        },
+        async {
+            let call = peer.expect_call().await;
+            peer.reply(
+                &call,
+                json!({"isError": true, "content": [{"type": "text", "text": huge}]}),
+            )
+            .await;
+        },
+    );
+    match stopped_tool_outcome(outcome) {
+        ToolOutcome::ExecutionFailed {
+            message,
+            retryable,
+            details,
+        } => {
+            assert!(!retryable);
+            assert!(details.is_none());
+            assert!(message.len() <= 4 * 1024);
+            assert!(message.ends_with("..."));
+            assert!(!message.contains('\x00'));
+            assert!(!message.contains('\x1b'));
+            assert!(message.starts_with("line1"));
+        }
+        other => panic!("expected ExecutionFailed, got {other:?}"),
+    }
+    session.close().await.unwrap();
+    assert!(peer.receive().await.is_none());
+}
+
+#[tokio::test]
+async fn discovered_tool_exposes_output_schema_and_multimodal_results_map_to_parts() {
+    use base64::Engine as _;
+    use siumai_core::{MediaData, ToolResultPart};
+
+    let (session, mut peer) = MockPeer::connect(trusted_config()).await;
+    let (catalog, ()) = tokio::join!(session.discover_tools(), async {
+        let req = peer.request("tools/list").await;
+        peer.reply(
+            &req,
+            json!({
+                "tools": [{
+                    "name": "lookup",
+                    "description": "Lookup multimodal artifact",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"key": {"type": "string"}},
+                        "required": ["key"],
+                        "additionalProperties": false
+                    },
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {"summary": {"type": "string"}},
+                        "required": ["summary"]
+                    }
+                }]
+            }),
+        )
+        .await;
+    });
+    let catalog = catalog.unwrap();
+    assert_eq!(
+        catalog.definitions()[0].output_schema(),
+        Some(&json!({
+            "type": "object",
+            "properties": {"summary": {"type": "string"}},
+            "required": ["summary"]
+        }))
+    );
+
+    let set = catalog.into_tool_set();
+    let png_bytes = vec![0x89, b'P', b'N', b'G'];
+    let audio_bytes = vec![0x49, 0x44, 0x33, 0x04];
+    let blob_bytes = vec![1_u8, 2, 3, 4];
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&audio_bytes);
+    let blob_b64 = base64::engine::general_purpose::STANDARD.encode(&blob_bytes);
+
+    let (result, ()) = tokio::join!(
+        async {
+            let model = siumai_core::testing::MockLanguageModel::new()
+                .with_tool_call_id("call-1", "lookup", json!({"key": "rust"}))
+                .with_text("received multimodal parts");
+            generate_text(model)
+                .prompt("Look up Rust")
+                .tool_set(set.clone())
+                .await
+                .unwrap()
+                .into_completed()
+                .unwrap()
+        },
+        async {
+            let call = peer.expect_call().await;
+            peer.reply(
+                &call,
+                json!({
+                    "content": [
+                        {"type": "text", "text": "Here is the artifact"},
+                        {"type": "image", "data": png_b64, "mimeType": "image/png"},
+                        {"type": "audio", "data": audio_b64, "mimeType": "audio/mpeg"},
+                        {"type": "resource", "resource": {"uri": "file:///note.txt", "text": "embedded text"}},
+                        {"type": "resource", "resource": {"uri": "file:///data.bin", "mimeType": "application/octet-stream", "blob": blob_b64}}
+                    ],
+                    "structuredContent": {"summary": "done"}
+                }),
+            )
+            .await;
+        },
+    );
+
+    match &result.steps()[0].tool_results()[0].outcome {
+        ToolOutcome::Parts { parts } => {
+            assert_eq!(parts.len(), 6);
+            assert!(
+                matches!(&parts[0], ToolResultPart::Text { text } if text == "Here is the artifact")
+            );
+            assert!(matches!(
+                &parts[1],
+                ToolResultPart::Media(media)
+                    if media.media_type == "image/png"
+                        && matches!(&media.data, MediaData::Bytes(b) if b.as_ref() == png_bytes.as_slice())
+            ));
+            assert!(matches!(
+                &parts[2],
+                ToolResultPart::Media(media)
+                    if media.media_type == "audio/mpeg"
+                        && matches!(&media.data, MediaData::Bytes(b) if b.as_ref() == audio_bytes.as_slice())
+            ));
+            assert!(matches!(&parts[3], ToolResultPart::Text { text } if text == "embedded text"));
+            assert!(matches!(
+                &parts[4],
+                ToolResultPart::Media(media)
+                    if media.media_type == "application/octet-stream"
+                        && matches!(&media.data, MediaData::Bytes(b) if b.as_ref() == blob_bytes.as_slice())
+                        && media.name.as_deref() == Some("file:///data.bin")
+            ));
+            assert!(
+                matches!(&parts[5], ToolResultPart::Json { value } if *value == json!({"summary": "done"}))
+            );
+        }
+        other => panic!("expected ToolOutcome::Parts, got {other:?}"),
+    }
+
+    // Oversized multimodal result fails cleanly against max_result_bytes.
+    let small_limits = McpLimits::default().with_max_result_bytes(16).unwrap();
+    let (small_session, mut small_peer) =
+        MockPeer::connect(trusted_config().with_limits(small_limits)).await;
+    let small_set = bindings(&small_session, &mut small_peer).await;
+    let big_b64 = base64::engine::general_purpose::STANDARD.encode(vec![7_u8; 64]);
+    let (outcome, ()) = tokio::join!(
+        async {
+            generate_text(LookupModel::new())
+                .prompt("Look up Rust")
+                .tool_set(small_set)
+                .tool_outcome_policy(stop_on_failure())
+                .await
+                .unwrap()
+        },
+        async {
+            let call = small_peer.expect_call().await;
+            small_peer
+                .reply(
+                    &call,
+                    json!({"content": [{"type": "image", "data": big_b64, "mimeType": "image/png"}]}),
+                )
+                .await;
+        },
+    );
+    assert!(matches!(
+        stopped_tool_outcome(outcome),
+        ToolOutcome::ExecutionFailed { .. }
+    ));
+
+    small_session.close().await.unwrap();
+    session.close().await.unwrap();
+    assert!(peer.receive().await.is_none());
 }

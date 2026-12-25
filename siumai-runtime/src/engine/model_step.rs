@@ -15,8 +15,8 @@ use crate::provider_deferred::ProviderDeferredStep;
 use crate::tool::ToolSet;
 use crate::usage::CallUsageReconciler;
 use crate::{
-    BudgetError, BudgetKind, ModelTransitionRecord, PreparedWireSchema, RunEvent, RunStopReason,
-    RunTimeoutKind, RunTimeouts,
+    ArrayElementExtractor, BudgetError, BudgetKind, ModelTransitionRecord, OutputMode,
+    PreparedWireSchema, RunEvent, RunStopReason, RunTimeoutKind, RunTimeouts,
 };
 
 use super::{
@@ -93,6 +93,7 @@ pub(super) struct InFlightStep {
     pub(super) is_repair: bool,
     pub(super) replaced_messages: bool,
     pub(super) repair_defaults: Option<RepairDefaults>,
+    pub(super) step_span: tracing::Span,
 }
 
 pub(super) async fn invoke(
@@ -153,6 +154,15 @@ impl<T> RunEngine<T> {
         flight: InFlightStep,
     ) -> Result<(ModelStep, ToolSet, bool), Halt> {
         let (descriptor, route) = flight.call.execution_identity(self.model.as_ref());
+        let maximum = self.config.budget.max_structured_output_bytes();
+        let array_extractor = flight
+            .wire
+            .as_ref()
+            .filter(|_| self.output.mode() == OutputMode::Array)
+            .map(|wire| {
+                ArrayElementExtractor::with_limit(wire.unwrap_key(), maximum)
+                    .with_eager_containers(true)
+            });
         let mut observed = ObservedStream {
             usage: CallUsageReconciler::default(),
             text: String::new(),
@@ -161,12 +171,13 @@ impl<T> RunEngine<T> {
             emitted_retractable_non_text: false,
             last_preview_bytes: 0,
             last_preview_at: None,
+            array_extractor,
+            array_element_index: 0,
             deferred: self
                 .report
                 .provider_deferred
                 .begin_step(flight.index, &descriptor),
         };
-        let maximum = self.config.budget.max_structured_output_bytes();
         let scope = StreamScope {
             step: flight.index,
             wire: flight.wire.as_ref(),
@@ -201,6 +212,13 @@ impl<T> RunEngine<T> {
         let response = match response {
             Ok(response) => response,
             Err(failure) => {
+                flight.step_span.record(
+                    "status",
+                    match &failure {
+                        Halt::Stop(_) => "stopped",
+                        Halt::Failed(_) => "failed",
+                    },
+                );
                 usage_limit?;
                 return Err(failure);
             }
@@ -240,6 +258,7 @@ impl<T> RunEngine<T> {
             projected_transcript,
             provider_pending,
             repair_defaults: flight.repair_defaults,
+            step_span: flight.step_span,
         };
         let limits = usage_limit.and_then(|()| {
             if step.wire.is_some() {
@@ -452,6 +471,20 @@ impl<T> RunEngine<T> {
                 scope.maximum,
             )?;
             observed.text.push_str(&delta);
+            if let Some(extractor) = &mut observed.array_extractor {
+                for mut value in extractor.push_delta(&delta) {
+                    let index = observed.array_element_index;
+                    observed.array_element_index = index.saturating_add(1);
+                    wire.restore_array_element(index, &mut value);
+                    self.events
+                        .emit(RunEvent::ArrayElement {
+                            step: scope.step,
+                            index,
+                            value,
+                        })
+                        .await;
+                }
+            }
             if !self.output.preview_due(
                 observed.text.len() - observed.last_preview_bytes,
                 observed.last_preview_at,
@@ -551,6 +584,8 @@ struct ObservedStream {
     emitted_retractable_non_text: bool,
     last_preview_bytes: usize,
     last_preview_at: Option<Instant>,
+    array_extractor: Option<ArrayElementExtractor>,
+    array_element_index: usize,
     deferred: ProviderDeferredStep,
 }
 

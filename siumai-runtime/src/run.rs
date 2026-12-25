@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use siumai_core::{
-    AssistantHistoryOmission, Cancellation, Error, ErrorKind, LanguageResponse,
+    AssistantHistoryOmission, Cancellation, Citation, Error, ErrorKind, LanguageResponse,
     LanguageStreamEvent, LanguageTermination, Message, ModelDescriptor, PartialLanguageOutput,
     PublicDiagnosticText, RouteId, ToolCall, ToolOutcome, ToolResult, Usage, Warning,
 };
@@ -25,9 +25,9 @@ use crate::provider_deferred::ProviderDeferredLedger;
 use crate::smooth_stream::{TextBuffer, wait_for_chunk};
 use crate::tool::{ApprovalRequest, ToolExecutionError};
 use crate::{
-    ApprovalSuspension, ArrayElementExtractor, BudgetError, BudgetLedger, OutputMode,
-    ProjectionLoss, ProjectionPolicy, ProjectionScope, ProviderDeferredObservation,
-    SmoothStreamOptions, StepUsageSummary, StructuredOutputFailureKind,
+    ApprovalSuspension, BudgetError, BudgetLedger, OutputMode, ProjectionLoss, ProjectionPolicy,
+    ProjectionScope, ProviderDeferredObservation, SmoothStreamOptions, StepUsageSummary,
+    StructuredOutputFailureKind,
 };
 
 /// Settlement of a proposed model step or one candidate in a fallback plan.
@@ -254,6 +254,29 @@ impl<T> RunResult<T> {
     pub fn report(&self) -> &RunReport {
         &self.report
     }
+
+    /// Return the concatenated reasoning text emitted by the final step, if any.
+    pub fn reasoning_text(&self) -> Option<String> {
+        self.response().reasoning_text()
+    }
+
+    /// Borrow all citations emitted across the run's steps in chronological order.
+    pub fn citations(&self) -> Vec<&Citation> {
+        self.report
+            .steps
+            .iter()
+            .flat_map(|step| step.response().citations())
+            .collect()
+    }
+
+    /// Borrow all executable tool calls emitted across the run's steps in chronological order.
+    pub fn tool_calls(&self) -> Vec<&ToolCall> {
+        self.report
+            .steps
+            .iter()
+            .flat_map(|step| step.response().tool_calls())
+            .collect()
+    }
 }
 
 /// Runtime-owned timeout classification.
@@ -444,6 +467,12 @@ pub enum RunEvent {
         attempt: u32,
         value: Value,
     },
+    /// One incrementally completed element scanned from a streaming [`crate::Output::array`].
+    ArrayElement {
+        step: u32,
+        index: usize,
+        value: Value,
+    },
     OutputValidated {
         attempt: u32,
         value: Value,
@@ -479,6 +508,7 @@ impl fmt::Debug for RunEvent {
             Self::ApprovalDecided { .. } => "ApprovalDecided",
             Self::RepairStarted { .. } => "RepairStarted",
             Self::ProvisionalOutput { .. } => "ProvisionalOutput",
+            Self::ArrayElement { .. } => "ArrayElement",
             Self::OutputValidated { .. } => "OutputValidated",
             Self::Usage { .. } => "Usage",
             Self::StepFinished { .. } => "StepFinished",
@@ -678,18 +708,61 @@ impl<T> RunStream<T> {
 }
 
 impl<T: DeserializeOwned + Send> RunStream<Vec<T>> {
-    /// Yield the elements of a validated [`crate::Output::array`] in order.
+    /// Incrementally yield completed elements of a streaming [`crate::Output::array`] as
+    /// each element finishes arriving, validating each item against `T` immediately.
+    ///
+    /// For non-chunked providers that only deliver a single terminal response, elements are
+    /// yielded once whole-output validation completes.
     pub fn element_stream(&mut self) -> impl Stream<Item = Result<T, Error>> + Send + '_ {
         async_stream::stream! {
+            let mut active_step: Option<u32> = None;
+            let mut emitted_in_step: usize = 0;
+
             while let Some(event) = self.next().await {
                 match event {
-                    Ok(RunEvent::TextDelta { delta, .. }) if self.mode == OutputMode::Array => {
-                        let mut extractor = ArrayElementExtractor::with_limit(None, delta.len());
-                        let elements = extractor.push_delta(&delta);
-                        for value in elements.into_iter().chain(extractor.finish()) {
+                    Ok(RunEvent::StepStarted { index, .. }) => {
+                        active_step = Some(index);
+                        emitted_in_step = 0;
+                    }
+                    Ok(RunEvent::StepReset { step, .. }) => {
+                        active_step = Some(step);
+                        emitted_in_step = 0;
+                    }
+                    Ok(RunEvent::ArrayElement { step, index, value })
+                        if self.mode == OutputMode::Array =>
+                    {
+                        if active_step != Some(step) {
+                            active_step = Some(step);
+                            emitted_in_step = 0;
+                        }
+                        if index >= emitted_in_step {
+                            emitted_in_step = index.saturating_add(1);
                             yield serde_json::from_value(value).map_err(|error| {
-                                Error::structured_output("validated array element could not be decoded").with_source(error)
+                                Error::structured_output(
+                                    "streamed array element could not be decoded",
+                                )
+                                .with_source(error)
                             });
+                        }
+                    }
+                    Ok(RunEvent::OutputValidated { attempt, value })
+                        if self.mode == OutputMode::Array =>
+                    {
+                        if active_step != Some(attempt) {
+                            active_step = Some(attempt);
+                            emitted_in_step = 0;
+                        }
+                        if let Value::Array(items) = value {
+                            let total = items.len();
+                            for item in items.into_iter().skip(emitted_in_step) {
+                                yield serde_json::from_value(item).map_err(|error| {
+                                    Error::structured_output(
+                                        "validated array element could not be decoded",
+                                    )
+                                    .with_source(error)
+                                });
+                            }
+                            emitted_in_step = emitted_in_step.max(total);
                         }
                     }
                     Ok(_) => {}

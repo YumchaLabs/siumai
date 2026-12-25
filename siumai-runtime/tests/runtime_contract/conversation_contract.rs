@@ -301,7 +301,7 @@ async fn conversation_projects_opaque_history_for_the_actual_destination() {
     let mut conversation = Conversation::new();
     conversation.send(source.clone(), "first").await.unwrap();
     let snapshot = conversation.to_json().unwrap();
-    assert!(!snapshot.contains("\"source\":"));
+    assert!(snapshot.contains("\"source\":"));
 
     let foreign = model_in_domain("foreign-model", "foreign-domain");
     let foreign_agent = Agent::new(foreign.clone());
@@ -346,15 +346,74 @@ async fn conversation_projects_opaque_history_for_the_actual_destination() {
     assert!(foreign.recorded_requests().is_empty());
     assert_eq!(conversation.to_json().unwrap(), snapshot);
 
-    let mut imported = Conversation::from_json(&snapshot).unwrap();
+    // Imported snapshot preserves source metadata so continuing on the same replay domain works.
+    let mut imported_same = Conversation::from_json(&snapshot).unwrap();
+    let resumed_source = model_in_domain("source-model", "source-domain").with_text("resumed");
+    let resumed = imported_same
+        .send(resumed_source.clone(), "next")
+        .await
+        .unwrap();
+    assert_eq!(resumed.text, "resumed");
+    assert!(
+        resumed_source
+            .last_request()
+            .unwrap()
+            .messages
+            .iter()
+            .flat_map(Message::content)
+            .any(|part| matches!(
+                part.content(),
+                ContentPart::ProviderOpaque(item) if item.kind() == "reasoning.encrypted"
+            ))
+    );
+
+    // Imported snapshot still rejects foreign domains under default Strict policy,
+    // and continues cleanly when opted into BestEffort.
+    let mut imported_foreign = Conversation::from_json(&snapshot).unwrap();
     assert_eq!(
-        imported
+        imported_foreign
+            .send(foreign.clone(), "next")
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+    let mut imported_best_effort = Conversation::from_json(&snapshot)
+        .unwrap()
+        .with_projection_policy(ProjectionPolicy::BestEffort);
+    let foreign_ok = model_in_domain("foreign-model", "foreign-domain").with_text("best-effort");
+    assert_eq!(
+        imported_best_effort
+            .send(foreign_ok.clone(), "next")
+            .await
+            .unwrap()
+            .text,
+        "best-effort"
+    );
+    assert!(
+        foreign_ok
+            .last_request()
+            .unwrap()
+            .messages
+            .iter()
+            .flat_map(Message::content)
+            .all(|part| !matches!(part.content(), ContentPart::ProviderOpaque(_)))
+    );
+
+    // Legacy JSON snapshots without `source` still fail closed under Strict policy.
+    let mut legacy_value: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    legacy_value.as_object_mut().unwrap().remove("source");
+    let mut legacy_imported =
+        Conversation::from_json(&serde_json::to_string(&legacy_value).unwrap()).unwrap();
+    assert_eq!(
+        legacy_imported
             .send(source.clone(), "next")
             .await
             .unwrap_err()
             .kind(),
         ErrorKind::Unsupported
     );
+
     let mut appended = conversation.clone();
     appended.push(Message::assistant_parts([reasoning(&foreign, "foreign-opaque")]).unwrap());
     assert_eq!(

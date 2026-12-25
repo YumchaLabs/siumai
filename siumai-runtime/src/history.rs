@@ -178,6 +178,9 @@ fn redact_tool_result(outcome: &mut ToolOutcome) {
     const REDACTED: &str = "[tool output pruned]";
     match outcome {
         ToolOutcome::Success { value } => *value = serde_json::Value::String(REDACTED.into()),
+        ToolOutcome::Parts { parts } => {
+            *parts = vec![siumai_core::ToolResultPart::text(REDACTED)];
+        }
         ToolOutcome::ExecutionFailed {
             message, details, ..
         } => {
@@ -373,11 +376,15 @@ fn message_links(messages: &[Message]) -> Vec<usize> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ProjectionPolicy {
-    /// Reject required loss.  Blocking state is rejected under either policy.
+    /// Reject required loss. Blocking state is rejected under either policy.
     #[default]
     Strict,
-    /// Return the portable request together with diagnostics for dropped data.
+    /// Return the portable request together with diagnostics for dropped data,
+    /// stripping bare `ContentPart::Reasoning` across provider/protocol boundaries.
     BestEffort,
+    /// Like [`Self::BestEffort`], but preserves bare `ContentPart::Reasoning` parts
+    /// when targeting a provider or protocol that explicitly accepts plain reasoning text.
+    BestEffortPreserveReasoning,
 }
 
 /// Replay scope selected for one projected continuation.
@@ -408,6 +415,8 @@ pub enum ProjectionSeverity {
 pub enum ProjectionLossReason {
     /// An opaque item belongs to another provider, platform, or protocol.
     ForeignProviderOpaque,
+    /// Bare reasoning text cannot be replayed verbatim across provider or protocol boundaries.
+    ForeignReasoning,
     /// An approval request is still waiting for an explicit decision.
     PendingApproval,
     /// The provider has deferred work that has not reached a terminal state.
@@ -616,10 +625,20 @@ pub(crate) fn project_history_from(
             let location = ProjectionLocation::message_content(message_index, content_index);
             let (content, content_annotations) = part.into_parts();
             match content {
-                portable @ (ContentPart::Text { .. }
-                | ContentPart::Reasoning { .. }
-                | ContentPart::Media(_)) => {
+                portable @ (ContentPart::Text { .. } | ContentPart::Media(_)) => {
                     projected_content.push(MessagePart::from_parts(portable, content_annotations))
+                }
+                reasoning @ ContentPart::Reasoning { .. } => {
+                    if same_domain || policy == ProjectionPolicy::BestEffortPreserveReasoning {
+                        projected_content
+                            .push(MessagePart::from_parts(reasoning, content_annotations));
+                    } else {
+                        losses.push(ProjectionLoss::new(
+                            ProjectionLossReason::ForeignReasoning,
+                            ProjectionSeverity::Required,
+                            location,
+                        ));
+                    }
                 }
                 ContentPart::Citation(_) | ContentPart::Refusal { .. } => {
                     losses.push(ProjectionLoss::new(

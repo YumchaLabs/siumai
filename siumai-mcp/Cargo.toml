@@ -13,6 +13,8 @@ keywords = ["llm", "ai", "mcp", "tools"]
 categories = ["api-bindings"]
 
 [dependencies]
+async-trait.workspace = true
+base64.workspace = true
 futures-util.workspace = true
 http.workspace = true
 jsonschema.workspace = true
@@ -36,6 +38,4 @@ tokio-util.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
-base64.workspace = true
 tokio-rustls.workspace = true

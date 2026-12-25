@@ -6,8 +6,8 @@ use siumai_core::testing::MockLanguageModel;
 use siumai_core::{ErrorKind, LanguageRequest, Message, ToolCall, ToolOutcome, ToolSpec};
 use siumai_runtime::tool::ToolArgumentError;
 use siumai_runtime::{
-    Agent, DeferredTool, DeferredToolSet, PrepareStepResult, RunOutcome, RunResult, Tool,
-    ToolOutput, ToolSearchOptions, generate_text, stream_text,
+    Agent, DeferredTool, DeferredToolSet, InvalidArgumentsPolicy, PrepareStepResult, RunOutcome,
+    RunResult, Tool, ToolOutcomePolicy, ToolOutput, ToolSearchOptions, generate_text, stream_text,
 };
 
 fn refund_schema() -> Value {
@@ -491,13 +491,35 @@ async fn invalid_search_queries_are_rejected_before_tool_dispatch() {
         json!({"query": "", "limit": null}),
         json!({"query": "é".repeat(257)}),
     ] {
-        let model = MockLanguageModel::new().with_tool_call("search_tools", arguments);
-        let error = generate_text(model.clone())
+        // Default v0.13.0 policy converts invalid search arguments into a recoverable error so the model can retry.
+        let recoverable_model = MockLanguageModel::new()
+            .with_tool_call("search_tools", arguments.clone())
+            .with_text("recovered");
+        let completed = generate_text(recoverable_model.clone())
             .prompt("Search.")
             .deferred_tool(refund_tool())
             .await
+            .unwrap()
+            .into_completed()
+            .unwrap();
+        assert_eq!(completed.text, "recovered");
+        assert!(matches!(
+            completed.steps()[0].tool_results()[0].outcome,
+            ToolOutcome::ExecutionFailed { .. }
+        ));
+        assert_eq!(recoverable_model.call_count(), 2);
+
+        // Explicit Fatal policy fails immediately on step 1.
+        let fatal_model = MockLanguageModel::new().with_tool_call("search_tools", arguments);
+        let error = generate_text(fatal_model.clone())
+            .prompt("Search.")
+            .deferred_tool(refund_tool())
+            .tool_outcome_policy(
+                ToolOutcomePolicy::default().with_invalid_arguments(InvalidArgumentsPolicy::Fatal),
+            )
+            .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Tool);
-        assert_eq!(model.call_count(), 1);
+        assert_eq!(fatal_model.call_count(), 1);
     }
 }

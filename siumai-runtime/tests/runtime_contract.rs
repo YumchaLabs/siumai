@@ -35,3 +35,6 @@ mod structured_run_contract;
 mod tool_contract;
 #[path = "runtime_contract/tool_search_contract.rs"]
 mod tool_search_contract;
+#[cfg(feature = "json-schema")]
+#[path = "runtime_contract/v013_contract.rs"]
+mod v013_contract;
