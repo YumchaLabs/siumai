@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use siumai_compat_core::anthropic_compatible::MessagesRequestPolicy;
 use siumai_core::{CallOptions, Error, ErrorKind, LanguageRequest, ModelId};
 use siumai_protocol_anthropic::messages::{
-    MESSAGES_COUNT_TOKENS_TARGET, MessagesEncodingRules,
+    MESSAGES_COUNT_TOKENS_TARGET, MessagesEncodingRules, ThinkingBlockBinding,
     encode_count_tokens_request_for_scope_with_resolver_and_rules,
 };
 use siumai_transport::{ReplaySafety, RequestBody};
@@ -65,10 +65,18 @@ impl AnthropicTokens {
             options.suppress_tools();
         }
         let mut engine_options = options.to_engine();
-        let requirements = AnthropicRequestPolicy.prepare(&model, &request, &mut engine_options)?;
+        let requirements = AnthropicRequestPolicy::with_explicit_betas(&self.runtime.beta_features)
+            .prepare(&model, &request, &mut engine_options)?;
         let mut protocol_options = options.to_protocol();
         if let Some(thinking) = engine_options.thinking() {
             protocol_options = protocol_options.with_thinking(thinking);
+        }
+        if let Some(binding) = engine_options
+            .extra()
+            .get("thinking_block_binding")
+            .and_then(|value| serde_json::from_value::<ThinkingBlockBinding>(value.clone()).ok())
+        {
+            protocol_options = protocol_options.with_thinking_block_binding(binding);
         }
         if let Some(effort) = engine_options.output_effort() {
             protocol_options = protocol_options.with_output_effort(effort);

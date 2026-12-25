@@ -2120,9 +2120,11 @@ version = "0.13.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "secrecy",
  "serde",
  "serde_json",
  "siumai-core",
+ "url",
 ]
 
 [[package]]
@@ -2249,6 +2251,7 @@ dependencies = [
  "siumai-transport",
  "thiserror",
  "tokio",
+ "url",
  "urlencoding",
  "wiremock",
 ]

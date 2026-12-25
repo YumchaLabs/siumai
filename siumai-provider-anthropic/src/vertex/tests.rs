@@ -30,8 +30,8 @@ use super::auth::{GoogleVertexCredential, GoogleVertexTokenSource};
 use super::endpoint::{endpoint_host, official_endpoint};
 use super::models::{
     CLAUDE_FABLE_5_2, CLAUDE_MYTHOS_5_1, CLAUDE_MYTHOS_5_2, CLAUDE_OPUS_4_1_20250805,
-    CLAUDE_OPUS_4_5_20251101, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_5_20250929,
-    CLAUDE_SONNET_5, current_models,
+    CLAUDE_OPUS_4_5_20251101, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_OPUS_5_6,
+    CLAUDE_SONNET_4_5_20250929, CLAUDE_SONNET_5, CLAUDE_SONNET_5_6, current_models,
 };
 use super::options::GoogleVertexAnthropicMessagesOptions;
 use super::provider::{GOOGLE_VERTEX_ANTHROPIC_REPLAY_AUDIENCE, GoogleVertexAnthropicProvider};
@@ -187,9 +187,11 @@ fn provider_identity_catalog_and_custom_profile_are_explicit() {
     assert_eq!(claim.scope().platform().as_str(), "vertex-ai");
     assert_eq!(claim.scope().api_mode().as_str(), "messages");
     assert_eq!(claim.fidelity(), VerifiedFidelity::Compatible);
-    assert_eq!(current_models()[0], CLAUDE_OPUS_5_5);
-    assert_eq!(current_models()[2], "claude-fable-5-2");
-    for model in current_models() {
+    assert_eq!(current_models()[0], CLAUDE_OPUS_5_6);
+    assert_eq!(current_models()[1], CLAUDE_SONNET_5_6);
+    assert_eq!(current_models()[2], CLAUDE_OPUS_5_5);
+    assert_eq!(current_models()[4], "claude-fable-5-2");
+    for &model in current_models() {
         assert!(provider.language(model).is_ok());
     }
     let model = provider.language(CLAUDE_SONNET_5).expect("model");
@@ -1147,5 +1149,90 @@ async fn non_strict_structured_output_fails_before_vertex_submission() {
             .await
             .expect("requests")
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn vertex_claude_5_6_policy_block_binding_and_labels_encode_cleanly() {
+    use super::options::GoogleVertexAnthropicMessagesOptions;
+    use siumai_protocol_anthropic::messages::ThinkingPrefixMismatchBehavior;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/v1/projects/test-project/locations/us-central1/publishers/anthropic/models/{CLAUDE_OPUS_5_6}:rawPredict"
+        )))
+        .and(header(
+            "anthropic-beta",
+            "thinking-binding-controls-2026-08-01",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_vertex_56",
+            "type": "message",
+            "role": "assistant",
+            "model": CLAUDE_OPUS_5_6,
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = local_provider(&server, Arc::new(NoAuth));
+    let model = provider.language(CLAUDE_OPUS_5_6).unwrap();
+
+    // 128k max output limit and strict top_k rejection on Claude 5.6 Vertex.
+    assert_eq!(
+        model
+            .generate(request("too many tokens", 128_001), CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let mut with_top_k = request("strict sampling", 1024);
+    with_top_k.generation.top_k = Some(20);
+    assert_eq!(
+        model
+            .generate(with_top_k, CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // Invalid Vertex label fails option validation locally.
+    assert!(
+        GoogleVertexAnthropicMessagesOptions::new()
+            .with_label("INVALID_KEY", "ok")
+            .provider_options()
+            .is_err()
+    );
+
+    let options = GoogleVertexAnthropicMessagesOptions::new()
+        .with_thinking_prefix_mismatch_behavior(ThinkingPrefixMismatchBehavior::Error)
+        .with_label("team", "platform-core")
+        .with_label("env", "prod");
+    model
+        .generate(
+            request("hello", 1024),
+            CallOptions::default()
+                .with_provider_options_for(&model, &options)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let body: serde_json::Value = server.received_requests().await.unwrap()[0]
+        .body_json()
+        .unwrap();
+    assert_eq!(
+        body["thinking"],
+        json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}})
+    );
+    assert_eq!(
+        body["labels"],
+        json!({"env": "prod", "team": "platform-core"})
     );
 }

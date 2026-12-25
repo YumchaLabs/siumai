@@ -55,11 +55,13 @@ pub const CLAUDE_SONNET_4_5: &str = "claude-sonnet-4-5";
 /// Claude Opus 4.1 snapshot retired on 2026-08-05.
 pub const CLAUDE_OPUS_4_1_20250805: &str = "claude-opus-4-1-20250805";
 
-/// Current recommended model IDs in stable catalog order, verified on 2026-12-10.
+/// Current recommended model IDs in stable catalog order, verified on 2026-12-24.
 ///
 /// Source: <https://platform.claude.com/docs/en/models/overview>.
-pub const fn current_models() -> [&'static str; 4] {
-    [
+pub const fn current_models() -> &'static [&'static str] {
+    &[
+        CLAUDE_OPUS_5_6,
+        CLAUDE_SONNET_5_6,
         CLAUDE_OPUS_5_5,
         CLAUDE_SONNET_5_5,
         CLAUDE_FABLE_5_2,

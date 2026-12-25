@@ -1,5 +1,9 @@
 //! Dated ergonomic hints for Claude models exposed through Vertex AI.
 
+/// Claude Opus 5.6 on Vertex AI, verified on 2026-12-24.
+pub const CLAUDE_OPUS_5_6: &str = "claude-opus-5-6";
+/// Claude Sonnet 5.6 on Vertex AI, verified on 2026-12-24.
+pub const CLAUDE_SONNET_5_6: &str = "claude-sonnet-5-6";
 /// Claude Fable 5.2 on Vertex AI, verified on 2026-12-10.
 pub const CLAUDE_FABLE_5_2: &str = "claude-fable-5-2";
 /// Claude Fable 5.1 on Vertex AI, verified on 2026-12-10.
@@ -42,11 +46,13 @@ pub(crate) const CLAUDE_OPUS_4_1_20250805: &str = "claude-opus-4-1@20250805";
 pub(crate) const CLAUDE_OPUS_4_20250514: &str = "claude-opus-4@20250514";
 pub(crate) const CLAUDE_SONNET_4_20250514: &str = "claude-sonnet-4@20250514";
 
-/// Current model hints verified from Google and Anthropic documentation on 2026-12-10.
+/// Current model hints verified from Google and Anthropic documentation on 2026-12-24.
 ///
 /// The list is advisory. Callers may still select future or pinned model IDs.
-pub const fn current_models() -> [&'static str; 10] {
-    [
+pub const fn current_models() -> &'static [&'static str] {
+    &[
+        CLAUDE_OPUS_5_6,
+        CLAUDE_SONNET_5_6,
         CLAUDE_OPUS_5_5,
         CLAUDE_SONNET_5_5,
         CLAUDE_FABLE_5_2,
@@ -63,7 +69,9 @@ pub const fn current_models() -> [&'static str; 10] {
 pub(crate) fn uses_strict_sampling(model: &str) -> bool {
     matches!(
         model,
-        CLAUDE_OPUS_5_5
+        CLAUDE_OPUS_5_6
+            | CLAUDE_SONNET_5_6
+            | CLAUDE_OPUS_5_5
             | CLAUDE_OPUS_5
             | CLAUDE_SONNET_5_5
             | CLAUDE_SONNET_5

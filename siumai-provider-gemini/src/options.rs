@@ -6,6 +6,7 @@ use siumai_protocol_gemini::interactions::validate_hosted_tools;
 
 pub use siumai_protocol_gemini::interactions::{
     InteractionHostedTool as GeminiInteractionsHostedTool,
+    InteractionMcpServerTool as GeminiInteractionsMcpServerTool,
     InteractionSearchType as GeminiInteractionsSearchType,
     InteractionServiceTier as GeminiInteractionsServiceTier,
     InteractionVideoProcessing as GeminiInteractionsVideoProcessing,
@@ -254,6 +255,28 @@ pub enum GeminiImageAspectRatio {
     Ultrawide,
 }
 
+impl GeminiImageAspectRatio {
+    #[cfg(feature = "vertex")]
+    pub(crate) const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Square => "1:1",
+            Self::PortraitOneFour => "1:4",
+            Self::PortraitOneEight => "1:8",
+            Self::PortraitTwoThree => "2:3",
+            Self::LandscapeThreeTwo => "3:2",
+            Self::PortraitThreeFour => "3:4",
+            Self::LandscapeFourOne => "4:1",
+            Self::LandscapeFourThree => "4:3",
+            Self::PortraitFourFive => "4:5",
+            Self::LandscapeFiveFour => "5:4",
+            Self::LandscapeEightOne => "8:1",
+            Self::PortraitNineSixteen => "9:16",
+            Self::LandscapeSixteenNine => "16:9",
+            Self::Ultrawide => "21:9",
+        }
+    }
+}
+
 /// Exact output-resolution tiers accepted by the Gemini Interactions image wire schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -268,6 +291,19 @@ pub enum GeminiImageSize {
     FourK,
     #[serde(rename = "8K")]
     EightK,
+}
+
+impl GeminiImageSize {
+    #[cfg(feature = "vertex")]
+    pub(crate) const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Pixels512 => "512px",
+            Self::OneK => "1K",
+            Self::TwoK => "2K",
+            Self::FourK => "4K",
+            Self::EightK => "8K",
+        }
+    }
 }
 
 /// Provider-owned options for Gemini image generation through Interactions.

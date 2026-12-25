@@ -10,8 +10,9 @@ use siumai_protocol_anthropic::messages::{
 };
 
 use crate::request_policy::{
-    FINE_GRAINED_TOOL_STREAMING_BETA, ON_DEMAND_COMPACTION_BETA, THINKING_TITLES_BETA,
-    THINKING_UPDATES_BETA, validate_claude_reasoning,
+    FINE_GRAINED_TOOL_STREAMING_BETA, ON_DEMAND_COMPACTION_BETA, THINKING_BINDING_CONTROLS_BETA,
+    THINKING_TITLES_BETA, THINKING_UPDATES_BETA, resolve_explicit_mcp_client_beta,
+    validate_claude_reasoning,
 };
 const ANTHROPIC_BETA_HEADER: http::header::HeaderName =
     http::header::HeaderName::from_static("anthropic-beta");
@@ -28,6 +29,7 @@ impl MessagesRequestProjection for AnthropicRequestProjection {
             .beta_header()
             .into_iter()
             .flat_map(|value| value.split(','));
+        resolve_explicit_mcp_client_beta(betas.clone())?;
         validate_projected_compaction(&body, betas.clone())?;
         validate_toolset_betas(&body, betas)?;
         let (thinking, effort) = projected_reasoning(&body)?;
@@ -118,7 +120,7 @@ pub(crate) fn has_forced_tool(body: &Value) -> bool {
     matches!(body["tool_choice"]["type"].as_str(), Some("any" | "tool"))
 }
 
-/// Add the thinking display beta if the final body introduces it after option merging.
+/// Add thinking display or block-binding betas if the final body introduces them after option merging.
 pub(crate) fn projected_reasoning_beta(body: &Value, current: Option<&str>) -> Option<String> {
     let mut betas: std::collections::BTreeSet<_> = current
         .into_iter()
@@ -126,11 +128,18 @@ pub(crate) fn projected_reasoning_beta(body: &Value, current: Option<&str>) -> O
         .collect();
     let initial = betas.len();
     for item in std::iter::once(body).chain(body["fallbacks"].as_array().into_iter().flatten()) {
+        if !item["thinking"]["block_binding"].is_null() {
+            betas.insert(THINKING_BINDING_CONTROLS_BETA);
+        }
         match item["thinking"]["display"].as_str() {
-            Some("updates") => betas.insert(THINKING_UPDATES_BETA),
-            Some("titles") => betas.insert(THINKING_TITLES_BETA),
-            _ => continue,
-        };
+            Some("updates") => {
+                betas.insert(THINKING_UPDATES_BETA);
+            }
+            Some("titles") => {
+                betas.insert(THINKING_TITLES_BETA);
+            }
+            _ => {}
+        }
     }
     (betas.len() != initial).then(|| betas.into_iter().collect::<Vec<_>>().join(","))
 }

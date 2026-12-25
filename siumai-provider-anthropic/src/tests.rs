@@ -942,7 +942,9 @@ fn official_provider_is_network_free_and_catalog_is_introspection_only() {
     );
     assert_eq!(
         current_models(),
-        [
+        &[
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-fable-5-2",
@@ -2385,8 +2387,8 @@ async fn titles_display_sets_the_beta_once_and_merges_fallback_displays() {
     assert_eq!(crate::CLAUDE_SONNET_5_6, "claude-sonnet-5-6");
     let server = MockServer::start().await;
     let beta = "thinking-display-titles-2026-12-01";
+    let expected_beta = format!("thinking-binding-controls-2026-08-01,{beta}");
     Mock::given(method("POST"))
-        .and(header("anthropic-beta", beta))
         .respond_with(ResponseTemplate::new(200).set_body_json(response(
             crate::CLAUDE_OPUS_5_6,
             "msg_titles",
@@ -2408,10 +2410,17 @@ async fn titles_display_sets_the_beta_once_and_merges_fallback_displays() {
         )
         .await
         .unwrap();
-    let body: serde_json::Value = server.received_requests().await.unwrap()[0]
-        .body_json()
-        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests[0].headers["anthropic-beta"],
+        expected_beta.as_str()
+    );
+    let body: serde_json::Value = requests[0].body_json().unwrap();
     assert_eq!(body["thinking"]["display"], "titles");
+    assert_eq!(
+        body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+        "drop_block"
+    );
     let projected = crate::projection::projected_reasoning_beta(
         &json!({"thinking":{"display":"updates"},"fallbacks":[{"thinking":{"display":"titles"}}]}),
         None,
@@ -2420,5 +2429,218 @@ async fn titles_display_sets_the_beta_once_and_merges_fallback_displays() {
     assert_eq!(
         projected,
         format!("{beta},thinking-display-updates-2026-08-18")
+    );
+}
+
+#[tokio::test]
+async fn claude_5_6_policy_enforces_adaptive_task_budget_and_block_binding() {
+    use crate::{
+        CLAUDE_OPUS_5_6, CLAUDE_SONNET_5_6, ThinkingBlockBinding, ThinkingPrefixMismatchBehavior,
+        TokenTaskBudget,
+    };
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header(
+            "anthropic-beta",
+            "thinking-binding-controls-2026-08-01",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            CLAUDE_SONNET_5_6,
+            "msg_56",
+            "ok",
+        )))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let provider = local_provider(&server, AnthropicCredential::unauthenticated());
+    for model_id in [CLAUDE_OPUS_5_6, CLAUDE_SONNET_5_6] {
+        let model = provider.language(model_id).unwrap();
+        // Disabled / manual budget / forced tool / <20k task budget rejected locally before network.
+        for bad_options in [
+            AnthropicMessagesOptions::new().without_thinking(),
+            AnthropicMessagesOptions::new().with_enabled_thinking(2_048),
+            AnthropicMessagesOptions::new().with_task_budget(TokenTaskBudget::new(10_000).unwrap()),
+        ] {
+            let call = CallOptions::default()
+                .with_provider_options_for(&model, &bad_options)
+                .unwrap();
+            assert_eq!(
+                model
+                    .generate(request("bad", 4_096), call)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        let mut forced = request("forced", 4_096);
+        forced
+            .tools
+            .push(ToolSpec::new("lookup", None, json!({"type": "object"})).unwrap());
+        forced.tool_choice = Some(siumai_core::ToolChoice::Required);
+        assert_eq!(
+            model
+                .generate(forced, CallOptions::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    // Explicit Error block_binding overrides default DropBlock on Claude 5.6.
+    let sonnet = provider.language(CLAUDE_SONNET_5_6).unwrap();
+    sonnet
+        .generate(request("default", 4_096), CallOptions::default())
+        .await
+        .unwrap();
+    let explicit = AnthropicMessagesOptions::new().with_thinking(
+        AnthropicThinking::adaptive().with_block_binding(ThinkingBlockBinding::new(
+            ThinkingPrefixMismatchBehavior::Error,
+        )),
+    );
+    sonnet
+        .generate(
+            request("explicit", 4_096),
+            CallOptions::default()
+                .with_provider_options_for(&sonnet, &explicit)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let received = server.received_requests().await.unwrap();
+    let body0: serde_json::Value = received[0].body_json().unwrap();
+    assert_eq!(
+        body0["thinking"],
+        json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+    );
+    let body1: serde_json::Value = received[1].body_json().unwrap();
+    assert_eq!(
+        body1["thinking"],
+        json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}})
+    );
+}
+
+#[tokio::test]
+async fn explicit_mcp_client_beta_supersedes_default_and_rejects_multiple_locally() {
+    use crate::{McpServer, McpToolsetOptions};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header("anthropic-beta", "mcp-client-2025-04-04"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            "future-claude",
+            "msg_mcp",
+            "ok",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = AnthropicProvider::builder(AnthropicCredential::unauthenticated())
+        .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
+        .with_replay_domain(ReplayDomain::custom(
+            ReplayDomainId::new("mcp-override-test").unwrap(),
+        ))
+        .with_beta_feature("mcp-client-2025-04-04")
+        .build()
+        .unwrap();
+    let model = provider.language("future-claude").unwrap();
+    let mut req = request("use mcp", 512);
+    req.tools.push(
+        AnthropicToolOptions::for_tool(AnthropicTool::mcp_toolset(
+            McpToolsetOptions::new("docs").unwrap(),
+        ))
+        .into_tool_spec()
+        .unwrap(),
+    );
+    let options = AnthropicMessagesOptions::new().with_mcp_servers([McpServer::new(
+        "docs",
+        "https://mcp.example.test/sse",
+    )
+    .unwrap()]);
+    model
+        .generate(
+            req.clone(),
+            CallOptions::default()
+                .with_provider_options_for(&model, &options)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Two distinct explicit mcp-client-* betas must fail locally before network send.
+    let conflicting = AnthropicProvider::builder(AnthropicCredential::unauthenticated())
+        .with_endpoint(EndpointConfig::local_explicit(server.uri()).unwrap())
+        .with_replay_domain(ReplayDomain::custom(
+            ReplayDomainId::new("mcp-conflict-test").unwrap(),
+        ))
+        .with_beta_feature("mcp-client-2025-04-04")
+        .with_beta_feature("mcp-client-2025-11-20")
+        .build()
+        .unwrap();
+    let conflict_model = conflicting.language("future-claude").unwrap();
+    assert_eq!(
+        conflict_model
+            .generate(request("conflict", 256), CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn portable_tool_examples_and_disable_parallel_tool_use_flow_through_provider() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(header("anthropic-beta", "advanced-tool-use-2025-11-20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response(
+            "future-claude",
+            "msg_adv_tools",
+            "ok",
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = local_provider(&server, AnthropicCredential::unauthenticated());
+    let model = provider.language("future-claude").unwrap();
+    let mut req = request("tools", 512);
+    req.tools.push(
+        ToolSpec::new("lookup", None, json!({"type": "object"}))
+            .unwrap()
+            .with_strict(true)
+            .with_input_examples(vec![json!({"q": "rust"})])
+            .unwrap()
+            .with_allowed_callers(["direct", "code_execution_20260521"])
+            .unwrap(),
+    );
+    let options = AnthropicMessagesOptions::new().with_disable_parallel_tool_use(true);
+    model
+        .generate(
+            req,
+            CallOptions::default()
+                .with_provider_options_for(&model, &options)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: serde_json::Value = server.received_requests().await.unwrap()[0]
+        .body_json()
+        .unwrap();
+    assert_eq!(body["tools"][0]["strict"], true);
+    assert_eq!(body["tools"][0]["input_examples"], json!([{"q": "rust"}]));
+    assert_eq!(
+        body["tools"][0]["allowed_callers"],
+        json!(["direct", "code_execution_20260521"])
+    );
+    assert_eq!(
+        body["tool_choice"],
+        json!({"type": "auto", "disable_parallel_tool_use": true})
     );
 }

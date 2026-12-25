@@ -28,7 +28,8 @@ pub use error::MessagesCodecError;
 pub use inbound::{DecodedMessagesRequest, MAX_INBOUND_REQUEST_BYTES, decode_messages_request};
 pub use native_content::{
     AnthropicHostedToolBlockRef, AnthropicHostedToolResultKind, AnthropicHostedToolResultRef,
-    AnthropicMcpToolUseRef, AnthropicOpaqueContentExt, AnthropicServerToolUseRef,
+    AnthropicMcpToolListingRef, AnthropicMcpToolUseRef, AnthropicOpaqueContentExt,
+    AnthropicServerToolUseRef,
 };
 pub use options::{
     AdvisorToolOptions, AnthropicTool, ClearThinkingEdit, ClearThinkingKeep, ClearToolInputs,
@@ -37,9 +38,9 @@ pub use options::{
     InferenceGeo, InferenceSpeed, McpAuthorizationToken, McpServer, McpToolConfig,
     McpToolsetOptions, MessagesAssignedServiceTier, MessagesContainer, MessagesMetadata,
     MessagesRequestOptions, MessagesServiceTierPreference, MessagesTokenCountOptions, OutputEffort,
-    ResponseInclusion, ServerFallback, ServerFallbacks, TextEditorToolOptions, ThinkingConfig,
-    ThinkingDisplay, TokenTaskBudget, ToolCaller, UserLocation, WebFetchToolOptions,
-    WebSearchToolOptions,
+    ResponseInclusion, ServerFallback, ServerFallbacks, TextEditorToolOptions,
+    ThinkingBlockBinding, ThinkingConfig, ThinkingDisplay, ThinkingPrefixMismatchBehavior,
+    TokenTaskBudget, ToolCaller, UserLocation, WebFetchToolOptions, WebSearchToolOptions,
 };
 pub use request::{
     anthropic_tool_anchor_schema, encode_count_tokens_request,
@@ -49,7 +50,9 @@ pub use request::{
     encode_request_with_resolver, encode_request_with_resolver_and_rules,
     encode_request_with_rules, is_protected_option_field, resolve_effective_reasoning,
 };
-pub use response::decode_response;
+pub use response::{
+    MessagesDecodeMode, decode_response, decode_response_with_mode, decode_truncated_tool_call,
+};
 pub use rules::{
     CacheControlWireStyle, MessagesEncodingRuleError, MessagesEncodingRules,
     MidConversationSystemEncoding, TemperatureEncodingRule,
@@ -77,6 +80,9 @@ pub const MESSAGES_COUNT_TOKENS_TARGET: &str = "messages/count_tokens";
 
 /// Opaque-item kind used for exact Anthropic content-block replay.
 pub const OPAQUE_CONTENT_BLOCK_KIND: &str = "anthropic.messages.content-block";
+
+/// Opaque-item kind used for bounded truncated tool calls after `max_tokens` exhaustion.
+pub const OPAQUE_TRUNCATED_TOOL_CALL_KIND: &str = "anthropic.messages.truncated_tool_call";
 
 #[cfg(test)]
 mod inbound_tests;

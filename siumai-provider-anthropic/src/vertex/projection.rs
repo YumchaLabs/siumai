@@ -6,14 +6,15 @@ use siumai_compat_core::anthropic_compatible::{
 use siumai_core::{Error, ErrorKind};
 use siumai_transport::RequestHeaders;
 
+use super::options::validate_vertex_label_entries;
 use super::request_policy::{validate_model_options, validate_speed};
 use crate::projection::{
     has_forced_tool, projected_reasoning, projected_reasoning_beta, validate_projected_compaction,
 };
 use crate::request_policy::{
     COMPACTION_BETA, COMPUTER_USE_20250124_BETA, COMPUTER_USE_BETA, CONTEXT_MANAGEMENT_BETA,
-    ON_DEMAND_COMPACTION_BETA, TASK_BUDGET_BETA, THINKING_TITLES_BETA, THINKING_UPDATES_BETA,
-    claude_reasoning_model, validate_claude_reasoning,
+    ON_DEMAND_COMPACTION_BETA, TASK_BUDGET_BETA, THINKING_BINDING_CONTROLS_BETA,
+    THINKING_TITLES_BETA, THINKING_UPDATES_BETA, claude_reasoning_model, validate_claude_reasoning,
 };
 
 /// Vertex AI envelope projection for one canonical Anthropic Messages body.
@@ -99,12 +100,26 @@ fn is_supported_beta(beta: &str) -> bool {
             | CONTEXT_MANAGEMENT_BETA
             | ON_DEMAND_COMPACTION_BETA
             | TASK_BUDGET_BETA
+            | THINKING_BINDING_CONTROLS_BETA
             | THINKING_TITLES_BETA
             | THINKING_UPDATES_BETA
     )
 }
 
 fn validate_vertex_controls(body: &Value) -> Result<(), Error> {
+    if let Some(labels) = body.get("labels").filter(|value| !value.is_null()) {
+        let Some(object) = labels.as_object() else {
+            return Err(Error::invalid_input("Vertex labels must be a JSON object"));
+        };
+        let mut pairs = Vec::with_capacity(object.len());
+        for (key, value) in object {
+            let Some(text) = value.as_str() else {
+                return Err(Error::invalid_input("Vertex label values must be strings"));
+            };
+            pairs.push((key.as_str(), text));
+        }
+        validate_vertex_label_entries(pairs).map_err(Error::invalid_input)?;
+    }
     if [
         "fallbacks",
         "inference_geo",

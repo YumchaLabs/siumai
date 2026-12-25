@@ -13,8 +13,12 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Number, Value};
 use siumai_compat_core::anthropic_compatible::MessagesRequestPolicy;
-use siumai_core::{CallOptions, Error, ErrorKind, LanguageRequest, ModelId};
-use siumai_protocol_anthropic::messages::encode_request_for_scope_with_resolver;
+use siumai_core::{
+    CallOptions, Error, ErrorKind, LanguageRequest, LanguageResponse, ModelId, ProviderScope,
+};
+use siumai_protocol_anthropic::messages::{
+    ThinkingBlockBinding, decode_response, encode_request_for_scope_with_resolver,
+};
 use siumai_transport::{
     ReplaySafety, RequestBody, RequestPlan, RequestTarget, TransportByteStream, TransportLimits,
 };
@@ -490,6 +494,29 @@ impl AnthropicBatchResult {
 impl AnthropicBatchResultBody {
     pub fn status(&self) -> &AnthropicBatchResultStatus {
         &self.status
+    }
+
+    /// Decode a succeeded batch item's embedded `message` payload into a canonical [`LanguageResponse`].
+    pub fn decode_message(
+        &self,
+        scope: &ProviderScope,
+        requested_model: &ModelId,
+    ) -> Result<LanguageResponse, Error> {
+        if !self.status.is_succeeded() {
+            return Err(Error::invalid_input(
+                "Anthropic batch result did not succeed and has no message payload",
+            ));
+        }
+        let message = self.extra.get("message").ok_or_else(|| {
+            Error::protocol_violation(
+                "succeeded Anthropic batch result omitted its message payload",
+            )
+        })?;
+        let bytes = serde_json::to_vec(message).map_err(|source| {
+            Error::protocol_violation("Anthropic batch message payload could not be encoded")
+                .with_source(source)
+        })?;
+        decode_response(&bytes, scope, requested_model).map_err(Error::from)
     }
 }
 
@@ -1123,11 +1150,18 @@ impl AnthropicMessageBatches {
         }
         item.validate_for_batch()?;
         let mut engine_options = item.options.to_engine();
-        let requirements =
-            AnthropicRequestPolicy.prepare(&item.model, &item.request, &mut engine_options)?;
+        let requirements = AnthropicRequestPolicy::with_explicit_betas(&self.runtime.beta_features)
+            .prepare(&item.model, &item.request, &mut engine_options)?;
         let mut protocol_options = item.options.to_protocol(false);
         if let Some(thinking) = engine_options.thinking() {
             protocol_options = protocol_options.with_thinking(thinking);
+        }
+        if let Some(binding) = engine_options
+            .extra()
+            .get("thinking_block_binding")
+            .and_then(|value| serde_json::from_value::<ThinkingBlockBinding>(value.clone()).ok())
+        {
+            protocol_options = protocol_options.with_thinking_block_binding(binding);
         }
         if let Some(effort) = engine_options.output_effort() {
             protocol_options = protocol_options.with_output_effort(effort);
@@ -2707,6 +2741,53 @@ mod tests {
         assert_eq!(
             query,
             "messages/batches?before_id=before%2F%3F%23%252F%E8%B5%84%E6%BA%90&limit=10"
+        );
+    }
+
+    #[test]
+    fn batch_result_body_decodes_succeeded_message_and_rejects_non_succeeded() {
+        use siumai_core::{ProviderId, ProviderScope};
+
+        let scope = ProviderScope::new(ProviderId::new("anthropic").unwrap());
+        let model = ModelId::new("claude-sonnet-5-6").unwrap();
+
+        let succeeded: AnthropicBatchResult = serde_json::from_value(json!({
+            "custom_id": "req-1",
+            "result": {
+                "type": "succeeded",
+                "message": {
+                    "id": "msg_batch_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-5-6",
+                    "content": [{"type": "text", "text": "batch reply"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 11, "output_tokens": 4}
+                }
+            }
+        }))
+        .unwrap();
+        let decoded = succeeded.result.decode_message(&scope, &model).unwrap();
+        assert_eq!(decoded.id(), Some("msg_batch_1"));
+        assert_eq!(decoded.output_text().as_deref(), Some("batch reply"));
+        assert_eq!(decoded.usage().input_tokens_opt(), Some(11));
+        assert_eq!(decoded.usage().output_tokens_opt(), Some(4));
+
+        let errored: AnthropicBatchResult = serde_json::from_value(json!({
+            "custom_id": "req-2",
+            "result": {
+                "type": "errored",
+                "error": {"type": "invalid_request_error", "message": "bad"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            errored
+                .result
+                .decode_message(&scope, &model)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
         );
     }
 }

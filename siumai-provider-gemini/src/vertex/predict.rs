@@ -27,6 +27,10 @@ impl PredictModel {
         }
     }
 
+    pub(super) fn transport(&self) -> &ProviderTransport {
+        &self.transport
+    }
+
     pub(super) async fn predict<P: DeserializeOwned>(
         &self,
         request: &(impl Serialize + Sync),

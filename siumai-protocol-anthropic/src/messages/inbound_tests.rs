@@ -445,7 +445,7 @@ fn thinking_modes_and_output_config_map_to_portable_controls() {
 }
 
 #[test]
-fn assistant_thinking_keeps_portable_text_and_checks_replay_fields() {
+fn assistant_thinking_preserves_signature_and_redacted_data_via_opaque() {
     let mut body = request(json!([{"role":"assistant", "content":[
         {"type":"thinking", "thinking":"Visible summary", "signature":"PRIVATE_SIGNATURE"},
         {"type":"thinking", "thinking":"", "signature":"PRIVATE_SIGNATURE"},
@@ -453,27 +453,47 @@ fn assistant_thinking_keeps_portable_text_and_checks_replay_fields() {
         {"type":"text", "text":"Answer"}
     ]}]));
     let result = decode(&body);
+    let parts: Vec<&ContentPart> = result.request.messages[0]
+        .content()
+        .iter()
+        .map(|part| part.content())
+        .collect();
+    assert_eq!(parts.len(), 6);
     assert_eq!(
-        result.request.messages[0]
-            .content()
-            .iter()
-            .map(|part| part.content().clone())
-            .collect::<Vec<_>>(),
-        [
-            ContentPart::Reasoning {
-                text: "Visible summary".into()
-            },
-            ContentPart::Reasoning {
-                text: String::new()
-            },
-            ContentPart::Reasoning {
-                text: String::new()
-            },
-            ContentPart::text("Answer"),
-        ]
+        parts[0],
+        &ContentPart::Reasoning {
+            text: "Visible summary".into()
+        }
     );
-    let serialized = serde_json::to_string(&result.request).unwrap();
-    assert!(!serialized.contains("PRIVATE_SIGNATURE") && !serialized.contains("PRIVATE_SEALED"));
+    assert!(matches!(
+        parts[1],
+        ContentPart::ProviderOpaque(item)
+            if item.kind() == crate::messages::OPAQUE_CONTENT_BLOCK_KIND
+                && item.data() == &json!({"type":"thinking", "thinking":"Visible summary", "signature":"PRIVATE_SIGNATURE"})
+    ));
+    assert_eq!(
+        parts[2],
+        &ContentPart::Reasoning {
+            text: String::new()
+        }
+    );
+    assert!(matches!(
+        parts[3],
+        ContentPart::ProviderOpaque(item)
+            if item.kind() == crate::messages::OPAQUE_CONTENT_BLOCK_KIND
+                && item.data() == &json!({"type":"thinking", "thinking":"", "signature":"PRIVATE_SIGNATURE"})
+    ));
+    assert!(matches!(
+        parts[4],
+        ContentPart::ProviderOpaque(item)
+            if item.kind() == crate::messages::OPAQUE_CONTENT_BLOCK_KIND
+                && item.data() == &json!({"type":"redacted_thinking", "data":"PRIVATE_SEALED"})
+    ));
+    assert_eq!(parts[5], &ContentPart::text("Answer"));
+    let debug = format!("{result:?}");
+    assert!(!debug.contains("PRIVATE_SIGNATURE") && !debug.contains("PRIVATE_SEALED"));
+    let part_debug = format!("{parts:?}");
+    assert!(!part_debug.contains("PRIVATE_SIGNATURE") && !part_debug.contains("PRIVATE_SEALED"));
     body["messages"][0]["content"][2]["data"] = json!("");
     assert_error(&body, ErrorKind::InvalidInput);
     body["messages"][0]["content"][2]["data"] = json!("PRIVATE_SEALED");

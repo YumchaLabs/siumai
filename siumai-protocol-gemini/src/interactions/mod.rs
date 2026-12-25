@@ -7,7 +7,7 @@ mod speech;
 mod stream;
 
 pub use controls::{
-    InteractionHostedTool, InteractionSearchType, InteractionServiceTier,
+    InteractionHostedTool, InteractionMcpServerTool, InteractionSearchType, InteractionServiceTier,
     InteractionVideoProcessing, InteractionVideoProcessingMode, validate_hosted_tools,
 };
 pub use image::{

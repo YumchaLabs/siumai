@@ -859,3 +859,25 @@ fn only_gemini_provenance_can_emit_native_parts() {
     assert_eq!(frames.len(), 1);
     assert!(decode_sse(&frames).1.content().is_empty());
 }
+
+#[test]
+fn emits_candidates_token_count_when_reasoning_tokens_are_unknown() {
+    let usage = Usage::default()
+        .with_input_tokens(10)
+        .with_output_tokens(7)
+        .with_total_tokens(17);
+    let resp = response(
+        LanguageCompletionReason::Stop,
+        vec![ContentPart::text("hello")],
+        usage,
+    );
+    let wire = encode_generate_content_response(&resp, MODEL).unwrap();
+    assert_eq!(wire["usageMetadata"]["promptTokenCount"], 10);
+    assert_eq!(wire["usageMetadata"]["candidatesTokenCount"], 7);
+    assert_eq!(wire["usageMetadata"]["totalTokenCount"], 17);
+
+    let frames = encode_all(&[text_delta("hello"), terminal(resp)]);
+    let (_, decoded) = decode_sse(&frames);
+    assert_eq!(decoded.usage().input_tokens_opt(), Some(10));
+    assert_eq!(decoded.usage().output_tokens_opt(), Some(7));
+}
