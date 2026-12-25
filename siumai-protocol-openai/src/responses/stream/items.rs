@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use siumai_core::{Error, LanguageStreamEvent};
+use siumai_core::{Error, ExecutionOwner, LanguageStreamEvent};
 
 use super::super::replay::{timing_fields, timing_item_fields};
-use super::super::response::protocol_error;
+use super::super::response::{
+    client_tool_search_arguments, is_client_tool_search_call, protocol_error,
+};
 use super::super::video::VideoItemWire;
 use super::super::wire::{
     AnnotationWire, MessageItemWire, OutputContentPart, OutputItem, ReasoningTextWire,
@@ -84,6 +86,16 @@ impl ResponsesStreamDecoder {
                     true,
                     &mut events,
                 )?;
+            }
+            OutputItem::ProviderTool(tool) if is_client_tool_search_call(&item) => {
+                if let Some(call_id) = tool.call_id() {
+                    self.started_tool_search_calls.insert(item_id.to_string());
+                    events.push(LanguageStreamEvent::ToolInputStart {
+                        id: call_id.to_string(),
+                        name: "tool_search".to_string(),
+                        owner: ExecutionOwner::Local,
+                    });
+                }
             }
             _ => {}
         }
@@ -169,7 +181,27 @@ impl ResponsesStreamDecoder {
                 self.sync_function_call(&item_id, call, &mut events)?;
             }
             OutputItem::CustomToolCall(call) => {
-                self.validate_custom_tool_call(&item_id, call)?;
+                self.validate_custom_tool_call(&item_id, call, &mut events)?;
+            }
+            OutputItem::ProviderTool(tool) if is_client_tool_search_call(&item) => {
+                if let Some(call_id) = tool.call_id() {
+                    if self.started_tool_search_calls.insert(item_id.clone()) {
+                        events.push(LanguageStreamEvent::ToolInputStart {
+                            id: call_id.to_string(),
+                            name: "tool_search".to_string(),
+                            owner: ExecutionOwner::Local,
+                        });
+                    }
+                    let arguments = client_tool_search_arguments(tool)?;
+                    if let Ok(serialized) = serde_json::to_string(&arguments)
+                        && !serialized.is_empty()
+                    {
+                        events.push(LanguageStreamEvent::ToolInputDelta {
+                            id: call_id.to_string(),
+                            delta: serialized,
+                        });
+                    }
+                }
             }
             OutputItem::Program(_) | OutputItem::ProgramOutput(_) => {}
             OutputItem::Video(_) | OutputItem::ProviderTool(_) | OutputItem::Unknown(_) => {}

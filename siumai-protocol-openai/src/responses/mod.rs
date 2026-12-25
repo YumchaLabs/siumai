@@ -22,7 +22,7 @@ pub use crate::inbound::{AssistantRefusal, FunctionToolStrict, MAX_INBOUND_REQUE
 pub use content::{
     ResponsesAudioFormat, ResponsesCacheBreakpoint, ResponsesContentAnnotationResolver,
     ResponsesContentNodeOptions, ResponsesFileReference, ResponsesMediaIntent,
-    ResponsesVideoReference,
+    ResponsesMessagePhase, ResponsesVideoReference,
 };
 pub use inbound::{DecodedResponsesRequest, decode_responses_request};
 pub use media::ResponsesMediaDialect;
@@ -35,9 +35,10 @@ pub use replay::{
 #[doc(hidden)]
 pub use request::validate_tools_disabled_input;
 pub use request::{
-    FunctionToolCaller, FunctionToolEncodingOptions, RequestEncodingOptions, TEXT_VERBOSITY_OPTION,
-    encode_request, encode_request_with_content_resolver, encode_request_with_options,
-    encode_request_with_options_and_resolver, is_protected_option_field,
+    FunctionToolCaller, FunctionToolEncodingOptions, RequestEncodingOptions, SystemMessageMode,
+    TEXT_VERBOSITY_OPTION, encode_request, encode_request_with_content_resolver,
+    encode_request_with_options, encode_request_with_options_and_resolver,
+    is_protected_option_field,
 };
 #[doc(hidden)]
 pub use request::{

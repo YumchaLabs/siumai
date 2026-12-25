@@ -13,6 +13,7 @@ use siumai_core::{
     ModelId,
 };
 
+use super::content::ResponsesMessagePhase;
 use crate::inbound::{
     ContentWire, MAX_CONTENT_PARTS, MAX_FUNCTION_TOOLS, MAX_INPUT_ITEMS, TextOrArray, ToolHistory,
     decode_body, deserialize_optional_array, file, function_tool, image, invalid, message_role,
@@ -118,6 +119,7 @@ struct ItemWire {
     kind: ItemKind,
     role: Option<String>,
     content: Option<ContentWire>,
+    phase: Option<String>,
     call_id: Option<String>,
     name: Option<String>,
     arguments: Option<String>,
@@ -280,7 +282,7 @@ fn decode_item(item: ItemWire, history: &mut ToolHistory) -> Result<Option<Messa
                     "OpenAI Responses tool history requires a function_call_output item",
                 ));
             }
-            match required_item_field(item.content)? {
+            let message = match required_item_field(item.content)? {
                 TextOrArray::Text(text) => Message::text(role, text),
                 TextOrArray::Array(parts) => Message::new(
                     role,
@@ -289,6 +291,22 @@ fn decode_item(item: ItemWire, history: &mut ToolHistory) -> Result<Option<Messa
                         .map(|part| message_part(role, part))
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
+            };
+            if let Some(phase) = item.phase {
+                if role != MessageRole::Assistant {
+                    return Err(invalid(
+                        "OpenAI Responses message phase requires an assistant message",
+                    ));
+                }
+                let annotation = ResponsesMessagePhase::new(phase)?;
+                message
+                    .with_provider_annotation(&annotation)
+                    .map_err(|source| {
+                        invalid("could not retain OpenAI Responses message phase")
+                            .with_source(source)
+                    })?
+            } else {
+                message
             }
         }
         ItemKind::FunctionCall => {

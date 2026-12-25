@@ -142,8 +142,6 @@ pub fn decode_chat_completions_request(
         || wire.top_logprobs.is_some()
         || wire.logit_bias.is_some()
         || wire.prediction.is_some()
-        || wire.frequency_penalty.is_some_and(|value| value != 0.0)
-        || wire.presence_penalty.is_some_and(|value| value != 0.0)
     {
         return Err(unsupported(
             "Chat Completions request requires non-portable generation controls",
@@ -167,6 +165,8 @@ pub fn decode_chat_completions_request(
     generation.max_output_tokens = wire.max_completion_tokens.or(wire.max_tokens);
     generation.temperature = wire.temperature;
     generation.top_p = wire.top_p;
+    generation.presence_penalty = wire.presence_penalty;
+    generation.frequency_penalty = wire.frequency_penalty;
     generation.stop_sequences = match wire.stop {
         Some(TextOrArray::Text(stop)) => vec![stop],
         Some(TextOrArray::Array(stops)) => stops,

@@ -9,7 +9,9 @@ use serde_json::{Map, Value};
 use siumai_core::{ModelFamily, ProviderOptionError, TypedProviderOptions};
 use siumai_protocol_openai::chat_completions::API_MODE_ID as CHAT_API_MODE_ID;
 use siumai_protocol_openai::responses::API_MODE_ID as RESPONSES_API_MODE_ID;
-use siumai_protocol_openai::responses::{FunctionToolCaller, FunctionToolEncodingOptions};
+use siumai_protocol_openai::responses::{
+    FunctionToolCaller, FunctionToolEncodingOptions, SystemMessageMode,
+};
 
 use super::tools::{
     OpenAiApproximateLocation, OpenAiResponsesTool, OpenAiToolCaller, OpenAiToolNamespace,
@@ -428,6 +430,29 @@ pub enum OpenAiTruncation {
     Disabled,
 }
 
+/// Streaming-only controls for OpenAI Responses HTTP SSE requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct OpenAiResponsesStreamOptions {
+    /// Whether the server should include stream obfuscation padding in Responses SSE frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_obfuscation: Option<bool>,
+}
+
+impl OpenAiResponsesStreamOptions {
+    pub const fn new() -> Self {
+        Self {
+            include_obfuscation: None,
+        }
+    }
+
+    pub const fn with_include_obfuscation(mut self, include_obfuscation: bool) -> Self {
+        self.include_obfuscation = Some(include_obfuscation);
+        self
+    }
+}
+
 /// Typed OpenAI Responses options.
 ///
 /// These are provider-owned options layered through [`siumai_core::CallOptions`].
@@ -445,6 +470,7 @@ pub enum OpenAiTruncation {
 /// or `reasoning.experimental` takes precedence over that option.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OpenAiResponsesOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
@@ -479,6 +505,10 @@ pub struct OpenAiResponsesOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<OpenAiResponsesStreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_message_mode: Option<SystemMessageMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub text_verbosity: Option<OpenAiTextVerbosity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncation: Option<OpenAiTruncation>,
@@ -499,11 +529,65 @@ impl fmt::Debug for OpenAiResponsesOptions {
             .field("include", &self.include)
             .field("tool_count", &self.tools.len())
             .field("service_tier", &self.service_tier)
+            .field("stream_options", &self.stream_options)
+            .field("system_message_mode", &self.system_message_mode)
             .finish_non_exhaustive()
     }
 }
 
 impl OpenAiResponsesOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_conversation(mut self, conversation: impl Into<String>) -> Self {
+        self.conversation = Some(conversation.into());
+        self
+    }
+
+    pub fn with_include(
+        mut self,
+        include: impl IntoIterator<Item = OpenAiResponseInclude>,
+    ) -> Self {
+        self.include.extend(include);
+        self
+    }
+
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.instructions = Some(instructions.into());
+        self
+    }
+
+    pub fn with_max_tool_calls(mut self, max_tool_calls: u32) -> Self {
+        self.max_tool_calls = Some(max_tool_calls);
+        self
+    }
+
+    pub fn with_top_logprobs(mut self, top_logprobs: u8) -> Self {
+        self.top_logprobs = Some(top_logprobs);
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    pub fn with_parallel_tool_calls(mut self, parallel_tool_calls: bool) -> Self {
+        self.parallel_tool_calls = Some(parallel_tool_calls);
+        self
+    }
+
+    pub fn with_previous_response_id(mut self, previous_response_id: impl Into<String>) -> Self {
+        self.previous_response_id = Some(previous_response_id.into());
+        self
+    }
+
+    pub fn with_prompt_cache_key(mut self, prompt_cache_key: impl Into<String>) -> Self {
+        self.prompt_cache_key = Some(prompt_cache_key.into());
+        self
+    }
+
     pub fn with_reasoning(mut self, reasoning: OpenAiReasoning) -> Self {
         self.reasoning = Some(reasoning);
         self
@@ -511,6 +595,66 @@ impl OpenAiResponsesOptions {
 
     pub fn with_prompt_cache(mut self, cache: OpenAiPromptCacheOptions) -> Self {
         self.prompt_cache_options = Some(cache);
+        self
+    }
+
+    pub fn with_prompt_cache_retention(mut self, retention: OpenAiPromptCacheRetention) -> Self {
+        self.prompt_cache_retention = Some(retention);
+        self
+    }
+
+    pub fn with_safety_identifier(mut self, safety_identifier: impl Into<String>) -> Self {
+        self.safety_identifier = Some(safety_identifier.into());
+        self
+    }
+
+    pub fn with_service_tier(mut self, service_tier: OpenAiServiceTier) -> Self {
+        self.service_tier = Some(service_tier);
+        self
+    }
+
+    pub fn with_store(mut self, store: bool) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn with_stream_options(mut self, stream_options: OpenAiResponsesStreamOptions) -> Self {
+        self.stream_options = Some(stream_options);
+        self
+    }
+
+    pub fn with_include_obfuscation(mut self, include_obfuscation: bool) -> Self {
+        self.stream_options
+            .get_or_insert_with(OpenAiResponsesStreamOptions::new)
+            .include_obfuscation = Some(include_obfuscation);
+        self
+    }
+
+    pub fn with_system_message_mode(mut self, mode: SystemMessageMode) -> Self {
+        self.system_message_mode = Some(mode);
+        self
+    }
+
+    pub fn with_text_verbosity(mut self, verbosity: OpenAiTextVerbosity) -> Self {
+        self.text_verbosity = Some(verbosity);
+        self
+    }
+
+    pub fn with_truncation(mut self, truncation: OpenAiTruncation) -> Self {
+        self.truncation = Some(truncation);
+        self
+    }
+
+    pub fn with_user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
+        self
+    }
+
+    pub fn with_context_management(
+        mut self,
+        entries: impl IntoIterator<Item = OpenAiContextManagement>,
+    ) -> Self {
+        self.context_management.extend(entries);
         self
     }
 
@@ -568,6 +712,7 @@ impl OpenAiResponsesOptions {
         {
             self.include.push(OpenAiResponseInclude::OutputTextLogprobs);
         }
+        let system_message_mode = self.system_message_mode.take();
         let native_tools = std::mem::take(&mut self.tools)
             .into_iter()
             .map(OpenAiResponsesTool::into_value)
@@ -579,10 +724,12 @@ impl OpenAiResponsesOptions {
         let value = object_from(self)?;
         debug_assert!(!value.contains_key("tools"));
         debug_assert!(!value.contains_key("function_tool_options"));
+        debug_assert!(!value.contains_key("system_message_mode"));
         Ok(OpenAiResponsesRequestOptions {
             wire: value.into_iter().collect(),
             native_tools,
             function_tools,
+            system_message_mode,
         })
     }
 }
@@ -624,6 +771,7 @@ pub(crate) struct OpenAiResponsesRequestOptions {
     pub(crate) wire: BTreeMap<String, Value>,
     pub(crate) native_tools: Vec<Value>,
     pub(crate) function_tools: BTreeMap<String, FunctionToolEncodingOptions>,
+    pub(crate) system_message_mode: Option<SystemMessageMode>,
 }
 
 impl TypedProviderOptions for OpenAiResponsesOptions {
@@ -653,6 +801,7 @@ pub struct OpenAiChatWebSearchOptions {
 /// authority, but may carry bounded future provider fields and enum strings.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OpenAiChatCompletionsOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logit_bias: Option<BTreeMap<String, i16>>,
@@ -698,8 +847,77 @@ impl fmt::Debug for OpenAiChatCompletionsOptions {
 }
 
 impl OpenAiChatCompletionsOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_logit_bias(mut self, logit_bias: BTreeMap<String, i16>) -> Self {
+        self.logit_bias = Some(logit_bias);
+        self
+    }
+
+    pub fn with_logprobs(mut self, logprobs: bool) -> Self {
+        self.logprobs = Some(logprobs);
+        self
+    }
+
+    pub fn with_top_logprobs(mut self, top_logprobs: u8) -> Self {
+        self.top_logprobs = Some(top_logprobs);
+        self
+    }
+
+    pub fn with_parallel_tool_calls(mut self, parallel_tool_calls: bool) -> Self {
+        self.parallel_tool_calls = Some(parallel_tool_calls);
+        self
+    }
+
+    pub fn with_user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
+        self
+    }
+
+    pub fn with_reasoning_effort(mut self, reasoning_effort: OpenAiReasoningEffort) -> Self {
+        self.reasoning_effort = Some(reasoning_effort);
+        self
+    }
+
+    pub fn with_store(mut self, store: bool) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    pub fn with_service_tier(mut self, service_tier: OpenAiServiceTier) -> Self {
+        self.service_tier = Some(service_tier);
+        self
+    }
+
+    pub fn with_text_verbosity(mut self, verbosity: OpenAiTextVerbosity) -> Self {
+        self.text_verbosity = Some(verbosity);
+        self
+    }
+
+    pub fn with_prompt_cache_key(mut self, prompt_cache_key: impl Into<String>) -> Self {
+        self.prompt_cache_key = Some(prompt_cache_key.into());
+        self
+    }
+
     pub fn with_prompt_cache(mut self, cache: OpenAiPromptCacheOptions) -> Self {
         self.prompt_cache_options = Some(cache);
+        self
+    }
+
+    pub fn with_prompt_cache_retention(mut self, retention: OpenAiPromptCacheRetention) -> Self {
+        self.prompt_cache_retention = Some(retention);
+        self
+    }
+
+    pub fn with_safety_identifier(mut self, safety_identifier: impl Into<String>) -> Self {
+        self.safety_identifier = Some(safety_identifier.into());
         self
     }
 

@@ -13,6 +13,10 @@ pub use common::OpenAiBinaryContent;
 pub use conversations::{OpenAiConversationItemsListOptions, OpenAiConversations};
 pub use files::{OpenAiFileListOptions, OpenAiFileUpload, OpenAiFiles};
 pub use models::{OpenAiModelObject, OpenAiModels};
+pub use skills::{
+    OpenAiSkillFile, OpenAiSkillListOptions, OpenAiSkillUpload, OpenAiSkillVersionUpload,
+    OpenAiSkills,
+};
 pub use vector_stores::{
     OpenAiVectorStoreFileListOptions, OpenAiVectorStoreFileStatusFilter,
     OpenAiVectorStoreListOptions, OpenAiVectorStores,
@@ -41,7 +45,6 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::skills::{OpenAiSkillFile, OpenAiSkillUpload, OpenAiSkillsProviderExt};
     use super::*;
     use crate::configured::{OpenAiCredential, OpenAiProvider};
 

@@ -368,12 +368,13 @@ fn official_astra_checks_final_reasoning_and_tier_controls_in_both_modes() {
 }
 
 #[tokio::test]
-async fn overload_preserves_http_diagnostics_without_replaying_responses_post() {
+async fn overload_preserves_http_diagnostics_across_pre_execution_retries_and_blocks_ambiguous_replay()
+ {
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/v1/responses"))
-        .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "4").set_body_json(json!({
+        .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0").set_body_json(json!({
             "error": {"type": "service_unavailable_error", "code": "server_is_overloaded", "message": "private-response-canary"},
-        }))).expect(2).mount(&server).await;
+        }))).expect(4).mount(&server).await;
     let retry = RetryPolicy::new(2)
         .unwrap()
         .with_backoff(Duration::ZERO, Duration::ZERO)
@@ -402,7 +403,7 @@ async fn overload_preserves_http_diagnostics_without_replaying_responses_post() 
         assert_eq!(error.kind(), ErrorKind::Unavailable);
         let diagnostics = error.diagnostics().unwrap();
         assert_eq!(diagnostics.status(), Some(503));
-        assert_eq!(diagnostics.retry_after(), Some(Duration::from_secs(4)));
+        assert_eq!(diagnostics.retry_after(), Some(Duration::ZERO));
         assert_eq!(diagnostics.provider_code(), Some("server_is_overloaded"));
         assert_eq!(
             diagnostics.provider_type(),
@@ -410,4 +411,41 @@ async fn overload_preserves_http_diagnostics_without_replaying_responses_post() 
         );
         assert!(!format!("{error:?} {error}").contains("private-response-canary"));
     }
+
+    let ambiguous_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "error": {"type": "server_error", "code": "internal_error", "message": "private-500-canary"},
+        })))
+        .expect(2)
+        .mount(&ambiguous_server)
+        .await;
+    let ambiguous_provider = OpenAiProvider::builder(OpenAiCredential::unauthenticated())
+        .with_endpoint(
+            EndpointConfig::local_explicit(format!("{}/v1", ambiguous_server.uri())).unwrap(),
+        )
+        .with_replay_domain(ReplayDomain::custom(
+            ReplayDomainId::new("fixture-ambiguous").unwrap(),
+        ))
+        .with_http_transport_settings(
+            ProviderHttpTransportSettings::default().with_retry_policy(
+                RetryPolicy::new(2)
+                    .unwrap()
+                    .with_backoff(Duration::ZERO, Duration::ZERO)
+                    .with_jitter(false),
+            ),
+        )
+        .build()
+        .unwrap();
+    let ambiguous_model = ambiguous_provider.responses(GPT_6_3_ASTRA).unwrap();
+    let _ = ambiguous_model
+        .generate(request(), CallOptions::default())
+        .await
+        .unwrap_err();
+    let _ = ambiguous_model
+        .stream(request(), CallOptions::default())
+        .await
+        .err()
+        .unwrap();
 }

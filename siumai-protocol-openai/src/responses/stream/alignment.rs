@@ -688,6 +688,7 @@ fn has_stable_call_identity(kind: &str) -> bool {
             kind,
             "function_call"
                 | "custom_tool_call"
+                | "tool_search_call"
                 | "program"
                 | "program_output"
                 | "clock_call"
